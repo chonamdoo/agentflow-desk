@@ -1,6 +1,5 @@
 import type { ProviderInfo, Session, SetupCheck } from "@codeden/contracts";
-import { act } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { providerAvailability } from "@/components/composer/model-picker/logic";
 import { initialReviewChoice, reviewTargetProblem } from "@/components/thread/review-dialog";
 import { sessions as fixtureSessions } from "@/lib/api/mock/fixtures/sessions";
@@ -9,17 +8,7 @@ import { useUiStore } from "@/stores/ui";
 
 /** "Review with another agent" (§9, #356): a read-only second opinion on a session's changes. */
 
-const toast = vi.hoisted(() =>
-  Object.assign(vi.fn(), {
-    success: vi.fn(),
-    error: vi.fn(),
-    warning: vi.fn(),
-    loading: vi.fn(() => "loading-1"),
-  }),
-);
-vi.mock("sonner", () => ({ toast }));
-
-afterEach(() => act(() => useUiStore.getState().setReview(null)));
+afterEach(() => useUiStore.getState().setReview(null));
 
 /** A fixture agent session that has done some work and isn't running. */
 const finished = (() => {

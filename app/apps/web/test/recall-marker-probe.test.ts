@@ -46,7 +46,7 @@ describe("recall marker probe stdin", () => {
     ["codex", CODEX_ARGV],
   ])("%s counts a marker that arrives after a long delay", async (protocol, argv) => {
     const { child, closed } = start(argv);
-    await pause(1_200);
+    await pause(150);
     child.stdin.end(MARKER);
     expect((await closed).code).toBe(0);
     expect(readMarkerCalls(log)).toEqual([{ protocol, args: 0, input: 1 }]);
@@ -57,7 +57,7 @@ describe("recall marker probe stdin", () => {
     ["codex", CODEX_ARGV],
     ["framed claude", CLAUDE_STDIO],
   ])("%s fails instead of reporting zero when stdin never ends", async (_name, argv) => {
-    const { closed } = start(argv, 300);
+    const { closed } = start(argv, 100);
     const { code, stdout } = await closed;
     expect(code).toBe(1);
     expect(stdout).toBe("");

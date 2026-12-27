@@ -1,6 +1,5 @@
 import type { ProviderInfo, Session } from "@codeden/contracts";
-import { act } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { handoffTargetProblem, initialHandoffChoice } from "@/components/thread/handoff-dialog";
 import { sessions as fixtureSessions } from "@/lib/api/mock/fixtures/sessions";
 import { providers } from "@/lib/api/mock/fixtures/world";
@@ -9,17 +8,7 @@ import { useUiStore } from "@/stores/ui";
 
 /** Renders `useHandoffBlocked` and reports what it says. */
 
-const toast = vi.hoisted(() =>
-  Object.assign(vi.fn(), {
-    success: vi.fn(),
-    error: vi.fn(),
-    warning: vi.fn(),
-    loading: vi.fn(() => "loading-1"),
-  }),
-);
-vi.mock("sonner", () => ({ toast }));
-
-afterEach(() => act(() => useUiStore.getState().setHandoff(null)));
+afterEach(() => useUiStore.getState().setHandoff(null));
 
 /** A fixture agent session that has done some work and isn't running. */
 const finished = (() => {

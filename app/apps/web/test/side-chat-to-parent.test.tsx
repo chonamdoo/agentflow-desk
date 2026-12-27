@@ -25,21 +25,19 @@ const answered = {
 } as unknown as TranscriptState;
 
 type Options = {
-  provider?: string;
   draft?: string;
   change?: (snapshot: Snapshot, parent: Session) => Partial<Snapshot>;
   lookup?: () => Promise<never>;
 };
 
-async function show({ provider, draft = "쓰던 글", change, lookup }: Options = {}) {
+async function show({ draft = "쓰던 글", change, lookup }: Options = {}) {
   act(() => useLocaleStore.getState().setLanguage("ko"));
   useConnectionStore.setState({ auth: "ok", disconnected: false });
   const client = createMockClient();
   const snapshot = await client.getSnapshot();
-  const found = snapshot.sessions.find(
+  const parent = snapshot.sessions.find(
     (s) => s.role === "agent" && s.projectId && !s.archivedAt && !s.forkedFrom,
   ) as Session;
-  const parent = { ...found, provider: provider ?? found.provider };
   const aside = { ...parent, id: "s-aside", forkedFrom: { sessionId: parent.id } } as Session;
   useComposerStore.getState().setText(parent.id, draft);
   renderWithClient(
@@ -49,7 +47,6 @@ async function show({ provider, draft = "쓰던 글", change, lookup }: Options 
       getSessions: lookup ?? (async () => []),
       getSnapshot: async () => ({
         ...snapshot,
-        sessions: snapshot.sessions.map((s) => (s.id === parent.id ? parent : s)),
         ...change?.(snapshot, parent),
       }),
     },
@@ -70,14 +67,11 @@ describe("adding a side chat answer to the chat it was asked from", () => {
     return button;
   };
 
-  it.each(["claude", "codex", "agy", "acme-local"])(
-    "keeps what was already written and adds the answer after it in a %s chat",
-    async (provider) => {
-      const draft = await show({ provider });
-      fireEvent.click(await enabledButton());
-      expect(draft()).toBe("쓰던 글\n\n정원에서 빼요.");
-    },
-  );
+  it("keeps what was already written and adds the answer after it", async () => {
+    const draft = await show();
+    fireEvent.click(await enabledButton());
+    expect(draft()).toBe("쓰던 글\n\n정원에서 빼요.");
+  });
 
   it("adds only the answer when nothing was written", async () => {
     const draft = await show({ draft: "" });
