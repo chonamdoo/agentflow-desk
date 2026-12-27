@@ -7,9 +7,13 @@ use af_review_gate::{
     git_io::{load_git_diff_and_paths, load_policy_from_base_blob, resolve_commit_sha},
     manifest::{DiffIntegrity, ManifestBuildInput, ReviewManifest, build_manifest},
     policy::DEFAULT_POLICY_REL_PATH,
-    readiness::{DIRECTORY_ENV, Target, private_directory, review_pair},
+    readiness::{DIRECTORY_ENV, Target, private_directory, review_pair_with_round_state},
+    rounds::{RoundStage, RoundState},
     sha256_hex,
-    submission::parse_submission_json,
+    submission::{
+        Finding, FindingKind, FindingRecord, FindingState, Lens, Severity, Side,
+        compute_finding_id, parse_submission_json,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -205,11 +209,11 @@ fn resolve_managed_history_path(
     Ok(canonical)
 }
 
-fn verify_managed_history_file(
+fn read_and_verify_managed_history(
     managed: &ManagedExecution,
     root: &Path,
     drift_err: &str,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let path = resolve_managed_history_path(managed, root)?;
     let mut bytes = Vec::new();
     fs::File::open(&path)
@@ -250,7 +254,192 @@ fn verify_managed_history_file(
     {
         return Err(drift_err.into());
     }
-    Ok(())
+    Ok(payload)
+}
+
+fn verify_managed_history_file(
+    managed: &ManagedExecution,
+    root: &Path,
+    drift_err: &str,
+) -> Result<(), String> {
+    read_and_verify_managed_history(managed, root, drift_err).map(|_| ())
+}
+
+fn parse_history_severity(raw: &str) -> Option<Severity> {
+    match raw {
+        "blocking" => Some(Severity::Blocking),
+        "major" => Some(Severity::Major),
+        "minor" => Some(Severity::Minor),
+        _ => None,
+    }
+}
+
+fn attempt_counts_as_rejection(attempt: &Value) -> bool {
+    if attempt.get("state").and_then(Value::as_str) != Some("responded") {
+        return false;
+    }
+    if attempt.get("verdict").and_then(Value::as_str) == Some("request_changes") {
+        return true;
+    }
+    attempt
+        .get("findings")
+        .and_then(Value::as_array)
+        .is_some_and(|findings| {
+            findings.iter().any(|f| {
+                matches!(
+                    f.get("severity").and_then(Value::as_str),
+                    Some("blocking" | "major")
+                )
+            })
+        })
+}
+
+fn round_state_from_history(
+    payload: &Value,
+    manifest: &ReviewManifest,
+    current_head: &str,
+) -> Result<RoundState, String> {
+    let rounds = payload
+        .get("rounds")
+        .and_then(Value::as_array)
+        .filter(|r| !r.is_empty())
+        .ok_or("invalid_history")?;
+    let current_head_lower = current_head.to_ascii_lowercase();
+    let last_round = rounds.last().ok_or("invalid_history")?;
+    let opened_rounds = rounds
+        .len()
+        .max(usize::from(manifest.round))
+        .min(usize::from(u8::MAX)) as u8;
+
+    let mut rejections_in_round: u8 = 0;
+    if let Some(reviewers) = last_round.get("reviewers").and_then(Value::as_array) {
+        for rv in reviewers {
+            if let Some(attempts) = rv.get("attempts").and_then(Value::as_array) {
+                for attempt in attempts {
+                    if attempt_counts_as_rejection(attempt) {
+                        rejections_in_round = rejections_in_round.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    if rejections_in_round == 0
+        && last_round.get("changesSeen").and_then(Value::as_bool) == Some(true)
+    {
+        rejections_in_round = 1;
+    }
+
+    let mut state = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some(current_head_lower.clone()),
+        manifest_head_sha: Some(manifest.head_sha.clone()),
+        round: manifest.round,
+        opened_rounds,
+        rejections_in_round,
+        ..RoundState::default()
+    };
+
+    let mut seen_open_ids = BTreeSet::new();
+    for prior in &rounds[..rounds.len().saturating_sub(1)] {
+        let prior_round_num = prior
+            .get("round")
+            .and_then(Value::as_u64)
+            .and_then(|n| u8::try_from(n).ok())
+            .unwrap_or(1);
+        let prior_head = prior
+            .get("head")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase);
+        if let Some(ref h) = prior_head
+            && !h.is_empty()
+            && !state.reviewed_heads.iter().any(|existing| existing == h)
+        {
+            state.reviewed_heads.push(h.clone());
+        }
+        if let Some(paths) = prior.get("paths").and_then(Value::as_array) {
+            for p in paths.iter().filter_map(Value::as_str) {
+                if !p.is_empty() {
+                    state.known_pr_paths.insert(p.to_string());
+                    if prior_round_num == 1 {
+                        state.round1_paths.insert(p.to_string());
+                    }
+                }
+            }
+        }
+        let same_head = prior_head
+            .as_deref()
+            .is_some_and(|h| h == current_head_lower);
+        if !same_head {
+            continue;
+        }
+        if let Some(reviewers) = prior.get("reviewers").and_then(Value::as_array) {
+            for rv in reviewers {
+                if let Some(attempts) = rv.get("attempts").and_then(Value::as_array) {
+                    for attempt in attempts {
+                        if attempt.get("state").and_then(Value::as_str) != Some("responded") {
+                            continue;
+                        }
+                        if let Some(findings) = attempt.get("findings").and_then(Value::as_array) {
+                            for f in findings {
+                                let Some(sev) = f
+                                    .get("severity")
+                                    .and_then(Value::as_str)
+                                    .and_then(parse_history_severity)
+                                else {
+                                    continue;
+                                };
+                                let Some(message) = f.get("message").and_then(Value::as_str) else {
+                                    continue;
+                                };
+                                let path = f
+                                    .get("path")
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string);
+                                let line = f
+                                    .get("line")
+                                    .and_then(Value::as_u64)
+                                    .and_then(|n| u32::try_from(n).ok());
+                                let finding = Finding {
+                                    severity: sev,
+                                    kind: FindingKind::Defect,
+                                    lens: Lens::Bug,
+                                    path: path.clone(),
+                                    line,
+                                    side: Side::New,
+                                    snippet: None,
+                                    class: None,
+                                    message: message.to_string(),
+                                };
+                                if !finding.blocks_unresolved_approval() {
+                                    continue;
+                                }
+                                let fid = compute_finding_id(&finding);
+                                if seen_open_ids.insert(fid.clone()) {
+                                    state.open_findings.push(FindingRecord {
+                                        finding_id: fid,
+                                        path,
+                                        severity: sev,
+                                        kind: FindingKind::Defect,
+                                        lens: Lens::Bug,
+                                        first_round: prior_round_num,
+                                        age: Default::default(),
+                                        corroborated_by: 1,
+                                        state: FindingState::Open,
+                                        outcome: None,
+                                        closed_by: None,
+                                        reason_sha256: None,
+                                        repeats: 0,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(state)
 }
 
 fn validate_managed_execution(
@@ -480,7 +669,7 @@ fn verify_with_managed(
     let m = manifest(root, base, &head, round)?;
     let left_raw = submission(root, left)?;
     let right_raw = submission(root, right)?;
-    if let Some(binding) = managed {
+    let round_state = if let Some(binding) = managed {
         validate_managed_execution(
             binding,
             round,
@@ -490,9 +679,16 @@ fn verify_with_managed(
             &m,
             [&left_raw, &right_raw],
         )?;
-        verify_managed_history_file(binding, root, "managed_history_mismatch")?;
+        let history_payload =
+            read_and_verify_managed_history(binding, root, "managed_history_mismatch")?;
+        round_state_from_history(&history_payload, &m, &head)?
+    } else {
+        RoundState::default()
+    };
+    let pair = review_pair_with_round_state(&m, [&left_raw, &right_raw], &round_state)?;
+    if managed.is_some() && round_state.rejections_in_round > 0 {
+        return Err("review_requires_action".into());
     }
-    let pair = review_pair(&m, [&left_raw, &right_raw])?;
     let suites = regressions(root, &head)?;
     let count = suites.len();
     if count == 0
@@ -804,6 +1000,23 @@ mod tests {
             generation: u64,
             revision: u64,
         ) -> (String, String) {
+            let (path, digest) = self.write_history_payload(
+                name,
+                json!([{
+                    "round": round,
+                    "generation": generation,
+                }]),
+                revision,
+            );
+            (path, digest)
+        }
+
+        fn write_history_payload(
+            &self,
+            name: &str,
+            rounds: Value,
+            revision: u64,
+        ) -> (String, String) {
             let payload = json!({
                 "schema": "af-local-review-history/2",
                 "number": 7,
@@ -811,10 +1024,7 @@ mod tests {
                 "repo": "org/desk",
                 "branch": "main",
                 "revision": revision,
-                "rounds": [{
-                    "round": round,
-                    "generation": generation,
-                }],
+                "rounds": rounds,
             })
             .to_string();
             let env = HistoryEnvelope {
@@ -1350,5 +1560,342 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "history_changed");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn managed_history_enforces_i3_and_i9_through_verify_with_managed() {
+        let h = RepoHarness::new();
+        let m1 = manifest(&h.root, &h.base, &h.head, 1).unwrap();
+        let (a1, da1) = h.write_review("alpha1", "alpha", &m1, "approve");
+        let (b1, db1) = h.write_review("beta1", "beta", &m1, "approve");
+
+        let mut four_rounds = h.managed(&m1, 1, 1, &da1, &db1);
+        let (p, d) = h.write_history_payload(
+            "history-4r.json",
+            json!([
+                {"round": 1, "generation": 1},
+                {"round": 2, "generation": 1},
+                {"round": 3, "generation": 1},
+                {"round": 1, "generation": 1},
+            ]),
+            4,
+        );
+        four_rounds.history_path = Some(p);
+        four_rounds.history_digest = d;
+        let calls = Cell::new(0);
+        assert_eq!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a1, &b1],
+                    round: 1,
+                    managed: Some(&four_rounds),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &calls,
+                },
+                &|| Ok(()),
+            )
+            .unwrap_err(),
+            "round_state_invariant_violation"
+        );
+        assert_eq!(calls.get(), 0);
+
+        let mut infra_retry_only = h.managed(&m1, 2, 1, &da1, &db1);
+        let (p, d) = h.write_history_payload(
+            "history-infra.json",
+            json!([{
+                "round": 1,
+                "generation": 1,
+                "changesSeen": false,
+                "reviewers": [
+                    {
+                        "slot": 0,
+                        "attempts": [
+                            {"state": "failed", "reason": "timeout"},
+                            {"state": "responded", "verdict": "approve", "findings": []}
+                        ]
+                    },
+                    {
+                        "slot": 1,
+                        "attempts": [
+                            {"state": "responded", "verdict": "approve", "findings": []}
+                        ]
+                    }
+                ]
+            }]),
+            4,
+        );
+        infra_retry_only.history_path = Some(p);
+        infra_retry_only.history_digest = d;
+        assert!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a1, &b1],
+                    round: 1,
+                    managed: Some(&infra_retry_only),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &calls,
+                },
+                &|| Ok(()),
+            )
+            .is_ok()
+        );
+        assert!(calls.get() > 0);
+
+        let calls = Cell::new(0);
+        let mut prior_rejected = h.managed(&m1, 2, 1, &da1, &db1);
+        let (p, d) = h.write_history_payload(
+            "history-rej1.json",
+            json!([{
+                "round": 1,
+                "generation": 1,
+                "changesSeen": true,
+                "reviewers": [
+                    {
+                        "slot": 0,
+                        "attempts": [
+                            {"state": "responded", "verdict": "request_changes", "findings": []}
+                        ]
+                    },
+                    {"slot": 1, "attempts": []}
+                ]
+            }]),
+            4,
+        );
+        prior_rejected.history_path = Some(p);
+        prior_rejected.history_digest = d;
+        assert_eq!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a1, &b1],
+                    round: 1,
+                    managed: Some(&prior_rejected),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &calls,
+                },
+                &|| Ok(()),
+            )
+            .unwrap_err(),
+            "review_requires_action"
+        );
+        assert_eq!(calls.get(), 0);
+
+        let mut three_rejections = h.managed(&m1, 2, 2, &da1, &db1);
+        let (p, d) = h.write_history_payload(
+            "history-rej3.json",
+            json!([{
+                "round": 1,
+                "generation": 1,
+                "changesSeen": true,
+                "reviewers": [
+                    {
+                        "slot": 0,
+                        "attempts": [
+                            {"state": "responded", "verdict": "request_changes", "findings": []},
+                            {"state": "responded", "verdict": "request_changes", "findings": []}
+                        ]
+                    },
+                    {
+                        "slot": 1,
+                        "attempts": [
+                            {"state": "responded", "verdict": "request_changes", "findings": []}
+                        ]
+                    }
+                ]
+            }]),
+            4,
+        );
+        three_rejections.history_path = Some(p);
+        three_rejections.history_digest = d;
+        assert_eq!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a1, &b1],
+                    round: 1,
+                    managed: Some(&three_rejections),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &calls,
+                },
+                &|| Ok(()),
+            )
+            .unwrap_err(),
+            "round_state_invariant_violation"
+        );
+        assert_eq!(calls.get(), 0);
+
+        let m2 = manifest(&h.root, &h.base, &h.head, 2).unwrap();
+        let (a2, da2) = h.write_review("alpha2", "alpha", &m2, "approve");
+        let (b2, db2) = h.write_review("beta2", "beta", &m2, "approve");
+        let mut same_head_unresolved = h.managed(&m2, 1, 1, &da2, &db2);
+        let (p, d) = h.write_history_payload(
+            "history-same-head.json",
+            json!([
+                {
+                    "round": 1,
+                    "generation": 1,
+                    "head": h.head.to_ascii_lowercase(),
+                    "paths": ["feature.rs"],
+                    "reviewers": [{
+                        "slot": 0,
+                        "attempts": [{
+                            "state": "responded",
+                            "verdict": "request_changes",
+                            "findings": [{
+                                "severity": "blocking",
+                                "path": "feature.rs",
+                                "line": 1,
+                                "message": "incorrect output"
+                            }]
+                        }]
+                    }]
+                },
+                {"round": 2, "generation": 1}
+            ]),
+            4,
+        );
+        same_head_unresolved.history_path = Some(p);
+        same_head_unresolved.history_digest = d;
+        assert_eq!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a2, &b2],
+                    round: 2,
+                    managed: Some(&same_head_unresolved),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &calls,
+                },
+                &|| Ok(()),
+            )
+            .unwrap_err(),
+            "review_requires_action"
+        );
+        assert_eq!(calls.get(), 0);
+
+        let fid = compute_finding_id(&Finding {
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            path: Some("feature.rs".into()),
+            line: Some(1),
+            side: Side::New,
+            snippet: None,
+            class: None,
+            message: "incorrect output".into(),
+        });
+        let self_close_body = json!({
+            "reviewer": {"provider": "beta", "model": "beta", "session": "beta"},
+            "head_sha": h.head,
+            "manifest_sha256": m2.canonical_sha256(),
+            "round": 2,
+            "verdict": "approve",
+            "coverage": [{"path": "feature.rs", "state": {"status": "reviewed"}}],
+            "responses": [{
+                "finding_id": fid,
+                "accepted": false,
+                "outcome": "reviewer_wrong",
+                "reason_sha256": "deadbeef"
+            }],
+        })
+        .to_string();
+        let b2_sc_path = h.dir.join("beta2_sc");
+        fs::write(&b2_sc_path, &self_close_body).unwrap();
+        let b2_sc = b2_sc_path.to_str().unwrap().to_owned();
+        let db2_sc = sha256_hex(self_close_body.as_bytes());
+        let mut self_close_exec = h.managed(&m2, 1, 1, &da2, &db2_sc);
+        self_close_exec.history_path = same_head_unresolved.history_path.clone();
+        self_close_exec.history_digest = same_head_unresolved.history_digest.clone();
+        assert_eq!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a2, &b2_sc],
+                    round: 2,
+                    managed: Some(&self_close_exec),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &calls,
+                },
+                &|| Ok(()),
+            )
+            .unwrap_err(),
+            "review_requires_action"
+        );
+        assert_eq!(calls.get(), 0);
+
+        let mut new_head_resolved = h.managed(&m2, 1, 1, &da2, &db2);
+        let (p, d) = h.write_history_payload(
+            "history-new-head.json",
+            json!([
+                {
+                    "round": 1,
+                    "generation": 1,
+                    "head": h.base.to_ascii_lowercase(),
+                    "paths": ["feature.rs"],
+                    "reviewers": [{
+                        "slot": 0,
+                        "attempts": [{
+                            "state": "responded",
+                            "verdict": "request_changes",
+                            "findings": [{
+                                "severity": "blocking",
+                                "path": "feature.rs",
+                                "line": 1,
+                                "message": "incorrect output"
+                            }]
+                        }]
+                    }]
+                },
+                {"round": 2, "generation": 1}
+            ]),
+            4,
+        );
+        new_head_resolved.history_path = Some(p);
+        new_head_resolved.history_digest = d;
+        assert!(
+            verify_with_managed(
+                VerifyParams {
+                    root: &h.root,
+                    dir: &h.dir,
+                    args: [&h.base, "desk", "r", &a2, &b2],
+                    round: 2,
+                    managed: Some(&new_head_resolved),
+                    target_dir: Some(h.target_dir.clone()),
+                },
+                &mut Fixture {
+                    mode: "success",
+                    calls: &calls,
+                },
+                &|| Ok(()),
+            )
+            .is_ok()
+        );
+        assert!(calls.get() > 0);
     }
 }

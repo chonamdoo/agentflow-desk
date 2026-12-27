@@ -155,6 +155,17 @@ impl Reviews {
 }
 
 pub fn review_pair(manifest: &ReviewManifest, inputs: [&str; 2]) -> Result<Reviews, &'static str> {
+    review_pair_with_round_state(manifest, inputs, &RoundState::default())
+}
+
+pub fn review_pair_with_round_state(
+    manifest: &ReviewManifest,
+    inputs: [&str; 2],
+    round_state: &RoundState,
+) -> Result<Reviews, &'static str> {
+    if !round_state.check_invariants().is_empty() {
+        return Err("round_state_invariant_violation");
+    }
     let count = manifest.reviewable_paths().len();
     if count == 0 || !(1..=crate::rounds::MAX_REVIEW_ROUNDS).contains(&manifest.round) {
         return Err("expected_full_review");
@@ -171,15 +182,11 @@ pub fn review_pair(manifest: &ReviewManifest, inputs: [&str; 2]) -> Result<Revie
             return Err("stale_manifest");
         }
         let sub = parse_submission_json(raw).map_err(|_| "invalid_review")?;
-        let result = judge(
-            manifest,
-            &sub,
-            &RoundState::default(),
-            &GateGuards::default(),
-        );
+        let result = judge(manifest, &sub, round_state, &GateGuards::default());
         if sub.round != manifest.round
             || sub.reviewer.session.trim().is_empty()
             || sub.escalate.is_some()
+            || !result.author_self_close_blocked.is_empty()
             || result.decision != GateDecision::Accept
             || result.effective_verdict != Verdict::Approve
             || result.coverage.reviewed != count
@@ -304,5 +311,164 @@ mod tests {
         assert!(!target().accepts(&serde_json::to_vec(&value).unwrap()));
         value["regressions"] = json!(0);
         assert!(!target().accepts(&serde_json::to_vec(&value).unwrap()));
+    }
+
+    #[test]
+    fn review_pair_enforces_round_state_invariants_i3_and_i9() {
+        use crate::rounds::{MAX_REJECTIONS_PER_ROUND, RoundStage};
+        use crate::submission::{
+            FindingCloser, FindingKind, FindingOutcome, FindingRecord, FindingState, Lens,
+            Severity, Side, compute_finding_id,
+        };
+
+        let m = manifest();
+        let a = review(&m, "alpha").to_string();
+        let b = review(&m, "beta").to_string();
+
+        let valid_state = RoundState {
+            stage: RoundStage::Reviewing,
+            current_head_sha: Some(m.head_sha.clone()),
+            manifest_head_sha: Some(m.head_sha.clone()),
+            round: 1,
+            opened_rounds: 1,
+            rejections_in_round: 0,
+            ..RoundState::default()
+        };
+        assert!(review_pair_with_round_state(&m, [&a, &b], &valid_state).is_ok());
+
+        let too_many_rejections = RoundState {
+            rejections_in_round: MAX_REJECTIONS_PER_ROUND + 1,
+            ..valid_state.clone()
+        };
+        assert_eq!(
+            review_pair_with_round_state(&m, [&a, &b], &too_many_rejections).unwrap_err(),
+            "round_state_invariant_violation"
+        );
+
+        let too_many_rounds = RoundState {
+            opened_rounds: crate::rounds::MAX_REVIEW_ROUNDS + 1,
+            ..valid_state.clone()
+        };
+        assert_eq!(
+            review_pair_with_round_state(&m, [&a, &b], &too_many_rounds).unwrap_err(),
+            "round_state_invariant_violation"
+        );
+
+        let round_gt_opened = RoundState {
+            round: 2,
+            opened_rounds: 1,
+            ..valid_state.clone()
+        };
+        assert_eq!(
+            review_pair_with_round_state(&m, [&a, &b], &round_gt_opened).unwrap_err(),
+            "round_state_invariant_violation"
+        );
+
+        let fid = compute_finding_id(&Finding {
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            path: Some("src/file.rs".into()),
+            line: Some(1),
+            side: Side::New,
+            snippet: None,
+            class: None,
+            message: "null deref".into(),
+        });
+        let open_blocking = FindingRecord {
+            finding_id: fid.clone(),
+            path: Some("src/file.rs".into()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: Default::default(),
+            corroborated_by: 1,
+            state: FindingState::Open,
+            outcome: None,
+            closed_by: None,
+            reason_sha256: None,
+            repeats: 0,
+        };
+
+        let invalid_closed = FindingRecord {
+            state: FindingState::Closed,
+            outcome: Some(FindingOutcome::ReviewerWrong),
+            closed_by: Some(FindingCloser::Author),
+            ..open_blocking.clone()
+        };
+        let i9_closed_state = RoundState {
+            closed_findings: vec![invalid_closed],
+            ..valid_state.clone()
+        };
+        assert_eq!(
+            review_pair_with_round_state(&m, [&a, &b], &i9_closed_state).unwrap_err(),
+            "round_state_invariant_violation"
+        );
+
+        let i9_open_state = RoundState {
+            open_findings: vec![open_blocking],
+            ..valid_state.clone()
+        };
+        assert_eq!(
+            review_pair_with_round_state(&m, [&a, &b], &i9_open_state).unwrap_err(),
+            "review_requires_action"
+        );
+
+        let mut self_close = review(&m, "beta");
+        self_close["responses"] = json!([{
+            "finding_id": fid,
+            "accepted": false,
+            "outcome": "reviewer_wrong",
+            "reason_sha256": "deadbeef"
+        }]);
+        assert_eq!(
+            review_pair_with_round_state(&m, [&a, &self_close.to_string()], &i9_open_state)
+                .unwrap_err(),
+            "review_requires_action"
+        );
+
+        let mut at_rej_cap = valid_state;
+        at_rej_cap.rejections_in_round = MAX_REJECTIONS_PER_ROUND;
+        at_rej_cap.open_findings = i9_open_state.open_findings.clone();
+        assert_eq!(
+            review_pair_with_round_state(&m, [&a, &b], &at_rej_cap).unwrap_err(),
+            "review_requires_action"
+        );
+
+        let mut reviewer_accepted_a = review(&m, "alpha");
+        reviewer_accepted_a["responses"] = json!([{
+            "finding_id": fid,
+            "accepted": true,
+            "outcome": "intentional",
+            "reason_sha256": "deadbeef"
+        }]);
+        let mut reviewer_accepted_b = review(&m, "beta");
+        reviewer_accepted_b["responses"] = json!([{
+            "finding_id": fid,
+            "accepted": true,
+            "outcome": "intentional",
+            "reason_sha256": "deadbeef"
+        }]);
+        assert_eq!(
+            review_pair_with_round_state(
+                &m,
+                [&a, &reviewer_accepted_b.to_string()],
+                &i9_open_state
+            )
+            .unwrap_err(),
+            "review_requires_action"
+        );
+        assert!(
+            review_pair_with_round_state(
+                &m,
+                [
+                    &reviewer_accepted_a.to_string(),
+                    &reviewer_accepted_b.to_string()
+                ],
+                &i9_open_state
+            )
+            .is_ok()
+        );
     }
 }
