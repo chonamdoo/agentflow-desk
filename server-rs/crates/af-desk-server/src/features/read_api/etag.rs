@@ -10,12 +10,23 @@ use crate::http1::{BoxBody, boxed_response, empty_body};
 struct ReadEtag {
     weak: bool,
     volatile: Vec<String>,
+    precomputed_opaque: Option<String>,
 }
 
 pub(crate) fn mark<B>(response: &mut Response<B>, weak: bool, volatile: Vec<String>) {
-    response
-        .extensions_mut()
-        .insert(ReadEtag { weak, volatile });
+    response.extensions_mut().insert(ReadEtag {
+        weak,
+        volatile,
+        precomputed_opaque: None,
+    });
+}
+
+pub(crate) fn mark_precomputed<B>(response: &mut Response<B>, weak: bool, opaque: String) {
+    response.extensions_mut().insert(ReadEtag {
+        weak,
+        volatile: Vec::new(),
+        precomputed_opaque: Some(opaque),
+    });
 }
 
 pub(crate) fn presented(headers: &HeaderMap) -> Vec<HeaderValue> {
@@ -41,7 +52,10 @@ pub(crate) async fn revalidate(
         .await
         .map_err(std::io::Error::other)?
         .to_bytes();
-    let opaque = opaque_tag(&bytes, &marked.volatile);
+    let opaque = match marked.precomputed_opaque {
+        Some(tag) => tag,
+        None => opaque_tag(&bytes, &marked.volatile),
+    };
     let weak = if marked.weak { "W/" } else { "" };
     let tag =
         HeaderValue::from_str(&format!("{weak}\"{opaque}\"")).map_err(std::io::Error::other)?;
@@ -68,7 +82,7 @@ fn has_no_store(headers: &HeaderMap) -> bool {
         .any(|tok| tok.trim().eq_ignore_ascii_case("no-store"))
 }
 
-fn ensure_cache_headers(headers: &mut HeaderMap) {
+pub(crate) fn ensure_cache_headers(headers: &mut HeaderMap) {
     if !headers.contains_key(CACHE_CONTROL) {
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
@@ -109,7 +123,7 @@ fn ensure_cache_headers(headers: &mut HeaderMap) {
     }
 }
 
-fn opaque_tag(body: &[u8], volatile: &[String]) -> String {
+pub(crate) fn opaque_tag(body: &[u8], volatile: &[String]) -> String {
     let mut skipped: Vec<std::ops::Range<usize>> = volatile
         .iter()
         .filter(|part| !part.is_empty())
@@ -136,7 +150,7 @@ fn opaque_tag(body: &[u8], volatile: &[String]) -> String {
     format!("{:x}", hash.finalize())
 }
 
-fn if_none_match_hits(presented: &[HeaderValue], current: &[u8]) -> bool {
+pub(crate) fn if_none_match_hits(presented: &[HeaderValue], current: &[u8]) -> bool {
     if let [only] = presented
         && only.as_bytes().trim_ascii() == b"*"
     {

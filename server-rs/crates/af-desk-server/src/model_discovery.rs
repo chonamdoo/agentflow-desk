@@ -216,6 +216,7 @@ pub struct ModelDiscoveryCache {
     home_override: Option<PathBuf>,
     path_override: Option<String>,
     live_discovery_disabled: AtomicBool,
+    revision: std::sync::atomic::AtomicU64,
     on_updated: Mutex<Option<ProvidersUpdatedNotifier>>,
 }
 
@@ -254,6 +255,7 @@ impl ModelDiscoveryCache {
             home_override,
             path_override,
             live_discovery_disabled: AtomicBool::new(live_discovery_disabled),
+            revision: std::sync::atomic::AtomicU64::new(1),
             on_updated: Mutex::new(None),
         }
     }
@@ -337,9 +339,59 @@ impl ModelDiscoveryCache {
             .is_some_and(|last| now_instant.saturating_duration_since(last) < FAILED_RETRY_COOLDOWN)
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub fn cli_fingerprint_digest(&self, data_dir: &Path, accounts: &[Value]) -> String {
+        use sha2::{Digest, Sha256};
+
+        let disabled = read_disabled_providers(data_dir);
+        let (home_dir, env_path) = self.effective_env(data_dir);
+        let mut hasher = Sha256::new();
+        for provider in SupportedProvider::ALL {
+            let id = provider.id();
+            hasher.update(id.as_bytes());
+            hasher.update([0]);
+            let is_disabled = is_provider_disabled(id, &disabled);
+            hasher.update([u8::from(is_disabled)]);
+            if is_disabled {
+                hasher.update([0xff]);
+                continue;
+            }
+            let Some(bin_path) =
+                resolve_discovery_binary(provider, Some(&home_dir), env_path.as_deref())
+            else {
+                hasher.update([0, 0xff]);
+                continue;
+            };
+            let agy_env = resolve_agy_env_if_needed(provider, data_dir, &home_dir, accounts);
+            let active_agy_home = agy_env.map(|(home, _)| home);
+            match compute_fingerprint(&bin_path, active_agy_home) {
+                Some(fp) => {
+                    hasher.update([1]);
+                    hasher.update(fp.binary_path.as_bytes());
+                    hasher.update([0]);
+                    hasher.update(fp.file_size_bytes.to_le_bytes());
+                    hasher.update(fp.mtime_unix_secs.to_le_bytes());
+                    if let Some(home) = fp.active_agy_home.as_deref() {
+                        hasher.update([1]);
+                        hasher.update(home.as_bytes());
+                    } else {
+                        hasher.update([0]);
+                    }
+                }
+                None => hasher.update([2]),
+            }
+            hasher.update([0xff]);
+        }
+        format!("{:x}", hasher.finalize())
+    }
+
     fn upsert_and_persist(&self, data_dir: &Path, entry: CachedProviderModels) {
         let snapshot = if let Ok(mut guard) = self.entries.lock() {
             guard.insert(entry.provider.clone(), entry);
+            self.revision.fetch_add(1, Ordering::Release);
             guard.clone()
         } else {
             return;
@@ -883,6 +935,7 @@ impl ModelDiscoveryCache {
             .await;
             if let Ok(mut entries) = self.account_models.lock() {
                 entries.insert(account_id.to_owned(), entry.clone());
+                self.revision.fetch_add(1, Ordering::Release);
             }
             entry
         };

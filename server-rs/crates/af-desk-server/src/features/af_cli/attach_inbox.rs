@@ -682,6 +682,81 @@ impl AfAttachReadView for AfAttachRead {
             &self.pr_notices,
         )
     }
+
+    fn snapshot_state_digest(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        let attach = attach_contract_json(self.supervisor.as_deref());
+        if let Ok(encoded) = serde_json::to_vec(&attach) {
+            hasher.update((encoded.len() as u64).to_le_bytes());
+            hasher.update(&encoded);
+        } else {
+            return None;
+        }
+        if let Some(supervisor) = self.supervisor.as_deref() {
+            hasher.update([u8::from(supervisor.is_class_b_off())]);
+            let blocked = supervisor.attach_report().blocked;
+            hasher.update((blocked.len() as u64).to_le_bytes());
+            for card in &blocked {
+                if card.inbox_kind().is_some()
+                    && (card.since_ms.is_none() || card.updated_ms.is_none())
+                {
+                    return None;
+                }
+                hasher.update(card.project.as_bytes());
+                hasher.update([0]);
+                hasher.update(card.card.as_bytes());
+                hasher.update([0]);
+                hasher.update(card.run.as_bytes());
+                hasher.update([0]);
+                hasher.update(card.code.as_bytes());
+                hasher.update([0]);
+                hasher.update(card.until_ms.unwrap_or(0).to_le_bytes());
+                hasher.update(card.count.unwrap_or(0).to_le_bytes());
+                hasher.update(card.since_ms.unwrap_or(0).to_le_bytes());
+                hasher.update(card.updated_ms.unwrap_or(0).to_le_bytes());
+                hasher.update(card.exit_code.unwrap_or(0).to_le_bytes());
+                let cause = format!("{:?}", card.needs_interactive_cause);
+                hasher.update((cause.len() as u64).to_le_bytes());
+                hasher.update(cause.as_bytes());
+                if let Some(req_id) = card.request_id.as_deref() {
+                    hasher.update([1]);
+                    hasher.update((req_id.len() as u64).to_le_bytes());
+                    hasher.update(req_id.as_bytes());
+                } else {
+                    hasher.update([0]);
+                }
+                let stalled = format!("{:?}", card.stalled_fingerprint);
+                hasher.update((stalled.len() as u64).to_le_bytes());
+                hasher.update(stalled.as_bytes());
+                if let Some(tail) = card.stderr_tail.as_deref() {
+                    hasher.update([1]);
+                    hasher.update(tail.as_bytes());
+                } else {
+                    hasher.update([0]);
+                }
+                hasher.update([0xff]);
+            }
+            let conflicts = supervisor.conflicts().items();
+            if let Ok(encoded) = serde_json::to_vec(&conflicts) {
+                hasher.update((encoded.len() as u64).to_le_bytes());
+                hasher.update(&encoded);
+            } else {
+                return None;
+            }
+        } else {
+            hasher.update([2u8]);
+        }
+        let notices = self.pr_notices.borrow();
+        if let Ok(encoded) = serde_json::to_vec(&*notices) {
+            hasher.update((encoded.len() as u64).to_le_bytes());
+            hasher.update(&encoded);
+        } else {
+            return None;
+        }
+        Some(format!("{:x}", hasher.finalize()))
+    }
 }
 
 const DB_NOTIFY_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(150);

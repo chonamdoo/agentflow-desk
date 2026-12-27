@@ -25,6 +25,9 @@ pub trait AfAttachReadView: Send + Sync {
     fn attach_state(&self) -> serde_json::Value;
     fn computed_inbox(&self, project_id: Option<&str>) -> Vec<InboxItemRecord>;
     fn versioned_inbox(&self) -> (Vec<InboxItemRecord>, serde_json::Value);
+    fn snapshot_state_digest(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

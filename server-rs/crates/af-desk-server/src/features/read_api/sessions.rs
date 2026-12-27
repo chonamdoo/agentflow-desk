@@ -297,12 +297,13 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         count_earlier: count,
                     }),
                 )?;
-                if !crate::session_todos::session_allows_todo_reads(
+                let allows_todo_reads = crate::session_todos::session_allows_todo_reads(
                     db,
                     &data_dir,
                     &actor,
                     &snapshot.session,
-                ) {
+                );
+                if !allows_todo_reads {
                     snapshot.active_todo_plan = None;
                     snapshot.items.retain(|rec| {
                         rec.item.get("kind").and_then(Value::as_str) != Some("todo_list")

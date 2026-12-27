@@ -91,6 +91,9 @@ pub async fn run_storage_maintenance_tick(
     .await
     {
         report.pruned_events = pruned.deleted_rows;
+        if pruned.deleted_rows > 0 {
+            realtime.invalidate_event_window();
+        }
     }
 
     if disk_guard.ensure_free_space(data_dir, 0).is_err() {

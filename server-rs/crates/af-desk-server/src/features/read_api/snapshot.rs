@@ -1,5 +1,10 @@
+use std::future::Future;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
 use af_desk_db::{
-    ProjectionReader,
+    DeskDb, ProjectionReader,
     settings::{
         disabled_providers_from_settings, read_ui_locale, try_read_settings_json_with_reply_style,
     },
@@ -7,17 +12,174 @@ use af_desk_db::{
 use bytes::Bytes;
 use chrono::Utc;
 use http::StatusCode;
-use http::header::{CONTENT_LANGUAGE, HeaderValue};
+use http::header::{CONTENT_LANGUAGE, ETAG, HeaderValue};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::capability::snapshot_capabilities;
+use crate::event_hub::{CachedSnapshotEtag, SnapshotEtagCache};
 use crate::providers::all_provider_dtos;
 use crate::routes_batch1::{
     AF_INBOX_ID_PREFIX, AfAttachReadView, Batch1Context, db_error_response, run_db,
 };
 use crate::routes_wave0::json_response_opts;
+
+#[derive(Clone)]
+pub(crate) struct SnapshotRevalidateCtx {
+    pub presented: Vec<HeaderValue>,
+    pub cache: Arc<SnapshotEtagCache>,
+    pub snapshot_revision: u64,
+    pub allow_fast_304: bool,
+}
+
+tokio::task_local! {
+    static SNAPSHOT_REVALIDATE_CTX: SnapshotRevalidateCtx;
+}
+
+pub(crate) async fn with_revalidate_ctx<F>(ctx: SnapshotRevalidateCtx, fut: F) -> F::Output
+where
+    F: Future,
+{
+    SNAPSHOT_REVALIDATE_CTX.scope(ctx, fut).await
+}
+
+fn current_revalidate_ctx() -> Option<SnapshotRevalidateCtx> {
+    SNAPSHOT_REVALIDATE_CTX.try_with(Clone::clone).ok()
+}
+
+fn file_fingerprint(path: &Path) -> (u64, u64, u32) {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let (secs, nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos()))
+                .unwrap_or((0, 0));
+            (meta.len(), secs, nanos)
+        }
+        Err(_) => (0, 0, 0),
+    }
+}
+
+struct SnapshotRevInputs {
+    db: Arc<DeskDb>,
+    data_dir: std::path::PathBuf,
+    scope: crate::approved_recall::RecallProjectScope,
+    host_mode: af_protocol::host_mode::HostMode,
+    grant: af_policy::ElevationGrant,
+    version: String,
+    capabilities_json: String,
+    reply_style_available: bool,
+    machine_state_root: Option<String>,
+    snapshot_revision: u64,
+    discovery_revision: u64,
+    af_attach_digest: Option<String>,
+}
+
+const SNAPSHOT_ETAG_CACHE_TTL_MS: u64 = 60_000;
+
+fn compute_snapshot_rev_key(inputs: &SnapshotRevInputs) -> Option<[u8; 32]> {
+    let (total_changes, data_version) = inputs
+        .db
+        .with_conn(|conn| {
+            let total = conn.total_changes();
+            let dv: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+            Ok((total, dv))
+        })
+        .ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(total_changes.to_le_bytes());
+    hasher.update(data_version.to_le_bytes());
+    hasher.update(inputs.snapshot_revision.to_le_bytes());
+    hasher.update(inputs.discovery_revision.to_le_bytes());
+    let settings_fp = file_fingerprint(&inputs.data_dir.join("settings.json"));
+    hasher.update(settings_fp.0.to_le_bytes());
+    hasher.update(settings_fp.1.to_le_bytes());
+    hasher.update(settings_fp.2.to_le_bytes());
+    let proj_fp = file_fingerprint(&inputs.data_dir.join("projection.db"));
+    hasher.update(proj_fp.0.to_le_bytes());
+    hasher.update(proj_fp.1.to_le_bytes());
+    hasher.update(proj_fp.2.to_le_bytes());
+    let proj_wal_fp = file_fingerprint(&inputs.data_dir.join("projection.db-wal"));
+    hasher.update(proj_wal_fp.0.to_le_bytes());
+    hasher.update(proj_wal_fp.1.to_le_bytes());
+    hasher.update(proj_wal_fp.2.to_le_bytes());
+    if let Some(db_path) = inputs.db.db_path() {
+        let db_fp = file_fingerprint(db_path);
+        hasher.update(db_fp.0.to_le_bytes());
+        hasher.update(db_fp.1.to_le_bytes());
+        hasher.update(db_fp.2.to_le_bytes());
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_fp = file_fingerprint(Path::new(&wal_os));
+        hasher.update(wal_fp.0.to_le_bytes());
+        hasher.update(wal_fp.1.to_le_bytes());
+        hasher.update(wal_fp.2.to_le_bytes());
+    }
+    hasher.update([u8::from(inputs.reply_style_available)]);
+    hasher.update(inputs.host_mode.as_str().as_bytes());
+    hasher.update([0]);
+    let grant_dbg = format!("{:?}", inputs.grant);
+    hasher.update(grant_dbg.as_bytes());
+    hasher.update([0]);
+    hasher.update(inputs.version.as_bytes());
+    hasher.update([0]);
+    hasher.update(inputs.capabilities_json.as_bytes());
+    hasher.update([0]);
+    if let Some(root) = inputs.machine_state_root.as_deref() {
+        hasher.update([1]);
+        hasher.update(root.as_bytes());
+    } else {
+        hasher.update([0]);
+    }
+    hasher.update([0]);
+    let scope_dbg = format!("{:?}", inputs.scope);
+    hasher.update(scope_dbg.as_bytes());
+    hasher.update([0]);
+    if let Some(digest) = inputs.af_attach_digest.as_deref() {
+        hasher.update([1]);
+        hasher.update(digest.as_bytes());
+    } else {
+        hasher.update([0]);
+    }
+    Some(hasher.finalize().into())
+}
+
+fn snapshot_volatile_parts(payload: &Value) -> Vec<String> {
+    let mut volatile = Vec::new();
+    if let Some(at) = payload.get("generatedAt").and_then(Value::as_str)
+        && let Ok(encoded) = serde_json::to_string(at)
+    {
+        volatile.push(format!("\"generatedAt\":{encoded}"));
+    }
+    if let Some(version) = payload.get("afInboxVersion").and_then(Value::as_object)
+        && let Some(rev) = version.get("revision").and_then(Value::as_u64)
+    {
+        let suffix = if version.len() > 1 { "," } else { "}" };
+        volatile.push(format!("\"afInboxVersion\":{{\"revision\":{rev}{suffix}"));
+    }
+    volatile
+}
+
+fn snapshot_cache_expiry_ms(
+    automations_enabled: bool,
+    af_state_present: bool,
+    has_af_attach: bool,
+    now_ms: u64,
+) -> Option<u64> {
+    if automations_enabled || (af_state_present && has_af_attach) {
+        None
+    } else {
+        Some(now_ms.saturating_add(SNAPSHOT_ETAG_CACHE_TTL_MS))
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    Utc::now().timestamp_millis().max(0) as u64
+}
 
 pub(crate) fn insert_attach_state(af: &mut Value, view: Option<&dyn AfAttachReadView>) {
     if let Some(view) = view
@@ -36,10 +198,92 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let host_mode = ctx.host_mode;
             let grant = ctx.grant;
             let discovery = ctx.model_discovery.cloned();
+            let discovery_revision = discovery.as_deref().map_or(0, |cache| cache.revision());
             let capabilities = snapshot_capabilities(&ctx.capability_probe);
+            let capabilities_json = serde_json::to_string(&capabilities).unwrap_or_default();
             let reply_style_available = ctx.capability_probe.personal_reply_style_state()
                 == crate::capability::State::Available;
             let af_view = ctx.af_attach.clone();
+            let af_attach_digest = af_view.as_deref().map(|view| view.snapshot_state_digest());
+            let can_use_rev_cache = !matches!(af_attach_digest, Some(None));
+            let af_attach_digest_str = af_attach_digest.flatten();
+            let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let reval_ctx = current_revalidate_ctx();
+            let rev_key = if can_use_rev_cache && let Some(rc) = reval_ctx.as_ref() {
+                let rev_inputs = SnapshotRevInputs {
+                    db: Arc::clone(ctx.db),
+                    data_dir: data_dir.clone(),
+                    scope: scope.clone(),
+                    host_mode,
+                    grant,
+                    version: version.clone(),
+                    capabilities_json: capabilities_json.clone(),
+                    reply_style_available,
+                    machine_state_root: machine_state_root.clone(),
+                    snapshot_revision: rc.snapshot_revision,
+                    discovery_revision,
+                    af_attach_digest: af_attach_digest_str.clone(),
+                };
+                tokio::task::spawn_blocking(move || compute_snapshot_rev_key(&rev_inputs))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            if let (Some(key), Some(rc)) = (rev_key.as_ref(), reval_ctx.as_ref())
+                && rc.allow_fast_304
+                && !rc.presented.is_empty()
+                && let Some(cached) = rc.cache.lookup(key, now_epoch_ms())
+                && super::etag::if_none_match_hits(&rc.presented, cached.etag_opaque.as_bytes())
+                && let Ok(tag) = HeaderValue::from_str(&format!("W/\"{}\"", cached.etag_opaque))
+            {
+                let cli_matches = match discovery.as_ref() {
+                    Some(cache) => {
+                        let cache_bg = Arc::clone(cache);
+                        let data_dir_bg = data_dir.clone();
+                        let accounts_bg = cached.provider_accounts.clone();
+                        let expected_fp = cached.cli_fp_digest.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let current_fp =
+                                cache_bg.cli_fingerprint_digest(&data_dir_bg, &accounts_bg);
+                            if current_fp == expected_fp {
+                                if !cache_bg.is_live_discovery_disabled() {
+                                    cache_bg.trigger_background_refresh_if_needed(
+                                        &data_dir_bg,
+                                        &accounts_bg,
+                                    );
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .await
+                        .unwrap_or(false)
+                    }
+                    None => cached.cli_fp_digest.is_empty(),
+                };
+                if cli_matches {
+                    let mut resp = Response::new(Full::new(Bytes::new()));
+                    *resp.status_mut() = StatusCode::NOT_MODIFIED;
+                    resp.headers_mut().insert(ETAG, tag);
+                    resp.headers_mut()
+                        .insert(CONTENT_LANGUAGE, HeaderValue::from_static(cached.locale));
+                    super::etag::ensure_cache_headers(resp.headers_mut());
+                    super::http_compress::ensure_vary_accept_encoding(resp.headers_mut());
+                    let resp = if ctx.skip_csp {
+                        crate::auth::enforce_cors_credentials_guard(resp)
+                    } else {
+                        crate::auth::with_csp_header(resp, ctx.csp_host)
+                    };
+                    return Some(resp);
+                }
+            }
+            let has_af_attach = af_view.is_some();
             let res = run_db(ctx.db, move |db| {
                 let seq = db.head_seq()?;
                 let mut settings =
@@ -91,17 +335,18 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     (Vec::new(), json!([]))
                 };
                 let (orchestrator, mut pms) = db.role_session_refs()?;
-                let providers = match discovery {
+                let (providers, cli_fp_digest) = match discovery {
                     Some(cache) => {
+                        let fp_digest = cache.cli_fingerprint_digest(&data_dir, &accounts);
                         let items = cache.snapshot_providers(&data_dir, &accounts);
                         if !cache.is_live_discovery_disabled()
                             && tokio::runtime::Handle::try_current().is_ok()
                         {
                             cache.trigger_background_refresh_if_needed(&data_dir, &accounts);
                         }
-                        items
+                        (items, fp_digest)
                     }
-                    None => Vec::new(),
+                    None => (Vec::new(), String::new()),
                 };
                 let mut runners = db.list_runners()?;
                 let home_runner = runners.iter().find(|r| r.is_home);
@@ -124,10 +369,6 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     }),
                 };
                 let projection = ProjectionReader::for_data_dir(&data_dir);
-                let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
                 let af_state = if projection.registered_projects()?.is_some() {
                     let mut af = projection.build_af_state_json(machine_state_root.as_deref());
                     insert_attach_state(&mut af, af_view.as_deref());
@@ -161,6 +402,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     registry.public_rows(rows);
                 }
                 let mut af_state = af_state;
+                let af_state_present = af_state.is_some();
                 if scope.is_restricted() {
                     let mut filtered_projects = std::mem::take(&mut registry.projects);
                     filtered_projects.retain(|project| scope.allows(Some(&project.id), &registry));
@@ -227,28 +469,67 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         obj.insert("afInboxVersion".to_string(), version);
                     }
                 }
-                Ok((body, locale))
+                Ok((
+                    body,
+                    locale,
+                    automations_enabled,
+                    af_state_present,
+                    cli_fp_digest,
+                    accounts,
+                ))
             })
             .await;
             Some(match res {
-                Ok((payload, locale)) => {
-                    let mut resp =
-                        json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp);
-                    resp.headers_mut()
-                        .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
-                    let mut volatile = Vec::new();
-                    if let Some(at) = payload.get("generatedAt").and_then(Value::as_str)
-                        && let Ok(encoded) = serde_json::to_string(at)
+                Ok((
+                    payload,
+                    locale,
+                    automations_enabled,
+                    af_state_present,
+                    cli_fp_digest,
+                    accounts,
+                )) => {
+                    let encoded = serde_json::to_vec(&payload).unwrap_or_else(|_| {
+                        b"{\"error\":{\"code\":\"internal\",\"message\":\"Serialization error\"}}"
+                            .to_vec()
+                    });
+                    let volatile = snapshot_volatile_parts(&payload);
+                    let opaque = super::etag::opaque_tag(&encoded, &volatile);
+                    let expires_at_ms = snapshot_cache_expiry_ms(
+                        automations_enabled,
+                        af_state_present,
+                        has_af_attach,
+                        now_epoch_ms(),
+                    );
+                    let allow_fast_304 = reval_ctx.as_ref().is_some_and(|rc| rc.allow_fast_304);
+                    if let (Some(key), Some(rc), Some(exp)) =
+                        (rev_key, reval_ctx.as_ref(), expires_at_ms)
+                        && allow_fast_304
                     {
-                        volatile.push(format!("\"generatedAt\":{encoded}"));
+                        rc.cache.insert(CachedSnapshotEtag {
+                            rev_key: key,
+                            etag_opaque: opaque.clone(),
+                            locale,
+                            expires_at_ms: Some(exp),
+                            cli_fp_digest,
+                            provider_accounts: accounts,
+                        });
                     }
-                    if let Some(version) = payload.get("afInboxVersion").and_then(Value::as_object)
-                        && let Some(rev) = version.get("revision").and_then(Value::as_u64)
-                    {
-                        let suffix = if version.len() > 1 { "," } else { "}" };
-                        volatile.push(format!("\"afInboxVersion\":{{\"revision\":{rev}{suffix}"));
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .header(CONTENT_LANGUAGE, HeaderValue::from_static(locale))
+                        .body(Full::new(Bytes::from(encoded)))
+                        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
+                    let mut resp = if ctx.skip_csp {
+                        crate::auth::enforce_cors_credentials_guard(resp)
+                    } else {
+                        crate::auth::with_csp_header(resp, ctx.csp_host)
+                    };
+                    if allow_fast_304 {
+                        super::etag::mark_precomputed(&mut resp, true, opaque);
+                    } else {
+                        super::etag::mark(&mut resp, true, volatile);
                     }
-                    super::etag::mark(&mut resp, true, volatile);
                     resp
                 }
                 Err(err) => db_error_response(err, ctx),
@@ -277,15 +558,17 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         "/af/state" => {
             let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
-            let projection = ProjectionReader::for_data_dir(ctx.data_dir);
+            let data_dir = ctx.data_dir.to_path_buf();
+            let af_view = ctx.af_attach.clone();
             let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let mut payload = projection.build_af_state_json(machine_state_root.as_deref());
-            insert_attach_state(&mut payload, ctx.af_attach.as_deref());
             if scope.is_restricted() {
                 let res = run_db(ctx.db, move |db| {
+                    let projection = ProjectionReader::for_data_dir(&data_dir);
+                    let mut payload = projection.build_af_state_json(machine_state_root.as_deref());
+                    insert_attach_state(&mut payload, af_view.as_deref());
                     let aliases = super::registry::Registry::aliases(db)?;
                     crate::mobile_project_scope::filter_af_state_value(
                         &aliases,
@@ -302,12 +585,20 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     Err(err) => db_error_response(err, ctx),
                 });
             }
-            Some(json_response_opts(
-                StatusCode::OK,
-                &payload,
-                ctx.csp_host,
-                ctx.skip_csp,
-            ))
+            let payload = tokio::task::spawn_blocking(move || {
+                let projection = ProjectionReader::for_data_dir(&data_dir);
+                let mut payload = projection.build_af_state_json(machine_state_root.as_deref());
+                insert_attach_state(&mut payload, af_view.as_deref());
+                payload
+            })
+            .await
+            .map_err(|err| af_desk_db::DbError::Io(std::io::Error::other(err.to_string())));
+            Some(match payload {
+                Ok(payload) => {
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, ctx),
+            })
         }
         "/settings" => {
             let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);

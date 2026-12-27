@@ -1,5 +1,6 @@
 pub mod decision_metrics;
 pub(crate) mod etag;
+pub(crate) mod http_compress;
 pub mod inbox_search;
 pub mod projects;
 pub(crate) use af_desk_routes::features::read_api::registry;
