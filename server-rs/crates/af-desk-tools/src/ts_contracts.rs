@@ -471,10 +471,9 @@ fn parse_owned_barrel_files(index_content: &str) -> Option<BTreeSet<String>> {
         }
         let (is_type_export, rest) = if let Some(r) = trimmed.strip_prefix("export type { ") {
             (true, r)
-        } else if let Some(r) = trimmed.strip_prefix("export { ") {
-            (false, r)
         } else {
-            return None;
+            let r = trimmed.strip_prefix("export { ")?;
+            (false, r)
         };
         let (idents, from_part) = rest.split_once(" } from \"./")?;
         if idents.is_empty() || !idents.split(", ").all(is_valid_ts_ident) {

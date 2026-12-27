@@ -1686,16 +1686,12 @@ fn is_comparison_operand(expr: &str, start: usize, end: usize) -> bool {
         return true;
     }
     let after = expr[end..].trim_start();
-    if after.starts_with("==")
+    after.starts_with("==")
         || after.starts_with("!=")
         || after.starts_with("<=")
         || after.starts_with(">=")
         || after.starts_with('<')
         || after.starts_with('>')
-    {
-        return true;
-    }
-    false
 }
 
 fn is_tuple_or_member_index(expr: &str, start: usize) -> bool {

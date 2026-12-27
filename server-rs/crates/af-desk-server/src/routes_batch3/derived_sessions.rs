@@ -1198,7 +1198,7 @@ async fn run_handoff_or_review(
             },
         )
         .await
-        .map_err(|r| RouteErr::Raw(Box::new(r)))?
+        .map_err(RouteErr::Raw)?
         .map_err(|(s, c, m)| RouteErr::json(s, c, m))?;
 
     let wt_str = created_wt.to_string_lossy().into_owned();
@@ -2375,7 +2375,7 @@ async fn run_restore(
             Ok(result)
         })
         .await
-        .map_err(|r| RouteErr::Raw(Box::new(r)))?
+        .map_err(RouteErr::Raw)?
         .map_err(|e| RouteErr::db(e, ctx))?
         .map_err(|(s, c, m)| RouteErr::json(s, c, m))?;
 

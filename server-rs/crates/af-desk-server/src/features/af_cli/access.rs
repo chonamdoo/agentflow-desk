@@ -200,7 +200,7 @@ async fn check_phone(
         };
     };
     require_allowed(&scope, project.trim(), ctx).await?;
-    let (id, root) = resolve_project_root(project, ctx).await.map_err(Box::new)?;
+    let (id, root) = resolve_project_root(project, ctx).await?;
     require_allowed(&scope, &id, ctx).await?;
     let runs_in_root = || {
         resolve_af_project_cwd(ctx.data_dir, project)

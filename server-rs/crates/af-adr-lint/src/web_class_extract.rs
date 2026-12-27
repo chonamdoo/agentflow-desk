@@ -153,8 +153,7 @@ impl<'a> Extractor<'a> {
         consumer_line: usize,
         binding_name: Option<&str>,
     ) {
-        let mut line_no = lit.start_line;
-        for raw_line in lit.value.split('\n') {
+        for (line_no, raw_line) in (lit.start_line..).zip(lit.value.split('\n')) {
             if !raw_line.trim().is_empty()
                 && self
                     .seen
@@ -167,7 +166,6 @@ impl<'a> Extractor<'a> {
                     binding_name: binding_name.map(ToString::to_string),
                 });
             }
-            line_no += 1;
         }
     }
 
@@ -1571,10 +1569,13 @@ fn find_ts_expr_boundary(
             }
             b';' if paren == 0 && bracket == 0 && brace == 0 => return i,
             b',' if stop_at_comma && paren == 0 && bracket == 0 && brace == 0 => return i,
-            b'\n' if paren == 0 && bracket == 0 && brace == 0 => {
-                if is_asi_statement_boundary(only_bytes, start, i) {
-                    return i;
-                }
+            b'\n'
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && is_asi_statement_boundary(only_bytes, start, i) =>
+            {
+                return i;
             }
             _ => {}
         }
@@ -1828,13 +1829,16 @@ fn split_top_level_two_char_op(
             b']' => bracket = bracket.saturating_sub(1),
             b'{' => brace += 1,
             b'}' => brace = brace.saturating_sub(1),
-            _ if paren == 0 && bracket == 0 && brace == 0 && i + 1 < end => {
-                if ops.iter().any(|op| &bytes[i..i + 2] == *op) {
-                    out.push((seg_start, i));
-                    i += 2;
-                    seg_start = i;
-                    continue;
-                }
+            _ if paren == 0
+                && bracket == 0
+                && brace == 0
+                && i + 1 < end
+                && ops.iter().any(|op| &bytes[i..i + 2] == *op) =>
+            {
+                out.push((seg_start, i));
+                i += 2;
+                seg_start = i;
+                continue;
             }
             _ => {}
         }

@@ -1792,7 +1792,7 @@ fn parse_unsafe_attrs_z(
     if !tokens.len().is_multiple_of(3) {
         return Err("Unexpected git check-attr output".to_string());
     }
-    for chunk in tokens.chunks_exact(3) {
+    for chunk in tokens.as_chunks::<3>().0 {
         if chunk[0].is_empty() || chunk[1].is_empty() {
             return Err("Unexpected git check-attr output".to_string());
         }
@@ -2991,7 +2991,7 @@ async fn resolve_compare_target(
     session: &af_desk_db::models::SessionRecord,
     workdir: &Path,
     body: &Value,
-) -> Result<(String, Value), Response<Full<Bytes>>> {
+) -> Result<(String, Value), Box<Response<Full<Bytes>>>> {
     let Some(other_id) = body
         .get("sessionId")
         .and_then(Value::as_str)
@@ -2999,11 +2999,11 @@ async fn resolve_compare_target(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
     else {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "비교할 대화를 지정해 주세요.",
-        ));
+        )));
     };
     let scope = crate::routes_batch3::request_read_scope(ctx);
     let is_restricted = scope.is_restricted();
@@ -3025,34 +3025,34 @@ async fn resolve_compare_target(
     let (other, checkpoints) = match lookup {
         Ok(Some(found)) => found,
         Ok(None) => {
-            return Err(ctx.err(
+            return Err(Box::new(ctx.err(
                 StatusCode::NOT_FOUND,
                 "session_not_found",
                 &format!("No such session {other_id}"),
-            ));
+            )));
         }
-        Err(err) => return Err(db_error_response(err, &ctx.as_batch1())),
+        Err(err) => return Err(Box::new(db_error_response(err, &ctx.as_batch1()))),
     };
     if session.project_id.is_none() || other.project_id != session.project_id {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::CONFLICT,
             "different_project",
             "같은 프로젝트의 대화와만 비교할 수 있습니다.",
-        ));
+        )));
     }
     if other.runner_id != session.runner_id {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::CONFLICT,
             "different_runner",
             "같은 실행기의 대화와만 비교할 수 있습니다.",
-        ));
+        )));
     }
     let Some(latest_cp) = checkpoints.last() else {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::CONFLICT,
             "no_checkpoints",
             "비교할 대화에 저장된 체크포인트가 없습니다.",
-        ));
+        )));
     };
     let stored_commit = latest_cp.commit.trim();
     let ref_sha = if is_safe_git_ref(&latest_cp.ref_name) {
@@ -3062,39 +3062,39 @@ async fn resolve_compare_target(
     };
     let commit_sha = if !stored_commit.is_empty() {
         if !is_safe_git_ref(stored_commit) {
-            return Err(ctx.err(
+            return Err(Box::new(ctx.err(
                 StatusCode::NOT_FOUND,
                 "checkpoint_not_found",
                 "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
-            ));
+            )));
         }
         let Some(stored_sha) =
             crate::isolated_git::git_resolve_commit(workdir, stored_commit).await
         else {
-            return Err(ctx.err(
+            return Err(Box::new(ctx.err(
                 StatusCode::NOT_FOUND,
                 "checkpoint_not_found",
                 "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
-            ));
+            )));
         };
         if let Some(resolved_ref_sha) = ref_sha
             && resolved_ref_sha != stored_sha
         {
-            return Err(ctx.err(
+            return Err(Box::new(ctx.err(
                 StatusCode::CONFLICT,
                 "checkpoint_ref_mismatch",
                 "체크포인트 참조가 저장된 커밋과 일치하지 않습니다.",
-            ));
+            )));
         }
         stored_sha
     } else if let Some(resolved_ref_sha) = ref_sha {
         resolved_ref_sha
     } else {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::NOT_FOUND,
             "checkpoint_not_found",
             "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
-        ));
+        )));
     };
     let against = json!({
         "sessionId": other.id,
@@ -3275,7 +3275,7 @@ async fn handle_workbench(
                 let (commit_sha, against) =
                     match resolve_compare_target(ctx, &session, &workdir, &body).await {
                         Ok(pair) => pair,
-                        Err(resp) => return Some(resp),
+                        Err(resp) => return Some(*resp),
                     };
                 let top = match crate::git_checkpoint::git_top_level(&workdir).await {
                     Ok(t) => t,
@@ -3610,7 +3610,7 @@ pub(crate) async fn run_with_workspace_write_lease<T, F, Fut>(
     workdir: &Path,
     err_code: &'static str,
     action: F,
-) -> Result<T, Response<Full<Bytes>>>
+) -> Result<T, Box<Response<Full<Bytes>>>>
 where
     T: Send + 'static,
     F: FnOnce(PathBuf) -> Fut + Send + 'static,
@@ -3618,11 +3618,11 @@ where
 {
     let mut shutdown_rx = ctx.state.subscribe_shutdown();
     if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::SERVICE_UNAVAILABLE,
             "shutting_down",
             "Nara server is shutting down",
-        ));
+        )));
     }
     let (mut cancel_rx, _bridge_guard) = match shutdown_rx.take() {
         Some(mut rx) => {
@@ -3646,36 +3646,40 @@ where
     {
         crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => lease,
         crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
-            return Err(ctx.err(
+            return Err(Box::new(ctx.err(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "shutting_down",
                 "Nara server is shutting down",
-            ));
+            )));
         }
         crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
-            return Err(ctx.err(
+            return Err(Box::new(ctx.err(
                 StatusCode::CONFLICT,
                 "workspace_lease_timeout",
                 "작업 폴더 사용 대기 시간이 초과되었습니다.",
-            ));
+            )));
         }
     };
     drop(_bridge_guard);
     let owned_workdir = workdir.to_path_buf();
     let workdir_str = owned_workdir.to_string_lossy().into_owned();
     if let Err(err) = af_desk_db::worktree_claims::ensure_paths_not_retiring(&[&workdir_str]) {
-        return Err(ctx.err(StatusCode::CONFLICT, "worktree_retiring", &err.to_string()));
+        return Err(Box::new(ctx.err(
+            StatusCode::CONFLICT,
+            "worktree_retiring",
+            &err.to_string(),
+        )));
     }
     let join_handle = tokio::spawn(async move {
         let _lease = lease;
         action(owned_workdir).await
     });
     join_handle.await.map_err(|err| {
-        ctx.err(
+        Box::new(ctx.err(
             StatusCode::INTERNAL_SERVER_ERROR,
             err_code,
             &format!("Git task failed: {err}"),
-        )
+        ))
     })
 }
 
@@ -3861,7 +3865,7 @@ async fn workbench_git_commit(
             json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
         }
         Ok(Err((status, code, detail))) => ctx.err(status, code, &detail),
-        Err(resp) => resp,
+        Err(resp) => *resp,
     }
 }
 
@@ -4130,7 +4134,7 @@ async fn workbench_git_push(
             json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
         }
         Ok(Err((status, code, detail))) => ctx.err(status, code, &detail),
-        Err(resp) => resp,
+        Err(resp) => *resp,
     }
 }
 

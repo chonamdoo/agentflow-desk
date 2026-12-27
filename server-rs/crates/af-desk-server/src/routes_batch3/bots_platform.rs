@@ -1914,7 +1914,7 @@ async fn check_bot_agy_read_only(
     provider_override: Option<&str>,
     context: crate::providers::BotTurnContext,
     b1: &crate::batch1_context::Batch1Context<'_>,
-) -> Result<(), Response<Full<Bytes>>> {
+) -> Result<(), Box<Response<Full<Bytes>>>> {
     let bid = bot_id.to_string();
     let prov = provider_override.map(ToString::to_string);
     let direct_api = Arc::clone(&ctx.state.bot.direct_api);
@@ -1936,14 +1936,14 @@ async fn check_bot_agy_read_only(
     })
     .await
     {
-        Ok(Some(err)) => Err(crate::providers::capability_error_response(
+        Ok(Some(err)) => Err(Box::new(crate::providers::capability_error_response(
             Some(ctx.data_dir),
             &err,
             ctx.csp_host,
             ctx.skip_csp,
-        )),
+        ))),
         Ok(None) => Ok(()),
-        Err(err) => Err(db_error_response(err, b1)),
+        Err(err) => Err(Box::new(db_error_response(err, b1))),
     }
 }
 
@@ -5840,7 +5840,7 @@ async fn handle_bot_subroute(
             )
             .await
             {
-                return Some(resp);
+                return Some(*resp);
             }
             let prompt_text = body
                 .get("prompt")
@@ -6019,7 +6019,7 @@ async fn handle_bot_subroute(
                     )
                     .await
                 {
-                    return Some(resp);
+                    return Some(*resp);
                 }
                 json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
             }
@@ -8129,7 +8129,7 @@ async fn handle_bot_subroute(
             )
             .await
             {
-                return Some(resp);
+                return Some(*resp);
             }
             let runtime = BotChatRuntime {
                 db: Arc::clone(ctx.db),

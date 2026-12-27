@@ -449,11 +449,11 @@ pub fn oauth_configured_providers() -> Vec<String> {
 
 pub async fn build_connector_gate_state(
     ctx: &Batch3Context<'_>,
-) -> Result<Value, Response<Full<Bytes>>> {
+) -> Result<Value, Box<Response<Full<Bytes>>>> {
     let b1 = ctx.as_batch1();
     let estop = run_db(ctx.db, |db| db.is_estop_active())
         .await
-        .map_err(|err| db_error_response(err, &b1))?;
+        .map_err(|err| Box::new(db_error_response(err, &b1)))?;
     let host_mode = ctx.host_state.current_mode().as_str();
     let blocked = estop || host_mode != "normal";
     let code = if estop {
@@ -480,11 +480,11 @@ async fn closed_connector_gate(
 
 pub async fn require_connector_gate_open(
     ctx: &Batch3Context<'_>,
-) -> Result<(), Response<Full<Bytes>>> {
+) -> Result<(), Box<Response<Full<Bytes>>>> {
     match closed_connector_gate(ctx).await {
         Ok(None) => Ok(()),
-        Ok(Some((code, message))) => Err(ctx.err(StatusCode::CONFLICT, code, message)),
-        Err(err) => Err(db_error_response(err, &ctx.as_batch1())),
+        Ok(Some((code, message))) => Err(Box::new(ctx.err(StatusCode::CONFLICT, code, message))),
+        Err(err) => Err(Box::new(db_error_response(err, &ctx.as_batch1()))),
     }
 }
 
@@ -1142,7 +1142,7 @@ pub async fn handle_connector_test(
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     if let Err(resp) = require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
     let b1 = ctx.as_batch1();
     let cid = connector_id.to_string();
@@ -1544,7 +1544,7 @@ pub async fn handle_connector_oauth_start(
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     if let Err(resp) = require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
     if !is_valid_connector_id(connector_id) {
         return ctx.err(
@@ -1836,7 +1836,7 @@ pub async fn handle_connector_oauth_complete(
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     if let Err(resp) = require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
     let b1 = ctx.as_batch1();
     let body = match ctx.parse_json() {
@@ -2473,7 +2473,7 @@ pub(crate) async fn sync_connector(
     automatic: bool,
 ) -> Response<Full<Bytes>> {
     if let Err(resp) = require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
     let receive_lock = ctx
         .state
@@ -2895,7 +2895,7 @@ pub async fn handle_connector_send_request(
         );
     }
     if let Err(resp) = require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
     let b1 = ctx.as_batch1();
     let body = match ctx.parse_json() {
@@ -3202,7 +3202,7 @@ pub async fn handle_connector_send_execute(
         );
     }
     if let Err(resp) = require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
     let b1 = ctx.as_batch1();
     let body = match ctx.parse_json() {

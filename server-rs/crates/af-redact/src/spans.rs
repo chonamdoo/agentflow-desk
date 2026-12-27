@@ -743,43 +743,41 @@ fn scan_prefix_and_jwt_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                     }
                 }
             }
-            b'e' => {
-                if rest.starts_with(b"eyJ") {
-                    let p1 = count_following_bytes(bytes, i, is_jwt_char);
-                    if p1 >= 10 && bytes.get(i + p1) == Some(&b'.') {
-                        let s2 = i + p1 + 1;
-                        if bytes[s2..].starts_with(b"eyJ") {
-                            let p2 = count_following_bytes(bytes, s2, is_jwt_char);
-                            if p2 >= 10 && bytes.get(s2 + p2) == Some(&b'.') {
-                                let s3 = s2 + p2 + 1;
-                                let p3 = count_following_bytes(bytes, s3, is_jwt_char);
-                                if p3 >= 10 {
-                                    spans.push(SecretSpan {
-                                        start: i,
-                                        end: s3 + p3,
-                                        kind: SecretKind::Jwt,
-                                    });
-                                    i = s3 + p3;
-                                    continue;
-                                }
+            b'e' if rest.starts_with(b"eyJ") => {
+                let p1 = count_following_bytes(bytes, i, is_jwt_char);
+                if p1 >= 10 && bytes.get(i + p1) == Some(&b'.') {
+                    let s2 = i + p1 + 1;
+                    if bytes[s2..].starts_with(b"eyJ") {
+                        let p2 = count_following_bytes(bytes, s2, is_jwt_char);
+                        if p2 >= 10 && bytes.get(s2 + p2) == Some(&b'.') {
+                            let s3 = s2 + p2 + 1;
+                            let p3 = count_following_bytes(bytes, s3, is_jwt_char);
+                            if p3 >= 10 {
+                                spans.push(SecretSpan {
+                                    start: i,
+                                    end: s3 + p3,
+                                    kind: SecretKind::Jwt,
+                                });
+                                i = s3 + p3;
+                                continue;
                             }
                         }
                     }
-                    let mut run = count_following_bytes(bytes, i, |c| {
-                        is_jwt_char(c) || matches!(c, b'.' | b'=')
+                }
+                let mut run = count_following_bytes(bytes, i, |c| {
+                    is_jwt_char(c) || matches!(c, b'.' | b'=')
+                });
+                while run > 0 && bytes[i + run - 1] == b'.' {
+                    run -= 1;
+                }
+                if run >= 20 {
+                    spans.push(SecretSpan {
+                        start: i,
+                        end: i + run,
+                        kind: SecretKind::EncodedJsonBlob,
                     });
-                    while run > 0 && bytes[i + run - 1] == b'.' {
-                        run -= 1;
-                    }
-                    if run >= 20 {
-                        spans.push(SecretSpan {
-                            start: i,
-                            end: i + run,
-                            kind: SecretKind::EncodedJsonBlob,
-                        });
-                        i += run;
-                        continue;
-                    }
+                    i += run;
+                    continue;
                 }
             }
             _ => {}

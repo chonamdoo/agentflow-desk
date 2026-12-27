@@ -311,7 +311,7 @@ pub async fn handle(
             if op == "start" && !pid.is_empty() {
                 match super::review::resolve_start_project(pid.trim(), ctx).await {
                     Ok((_, root)) => root,
-                    Err(resp) => return Some(resp),
+                    Err(resp) => return Some(*resp),
                 }
             } else if op == "reconcile" {
                 match resolve_reconcile_cwd(ctx.data_dir, &mut argv) {

@@ -118,7 +118,8 @@ fn extract_chain(t: &[JsTok], mut i: usize, src: &str) -> Option<(usize, String,
             let bo = matching_open(t, i)?;
             props.push(eval_static_str(&t[bo + 1..i], src)?);
             i = before_opt(t, bo)?;
-        } else if let Some(n) = tok_ident(t, i) {
+        } else {
+            let n = tok_ident(t, i)?;
             if i >= 2 && tok_dot(t, i - 1) {
                 props.push(n.into());
                 i -= 2;
@@ -126,8 +127,6 @@ fn extract_chain(t: &[JsTok], mut i: usize, src: &str) -> Option<(usize, String,
                 props.reverse();
                 return Some((i, n.into(), props));
             }
-        } else {
-            return None;
         }
     }
 }
@@ -977,13 +976,11 @@ fn resolve_af_subpath(spec: &str, local_rel: &str) -> Option<String> {
         format!("{}/{c}", local_rel.rsplit_once('/').map_or("", |(d, _)| d))
     } else if c.starts_with(pfx) || c == "apps/server/src/af" {
         c.into()
-    } else if let Some(r) = c
-        .strip_prefix("af")
-        .filter(|r| r.is_empty() || r.starts_with('/'))
-    {
-        format!("{pfx}{}", r.trim_start_matches('/'))
     } else {
-        return None;
+        let r = c
+            .strip_prefix("af")
+            .filter(|r| r.is_empty() || r.starts_with('/'))?;
+        format!("{pfx}{}", r.trim_start_matches('/'))
     };
     let mut parts = Vec::new();
     for seg in joined.split('/') {

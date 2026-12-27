@@ -76,7 +76,7 @@ pub(super) async fn handle(ctx: &AfHttpContext<'_>, body: &Value) -> Response<Fu
     };
     let root = match resolve_start_project(project, ctx).await {
         Ok((_, root)) => root,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let git_dir = match common_git_dir(&root) {
         Ok(git_dir) => git_dir,

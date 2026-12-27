@@ -1189,7 +1189,7 @@ async fn route(ctx: &Batch3Context<'_>, cid: &str, action: &str) -> ResultOf<Opt
 
 pub(super) async fn handle(ctx: &Batch3Context<'_>, cid: &str, action: &str) -> Reply {
     if let Err(response) = rt::require_connector_gate_open(ctx).await {
-        return with_no_store(response);
+        return with_no_store(*response);
     }
     with_no_store(match route(ctx, cid, action).await {
         Ok(value) => json_response_opts(

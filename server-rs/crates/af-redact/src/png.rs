@@ -148,7 +148,7 @@ pub fn decode_strict_base64_bytes(text: &str) -> Result<Vec<u8>, PngRejection> {
     }
     let mut out = Vec::with_capacity((raw.len() / 4) * 3);
     let quads = raw.len() / 4;
-    for (q_idx, quad) in raw.chunks_exact(4).enumerate() {
+    for (q_idx, quad) in raw.as_chunks::<4>().0.iter().enumerate() {
         let is_last = q_idx + 1 == quads;
         let a = b64_val(quad[0]).ok_or(PngRejection::Base64)?;
         let b = b64_val(quad[1]).ok_or(PngRejection::Base64)?;
