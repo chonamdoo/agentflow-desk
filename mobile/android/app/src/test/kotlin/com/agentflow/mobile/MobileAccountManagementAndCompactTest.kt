@@ -112,6 +112,8 @@ import org.robolectric.shadows.ShadowDialog
 
 private val futureProvider = ProviderId("next_provider")
 
+private val refusal = ParityFailureException("forbidden", "계정 관리가 꺼졌어요.", 403)
+
 private fun host(scope: MobileScope = MobileScope.MOBILE_STANDARD) = HostProfile(
     id = "host-acc",
     displayName = "Studio Mac",
@@ -147,6 +149,8 @@ private class FakeAccountRepo : AccountManagementRepository, LoginCallbackRelayR
     var startGate: CompletableDeferred<Unit>? = null
     var statusFailure: Throwable? = null
     var impactFailure: Throwable? = null
+    var startFailure: Throwable? = null
+    var cancelFailure: Throwable? = null
 
     private fun attempt(accountId: String, state: LoginAttemptState) = ProviderLoginAttempt(
         attemptId = "attempt-1",
@@ -180,6 +184,7 @@ private class FakeAccountRepo : AccountManagementRepository, LoginCallbackRelayR
     override suspend fun startLogin(host: HostProfile, accountId: String, requestId: String): Result<ProviderLoginAttempt> {
         calls += "start"
         startGate?.await()
+        startFailure?.let { return Result.failure(it) }
         return Result.success(attempt(accountId, LoginAttemptState.AWAITING_USER))
     }
 
@@ -191,6 +196,7 @@ private class FakeAccountRepo : AccountManagementRepository, LoginCallbackRelayR
 
     override suspend fun cancelLogin(host: HostProfile, accountId: String, attemptId: String): Result<ProviderLoginAttempt> {
         calls += "cancel"
+        cancelFailure?.let { return Result.failure(it) }
         return Result.success(attempt(accountId, LoginAttemptState.CANCELLED))
     }
 
@@ -378,6 +384,71 @@ class MobileAccountManagementAndCompactViewModelTest {
         vm.setAccess(host(), true)
         assertTrue(vm.state.value.enabled)
         assertEquals("계정 관리가 꺼졌어요.", vm.state.value.error)
+    }
+
+    @Test
+    fun aRefusedCancelDropsManagementAndBlocksTheNextAccountCall() = runTest(dispatcher) {
+        val repo = FakeAccountRepo()
+        repo.cancelFailure = refusal
+        val vm = AccountManagementViewModel(repo, repo, 10L, 0)
+        vm.setAccess(host(), true)
+        vm.startLogin("a1")
+        advanceUntilIdle()
+        vm.cancelLogin()
+        advanceUntilIdle()
+
+        assertEquals(false, vm.state.value.enabled)
+        assertEquals(1L, vm.state.value.denials)
+        vm.deleteAccount("a1")
+        advanceUntilIdle()
+        assertEquals(listOf("start", "cancel"), repo.calls)
+    }
+
+    @Test
+    fun aRefusedStartThatAnswersAfterTheSheetClosedStillDropsManagement() = runTest(dispatcher) {
+        val repo = FakeAccountRepo()
+        val gate = CompletableDeferred<Unit>()
+        repo.startGate = gate
+        repo.startFailure = refusal
+        val vm = AccountManagementViewModel(repo, repo, 10L, 0)
+        vm.setAccess(host(), true)
+        vm.startLogin("a1")
+        runCurrent()
+        vm.cancelLogin()
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(false, vm.state.value.enabled)
+        assertEquals(1L, vm.state.value.denials)
+    }
+
+    @Test
+    fun lateRefusalsFromThePreviousComputerAreIgnored() = runTest(dispatcher) {
+        val other = host().copy(id = "host-other")
+        val repo = FakeAccountRepo()
+        val gate = CompletableDeferred<Unit>()
+        repo.startGate = gate
+        repo.startFailure = refusal
+        val vm = AccountManagementViewModel(repo, repo, 10L, 0)
+        vm.setAccess(host(), true)
+        vm.startLogin("a1")
+        runCurrent()
+        vm.setAccess(other, true)
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(true, vm.state.value.enabled)
+        assertEquals(0L, vm.state.value.denials)
+
+        repo.startGate = null
+        repo.startFailure = null
+        repo.cancelFailure = refusal
+        vm.startLogin("a1")
+        advanceUntilIdle()
+        vm.setAccess(host(), true)
+        advanceUntilIdle()
+        assertEquals("cancel", repo.calls.last())
+        assertEquals(true, vm.state.value.enabled)
+        assertEquals(0L, vm.state.value.denials)
     }
 
     @Test

@@ -179,7 +179,9 @@ class AccountManagementViewModel internal constructor(
             val attempt = started.getOrNull()
             if (sequence != loginSequence) {
                 if (attempt != null && !attempt.state.isTerminal) {
-                    rethrowCancellation(repository.cancelLogin(target, accountId, attempt.attemptId))
+                    cancelAttempt(target, accountId, attempt.attemptId)
+                } else {
+                    revokeIfSameHostDenied(target, started.exceptionOrNull())
                 }
                 return@launch
             }
@@ -244,8 +246,18 @@ class AccountManagementViewModel internal constructor(
         val previous = startJob
         startJob = viewModelScope.launch {
             previous?.join()
-            rethrowCancellation(repository.cancelLogin(target, accountId, attempt.attemptId))
+            cancelAttempt(target, accountId, attempt.attemptId)
         }
+    }
+
+    private suspend fun cancelAttempt(target: HostProfile, accountId: String, attemptId: String) {
+        val result = repository.cancelLogin(target, accountId, attemptId)
+        rethrowCancellation(result)
+        revokeIfSameHostDenied(target, result.exceptionOrNull())
+    }
+
+    private fun revokeIfSameHostDenied(target: HostProfile, failure: Throwable?) {
+        if (host?.id == target.id) revokeIfDenied(failure)
     }
 
     private fun revokeIfDenied(failure: Throwable?): Boolean {
