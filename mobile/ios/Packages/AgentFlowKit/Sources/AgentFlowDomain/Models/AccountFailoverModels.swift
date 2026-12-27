@@ -165,6 +165,7 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
     public let isolationStatus: String?
     public let failureClass: String?
     public let lastCheckedAt: String?
+    public let authState: String?
 
     public init(
         id: String,
@@ -184,7 +185,8 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
         isolationStatus: String? = nil,
         failureClass: String? = nil,
         lastCheckedAt: String? = nil,
-        providerName: String? = nil
+        providerName: String? = nil,
+        authState: String? = nil
     ) {
         self.id = id
         self.provider = provider
@@ -204,6 +206,7 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
         self.isolationStatus = isolationStatus
         self.failureClass = failureClass
         self.lastCheckedAt = lastCheckedAt
+        self.authState = authState
     }
 
     public var displayLabel: String {
@@ -223,15 +226,6 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
     }
 }
 
-public struct ProviderFailoverPolicyData: Sendable, Equatable {
-    public let autoSwitchOnLimit: Bool
-    public let backupAccountIds: [String]
-    public init(autoSwitchOnLimit: Bool = false, backupAccountIds: [String] = []) {
-        self.autoSwitchOnLimit = autoSwitchOnLimit
-        self.backupAccountIds = backupAccountIds
-    }
-}
-
 public struct AccountFailoverSnapshot: Sendable, Equatable {
     public let policies: [ProviderId: ProviderFailoverPolicyData]
     public let accounts: [ProviderAccountItem]
@@ -239,6 +233,7 @@ public struct AccountFailoverSnapshot: Sendable, Equatable {
     public let allowAccountManagement: Bool
     public let multiAccountLoginAvailable: Bool
     public let providerCapabilities: [ProviderId: ProviderAccountCapabilities]
+    public let accountCapabilitiesByProvider: [ProviderId: ProviderAccountCapabilities]
     public let providers: ProviderDirectory
     public init(
         policies: [ProviderId: ProviderFailoverPolicyData] = [:],
@@ -247,9 +242,11 @@ public struct AccountFailoverSnapshot: Sendable, Equatable {
         multiAccountLoginAvailable: Bool = false,
         providerCapabilities: [ProviderId: ProviderAccountCapabilities] = [:],
         providers: ProviderDirectory = ProviderDirectory(),
-        allowAccountManagement: Bool = false
+        allowAccountManagement: Bool = false,
+        accountCapabilitiesByProvider: [ProviderId: ProviderAccountCapabilities] = [:]
     ) {
         self.allowAccountManagement = allowAccountManagement
+        self.accountCapabilitiesByProvider = accountCapabilitiesByProvider
         self.providers = providers
         self.policies = policies
         self.accounts = accounts
@@ -269,6 +266,7 @@ public struct ProviderFailoverSlice: Identifiable, Sendable, Equatable {
     public let autoSwitchOnLimit, isSaving: Bool
     public let backupAccounts, availableAccounts: [ProviderAccountItem]
     public let errorMessage: String?
+    public let rotationPolicy: ProviderFailoverPolicyData?
 
     public var allAccounts: [ProviderAccountItem] {
         var seen = Set<String>()
@@ -289,8 +287,10 @@ public struct ProviderFailoverSlice: Identifiable, Sendable, Equatable {
         backupAccounts: [ProviderAccountItem] = [],
         availableAccounts: [ProviderAccountItem] = [],
         isSaving: Bool = false,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        rotationPolicy: ProviderFailoverPolicyData? = nil
     ) {
+        self.rotationPolicy = rotationPolicy
         self.provider = provider
         self.providerName = providerName ?? provider.wire
         self.usesLogin = usesLogin
@@ -347,6 +347,7 @@ public struct AccountRecoveryBanner: Sendable, Equatable {
 
 public enum AccountRecoveryClassifier {
     public static func classify(_ account: ProviderAccountItem) -> AccountRecoveryBanner? {
+        guard !account.isBillingInactive else { return nil }
         let fullLabel = "\(account.providerName) · \(account.displayLabel)"
         switch account.failureClass {
         case "mobile_unpaired":
@@ -432,12 +433,16 @@ public enum FailoverNoticeCopy {
     public static let dismissLabel = "닫기"
     public static let manualRetryNotice = "구독 한도에 도달해도 다른 계정으로 자동 전환하지 않습니다. 초기화 시각 이후 같은 계정으로 직접 다시 시도하거나 새 대화를 시작하세요."
 
-    public static func limitReachedBody(provider: String, resetsAt: String?) -> String {
-        let reset = resetsAt?.trimmingCharacters(in: .whitespacesAndNewlines)
+    public static let unknownPolicyNotice = "초기화 시각 이후 직접 다시 시도하거나 새 대화를 시작하세요."
+    public static let ownerAutoRotateNotice = "컴퓨터에서 시작한 일은 쓸 수 있는 내 다른 계정이 있으면 자동으로 이어서 실행합니다. 휴대폰에서 시작한 일은 멈추니 초기화 시각 이후 직접 다시 시도하거나 새 대화를 시작하세요."
+
+    public static func limitReachedBody(provider: String, resetsAt: String?, ownerAutoRotate: Bool?) -> String {
+        let nextStep = ownerAutoRotate.map { $0 ? ownerAutoRotateNotice : manualRetryNotice } ?? unknownPolicyNotice
+        let reset = FailoverTimelineLine.localTime(resetsAt) ?? resetsAt?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let reset, !reset.isEmpty {
-            return "\(provider) 계정이 구독 한도에 도달했습니다. 초기화 예정 시각은 \(reset)입니다. \(manualRetryNotice)"
+            return "\(provider) 계정이 구독 한도에 도달했습니다. 초기화 예정 시각은 \(reset)입니다. \(nextStep)"
         }
-        return "\(provider) 계정이 구독 한도에 도달했습니다. 초기화 시각은 미제공입니다. \(manualRetryNotice)"
+        return "\(provider) 계정이 구독 한도에 도달했습니다. 초기화 시각은 미제공입니다. \(nextStep)"
     }
 
     public static func quotaBadgeLabel(remainingPercent: Int?, isLimited: Bool) -> String {
@@ -463,6 +468,7 @@ public enum AccountFailoverProjection {
                     return lOrd != rOrd ? lOrd < rOrd : lhs.id < rhs.id
                 }
             let reported = snapshot.providerCapabilities[provider]
+            let canRotate = snapshot.accountCapabilitiesByProvider[provider]?.supportsMultiAccount == true
             return ProviderFailoverSlice(
                 provider: provider,
                 providerName: snapshot.providers.name(for: provider),
@@ -473,7 +479,8 @@ public enum AccountFailoverProjection {
                 backupAccounts: [],
                 availableAccounts: providerAccounts,
                 isSaving: savingProviders.contains(provider),
-                errorMessage: providerErrors[provider]
+                errorMessage: providerErrors[provider],
+                rotationPolicy: canRotate ? snapshot.policies[provider] ?? ProviderFailoverPolicyData() : nil
             )
         }
     }
@@ -493,6 +500,8 @@ public enum AccountFailoverProjection {
 
 public struct ProviderFailoverNotification: Sendable, Equatable {
     public let scope, reason, fromProvider, targetId: String
+    public var hasDestination: Bool { toProvider != nil || toAccountLabel != nil }
+    public var isSessionScoped: Bool { scope == "session" }
     public let fromAccountLabel, toProvider, toAccountLabel, resetsAt, projectId, title, body: String?
     public init(scope: String, reason: String, fromProvider: String, fromAccountLabel: String?, toProvider: String?, toAccountLabel: String?, resetsAt: String?, targetId: String, projectId: String?, title: String?, body: String?) {
         self.scope = scope; self.reason = reason; self.fromProvider = fromProvider; self.fromAccountLabel = fromAccountLabel
@@ -604,19 +613,20 @@ public struct AccountFailoverReducer: MviReducer {
         case .loaded(let snapshot, let gen, _):
             guard gen == next.loadGeneration else { return ReduceResult(state: next) }
             next.snapshot = AccountFailoverSnapshot(
-                policies: [:],
+                policies: snapshot.policies,
                 accounts: snapshot.accounts,
                 allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch,
                 multiAccountLoginAvailable: snapshot.multiAccountLoginAvailable,
                 providerCapabilities: snapshot.providerCapabilities,
                 providers: snapshot.providers,
-                allowAccountManagement: snapshot.allowAccountManagement
+                allowAccountManagement: snapshot.allowAccountManagement,
+                accountCapabilitiesByProvider: snapshot.accountCapabilitiesByProvider
             )
             if !snapshot.allowConversationAccountSwitch {
                 next.selectedNewChatAccounts = [:]
             } else {
                 next.selectedNewChatAccounts = next.selectedNewChatAccounts.filter { provider, accountId in
-                    snapshot.accounts.contains { $0.provider == provider && $0.id == accountId && $0.isVerified }
+                    snapshot.accounts.contains { $0.provider == provider && $0.id == accountId && $0.canStartConversation }
                 }
             }
             next.hasLoadedSnapshot = true
@@ -638,18 +648,20 @@ public struct AccountFailoverReducer: MviReducer {
             return ReduceResult(state: next)
         case .selectConversationAccount(let provider, let accountId):
             guard next.snapshot.allowConversationAccountSwitch,
-                  next.snapshot.accounts.contains(where: { $0.provider == provider && $0.id == accountId && $0.isVerified }) else {
+                  next.snapshot.accounts.contains(where: { $0.provider == provider && $0.id == accountId && $0.canStartConversation }) else {
                 return ReduceResult(state: next)
             }
             next.selectedNewChatAccounts[provider] = accountId
             next.rebuildSlice()
             return ReduceResult(state: next)
         case .receivedRealtime(.failover(let notice)):
+            guard !notice.isSessionScoped else { return ReduceResult(state: next) }
             next.activeFailoverToast = notice
             return ReduceResult(state: next)
         case .receivedRealtime(.limitReached(let notice)):
             next.activeLimitNotice = notice
-            return ReduceResult(state: next)
+            guard !next.hasLoadedSnapshot, !next.isLoading else { return ReduceResult(state: next) }
+            return reduce(state: next, intent: .load)
         case .dismissFailoverToast:
             next.activeFailoverToast = nil
             return ReduceResult(state: next)

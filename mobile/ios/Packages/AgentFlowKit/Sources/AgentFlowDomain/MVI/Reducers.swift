@@ -3218,6 +3218,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var movedSession: MovedSession?
     public var deliveryBySessionId: [String: SessionDelivery] = [:]
     public var retiredSendToken = 0
+    public var failoverNotice: SessionFailoverNotice?
 
     public init(
         sessionId: String = "",
@@ -3435,6 +3436,9 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case refresh
     case forceRefresh
     case realtimeResync
+    case realtimeChanged
+    case realtimeFailover(sessionId: String, event: ProviderFailoverNotification)
+    case clearFailoverNotice
     case loaded(ProjectSessionDetail, generation: Int)
     case loadFailed(String, generation: Int)
     case loadUnavailable(statusCode: Int?, code: String?, message: String, generation: Int)
@@ -3608,6 +3612,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.sessionId = sessionId
                 next.projectName = projectName
                 next.movedSession = nil
+                next.failoverNotice = nil
                 next.session = cachedSession
                 next.messages = []
                 next.reportedTodoLists = []
@@ -3685,7 +3690,8 @@ public struct ProjectSessionReducer: MviReducer {
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
 
-        case .realtimeResync:
+        case .realtimeResync, .realtimeChanged:
+            if intent == .realtimeResync { next.failoverNotice = nil }
             guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
             next.isRealtimeConnected = true
             Self.stripSubagentControlsOnly(in: &next)
@@ -3728,6 +3734,9 @@ public struct ProjectSessionReducer: MviReducer {
             next.session = resolvedCardState == detail.session.linkedCardState
                 ? detail.session
                 : detail.session.withLinkedCardState(resolvedCardState)
+            if detail.session.isArchived {
+                next.failoverNotice = nil
+            }
             let remoteModelChanged = previousSession.map {
                 $0.provider != detail.session.provider || $0.model != detail.session.model
             } ?? false
@@ -3820,6 +3829,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.isOffline = false
             next.errorMessage = nil
             next.accessState = .unavailable(statusCode: statusCode, code: code)
+            next.failoverNotice = nil
             next.isSending = false
             next.isInterrupting = false
             if next.hasPendingResync, !next.sessionId.isEmpty {
@@ -4623,6 +4633,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.isLoading = false
             next.isRealtimeConnected = true
             next.isDeleted = true
+            next.failoverNotice = nil
             next.isInterrupting = false
             next.isAwaitingReply = false
             next.awaitingReplyBaselineCount = nil
@@ -4635,6 +4646,23 @@ public struct ProjectSessionReducer: MviReducer {
             next.followupIndex = 0
             next.errorMessage = "다른 기기에서 이 대화가 삭제되었습니다."
             Self.stripAndExpireSubagentControls(in: &next)
+            return ReduceResult(state: next)
+
+        case .realtimeFailover(let eventSessionId, let event):
+            guard event.isSessionScoped, event.targetId == eventSessionId,
+                  next.sessionId == eventSessionId, !next.isDeleted,
+                  !next.accessState.isUnavailable, next.session?.isArchived != true else {
+                return ReduceResult(state: next)
+            }
+            next.isRealtimeConnected = true
+            next.failoverNotice = SessionFailoverNotice(
+                event: event,
+                anchorMessageId: next.messages.last(where: { !($0.role == .user && $0.turnState == .queued) })?.id
+            )
+            return ReduceResult(state: next)
+
+        case .clearFailoverNotice:
+            next.failoverNotice = nil
             return ReduceResult(state: next)
 
         case .realtimeAutonomyUpdated(let eventSessionId, let autonomy):
@@ -4678,6 +4706,7 @@ public struct ProjectSessionReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.isRealtimeConnected = false
+            next.failoverNotice = nil
             next.followups = nil
             Self.stripAndExpireSubagentControls(in: &next)
             return ReduceResult(state: next)

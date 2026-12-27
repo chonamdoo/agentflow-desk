@@ -195,6 +195,7 @@ final class RealtimeResyncTests: XCTestCase {
         let progressAfterRestart = #"{"type":"events","events":[{"seq":4,"type":"agent.turn.completed","payload":{"sessionId":"sess-1","turnId":"t-4"}}]}"#
         let socket1 = ResyncMockSocket(steps: [
             .receive(#"{"type":"hello","protocolVersion":1,"seq":10}"#),
+            .receive(#"{"type":"resync","reason":"projection_updated","seq":10,"headSeq":10}"#),
             .receive(#"{"type":"resync","reason":"gap","seq":4,"headSeq":4}"#),
             .receive(#"{"type":"resync","reason":"too_far_behind","seq":14}"#),
             .receive(#"{"type":"resync","reason":"server_restarted","seq":3,"headSeq":3}"#),
@@ -212,11 +213,12 @@ final class RealtimeResyncTests: XCTestCase {
             retrySleep: { _ in }
         )
 
-        let events = try await collectWithTimeout(client.streamSessionEvents(sessionId: "sess-1"), count: 6)
+        let events = try await collectWithTimeout(client.streamSessionEvents(sessionId: "sess-1"), count: 7)
 
         XCTAssertEqual(
             events,
             [
+                .changed(sessionId: "sess-1"),
                 .resync(sessionId: "sess-1"),
                 .resync(sessionId: "sess-1"),
                 .resync(sessionId: "sess-1"),

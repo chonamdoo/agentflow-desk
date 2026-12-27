@@ -182,7 +182,11 @@ final class AccountFailoverSettingsTests: XCTestCase {
         XCTAssertEqual(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: nil, isLimited: false), "정보 미제공")
         XCTAssertEqual(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: 42, isLimited: false), "42% 남음")
         XCTAssertFalse(FailoverNoticeCopy.manualRetryNotice.contains("다음에 묻지 않기"))
-        XCTAssertTrue(FailoverNoticeCopy.limitReachedBody(provider: "Codex", resetsAt: "16:20").contains("16:20"))
+        for ownerAutoRotate in [false, true] {
+            let body = FailoverNoticeCopy.limitReachedBody(provider: "Codex", resetsAt: "16:20", ownerAutoRotate: ownerAutoRotate)
+            XCTAssertTrue(body.contains("16:20"))
+            XCTAssertEqual(body.contains("다른 계정으로 자동 전환하지 않습니다"), !ownerAutoRotate)
+        }
     }
 
     func testReducerPropagatesMobileSwitchSettingAndTracksSelectedAccount() {

@@ -125,7 +125,7 @@ final class ComposerFollowupSuggestionTests: XCTestCase {
         """.utf8)
         let clearEvents = DeskRealtimeFrameParser.parseSessionEvents(from: userFrame, sessionId: "s-1", cursor: &cursor)
         XCTAssertTrue(clearEvents.contains { event in
-            if case .resync(let sid) = event {
+            if case .changed(let sid) = event {
                 return sid == "s-1"
             }
             return false

@@ -675,10 +675,12 @@ public enum DeskSessionEvent: Sendable, Equatable {
     case progress(sessionId: String, turnId: String? = nil, label: String?)
     case terminal(sessionId: String, turnId: String? = nil)
     case resync(sessionId: String)
+    case changed(sessionId: String)
     case deleted(sessionId: String)
     case subagentUpdated(sessionId: String, subagent: SessionObservedSubagent)
     case followupsUpdated(sessionId: String, followups: SessionFollowups?)
     case autonomyUpdated(sessionId: String, autonomy: SessionAutonomy)
+    case failover(sessionId: String, event: ProviderFailoverNotification)
     case disconnected(sessionId: String)
 }
 

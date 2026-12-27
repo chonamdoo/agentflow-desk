@@ -157,9 +157,10 @@ struct AccountFailoverSectionView: View {
             ConnectedAccountDetailSheet(
                 account: account,
                 hostName: displayHost,
+                billingDetail: state.slices.first { $0.provider == account.provider }?.billingInactiveDetail(for: account),
                 management: canManageAccounts ? detailActions(for: account) : nil,
                 isSelectedForNewChat: state.selectedNewChatAccounts[account.provider] == account.id,
-                canSwitch: effectiveSwitchEnabled && account.isVerified,
+                canSwitch: effectiveSwitchEnabled && account.canStartConversation,
                 onSelect: {
                     onSelectConversationAccount?(account)
                     if let openedAccountSheetId {
@@ -370,16 +371,26 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                 }
             }
             if let err = slice.errorMessage { Text(err).font(AgentFlowFont.xxs).foregroundStyle(palette.failed) }
+            if slice.hasNoUsableAccount { NoUsableAccountNote(slice: slice) }
             Rectangle().fill(palette.line).frame(height: 1)
+            if let policy = slice.rotationPolicy {
+                OwnerAutoRotateStatusView(providerWire: slice.provider.wire, policy: policy)
+                Rectangle().fill(palette.line).frame(height: 1)
+            }
             if accounts.isEmpty {
                 Text(slice.usesLogin ? "연결된 컴퓨터에 등록된 계정이 없습니다." : ProviderDirectory.noLoginNotice)
                     .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("connected-accounts-empty")
             } else {
+                Text(OwnerAutoRotateCopy.accountsTitle(isOn: slice.ownerAutoRotate))
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.fg2)
+                    .accessibilityAddTraits(.isHeader)
                 ForEach(accounts) { account in
                     let recovery = AccountRecoveryClassifier.classify(account)
-                    let subtitle = recovery?.title ?? quotaSummaryLine(for: account)
+                    let billingDetail = slice.billingInactiveDetail(for: account)
+                    let subtitle = billingDetail ?? recovery?.title ?? quotaSummaryLine(for: account)
                     HStack(spacing: AgentFlowSpace.u2) {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                             HStack(spacing: AgentFlowSpace.u1) {
@@ -393,10 +404,15 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                                         .fixedSize()
                                         .layoutPriority(1)
                                 }
+                                if billingDetail != nil {
+                                    StatusPill(text: OwnerAutoRotateCopy.billingBadge, tone: .idle)
+                                        .fixedSize()
+                                        .layoutPriority(1)
+                                }
                             }
                             Text(subtitle)
                                 .font(AgentFlowFont.monoSmall)
-                                .foregroundStyle((account.isLimited || recovery != nil) ? palette.failed : palette.fg3)
+                                .foregroundStyle(billingDetail == nil && (account.isLimited || recovery != nil) ? palette.failed : palette.fg3)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 0)
@@ -409,6 +425,9 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                     .frame(minHeight: 44)
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("connected-account-\(account.provider.wire)-\(account.id)")
+                }
+                if slice.rotationPolicy != nil {
+                    AccountCaption(text: accounts.count < 2 ? OwnerAutoRotateCopy.singleAccount : OwnerAutoRotateCopy.sameProviderOnly)
                 }
             }
             if canManageAccounts,
@@ -431,6 +450,7 @@ private struct ConnectedAccountDetailSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let account: ProviderAccountItem
     let hostName: String
+    let billingDetail: String?
     let management: ConnectedAccountActions?
     let isSelectedForNewChat: Bool
     let canSwitch: Bool
@@ -480,6 +500,9 @@ private struct ConnectedAccountDetailSheet: View {
                 if let authChecked = account.lastCheckedAt, !authChecked.isEmpty {
                     let label = HostResourcesFormatter.parseSampledAt(authChecked).map { "인증 확인 · \(BoardCard.clock($0))에 잼" } ?? "인증 확인 · \(authChecked)"
                     Text(label).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                }
+                if let billingDetail {
+                    NaraNote(message: OwnerAutoRotateCopy.billingBadge, reason: billingDetail)
                 }
                 if let recovery {
                     NaraNote(message: recovery.title, reason: recovery.detail, tone: .failed)
@@ -542,6 +565,9 @@ private struct ConnectedAccountsTroubleshootSheet: View {
         let issues: [(ProviderAccountItem, AccountRecoveryBanner)] = slices.flatMap(\.allAccounts).compactMap { acct in
             AccountRecoveryClassifier.classify(acct).map { (acct, $0) }
         }
+        let billing: [(ProviderAccountItem, String)] = slices.flatMap { slice in
+            slice.allAccounts.compactMap { account in slice.billingInactiveDetail(for: account).map { (account, $0) } }
+        }
         NaraSheet(
             title: "연결 문제 확인",
             onClose: onDismiss,
@@ -549,7 +575,7 @@ private struct ConnectedAccountsTroubleshootSheet: View {
             onFooterAction: onRecheck
         ) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                if issues.isEmpty {
+                if issues.isEmpty && billing.isEmpty {
                     Text("현재 확인된 계정 연결 문제가 없습니다. 일시 장애 시에는 화면과 초안을 유지하며 자동 재전송하지 않습니다.")
                         .font(AgentFlowFont.body)
                         .foregroundStyle(palette.fg2)
@@ -560,6 +586,12 @@ private struct ConnectedAccountsTroubleshootSheet: View {
                             message: "\(acct.providerName) · \(acct.displayLabel): \(guide.title)",
                             reason: guide.detail,
                             tone: .failed
+                        )
+                    }
+                    ForEach(billing, id: \.0.id) { account, detail in
+                        NaraNote(
+                            message: "\(account.providerName) · \(account.displayLabel): \(OwnerAutoRotateCopy.billingBadge)",
+                            reason: detail
                         )
                     }
                 }
@@ -681,6 +713,7 @@ struct AccountFailoverLimitSheetHost: View {
                 let sheetId = "account-limit-notice-\(notice.id)"
                 LimitReachedNoticeSheet(
                     notice: notice,
+                    ownerAutoRotate: store.state.ownerAutoRotate(for: notice.provider),
                     onOpenSettings: {
                         NaraSheetSlotHelper.release(id: sheetId, coordinator: sheetCoordinator)
                         ownedLimitSheetId = nil
@@ -716,9 +749,9 @@ struct FailoverToastBannerView: View {
             HStack {
                 Text("\(providerName) 계정 상태 안내").font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
                 Spacer(minLength: 0)
-                StatusPill(text: "확인 필요", tone: .needs)
+                if !event.hasDestination { StatusPill(text: "확인 필요", tone: .needs) }
             }
-            Text(FailoverNoticeCopy.limitReachedBody(provider: providerName, resetsAt: event.resetsAt))
+            Text(FailoverTimelineLine(event, providers: providers).text)
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg2)
             HStack(spacing: AgentFlowSpace.u2) {
@@ -738,6 +771,7 @@ struct LimitReachedNoticeSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.providerDirectory) private var providers
     let notice: ProviderLimitReachedNotice
+    let ownerAutoRotate: Bool?
     let onOpenSettings, onDismiss: () -> Void
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -753,7 +787,9 @@ struct LimitReachedNoticeSheet: View {
                     .font(AgentFlowFont.title)
                     .foregroundStyle(palette.fg)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(FailoverNoticeCopy.limitReachedBody(provider: providerDisplay, resetsAt: notice.resetsAt))
+                Text(FailoverNoticeCopy.limitReachedBody(
+                    provider: providerDisplay, resetsAt: notice.resetsAt, ownerAutoRotate: ownerAutoRotate
+                ))
                     .font(AgentFlowFont.body)
                     .foregroundStyle(palette.fg2)
                     .fixedSize(horizontal: false, vertical: true)

@@ -220,8 +220,8 @@ final class CompletionCheckTests: XCTestCase {
             """
             return DeskRealtimeFrameParser.parseSessionEvents(from: Data(frame.utf8), sessionId: "s-1")
         }
-        XCTAssertEqual(events("agent.item.started", "completion_check"), [.resync(sessionId: "s-1")])
-        XCTAssertEqual(events("agent.item.completed", "completion_check"), [.resync(sessionId: "s-1")])
+        XCTAssertEqual(events("agent.item.started", "completion_check"), [.changed(sessionId: "s-1")])
+        XCTAssertEqual(events("agent.item.completed", "completion_check"), [.changed(sessionId: "s-1")])
         XCTAssertEqual(events("agent.item.started", "completion_check", session: "s-2"), [])
         XCTAssertEqual(events("agent.item.started", "something_new"), [])
     }
@@ -283,7 +283,7 @@ final class CompletionCheckTests: XCTestCase {
 
     func testAnAutomaticMessageThatArrivesLiveIsOneThinLineAndNeverABubble() throws {
         let live = liveEvents(origin: #""completion_check""#)
-        XCTAssertEqual(live, [.resync(sessionId: "s-1")])
+        XCTAssertEqual(live, [.changed(sessionId: "s-1")])
         XCTAssertEqual(
             liveEvents(origin: #""completion_check""#, afterTurnEnds: true),
             [.terminal(sessionId: "s-1", turnId: "t-1")]
@@ -321,7 +321,7 @@ final class CompletionCheckTests: XCTestCase {
 
     func testAnUnknownOriginBreaksNothingAndKeepsTheMessage() throws {
         for origin in [#""a_new_origin""#, #""""#, "null", "7", "true", "{}", "[]"] {
-            XCTAssertEqual(liveEvents(origin: origin), [.resync(sessionId: "s-1")], origin)
+            XCTAssertEqual(liveEvents(origin: origin), [.changed(sessionId: "s-1")], origin)
             let message = """
             {"id":"u-2","kind":"user_message","status":"completed",
              "input":{"text":"이어서 해 줘","attachments":[],"origin":\(origin)}}
