@@ -260,6 +260,47 @@ fn is_codex_orchestration_alias(raw: &str) -> bool {
     matches!(raw.to_ascii_lowercase().as_str(), "default" | "auto")
 }
 
+pub const CODEX_INSTALL_METHODS: &[super::CliInstallMethodSpec] = &[
+    super::CliInstallMethodSpec {
+        method: super::CliInstallMethod::Npm,
+        version_source: super::OfficialVersionSource::NpmRegistry {
+            package: "@openai/codex",
+            github_release_repo: Some(("openai", "codex", &["rust-v", "v"])),
+        },
+        channel: "stable",
+        self_update_supported: true,
+        update_argv: &["update"],
+        min_compatible_version: Some("0.1.0"),
+        max_compatible_major: None,
+    },
+    super::CliInstallMethodSpec {
+        method: super::CliInstallMethod::Native,
+        version_source: super::OfficialVersionSource::GithubReleases {
+            owner: "openai",
+            repo: "codex",
+            tag_prefixes: &["rust-v", "v"],
+        },
+        channel: "stable",
+        self_update_supported: true,
+        update_argv: &["update"],
+        min_compatible_version: Some("0.1.0"),
+        max_compatible_major: None,
+    },
+    super::CliInstallMethodSpec {
+        method: super::CliInstallMethod::Homebrew,
+        version_source: super::OfficialVersionSource::GithubReleases {
+            owner: "openai",
+            repo: "codex",
+            tag_prefixes: &["rust-v", "v"],
+        },
+        channel: "stable",
+        self_update_supported: false,
+        update_argv: &[],
+        min_compatible_version: Some("0.1.0"),
+        max_compatible_major: None,
+    },
+];
+
 impl ProviderAdapter for CodexAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
@@ -434,9 +475,62 @@ impl ProviderAdapter for CodexAdapter {
             update_argv: &["update"],
             disable_auto_update_env: None,
             latest_version_source: Some("https://registry.npmjs.org/@openai/codex/latest"),
-            install_methods: crate::provider_update::CODEX_INSTALL_METHODS,
+            install_methods: CODEX_INSTALL_METHODS,
         },
     };
+
+    const HAS_DEDICATED_SUBSCRIPTION_PROBE: bool = true;
+    const USES_COORDINATED_AUTH: bool = true;
+
+    fn format_headless_worker_args(
+        &self,
+        args: &mut Vec<String>,
+        input: Option<String>,
+        exec_args: &[String],
+    ) -> Result<(), &'static str> {
+        if let Some(text) = input {
+            args.pop();
+            args.push(text);
+        }
+        let exec_pos = args.iter().position(|arg| arg == "exec").unwrap_or(0);
+        args.splice(exec_pos..exec_pos, exec_args.iter().cloned());
+        Ok(())
+    }
+
+    async fn check_post_update_account_auth(
+        &self,
+        input: super::PostUpdateAuthCheckInput,
+    ) -> crate::provider_update_auto::AccountAuthCheckState {
+        let run = crate::setup_status::run_account_cli_command(
+            &input.bin,
+            &["login", "status"],
+            &input.probe_env,
+            &input.extra_env,
+            &input.env_remove,
+            input.profile_env_key,
+        )
+        .await;
+        if run.timed_out {
+            return crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "codex_login_status_timeout".to_string(),
+            };
+        }
+        let combined = format!("{}\n{}", run.stdout, run.stderr);
+        let parsed = crate::setup_status::parse_codex_login(run.code, &combined);
+        let lower = combined.to_ascii_lowercase();
+        if parsed.logged_in {
+            crate::provider_update_auto::AccountAuthCheckState::Authenticated { identity: None }
+        } else if lower.contains("not logged in")
+            || lower.contains("login required")
+            || lower.contains("please login")
+        {
+            crate::provider_update_auto::AccountAuthCheckState::Unauthenticated
+        } else {
+            crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "codex_login_status_failed".to_string(),
+            }
+        }
+    }
 
     fn resolve_model_orchestration(
         &self,

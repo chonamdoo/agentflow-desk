@@ -94,6 +94,16 @@ pub struct AcpPermission {
 /// Adapter implementation for the `agy` (Antigravity ACP) provider.
 pub struct AgyAdapter;
 
+pub const AGY_INSTALL_METHODS: &[super::CliInstallMethodSpec] = &[super::CliInstallMethodSpec {
+    method: super::CliInstallMethod::Native,
+    version_source: super::OfficialVersionSource::None,
+    channel: "stable",
+    self_update_supported: true,
+    update_argv: &["update"],
+    min_compatible_version: Some("0.1.0"),
+    max_compatible_major: None,
+}];
+
 const REGISTRATION: &ProviderRegistration = ProviderId::Agy.registration();
 
 pub const AGY_CANDIDATE_ORCHESTRATOR_MODEL_IDS: [&str; 3] = [
@@ -304,9 +314,47 @@ impl ProviderAdapter for AgyAdapter {
             update_argv: &["update"],
             disable_auto_update_env: Some(("AGY_CLI_DISABLE_AUTO_UPDATE", "true")),
             latest_version_source: None,
-            install_methods: crate::provider_update::AGY_INSTALL_METHODS,
+            install_methods: AGY_INSTALL_METHODS,
         },
     };
+
+    const HAS_MANUAL_HOME_PTY_ENV: bool = true;
+    const TRACKS_HOST_USAGE_IN_SETUP_CACHE: bool = true;
+    const EFFORT_GATED_BY_CLASS_B: bool = true;
+    const REQUIRES_EXACT_PROFILE_DIR: bool = true;
+
+    async fn check_post_update_account_auth(
+        &self,
+        input: super::PostUpdateAuthCheckInput,
+    ) -> crate::provider_update_auto::AccountAuthCheckState {
+        let run =
+            crate::setup_status::run_cli_command(&input.bin, &["--version"], &input.probe_env)
+                .await;
+        if run.timed_out || run.code != Some(0) {
+            crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "agy_version_probe_failed".to_string(),
+            }
+        } else {
+            let initialized = if input.isolated {
+                input.resolved_profile_dir.as_deref().is_some_and(|p| {
+                    crate::agy_account::is_agy_dir_initialized(
+                        p,
+                        crate::agy_account::AgyDir::IsolatedCli,
+                    )
+                })
+            } else {
+                crate::agy_account::is_agy_dir_initialized(
+                    &input.probe_env.home,
+                    crate::agy_account::AgyDir::Host,
+                )
+            };
+            if initialized {
+                crate::provider_update_auto::AccountAuthCheckState::Authenticated { identity: None }
+            } else {
+                crate::provider_update_auto::AccountAuthCheckState::Unauthenticated
+            }
+        }
+    }
 
     fn resolve_model_orchestration(
         &self,

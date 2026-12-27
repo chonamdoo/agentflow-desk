@@ -80,7 +80,7 @@ fn parse_cli(cmd: &str, args: &[String]) -> Result<CliOpts, String> {
         warm_requests: 50,
         seed: 0x855,
         surface: "web".into(),
-        provider: "claude".into(),
+        provider: af_journey_runner::fake_cli::SESSION_PROVIDERS[0].into(),
         length: 6,
         ..CliOpts::default()
     };

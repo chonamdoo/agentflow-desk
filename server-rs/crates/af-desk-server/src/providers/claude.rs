@@ -1153,6 +1153,47 @@ fn is_claude_orchestration_alias(raw: &str) -> bool {
     )
 }
 
+pub const CLAUDE_INSTALL_METHODS: &[super::CliInstallMethodSpec] = &[
+    super::CliInstallMethodSpec {
+        method: super::CliInstallMethod::Native,
+        version_source: super::OfficialVersionSource::GithubReleases {
+            owner: "anthropics",
+            repo: "claude-code",
+            tag_prefixes: &["v"],
+        },
+        channel: "stable",
+        self_update_supported: true,
+        update_argv: &["update"],
+        min_compatible_version: Some("1.0.0"),
+        max_compatible_major: None,
+    },
+    super::CliInstallMethodSpec {
+        method: super::CliInstallMethod::Npm,
+        version_source: super::OfficialVersionSource::NpmRegistry {
+            package: "@anthropic-ai/claude-code",
+            github_release_repo: Some(("anthropics", "claude-code", &["v"])),
+        },
+        channel: "stable",
+        self_update_supported: true,
+        update_argv: &["update"],
+        min_compatible_version: Some("1.0.0"),
+        max_compatible_major: None,
+    },
+    super::CliInstallMethodSpec {
+        method: super::CliInstallMethod::Homebrew,
+        version_source: super::OfficialVersionSource::GithubReleases {
+            owner: "anthropics",
+            repo: "claude-code",
+            tag_prefixes: &["v"],
+        },
+        channel: "stable",
+        self_update_supported: false,
+        update_argv: &[],
+        min_compatible_version: Some("1.0.0"),
+        max_compatible_major: None,
+    },
+];
+
 impl ProviderAdapter for ClaudeAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport = OrchestrationTransport::StreamJson;
@@ -1334,9 +1375,76 @@ impl ProviderAdapter for ClaudeAdapter {
             latest_version_source: Some(
                 "https://api.github.com/repos/anthropics/claude-code/releases/latest",
             ),
-            install_methods: crate::provider_update::CLAUDE_INSTALL_METHODS,
+            install_methods: CLAUDE_INSTALL_METHODS,
         },
     };
+
+    const USES_LEGACY_TOKEN_RESEED: bool = true;
+
+    fn format_headless_worker_args(
+        &self,
+        args: &mut Vec<String>,
+        input: Option<String>,
+        exec_args: &[String],
+    ) -> Result<(), &'static str> {
+        let text_pos = args
+            .iter()
+            .position(|arg| arg == "-p")
+            .map_or(0, |index| index + 1);
+        args.splice(text_pos..text_pos, input);
+        args.extend(exec_args.iter().cloned());
+        Ok(())
+    }
+
+    async fn check_post_update_account_auth(
+        &self,
+        input: super::PostUpdateAuthCheckInput,
+    ) -> crate::provider_update_auto::AccountAuthCheckState {
+        let run = crate::setup_status::run_account_cli_command(
+            &input.bin,
+            &["auth", "status", "--json"],
+            &input.probe_env,
+            &input.extra_env,
+            &input.env_remove,
+            input.profile_env_key,
+        )
+        .await;
+        if run.timed_out {
+            return crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "claude_auth_status_timeout".to_string(),
+            };
+        }
+        let combined = format!("{}\n{}", run.stdout, run.stderr);
+        if let Some(parsed) = super::claude_auth::parse_claude_auth_status(&run.stdout)
+            .or_else(|| super::claude_auth::parse_claude_auth_status(&combined))
+        {
+            if parsed.logged_in {
+                let non_sub = parsed.auth_method.as_deref().is_some_and(|m| {
+                    matches!(
+                        m.to_ascii_lowercase().as_str(),
+                        "api_key" | "console" | "bedrock" | "vertex" | "foundry"
+                    )
+                });
+                if non_sub {
+                    crate::provider_update_auto::AccountAuthCheckState::Unauthenticated
+                } else {
+                    crate::provider_update_auto::AccountAuthCheckState::Authenticated {
+                        identity: parsed.account_id.or(parsed.email),
+                    }
+                }
+            } else {
+                crate::provider_update_auto::AccountAuthCheckState::Unauthenticated
+            }
+        } else if run.code != Some(0) {
+            crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "claude_auth_status_failed".to_string(),
+            }
+        } else {
+            crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "claude_auth_status_unparseable".to_string(),
+            }
+        }
+    }
 
     fn resolve_model_orchestration(
         &self,

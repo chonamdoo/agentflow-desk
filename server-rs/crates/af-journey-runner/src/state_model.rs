@@ -3170,7 +3170,7 @@ impl ModelOracle {
             "slug": APPROVAL_BOT_ID,
             "displayName": "C50 Approval Bot",
             "role": "assistant",
-            "agentHarness": "claude",
+            "agentHarness": ModelProvider::ALL[0].as_str(),
             "model": "claude-sonnet-4-6",
             "instructionsMd": "C50 approval race host bot"
         });
@@ -3836,7 +3836,7 @@ pub async fn run_sequence_against_real_server(
                         "slug": slug,
                         "displayName": display_name,
                         "role": "assistant",
-                        "agentHarness": "claude",
+                        "agentHarness": ModelProvider::ALL[0].as_str(),
                         "model": "claude-sonnet-4-6",
                         "instructionsMd": "C50 state model bot"
                     });
@@ -4455,7 +4455,7 @@ pub async fn run_sequence_against_real_server(
                         "slug": offline_bot_slug,
                         "displayName": format!("Offline Retry {idx}"),
                         "role": "assistant",
-                        "agentHarness": "claude",
+                        "agentHarness": ModelProvider::ALL[0].as_str(),
                         "model": "claude-sonnet-4-6",
                         "instructionsMd": "offline retry non-idempotent probe"
                     });

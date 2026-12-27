@@ -13,8 +13,13 @@ use url::Host;
 
 use crate::sandbox::validate_loopback_url;
 
-pub const SUPPORTED_PROVIDERS: [&str; 4] = ["claude", "codex", "agy", "cursor"];
-pub const SESSION_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
+const CLAUDE_ID: &str = "claude";
+const CODEX_ID: &str = "codex";
+const AGY_ID: &str = "agy";
+const CURSOR_ID: &str = "cursor";
+
+pub const SUPPORTED_PROVIDERS: [&str; 4] = [CLAUDE_ID, CODEX_ID, AGY_ID, CURSOR_ID];
+pub const SESSION_PROVIDERS: [&str; 3] = [CLAUDE_ID, CODEX_ID, AGY_ID];
 const DANGEROUS_FLAG_PREFIX: &str = "--dangerously-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -468,10 +473,10 @@ pub fn run_fake_cli_main(args: &[String]) -> i32 {
             rules: &rules,
         };
         match provider.as_str() {
-            "claude" => run_claude(&ctx, cli),
-            "codex" => run_codex(&ctx, cli),
-            "agy" => run_agy(&ctx, cli),
-            "cursor" => run_cursor(&ctx, cli),
+            CLAUDE_ID => run_claude(&ctx, cli),
+            CODEX_ID => run_codex(&ctx, cli),
+            AGY_ID => run_agy(&ctx, cli),
+            CURSOR_ID => run_cursor(&ctx, cli),
             other => Err(format!("unsupported provider: {other}")),
         }
     };
@@ -499,10 +504,10 @@ fn dump_env_audit(dir: &Path, provider: &str) -> Result<(), String> {
 
 fn rel_acct(provider: &str, sandbox_root: &str) -> Option<String> {
     let key = match provider {
-        "claude" => "CLAUDE_CONFIG_DIR",
-        "codex" => "CODEX_HOME",
-        "agy" => "AGY_HOME",
-        "cursor" => "CURSOR_CONFIG_DIR",
+        CLAUDE_ID => "CLAUDE_CONFIG_DIR",
+        CODEX_ID => "CODEX_HOME",
+        AGY_ID => "AGY_HOME",
+        CURSOR_ID => "CURSOR_CONFIG_DIR",
         _ => return None,
     };
     let val = std::env::var(key).ok()?;
@@ -924,8 +929,8 @@ fn run_claude(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
             return Ok(0);
         }
         let rec = InvocationRecord {
-            provider: "claude".into(),
-            account_env_key: rel_acct("claude", &ctx.cfg.sandbox_root),
+            provider: CLAUDE_ID.into(),
+            account_env_key: rel_acct(CLAUDE_ID, &ctx.cfg.sandbox_root),
             prompt_text: args.join(" "),
             cwd: record_cwd(&ctx.cfg.sandbox_root),
             ..InvocationRecord::default()
@@ -941,10 +946,10 @@ fn run_claude(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     let mcp_targets = fvals(args, "--mcp-config");
     let mcp_endpoints = extract_claude_mcp_endpoints(&mcp_targets);
     let rec = InvocationRecord {
-        provider: "claude".into(),
+        provider: CLAUDE_ID.into(),
         model: fval(args, "--model"),
         effort: fval(args, "--effort"),
-        account_env_key: rel_acct("claude", &ctx.cfg.sandbox_root),
+        account_env_key: rel_acct(CLAUDE_ID, &ctx.cfg.sandbox_root),
         instructions_text: fval(args, "--append-system-prompt"),
         prompt_text: claude_prompt_text(args, std::io::stdin().lock())?,
         resume_token: fval(args, "--resume"),
@@ -1070,7 +1075,7 @@ fn run_codex_app_server_io_with_home<R: BufRead, W: Write>(
             }
             "account/rateLimits/read" => json!({
                 "rateLimitsByLimitId": {
-                    "codex": { "limitId": "codex", "primary": { "used_percent": 30.0 } }
+                    "codex": { "limitId": CODEX_ID, "primary": { "used_percent": 30.0 } }
                 }
             }),
             "model/list" => json!({ "data": [] }),
@@ -1086,9 +1091,9 @@ fn run_codex_app_server_io_with_home<R: BufRead, W: Write>(
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| p.to_string());
                 let rec = InvocationRecord {
-                    provider: "codex".into(),
+                    provider: CODEX_ID.into(),
                     model: p["model"].as_str().map(ToString::to_string),
-                    account_env_key: rel_acct("codex", &ctx.cfg.sandbox_root),
+                    account_env_key: rel_acct(CODEX_ID, &ctx.cfg.sandbox_root),
                     instructions_text: Some(prompt.clone()),
                     prompt_text: prompt,
                     cwd: record_cwd(&ctx.cfg.sandbox_root),
@@ -1173,8 +1178,8 @@ fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
             return Ok(0);
         }
         let rec = InvocationRecord {
-            provider: "codex".into(),
-            account_env_key: rel_acct("codex", &ctx.cfg.sandbox_root),
+            provider: CODEX_ID.into(),
+            account_env_key: rel_acct(CODEX_ID, &ctx.cfg.sandbox_root),
             prompt_text: args.join(" "),
             cwd: record_cwd(&ctx.cfg.sandbox_root),
             ..InvocationRecord::default()
@@ -1204,10 +1209,10 @@ fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     let bypass_flags = collect_dangerous_flags(args, CODEX_VALUE_FLAGS);
     let prompt = codex_prompt_text(args, std::io::stdin().lock())?;
     let rec = InvocationRecord {
-        provider: "codex".into(),
+        provider: CODEX_ID.into(),
         model: fval(args, "-m").or_else(|| fval(args, "--model")),
         effort,
-        account_env_key: rel_acct("codex", &ctx.cfg.sandbox_root),
+        account_env_key: rel_acct(CODEX_ID, &ctx.cfg.sandbox_root),
         instructions_text: Some(prompt.clone()),
         prompt_text: prompt,
         resume_token: fval(args, "resume"),
@@ -1242,8 +1247,8 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
             return Ok(0);
         }
         let rec = InvocationRecord {
-            provider: "agy".into(),
-            account_env_key: rel_acct("agy", &ctx.cfg.sandbox_root),
+            provider: AGY_ID.into(),
+            account_env_key: rel_acct(AGY_ID, &ctx.cfg.sandbox_root),
             prompt_text: args.join(" "),
             cwd: record_cwd(&ctx.cfg.sandbox_root),
             ..InvocationRecord::default()
@@ -1346,10 +1351,10 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
                 }
                 let prompt = parts.join("\n");
                 let rec = InvocationRecord {
-                    provider: "agy".into(),
+                    provider: AGY_ID.into(),
                     model: model.clone(),
                     effort: effort.clone(),
-                    account_env_key: rel_acct("agy", &ctx.cfg.sandbox_root),
+                    account_env_key: rel_acct(AGY_ID, &ctx.cfg.sandbox_root),
                     instructions_text: Some(prompt.clone()),
                     prompt_text: prompt,
                     resume_token: resume.clone(),
@@ -1688,7 +1693,7 @@ fn extract_worker_pin_from_exec_args(
     let mut effort = None;
     let mut idx = 0;
     match normalized_provider.as_deref() {
-        Some("claude") | None => {
+        Some(CLAUDE_ID) | None => {
             while idx < exec_args.len() {
                 let raw = exec_args[idx].as_str();
                 let (flag, inline) = split_flag_token(raw);
@@ -1710,7 +1715,7 @@ fn extract_worker_pin_from_exec_args(
                 idx += 1;
             }
         }
-        Some("codex") => {
+        Some(CODEX_ID) => {
             while idx < exec_args.len() {
                 let raw = exec_args[idx].as_str();
                 let (flag, inline) = split_flag_token(raw);

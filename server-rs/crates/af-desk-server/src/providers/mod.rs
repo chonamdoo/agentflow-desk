@@ -141,6 +141,70 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub const fn has_manual_home_pty_env(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::HAS_MANUAL_HOME_PTY_ENV),+
+                }
+            }
+
+            pub const fn tracks_host_usage_in_setup_cache(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::TRACKS_HOST_USAGE_IN_SETUP_CACHE),+
+                }
+            }
+
+            pub const fn effort_gated_by_class_b(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::EFFORT_GATED_BY_CLASS_B),+
+                }
+            }
+
+            pub const fn requires_exact_profile_dir(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::REQUIRES_EXACT_PROFILE_DIR),+
+                }
+            }
+
+            pub const fn uses_legacy_token_reseed(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::USES_LEGACY_TOKEN_RESEED),+
+                }
+            }
+
+            pub const fn has_dedicated_subscription_probe(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::HAS_DEDICATED_SUBSCRIPTION_PROBE),+
+                }
+            }
+
+            pub const fn uses_coordinated_auth(self) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => <$adapter as ProviderAdapter>::USES_COORDINATED_AUTH),+
+                }
+            }
+
+            pub fn format_headless_worker_args(
+                self,
+                args: &mut Vec<String>,
+                input: Option<String>,
+                exec_args: &[String],
+            ) -> Result<(), &'static str> {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => $adapter.format_headless_worker_args(args, input, exec_args)),+
+                }
+            }
+
+            pub async fn check_post_update_account_auth(
+                self,
+                input: PostUpdateAuthCheckInput,
+            ) -> crate::provider_update_auto::AccountAuthCheckState {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.check_post_update_account_auth(input).await
+                    }),+
+                }
+            }
+
             pub fn reset_bound_identity_for_rebind(
                 self,
                 data_dir: &Path,
@@ -273,10 +337,18 @@ pub fn agy_read_only_unavailable_message() -> String {
 }
 
 pub fn agy_read_only_lock_reason(data_dir: Option<&Path>) -> crate::capability::Reason {
-    match read_only_lock_state(SupportedProvider::Agy, data_dir) {
-        Some((_, crate::capability::State::Unavailable(reason))) => reason,
-        _ => crate::capability::Reason::Disabled,
-    }
+    let target = af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly;
+    SupportedProvider::ALL
+        .into_iter()
+        .find_map(|provider| match read_only_lock_state(provider, data_dir) {
+            Some((spec, crate::capability::State::Unavailable(reason)))
+                if spec.capability == target =>
+            {
+                Some(reason)
+            }
+            _ => None,
+        })
+        .unwrap_or(crate::capability::Reason::Disabled)
 }
 
 pub fn read_only_capability_error(
@@ -532,7 +604,48 @@ pub fn ensure_provider_supports_bot_turn(
 }
 
 fn is_agy_provider_str(raw: &str) -> bool {
-    SupportedProvider::from_id(raw).ok() == Some(SupportedProvider::Agy)
+    SupportedProvider::from_id(raw).ok().is_some_and(|provider| {
+        matches!(
+            provider.descriptor().capabilities.read_only,
+            ReadOnlySupport::Locked(spec)
+                if spec.capability == af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly
+        )
+    })
+}
+
+pub fn default_mcp_provider_id() -> &'static str {
+    SupportedProvider::ALL
+        .into_iter()
+        .find(|p| p.provider_id().registration().default_mcp_provider)
+        .map_or(
+            af_protocol::providers::DEFAULT_SESSION_PROVIDER_ID,
+            SupportedProvider::id,
+        )
+}
+
+pub fn manual_home_pty_provider() -> Option<SupportedProvider> {
+    SupportedProvider::ALL
+        .into_iter()
+        .find(|p| p.has_manual_home_pty_env())
+}
+
+pub fn host_usage_provider() -> Option<SupportedProvider> {
+    SupportedProvider::ALL
+        .into_iter()
+        .find(|p| p.tracks_host_usage_in_setup_cache())
+}
+
+pub fn subagent_stop_provider_id() -> Option<&'static str> {
+    SupportedProvider::ALL
+        .into_iter()
+        .find(|p| p.descriptor().capabilities.subagent_stop)
+        .map(SupportedProvider::id)
+}
+
+pub fn coordinated_auth_provider() -> Option<SupportedProvider> {
+    SupportedProvider::ALL
+        .into_iter()
+        .find(|p| p.uses_coordinated_auth())
 }
 
 pub fn is_read_only_or_pm_session_role(role: &str) -> bool {
@@ -1825,6 +1938,16 @@ pub trait QuotaProbe {
     ) -> impl Future<Output = Option<Vec<crate::cli_turn_types::CliRateLimitWindow>>> + Send;
 }
 
+pub struct PostUpdateAuthCheckInput {
+    pub bin: PathBuf,
+    pub probe_env: SetupProbeEnv,
+    pub extra_env: BTreeMap<String, String>,
+    pub env_remove: Vec<String>,
+    pub profile_env_key: &'static str,
+    pub isolated: bool,
+    pub resolved_profile_dir: Option<PathBuf>,
+}
+
 /// Combined adapter contract implemented by every variant of `SupportedProvider`.
 pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
@@ -1836,7 +1959,34 @@ pub trait ProviderAdapter:
     const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
         af_protocol::session_todos::TodoTrackingCapability::UNKNOWN_FAIL_CLOSED;
     const RESET_BOUND_IDENTITY_ON_REBIND: bool = false;
+    const HAS_MANUAL_HOME_PTY_ENV: bool = false;
+    const TRACKS_HOST_USAGE_IN_SETUP_CACHE: bool = false;
+    const EFFORT_GATED_BY_CLASS_B: bool = false;
+    const REQUIRES_EXACT_PROFILE_DIR: bool = false;
+    const USES_LEGACY_TOKEN_RESEED: bool = false;
+    const HAS_DEDICATED_SUBSCRIPTION_PROBE: bool = false;
+    const USES_COORDINATED_AUTH: bool = false;
     const DESCRIPTOR: ProviderDescriptor;
+
+    fn format_headless_worker_args(
+        &self,
+        _args: &mut Vec<String>,
+        _input: Option<String>,
+        _exec_args: &[String],
+    ) -> Result<(), &'static str> {
+        Err("unsupported")
+    }
+
+    fn check_post_update_account_auth(
+        &self,
+        _input: PostUpdateAuthCheckInput,
+    ) -> impl Future<Output = crate::provider_update_auto::AccountAuthCheckState> + Send {
+        async {
+            crate::provider_update_auto::AccountAuthCheckState::CheckFailed {
+                reason_code: "account_auth_check_unavailable".to_string(),
+            }
+        }
+    }
 
     fn resolve_model_orchestration(
         &self,
@@ -4725,5 +4875,40 @@ pub(crate) mod tests {
         assert!(dbg.contains("[REDACTED]"));
         assert!(dbg.contains("--token=[REDACTED]"));
         assert!(dbg.contains("visible-value"));
+    }
+
+    #[test]
+    fn provider_descriptor_helpers_resolve_without_name_branching_and_ignore_unknown_ids() {
+        assert_eq!(default_mcp_provider_id(), "claude");
+        assert_eq!(manual_home_pty_provider(), Some(SupportedProvider::Agy));
+        assert_eq!(host_usage_provider(), Some(SupportedProvider::Agy));
+        assert_eq!(subagent_stop_provider_id(), Some("claude"));
+        assert_eq!(coordinated_auth_provider(), Some(SupportedProvider::Codex));
+        assert!(is_agy_provider_str("agy"));
+        assert!(is_agy_provider_str("antigravity"));
+        assert!(!is_agy_provider_str("claude"));
+        assert!(!is_agy_provider_str("codex"));
+        assert!(!is_agy_provider_str("kimi"));
+        assert!(!is_agy_provider_str("custom-cli"));
+        assert_eq!(
+            SupportedProvider::ALL
+                .into_iter()
+                .filter(|p| p.provider_id().registration().in_default_review_pool)
+                .map(SupportedProvider::id)
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
+        assert_eq!(
+            SupportedProvider::ALL
+                .into_iter()
+                .filter(|p| p.provider_id().registration().requires_review_opt_in)
+                .map(SupportedProvider::id)
+                .collect::<Vec<_>>(),
+            vec!["agy"]
+        );
+        assert_eq!(
+            SupportedProvider::Agy.format_headless_worker_args(&mut Vec::new(), None, &[]),
+            Err("unsupported")
+        );
     }
 }

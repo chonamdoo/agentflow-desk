@@ -344,7 +344,11 @@ pub async fn handle(
                 );
                 for window_id in appended {
                     window_meta.insert(
-                        ("agy".to_string(), "default:agy".to_string(), window_id),
+                        (
+                            crate::providers::agy_usage_probe::HOST_PROVIDER_ID.to_string(),
+                            crate::providers::agy_usage_probe::HOST_ACCOUNT_ID.to_string(),
+                            window_id,
+                        ),
                         crate::quota_summary::WindowScopeMeta {
                             auth_generation: 0,
                             observation_source:

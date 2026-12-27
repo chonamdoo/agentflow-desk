@@ -23,6 +23,8 @@ use crate::setup_status::{SetupCheck, fix_cmd, parse_version};
 /// Enables live `agy --version` and `agy usage --json` Class B probing by default.
 /// Backed by PR #575 (`docs/evidence/w7c-tier2-live/`: `agy usage --json` 5148.1ms / 3987.1ms < 15s).
 pub const AGY_USAGE_PROBE_ENABLED: bool = true;
+pub const HOST_PROVIDER_ID: &str = "agy";
+pub const HOST_ACCOUNT_ID: &str = "default:agy";
 /// Explicit Unship Trigger under ADR-0002 §2.3 and ADR-0023 for removing this Class B usage probe.
 pub const UNSHIP_TRIGGER: &str = "remove when agy CLI exposes an official machine-readable auth/quota status API without spawning usage --json";
 pub const AGY_USAGE_PROBE_ALLOW_ISOLATED_ACCOUNTS: bool = false;

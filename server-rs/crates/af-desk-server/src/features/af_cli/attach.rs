@@ -391,30 +391,7 @@ pub fn build_headless_worker_argv_with_policy(
         TurnTransport::AcpSession { .. } => return Err("unsupported"),
     };
     let (mut provider_args, input) = (spawn.args, spawn.input);
-    match provider {
-        SupportedProvider::Claude => {
-            let text_pos = provider_args
-                .iter()
-                .position(|arg| arg == "-p")
-                .map_or(0, |index| index + 1);
-            provider_args.splice(text_pos..text_pos, input);
-            provider_args.extend(exec_args.iter().cloned());
-        }
-        SupportedProvider::Codex => {
-            if let Some(text) = input {
-                provider_args.pop();
-                provider_args.push(text);
-            }
-            let exec_pos = provider_args
-                .iter()
-                .position(|arg| arg == "exec")
-                .unwrap_or(0);
-            provider_args.splice(exec_pos..exec_pos, exec_args.iter().cloned());
-        }
-        SupportedProvider::Agy => return Err("unsupported"),
-        #[cfg(feature = "synthetic-provider")]
-        _ => return Err("unsupported"),
-    }
+    provider.format_headless_worker_args(&mut provider_args, input, exec_args)?;
     let mut full = Vec::with_capacity(1 + provider_args.len());
     full.push(provider_bin.display().to_string());
     full.extend(provider_args);

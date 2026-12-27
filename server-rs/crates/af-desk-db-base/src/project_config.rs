@@ -191,7 +191,7 @@ pub fn project_config_schema_summary() -> Value {
                 "command": "pnpm dev",
                 "port": 5173
             },
-            "defaultProvider": "codex",
+            "defaultProvider": af_protocol::providers::DEFAULT_BOT_PROVIDER_ID,
             "checks": [
                 "pnpm typecheck",
                 {

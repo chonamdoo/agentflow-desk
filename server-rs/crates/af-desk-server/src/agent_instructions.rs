@@ -3016,7 +3016,7 @@ fn collect_claude_rule_files_recursive(
                 root: "project",
                 rel_path: &rel_path,
                 role: "rule",
-                provider: "claude",
+                provider: crate::providers::default_mcp_provider_id(),
                 scope: "project",
                 kind: "rule",
                 name,
@@ -3059,7 +3059,7 @@ fn collect_auto_memory_files(auto_mem_dir: &Path, project_id: Option<&str>, out:
             root: "auto_memory",
             rel_path: file_name,
             role: "auto_memory",
-            provider: "claude",
+            provider: crate::providers::default_mcp_provider_id(),
             scope: "local",
             kind: "auto_memory",
             name: file_name,
@@ -3214,27 +3214,20 @@ pub fn discover_agent_config_files(
         project_dir,
         clean_pid,
     ));
-    let user_claude_agents = home.join(".claude").join("agents");
-    let user_codex_agents = home.join(".codex").join("agents");
-    for (dir, provider, rel_prefix, ext) in [
-        (
-            user_claude_agents.as_path(),
-            SupportedProvider::Claude.id(),
-            ".claude/agents",
-            "md",
-        ),
-        (
-            user_codex_agents.as_path(),
-            SupportedProvider::Codex.id(),
-            ".codex/agents",
-            "toml",
-        ),
-    ] {
+    for supported in SupportedProvider::ALL {
+        let desc = supported.descriptor();
+        let (Some(rel_prefix), Some(ext)) = (
+            desc.skills.subagent_dir,
+            desc.skills.subagent_format.extension(),
+        ) else {
+            continue;
+        };
+        let user_dir = home.join(rel_prefix);
         collect_native_subagent_files(
             NativeScanSpec {
-                dir,
+                dir: user_dir.as_path(),
                 root: "home",
-                provider,
+                provider: desc.id,
                 scope: "user",
                 project_id: None,
                 rel_prefix,
@@ -3244,27 +3237,20 @@ pub fn discover_agent_config_files(
         );
     }
     if let Some(proj_dir) = project_dir {
-        let proj_claude_agents = proj_dir.join(".claude").join("agents");
-        let proj_codex_agents = proj_dir.join(".codex").join("agents");
-        for (dir, provider, rel_prefix, ext) in [
-            (
-                proj_claude_agents.as_path(),
-                SupportedProvider::Claude.id(),
-                ".claude/agents",
-                "md",
-            ),
-            (
-                proj_codex_agents.as_path(),
-                SupportedProvider::Codex.id(),
-                ".codex/agents",
-                "toml",
-            ),
-        ] {
+        for supported in SupportedProvider::ALL {
+            let desc = supported.descriptor();
+            let (Some(rel_prefix), Some(ext)) = (
+                desc.skills.subagent_dir,
+                desc.skills.subagent_format.extension(),
+            ) else {
+                continue;
+            };
+            let proj_agents_dir = proj_dir.join(rel_prefix);
             collect_native_subagent_files(
                 NativeScanSpec {
-                    dir,
+                    dir: proj_agents_dir.as_path(),
                     root: "project",
-                    provider,
+                    provider: desc.id,
                     scope: "project",
                     project_id: clean_pid,
                     rel_prefix,
@@ -3880,7 +3866,7 @@ fn discover_loaded_mcp_entries(
         {
             push_mcp_map_entries(
                 servers,
-                "claude",
+                crate::providers::default_mcp_provider_id(),
                 "project",
                 &mcp_json.display().to_string(),
                 clean_pid,
@@ -3895,9 +3881,16 @@ fn discover_loaded_mcp_entries(
         && let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw)
     {
         let file_str = claude_json.display().to_string();
+        let mcp_provider = crate::providers::default_mcp_provider_id();
         if let Some(Value::Object(servers)) = root.get("mcpServers") {
             push_mcp_map_entries(
-                servers, "claude", "user", &file_str, None, &mut seen, &mut out,
+                servers,
+                mcp_provider,
+                "user",
+                &file_str,
+                None,
+                &mut seen,
+                &mut out,
             );
         }
         if let Some(proj_dir) = project_dir {
@@ -3909,7 +3902,7 @@ fn discover_loaded_mcp_entries(
             {
                 push_mcp_map_entries(
                     proj_servers,
-                    "claude",
+                    mcp_provider,
                     "local",
                     &file_str,
                     clean_pid,

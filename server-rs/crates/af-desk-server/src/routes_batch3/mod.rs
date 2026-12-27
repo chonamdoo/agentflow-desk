@@ -912,9 +912,10 @@ impl<'a> Batch3Context<'a> {
                     message: "This subscription model is unavailable".into(),
                 });
             };
-            let agy_class_b_disabled = selected.provider
-                == crate::providers::SupportedProvider::Agy.id()
-                && crate::providers::agy_model_discovery::is_class_b_off();
+            let agy_class_b_disabled =
+                crate::providers::SupportedProvider::from_id(&selected.provider)
+                    .is_ok_and(crate::providers::SupportedProvider::effort_gated_by_class_b)
+                    && crate::providers::agy_model_discovery::is_class_b_off();
             let policy = if selected.efforts.is_empty() || agy_class_b_disabled {
                 EffortValidationPolicy::Unsupported
             } else {

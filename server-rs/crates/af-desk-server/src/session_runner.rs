@@ -1789,10 +1789,9 @@ pub fn evaluate_session_resume_policy(
                     use_structured_handoff: true,
                 };
             }
-        } else if matches!(
-            SupportedProvider::from_id(provider),
-            Ok(SupportedProvider::Claude)
-        ) {
+        } else if SupportedProvider::from_id(provider)
+            .is_ok_and(SupportedProvider::uses_legacy_token_reseed)
+        {
             let legacy_input = usage
                 .input_tokens
                 .saturating_add(usage.cache_read_tokens)
@@ -3751,8 +3750,11 @@ pub async fn resolve_agy_env_for_session(
     let accounts = run_db(db, |d| d.list_provider_accounts())
         .await
         .unwrap_or_default();
-    let matched =
-        select_active_account_for_provider(&accounts, SupportedProvider::Agy.id(), account_id);
+    let matched = select_active_account_for_provider(
+        &accounts,
+        crate::providers::agy_usage_probe::HOST_PROVIDER_ID,
+        account_id,
+    );
     let (home_dir, env_agy_home) = drivers::resolve_provider_agy_home_and_env(state, data_dir);
     resolve_agy_account_env(
         data_dir,
@@ -9507,7 +9509,9 @@ impl LiveTurnProgressProjector {
                                 turn_id: self.turn_id.clone(),
                                 item_id: entry_ref.item_id.clone(),
                                 child_thread_id: entry_ref.child_thread_id.clone(),
-                                provider: SupportedProvider::Claude.id().to_string(),
+                                provider: crate::providers::subagent_stop_provider_id()
+                                    .unwrap_or(af_protocol::providers::DEFAULT_SESSION_PROVIDER_ID)
+                                    .to_string(),
                                 task_id: stop_task_id,
                                 execution_gen: 0,
                             },
@@ -11085,7 +11089,7 @@ pub fn spawn_session_turn_with_provenance(
                 }
             };
 
-        let mut codex_auth_start_generation: Option<i64> = if provider == SupportedProvider::Codex {
+        let mut codex_auth_start_generation: Option<i64> = if provider.uses_coordinated_auth() {
             match crate::providers::codex_auth::preflight_codex_turn_account(
                 &data_dir,
                 resolved_account_id.as_deref(),
@@ -11395,12 +11399,17 @@ pub fn spawn_session_turn_with_provenance(
             env: account_env,
             env_remove: account_env_remove,
         };
-        let mut claude_turn_auth_generation = if provider == SupportedProvider::Claude
+        let mut claude_turn_auth_generation = if provider
+            .descriptor()
+            .account_env
+            .subscription_guard
+            == crate::providers::SubscriptionGuard::StripEnvAndPreflight
             && !runtime_account_env.env.contains_key("ANTHROPIC_API_KEY")
         {
+            let default_aid = format!("default:{}", provider.id());
             let target_aid = resolved_account_id
                 .as_deref()
-                .unwrap_or("default:claude")
+                .unwrap_or(&default_aid)
                 .to_string();
             if crate::providers::claude_auth::should_run_live_claude_preflight(
                 &data_dir,
@@ -14308,8 +14317,7 @@ pub fn spawn_session_turn_with_provenance(
                     error.resets_at.as_deref(),
                     &error.message,
                 );
-                let (final_error_code, final_error_message) = if provider
-                    == SupportedProvider::Codex
+                let (final_error_code, final_error_message) = if provider.uses_coordinated_auth()
                     && let Some(codex_started_gen) = codex_auth_start_generation
                 {
                     let rec = crate::providers::codex_auth::reconcile_codex_turn_error(

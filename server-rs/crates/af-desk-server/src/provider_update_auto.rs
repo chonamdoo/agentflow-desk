@@ -27,13 +27,10 @@ use sha2::{Digest, Sha256};
 use crate::agent_instructions::discover_agent_skills_with_overrides;
 use crate::model_discovery::ChildDiscoveryEnv;
 use crate::provider_update::{AfActiveRunsState, provider_update_in_progress_response};
-use crate::providers::claude_auth::parse_claude_auth_status;
 pub use crate::providers::drivers::resolve_account_env_for_spec;
 use crate::providers::{DiscoveryContext, SupportedProvider};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
-use crate::setup_status::{
-    SetupProbeEnv, find_executable, parse_codex_login, run_account_cli_command, run_cli_command,
-};
+use crate::setup_status::{SetupProbeEnv, find_executable};
 
 pub const AUTO_UPDATE_SOAK_WINDOW_SECS: i64 = 86_400;
 pub const AUTO_UPDATE_RETRY_BACKOFF_SECS: i64 = 86_400;
@@ -917,7 +914,8 @@ pub fn inspect_provider_busy_state(
         )?;
         let bot_rows = bot_stmt.query_map(params![now_ms], |r| r.get::<_, Option<String>>(0))?;
         for row in bot_rows {
-            let harness = row?.unwrap_or_else(|| "codex".to_string());
+            let harness =
+                row?.unwrap_or_else(|| af_protocol::providers::DEFAULT_BOT_PROVIDER_ID.to_string());
             if SupportedProvider::from_id(&harness) == Ok(provider) {
                 return Ok(true);
             }
@@ -1106,116 +1104,17 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
         let env_remove = spec.subscription_removals(isolated);
         let profile_env_key = spec.profile_dir.env_var_name();
         Box::pin(async move {
-            match provider {
-                SupportedProvider::Claude => {
-                    let run = run_account_cli_command(
-                        &bin,
-                        &["auth", "status", "--json"],
-                        &probe_env_owned,
-                        &extra_env,
-                        &env_remove,
-                        profile_env_key,
-                    )
-                    .await;
-                    if run.timed_out {
-                        return AccountAuthCheckState::CheckFailed {
-                            reason_code: "claude_auth_status_timeout".to_string(),
-                        };
-                    }
-                    let combined = format!("{}\n{}", run.stdout, run.stderr);
-                    if let Some(parsed) = parse_claude_auth_status(&run.stdout)
-                        .or_else(|| parse_claude_auth_status(&combined))
-                    {
-                        if parsed.logged_in {
-                            let non_sub = parsed.auth_method.as_deref().is_some_and(|m| {
-                                matches!(
-                                    m.to_ascii_lowercase().as_str(),
-                                    "api_key" | "console" | "bedrock" | "vertex" | "foundry"
-                                )
-                            });
-                            if non_sub {
-                                AccountAuthCheckState::Unauthenticated
-                            } else {
-                                AccountAuthCheckState::Authenticated {
-                                    identity: parsed.account_id.or(parsed.email),
-                                }
-                            }
-                        } else {
-                            AccountAuthCheckState::Unauthenticated
-                        }
-                    } else if run.code != Some(0) {
-                        AccountAuthCheckState::CheckFailed {
-                            reason_code: "claude_auth_status_failed".to_string(),
-                        }
-                    } else {
-                        AccountAuthCheckState::CheckFailed {
-                            reason_code: "claude_auth_status_unparseable".to_string(),
-                        }
-                    }
-                }
-                SupportedProvider::Codex => {
-                    let run = run_account_cli_command(
-                        &bin,
-                        &["login", "status"],
-                        &probe_env_owned,
-                        &extra_env,
-                        &env_remove,
-                        profile_env_key,
-                    )
-                    .await;
-                    if run.timed_out {
-                        return AccountAuthCheckState::CheckFailed {
-                            reason_code: "codex_login_status_timeout".to_string(),
-                        };
-                    }
-                    let combined = format!("{}\n{}", run.stdout, run.stderr);
-                    let parsed = parse_codex_login(run.code, &combined);
-                    let lower = combined.to_ascii_lowercase();
-                    if parsed.logged_in {
-                        AccountAuthCheckState::Authenticated { identity: None }
-                    } else if lower.contains("not logged in")
-                        || lower.contains("login required")
-                        || lower.contains("please login")
-                    {
-                        AccountAuthCheckState::Unauthenticated
-                    } else {
-                        AccountAuthCheckState::CheckFailed {
-                            reason_code: "codex_login_status_failed".to_string(),
-                        }
-                    }
-                }
-                SupportedProvider::Agy => {
-                    let run = run_cli_command(&bin, &["--version"], &probe_env_owned).await;
-                    if run.timed_out || run.code != Some(0) {
-                        AccountAuthCheckState::CheckFailed {
-                            reason_code: "agy_version_probe_failed".to_string(),
-                        }
-                    } else {
-                        let initialized = if isolated {
-                            resolved_profile_dir.as_deref().is_some_and(|p| {
-                                crate::agy_account::is_agy_dir_initialized(
-                                    p,
-                                    crate::agy_account::AgyDir::IsolatedCli,
-                                )
-                            })
-                        } else {
-                            crate::agy_account::is_agy_dir_initialized(
-                                &probe_env_owned.home,
-                                crate::agy_account::AgyDir::Host,
-                            )
-                        };
-                        if initialized {
-                            AccountAuthCheckState::Authenticated { identity: None }
-                        } else {
-                            AccountAuthCheckState::Unauthenticated
-                        }
-                    }
-                }
-                #[cfg(feature = "synthetic-provider")]
-                _ => AccountAuthCheckState::CheckFailed {
-                    reason_code: "account_auth_check_unavailable".to_string(),
-                },
-            }
+            provider
+                .check_post_update_account_auth(crate::providers::PostUpdateAuthCheckInput {
+                    bin,
+                    probe_env: probe_env_owned,
+                    extra_env,
+                    env_remove,
+                    profile_env_key,
+                    isolated,
+                    resolved_profile_dir,
+                })
+                .await
         })
     }
 
