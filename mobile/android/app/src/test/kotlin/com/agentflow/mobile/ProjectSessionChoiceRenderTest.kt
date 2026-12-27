@@ -143,10 +143,29 @@ class ProjectSessionChoiceRenderTest {
     }
 
     @Test
-    fun aSinglePickerSessionCardWithSeveralPicksIsNotNarrowedToOne() {
+    fun aSinglePickerSessionCardTakesSeveralPicksButNeverAnEmptyAnswer() {
         val blocks = expressChoice.replace(""""id":"c4",""", """"id":"c4","variant":"multipleSelection",""")
-        val item = assistantMessage(blocks = blocks).genuiBlocks.single() as GenUiGateResult.Allowed
-        assertEquals(true, item.payload.composed?.inputs?.single()?.multiple)
+        val submitted = mutableListOf<String>()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    SessionMessageRow(assistantMessage(blocks = blocks), onChoiceSubmit = { submitted += it })
+                }
+            }
+        }
+        fun option(id: String) = composeRule.onNodeWithTag("composed_option_$id").performScrollTo()
+        fun send() = composeRule.onNodeWithTag("composed_button_c5").performScrollTo()
+
+        send().assertIsNotEnabled().performClick()
+        assertTrue(submitted.isEmpty())
+        option("canary").performClick()
+        send().assertIsEnabled()
+        option("canary").performClick()
+        send().assertIsNotEnabled()
+        option("bluegreen").performClick()
+        option("canary").performClick()
+        send().assertIsEnabled().performClick()
+        assertEquals(listOf("배포 전략 선택\n선택: 블루그린 배포, 카나리 배포"), submitted)
     }
 
     @Test

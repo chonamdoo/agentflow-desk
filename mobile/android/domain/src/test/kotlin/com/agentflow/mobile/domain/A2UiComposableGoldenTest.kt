@@ -196,6 +196,55 @@ class A2UiComposableGoldenTest {
         val emptied = toggle(removed, "a")
         assertEquals(emptyList<String>(), emptied.surface?.dataModel?.get("picks"))
         assertEquals("false", emptied.buttons.single().value)
+
+        val restored = listOf("""{"picks":"b"}""", """{"picks":["b","b"]}""").map { model ->
+            val card = card(model, multiple)
+            val input = card.inputs.single()
+            val back = input.toggled(input.toggled(input.value, "a"), "a")
+            (A2UiComposer.live(card, mapOf(input.key to back)) as ComposedVerdict.Rendered).card.surface?.dataModel?.get("picks")
+        }
+        assertEquals(listOf(listOf("b"), listOf("b")), restored)
+    }
+
+    @Test
+    fun requiredInputsAndChecksCloseTheButtonUntilTheyAreMet() {
+        fun open(field: String, model: String, typed: Map<String, String> = emptyMap(), button: String = ""): Boolean {
+            val composed = A2UiComposer.compose(
+                surfaceWith(
+                    model,
+                    """{"id":"root","component":"Card","child":"col"}""",
+                    """{"id":"col","component":"Column","children":["go","field"]}""",
+                    """{"id":"field",$field}""",
+                    """{"id":"go","component":"Button","text":"보내기",$button"action":{"event":{"name":"form.submit"}}}""",
+                ),
+            ) as ComposedVerdict.Rendered
+            val live = A2UiComposer.live(composed.card, typed) as ComposedVerdict.Rendered
+            return live.card.buttons.single().value == "true"
+        }
+        val pick = """"component":"ChoicePicker","variant":"multipleSelection","required":true,"options":[{"id":"a","label":"가"}]"""
+        val bound = """$pick,"value":{"@path":"/v"}"""
+        val text = """"component":"TextField","label":"이름","value":{"@path":"/v"}"""
+        val rule = """[{"condition":{"@call":"required","args":{"value":{"@path":"/v"}}},"message":"고르세요"}]"""
+        val cases = listOf(
+            "empty list" to open(bound, """{"v":[]}"""),
+            "blank entry" to open(bound, """{"v":[""]}"""),
+            "unknown option" to open(bound, """{"v":["gone"]}"""),
+            "picked" to open(bound, "{}", mapOf("/v" to """["a"]""")),
+            "unbound empty" to open(pick, "{}"),
+            "unbound picked" to open(pick, "{}", mapOf("field" to """["a"]""")),
+            "blank text" to open("""$text,"required":true""", """{"v":" "}"""),
+            "typed text" to open("""$text,"required":true""", "{}", mapOf("/v" to "남두")),
+            "unchecked box" to open(""""component":"CheckBox","label":"동의","required":true,"value":{"@path":"/v"}""", """{"v":false}"""),
+            "input check unmet" to open("""$text,"checks":$rule""", "{}"),
+            "input check met" to open("""$text,"checks":$rule""", """{"v":"x"}"""),
+            "button check unmet" to open(text, "{}", button = """"@checks":$rule,"""),
+            "button check met" to open(text, """{"v":"x"}""", button = """"@checks":$rule,"""),
+            "broken checks" to open("""$text,"checks":true""", """{"v":"x"}"""),
+        )
+        assertEquals(
+            listOf("picked", "unbound picked", "typed text", "input check met", "button check met"),
+            cases.filter { it.second }.map { it.first },
+        )
     }
 
     @Test

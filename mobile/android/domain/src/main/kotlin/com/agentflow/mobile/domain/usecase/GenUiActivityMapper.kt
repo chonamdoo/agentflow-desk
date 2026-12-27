@@ -1,11 +1,13 @@
 package com.agentflow.mobile.domain.usecase
 
 import com.agentflow.mobile.core.model.A2UiComposer
+import com.agentflow.mobile.core.model.ComposedType
 import com.agentflow.mobile.core.model.ComposedVerdict
 import com.agentflow.mobile.core.agui.AgUiActivity
 import com.agentflow.mobile.core.model.A2UiIdentity
 import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.A2UiReadResult
+import com.agentflow.mobile.core.model.A2UiSurface
 import com.agentflow.mobile.core.model.A2UiSurfaceReader
 import com.agentflow.mobile.core.model.A2UiValidationResult
 import com.agentflow.mobile.core.model.DecisionEvidenceJsonParser
@@ -437,9 +439,11 @@ object GenUiActivityMapper {
         if (A2UiComposer.compose(unlinked) == ComposedVerdict.Refused) return refused
         val ready = A2UiSurfaceReader.read(content, submissionId) as? A2UiReadResult.Ready ?: return null
         val sessionInput = A2UiSurfaceReader.check(content, submissionId, session = isPastSession)?.result
-        val verdict = A2UiComposer.compose(ready.surface)
-        val picksSeveral = verdict is ComposedVerdict.Rendered && verdict.card.inputs.any { it.multiple }
-        if (sessionInput is A2UiValidationResult.Valid && sessionInput.payload.sessionInput && !picksSeveral) return null
+        val composed = A2UiComposer.compose(ready.surface)
+        val isSessionInput = sessionInput is A2UiValidationResult.Valid && sessionInput.payload.sessionInput
+        val picksSeveral = composed is ComposedVerdict.Rendered && composed.card.inputs.any { it.multiple }
+        if (isSessionInput && !picksSeveral) return null
+        val verdict = if (isSessionInput) A2UiComposer.compose(withRequiredPicker(ready.surface)) else composed
         return when (verdict) {
             is ComposedVerdict.Rendered -> header.copy(
                 componentType = GenUiAllowedKind.COMPOSED.wireType,
@@ -454,6 +458,12 @@ object GenUiActivityMapper {
             ComposedVerdict.Refused -> refused
         }
     }
+
+    private fun withRequiredPicker(surface: A2UiSurface): A2UiSurface = surface.copy(
+        components = surface.components.map { node ->
+            if (node.component == ComposedType.CHOICE.component) node.copy(props = node.props + ("required" to true)) else node
+        },
+    )
 
     private fun JsonObject.scalar(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
 
