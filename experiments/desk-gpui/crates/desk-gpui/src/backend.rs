@@ -708,7 +708,11 @@ pub enum BackendMsg {
         result: Result<(), String>,
     },
     BotTemplatesLoaded(Result<BotTemplatesResponse, String>),
-    BotCreateOptionsLoaded(Result<BotCreateOptionsResponse, String>),
+    BotCreateOptionsLoaded {
+        request_seq: u64,
+        connection_cycle: u64,
+        result: Result<BotCreateOptionsResponse, String>,
+    },
     BotImportPreviewReady(Result<Box<BotImportPreviewOutcome>, String>),
     BotImportApprovalCreated {
         intent_id: String,
@@ -2485,6 +2489,7 @@ pub struct BackendController {
     self_improvement_export_gen: AtomicU64,
     work_items_req_seq: AtomicU64,
     work_items_history_req_seq: AtomicU64,
+    create_options_req_seq: AtomicU64,
     resolved_inbox_seq: AtomicU64,
     settings_order: Mutex<SettingsOrder>,
     quota_requests: QuotaRequests,
@@ -2846,6 +2851,7 @@ impl BackendController {
             self_improvement_export_gen: AtomicU64::new(0),
             work_items_req_seq: AtomicU64::new(0),
             work_items_history_req_seq: AtomicU64::new(0),
+            create_options_req_seq: AtomicU64::new(0),
             resolved_inbox_seq: AtomicU64::new(0),
             settings_order: Default::default(),
             quota_requests: Default::default(),
@@ -7896,21 +7902,36 @@ impl BackendController {
         });
     }
 
-    pub fn load_bot_create_options(&self) {
+    pub fn invalidate_bot_create_options(&self) {
+        self.create_options_req_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn load_bot_create_options(&self) -> (u64, Option<u64>) {
+        let request_seq = self.create_options_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::BotCreateOptionsLoaded(Err(
-                "Nara 서버에 연결되지 않았습니다.".to_string(),
-            )));
-            return;
+            let _ = self.ui_tx.try_send(BackendMsg::BotCreateOptionsLoaded {
+                request_seq,
+                connection_cycle: 0,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return (request_seq, Some(0));
         };
+        let connection_cycle = client.gate().connection_cycle();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .get_bot_create_options()
                 .await
                 .map_err(|err| err.to_string());
-            let _ = tx.send(BackendMsg::BotCreateOptionsLoaded(res)).await;
+            let _ = tx
+                .send(BackendMsg::BotCreateOptionsLoaded {
+                    request_seq,
+                    connection_cycle,
+                    result: res,
+                })
+                .await;
         });
+        (request_seq, Some(connection_cycle))
     }
 
     pub fn preview_bot_template(&self, template_id: String, pack_version: u32) {

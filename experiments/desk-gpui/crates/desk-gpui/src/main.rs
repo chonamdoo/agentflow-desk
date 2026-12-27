@@ -13205,7 +13205,13 @@ impl DeskApp {
                     cx.notify();
                 });
                 self.backend.load_bot_templates();
-                self.backend.load_bot_create_options();
+                let (request_seq, connection_cycle) = self.backend.load_bot_create_options();
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal
+                        .state
+                        .begin_create_options_load(request_seq, connection_cycle);
+                    cx.notify();
+                });
                 cx.notify();
             }
             BackendMsg::OpenCreateRoomModal => {
@@ -13222,9 +13228,12 @@ impl DeskApp {
             }
             BackendMsg::CloseAddBotModal => {
                 self.show_add_bot_modal = false;
+                self.backend.invalidate_bot_create_options();
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal.state.submitting = false;
                     modal.state.error_message = None;
+                    modal.state.hosts_request_seq = 0;
+                    modal.state.hosts_connection_cycle = None;
                     modal.state.import_state.committing = false;
                     modal.state.import_state.error_message = None;
                     cx.notify();
@@ -13306,10 +13315,22 @@ impl DeskApp {
                     cx.notify();
                 });
             }
-            BackendMsg::BotCreateOptionsLoaded(result) => {
+            BackendMsg::BotCreateOptionsLoaded {
+                request_seq,
+                connection_cycle,
+                result,
+            } => {
+                if !self.show_add_bot_modal {
+                    return;
+                }
                 self.add_bot_modal.update(cx, |modal, cx| {
-                    modal.state.apply_create_options_result(result);
-                    cx.notify();
+                    if modal.state.apply_create_options_result_for(
+                        request_seq,
+                        connection_cycle,
+                        result,
+                    ) {
+                        cx.notify();
+                    }
                 });
             }
             BackendMsg::BotImportPreviewReady(result) => {

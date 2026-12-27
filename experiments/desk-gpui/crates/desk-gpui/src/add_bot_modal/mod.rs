@@ -885,6 +885,10 @@ pub struct AddBotModalState {
     pub write_mode: BotWriteModeChoice,
     pub lock_safe_tier: bool,
     pub hosts: Vec<ExecHostChoice>,
+    pub hosts_error: Option<String>,
+    pub hosts_loaded: bool,
+    pub hosts_request_seq: u64,
+    pub hosts_connection_cycle: Option<u64>,
     pub selected_host_id: String,
     pub selected_agent_harness: String,
     pub resolve_host_id: Option<String>,
@@ -939,6 +943,10 @@ impl Default for AddBotModalState {
             write_mode: BotWriteModeChoice::ReadOnly,
             lock_safe_tier: false,
             hosts: vec![ExecHostChoice::local_default()],
+            hosts_error: None,
+            hosts_loaded: false,
+            hosts_request_seq: 0,
+            hosts_connection_cycle: None,
             selected_host_id: "local".to_string(),
             selected_agent_harness: String::new(),
             resolve_host_id: None,
@@ -1042,6 +1050,13 @@ impl AddBotModalState {
         self.ensure_valid_picker_selection();
     }
 
+    pub fn begin_create_options_load(&mut self, request_seq: u64, connection_cycle: Option<u64>) {
+        self.hosts_request_seq = request_seq;
+        self.hosts_connection_cycle = connection_cycle;
+        self.hosts_error = None;
+        self.hosts_loaded = false;
+    }
+
     pub fn set_create_options(&mut self, options: &BotCreateOptionsResponse) {
         let mut hosts: Vec<ExecHostChoice> = options
             .hosts
@@ -1053,6 +1068,8 @@ impl AddBotModalState {
             hosts.push(ExecHostChoice::local_default());
         }
         self.hosts = hosts;
+        self.hosts_error = None;
+        self.hosts_loaded = true;
         self.ensure_valid_host_selection();
         if let Some(resolving) = &self.resolve_host_id
             && !self
@@ -1064,16 +1081,27 @@ impl AddBotModalState {
         }
     }
 
-    pub fn apply_create_options_result(
+    pub fn apply_create_options_result_for(
         &mut self,
+        request_seq: u64,
+        connection_cycle: u64,
         result: Result<BotCreateOptionsResponse, String>,
-    ) {
-        if let Ok(options) = result {
-            self.set_create_options(&options);
-        } else if self.hosts.is_empty() {
-            self.hosts = vec![ExecHostChoice::local_default()];
-            self.ensure_valid_host_selection();
+    ) -> bool {
+        if request_seq != self.hosts_request_seq
+            || self.hosts_connection_cycle != Some(connection_cycle)
+        {
+            return false;
         }
+        match result {
+            Ok(options) => self.set_create_options(&options),
+            Err(err) => {
+                self.hosts.clear();
+                self.hosts_loaded = false;
+                self.hosts_error = Some(err);
+                self.resolve_host_id = None;
+            }
+        }
+        true
     }
 
     fn default_selectable_host_id(&self) -> String {
@@ -1340,6 +1368,7 @@ impl AddBotModalState {
         self.approval_tier = ApprovalTier::AskEveryTime;
         self.write_mode = BotWriteModeChoice::ReadOnly;
         self.lock_safe_tier = false;
+        self.hosts_error = None;
         self.selected_host_id = self.default_selectable_host_id();
         self.selected_agent_harness = self
             .registry
@@ -2300,10 +2329,10 @@ impl AddBotModalState {
         if self.subagent_mode == SubagentModeChoice::Manual && self.subagent_slots.is_empty() {
             return Err("직접 지정 모드에서는 서브 에이전트를 1개 이상 추가해 주세요.".to_string());
         }
-        if self
+        if !self
             .hosts
             .iter()
-            .any(|h| h.host_id == self.selected_host_id && !h.available)
+            .any(|h| h.host_id == self.selected_host_id && h.available)
         {
             return Err("선택한 실행 기기에서는 지금 봇을 실행할 수 없습니다.".to_string());
         }
@@ -5736,20 +5765,7 @@ impl AddBotModal {
                                 ),
                         ),
                 );
-            if host.is_default {
-                row = row.child(
-                    div()
-                        .px(px(space::S2U))
-                        .py(px(space::S0_5U))
-                        .rounded(px(radius::PILL))
-                        .bg(rgb(palette.s1))
-                        .border_1()
-                        .border_color(rgba(palette.line))
-                        .text_size(px(type_scale::XS3))
-                        .text_color(rgb(palette.fg3))
-                        .child("기본"),
-                );
-            } else if !host.available {
+            if !host.available {
                 let resolve_id = host.host_id.clone();
                 row = row.child(
                     div()
@@ -5772,6 +5788,19 @@ impl AddBotModal {
                             cx.notify();
                         }))
                         .child("해결"),
+                );
+            } else if host.is_default {
+                row = row.child(
+                    div()
+                        .px(px(space::S2U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::PILL))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg3))
+                        .child("기본"),
                 );
             }
             host_list = host_list.child(row);
@@ -6315,6 +6344,12 @@ impl AddBotModal {
                             .child("어디서 돌까요"),
                     )
                     .child(host_list)
+                    .when_some(self.state.hosts_error.clone(), |d, err| {
+                        d.child(
+                            render_danger_notice(danger_bg, danger_border, danger_fg)
+                                .child(format!("실행 기기 목록을 불러오지 못했습니다: {err}")),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(px(type_scale::XS2))
@@ -10641,8 +10676,21 @@ mod tests {
         let mut state = AddBotModalState::default();
         state.selected_host_id = "mini-office".to_string();
         state.resolve_host_id = Some("mini-office".to_string());
-        state.set_create_options(&options);
+        state.begin_create_options_load(2, Some(7));
+        assert!(!state.apply_create_options_result_for(
+            1,
+            7,
+            Ok(BotCreateOptionsResponse::default())
+        ));
+        assert!(!state.apply_create_options_result_for(
+            2,
+            6,
+            Ok(BotCreateOptionsResponse::default())
+        ));
+        assert!(state.apply_create_options_result_for(2, 7, Ok(options)));
         assert_eq!(state.hosts.len(), 3);
+        assert!(state.hosts_loaded);
+        assert!(state.hosts_error.is_none());
         assert_eq!(state.selected_host_id, "local");
         assert_eq!(state.resolve_host_id.as_deref(), Some("mini-office"));
         assert!(!state.hosts[1].available);
@@ -10661,13 +10709,17 @@ mod tests {
             .expect("build request with selectable remote host");
         assert_eq!(req.exec_host_id.as_deref(), Some("lab-linux"));
 
-        state.apply_create_options_result(Err("offline".to_string()));
-        assert_eq!(state.hosts.len(), 3);
-        assert_eq!(state.selected_host_id, "lab-linux");
+        state.begin_create_options_load(3, Some(7));
+        assert!(state.apply_create_options_result_for(3, 7, Err("offline".to_string())));
+        assert!(state.hosts.is_empty());
+        assert!(!state.hosts_loaded);
+        assert_eq!(state.hosts_error.as_deref(), Some("offline"));
+        assert!(state.build_request().is_err());
 
         state.set_create_options(&BotCreateOptionsResponse::default());
         assert_eq!(state.hosts.len(), 1);
         assert_eq!(state.hosts[0].host_id, "local");
         assert_eq!(state.selected_host_id, "local");
+        assert!(state.hosts_error.is_none());
     }
 }

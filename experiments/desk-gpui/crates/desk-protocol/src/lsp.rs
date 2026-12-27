@@ -5,8 +5,10 @@ pub use af_protocol::feature_discovery::{
 use af_protocol::lsp_document::LspDocumentIdentity;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
+use std::time::Duration;
 
 const MAX_QUERY_BYTES: usize = 1024 * 1024;
+pub const LSP_INSTALL_REQUEST_TIMEOUT: Duration = Duration::from_secs(135);
 pub const LSP_ACTION_APPROVE: &str = "lsp.install.approve";
 pub const LSP_ACTION_DEFER: &str = "lsp.install.defer";
 pub const LSP_ACTION_CONTINUE_WITHOUT: &str = "lsp.install.continue_without";
@@ -162,6 +164,8 @@ pub struct ServerStatus {
     pub install_state: InstallState,
     #[serde(default)]
     pub last_install_error: Option<String>,
+    #[serde(default)]
+    pub pending_proposal: Option<InstallPreviewResponse>,
 }
 
 impl ServerStatus {
@@ -416,7 +420,12 @@ impl DeskClient {
             return Err(DeskError::InvalidConfig("owner approval required".into()));
         }
         let url = self.config().http_url("api/lsp/install/action")?;
-        self.post_url_json(url, request).await
+        if request.action == LSP_ACTION_APPROVE {
+            self.post_url_json_with_timeout(url, request, LSP_INSTALL_REQUEST_TIMEOUT)
+                .await
+        } else {
+            self.post_url_json(url, request).await
+        }
     }
 
     pub async fn approve_lsp_install(
@@ -433,7 +442,8 @@ impl DeskClient {
             intent_hash: intent_hash.to_owned(),
             origin: ApprovalOrigin::Owner,
         };
-        self.post_url_json(url, &req).await
+        self.post_url_json_with_timeout(url, &req, LSP_INSTALL_REQUEST_TIMEOUT)
+            .await
     }
 
     pub async fn cancel_lsp_install(
@@ -646,5 +656,55 @@ mod tests {
             }))
             .unwrap_err();
         assert!(matches!(err, DeskError::InvalidConfig(_)));
+        assert!(LSP_INSTALL_REQUEST_TIMEOUT >= Duration::from_secs(135));
+
+        let with_pending: ServerStatus = serde_json::from_value(json!({
+            "language": "rust",
+            "serverName": "rust-analyzer",
+            "installed": false,
+            "installState": "pending_approval",
+            "pendingProposal": {
+                "proposal": {
+                    "approvalId": "appr-1",
+                    "intentHash": "hash-1",
+                    "owner": "local-owner",
+                    "host": "127.0.0.1",
+                    "root": "/var/lib/nara-data",
+                    "policyGeneration": 1,
+                    "language": "rust",
+                    "serverName": "rust-analyzer",
+                    "version": "2026-12-01",
+                    "source": {
+                        "officialProvider": "github-rust-lang",
+                        "httpsUrl": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-01/rust-analyzer",
+                        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                        "sizeBytes": 100
+                    },
+                    "targetPath": "/var/lib/nara-data/lsp/rust-analyzer",
+                    "requiredPermissions": {
+                        "outboundDomain": "github.com",
+                        "writeDir": "/var/lib/nara-data/lsp",
+                        "executableMode": "0755",
+                        "toolchainInvocation": true,
+                        "readScope": "worktree_only"
+                    },
+                    "expiresAtMs": 9999999999999u64
+                },
+                "proposalCard": {
+                    "templateId": "af.lsp.install_proposal",
+                    "surfaceId": "surface-1",
+                    "version": "1",
+                    "catalogId": "default"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            with_pending
+                .pending_proposal
+                .as_ref()
+                .map(|p| p.proposal.approval_id.as_str()),
+            Some("appr-1")
+        );
     }
 }
