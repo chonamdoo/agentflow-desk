@@ -421,6 +421,23 @@ fn has_shell_control_syntax(script: &str) -> bool {
         || script.contains('|')
 }
 
+fn part_contains_sensitive_flag_or_key(part: &str) -> bool {
+    let cleaned = part.trim_matches(['"', '\'', '\\']);
+    if is_sensitive_cli_flag(cleaned) || is_sensitive_header_label(cleaned) {
+        return true;
+    }
+    let segments: Vec<&str> = cleaned.split('=').collect();
+    if segments.len() == 1 {
+        return false;
+    }
+    segments.iter().enumerate().any(|(idx, raw_seg)| {
+        let seg = raw_seg.trim_matches(['"', '\'', '\\']);
+        is_sensitive_cli_flag(seg)
+            || is_sensitive_header_label(seg)
+            || (idx + 1 < segments.len() && is_secret_env_key(seg))
+    })
+}
+
 fn is_pure_single_header_token(unquoted: &str) -> bool {
     let Some(colon) = unquoted.find(':') else {
         return false;
@@ -436,35 +453,18 @@ fn is_pure_single_header_token(unquoted: &str) -> bool {
     {
         return false;
     }
-    !value.split_whitespace().any(|part| {
-        let piece = part.trim_matches(['"', '\'', '\\']);
-        is_sensitive_cli_flag(piece)
-            || is_sensitive_header_label(piece)
-            || piece
-                .split_once('=')
-                .is_some_and(|(key, _)| is_sensitive_cli_flag(key) || is_secret_env_key(key))
-    })
+    !value
+        .split_whitespace()
+        .any(part_contains_sensitive_flag_or_key)
 }
 
 fn token_contains_sensitive_flag_or_key(unquoted: &str) -> bool {
     if !unquoted.chars().any(char::is_whitespace) || is_pure_single_header_token(unquoted) {
         return false;
     }
-    unquoted.split_whitespace().any(|part| {
-        let cleaned = part.trim_matches(['"', '\'', '\\']);
-        if is_sensitive_cli_flag(cleaned) || is_sensitive_header_label(cleaned) {
-            return true;
-        }
-        if let Some((lhs, rhs)) = cleaned.split_once('=') {
-            let key = lhs.trim_matches(['"', '\'', '\\']);
-            let val = rhs.trim_matches(['"', '\'', '\\']);
-            return is_sensitive_cli_flag(key)
-                || is_secret_env_key(key)
-                || is_sensitive_cli_flag(val)
-                || is_sensitive_header_label(val);
-        }
-        false
-    })
+    unquoted
+        .split_whitespace()
+        .any(part_contains_sensitive_flag_or_key)
 }
 
 fn redact_header_token(tok: &str) -> Option<String> {
@@ -1642,6 +1642,16 @@ mod tests {
         );
         assert_eq!(
             sanitize_command_for_display("make test ARGS=\"--token abc123\""),
+            None
+        );
+        assert_eq!(
+            sanitize_command_for_display("make test ARGS=\"EXTRA=--token abc123\""),
+            None
+        );
+        assert_eq!(
+            sanitize_command_for_display(
+                "curl -H \"Authorization: Bearer abc ARGS=--token abc123\" https://x"
+            ),
             None
         );
         assert_eq!(
