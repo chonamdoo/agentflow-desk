@@ -140,19 +140,37 @@ impl BotSubagentEdit {
             if latest_slots != self.seen.sub_agents && latest_slots != *sub_agents {
                 return Err("서브 에이전트 슬롯");
             }
-            let mut remaining: Vec<(BotSubagentSpec, Value)> =
-                latest_slots.into_iter().zip(raw_slots).collect();
+            let same_count = raw_slots.len() == sub_agents.len();
+            let mut remaining: Vec<(usize, BotSubagentSpec, Value)> = latest_slots
+                .into_iter()
+                .zip(raw_slots)
+                .enumerate()
+                .map(|(ix, (spec, raw))| (ix, spec, raw))
+                .collect();
             let patched_slots: Vec<Value> = sub_agents
                 .iter()
-                .map(|slot| {
-                    if let Some(pos) = remaining.iter().position(|(prev, _)| prev == slot) {
-                        remaining.remove(pos).1
+                .enumerate()
+                .map(|(slot_ix, slot)| {
+                    if let Some(pos) = remaining.iter().position(|(_, prev, _)| prev == slot) {
+                        remaining.remove(pos).2
                     } else if let Some(pos) = remaining
                         .iter()
-                        .position(|(prev, _)| prev.harness == slot.harness)
+                        .position(|(_, prev, _)| prev.harness == slot.harness)
                     {
-                        let (prev, mut raw_slot) = remaining.remove(pos);
+                        let (_, prev, mut raw_slot) = remaining.remove(pos);
                         if let Some(map) = raw_slot.as_object_mut() {
+                            patch_opt_field(map, "model", &prev.model, &slot.model);
+                            patch_opt_field(map, "effort", &prev.effort, &slot.effort);
+                            patch_opt_field(map, "accountId", &prev.account_id, &slot.account_id);
+                            patch_opt_field(map, "role", &prev.role, &slot.role);
+                        }
+                        raw_slot
+                    } else if same_count
+                        && let Some(pos) = remaining.iter().position(|(ix, _, _)| *ix == slot_ix)
+                    {
+                        let (_, prev, mut raw_slot) = remaining.remove(pos);
+                        if let Some(map) = raw_slot.as_object_mut() {
+                            map.insert("harness".to_string(), json!(slot.harness));
                             patch_opt_field(map, "model", &prev.model, &slot.model);
                             patch_opt_field(map, "effort", &prev.effort, &slot.effort);
                             patch_opt_field(map, "accountId", &prev.account_id, &slot.account_id);
@@ -445,5 +463,27 @@ mod tests {
         });
         let patched = edit.apply_to_raw(&raw).expect("no false conflict");
         assert_eq!(patched["mode"], "off");
+    }
+
+    #[test]
+    fn switching_slot_harness_preserves_unknown_inner_fields() {
+        let seen = config(vec![slot("codex", Some("ultra"))]);
+        let shown = seen.normalized();
+        let mut edited = shown.clone();
+        edited.sub_agents[0].harness = "claude".to_string();
+        edited.sub_agents[0].effort = None;
+        let edit = BotSubagentEdit::new(Some(&seen), &shown, edited).expect("room for slots");
+        let raw = json!({
+            "mode": "auto",
+            "maxConcurrency": 2,
+            "failoverOnLimit": true,
+            "subAgents": [
+                { "harness": "codex", "effort": "ultra", "vendorMeta": { "kept": true } }
+            ]
+        });
+        let patched = edit.apply_to_raw(&raw).expect("no conflict");
+        assert_eq!(patched["subAgents"][0]["harness"], "claude");
+        assert_eq!(patched["subAgents"][0]["vendorMeta"], json!({"kept": true}));
+        assert!(patched["subAgents"][0].get("effort").is_none());
     }
 }

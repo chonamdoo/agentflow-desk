@@ -7775,6 +7775,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let active_patches = self.active_bot_patches.clone();
@@ -7790,10 +7792,15 @@ impl BackendController {
                     },
                 )
                 .await;
-            decrement_bot_patch_counter(&active_patches, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_patches, &bot_id);
+            }
             let result = match patch_res {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -7886,6 +7893,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let active_ref = self.active_bot_patches.clone();
@@ -7908,10 +7917,15 @@ impl BackendController {
                 }
                 Err(err) => Err(err),
             };
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             let result = match patch_outcome {
                 Ok(()) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -7931,6 +7945,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_model_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_ref = self.active_bot_model_patches.clone();
         let completed_ref = self.last_bot_model_patch_completed_at.clone();
         let conv = self.active_bot_conversation(&bot_id);
@@ -7941,10 +7957,15 @@ impl BackendController {
                 ..Default::default()
             };
             let patch_outcome = client.patch_bot(&bot_id, &patch).await;
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             match patch_outcome {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     let result =
                         fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
@@ -7972,6 +7993,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let active_ref = self.active_bot_patches.clone();
@@ -7983,10 +8006,15 @@ impl BackendController {
                 ..Default::default()
             };
             let patch_outcome = client.patch_bot(&bot_id, &patch).await;
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             let result = match patch_outcome {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -8005,6 +8033,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let active_ref = self.active_bot_patches.clone();
@@ -8016,10 +8046,15 @@ impl BackendController {
                 ..Default::default()
             };
             let patch_outcome = client.patch_bot(&bot_id, &patch).await;
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             let result = match patch_outcome {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -8625,6 +8660,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_ref = self.active_bot_patches.clone();
         let completed_ref = self.last_bot_patch_completed_at.clone();
         let conv = self.active_bot_conversation(&bot_id);
@@ -8666,10 +8703,15 @@ impl BackendController {
                 ..Default::default()
             };
             let patch_outcome = client.patch_bot(&bot_id, &patch).await;
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             let result = match patch_outcome {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
                 }
                 Err(err) => Err(err.to_string()),

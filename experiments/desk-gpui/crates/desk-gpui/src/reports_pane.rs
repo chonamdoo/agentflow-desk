@@ -411,15 +411,42 @@ pub fn should_apply_report_response(active_gen: u64, response_gen: u64) -> bool 
     active_gen > 0 && active_gen == response_gen
 }
 
-fn classify_settings_result(
-    settings_save_gen: u64,
-    settings_load_gen: u64,
-    request_gen: u64,
-    saved: bool,
-) -> (bool, bool) {
-    let is_save = should_apply_report_response(settings_save_gen, request_gen);
-    let is_load = !saved && should_apply_report_response(settings_load_gen, request_gen);
-    (is_save, is_load)
+#[derive(Default)]
+struct SettingsRequestTracker {
+    seq: u64,
+    load_gen: u64,
+    save_gen: u64,
+}
+
+impl SettingsRequestTracker {
+    fn next_load(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        self.load_gen = self.seq;
+        self.load_gen
+    }
+
+    fn next_save(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        self.save_gen = self.seq;
+        self.save_gen
+    }
+
+    fn reset(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        self.load_gen = 0;
+        self.save_gen = 0;
+    }
+
+    fn on_save_succeeded(&mut self) {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        self.load_gen = self.seq;
+    }
+
+    fn classify(&self, request_gen: u64, saved: bool) -> (bool, bool) {
+        let is_save = should_apply_report_response(self.save_gen, request_gen);
+        let is_load = !saved && should_apply_report_response(self.load_gen, request_gen);
+        (is_save, is_load)
+    }
 }
 
 /// Checks if an async session-detail response matches the active selected session, date scope, and generation.
@@ -515,9 +542,7 @@ pub struct ReportsPane {
     budgets_error: Option<String>,
     budgets_gen: u64,
     pub(crate) settings_resp: Option<UsageSettingsResponse>,
-    settings_seq: u64,
-    settings_load_gen: u64,
-    settings_save_gen: u64,
+    settings_tracker: SettingsRequestTracker,
     selected_session_id: Option<String>,
     session_gen: u64,
     session_usage: Option<UsageSessionSummary>,
@@ -585,9 +610,7 @@ impl ReportsPane {
             budgets_error: None,
             budgets_gen: 0,
             settings_resp: None,
-            settings_seq: 0,
-            settings_load_gen: 0,
-            settings_save_gen: 0,
+            settings_tracker: SettingsRequestTracker::default(),
             selected_session_id: None,
             session_gen: 0,
             session_usage: None,
@@ -696,9 +719,8 @@ impl ReportsPane {
     }
 
     pub(crate) fn request_settings(&mut self) {
-        self.settings_seq = self.settings_seq.wrapping_add(1).max(1);
-        self.settings_load_gen = self.settings_seq;
-        (self.callbacks.on_load_settings)(self.settings_load_gen);
+        let req_gen = self.settings_tracker.next_load();
+        (self.callbacks.on_load_settings)(req_gen);
     }
 
     fn request_project(&mut self, pid: String) {
@@ -944,9 +966,7 @@ impl ReportsPane {
         self.breakdown_gen = self.breakdown_gen.wrapping_add(1);
         self.session_gen = self.session_gen.wrapping_add(1);
         self.budgets_gen = self.budgets_gen.wrapping_add(1);
-        self.settings_seq = self.settings_seq.wrapping_add(1);
-        self.settings_load_gen = 0;
-        self.settings_save_gen = 0;
+        self.settings_tracker.reset();
         self.project_gen = self.project_gen.wrapping_add(1);
         self.loaded_scope = None;
         self.last_loaded_at = None;
@@ -1044,12 +1064,7 @@ impl ReportsPane {
         saved: bool,
         cx: &mut Context<Self>,
     ) {
-        let (is_save, is_load) = classify_settings_result(
-            self.settings_save_gen,
-            self.settings_load_gen,
-            request_gen,
-            saved,
-        );
+        let (is_save, is_load) = self.settings_tracker.classify(request_gen, saved);
         if !is_save && !is_load {
             return;
         }
@@ -1074,8 +1089,7 @@ impl ReportsPane {
                 }
                 self.settings_resp = Some(resp);
                 if saved {
-                    self.settings_seq = self.settings_seq.wrapping_add(1).max(1);
-                    self.settings_load_gen = self.settings_seq;
+                    self.settings_tracker.on_save_succeeded();
                     self.last_loaded_at = None;
                     self.notice =
                         Some(("예산 및 사용량 설정이 저장되었습니다.".to_string(), false));
@@ -1284,10 +1298,9 @@ impl ReportsPane {
         if self.saving_settings {
             return;
         }
-        self.settings_seq = self.settings_seq.wrapping_add(1).max(1);
-        self.settings_save_gen = self.settings_seq;
+        let req_gen = self.settings_tracker.next_save();
         self.saving_settings = true;
-        (self.callbacks.on_save_settings)(self.settings_save_gen, edits);
+        (self.callbacks.on_save_settings)(req_gen, edits);
         cx.notify();
     }
 
@@ -4709,27 +4722,14 @@ mod tests {
 
     #[test]
     fn stale_settings_load_is_ignored_after_save_succeeds() {
-        let mut settings_seq = 1_u64;
-        let mut settings_load_gen = settings_seq;
-        settings_seq += 1;
-        let settings_save_gen = settings_seq;
-        assert_eq!(
-            classify_settings_result(settings_save_gen, settings_load_gen, 1, false),
-            (false, true)
-        );
-        assert_eq!(
-            classify_settings_result(settings_save_gen, settings_load_gen, 2, true),
-            (true, false)
-        );
-        settings_seq += 1;
-        settings_load_gen = settings_seq;
-        assert_eq!(
-            classify_settings_result(settings_save_gen, settings_load_gen, 1, false),
-            (false, false)
-        );
-        assert_eq!(
-            classify_settings_result(settings_save_gen, settings_load_gen, 3, false),
-            (false, true)
-        );
+        let mut tracker = SettingsRequestTracker::default();
+        let old_load = tracker.next_load();
+        let save = tracker.next_save();
+        assert_eq!(tracker.classify(old_load, false), (false, true));
+        assert_eq!(tracker.classify(save, true), (true, false));
+        tracker.on_save_succeeded();
+        assert_eq!(tracker.classify(old_load, false), (false, false));
+        let fresh_load = tracker.next_load();
+        assert_eq!(tracker.classify(fresh_load, false), (false, true));
     }
 }

@@ -2829,11 +2829,13 @@ impl FactoryIncidentsPane {
                         match vision_res {
                             Ok(vision) => {
                                 let text = ProjectVisionResponse::vision_text(&vision);
+                                let vision_saving = pane.is_active_project_vision_saving();
+                                let is_composing = pane.vision_editor.is_composing();
                                 if should_apply_vision_response(VisionReloadCheck {
                                     preserve_vision,
                                     started_while_vision_saving,
-                                    vision_saving: pane.is_active_project_vision_saving(),
-                                    is_composing: pane.vision_editor.is_composing(),
+                                    vision_saving,
+                                    is_composing,
                                     captured_save_gen: vision_save_gen,
                                     current_save_gen: pane.vision_save_generation,
                                     shown: pane.vision_editor.text(),
@@ -2841,6 +2843,13 @@ impl FactoryIncidentsPane {
                                     incoming: &text,
                                 }) {
                                     pane.show_vision(&text);
+                                    pane.vision_read = Some(vision);
+                                } else if !started_while_vision_saving
+                                    && !vision_saving
+                                    && !is_composing
+                                    && vision_save_gen == pane.vision_save_generation
+                                    && text == pane.vision_raw
+                                {
                                     pane.vision_read = Some(vision);
                                 }
                             }

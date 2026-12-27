@@ -1299,6 +1299,25 @@ async fn saving_the_vision(cx: &mut AsyncApp, desk: &mut Desk) {
         &json!(same),
     );
     desk.expect("the reason for a vision that does not fit", refused);
+
+    desk.set_vision("");
+    let empty_first = "# 목표\n빈 비전 첫 저장";
+    let (runtime, client) = (Arc::clone(&desk.runtime), desk.client.clone());
+    let empty_pane = cx
+        .new(|cx| {
+            let stop = cx.new(|_| FactoryStopControl::new(|_| true));
+            let mut pane = FactoryIncidentsPane::new(cx, runtime, stop);
+            pane.set_context(Some(client), Some(PROJECT.to_string()), None, None, cx);
+            pane
+        })
+        .expect("open the empty vision");
+    idle_vision(cx, &empty_pane).await;
+    let failed = write_vision(cx, &empty_pane, empty_first).await;
+    let after = desk.vision();
+    desk.expect(
+        "saving an empty vision on the first click",
+        !failed && after == json!(empty_first),
+    );
 }
 
 async fn showing_the_rest_beside_unknown_inbox_values(cx: &mut AsyncApp, desk: &Desk) {

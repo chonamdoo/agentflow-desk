@@ -6541,7 +6541,7 @@ impl BotsPane {
     ) {
         if let Some(cfg) = config {
             self.raw_subagent_configs_by_bot
-                .insert(bot_id.to_string(), cfg.normalized());
+                .insert(bot_id.to_string(), cfg.clone());
             let effective = self.effective_subagent_config(&cfg);
             self.subagent_configs_by_bot
                 .insert(bot_id.to_string(), effective);
