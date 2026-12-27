@@ -591,10 +591,59 @@ impl PostMergeWatchSettings {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactorySpecApproval {
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactorySpecDecisionRequest {
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 impl FactoryItemRecord {
     pub fn pending_spot_check_at(&self) -> Option<&str> {
         pending_spot_check_sample(&self.item["spotCheck"])
             .filter(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+    }
+
+    pub fn spec_approval(&self) -> Option<FactorySpecApproval> {
+        let raw = self.item.get("specApproval")?;
+        if !raw.is_object() {
+            return None;
+        }
+        serde_json::from_value(raw.clone()).ok()
+    }
+
+    pub fn spec_decision_version(&self) -> Option<String> {
+        self.spec_approval()
+            .and_then(|spec| non_empty_trimmed(spec.requested_at.as_deref()))
+            .or_else(|| non_empty_trimmed(Some(self.updated_at.as_str())))
     }
 
     pub fn post_merge(&self) -> Option<PostMergeState> {
@@ -1815,16 +1864,18 @@ impl DeskClient {
         item_id: &str,
         decision: &str,
         feedback: Option<&str>,
+        version: Option<&str>,
     ) -> Result<FactoryItemRecord, DeskError> {
         let pid = validate_segment(project_id, "project_id")?;
         let iid = validate_segment(item_id, "item_id")?;
         let url = self
             .config()
             .http_url(&format!("api/projects/{pid}/factory/items/{iid}/spec"))?;
-        let body = json!({
-            "decision": decision,
-            "feedback": feedback,
-        });
+        let body = FactorySpecDecisionRequest {
+            decision: decision.to_string(),
+            feedback: non_empty_trimmed(feedback),
+            version: non_empty_trimmed(version),
+        };
         self.bots_send_json(Method::POST, url, Some(&body)).await
     }
 
@@ -3313,5 +3364,120 @@ mod tests {
             PostMergeWatchSettings::from_limits(Some(&json!({ "dailyBudgetUsd": 10 }))),
             None
         );
+    }
+
+    #[test]
+    fn spec_approval_decodes_sent_at_and_serializes_decision_version() {
+        let with_requested = FactoryItemRecord {
+            id: "fi-1".to_string(),
+            stage: "building".to_string(),
+            work_key: "issue:10".to_string(),
+            item: json!({
+                "specApproval": {
+                    "state": "pending",
+                    "requestedAt": "2026-12-27T10:00:00Z",
+                    "sentAt": "2026-12-27T10:00:05Z",
+                    "rounds": 1,
+                    "feedback": "fix edge case"
+                }
+            }),
+            created_at: "2026-12-27T09:00:00Z".to_string(),
+            updated_at: "2026-12-27T09:59:00Z".to_string(),
+        };
+        let decoded = with_requested.spec_approval().expect("spec approval");
+        assert_eq!(decoded.state, "pending");
+        assert_eq!(
+            decoded.requested_at.as_deref(),
+            Some("2026-12-27T10:00:00Z")
+        );
+        assert_eq!(decoded.sent_at.as_deref(), Some("2026-12-27T10:00:05Z"));
+        assert_eq!(decoded.rounds, 1);
+        assert_eq!(
+            with_requested.spec_decision_version().as_deref(),
+            Some("2026-12-27T10:00:00Z")
+        );
+
+        let fallback_updated = FactoryItemRecord {
+            id: "fi-2".to_string(),
+            stage: "building".to_string(),
+            work_key: "issue:11".to_string(),
+            item: json!({
+                "specApproval": {
+                    "state": "pending",
+                    "requestedAt": null
+                }
+            }),
+            created_at: "2026-12-27T09:00:00Z".to_string(),
+            updated_at: "2026-12-27T11:30:00Z".to_string(),
+        };
+        let decoded_legacy = fallback_updated.spec_approval().expect("legacy spec");
+        assert_eq!(decoded_legacy.sent_at, None);
+        assert_eq!(decoded_legacy.rounds, 0);
+        assert_eq!(
+            fallback_updated.spec_decision_version().as_deref(),
+            Some("2026-12-27T11:30:00Z")
+        );
+
+        let null_rounds = FactoryItemRecord {
+            id: "fi-null-rounds".to_string(),
+            stage: "building".to_string(),
+            work_key: "issue:13".to_string(),
+            item: json!({
+                "specApproval": {
+                    "state": "pending",
+                    "requestedAt": "2026-12-27T12:00:00Z",
+                    "rounds": null,
+                    "sentAt": null
+                }
+            }),
+            created_at: String::new(),
+            updated_at: "2026-12-27T11:00:00Z".to_string(),
+        };
+        let decoded_null_rounds = null_rounds.spec_approval().expect("null rounds spec");
+        assert_eq!(decoded_null_rounds.rounds, 0);
+        assert_eq!(decoded_null_rounds.sent_at, None);
+        assert_eq!(
+            null_rounds.spec_decision_version().as_deref(),
+            Some("2026-12-27T12:00:00Z")
+        );
+
+        let empty_version = FactoryItemRecord {
+            id: "fi-3".to_string(),
+            stage: "building".to_string(),
+            work_key: "issue:12".to_string(),
+            item: json!({ "specApproval": { "state": "pending", "requestedAt": "   " } }),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(empty_version.spec_decision_version(), None);
+
+        let with_version_json = serde_json::to_value(FactorySpecDecisionRequest {
+            decision: "approve".to_string(),
+            feedback: None,
+            version: with_requested.spec_decision_version(),
+        })
+        .expect("serialize with version");
+        assert_eq!(
+            with_version_json,
+            json!({
+                "decision": "approve",
+                "version": "2026-12-27T10:00:00Z"
+            })
+        );
+
+        let without_version_json = serde_json::to_value(FactorySpecDecisionRequest {
+            decision: "changes_requested".to_string(),
+            feedback: Some("clarify error path".to_string()),
+            version: None,
+        })
+        .expect("serialize without version");
+        assert_eq!(
+            without_version_json,
+            json!({
+                "decision": "changes_requested",
+                "feedback": "clarify error path"
+            })
+        );
+        assert!(without_version_json.get("version").is_none());
     }
 }

@@ -4589,7 +4589,7 @@ impl DeskApp {
             }));
             let thread_decide_tx = backend.ui_tx.clone();
             pane.set_on_decide_approval(Arc::new(move |item, approve| {
-                if !item.is_af_managed() {
+                if !item.is_af_managed() && !item.redirects_deny_to_factory_spec_feedback(approve) {
                     let _ = thread_decide_tx
                         .try_send(BackendMsg::OptimisticRemoveInboxItem(item.id.clone()));
                 }
@@ -4707,7 +4707,9 @@ impl DeskApp {
             let mut pane = InboxPane::new(
                 cx,
                 Arc::new(move |item, approve| {
-                    if !item.is_af_managed() {
+                    if !item.is_af_managed()
+                        && !item.redirects_deny_to_factory_spec_feedback(approve)
+                    {
                         let _ = inbox_decide_tx
                             .try_send(BackendMsg::OptimisticRemoveInboxItem(item.id.clone()));
                     }
@@ -13262,6 +13264,42 @@ impl DeskApp {
                         .update(cx, |pane, _| pane.reload_tool_approvals(sid));
                     self.load_tool_approvals(load);
                 }
+            }
+            BackendMsg::OpenFactorySpecChanges {
+                project_id,
+                item_id,
+            } => {
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.busy_item_id = None;
+                    cx.notify();
+                });
+                self.active_project_id = Some(project_id.clone());
+                self.center_mode = CenterMode::FactoryIncidents;
+                self.sync_pre_send_readiness_slot(cx);
+                self.sync_swarm_submit_guard();
+                self.sync_sidebar_selection(cx);
+                self.factory_stop
+                    .update(cx, |control, cx| control.refresh(cx));
+                let client = self.backend.current_desk_client();
+                let pname = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == project_id)
+                    .map(|p| p.name.clone());
+                let has_snap_proj = self.workflow_records.has_project(&project_id);
+                let mode = self.workflow_records.project_mode(&project_id);
+                let limits = self
+                    .workflow_records
+                    .project_factory_limits(&project_id)
+                    .cloned();
+                self.factory_incidents_pane.update(cx, |pane, cx| {
+                    pane.set_context(client, Some(project_id), pname, mode, cx);
+                    if has_snap_proj {
+                        pane.sync_snapshot_autonomy(mode, limits, cx);
+                    }
+                    pane.open_spec_changes_editor(item_id, cx);
+                });
+                cx.notify();
             }
             BackendMsg::OptimisticRemoveInboxItem(item_id) => {
                 self.optimistically_remove_inbox_item(&item_id, cx);

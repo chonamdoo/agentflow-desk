@@ -609,6 +609,10 @@ pub enum BackendMsg {
         item_id: String,
         result: Result<(), String>,
     },
+    OpenFactorySpecChanges {
+        project_id: String,
+        item_id: String,
+    },
     ResolvedInboxLoaded {
         generation: u64,
         request_seq: u64,
@@ -4791,28 +4795,23 @@ impl BackendController {
         });
     }
 
-    fn extract_factory_spec_target(item: &InboxItemView) -> Option<(String, String)> {
-        let pid = item
-            .project_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let factory_prefix = format!("factory:{pid}:");
-        let item_id = item
-            .id
-            .strip_prefix(&factory_prefix)
-            .or_else(|| item.id.strip_prefix("inbox:factory-spec:"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        Some((pid.to_string(), item_id.to_string()))
-    }
-
     pub fn decide_inbox(&self, item: InboxItemView, approve: bool) {
         let item_id = item.id.clone();
         if item.is_af_managed() {
             let _ = self.ui_tx.try_send(BackendMsg::InboxActionResult {
                 item_id,
                 result: Err("자동 검증으로 관리되는 항목은 읽기 전용입니다.".to_string()),
+            });
+            return;
+        }
+        if let Some((pid, fi_id)) = item
+            .redirects_deny_to_factory_spec_feedback(approve)
+            .then(|| item.factory_spec_target())
+            .flatten()
+        {
+            let _ = self.ui_tx.try_send(BackendMsg::OpenFactorySpecChanges {
+                project_id: pid,
+                item_id: fi_id,
             });
             return;
         }
@@ -4828,15 +4827,9 @@ impl BackendController {
         self.runtime.spawn(async move {
             let kind_norm = item.kind.trim().to_ascii_lowercase();
             let res = if kind_norm == "spec_approval" {
-                if let Some((pid, fi_id)) = Self::extract_factory_spec_target(&item) {
-                    let decision = if approve {
-                        "approve"
-                    } else {
-                        "changes_requested"
-                    };
-                    let feedback = if approve { None } else { Some("수정 요청") };
+                if let Some((pid, fi_id)) = item.factory_spec_target() {
                     match client
-                        .decide_factory_item_spec(&pid, &fi_id, decision, feedback)
+                        .decide_factory_item_spec(&pid, &fi_id, "approve", None, None)
                         .await
                     {
                         Ok(_) => {
@@ -4844,8 +4837,8 @@ impl BackendController {
                                 .resolve_inbox_item(
                                     &item.id,
                                     serde_json::json!({
-                                        "approved": approve,
-                                        "decision": decision,
+                                        "approved": true,
+                                        "decision": "approve",
                                     }),
                                 )
                                 .await;
@@ -22082,6 +22075,8 @@ Idle: 2
             is_factory_paused: false,
         };
         backend.decide_inbox(spec_item.clone(), true);
+        backend.decide_inbox(spec_item.clone(), false);
+        let mut saw_spec_redirect = false;
 
         let question_item = InboxItemView {
             id: "inb-q9".to_string(),
@@ -22168,6 +22163,14 @@ Idle: 2
                             result.expect("inbox action succeeds");
                             inbox_ok += 1;
                         }
+                        Some(BackendMsg::OpenFactorySpecChanges {
+                            project_id,
+                            item_id,
+                        }) => {
+                            assert_eq!(project_id, "proj-1");
+                            assert_eq!(item_id, "item-7");
+                            saw_spec_redirect = true;
+                        }
                         Some(BackendMsg::BotsActionResult(res)) => {
                             res.expect("bot action succeeds");
                             bot_ok += 1;
@@ -22179,11 +22182,19 @@ Idle: 2
         });
         assert_eq!(inbox_ok, 2);
         assert_eq!(bot_ok, 3);
+        assert!(
+            saw_spec_redirect,
+            "denying factory spec_approval from inbox must redirect to feedback editor"
+        );
 
         let recorded = requests.lock().expect("recorded").clone();
         assert!(recorded.iter().any(|(req, body)| {
             req.starts_with("POST /api/projects/proj-1/factory/items/item-7/spec ")
                 && body.contains("\"decision\":\"approve\"")
+        }));
+        assert!(!recorded.iter().any(|(req, body)| {
+            req.starts_with("POST /api/projects/proj-1/factory/items/item-7/spec ")
+                && body.contains("changes_requested")
         }));
         assert!(
             recorded
