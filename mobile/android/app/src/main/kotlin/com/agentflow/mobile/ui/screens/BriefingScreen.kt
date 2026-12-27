@@ -501,6 +501,11 @@ fun BriefingScreen(
                 ?.let { ComposerDirectoryTarget.Project(it) }
             else -> ComposerDirectoryTarget.Home
         }
+        val directoryProvider = if (selectedProject != null) {
+            selectedProject.defaultProvider
+        } else {
+            state.selectedModel?.provider ?: state.currentProvider
+        }
         val matches = if (canEditDraft && botAvailable && canSelectModel) {
             HomeBriefingHelpers.mentionSuggestions(state.input, mentionable)
         } else {
@@ -630,6 +635,7 @@ fun BriefingScreen(
                 null
             },
             directoryTarget = directoryTarget,
+            directoryProvider = directoryProvider,
         )
     }
 

@@ -36,6 +36,7 @@ import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.McpPreviewServer
 import com.agentflow.mobile.core.model.CompletionCheckUsage
+import com.agentflow.mobile.core.model.ComposerDirectoryItem
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.UsageSnapshot
@@ -228,12 +229,26 @@ interface UsageRepository {
         host: HostProfile,
         target: ComposerDirectoryTarget,
         skills: Boolean,
-    ): Result<List<String>>
+    ): Result<List<String>> = composerDirectoryItems(host, target, skills, provider = null)
+        .map { items -> items.map(ComposerDirectoryItem::name) }
+    suspend fun composerDirectoryItems(
+        host: HostProfile,
+        target: ComposerDirectoryTarget,
+        skills: Boolean,
+        provider: String? = null,
+    ): Result<List<ComposerDirectoryItem>>
     fun cachedComposerDirectory(
         host: HostProfile,
         target: ComposerDirectoryTarget,
         skills: Boolean,
-    ): List<String>? = null
+    ): List<String>? = cachedComposerDirectoryItems(host, target, skills, provider = null)
+        ?.map(ComposerDirectoryItem::name)
+    fun cachedComposerDirectoryItems(
+        host: HostProfile,
+        target: ComposerDirectoryTarget,
+        skills: Boolean,
+        provider: String? = null,
+    ): List<ComposerDirectoryItem>? = null
     suspend fun load(): Result<UsageSnapshot>
 }
 

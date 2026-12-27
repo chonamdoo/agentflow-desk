@@ -418,11 +418,15 @@ interface AgentFlowApiService {
     suspend fun getSessionUsage(@Path("id") id: String, @Tag binding: HostBinding): Response<SessionUsageDto>
 
     @GET("/api/commands")
-    suspend fun getCommands(@Tag binding: HostBinding): Response<List<ComposerSlashCommandDto>>
+    suspend fun getCommands(
+        @retrofit2.http.Query("provider") provider: String? = null,
+        @Tag binding: HostBinding,
+    ): Response<List<ComposerSlashCommandDto>>
 
     @GET("/api/projects/{id}/commands")
     suspend fun getProjectCommands(
         @Path("id") id: String,
+        @retrofit2.http.Query("provider") provider: String? = null,
         @Tag binding: HostBinding,
     ): Response<List<ComposerSlashCommandDto>>
 

@@ -1050,6 +1050,29 @@ fun ProjectSessionScreen(
                 },
                 onImeComposingChanged = starterActions.onImeComposingChanged,
                 directoryTarget = state.sessionId.trim().takeIf { it.isNotEmpty() }?.let { ComposerDirectoryTarget.Session(it) },
+                directoryProvider = ComposerDirectoryTarget.normalizeProviderId(state.selectedModel?.provider)
+                    ?: ComposerDirectoryTarget.normalizeProviderId(session?.provider),
+                directoryCommandTarget = run {
+                    val sessionProvider = ComposerDirectoryTarget.normalizeProviderId(session?.provider)
+                    val selectedProvider = ComposerDirectoryTarget.normalizeProviderId(state.selectedModel?.provider)
+                    val providerOverridden = selectedProvider != null &&
+                        sessionProvider != null &&
+                        selectedProvider != sessionProvider
+                    if (!providerOverridden) {
+                        null
+                    } else {
+                        val validProjectId = session?.projectId?.trim()?.takeIf {
+                            it.isNotEmpty() &&
+                                !session.role.equals("orchestrator", ignoreCase = true) &&
+                                ComposerDirectoryTarget.isValidTargetId(it)
+                        }
+                        if (validProjectId != null) {
+                            ComposerDirectoryTarget.Project(validProjectId)
+                        } else {
+                            ComposerDirectoryTarget.Home
+                        }
+                    }
+                },
             )
             if (showAttachmentSheet) {
                 val showSideChatEntry = sideChatAvailable && session?.isArchived != true && session?.isSideChat != true && !state.isDeleted

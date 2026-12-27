@@ -168,6 +168,8 @@ internal fun UnifiedChatComposer(
     suggestionsSlot: (@Composable () -> Unit)? = null,
     onImeComposingChanged: ((Boolean) -> Unit)? = null,
     directoryTarget: ComposerDirectoryTarget? = null,
+    directoryProvider: String? = null,
+    directoryCommandTarget: ComposerDirectoryTarget? = null,
     followupSuggestions: List<FollowupSuggestion> = emptyList(),
     followupItemId: String = "",
     followupsSendOnClick: Boolean = false,
@@ -247,6 +249,7 @@ internal fun UnifiedChatComposer(
     val source = host?.takeIf { usageSessionId.isNotBlank() }
     val directorySource = LocalComposerDirectory.current?.takeIf { it.isValidSource() }
     val validDirectoryTarget = directoryTarget?.takeIf { it.isValidTarget() }
+    val normalizedDirectoryProvider = ComposerDirectoryTarget.normalizeProviderId(directoryProvider)
     val canQueryDirectory = enabled && !isSending && !voiceMode && validDirectoryTarget != null && directorySource != null
     val rawDirectoryQuery = if (canQueryDirectory) {
         ComposerDirectoryQuery.active(value, allowFiles = validDirectoryTarget.hasFiles)
@@ -254,12 +257,19 @@ internal fun UnifiedChatComposer(
         null
     }
     val baseDirectoryScope = if (canQueryDirectory && rawDirectoryQuery != null) {
+        val scopedTarget = if (rawDirectoryQuery.isSkill) {
+            directoryCommandTarget?.takeIf { it.isValidTarget() } ?: validDirectoryTarget
+        } else {
+            validDirectoryTarget
+        }
+        val scopedProvider = if (rawDirectoryQuery.isSkill) normalizedDirectoryProvider else null
         ComposerDirectoryScope(
             hostId = directorySource.hostId,
             baseUrl = directorySource.baseUrl,
             pairedAt = directorySource.pairedAt,
-            target = validDirectoryTarget,
+            target = scopedTarget,
             skills = rawDirectoryQuery.isSkill,
+            provider = scopedProvider,
         )
     } else {
         null
@@ -271,7 +281,7 @@ internal fun UnifiedChatComposer(
         activeDirectoryScope?.let { scope ->
             ComposerDirectoryState(
                 scope = scope,
-                initialItems = directorySource?.cached?.invoke(scope.target, scope.skills).orEmpty(),
+                initialItems = directorySource?.cached?.invoke(scope.target, scope.skills, scope.provider).orEmpty(),
             )
         }
     }

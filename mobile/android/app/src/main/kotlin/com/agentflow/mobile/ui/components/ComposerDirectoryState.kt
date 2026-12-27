@@ -3,6 +3,7 @@ package com.agentflow.mobile.ui.components
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.agentflow.mobile.core.model.ComposerDirectoryItem
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -12,7 +13,10 @@ internal sealed interface ComposerDirectoryQuery {
     val prefix: String
     val isSkill: Boolean
 
-    data class Skill(override val prefix: String) : ComposerDirectoryQuery {
+    data class Skill(
+        override val prefix: String,
+        val explicitSkillPrefix: Boolean = false,
+    ) : ComposerDirectoryQuery {
         override val isSkill: Boolean = true
     }
 
@@ -20,21 +24,40 @@ internal sealed interface ComposerDirectoryQuery {
         override val isSkill: Boolean = false
     }
 
-    fun matches(name: String): Boolean =
-        prefix.isEmpty() || name.contains(prefix, ignoreCase = true)
+    fun matches(item: ComposerDirectoryItem): Boolean = when (this) {
+        is Skill -> {
+            if (explicitSkillPrefix && !item.isSkill) {
+                false
+            } else if (prefix.isEmpty()) {
+                true
+            } else {
+                item.name.contains(prefix, ignoreCase = true) ||
+                    item.displayToken.contains(prefix, ignoreCase = true)
+            }
+        }
+        is File -> prefix.isEmpty() || item.name.contains(prefix, ignoreCase = true)
+    }
 
-    fun inserting(raw: String, text: String): String? {
-        val value = normalized(raw, isSkill = isSkill) ?: return null
+    fun inserting(item: ComposerDirectoryItem, text: String): String? {
+        val normalizedItem = normalized(item, isSkill = isSkill) ?: return null
         return when (this) {
             is Skill -> {
                 if (active(text, allowFiles = false) != this) return null
-                "/skill:$value "
+                if (normalizedItem.isSkill) {
+                    "/skill:${normalizedItem.name} "
+                } else {
+                    "/${normalizedItem.name} "
+                }
             }
             is File -> {
                 if (active(text, allowFiles = true) != this) return null
                 val atIndex = text.lastIndexOf('@')
                 if (atIndex < 0) return null
-                val token = if (value.any(Char::isWhitespace)) "\"$value\"" else value
+                val token = if (normalizedItem.name.any(Char::isWhitespace)) {
+                    "\"${normalizedItem.name}\""
+                } else {
+                    normalizedItem.name
+                }
                 text.substring(0, atIndex) + "@$token "
             }
         }
@@ -46,8 +69,9 @@ internal sealed interface ComposerDirectoryQuery {
             val trimmed = text.trimStart()
             if (trimmed.startsWith("/") && trimmed.none(Char::isWhitespace)) {
                 val token = trimmed.drop(1)
-                val prefix = if (token.startsWith("skill:")) token.removePrefix("skill:") else token
-                return Skill(prefix)
+                val explicit = token.startsWith("skill:")
+                val prefix = if (explicit) token.removePrefix("skill:") else token
+                return Skill(prefix = prefix, explicitSkillPrefix = explicit)
             }
             if (!allowFiles) return null
             val atIndex = text.lastIndexOf('@')
@@ -58,14 +82,46 @@ internal sealed interface ComposerDirectoryQuery {
             return File(tail)
         }
 
-        fun normalized(raw: String, isSkill: Boolean): String? {
-            val cleaned = if (isSkill && raw.startsWith("skill:")) raw.removePrefix("skill:") else raw
+        fun normalized(item: ComposerDirectoryItem, isSkill: Boolean): ComposerDirectoryItem? {
+            val rawKind = item.kind.trim().lowercase().ifEmpty {
+                if (isSkill) ComposerDirectoryItem.KIND_SKILL else ComposerDirectoryItem.KIND_FILE
+            }
+            if (isSkill && rawKind == ComposerDirectoryItem.KIND_FILE) return null
+            if (!isSkill && rawKind != ComposerDirectoryItem.KIND_FILE) return null
+            val isSkillKind = isSkill && rawKind == ComposerDirectoryItem.KIND_SKILL
+            val cleaned = normalizedName(item.name, isSkill = isSkill, isSkillKind = isSkillKind) ?: return null
+            return item.copy(
+                name = cleaned,
+                kind = rawKind,
+                description = item.description.trim(),
+                provider = ComposerDirectoryTarget.normalizeProviderId(item.provider),
+                argumentHint = item.argumentHint?.trim()?.takeIf(String::isNotEmpty),
+            )
+        }
+
+        private fun normalizedName(raw: String, isSkill: Boolean, isSkillKind: Boolean): String? {
+            val cleaned = if (isSkill && isSkillKind && raw.startsWith("skill:")) {
+                raw.removePrefix("skill:")
+            } else {
+                if (isSkill && !isSkillKind && raw.startsWith("skill:")) return null
+                raw
+            }
             if (cleaned.isEmpty() || cleaned.isBlank()) return null
             if (cleaned.startsWith("/") || cleaned.startsWith("\\")) return null
-            if (cleaned.any { it.isISOControl() || it == '\u0085' || it == '\u2028' || it == '\u2029' }) return null
+            if (cleaned.any {
+                    it.isISOControl() ||
+                        Character.getType(it) == Character.FORMAT.toInt() ||
+                        it == '\u0085' ||
+                        it == '\u2028' ||
+                        it == '\u2029'
+                }
+            ) {
+                return null
+            }
             if (cleaned.contains('@') || cleaned.contains('"') || cleaned.contains('\\')) return null
             if (isSkill) {
-                if (cleaned.any { it.isWhitespace() || it == '/' }) return null
+                if (cleaned.length > 128) return null
+                if (cleaned == "." || cleaned == ".." || cleaned.any { it.isWhitespace() || it == '/' }) return null
             } else {
                 if (cleaned.first().isWhitespace() || cleaned.last().isWhitespace()) return null
                 if (cleaned.split('/').any { it == ".." }) return null
@@ -73,8 +129,11 @@ internal sealed interface ComposerDirectoryQuery {
             return cleaned
         }
 
-        fun sanitize(items: List<String>, isSkill: Boolean): List<String> =
-            items.mapNotNull { normalized(it, isSkill = isSkill) }.distinct()
+        fun sanitize(items: List<ComposerDirectoryItem>, isSkill: Boolean): List<ComposerDirectoryItem> {
+            val cleaned = items.mapNotNull { normalized(it, isSkill = isSkill) }.distinctBy { it.stableKey }
+            if (!isSkill) return cleaned
+            return cleaned.sortedBy { if (it.isSkill) 1 else 0 }
+        }
     }
 }
 
@@ -86,11 +145,12 @@ internal data class ComposerDirectoryScope(
     val pairedAt: Long,
     val target: ComposerDirectoryTarget,
     val skills: Boolean,
+    val provider: String? = null,
 )
 
 internal class ComposerDirectoryState(
     val scope: ComposerDirectoryScope,
-    initialItems: List<String> = emptyList(),
+    initialItems: List<ComposerDirectoryItem> = emptyList(),
 ) {
     private var activeRequest: Any? = null
     var items by mutableStateOf(ComposerDirectoryQuery.sanitize(initialItems, isSkill = scope.skills))
@@ -123,7 +183,7 @@ internal class ComposerDirectoryState(
         isLoading = true
         hasError = false
         try {
-            val result = source.read(scope.target, scope.skills)
+            val result = source.read(scope.target, scope.skills, scope.provider)
             currentCoroutineContext().ensureActive()
             if (activeRequest !== token) return
             activeRequest = null

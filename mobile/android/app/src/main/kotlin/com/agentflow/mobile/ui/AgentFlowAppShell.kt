@@ -714,11 +714,11 @@ fun AgentFlowAppShell(
                 hostId = host.id,
                 baseUrl = host.baseUrl,
                 pairedAt = host.pairedAtEpochMs,
-                cached = { target, skills ->
-                    usageViewModel.cachedComposerDirectory(host, target, skills)
+                cached = { target, skills, provider ->
+                    usageViewModel.cachedComposerDirectoryItems(host, target, skills, provider)
                 },
-            ) { target, skills ->
-                usageViewModel.composerDirectory(host, target, skills)
+            ) { target, skills, provider ->
+                usageViewModel.composerDirectoryItems(host, target, skills, provider)
             }
         }
     }

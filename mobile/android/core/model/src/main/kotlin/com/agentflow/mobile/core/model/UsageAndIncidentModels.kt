@@ -53,6 +53,36 @@ data class ComposerUsage(
     val compaction: SessionCompactionInfo? = null,
 )
 
+data class ComposerDirectoryItem(
+    val name: String,
+    val kind: String = KIND_SKILL,
+    val description: String = "",
+    val provider: String? = null,
+    val argumentHint: String? = null,
+) {
+    val isSkill: Boolean
+        get() = kind == KIND_SKILL
+
+    val isFile: Boolean
+        get() = kind == KIND_FILE
+
+    val stableKey: String
+        get() = "$kind:$name"
+
+    val displayToken: String
+        get() = when (kind) {
+            KIND_SKILL -> "/skill:$name"
+            KIND_FILE -> "@$name"
+            else -> "/$name"
+        }
+
+    companion object {
+        const val KIND_SKILL = "skill"
+        const val KIND_COMMAND = "command"
+        const val KIND_FILE = "file"
+    }
+}
+
 sealed interface ComposerDirectoryTarget {
     val hasFiles: Boolean
         get() = this is Project || this is Session
@@ -84,6 +114,17 @@ sealed interface ComposerDirectoryTarget {
                         ch.isISOControl() ||
                         Character.getType(ch) == Character.FORMAT.toInt()
                 }
+
+        fun normalizeProviderId(raw: String?): String? {
+            val cleaned = raw?.trim()?.lowercase().orEmpty()
+            if (cleaned.isEmpty() || cleaned.length > 64) return null
+            val first = cleaned[0]
+            if (!((first in 'a'..'z') || (first in '0'..'9'))) return null
+            if (cleaned.any { ch -> !((ch in 'a'..'z') || (ch in '0'..'9') || ch == '-' || ch == '_') }) {
+                return null
+            }
+            return cleaned
+        }
     }
 }
 

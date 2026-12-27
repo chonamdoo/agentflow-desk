@@ -30,6 +30,7 @@ import com.agentflow.mobile.core.model.SubagentStopOutcomeStatus
 import com.agentflow.mobile.core.model.SubagentStopResult
 import com.agentflow.mobile.core.model.formatSubagentStopErrorKo
 import com.agentflow.mobile.core.model.UnifiedPatchParser
+import com.agentflow.mobile.core.model.ComposerDirectoryItem
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.core.model.CompletionCheckUsage
 import com.agentflow.mobile.core.model.CompletionCheckUsageFailure
@@ -151,9 +152,10 @@ class UsageRepositoryImpl @Inject constructor(
         val scope: String,
         val target: ComposerDirectoryTarget,
         val skills: Boolean,
+        val provider: String?,
     )
 
-    private val directoryCache = ConcurrentHashMap<DirectoryCacheKey, List<String>>()
+    private val directoryCache = ConcurrentHashMap<DirectoryCacheKey, List<ComposerDirectoryItem>>()
 
     init {
         registry.addInvalidationListener {
@@ -176,11 +178,12 @@ class UsageRepositoryImpl @Inject constructor(
             registry.snapshot() === endpoint
     }
 
-    override fun cachedComposerDirectory(
+    override fun cachedComposerDirectoryItems(
         host: HostProfile,
         target: ComposerDirectoryTarget,
         skills: Boolean,
-    ): List<String>? {
+        provider: String?,
+    ): List<ComposerDirectoryItem>? {
         val endpoint = registry.snapshot() ?: return null
         if (endpoint.isRevoked ||
             !matchesActiveHost(host, endpoint) ||
@@ -189,6 +192,11 @@ class UsageRepositoryImpl @Inject constructor(
         ) {
             return null
         }
+        val normalizedProvider = if (skills && target !is ComposerDirectoryTarget.Bot) {
+            ComposerDirectoryTarget.normalizeProviderId(provider)
+        } else {
+            null
+        }
         val key = DirectoryCacheKey(
             hostId = host.id,
             baseUrl = host.baseUrl,
@@ -196,6 +204,7 @@ class UsageRepositoryImpl @Inject constructor(
             scope = host.scope,
             target = target,
             skills = skills,
+            provider = normalizedProvider,
         )
         return directoryCache[key]
     }
@@ -281,11 +290,12 @@ class UsageRepositoryImpl @Inject constructor(
         )
     }
 
-    override suspend fun composerDirectory(
+    override suspend fun composerDirectoryItems(
         host: HostProfile,
         target: ComposerDirectoryTarget,
         skills: Boolean,
-    ): Result<List<String>> = runSuspendCatching {
+        provider: String?,
+    ): Result<List<ComposerDirectoryItem>> = runSuspendCatching {
         val endpoint = registry.snapshot() ?: throw HostNotConnectedException()
         check(matchesActiveHost(host, endpoint)) { "연결된 서버가 바뀌었어요." }
         if (endpoint.isRevoked) {
@@ -300,6 +310,14 @@ class UsageRepositoryImpl @Inject constructor(
             is ComposerDirectoryTarget.Session -> requireComposerTargetId(target.sessionId)
             is ComposerDirectoryTarget.Bot -> requireComposerTargetId(target.botId)
         }
+        val rawProvider = provider?.trim().orEmpty()
+        val normalizedProvider = if (skills && target !is ComposerDirectoryTarget.Bot && rawProvider.isNotEmpty()) {
+            requireNotNull(ComposerDirectoryTarget.normalizeProviderId(rawProvider)) {
+                "프로바이더를 확인할 수 없어요."
+            }
+        } else {
+            null
+        }
         val cacheKey = DirectoryCacheKey(
             hostId = host.id,
             baseUrl = host.baseUrl,
@@ -307,6 +325,7 @@ class UsageRepositoryImpl @Inject constructor(
             scope = host.scope,
             target = target,
             skills = skills,
+            provider = normalizedProvider,
         )
 
         if (!skills) {
@@ -330,9 +349,10 @@ class UsageRepositoryImpl @Inject constructor(
             }
             return@runSuspendCatching body.entries
                 .asSequence()
-                .filter { it.kind == "file" }
+                .filter { it.kind == ComposerDirectoryItem.KIND_FILE }
                 .mapNotNull { normalizeComposerDirectoryEntry(it.path, skills = false) }
                 .distinct()
+                .map { path -> ComposerDirectoryItem(name = path, kind = ComposerDirectoryItem.KIND_FILE) }
                 .toList()
                 .also { items ->
                     if (matchesActiveHost(host, endpoint) && !endpoint.isRevoked) {
@@ -357,8 +377,9 @@ class UsageRepositoryImpl @Inject constructor(
             return@runSuspendCatching body.skills
                 .asSequence()
                 .map { pin -> pin.skillId.takeIf(String::isNotBlank) ?: pin.name.orEmpty() }
-                .mapNotNull { normalizeComposerDirectoryEntry(it, skills = true) }
+                .mapNotNull { normalizeComposerDirectoryEntry(it, skills = true, isSkillKind = true) }
                 .distinct()
+                .map { name -> ComposerDirectoryItem(name = name, kind = ComposerDirectoryItem.KIND_SKILL) }
                 .toList()
                 .also { items ->
                     if (matchesActiveHost(host, endpoint) && !endpoint.isRevoked) {
@@ -368,8 +389,8 @@ class UsageRepositoryImpl @Inject constructor(
         }
 
         val response = when (target) {
-            ComposerDirectoryTarget.Home -> api.getCommands(endpoint.binding)
-            is ComposerDirectoryTarget.Project -> api.getProjectCommands(requireNotNull(targetId), endpoint.binding)
+            ComposerDirectoryTarget.Home -> api.getCommands(normalizedProvider, endpoint.binding)
+            is ComposerDirectoryTarget.Project -> api.getProjectCommands(requireNotNull(targetId), normalizedProvider, endpoint.binding)
             is ComposerDirectoryTarget.Session -> api.getSessionCommands(requireNotNull(targetId), endpoint.binding)
             is ComposerDirectoryTarget.Bot -> error("unreachable")
         }
@@ -383,11 +404,24 @@ class UsageRepositoryImpl @Inject constructor(
             directoryCache.remove(cacheKey)
             throw IllegalStateException("스킬 목록을 불러올 수 없습니다.")
         }
-        body.asSequence()
-            .filter { it.kind == "skill" }
-            .mapNotNull { normalizeComposerDirectoryEntry(it.name, skills = true) }
-            .distinct()
+        val normalized = body.asSequence()
+            .mapNotNull { entry ->
+                val kind = entry.kind.trim().lowercase().ifEmpty { ComposerDirectoryItem.KIND_COMMAND }
+                if (kind == ComposerDirectoryItem.KIND_FILE) return@mapNotNull null
+                val isSkillKind = kind == ComposerDirectoryItem.KIND_SKILL
+                val name = normalizeComposerDirectoryEntry(entry.name, skills = true, isSkillKind = isSkillKind)
+                    ?: return@mapNotNull null
+                ComposerDirectoryItem(
+                    name = name,
+                    kind = kind,
+                    description = entry.description.trim(),
+                    provider = ComposerDirectoryTarget.normalizeProviderId(entry.provider),
+                    argumentHint = entry.argumentHint?.trim()?.takeIf(String::isNotEmpty),
+                )
+            }
+            .distinctBy { it.stableKey }
             .toList()
+        ComposerCommandCompat.filterForProvider(normalized, normalizedProvider)
             .also { items ->
                 if (matchesActiveHost(host, endpoint) && !endpoint.isRevoked) {
                     directoryCache[cacheKey] = items
@@ -400,8 +434,17 @@ class UsageRepositoryImpl @Inject constructor(
         return id
     }
 
-    private fun normalizeComposerDirectoryEntry(raw: String, skills: Boolean): String? {
-        val cleaned = if (skills) raw.removePrefix("skill:") else raw
+    private fun normalizeComposerDirectoryEntry(
+        raw: String,
+        skills: Boolean,
+        isSkillKind: Boolean = skills,
+    ): String? {
+        val cleaned = if (skills && isSkillKind) {
+            raw.removePrefix("skill:")
+        } else {
+            if (skills && raw.startsWith("skill:")) return null
+            raw
+        }
         if (cleaned.isEmpty() || cleaned.startsWith("/") || cleaned.startsWith("\\")) return null
         if (cleaned.any { ch ->
                 ch.isISOControl() ||
@@ -414,6 +457,7 @@ class UsageRepositoryImpl @Inject constructor(
             return null
         }
         if (skills) {
+            if (cleaned.length > 128) return null
             if (cleaned == "." || cleaned == ".." || cleaned.any { it.isWhitespace() || it == '/' }) {
                 return null
             }

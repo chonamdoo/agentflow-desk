@@ -13,6 +13,7 @@ import com.agentflow.mobile.core.model.AccountFailoverSnapshot
 import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ComposerDirectoryItem
 import com.agentflow.mobile.core.model.ComposerDirectoryTarget
 import com.agentflow.mobile.domain.repository.AccountFailoverRepository
 import kotlinx.coroutines.flow.update
@@ -3595,17 +3596,19 @@ class UsageViewModel @Inject constructor(
 
     suspend fun completionCheckUsage(host: HostProfile, id: String) = usageRepository.completionCheckUsage(host, id)
 
-    suspend fun composerDirectory(
+    suspend fun composerDirectoryItems(
         host: HostProfile,
         target: ComposerDirectoryTarget,
         skills: Boolean,
-    ): Result<List<String>> = usageRepository.composerDirectory(host, target, skills)
+        provider: String? = null,
+    ): Result<List<ComposerDirectoryItem>> = usageRepository.composerDirectoryItems(host, target, skills, provider)
 
-    fun cachedComposerDirectory(
+    fun cachedComposerDirectoryItems(
         host: HostProfile,
         target: ComposerDirectoryTarget,
         skills: Boolean,
-    ): List<String>? = usageRepository.cachedComposerDirectory(host, target, skills)
+        provider: String? = null,
+    ): List<ComposerDirectoryItem>? = usageRepository.cachedComposerDirectoryItems(host, target, skills, provider)
 
     fun subscriptionLimits(host: HostProfile) = usageRepository.subscriptionLimits(host)
 
