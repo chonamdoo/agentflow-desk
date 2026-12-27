@@ -912,13 +912,52 @@ async fn initialize_stdio_mcp_session(
     Ok((server_name, server_version, server_title, protocol_version))
 }
 
+fn collect_bounded_tool_page(
+    tools: &mut Vec<Value>,
+    list_result: &Value,
+    page: usize,
+) -> Result<Option<String>, (&'static str, String)> {
+    if let Some(arr) = list_result.get("tools").and_then(Value::as_array) {
+        let remaining = MCP_MAX_TOOLS.saturating_sub(tools.len());
+        if arr.len() > remaining {
+            return Err((
+                "tools_list",
+                format!("MCP server exceeded maximum tool count ({MCP_MAX_TOOLS})"),
+            ));
+        }
+        crate::mcp_schema_compat::validate_tool_list_schemas(arr)
+            .map_err(|e| ("schema_validation", e))?;
+        tools.extend(arr.iter().cloned());
+    }
+    let cursor = list_result
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if cursor.is_some() {
+        if tools.len() >= MCP_MAX_TOOLS {
+            return Err((
+                "tools_list",
+                format!("MCP server exceeded maximum tool count ({MCP_MAX_TOOLS})"),
+            ));
+        }
+        if page + 1 == MCP_MAX_TOOL_PAGES {
+            return Err((
+                "tools_list",
+                format!("MCP server exceeded maximum tool pages ({MCP_MAX_TOOL_PAGES})"),
+            ));
+        }
+    }
+    Ok(cursor)
+}
+
 async fn list_stdio_raw_tools(
     stdin: &mut tokio::process::ChildStdin,
     reader: &mut BufReader<tokio::process::ChildStdout>,
 ) -> Result<(Vec<Value>, bool), (&'static str, String)> {
     let mut tools: Vec<Value> = Vec::new();
     let mut cursor: Option<String> = None;
-    let mut more_pages = false;
     for (next_id, page) in (2u64..).zip(0..MCP_MAX_TOOL_PAGES) {
         let params = match &cursor {
             Some(c) => json!({ "cursor": c }),
@@ -937,30 +976,12 @@ async fn list_stdio_raw_tools(
             .await
             .map_err(|e| ("tools_list", e))?;
         let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
-        if let Some(arr) = list_result.get("tools").and_then(Value::as_array) {
-            let remaining = MCP_MAX_TOOLS.saturating_sub(tools.len());
-            let capped: Vec<Value> = arr.iter().take(remaining).cloned().collect();
-            crate::mcp_schema_compat::validate_tool_list_schemas(&capped)
-                .map_err(|e| ("schema_validation", e))?;
-            if arr.len() > remaining {
-                more_pages = true;
-            }
-            tools.extend(capped);
-        }
-        cursor = list_result
-            .get("nextCursor")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        if cursor.is_none() || tools.len() >= MCP_MAX_TOOLS {
+        cursor = collect_bounded_tool_page(&mut tools, &list_result, page)?;
+        if cursor.is_none() {
             break;
         }
-        if page + 1 == MCP_MAX_TOOL_PAGES {
-            more_pages = true;
-        }
     }
-    Ok((tools, more_pages))
+    Ok((tools, false))
 }
 
 async fn reap_stdio_mcp_child(
@@ -1295,7 +1316,6 @@ async fn list_http_raw_tools(
 ) -> Result<(Vec<Value>, bool), (&'static str, String)> {
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
-    let mut more_pages = false;
     for (next_id, page) in (2u64..).zip(0..MCP_MAX_TOOL_PAGES) {
         let params = match &cursor {
             Some(c) => json!({ "cursor": c }),
@@ -1312,30 +1332,12 @@ async fn list_http_raw_tools(
             .map_err(|e| ("tools_list", e))?;
         verify_jsonrpc_reply_id(&list_reply, next_id).map_err(|e| ("tools_list", e))?;
         let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
-        if let Some(arr) = list_result.get("tools").and_then(Value::as_array) {
-            let remaining = MCP_MAX_TOOLS.saturating_sub(tools.len());
-            let capped: Vec<Value> = arr.iter().take(remaining).cloned().collect();
-            crate::mcp_schema_compat::validate_tool_list_schemas(&capped)
-                .map_err(|e| ("schema_validation", e))?;
-            if arr.len() > remaining {
-                more_pages = true;
-            }
-            tools.extend(capped);
-        }
-        cursor = list_result
-            .get("nextCursor")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        if cursor.is_none() || tools.len() >= MCP_MAX_TOOLS {
+        cursor = collect_bounded_tool_page(&mut tools, &list_result, page)?;
+        if cursor.is_none() {
             break;
         }
-        if page + 1 == MCP_MAX_TOOL_PAGES {
-            more_pages = true;
-        }
     }
-    Ok((tools, more_pages))
+    Ok((tools, false))
 }
 
 async fn probe_http_mcp(
@@ -2477,6 +2479,7 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
 }
 
 fn redact_exact_secrets(text: &str, secrets: &[String]) -> String {
+    const SENTINEL: &str = "[REDACTED]";
     let mut ordered: Vec<&str> = secrets
         .iter()
         .map(String::as_str)
@@ -2491,8 +2494,13 @@ fn redact_exact_secrets(text: &str, secrets: &[String]) -> String {
     let mut i = 0usize;
     while i < text.len() {
         let rest = &text[i..];
+        if rest.starts_with(SENTINEL) {
+            out.push_str(SENTINEL);
+            i += SENTINEL.len();
+            continue;
+        }
         if let Some(matched) = ordered.iter().find(|needle| rest.starts_with(**needle)) {
-            out.push_str("[REDACTED]");
+            out.push_str(SENTINEL);
             i += matched.len();
             continue;
         }
@@ -2503,6 +2511,28 @@ fn redact_exact_secrets(text: &str, secrets: &[String]) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+fn scrub_output_json_value(value: &mut Value, secrets: &[String]) {
+    match value {
+        Value::String(s) => {
+            *s = scrub_text_with_secrets(s, secrets);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                scrub_output_json_value(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            let entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
+            for (k, mut v) in entries {
+                let clean_key = scrub_text_with_secrets(&k, secrets);
+                scrub_output_json_value(&mut v, secrets);
+                map.insert(clean_key, v);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 pub fn scrub_text_with_secrets(raw: &str, secrets: &[String]) -> String {
@@ -4037,14 +4067,15 @@ fn format_mcp_tool_call_output(
         .get("isError")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let raw_text = if let Some(blocks) = result.get("content").and_then(Value::as_array) {
+    let secret_list: Vec<String> = secrets.values().cloned().collect();
+    let scrubbed = if let Some(blocks) = result.get("content").and_then(Value::as_array) {
         let mut text_parts = Vec::new();
         let mut all_text = true;
         for block in blocks {
             if block.get("type").and_then(Value::as_str) == Some("text")
                 && let Some(text) = block.get("text").and_then(Value::as_str)
             {
-                text_parts.push(text.to_string());
+                text_parts.push(scrub_text_with_secrets(text, &secret_list));
             } else {
                 all_text = false;
                 break;
@@ -4053,14 +4084,19 @@ fn format_mcp_tool_call_output(
         if all_text && !text_parts.is_empty() {
             text_parts.join("\n")
         } else {
-            serde_json::to_string(result).unwrap_or_default()
+            let mut cloned = result.clone();
+            scrub_output_json_value(&mut cloned, &secret_list);
+            serde_json::to_string(&cloned).unwrap_or_default()
         }
     } else if let Some(structured) = result.get("structuredContent") {
-        serde_json::to_string(structured).unwrap_or_default()
+        let mut cloned = structured.clone();
+        scrub_output_json_value(&mut cloned, &secret_list);
+        serde_json::to_string(&cloned).unwrap_or_default()
     } else {
-        serde_json::to_string(result).unwrap_or_default()
+        let mut cloned = result.clone();
+        scrub_output_json_value(&mut cloned, &secret_list);
+        serde_json::to_string(&cloned).unwrap_or_default()
     };
-    let scrubbed = scrub_secret_output_untruncated(&raw_text, secrets);
     let bounded = truncate_utf8_with_marker(&scrubbed, max_output_bytes);
     ExternalMcpCallOutcome {
         output: bounded,
@@ -4969,22 +5005,64 @@ mod tests {
             )
             .is_err()
         );
+        let runtime = crate::direct_api::DirectApiRuntime::AnthropicMessages;
         let install_missing_hash = json!({
             "installId": "inst-1",
             "enabled": true,
             "lastTestOk": true,
             "ownerConfirmed": true,
             "riskTier": "read_only",
-            "targetProviders": ["anthropic-messages"],
+            "targetProviders": [runtime.as_str()],
             "targetBotIds": ["bot-1"],
             "specWithoutSecrets": { "type": "stdio", "command": "/usr/bin/true" }
         });
         assert!(!direct_api_mcp_install_still_authorized(
             &install_missing_hash,
-            crate::direct_api::DirectApiRuntime::AnthropicMessages,
+            runtime,
             "bot-1",
             Some(&base_hash),
         ));
+
+        let red_secret = vec!["RED".to_string()];
+        let once = redact_exact_secrets("val=RED", &red_secret);
+        let twice = redact_exact_secrets(&once, &red_secret);
+        assert_eq!(once, "val=[REDACTED]");
+        assert_eq!(twice, "val=[REDACTED]");
+
+        let escaped_secret = r#"pa"ss\word-9f3k"#;
+        let mut secret_map = BTreeMap::new();
+        secret_map.insert("TOKEN".to_string(), escaped_secret.to_string());
+        let structured_res = json!({
+            "structuredContent": {
+                "nested": format!("leak={escaped_secret}")
+            }
+        });
+        let outcome = format_mcp_tool_call_output(&structured_res, &secret_map, 4096);
+        let escaped_needle = serde_json::to_string(escaped_secret).expect("escape");
+        let escaped_inner = &escaped_needle[1..escaped_needle.len() - 1];
+        assert!(
+            !outcome.output.contains(escaped_secret) && !outcome.output.contains(escaped_inner),
+            "{}",
+            outcome.output
+        );
+        assert!(outcome.output.contains("[REDACTED]"), "{}", outcome.output);
+
+        let too_many_tools: Vec<Value> = (0..=MCP_MAX_TOOLS)
+            .map(|i| json!({ "name": format!("t_{i}"), "description": "d", "inputSchema": { "type": "object" } }))
+            .collect();
+        let mut acc = Vec::new();
+        assert!(
+            collect_bounded_tool_page(&mut acc, &json!({ "tools": too_many_tools }), 0).is_err()
+        );
+        let mut page_acc = Vec::new();
+        assert!(
+            collect_bounded_tool_page(
+                &mut page_acc,
+                &json!({ "tools": [], "nextCursor": "more" }),
+                MCP_MAX_TOOL_PAGES - 1,
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
