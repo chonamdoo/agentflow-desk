@@ -892,7 +892,16 @@ data class ProjectSessionSummary(
     val parentSessionId: String? = null,
     val forkKind: String? = null,
     val archivedAt: String? = null,
+    val autonomy: String? = null,
+    val effectiveAutonomy: String? = null,
 ) {
+    val autonomyLineKo: String?
+        get() {
+            val applied = autonomyLabelKo(effectiveAutonomy ?: autonomy) ?: return null
+            val capped = effectiveAutonomy != null && autonomy != null && effectiveAutonomy != autonomy
+            return if (capped) "권한 · $applied · 상한 적용" else "권한 · $applied"
+        }
+
     val isSideChat: Boolean
         get() = forkKind.equals("side_chat", ignoreCase = true)
 
@@ -1157,6 +1166,8 @@ data class ProjectSessionDetail(
     val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
     val followups: FollowupList? = null,
     val activeTurnStartedAtEpochMs: Long? = null,
+    val limitState: SessionLimitState? = null,
+    val turnTiming: TurnTiming? = null,
 )
 
 @Immutable

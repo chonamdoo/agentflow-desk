@@ -67,6 +67,7 @@ class MainActivity : FragmentActivity() {
 
     @Inject lateinit var biometricCoordinator: ActivityBiometricCoordinator
     @Inject lateinit var devicePrefs: DevicePrefs
+    @Inject lateinit var ongoingStatusNotifier: com.agentflow.mobile.notification.OngoingStatusNotifier
     @Inject lateinit var pendingPairingDraftStore: PendingPairingDraftStore
 
     private val notificationDeepLinkViewModel: NotificationDeepLinkViewModel by viewModels()
@@ -202,8 +203,14 @@ class MainActivity : FragmentActivity() {
         if (!isChangingConfigurations) {
             biometricCoordinator.onHostBackgrounded()
             notificationDeepLinkViewModel.onBackgroundOrScreenOff()
+            ongoingStatusNotifier.onAppBackgrounded()
         }
         super.onStop()
+    }
+
+    override fun onStart() {
+        ongoingStatusNotifier.onAppForegrounded()
+        super.onStart()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

@@ -15,6 +15,8 @@ data class ProviderAccountCapabilitiesDto(
     val latestVersionCheck: Boolean = false,
     val optInAutoUpdate: Boolean = false,
     val readOnly: Boolean = false,
+    val liveTodoStream: Boolean? = null,
+    val liveSubagentStream: Boolean? = null,
 ) {
     fun toDomain(): ProviderAccountCapabilities = ProviderAccountCapabilities(
         officialLogin = officialLogin,

@@ -409,6 +409,8 @@ sealed interface DeskRealtimeEvent {
         val sessionId: String,
         val status: String? = null,
         override val timestampEpochMs: Long,
+        val effectiveAutonomy: String? = null,
+        val autonomy: String? = null,
     ) : DeskRealtimeEvent {
         val isActiveTurn: Boolean
             get() = ProjectSessionSummary.isActiveTurnStatus(status)

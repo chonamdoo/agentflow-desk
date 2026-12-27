@@ -558,11 +558,13 @@ impl DeskDb {
     }
 
     pub fn restore_registered_project(&self, id: &str) -> Result<(), DbError> {
+        let now = now_iso();
         self.with_write_tx(|tx| {
             if tx.execute(
                 "UPDATE projects SET archived_at = NULL, updated_at = ?1 WHERE id = ?2 AND archived_at IS NOT NULL",
-                params![now_iso(), id],
+                params![now, id],
             )? > 0 {
+                crate::held_queue::park_queued_for_archive_in_project_on_tx(tx, id, &now)?;
                 let project = get_project_on_conn(tx, id)?;
                 append_event_on_conn(tx, None, "project.updated", &json!({ "project": project }))?;
             }
@@ -761,6 +763,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 crate::held_queue::ensure_project_archivable_no_held_on_tx(tx, &pid)?;
+                crate::held_queue::park_queued_for_archive_in_project_on_tx(tx, &pid, &now)?;
                 tx.execute(
                     "UPDATE projects SET archived_at = COALESCE(archived_at, ?1), updated_at = ?1 WHERE id = ?2",
                     params![now, pid],

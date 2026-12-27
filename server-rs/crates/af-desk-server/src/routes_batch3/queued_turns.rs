@@ -389,6 +389,8 @@ pub(super) async fn send_now(
     });
     if is_owner {
         crate::held_queue::approve_owner_send_now(&sid, &turn_id);
+    } else {
+        crate::held_queue::approve_archived_leftover_send_now(&sid, &turn_id);
     }
     cancel_active_turn(&ctx.state.session, &sid);
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;

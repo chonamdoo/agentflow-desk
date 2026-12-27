@@ -11,7 +11,11 @@ NAME_PATTERN='^[A-Za-z0-9_:-]+$'
 NESTED_CARGO_PKG="af-desk-tools"
 NESTED_CARGO_BINARIES=(release_audit_gate settings_effect_gate prebuilt_test_binaries)
 FALLBACK_CPUS=4
+TARGET_SECONDS=298
+TARGET_REF_CPUS=18
+SLOWEST_TEST_LIMIT=10
 COUNT_PATTERN='^[1-9][0-9]*$'
+NONNEG_COUNT_PATTERN='^(0|[1-9][0-9]{0,8})$'
 HASH_PATTERN='^[0-9a-f]{40}$'
 MEMORY_DISK_NAME="afm"
 MEMORY_DISK_DIR=/var/tmp
@@ -73,6 +77,8 @@ esac
 PLAIN_TARGET_DIR="$TARGET_DIR/plain"
 NESTED_TARGET_DIR="$TARGET_DIR/nested"
 WARM_JOBS="$FALLBACK_CPUS"
+DETECTED_CPUS=0
+EFFECTIVE_TARGET_SECONDS="$TARGET_SECONDS"
 SCCACHE_MANAGED=0
 unset CARGO_BUILD_BUILD_DIR
 JOBS=(prepare plain server_build server_warm other_build other_warm feature_build server other nested)
@@ -1550,13 +1556,75 @@ record_group_counts() {
   printf -v "IGN_$group" '%s' "$i"
 }
 
+timing_guard_disabled() {
+  [ "${AF_TEST_TIME_GUARD_OFF:-0}" = 1 ] \
+    || [ "${AFDESK_B_OFF:-0}" = 1 ] \
+    || [ "${AF_B_OFF:-0}" = 1 ]
+}
+
+resolve_target_seconds() {
+  local val="${SERVER_TESTS_TARGET_SECONDS:-$TARGET_SECONDS}"
+  [[ "$val" =~ $NONNEG_COUNT_PATTERN ]] \
+    || die "SERVER_TESTS_TARGET_SECONDS 는 0 이상의 정수여야 합니다: '$val'"
+  EFFECTIVE_TARGET_SECONDS="$val"
+}
+
+slowest_tests_json() {
+  local report="$1" limit="$SLOWEST_TEST_LIMIT"
+  python3 - "$report" "$limit" <<'PY'
+import json
+import pathlib
+import sys
+import xml.etree.ElementTree as ET
+
+report = pathlib.Path(sys.argv[1])
+limit = int(sys.argv[2])
+rows = []
+for group in ("server", "other", "nested"):
+    path = report / group / "junit.xml"
+    if not path.is_file():
+        continue
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError:
+        continue
+    for case in root.iter("testcase"):
+        raw_time = case.attrib.get("time")
+        if raw_time is None:
+            continue
+        try:
+            seconds = float(raw_time)
+        except ValueError:
+            continue
+        if seconds < 0:
+            continue
+        rows.append({
+            "group": group,
+            "classname": case.attrib.get("classname", ""),
+            "name": case.attrib.get("name", ""),
+            "raw_seconds": seconds,
+        })
+rows.sort(key=lambda item: (-item["raw_seconds"], item["group"], item["classname"], item["name"]))
+top = [
+    {
+        "group": item["group"],
+        "classname": item["classname"],
+        "name": item["name"],
+        "seconds": round(item["raw_seconds"], 3),
+    }
+    for item in rows[:limit]
+]
+print(json.dumps(top, ensure_ascii=False))
+PY
+}
+
 write_timing_report() {
   local status="$1" init_dur="$2" report_start="$3" run_start="$4"
   local report_dir="$TARGET_DIR/nextest/default"
   local tsv="$report_dir/timings.tsv"
   local json="$report_dir/timings.json"
   local total_passed=0 total_failed=0 total_ignored=0
-  local total_state="ok" report_dur total_dur job
+  local total_state="ok" report_dur total_dur job slowest_json='[]' slowest_count=0
   local state_var dur_var pass_var fail_var ign_var
   local -a rows=()
   [ "$status" -eq 0 ] || total_state="fail"
@@ -1570,6 +1638,10 @@ write_timing_report() {
   done
   report_dur=$((SECONDS - report_start))
   total_dur=$((SECONDS - run_start))
+  if ! timing_guard_disabled; then
+    slowest_json="$(slowest_tests_json "$TARGET_DIR/nextest" 2>/dev/null || printf '[]')"
+    slowest_count="$(printf '%s' "$slowest_json" | jq -r 'length' 2>/dev/null || printf '0')"
+  fi
   rows+=("init	ok	$init_dur	0	0	0")
   for job in "${JOBS[@]}"; do
     state_var="STATE_$job"
@@ -1591,7 +1663,9 @@ write_timing_report() {
     --argjson exitCode "$status" \
     --argjson server "$SERVER_THREADS" \
     --argjson other "$OTHER_THREADS" \
-    --argjson nested "$NESTED_THREADS" '
+    --argjson nested "$NESTED_THREADS" \
+    --argjson targetSeconds "$EFFECTIVE_TARGET_SECONDS" \
+    --argjson slowestTests "$slowest_json" '
       [inputs | select(length > 0) | split("\t") | {
         phase: .[0],
         state: .[1],
@@ -1602,8 +1676,10 @@ write_timing_report() {
       }] | {
         schemaVersion: 1,
         exitCode: $exitCode,
+        targetSeconds: $targetSeconds,
         threads: { server: $server, other: $other, nested: $nested },
-        phases: .
+        phases: .,
+        slowestTests: $slowestTests
       }
     ' < <(printf '%s\n' "${rows[@]}") > "$json" \
     || { echo "경고: 시간 요약 JSON을 쓰지 못했습니다: $json" >&2; return 0; }
@@ -1611,7 +1687,14 @@ write_timing_report() {
   echo "==> 단계별 시간 요약 (초 / 통과 / 실패 / 무시):"
   printf '%-14s %-8s %7s %7s %7s %7s\n' phase state seconds passed failed ignored
   printf '%s\n' "${rows[@]}" | awk -F '\t' '{ printf "%-14s %-8s %7s %7s %7s %7s\n", $1, $2, $3, $4, $5, $6 }'
+  if ! timing_guard_disabled && [ "$slowest_count" -gt 0 ]; then
+    echo "==> 가장 긴 시험 상위 ${SLOWEST_TEST_LIMIT}개:"
+    printf '%s' "$slowest_json" | jq -r '.[] | "  \(.seconds)s\t\(.group)\t\(.classname)\t\(.name)"'
+  fi
   echo "==> 시간 요약 파일: $tsv, $json"
+  if ! timing_guard_disabled && [ "$EFFECTIVE_TARGET_SECONDS" -gt 0 ] && [ "$total_dur" -gt "$EFFECTIVE_TARGET_SECONDS" ]; then
+    echo "경고: 전체 시험 시간 ${total_dur}초가 목표 ${EFFECTIVE_TARGET_SECONDS}초(CPU ${TARGET_REF_CPUS}개 기준, 현재 CPU ${DETECTED_CPUS}개)를 넘었습니다. 실패로 처리하지 않습니다." >&2
+  fi
 }
 
 resolve_threads() {
@@ -1625,6 +1708,7 @@ resolve_threads() {
     echo "CPU 수를 알 수 없어 $cpus 로 계산합니다: $reason" >&2
   fi
   WARM_JOBS="$cpus"
+  DETECTED_CPUS="$cpus"
   if [ "$cpus" -ge 16 ]; then
     SERVER_THREADS=$((cpus * 8 / 9))
     OTHER_THREADS=$((cpus * 4 / 9))
@@ -1727,6 +1811,7 @@ run_all() {
   local job state busy group status=0 report="$TARGET_DIR/nextest" index=0
   local run_start="$SECONDS" init_dur report_start
   resolve_server_bin_env
+  resolve_target_seconds
   resolve_threads
   unset AFDESK_TEST_BINARIES AFDESK_TEST_BINARIES_TREE
   TREE_HASH="$(work_tree_hash)" && [[ "$TREE_HASH" =~ $HASH_PATTERN ]] \
