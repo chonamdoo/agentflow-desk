@@ -51,7 +51,7 @@ use desk_protocol::{
     UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse,
     UsageProjectSummary, UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
     UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
-    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse, WorktreeCleanupOutcome,
     classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
     format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
@@ -403,6 +403,20 @@ pub enum BackendMsg {
     SelectHomeProjectTarget(Option<crate::ui_components::home_project_request::HomeProjectTarget>),
     ConfirmHomeProjectCandidate(String),
     DismissHomeProjectRequest,
+    LastTurnRead {
+        read: crate::previous_problem::LastTurnRead,
+        answer: crate::previous_problem::LastTurn,
+    },
+    HiddenProblemsLoaded {
+        epoch: u64,
+        result: Result<Vec<String>, ()>,
+    },
+    HiddenProblemsSaved {
+        epoch: u64,
+        seq: u64,
+        hiding_key: Option<String>,
+        ok: bool,
+    },
     SwarmBatchesLoaded {
         project_id: String,
         generation: u64,
@@ -590,7 +604,7 @@ pub enum BackendMsg {
     SessionArchived {
         project_id: String,
         session_id: String,
-        result: Result<(), String>,
+        result: Result<WorktreeCleanupOutcome, String>,
     },
     RequestRemoveProject(String),
     ProjectRemoved {
@@ -1387,6 +1401,8 @@ impl BackendMsg {
                 | Self::RoomCardCommitted { .. }
                 | Self::RoomCreated(_)
                 | Self::RoomArchived { .. }
+                | Self::SessionArchived { .. }
+                | Self::LastTurnRead { .. }
                 | Self::BotModelPatchFailed { .. }
                 | Self::BotPagesLoaded { .. }
                 | Self::BotMemoryChanged { .. }
@@ -4341,6 +4357,64 @@ impl BackendController {
         });
     }
 
+    pub(crate) fn read_last_turn(&self, read: crate::previous_problem::LastTurnRead) -> bool {
+        let Some((client, connection)) = self.tagged_client() else {
+            return false;
+        };
+        let tx = self.scoped_tx(connection);
+        self.runtime.spawn(async move {
+            let answer = client
+                .get_session_snapshot(read.session_id(), Some(1))
+                .await
+                .ok()
+                .as_ref()
+                .map_or(
+                    crate::previous_problem::LastTurn::Unreadable,
+                    crate::previous_problem::last_turn,
+                );
+            let _ = tx.send(BackendMsg::LastTurnRead { read, answer }).await;
+        });
+        true
+    }
+
+    pub(crate) fn load_hidden_problems(&self, path: std::path::PathBuf, epoch: u64) {
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::previous_problem::read_hidden_file(&path).map_err(|_| ())
+            })
+            .await
+            .unwrap_or(Err(()));
+            let _ = tx
+                .send(BackendMsg::HiddenProblemsLoaded { epoch, result })
+                .await;
+        });
+    }
+
+    pub(crate) fn save_hidden_problems(&self, save: crate::previous_problem::HiddenSave) {
+        let tx = self.ui_tx.clone();
+        let epoch = save.epoch;
+        let seq = save.seq;
+        let hiding_key = save.hiding_key;
+        let path = save.path;
+        let hidden = save.hidden;
+        self.runtime.spawn(async move {
+            let ok = tokio::task::spawn_blocking(move || {
+                crate::previous_problem::write_hidden_file_atomic(&path, &hidden).is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            let _ = tx
+                .send(BackendMsg::HiddenProblemsSaved {
+                    epoch,
+                    seq,
+                    hiding_key,
+                    ok,
+                })
+                .await;
+        });
+    }
+
     pub fn load_swarm_batches(
         self: &Arc<Self>,
         project_id: String,
@@ -4704,7 +4778,7 @@ impl BackendController {
     }
 
     pub fn archive_session(&self, project_id: String, session_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionArchived {
                 project_id,
                 session_id,
@@ -4712,13 +4786,23 @@ impl BackendController {
             });
             return;
         };
-        let tx = self.ui_tx.clone();
+        let ui_tx = self.ui_tx.clone();
+        let tx = self.scoped_tx(connection);
         let rt_slot = self.realtime_slot.clone();
+        let rt_gen = self.realtime_gen.clone();
         self.runtime.spawn(async move {
             let result = match client.archive_session(&session_id, false).await {
-                Ok(_) => {
-                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
-                    Ok(())
+                Ok(response) => {
+                    if rt_gen.load(Ordering::Acquire) == connection {
+                        refresh_connection_snapshot(
+                            &client,
+                            &rt_slot,
+                            &ui_tx,
+                            Some((&rt_gen, connection)),
+                        )
+                        .await;
+                    }
+                    Ok(response.worktree)
                 }
                 Err(err) => Err(format_archive_session_error(&err)),
             };

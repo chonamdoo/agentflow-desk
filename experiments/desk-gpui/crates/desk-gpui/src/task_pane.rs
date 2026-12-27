@@ -1489,6 +1489,10 @@ fn clean_run_subtitle(run: &TaskRunItem) -> Option<String> {
     None
 }
 
+pub(crate) fn session_status_label(status: &str) -> &'static str {
+    session_status_spec(status).label
+}
+
 fn session_status_spec(status: &str) -> StatusBadgeSpec {
     match status.trim().to_ascii_lowercase().as_str() {
         "active" | "working" | "running" | "busy" => StatusBadgeSpec {
@@ -4233,6 +4237,8 @@ mod tests {
         assert_eq!(session_status_spec("completed").label, "완료");
         assert_eq!(session_status_spec("stopped").label, "종료됨");
         assert_eq!(session_status_spec("waiting").label, "확인 필요");
+        assert_eq!(session_status_label("failed"), "오류");
+        assert_eq!(session_status_label("a-new-status"), "대기");
     }
 
     #[test]
