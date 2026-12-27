@@ -2,11 +2,14 @@ import type {
   McpCatalogEntry,
   McpMarketplaceCatalogResponse,
   McpMarketplaceInstallView,
+  Settings,
+  Snapshot,
 } from "@codeden/contracts";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as channelsApi from "@/components/channels/channels-api";
 import { McpMarketplaceView } from "@/components/mcp-marketplace/McpMarketplaceView";
+import { McpRemoteRegistryHostsSettings } from "@/components/settings/mcp-remote-registry-hosts-settings";
 import { ApiRequestError } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { renderWithClient } from "./utils";
@@ -558,5 +561,102 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
     const input = screen.getByTestId("mcp-cfg-rootDir") as HTMLInputElement;
     expect(input.value).toBe("");
     expect(input.placeholder).toBe("/Users/me/workspace");
+  });
+});
+
+async function makeRegistrySettingsClient(
+  initialHosts: string[] = [],
+  opts: { remote?: boolean; updateError?: Error } = {},
+) {
+  const base = createMockClient();
+  const snapshot = await base.getSnapshot();
+  let current: Snapshot = {
+    ...snapshot,
+    settings: {
+      ...snapshot.settings,
+      mcp: { remoteRegistryHosts: initialHosts },
+    },
+  };
+  const updateSettings = vi.fn(async (patch: { mcp?: Partial<Settings["mcp"]> }) => {
+    if (opts.updateError) throw opts.updateError;
+    const settings = {
+      ...current.settings,
+      mcp: { ...current.settings.mcp, ...patch.mcp },
+    };
+    current = { ...current, settings };
+    return settings;
+  });
+  return {
+    ...base,
+    getSnapshot: async () => current,
+    updateSettings,
+    diagnostics: {
+      ...base.diagnostics,
+      getRealtimeAuthContext: vi.fn(async () => ({
+        authenticated: true,
+        signedIn: true,
+        remote: Boolean(opts.remote),
+        mode: opts.remote ? ("lan-token" as const) : ("loopback" as const),
+      })),
+    },
+  };
+}
+
+describe("MCP remote registry hosts settings", () => {
+  it("shows empty allowlist as unrestricted and saves valid host additions and removals", async () => {
+    const client = await makeRegistrySettingsClient([]);
+    renderWithClient(<McpRemoteRegistryHostsSettings />, client);
+    const section = await screen.findByTestId("mcp-remote-registry-hosts-section");
+    expect(section.textContent).toContain("No host restriction set.");
+    const input = screen.getByTestId("mcp-remote-registry-host-input");
+    const addBtn = screen.getByTestId("mcp-remote-registry-host-add");
+    await waitFor(() => expect(addBtn.hasAttribute("disabled")).toBe(false));
+
+    fireEvent.change(input, { target: { value: "*.bad.example.com" } });
+    fireEvent.click(addBtn);
+    expect(screen.getByTestId("mcp-remote-registry-host-error").textContent).toBeTruthy();
+    expect(client.updateSettings).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "registry.example.com" } });
+    fireEvent.click(addBtn);
+    await waitFor(() =>
+      expect(client.updateSettings).toHaveBeenCalledWith({
+        mcp: { remoteRegistryHosts: ["registry.example.com"] },
+      }),
+    );
+
+    const row = await screen.findByTestId("mcp-remote-registry-host-registry.example.com");
+    fireEvent.click(within(row).getByRole("button"));
+    await waitFor(() =>
+      expect(client.updateSettings).toHaveBeenLastCalledWith({
+        mcp: { remoteRegistryHosts: [] },
+      }),
+    );
+  });
+
+  it("locks editing for non-owner contexts and displays owner_required refusals", async () => {
+    const remoteClient = await makeRegistrySettingsClient(["registry.example.com"], {
+      remote: true,
+    });
+    const first = renderWithClient(<McpRemoteRegistryHostsSettings />, remoteClient);
+    await screen.findByTestId("mcp-remote-registry-hosts-lock");
+    expect(screen.getByTestId("mcp-remote-registry-host-input").hasAttribute("disabled")).toBe(
+      true,
+    );
+    expect(screen.getByTestId("mcp-remote-registry-host-add").hasAttribute("disabled")).toBe(true);
+    first.unmount();
+
+    const refusalClient = await makeRegistrySettingsClient([], {
+      updateError: new ApiRequestError(403, "owner_required", "Owner required"),
+    });
+    renderWithClient(<McpRemoteRegistryHostsSettings />, refusalClient);
+    const addBtn = await screen.findByTestId("mcp-remote-registry-host-add");
+    await waitFor(() => expect(addBtn.hasAttribute("disabled")).toBe(false));
+    fireEvent.change(screen.getByTestId("mcp-remote-registry-host-input"), {
+      target: { value: "registry.example.com" },
+    });
+    fireEvent.click(addBtn);
+    const alert = await screen.findByTestId("mcp-remote-registry-host-error");
+    expect(alert.textContent).toContain("Only the owner");
   });
 });

@@ -4,6 +4,10 @@ import {
   type ImportBotSkillZipPayload,
   ImportBotSkillZipPayloadSchema,
   ImportBotSkillZipResponseSchema,
+  type InstallBotSkillReleasePayload,
+  InstallBotSkillReleasePayloadSchema,
+  type InstallBotSkillReleaseResponse,
+  InstallBotSkillReleaseResponseSchema,
   normalizeBotPinnedSkillWire,
   type SkillsSyncProposalsPayload,
   SkillsSyncProposalsResponseSchema,
@@ -19,6 +23,8 @@ import { botFetch, explainDeviceRefusal } from "@/lib/view-only";
 export type {
   BotPinnedSkill,
   ImportBotSkillZipPayload,
+  InstallBotSkillReleasePayload,
+  InstallBotSkillReleaseResponse,
   SkillsSyncProposalsPayload,
   SkillsSyncRunReport,
   SkillsSyncStatus,
@@ -376,6 +382,68 @@ export async function unpinBotSkill(
     const body = (await res.json().catch(() => null)) as unknown;
     const parsed = UnpinBotSkillResponseSchema.safeParse(body);
     return { ok: true, removed: parsed.success ? parsed.data.removed !== false : true };
+  } catch {
+    return { ok: false, status: 0, code: "offline", message: OFFLINE_ERROR };
+  }
+}
+
+export async function installBotSkillRelease(
+  botId: string,
+  payload: InstallBotSkillReleasePayload,
+  signal?: AbortSignal,
+): Promise<
+  | { readonly ok: true; readonly installed: InstallBotSkillReleaseResponse }
+  | BotSkillMutationFailure
+> {
+  const checkedPayload = InstallBotSkillReleasePayloadSchema.safeParse(payload);
+  if (!checkedPayload.success) {
+    return {
+      ok: false,
+      status: 400,
+      code: "invalid_release_payload",
+      message:
+        checkedPayload.error.issues[0]?.message ??
+        "Invalid verified skill release request payload.",
+    };
+  }
+  try {
+    const res = await botFetch(
+      `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/skills/install-release`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: checkedPayload.data.id,
+          version: checkedPayload.data.version,
+          expectedTreeSha256: checkedPayload.data.expectedTreeSha256.toLowerCase(),
+        }),
+        signal,
+      },
+    );
+    if (!res.ok) {
+      const err = await readErrorPayload(res, "Failed to install verified skill release.");
+      return {
+        ok: false,
+        status: res.status,
+        code: err.code,
+        message: explainDeviceRefusal(res, err.code, err.message) ?? err.message,
+      };
+    }
+    const body = (await res.json().catch(() => null)) as unknown;
+    const parsed = InstallBotSkillReleaseResponseSchema.safeParse(body);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        status: res.status,
+        code: "invalid_release_response",
+        message: "Invalid verified skill release response from server.",
+      };
+    }
+    return {
+      ok: true,
+      installed: parsed.data,
+    };
   } catch {
     return { ok: false, status: 0, code: "offline", message: OFFLINE_ERROR };
   }

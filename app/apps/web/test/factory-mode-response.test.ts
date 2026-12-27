@@ -227,3 +227,40 @@ describe("a work item as the server sends it", () => {
     });
   });
 });
+
+describe("top-level drain mapping on attached project state", () => {
+  it("preserves server drain status and draining state from GET /api/projects/:id/factory", async () => {
+    const drain = {
+      since: "2026-12-28T01:00:00.000Z",
+      inFlight: 2,
+      total: 3,
+      deadline: "2026-12-28T02:00:00.000Z",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        Response.json({
+          projectId: "p1",
+          state: "draining",
+          drain,
+          loop: {
+            projectId: "p1",
+            loop: {
+              mode: "software_factory",
+              spendToday: 0,
+              pausedReason: null,
+            },
+            updatedAt: "2026-12-28T01:05:00.000Z",
+          },
+          items: [],
+          worker: { attached: true },
+        }),
+      ),
+    );
+    await expect(api.status("p1")).resolves.toMatchObject({
+      projectId: "p1",
+      loopState: "draining",
+      drain,
+    });
+  });
+});

@@ -4,6 +4,7 @@ import {
   FactoryDigestCreated,
   type FactoryDigestSummary,
   type FactoryDismissRequest,
+  FactoryDrainStatus,
   type FactoryFileFollowUpRequest,
   FactoryFollowUp,
   type FactoryItem,
@@ -519,6 +520,16 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
   const spendToday = spendParsed.data;
   const startThrottle = FactoryStartThrottle.nullable().parse(v.startThrottle ?? null);
   const workerRefusal = FactoryWorkerRefusal.nullable().parse(v.workerRefusal ?? null);
+  const rawDrain =
+    v.drain !== undefined
+      ? v.drain
+      : loopWrapper?.drain !== undefined
+        ? loopWrapper.drain
+        : innerLoop?.drain !== undefined
+          ? innerLoop.drain
+          : null;
+  const drainParsed = FactoryDrainStatus.nullable().safeParse(rawDrain);
+  const drain = drainParsed.success ? drainParsed.data : null;
   const consecutiveFailures =
     typeof innerLoop?.consecutiveFailures === "number" &&
     Number.isInteger(innerLoop.consecutiveFailures) &&
@@ -569,6 +580,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     mode,
     experimental: isFactoryMode(mode),
     loopState,
+    drain,
     pausedReason: typeof innerLoop?.pausedReason === "string" ? innerLoop.pausedReason : null,
     killSwitch,
     globalKillSwitch,

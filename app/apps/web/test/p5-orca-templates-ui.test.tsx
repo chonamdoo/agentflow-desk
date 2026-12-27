@@ -20,7 +20,11 @@ import {
 } from "../src/components/bots/bot-board-projection.hot";
 import { BotCreateModal } from "../src/components/bots/bot-create-modal";
 import { BotPackGallery } from "../src/components/bots/bot-pack-gallery";
-import type { BotTemplatesResponse } from "../src/components/bots/bot-templates-api";
+import {
+  type BotTemplatesResponse,
+  fetchBotRolePacks,
+  fetchBotTemplates,
+} from "../src/components/bots/bot-templates-api";
 import { BotTemplatesModal } from "../src/components/bots/bot-templates-modal";
 import { type BotRosterItem, BotWorkspace } from "../src/components/bots/bot-workspace";
 import { approveAndCommitPackInstall } from "../src/components/bots/bots-api";
@@ -1222,6 +1226,91 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
 
       fireEvent.click(within(createDialog).getByTestId("create-bot-from-templates-btn"));
       expect(await screen.findByTestId("bot-templates-modal")).toBeTruthy();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("loads rolePacks on mount in BotPackGallery without opening templates modal", async () => {
+    const payload = {
+      categories: [{ id: "all", labelKo: "전체" }],
+      templates: [],
+      rolePacks: [
+        {
+          packId: "qa_engineer",
+          packVersion: 1,
+          title: "QA Engineer Bot",
+          summary: "Verifies test reproduction read-only.",
+          category: "coding",
+          autonomyLevel: 0,
+          skills: [{ skillId: "bug-reproduction", name: "Bug repro" }],
+          routines: [{ routineId: "qa_hook" }],
+        },
+      ],
+    };
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/api/bots/role-packs") || url.includes("/api/bots/templates")) {
+        return Response.json(payload);
+      }
+      return Response.json({});
+    });
+    try {
+      const templates = await fetchBotTemplates();
+      expect(templates.rolePacks).toHaveLength(1);
+      expect(templates.rolePacks?.[0]?.packId).toBe("qa_engineer");
+
+      const rolePacks = await fetchBotRolePacks("coding");
+      expect(rolePacks[0]?.skills).toHaveLength(1);
+
+      render(<BotPackGallery packs={[]} onPreviewPack={vi.fn()} />, { wrapper: ClientWrapper });
+      const section = await screen.findByTestId("bot-role-packs-section");
+      expect(section.textContent).toContain("QA Engineer Bot");
+      expect(within(section).getByTestId("bot-role-pack-qa_engineer")).toBeTruthy();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("shows alert and retries when role-packs fetch fails in BotPackGallery", async () => {
+    const payload = {
+      categories: [{ id: "all", labelKo: "전체" }],
+      templates: [],
+      rolePacks: [
+        {
+          packId: "qa_engineer",
+          packVersion: 1,
+          title: "QA Engineer Bot",
+          summary: "Verifies test reproduction read-only.",
+          category: "coding",
+          autonomyLevel: 0,
+          skills: [{ skillId: "bug-reproduction", name: "Bug repro" }],
+          routines: [{ routineId: "qa_hook" }],
+        },
+      ],
+    };
+    let attempts = 0;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input).includes("/api/bots/role-packs")) {
+        attempts += 1;
+        if (attempts === 1) {
+          return Response.json(
+            { error: { code: "internal_error", message: "role packs unavailable" } },
+            { status: 500 },
+          );
+        }
+        return Response.json(payload);
+      }
+      return Response.json({});
+    });
+    try {
+      render(<BotPackGallery packs={[]} onPreviewPack={vi.fn()} />, { wrapper: ClientWrapper });
+      const alert = await screen.findByTestId("bot-role-packs-error");
+      expect(alert.getAttribute("role")).toBe("alert");
+      expect(alert.textContent).toContain("role packs unavailable");
+      fireEvent.click(within(alert).getByTestId("bot-role-packs-retry-btn"));
+      expect(await screen.findByTestId("bot-role-pack-qa_engineer")).toBeTruthy();
+      expect(attempts).toBe(2);
     } finally {
       fetchSpy.mockRestore();
     }

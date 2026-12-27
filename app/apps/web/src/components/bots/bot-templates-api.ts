@@ -38,9 +38,27 @@ export interface BotTemplateCategoryCount {
   readonly count: number;
 }
 
+export interface BotRolePackSkillSummary {
+  readonly skillId: string;
+  readonly name: string;
+  readonly treeSha256?: string;
+}
+
+export interface BotRolePack {
+  readonly packId: string;
+  readonly packVersion: number;
+  readonly title: string;
+  readonly summary: string;
+  readonly category: string;
+  readonly autonomyLevel: number;
+  readonly skills: readonly BotRolePackSkillSummary[];
+  readonly routinesCount: number;
+}
+
 export interface BotTemplatesResponse {
   readonly categories: readonly BotTemplateCategoryCount[];
   readonly templates: readonly BotTemplateListingV1[];
+  readonly rolePacks?: readonly BotRolePack[];
 }
 
 export interface BotTemplateInstallSelection {
@@ -121,6 +139,53 @@ async function readJsonPayload<T>(res: Response): Promise<T> {
   return payload as T;
 }
 
+function parseBotRolePacks(raw: unknown): BotRolePack[] {
+  if (!Array.isArray(raw)) return [];
+  const packs: BotRolePack[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const packId = typeof rec.packId === "string" ? rec.packId.trim() : "";
+    const title = typeof rec.title === "string" ? rec.title.trim() : "";
+    if (!packId || !title) continue;
+    const skillsRaw = Array.isArray(rec.skills) ? rec.skills : [];
+    const skills: BotRolePackSkillSummary[] = [];
+    for (const sk of skillsRaw) {
+      if (!sk || typeof sk !== "object" || Array.isArray(sk)) continue;
+      const skRec = sk as Record<string, unknown>;
+      const skillId = typeof skRec.skillId === "string" ? skRec.skillId.trim() : "";
+      if (!skillId) continue;
+      skills.push({
+        skillId,
+        name: typeof skRec.name === "string" && skRec.name.trim() ? skRec.name.trim() : skillId,
+        ...(typeof skRec.treeSha256 === "string" && skRec.treeSha256.trim()
+          ? { treeSha256: skRec.treeSha256.trim() }
+          : {}),
+      });
+    }
+    packs.push({
+      packId,
+      packVersion:
+        typeof rec.packVersion === "number" &&
+        Number.isInteger(rec.packVersion) &&
+        rec.packVersion > 0
+          ? rec.packVersion
+          : 1,
+      title,
+      summary: typeof rec.summary === "string" ? rec.summary.trim() : "",
+      category:
+        typeof rec.category === "string" && rec.category.trim() ? rec.category.trim() : "all",
+      autonomyLevel:
+        typeof rec.autonomyLevel === "number" && Number.isInteger(rec.autonomyLevel)
+          ? rec.autonomyLevel
+          : 0,
+      skills,
+      routinesCount: Array.isArray(rec.routines) ? rec.routines.length : 0,
+    });
+  }
+  return packs;
+}
+
 export async function fetchBotTemplates(botId?: string): Promise<BotTemplatesResponse> {
   const params = new URLSearchParams();
   if (botId) {
@@ -136,6 +201,8 @@ export async function fetchBotTemplates(botId?: string): Promise<BotTemplatesRes
       readonly labelKo: string;
     }>;
     readonly templates: readonly BotTemplateListingV1[];
+    readonly rolePacks?: readonly unknown[];
+    readonly packs?: readonly unknown[];
   }>(res);
   const categories: BotTemplateCategoryCount[] = payload.categories.map((cat) => ({
     id: cat.id,
@@ -145,10 +212,32 @@ export async function fetchBotTemplates(botId?: string): Promise<BotTemplatesRes
         ? payload.templates.length
         : payload.templates.filter((t) => t.galleryCategory === cat.id).length,
   }));
+  const rolePacks = parseBotRolePacks(payload.rolePacks ?? payload.packs);
   return {
     categories,
     templates: payload.templates,
+    ...(rolePacks.length > 0 ? { rolePacks } : {}),
   };
+}
+
+export async function fetchBotRolePacks(
+  category?: string,
+  signal?: AbortSignal,
+): Promise<BotRolePack[]> {
+  const params = new URLSearchParams();
+  if (category && category !== "all") {
+    params.set("category", category);
+  }
+  const qs = params.toString();
+  const res = await fetch(`${serverOrigin}/api/bots/role-packs${qs ? `?${qs}` : ""}`, {
+    credentials: "include",
+    signal,
+  });
+  const payload = await readJsonPayload<{
+    readonly rolePacks?: readonly unknown[];
+    readonly packs?: readonly unknown[];
+  }>(res);
+  return parseBotRolePacks(payload.rolePacks ?? payload.packs);
 }
 
 export async function fetchBotTemplatePreview(
