@@ -347,3 +347,150 @@ fn spot_check_complete_filing_does_not_contaminate_resampled_item() {
     assert_eq!(pub_status, "filed");
     assert_eq!(pub_num, Some(402));
 }
+
+#[test]
+fn factory_item_api_exposes_fix_attempts_max_fix_attempts_work_type_and_step() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+    let (proj, _) = db
+        .create_project(&json!({ "name": "Factory Revise", "path": "/tmp/factory-revise" }))
+        .expect("create project");
+    db.set_project_factory_mode(&proj.id, "assisted", Some(&json!({ "maxFixAttempts": 1 })))
+        .unwrap();
+
+    let issue = af_factory_core::IssueRef {
+        repo: "acme/demo".into(),
+        number: 3254,
+        title: "Auto revise".into(),
+        author: "owner".into(),
+        labels: vec!["bug".into()],
+        created_at: 100,
+    };
+    let queued = af_factory_core::admit_issue(
+        "item-3254",
+        issue,
+        true,
+        af_factory_core::WorkType::Bug,
+        Some("req-3254-0".into()),
+    )
+    .unwrap();
+    db.insert_factory_item_from_issue(
+        &proj.id,
+        &queued,
+        &ItemEvent::IssueSeen {
+            trusted: true,
+            work_type: af_factory_core::WorkType::Bug,
+            request_id: Some("req-3254-0".into()),
+        },
+        "2026-12-27T00:00:00Z",
+    )
+    .unwrap();
+
+    let mut row = db
+        .get_factory_item_state(&proj.id, "item-3254")
+        .unwrap()
+        .unwrap();
+    row = db
+        .apply_item_event(
+            &proj.id,
+            &row.id,
+            row.rev,
+            &ItemEvent::StartInitiated,
+            "2026-12-27T00:01:00Z",
+        )
+        .unwrap();
+    row = db
+        .apply_item_event(
+            &proj.id,
+            &row.id,
+            row.rev,
+            &ItemEvent::StartAccepted {
+                run: "run-3254-1".into(),
+            },
+            "2026-12-27T00:02:00Z",
+        )
+        .unwrap();
+    row = db
+        .apply_item_event(
+            &proj.id,
+            &row.id,
+            row.rev,
+            &ItemEvent::RunDone {
+                sha: "a".repeat(40),
+            },
+            "2026-12-27T00:03:00Z",
+        )
+        .unwrap();
+    row = db
+        .apply_item_event(
+            &proj.id,
+            &row.id,
+            row.rev,
+            &ItemEvent::Published {
+                pr: af_factory_core::PrRef {
+                    number: 3254,
+                    url: "https://github.com/acme/demo/pull/3254".into(),
+                    head_sha: "a".repeat(40),
+                },
+            },
+            "2026-12-27T00:04:00Z",
+        )
+        .unwrap();
+    row = db
+        .apply_item_event(
+            &proj.id,
+            &row.id,
+            row.rev,
+            &ItemEvent::GatesEvaluated {
+                report: af_factory_core::GateReport {
+                    passed: true,
+                    head_sha: "a".repeat(40),
+                    reviewable_lines: 3,
+                    reviewable_files: 1,
+                    protected_paths: vec![],
+                    diff_integrity: af_factory_core::DiffIntegrity::Complete,
+                    failure_reason: None,
+                    comment_policy_violations: 0,
+                    comment_policy_summary: vec![],
+                },
+                at: 200,
+            },
+            "2026-12-27T00:05:00Z",
+        )
+        .unwrap();
+    row = db
+        .apply_item_event(
+            &proj.id,
+            &row.id,
+            row.rev,
+            &ItemEvent::ReviseRequested {
+                new_request_id: "req-3254-1".into(),
+                max_fix_attempts: 1,
+                reason: Some("changes_requested".into()),
+            },
+            "2026-12-27T00:06:00Z",
+        )
+        .unwrap();
+    assert_eq!(row.state.fix_attempts, 1);
+    assert_eq!(row.state.retry_count, 0);
+
+    let detail = db.get_factory_item(&proj.id, "item-3254").unwrap();
+    assert_eq!(detail["item"]["fixAttempts"], 1);
+    assert_eq!(detail["item"]["attempts"], 1);
+    assert_eq!(detail["item"]["maxFixAttempts"], 1);
+    assert_eq!(detail["item"]["work_type"], "bug");
+    assert_eq!(detail["item"]["workType"], "bug");
+    assert_eq!(detail["item"]["step"], "queued");
+
+    let state = db.get_factory_project_state(&proj.id).unwrap();
+    let listed = &state["items"][0]["item"];
+    assert_eq!(listed["fixAttempts"], 1);
+    assert_eq!(listed["attempts"], 1);
+    assert_eq!(listed["maxFixAttempts"], 1);
+    assert_eq!(listed["workType"], "bug");
+    assert_eq!(listed["step"], "queued");
+
+    db.set_project_factory_mode(&proj.id, "assisted", Some(&json!({ "maxFixAttempts": 9 })))
+        .unwrap();
+    let clamped = db.get_factory_item(&proj.id, "item-3254").unwrap();
+    assert_eq!(clamped["item"]["maxFixAttempts"], 2);
+}

@@ -89,6 +89,7 @@ impl Fixture {
             last_request_id: None,
             protected_touched: false,
             retry_count: 0,
+            fix_attempts: 0,
             spec_approval: None,
             post_merge: None,
             provider: None,

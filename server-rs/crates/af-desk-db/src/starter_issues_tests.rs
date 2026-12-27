@@ -590,6 +590,7 @@ fn verified_factory_work_items_included_only_with_same_repo_and_active_stage() {
         last_request_id: None,
         protected_touched: false,
         retry_count: 0,
+        fix_attempts: 0,
         provider: None,
         spec_approval: Some(SpecApprovalRecord {
             state: SpecApprovalState::Pending,
@@ -629,6 +630,7 @@ fn verified_factory_work_items_included_only_with_same_repo_and_active_stage() {
         last_request_id: None,
         protected_touched: false,
         retry_count: 0,
+        fix_attempts: 0,
         spec_approval: None,
         provider: None,
         post_merge: None,
@@ -681,6 +683,7 @@ fn verified_factory_work_items_included_only_with_same_repo_and_active_stage() {
         last_request_id: None,
         protected_touched: false,
         retry_count: 0,
+        fix_attempts: 0,
         spec_approval: None,
         provider: None,
         post_merge: None,

@@ -1320,6 +1320,7 @@ impl BuildEnv {
             last_request_id: Some(req.to_string()),
             protected_touched: false,
             retry_count: 0,
+            fix_attempts: 0,
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -6283,5 +6284,83 @@ async fn an_item_waiting_for_plan_approval_is_not_refused_yet() {
     env.pass().await;
     assert_eq!(factory_status(&env).await["workerRefusal"], Value::Null);
     assert!(env.starts().is_empty());
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn max_fix_attempts_config_validation_and_item_api_fields() {
+    let env = BuildEnv::new("max-fix-attempts-api", json!({ "dailyBudgetUsd": 20.0 })).await;
+
+    for bad_limits in [
+        json!({ "dailyBudgetUsd": 20.0, "maxFixAttempts": 3 }),
+        json!({ "dailyBudgetUsd": 20.0, "maxFixAttempts": -1 }),
+    ] {
+        let (st, err) = http_req(
+            env.srv.port(),
+            &env.token,
+            Method::PUT,
+            &format!("/api/projects/{}/autonomy", env.pid),
+            Some(json!({ "mode": "software_factory", "limits": bad_limits })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["error"]["code"], "invalid_request");
+
+        let (st, err) = http_req(
+            env.srv.port(),
+            &env.token,
+            Method::PATCH,
+            &format!("/api/projects/{}", env.pid),
+            Some(json!({ "factoryLimits": bad_limits })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err}");
+        assert_eq!(err["error"]["code"], "invalid_request");
+    }
+
+    let (st, ok_zero) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::PUT,
+        &format!("/api/projects/{}/autonomy", env.pid),
+        Some(json!({
+            "mode": "software_factory",
+            "limits": { "dailyBudgetUsd": 20.0, "maxFixAttempts": 0 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_zero}");
+
+    let (st, ok_two) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::PUT,
+        &format!("/api/projects/{}/autonomy", env.pid),
+        Some(json!({
+            "mode": "software_factory",
+            "limits": { "dailyBudgetUsd": 20.0, "maxFixAttempts": 2 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_two}");
+
+    env.seed_build(951, "req-951", Some("run-951"));
+    let row = env.item(951);
+    let (st, detail) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory/items/{}", env.pid, row.id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert_eq!(detail["item"]["fixAttempts"], 0);
+    assert_eq!(detail["item"]["attempts"], 0);
+    assert_eq!(detail["item"]["maxFixAttempts"], 2);
+    assert_eq!(detail["item"]["work_type"], "bug");
+    assert_eq!(detail["item"]["workType"], "bug");
+    assert_eq!(detail["item"]["step"], "building");
+
     env.finish().await;
 }

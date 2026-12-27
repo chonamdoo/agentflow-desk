@@ -653,6 +653,7 @@ async fn starter_issues_e2e_minimal_response_filtering_ranking_and_zero_side_eff
         last_request_id: None,
         protected_touched: false,
         retry_count: 0,
+        fix_attempts: 0,
         provider: None,
         spec_approval: Some(SpecApprovalRecord {
             state: SpecApprovalState::Approved,

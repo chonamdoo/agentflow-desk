@@ -4,6 +4,7 @@ use af_review_gate::manifest::DiffIntegrity;
 use serde::{Deserialize, Serialize};
 
 use crate::checks::is_transient_start_code;
+use crate::limits::MAX_FACTORY_FIX_ATTEMPTS;
 use crate::regression::{
     HealthProgress, HumanReason, PostMergeRecord, RevertCheck, WatchOutcome, WatchResult,
 };
@@ -220,6 +221,15 @@ pub enum ItemEvent {
         #[serde(default)]
         board_check: BoardRunCheck,
     },
+    ReviseRequested {
+        new_request_id: String,
+        max_fix_attempts: u32,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    ReviewEscalated {
+        reason: HeldReason,
+    },
     Dismiss,
     KillSwitchAborted {
         next_request_id: String,
@@ -273,6 +283,8 @@ impl ItemEvent {
             Self::ItemBudgetExceeded { .. } => "item_budget_exceeded",
             Self::Retry { .. } => "retry",
             Self::Rereview { .. } => "rereview",
+            Self::ReviseRequested { .. } => "revise_requested",
+            Self::ReviewEscalated { .. } => "review_escalated",
             Self::Dismiss => "dismiss",
             Self::KillSwitchAborted { .. } => "kill_switch_aborted",
             Self::Resume => "resume",
@@ -324,6 +336,10 @@ pub enum Rejected {
     UnconfirmedBuildRun,
     SpecNotPending,
     SpecApprovalRequired,
+    FixAttemptsExhausted {
+        fix_attempts: u32,
+        max_fix_attempts: u32,
+    },
 }
 
 impl fmt::Display for Rejected {
@@ -377,6 +393,15 @@ impl fmt::Display for Rejected {
             Self::SpecNotPending => write!(f, "item has no spec waiting for approval"),
             Self::SpecApprovalRequired => {
                 write!(f, "spec approval is required before starting a build")
+            }
+            Self::FixAttemptsExhausted {
+                fix_attempts,
+                max_fix_attempts,
+            } => {
+                write!(
+                    f,
+                    "auto-revise cap reached ({fix_attempts}/{max_fix_attempts})"
+                )
             }
         }
     }
@@ -501,6 +526,12 @@ pub fn next(state: &ItemState, event: ItemEvent) -> Result<ItemState, Rejected> 
             board_check,
         } => handle_retry(state, &new_request_id, &board_check),
         ItemEvent::Rereview { board_check } => handle_rereview(state, &board_check),
+        ItemEvent::ReviseRequested {
+            new_request_id,
+            max_fix_attempts,
+            reason: _,
+        } => handle_revise_requested(state, &new_request_id, max_fix_attempts),
+        ItemEvent::ReviewEscalated { reason } => handle_review_escalated(state, reason),
         ItemEvent::Dismiss => {
             let mut next_state = state.clone();
             next_state.data = StageData::Rejected {
@@ -1647,5 +1678,88 @@ fn handle_spec_decided(
         feedback: clean_feedback.or(prev.feedback),
         rounds: next_rounds,
     });
+    Ok(next_state)
+}
+
+fn handle_revise_requested(
+    state: &ItemState,
+    new_request_id: &str,
+    max_fix_attempts: u32,
+) -> Result<ItemState, Rejected> {
+    let allowed = matches!(
+        &state.data,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates | VerifySubstage::Ci,
+            pr: Some(_),
+            ..
+        } | StageData::Ready { .. }
+    );
+    if !allowed {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "revise_requested",
+        });
+    }
+    let effective_cap = max_fix_attempts.min(MAX_FACTORY_FIX_ATTEMPTS);
+    if state.fix_attempts >= effective_cap {
+        return Err(Rejected::FixAttemptsExhausted {
+            fix_attempts: state.fix_attempts,
+            max_fix_attempts: effective_cap,
+        });
+    }
+    let req = require_non_empty(new_request_id, "new_request_id")?;
+    if state.last_request_id.as_deref() == Some(req.as_str()) {
+        return Err(Rejected::DuplicateRequestId);
+    }
+    let mut next_state = state.clone();
+    next_state.last_request_id = Some(req.clone());
+    next_state.fix_attempts = next_state.fix_attempts.saturating_add(1);
+    next_state.data = StageData::Queued {
+        request_id: req,
+        resume_required: false,
+    };
+    Ok(next_state)
+}
+
+fn handle_review_escalated(state: &ItemState, reason: HeldReason) -> Result<ItemState, Rejected> {
+    let previous = match &state.data {
+        StageData::Verifying {
+            substage: substage @ (VerifySubstage::Gates | VerifySubstage::Ci),
+            run,
+            done_sha,
+            pr: Some(pr),
+            gates,
+            ci_wait_since,
+        } => HeldPreviousStage::Verifying {
+            substage: *substage,
+            run: run.clone(),
+            done_sha: done_sha.clone(),
+            pr: Some(pr.clone()),
+            gates: gates.clone(),
+            ci_wait_since: *ci_wait_since,
+        },
+        StageData::Ready {
+            run,
+            done_sha,
+            pr,
+            head_sha,
+        } => HeldPreviousStage::Ready {
+            run: run.clone(),
+            done_sha: done_sha.clone(),
+            pr: pr.clone(),
+            head_sha: head_sha.clone(),
+        },
+        _ => {
+            return Err(Rejected::InvalidTransition {
+                stage: state.stage(),
+                event: "review_escalated",
+            });
+        }
+    };
+    let mut next_state = state.clone();
+    next_state.data = StageData::Held {
+        reason,
+        previous: Box::new(previous),
+    };
     Ok(next_state)
 }

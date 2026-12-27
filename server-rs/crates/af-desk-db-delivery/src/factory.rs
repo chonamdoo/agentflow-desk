@@ -390,9 +390,80 @@ fn filter_closed_unmerged_merge_checks(value: &mut Value) {
     }
 }
 
+fn derive_item_step(stage: &str, item: &Value) -> String {
+    let stage_lc = stage.trim().to_ascii_lowercase();
+    if stage_lc == "verifying" {
+        let substage = item
+            .pointer("/data/substage")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        return match substage.as_deref() {
+            Some("publish") => "publishing".to_string(),
+            Some("gates") => "gates".to_string(),
+            Some("ci") => "ci".to_string(),
+            _ => "verifying".to_string(),
+        };
+    }
+    stage_lc
+}
+
+fn effective_max_fix_attempts_from_limits(raw: Option<&str>) -> u32 {
+    raw.and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .and_then(|val| val.get("maxFixAttempts").and_then(Value::as_u64))
+        .map(|n| {
+            u32::try_from(n)
+                .unwrap_or(af_factory_core::MAX_FACTORY_FIX_ATTEMPTS)
+                .min(af_factory_core::MAX_FACTORY_FIX_ATTEMPTS)
+        })
+        .unwrap_or(af_factory_core::DEFAULT_MAX_FIX_ATTEMPTS)
+}
+
+fn project_max_fix_attempts_on_conn(conn: &Connection, project_id: &str) -> Result<u32, DbError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT factory_limits FROM projects WHERE id = ?1 LIMIT 1",
+            [project_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(effective_max_fix_attempts_from_limits(raw.as_deref()))
+}
+
+fn expose_item_api_fields(item: &mut Value, stage: &str, max_fix_attempts: u32) {
+    let Some(obj) = item.as_object_mut() else {
+        return;
+    };
+    let fix_attempts = obj
+        .get("fixAttempts")
+        .or_else(|| obj.get("fix_attempts"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    obj.insert("fixAttempts".to_string(), Value::from(fix_attempts));
+    if !obj.contains_key("attempts") {
+        obj.insert("attempts".to_string(), Value::from(fix_attempts));
+    }
+    obj.insert(
+        "maxFixAttempts".to_string(),
+        Value::from(max_fix_attempts.min(af_factory_core::MAX_FACTORY_FIX_ATTEMPTS)),
+    );
+    if !obj.contains_key("workType")
+        && let Some(wt) = obj.get("work_type").cloned()
+    {
+        obj.insert("workType".to_string(), wt);
+    }
+    let step = derive_item_step(stage, &Value::Object(obj.clone()));
+    obj.insert("step".to_string(), Value::String(step));
+}
+
 fn prepare_item_for_api(item: &mut Value) {
     filter_closed_unmerged_merge_checks(item);
     expose_post_merge(item);
+}
+
+fn prepare_item_for_api_with_meta(item: &mut Value, stage: &str, max_fix_attempts: u32) {
+    prepare_item_for_api(item);
+    expose_item_api_fields(item, stage, max_fix_attempts);
 }
 
 fn filter_loop_limits_for_response(loop_obj: &Value) -> Value {
@@ -598,12 +669,20 @@ pub struct FactoryItemStateRow {
 
 impl FactoryItemStateRow {
     pub fn to_api_json(&self) -> Result<Value, DbError> {
+        self.to_api_json_with_max_fix_attempts(af_factory_core::DEFAULT_MAX_FIX_ATTEMPTS)
+    }
+
+    pub fn to_api_json_with_max_fix_attempts(
+        &self,
+        max_fix_attempts: u32,
+    ) -> Result<Value, DbError> {
         let mut item_val = factory_item_projection(&self.state)?;
-        expose_post_merge(&mut item_val);
+        let stage = self.state.stage().as_str();
+        prepare_item_for_api_with_meta(&mut item_val, stage, max_fix_attempts);
         Ok(json!({
             "id": self.id,
             "projectId": self.project_id,
-            "stage": self.state.stage().as_str(),
+            "stage": stage,
             "workKey": self.work_key,
             "rev": self.rev,
             "item": item_val,
@@ -1947,6 +2026,7 @@ impl crate::DeliveryDb<'_> {
     pub fn get_factory_project_state(&self, project_id: &str) -> Result<Value, DbError> {
         let pid = project_id.to_string();
         self.with_conn(|conn| {
+            let max_fix_attempts = project_max_fix_attempts_on_conn(conn, &pid)?;
             let loop_row: Option<(String, String, String)> = conn
                 .query_row(
                     "SELECT state, loop, updated_at FROM factory_loops WHERE project_id = ?1",
@@ -1973,7 +2053,7 @@ impl crate::DeliveryDb<'_> {
             let mut items = Vec::with_capacity(raw_items.len());
             for (id, stage, work_key, raw, created_at, updated_at) in raw_items {
                 let mut item_val = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
-                prepare_item_for_api(&mut item_val);
+                prepare_item_for_api_with_meta(&mut item_val, &stage, max_fix_attempts);
                 items.push(json!({
                     "id": id,
                     "stage": stage,
@@ -2003,7 +2083,7 @@ impl crate::DeliveryDb<'_> {
             let mut held = Vec::with_capacity(raw_held.len());
             for (id, stage, work_key, raw, created_at, updated_at) in raw_held {
                 let mut item_val = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
-                prepare_item_for_api(&mut item_val);
+                prepare_item_for_api_with_meta(&mut item_val, &stage, max_fix_attempts);
                 if is_held_factory_item(&stage, &item_val) {
                     held.push(json!({
                         "id": id,
@@ -2302,7 +2382,8 @@ impl crate::DeliveryDb<'_> {
                 &updated_at,
                 Utc::now().timestamp_millis(),
             );
-            prepare_item_for_api(&mut item);
+            let max_fix_attempts = project_max_fix_attempts_on_conn(conn, project_id)?;
+            prepare_item_for_api_with_meta(&mut item, &stage, max_fix_attempts);
             Ok(json!({
                 "id": id,
                 "projectId": project_id,
@@ -3180,7 +3261,20 @@ impl crate::DeliveryDb<'_> {
                 let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
                 let core_state = serde_json::from_str::<ItemState>(raw).ok();
                 let attempts = parsed.get("attempts").and_then(Value::as_i64).unwrap_or(0).max(0);
-                let item_revise = attempts.max(failed_gates_by_item.get(item_id).copied().unwrap_or(0));
+                let fix_attempts = core_state
+                    .as_ref()
+                    .map(|s| i64::from(s.fix_attempts))
+                    .unwrap_or_else(|| {
+                        parsed
+                            .get("fixAttempts")
+                            .or_else(|| parsed.get("fix_attempts"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .max(0)
+                    });
+                let item_revise = attempts
+                    .max(fix_attempts)
+                    .max(failed_gates_by_item.get(item_id).copied().unwrap_or(0));
                 let is_retried = retried_item_ids.contains(item_id)
                     || core_state.as_ref().is_some_and(|s| s.retry_count > 0)
                     || attempts > 0;

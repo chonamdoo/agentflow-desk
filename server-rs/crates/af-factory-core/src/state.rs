@@ -251,6 +251,8 @@ pub struct ItemState {
     pub protected_touched: bool,
     #[serde(default)]
     pub retry_count: u32,
+    #[serde(default, rename = "fixAttempts", alias = "fix_attempts")]
+    pub fix_attempts: u32,
     #[serde(
         default,
         rename = "specApproval",
@@ -274,6 +276,7 @@ impl ItemState {
             last_request_id: None,
             protected_touched: false,
             retry_count: 0,
+            fix_attempts: 0,
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -295,6 +298,24 @@ impl ItemState {
             StageData::Reverted { .. } => ItemStage::Reverted,
             StageData::Rejected { .. } => ItemStage::Rejected,
             StageData::Failed { .. } => ItemStage::Failed,
+        }
+    }
+
+    pub fn step(&self) -> &'static str {
+        match &self.data {
+            StageData::Verifying {
+                substage: VerifySubstage::Publish,
+                ..
+            } => "publishing",
+            StageData::Verifying {
+                substage: VerifySubstage::Gates,
+                ..
+            } => "gates",
+            StageData::Verifying {
+                substage: VerifySubstage::Ci,
+                ..
+            } => "ci",
+            _ => self.stage().as_str(),
         }
     }
 
