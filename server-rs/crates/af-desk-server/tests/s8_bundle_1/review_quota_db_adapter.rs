@@ -549,6 +549,7 @@ mod tests {
                 backup_account_ids: vec!["acc-desk-only".to_string()],
                 auto_downgrade_model_on_limit: true,
                 fallback_models: vec!["claude-sonnet-4-6".to_string()],
+                ..ProviderAccountFailoverPolicy::default()
             },
         );
 

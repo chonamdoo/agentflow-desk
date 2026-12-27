@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use af_desk_db::settings::{
@@ -206,8 +207,43 @@ pub fn account_rate_limit_resets_at(
 }
 
 pub fn is_bot_failover_candidate_allowed(q: &BotFailoverGateQuery<'_>) -> bool {
-    let _ = q;
-    false
+    if q.class_b_disabled {
+        return false;
+    }
+    let from_prov = norm_provider(q.from_provider);
+    let cand_prov = norm_provider(q.candidate_provider);
+    if from_prov.is_empty() || from_prov != cand_prov {
+        return false;
+    }
+    if q.candidate_auth_mode != Some("subscription_cli") {
+        return false;
+    }
+    if !q.settings.is_owner_auto_rotate_enabled(&cand_prov) {
+        return false;
+    }
+    let Some(cand_id) = non_empty(q.candidate_account_id) else {
+        return false;
+    };
+    if non_empty(q.from_account_id) == Some(cand_id)
+        || non_empty(q.effective_from_account_id) == Some(cand_id)
+    {
+        return false;
+    }
+    if q.attempted_account_ids
+        .iter()
+        .any(|attempted| attempted.trim() == cand_id)
+    {
+        return false;
+    }
+    if let Some(policy) = q.settings.policy_for(&cand_prov)
+        && !policy.backup_account_ids.is_empty()
+    {
+        return policy
+            .backup_account_ids
+            .iter()
+            .any(|id| id.trim() == cand_id);
+    }
+    true
 }
 
 pub fn set_account_rate_limit(
@@ -699,9 +735,254 @@ impl From<DbError> for ManualSwitchError {
     }
 }
 
+pub struct ProactiveRotationRequest<'a> {
+    pub provider: &'a str,
+    pub settings: &'a AccountFailoverSettingsData,
+    pub accounts: &'a [Value],
+    pub windows: &'a [RateLimitWindowRecord],
+    pub current_account_id: Option<&'a str>,
+    pub current_remaining_pct: Option<f64>,
+    pub account_remaining_pcts: &'a BTreeMap<String, f64>,
+    pub now_ms: i64,
+    pub class_b_disabled: bool,
+}
+
+fn account_is_host_shared_alias(acc: &Value) -> bool {
+    af_protocol::providers::account_source_is_host(acc.get("source").and_then(Value::as_str))
+        || acc
+            .get("profileIsolation")
+            .or_else(|| acc.get("profile_isolation"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.eq_ignore_ascii_case("host_default"))
+        || acc
+            .get("isolationStatus")
+            .or_else(|| acc.get("isolation_status"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.eq_ignore_ascii_case("host_shared"))
+}
+
+fn account_is_isolated_profile(acc: &Value) -> bool {
+    acc.get("profileIsolation")
+        .or_else(|| acc.get("profile_isolation"))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.eq_ignore_ascii_case("isolated_dir"))
+        || acc
+            .get("isolationStatus")
+            .or_else(|| acc.get("isolation_status"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.eq_ignore_ascii_case("isolated_verified"))
+}
+
+fn account_is_rotation_eligible(
+    acc: &Value,
+    norm_provider: &str,
+) -> Option<BackupAccountCandidate> {
+    let candidate = subscription_account_candidate(acc, norm_provider)?;
+    if crate::account_selection::account_is_billing_inactive(acc) {
+        return None;
+    }
+    if acc
+        .get("isolationStatus")
+        .or_else(|| acc.get("isolation_status"))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.eq_ignore_ascii_case("unsupported"))
+    {
+        return None;
+    }
+    if let Some(verification) = acc
+        .get("verificationState")
+        .or_else(|| acc.get("verification_state"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if matches!(verification, "needs_login" | "unsupported" | "unverified") {
+            return None;
+        }
+    } else if let Some(auth_state) = acc
+        .get("authState")
+        .or_else(|| acc.get("auth_state"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !matches!(auth_state, "ready" | "expiring")
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn eligible_rotation_pool(accounts: &[Value], norm_provider: &str) -> Vec<BackupAccountCandidate> {
+    let raw: Vec<(&Value, BackupAccountCandidate)> = accounts
+        .iter()
+        .filter_map(|acc| account_is_rotation_eligible(acc, norm_provider).map(|cand| (acc, cand)))
+        .collect();
+    let has_isolated = raw.iter().any(|(acc, _)| account_is_isolated_profile(acc));
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for (acc, cand) in raw {
+        if has_isolated && account_is_host_shared_alias(acc) {
+            continue;
+        }
+        if seen.insert(cand.id.clone()) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
+fn ordered_rotation_candidates(
+    pool: &[BackupAccountCandidate],
+    configured_backups: &[String],
+    current_account_id: Option<&str>,
+    attempted_account_ids: &[String],
+) -> Vec<BackupAccountCandidate> {
+    let cur = non_empty(current_account_id);
+    let is_excluded = |id: &str| {
+        cur == Some(id)
+            || attempted_account_ids
+                .iter()
+                .any(|attempted| attempted.trim() == id)
+    };
+    if !configured_backups.is_empty() {
+        let by_id: BTreeMap<&str, &BackupAccountCandidate> =
+            pool.iter().map(|c| (c.id.as_str(), c)).collect();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut out = Vec::new();
+        for raw_id in configured_backups {
+            let id = raw_id.trim();
+            if id.is_empty() || is_excluded(id) || !seen.insert(id) {
+                continue;
+            }
+            if let Some(cand) = by_id.get(id) {
+                out.push((*cand).clone());
+            }
+        }
+        return out;
+    }
+    let mut sorted = pool.to_vec();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let rotated: Vec<BackupAccountCandidate> = match cur {
+        Some(cur_id) => {
+            let after = sorted.iter().filter(|c| c.id.as_str() > cur_id);
+            let before = sorted.iter().filter(|c| c.id.as_str() < cur_id);
+            after.chain(before).cloned().collect()
+        }
+        None => sorted,
+    };
+    rotated
+        .into_iter()
+        .filter(|c| !is_excluded(&c.id))
+        .collect()
+}
+
 pub fn select_next_backup_account(req: &BackupSelectionRequest<'_>) -> BackupSelectionOutcome {
-    let _ = req;
-    BackupSelectionOutcome::OptInDisabled
+    if req.class_b_disabled {
+        return BackupSelectionOutcome::ClassBDisabled;
+    }
+    if !req.settings.is_owner_auto_rotate_enabled(req.provider) {
+        return BackupSelectionOutcome::OptInDisabled;
+    }
+    let norm = norm_provider(req.provider);
+    let pool = eligible_rotation_pool(req.accounts, &norm);
+    let configured_backups = req
+        .settings
+        .policy_for(&norm)
+        .map(|p| p.backup_account_ids.as_slice())
+        .unwrap_or(&[]);
+    let candidates = ordered_rotation_candidates(
+        &pool,
+        configured_backups,
+        req.current_account_id,
+        req.attempted_account_ids,
+    );
+    if candidates.is_empty() {
+        return BackupSelectionOutcome::NoBackupsConfigured;
+    }
+
+    let mut earliest_resets_at = req
+        .current_account_id
+        .and_then(|id| account_rate_limit_resets_at(req.windows, &norm, Some(id), req.now_ms));
+    let mut attempted_all: Vec<String> = Vec::new();
+    let mut push_unique = |id: &str| {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !attempted_all.iter().any(|existing| existing == trimmed) {
+            attempted_all.push(trimmed.to_string());
+        }
+    };
+    for id in req.attempted_account_ids {
+        push_unique(id);
+    }
+    if let Some(cur) = non_empty(req.current_account_id) {
+        push_unique(cur);
+    }
+
+    for cand in candidates {
+        if is_account_rate_limited(req.windows, &norm, Some(&cand.id), req.now_ms) {
+            let cand_reset =
+                account_rate_limit_resets_at(req.windows, &norm, Some(&cand.id), req.now_ms);
+            earliest_resets_at =
+                earliest_rfc3339(earliest_resets_at.as_deref(), cand_reset.as_deref());
+            push_unique(&cand.id);
+            continue;
+        }
+        return BackupSelectionOutcome::Selected(cand);
+    }
+
+    BackupSelectionOutcome::AllBackupsLimited {
+        attempted_account_ids: attempted_all,
+        earliest_resets_at,
+    }
+}
+
+pub fn select_proactive_rotation_account(
+    req: &ProactiveRotationRequest<'_>,
+) -> Option<BackupAccountCandidate> {
+    if req.class_b_disabled || !req.settings.is_owner_auto_rotate_enabled(req.provider) {
+        return None;
+    }
+    let threshold = f64::from(req.settings.proactive_switch_remaining_pct(req.provider)?);
+    let current_rem = req.current_remaining_pct.filter(|v| v.is_finite())?;
+    if current_rem > threshold {
+        return None;
+    }
+    let norm = norm_provider(req.provider);
+    let pool = eligible_rotation_pool(req.accounts, &norm);
+    let configured_backups = req
+        .settings
+        .policy_for(&norm)
+        .map(|p| p.backup_account_ids.as_slice())
+        .unwrap_or(&[]);
+    let candidates =
+        ordered_rotation_candidates(&pool, configured_backups, req.current_account_id, &[]);
+
+    let mut measured: Vec<(f64, BackupAccountCandidate)> = Vec::new();
+    let mut unmeasured: Vec<BackupAccountCandidate> = Vec::new();
+    for cand in candidates {
+        if is_account_rate_limited(req.windows, &norm, Some(&cand.id), req.now_ms) {
+            continue;
+        }
+        match req
+            .account_remaining_pcts
+            .get(&cand.id)
+            .copied()
+            .filter(|v| v.is_finite())
+        {
+            Some(rem) if rem > threshold => measured.push((rem, cand)),
+            Some(_) => {}
+            None => unmeasured.push(cand),
+        }
+    }
+    if !measured.is_empty() {
+        measured.sort_by(|(rem_a, cand_a), (rem_b, cand_b)| {
+            rem_b
+                .total_cmp(rem_a)
+                .then_with(|| cand_a.id.cmp(&cand_b.id))
+        });
+        return measured.into_iter().next().map(|(_, cand)| cand);
+    }
+    unmeasured.sort_by(|a, b| a.id.cmp(&b.id));
+    unmeasured.into_iter().next()
 }
 
 pub fn recommend_manual_backup_account(
@@ -1586,9 +1867,380 @@ mod tests {
         };
         assert_eq!(
             select_next_backup_account(&class_b_off_req),
-            BackupSelectionOutcome::OptInDisabled
+            BackupSelectionOutcome::ClassBDisabled
         );
         assert_eq!(recommend_manual_backup_account(&class_b_off_req), None);
+    }
+
+    #[test]
+    fn owner_opt_in_round_robin_explicit_list_proactive_and_fourth_provider_rotation() {
+        let now_ms = DateTime::parse_from_rfc3339("2026-12-27T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+
+        let accounts = vec![
+            json!({"id":"acc-c","providerKind":"claude","label":"c","enabled":true,"authMode":"subscription_cli","profileIsolation":"isolated_dir","verificationState":"verified"}),
+            json!({"id":"acc-a","providerKind":"claude","label":"a","enabled":true,"authMode":"subscription_cli","profileIsolation":"isolated_dir","verificationState":"verified"}),
+            json!({"id":"acc-b","providerKind":"claude","label":"b","enabled":true,"authMode":"subscription_cli","profileIsolation":"isolated_dir","verificationState":"verified"}),
+            json!({"id":"acc-unverified","providerKind":"claude","label":"u","enabled":true,"authMode":"subscription_cli","profileIsolation":"isolated_dir","verificationState":"needs_login"}),
+            json!({"id":"acc-billing","providerKind":"claude","label":"bill","enabled":true,"authMode":"subscription_cli","profileIsolation":"isolated_dir","verificationState":"verified","failureClass":"billing_inactive"}),
+            json!({"id":"acc-host","providerKind":"claude","label":"host","enabled":true,"authMode":"subscription_cli","source":"host_login","profileIsolation":"host_default","verificationState":"verified"}),
+            json!({"id":"acc-key","providerKind":"claude","label":"key","enabled":true,"authMode":"api_key"}),
+        ];
+
+        let opt_in_empty = AccountFailoverSettingsData::with_policy(
+            "claude",
+            ProviderAccountFailoverPolicy {
+                owner_auto_rotate: true,
+                proactive_switch_remaining_pct: Some(15),
+                backup_account_ids: Vec::new(),
+                ..ProviderAccountFailoverPolicy::default()
+            },
+        );
+
+        let from_a = select_next_backup_account(&BackupSelectionRequest {
+            provider: "claude",
+            settings: &opt_in_empty,
+            accounts: &accounts,
+            windows: &[],
+            current_account_id: Some("acc-a"),
+            attempted_account_ids: &[],
+            now_ms,
+            class_b_disabled: false,
+        });
+        assert_eq!(
+            from_a,
+            BackupSelectionOutcome::Selected(BackupAccountCandidate {
+                id: "acc-b".to_string(),
+                label: Some("b".to_string()),
+            })
+        );
+
+        let from_b = select_next_backup_account(&BackupSelectionRequest {
+            provider: "claude",
+            settings: &opt_in_empty,
+            accounts: &accounts,
+            windows: &[],
+            current_account_id: Some("acc-b"),
+            attempted_account_ids: &[],
+            now_ms,
+            class_b_disabled: false,
+        });
+        assert_eq!(
+            from_b,
+            BackupSelectionOutcome::Selected(BackupAccountCandidate {
+                id: "acc-c".to_string(),
+                label: Some("c".to_string()),
+            })
+        );
+
+        let from_c = select_next_backup_account(&BackupSelectionRequest {
+            provider: "claude",
+            settings: &opt_in_empty,
+            accounts: &accounts,
+            windows: &[],
+            current_account_id: Some("acc-c"),
+            attempted_account_ids: &[],
+            now_ms,
+            class_b_disabled: false,
+        });
+        assert_eq!(
+            from_c,
+            BackupSelectionOutcome::Selected(BackupAccountCandidate {
+                id: "acc-a".to_string(),
+                label: Some("a".to_string()),
+            })
+        );
+
+        let accounts_without_b = vec![accounts[0].clone(), accounts[1].clone()];
+        let after_delete_b = select_next_backup_account(&BackupSelectionRequest {
+            provider: "claude",
+            settings: &opt_in_empty,
+            accounts: &accounts_without_b,
+            windows: &[],
+            current_account_id: Some("acc-b"),
+            attempted_account_ids: &[],
+            now_ms,
+            class_b_disabled: false,
+        });
+        assert_eq!(
+            after_delete_b,
+            BackupSelectionOutcome::Selected(BackupAccountCandidate {
+                id: "acc-c".to_string(),
+                label: Some("c".to_string()),
+            })
+        );
+
+        let single_account = vec![accounts[1].clone()];
+        assert_eq!(
+            select_next_backup_account(&BackupSelectionRequest {
+                provider: "claude",
+                settings: &opt_in_empty,
+                accounts: &single_account,
+                windows: &[],
+                current_account_id: Some("acc-a"),
+                attempted_account_ids: &[],
+                now_ms,
+                class_b_disabled: false,
+            }),
+            BackupSelectionOutcome::NoBackupsConfigured
+        );
+
+        let explicit_with_orphans = AccountFailoverSettingsData::with_policy(
+            "claude",
+            ProviderAccountFailoverPolicy {
+                owner_auto_rotate: true,
+                backup_account_ids: vec![
+                    "acc-deleted".to_string(),
+                    "acc-billing".to_string(),
+                    "acc-unverified".to_string(),
+                    "acc-c".to_string(),
+                    "acc-b".to_string(),
+                ],
+                ..ProviderAccountFailoverPolicy::default()
+            },
+        );
+        assert_eq!(
+            select_next_backup_account(&BackupSelectionRequest {
+                provider: "claude",
+                settings: &explicit_with_orphans,
+                accounts: &accounts,
+                windows: &[],
+                current_account_id: Some("acc-a"),
+                attempted_account_ids: &[],
+                now_ms,
+                class_b_disabled: false,
+            }),
+            BackupSelectionOutcome::Selected(BackupAccountCandidate {
+                id: "acc-c".to_string(),
+                label: Some("c".to_string()),
+            })
+        );
+
+        let all_limited_windows = vec![
+            mk_window(
+                "claude",
+                "acc-a",
+                "5h",
+                "limited",
+                Some("2026-12-27T14:00:00Z"),
+                "2026-12-27T11:55:00Z",
+                false,
+            ),
+            mk_window(
+                "claude",
+                "acc-b",
+                "5h",
+                "limited",
+                Some("2026-12-27T13:00:00Z"),
+                "2026-12-27T11:55:00Z",
+                false,
+            ),
+            mk_window(
+                "claude",
+                "acc-c",
+                "5h",
+                "limited",
+                Some("2026-12-27T15:00:00Z"),
+                "2026-12-27T11:55:00Z",
+                false,
+            ),
+        ];
+        assert_eq!(
+            select_next_backup_account(&BackupSelectionRequest {
+                provider: "claude",
+                settings: &opt_in_empty,
+                accounts: &accounts,
+                windows: &all_limited_windows,
+                current_account_id: Some("acc-a"),
+                attempted_account_ids: &[],
+                now_ms,
+                class_b_disabled: false,
+            }),
+            BackupSelectionOutcome::AllBackupsLimited {
+                attempted_account_ids: vec![
+                    "acc-a".to_string(),
+                    "acc-b".to_string(),
+                    "acc-c".to_string(),
+                ],
+                earliest_resets_at: Some("2026-12-27T13:00:00Z".to_string()),
+            }
+        );
+
+        let mut remaining_map = BTreeMap::new();
+        remaining_map.insert("acc-b".to_string(), 60.0);
+        remaining_map.insert("acc-c".to_string(), 85.0);
+        assert_eq!(
+            select_proactive_rotation_account(&ProactiveRotationRequest {
+                provider: "claude",
+                settings: &opt_in_empty,
+                accounts: &accounts,
+                windows: &[],
+                current_account_id: Some("acc-a"),
+                current_remaining_pct: Some(25.0),
+                account_remaining_pcts: &remaining_map,
+                now_ms,
+                class_b_disabled: false,
+            }),
+            None
+        );
+        assert_eq!(
+            select_proactive_rotation_account(&ProactiveRotationRequest {
+                provider: "claude",
+                settings: &opt_in_empty,
+                accounts: &accounts,
+                windows: &[],
+                current_account_id: Some("acc-a"),
+                current_remaining_pct: Some(15.0),
+                account_remaining_pcts: &remaining_map,
+                now_ms,
+                class_b_disabled: false,
+            }),
+            Some(BackupAccountCandidate {
+                id: "acc-c".to_string(),
+                label: Some("c".to_string()),
+            })
+        );
+        remaining_map.insert("acc-b".to_string(), 85.0);
+        assert_eq!(
+            select_proactive_rotation_account(&ProactiveRotationRequest {
+                provider: "claude",
+                settings: &opt_in_empty,
+                accounts: &accounts,
+                windows: &[],
+                current_account_id: Some("acc-a"),
+                current_remaining_pct: Some(10.0),
+                account_remaining_pcts: &remaining_map,
+                now_ms,
+                class_b_disabled: false,
+            }),
+            Some(BackupAccountCandidate {
+                id: "acc-b".to_string(),
+                label: Some("b".to_string()),
+            })
+        );
+        assert_eq!(
+            select_proactive_rotation_account(&ProactiveRotationRequest {
+                provider: "claude",
+                settings: &opt_in_empty,
+                accounts: &accounts,
+                windows: &[],
+                current_account_id: Some("acc-a"),
+                current_remaining_pct: Some(10.0),
+                account_remaining_pcts: &remaining_map,
+                now_ms,
+                class_b_disabled: true,
+            }),
+            None
+        );
+
+        assert!(is_bot_failover_candidate_allowed(&BotFailoverGateQuery {
+            settings: &opt_in_empty,
+            from_provider: "claude",
+            from_account_id: Some("acc-a"),
+            effective_from_account_id: Some("acc-a"),
+            candidate_provider: "claude",
+            candidate_account_id: Some("acc-b"),
+            candidate_auth_mode: Some("subscription_cli"),
+            attempted_account_ids: &[],
+            attempted_subscription_providers: &[],
+            class_b_disabled: false,
+        }));
+        assert!(!is_bot_failover_candidate_allowed(&BotFailoverGateQuery {
+            settings: &opt_in_empty,
+            from_provider: "claude",
+            from_account_id: Some("acc-a"),
+            effective_from_account_id: Some("acc-a"),
+            candidate_provider: "codex",
+            candidate_account_id: Some("acc-x1"),
+            candidate_auth_mode: Some("subscription_cli"),
+            attempted_account_ids: &[],
+            attempted_subscription_providers: &[],
+            class_b_disabled: false,
+        }));
+        assert!(!is_bot_failover_candidate_allowed(&BotFailoverGateQuery {
+            settings: &opt_in_empty,
+            from_provider: "claude",
+            from_account_id: Some("acc-a"),
+            effective_from_account_id: Some("acc-a"),
+            candidate_provider: "claude",
+            candidate_account_id: Some("acc-key"),
+            candidate_auth_mode: Some("api_key"),
+            attempted_account_ids: &[],
+            attempted_subscription_providers: &[],
+            class_b_disabled: false,
+        }));
+
+        let fourth_spec = crate::providers::AccountEnvSpec {
+            profile_dir: crate::providers::ProfileDirEnv::Custom("FOURTH_CLI_HOME"),
+            isolated_extra_env: &[("FOURTH_CLI_TOKEN_STORE", "file")],
+            subscription_env_removals: &[],
+            isolated_only_subscription_removals: &[],
+            subscription_guard: crate::providers::SubscriptionGuard::Off,
+            api_key: crate::providers::ApiKeyEnv {
+                api_key_var: "FOURTH_API_KEY",
+                base_url_var: None,
+                clear_vars_without_endpoint: &[],
+                always_clear_vars: &[],
+            },
+        };
+        let fourth_env = crate::providers::drivers::resolve_account_env_for_spec(
+            fourth_spec,
+            Path::new("/tmp/af-data"),
+            Some("profiles/fourth-2"),
+        );
+        assert_eq!(
+            fourth_env.get("FOURTH_CLI_HOME").map(String::as_str),
+            Some("/tmp/af-data/profiles/fourth-2")
+        );
+        assert_eq!(
+            fourth_env.get("FOURTH_CLI_TOKEN_STORE").map(String::as_str),
+            Some("file")
+        );
+
+        let fourth_settings = AccountFailoverSettingsData::with_policy(
+            "fourth_cli",
+            ProviderAccountFailoverPolicy {
+                owner_auto_rotate: true,
+                proactive_switch_remaining_pct: Some(20),
+                backup_account_ids: Vec::new(),
+                ..ProviderAccountFailoverPolicy::default()
+            },
+        );
+        let fourth_accounts = vec![
+            json!({"id":"f-1","providerKind":"fourth_cli","label":"Fourth 1","enabled":true,"authMode":"subscription_cli","profileIsolation":"isolated_dir","verificationState":"verified"}),
+            json!({"id":"f-2","providerKind":"fourth_cli","label":"Fourth 2","enabled":true,"authMode":"subscription_cli","profileIsolation":"isolated_dir","verificationState":"verified"}),
+            json!({"id":"f-3","providerKind":"fourth_cli","label":"Fourth 3","enabled":true,"authMode":"subscription_cli","profileIsolation":"isolated_dir","verificationState":"verified"}),
+        ];
+        let fourth_next = select_next_backup_account(&BackupSelectionRequest {
+            provider: "fourth_cli",
+            settings: &fourth_settings,
+            accounts: &fourth_accounts,
+            windows: &[],
+            current_account_id: Some("f-2"),
+            attempted_account_ids: &[],
+            now_ms,
+            class_b_disabled: false,
+        });
+        assert_eq!(
+            fourth_next,
+            BackupSelectionOutcome::Selected(BackupAccountCandidate {
+                id: "f-3".to_string(),
+                label: Some("Fourth 3".to_string()),
+            })
+        );
+        assert!(is_bot_failover_candidate_allowed(&BotFailoverGateQuery {
+            settings: &fourth_settings,
+            from_provider: "fourth_cli",
+            from_account_id: Some("f-2"),
+            effective_from_account_id: Some("f-2"),
+            candidate_provider: "fourth_cli",
+            candidate_account_id: Some("f-3"),
+            candidate_auth_mode: Some("subscription_cli"),
+            attempted_account_ids: &[],
+            attempted_subscription_providers: &[],
+            class_b_disabled: false,
+        }));
     }
 
     #[test]
@@ -1938,6 +2590,7 @@ mod tests {
                     "claude-sonnet-4-5".to_string(),
                     "claude-haiku-4-5".to_string(),
                 ],
+                ..ProviderAccountFailoverPolicy::default()
             },
         );
         let base = ModelDowngradeRequest {

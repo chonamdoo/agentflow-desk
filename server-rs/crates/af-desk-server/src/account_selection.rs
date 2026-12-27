@@ -39,6 +39,26 @@ pub fn normalize_account_provider_kind(raw: &str) -> &str {
     }
 }
 
+pub fn account_is_billing_inactive(account: &Value) -> bool {
+    account
+        .get("failureClass")
+        .or_else(|| account.get("failure_class"))
+        .and_then(Value::as_str)
+        .is_some_and(|fc| fc.eq_ignore_ascii_case("billing_inactive"))
+        || account
+            .get("billingStatus")
+            .or_else(|| account.get("billing_status"))
+            .and_then(Value::as_str)
+            .is_some_and(|st| {
+                st.eq_ignore_ascii_case("inactive") || st.eq_ignore_ascii_case("billing_inactive")
+            })
+        || account
+            .get("billingInactive")
+            .or_else(|| account.get("billing_inactive"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
 pub fn account_matches_enabled_provider(account: &Value, norm_provider: &str) -> bool {
     account.get("enabled").and_then(Value::as_bool) == Some(true)
         && account
@@ -71,7 +91,9 @@ pub fn lookup_requested_account_for_provider(
                 a.get("source").and_then(Value::as_str),
             )
     }) {
-        if account_matches_enabled_provider(exact, norm_provider) {
+        if account_matches_enabled_provider(exact, norm_provider)
+            && !account_is_billing_inactive(exact)
+        {
             return AccountLookup::Registered(exact.clone());
         }
         return AccountLookup::RegisteredUnavailable(req_id.to_string());
@@ -79,19 +101,25 @@ pub fn lookup_requested_account_for_provider(
     AccountLookup::HostOrDefault
 }
 
-pub fn select_active_account_for_provider(
+pub fn select_active_account_for_provider_with_fallback(
     accounts: &[Value],
     provider: &str,
     requested_account_id: Option<&str>,
+    allow_unavailable_fallback: bool,
 ) -> Option<Value> {
     let norm_provider = normalize_account_provider_kind(provider);
     if let Some(req_id) = requested_account_id {
         match lookup_requested_account_for_provider(accounts, provider, Some(req_id)) {
             AccountLookup::Registered(exact) => return Some(exact),
-            AccountLookup::RegisteredUnavailable(_) => return None,
+            AccountLookup::RegisteredUnavailable(_) => {
+                if !allow_unavailable_fallback {
+                    return None;
+                }
+            }
             AccountLookup::HostOrDefault => {
-                if SupportedProvider::from_id(norm_provider)
-                    .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(req_id))
+                if !allow_unavailable_fallback
+                    && SupportedProvider::from_id(norm_provider)
+                        .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(req_id))
                 {
                     return None;
                 }
@@ -100,8 +128,23 @@ pub fn select_active_account_for_provider(
     }
     accounts
         .iter()
-        .find(|a| account_matches_enabled_provider(a, norm_provider))
+        .find(|a| {
+            account_matches_enabled_provider(a, norm_provider) && !account_is_billing_inactive(a)
+        })
         .cloned()
+}
+
+pub fn select_active_account_for_provider(
+    accounts: &[Value],
+    provider: &str,
+    requested_account_id: Option<&str>,
+) -> Option<Value> {
+    select_active_account_for_provider_with_fallback(
+        accounts,
+        provider,
+        requested_account_id,
+        false,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +190,7 @@ pub fn write_private_json_file(
 mod tests {
     use super::{
         AccountLookup, lookup_requested_account_for_provider, select_active_account_for_provider,
+        select_active_account_for_provider_with_fallback,
     };
     use serde_json::json;
 
@@ -176,5 +220,61 @@ mod tests {
             lookup_requested_account_for_provider(&accounts, "agy", Some("legacy:agy")),
             AccountLookup::HostOrDefault
         ));
+    }
+
+    #[test]
+    fn graceful_two_to_one_fallback_works_only_when_allowed_and_skips_billing_inactive() {
+        let disabled = json!({
+            "id": "acc-1",
+            "providerKind": "codex",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "enabled": false,
+        });
+        let billing_inactive = json!({
+            "id": "acc-2",
+            "providerKind": "codex",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "enabled": true,
+            "failureClass": "billing_inactive",
+        });
+        let healthy = json!({
+            "id": "acc-3",
+            "providerKind": "codex",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "enabled": true,
+        });
+        let accounts = vec![disabled.clone(), billing_inactive.clone(), healthy];
+
+        assert!(select_active_account_for_provider(&accounts, "codex", Some("acc-1")).is_none());
+        assert!(select_active_account_for_provider(&accounts, "codex", Some("acc-2")).is_none());
+
+        let fallback_disabled = select_active_account_for_provider_with_fallback(
+            &accounts,
+            "codex",
+            Some("acc-1"),
+            true,
+        )
+        .expect("2->1 fallback for disabled account");
+        assert_eq!(fallback_disabled["id"], "acc-3");
+
+        let fallback_billing = select_active_account_for_provider_with_fallback(
+            &accounts,
+            "codex",
+            Some("acc-2"),
+            true,
+        )
+        .expect("2->1 fallback for billing_inactive account");
+        assert_eq!(fallback_billing["id"], "acc-3");
+
+        let none_healthy = vec![disabled, billing_inactive];
+        assert!(
+            select_active_account_for_provider_with_fallback(
+                &none_healthy,
+                "codex",
+                Some("acc-1"),
+                true
+            )
+            .is_none()
+        );
     }
 }

@@ -25,6 +25,8 @@ pub use af_protocol::settings::{
 pub const ACCOUNT_FAILOVER_MAX_BACKUPS: usize = 16;
 pub const ACCOUNT_FAILOVER_MAX_FALLBACK_MODELS: usize = 8;
 pub const ACCOUNT_FAILOVER_MAX_MODEL_ID_LEN: usize = 128;
+pub const ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT: u8 = 1;
+pub const ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT: u8 = 50;
 pub const PROVIDER_ALLOWLIST_MAX_ENTRIES: usize = 2048;
 pub const CLI_DEFAULT_MODEL_TOKEN: &str = "default";
 
@@ -167,6 +169,10 @@ pub struct ProviderAccountFailoverPolicy {
     pub auto_downgrade_model_on_limit: bool,
     #[serde(default)]
     pub fallback_models: Vec<String>,
+    #[serde(default)]
+    pub owner_auto_rotate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proactive_switch_remaining_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -248,9 +254,38 @@ impl AccountFailoverSettingsData {
             .is_some_and(|policy| policy.auto_switch_on_limit)
     }
 
+    pub fn is_owner_auto_rotate_enabled(&self, provider: &str) -> bool {
+        self.policy_for(provider)
+            .is_some_and(|policy| policy.owner_auto_rotate)
+    }
+
+    pub fn proactive_switch_remaining_pct(&self, provider: &str) -> Option<u8> {
+        self.policy_for(provider)
+            .and_then(|policy| policy.proactive_switch_remaining_pct)
+            .filter(|pct| {
+                (ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT..=ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT)
+                    .contains(pct)
+            })
+    }
+
     pub fn is_auto_downgrade_model_enabled(&self) -> bool {
         false
     }
+}
+
+pub fn is_valid_account_failover_provider_key(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() > 40 || !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return false;
+    }
+    af_protocol::policy::normalize_provider_key(trimmed) == trimmed
 }
 
 pub fn is_valid_fallback_model_id(raw: &str) -> bool {
@@ -319,6 +354,18 @@ fn read_single_provider_account_failover_raw(
             .and_then(Value::as_array)
             .map(|arr| dedup_trimmed_fallback_models(arr))
             .unwrap_or_default(),
+        owner_auto_rotate: entry
+            .and_then(|obj| obj.get("ownerAutoRotate"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        proactive_switch_remaining_pct: entry
+            .and_then(|obj| obj.get("proactiveSwitchRemainingPct"))
+            .and_then(Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|pct| {
+                (ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT..=ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT)
+                    .contains(pct)
+            }),
     }
 }
 
@@ -328,8 +375,10 @@ fn read_single_provider_account_failover(
 ) -> ProviderAccountFailoverPolicy {
     let mut policy = read_single_provider_account_failover_raw(section, provider);
     policy.auto_switch_on_limit = false;
-    policy.backup_account_ids.clear();
     policy.auto_downgrade_model_on_limit = false;
+    if !policy.owner_auto_rotate {
+        policy.backup_account_ids.clear();
+    }
     policy
 }
 
@@ -401,7 +450,7 @@ pub fn read_account_failover_settings(settings: &Value) -> AccountFailoverSettin
         .and_then(Value::as_object)
         .and_then(|providers| providers.get("accountFailover"))
         .and_then(Value::as_object);
-    let policies = ACCOUNT_FAILOVER_PROVIDERS
+    let mut policies: BTreeMap<String, ProviderAccountFailoverPolicy> = ACCOUNT_FAILOVER_PROVIDERS
         .iter()
         .map(|&provider| {
             (
@@ -410,6 +459,20 @@ pub fn read_account_failover_settings(settings: &Value) -> AccountFailoverSettin
             )
         })
         .collect();
+    if let Some(map) = section {
+        for raw_key in map.keys() {
+            let canonical = af_protocol::policy::normalize_provider_key(raw_key);
+            if !is_valid_account_failover_provider_key(&canonical) {
+                continue;
+            }
+            if raw_key == &canonical || !map.contains_key(&canonical) {
+                policies.insert(
+                    canonical,
+                    read_single_provider_account_failover(section, raw_key),
+                );
+            }
+        }
+    }
     AccountFailoverSettingsData { policies }
 }
 
@@ -929,7 +992,7 @@ pub fn validate_account_failover_patch(patch: &Value) -> Result<(), DbError> {
         .as_object()
         .ok_or_else(|| invalid_account_failover("providers.accountFailover must be an object"))?;
     for (p, val) in map {
-        if !ACCOUNT_FAILOVER_PROVIDERS.contains(&p.as_str()) {
+        if !is_valid_account_failover_provider_key(p) {
             return Err(invalid_account_failover(format!(
                 "Unsupported provider '{p}'"
             )));
@@ -944,6 +1007,8 @@ pub fn validate_account_failover_patch(patch: &Value) -> Result<(), DbError> {
                     | "backupAccountIds"
                     | "autoDowngradeModelOnLimit"
                     | "fallbackModels"
+                    | "ownerAutoRotate"
+                    | "proactiveSwitchRemainingPct"
             )
         }) {
             return Err(invalid_account_failover(format!("Unknown field '{k}'")));
@@ -962,6 +1027,23 @@ pub fn validate_account_failover_patch(patch: &Value) -> Result<(), DbError> {
         {
             return Err(invalid_account_failover(format!(
                 "{p}.autoDowngradeModelOnLimit must be bool"
+            )));
+        }
+        if obj.get("ownerAutoRotate").is_some_and(|v| !v.is_boolean()) {
+            return Err(invalid_account_failover(format!(
+                "{p}.ownerAutoRotate must be bool"
+            )));
+        }
+        if let Some(pct_val) = obj.get("proactiveSwitchRemainingPct")
+            && !pct_val.is_null()
+            && !pct_val.as_u64().is_some_and(|n| {
+                (u64::from(ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT)
+                    ..=u64::from(ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT))
+                    .contains(&n)
+            })
+        {
+            return Err(invalid_account_failover(format!(
+                "{p}.proactiveSwitchRemainingPct must be null or integer {ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT}..={ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT}"
             )));
         }
         if let Some(backups) = obj.get("backupAccountIds") {
@@ -3438,9 +3520,33 @@ mod tests {
         });
         let legacy: AccountFailoverSettingsData =
             serde_json::from_value(legacy_json.clone()).expect("deserialize legacy failover");
+        assert!(!legacy.is_owner_auto_rotate_enabled("claude"));
+        assert_eq!(legacy.proactive_switch_remaining_pct("claude"), None);
         assert_eq!(
             serde_json::to_value(&legacy).expect("serialize legacy failover"),
-            legacy_json
+            json!({
+                "claude": {
+                    "autoSwitchOnLimit": true,
+                    "backupAccountIds": ["acc-c1"],
+                    "autoDowngradeModelOnLimit": false,
+                    "fallbackModels": ["claude-sonnet-4-5"],
+                    "ownerAutoRotate": false
+                },
+                "codex": {
+                    "autoSwitchOnLimit": false,
+                    "backupAccountIds": [],
+                    "autoDowngradeModelOnLimit": false,
+                    "fallbackModels": [],
+                    "ownerAutoRotate": false
+                },
+                "agy": {
+                    "autoSwitchOnLimit": false,
+                    "backupAccountIds": ["acc-a1"],
+                    "autoDowngradeModelOnLimit": false,
+                    "fallbackModels": [],
+                    "ownerAutoRotate": false
+                }
+            })
         );
         assert!(legacy.is_auto_switch_enabled("claude"));
         assert!(legacy.is_auto_switch_enabled("claude-code"));
@@ -3456,13 +3562,15 @@ mod tests {
                 "autoSwitchOnLimit": false,
                 "backupAccountIds": [],
                 "autoDowngradeModelOnLimit": false,
-                "fallbackModels": []
+                "fallbackModels": [],
+                "ownerAutoRotate": false
             },
             "acme": {
                 "autoSwitchOnLimit": true,
                 "backupAccountIds": ["acc-acme-1"],
                 "autoDowngradeModelOnLimit": false,
-                "fallbackModels": ["acme-mini"]
+                "fallbackModels": ["acme-mini"],
+                "ownerAutoRotate": false
             }
         });
         let extended: AccountFailoverSettingsData =
@@ -3487,12 +3595,94 @@ mod tests {
         for &provider in ACCOUNT_FAILOVER_PROVIDERS {
             assert!(read.policy_for(provider).is_some(), "{provider}");
             assert!(!read.is_auto_switch_enabled(provider), "{provider}");
+            assert!(!read.is_owner_auto_rotate_enabled(provider), "{provider}");
         }
+        assert!(read.policy_for("acme").is_some());
+        assert!(!read.is_auto_switch_enabled("acme"));
+        assert!(!read.is_owner_auto_rotate_enabled("acme"));
+        assert_eq!(
+            read.policy_for("acme")
+                .map(|p| p.backup_account_ids.is_empty()),
+            Some(true)
+        );
         assert_eq!(
             read.policy_for("claude")
                 .map(|p| p.backup_account_ids.is_empty()),
             Some(true)
         );
+    }
+
+    #[test]
+    fn owner_auto_rotate_opt_in_preserves_backups_proactive_pct_and_nth_provider_keys() {
+        let patch = json!({
+            "providers": {
+                "accountFailover": {
+                    "claude": {
+                        "autoSwitchOnLimit": true,
+                        "backupAccountIds": ["acc-legacy"]
+                    },
+                    "codex": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": 15,
+                        "backupAccountIds": ["acc-x2", "acc-x3"]
+                    },
+                    "fourth_cli": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": 20,
+                        "backupAccountIds": []
+                    }
+                }
+            }
+        });
+        validate_account_failover_patch(&patch).expect("valid opt-in patch");
+
+        let read = read_account_failover_settings(&patch);
+        assert!(!read.is_auto_switch_enabled("claude"));
+        assert!(!read.is_owner_auto_rotate_enabled("claude"));
+        assert_eq!(
+            read.policy_for("claude")
+                .map(|p| p.backup_account_ids.is_empty()),
+            Some(true)
+        );
+
+        assert!(!read.is_auto_switch_enabled("codex"));
+        assert!(read.is_owner_auto_rotate_enabled("codex"));
+        assert_eq!(read.proactive_switch_remaining_pct("codex"), Some(15));
+        assert_eq!(
+            read.policy_for("codex")
+                .map(|p| p.backup_account_ids.as_slice()),
+            Some(&["acc-x2".to_string(), "acc-x3".to_string()][..])
+        );
+
+        assert!(!read.is_auto_switch_enabled("fourth_cli"));
+        assert!(read.is_owner_auto_rotate_enabled("fourth_cli"));
+        assert_eq!(read.proactive_switch_remaining_pct("fourth_cli"), Some(20));
+
+        assert!(
+            validate_account_failover_patch(&json!({
+                "providers": {
+                    "accountFailover": {
+                        "fourth_cli": {
+                            "ownerAutoRotate": true,
+                            "proactiveSwitchRemainingPct": null
+                        }
+                    }
+                }
+            }))
+            .is_ok()
+        );
+
+        for bad in [
+            json!({"providers":{"accountFailover":{"claude":{"ownerAutoRotate":"yes"}}}}),
+            json!({"providers":{"accountFailover":{"claude":{"proactiveSwitchRemainingPct":0}}}}),
+            json!({"providers":{"accountFailover":{"claude":{"proactiveSwitchRemainingPct":51}}}}),
+            json!({"providers":{"accountFailover":{"claude":{"proactiveSwitchRemainingPct":-5}}}}),
+            json!({"providers":{"accountFailover":{"claude":{"proactiveSwitchRemainingPct":"15"}}}}),
+            json!({"providers":{"accountFailover":{"claude-code":{"ownerAutoRotate":true}}}}),
+            json!({"providers":{"accountFailover":{"BadKey":{"ownerAutoRotate":true}}}}),
+        ] {
+            assert!(validate_account_failover_patch(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

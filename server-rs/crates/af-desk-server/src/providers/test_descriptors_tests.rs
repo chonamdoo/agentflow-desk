@@ -16,6 +16,7 @@ pub(crate) static SYNTHETIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor 
     }),
     account_env: AccountEnvSpec {
         profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
+        isolated_extra_env: &[],
         subscription_env_removals: &["SYNTHETIC_OAUTH_TOKEN"],
         isolated_only_subscription_removals: &["SYNTHETIC_ISOLATED_TOKEN"],
         subscription_guard: SubscriptionGuard::Off,
@@ -38,6 +39,7 @@ pub static LOCAL_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     login_dir_rule: login_dirs::LoginDirRule::NoFileTools,
     account_env: AccountEnvSpec {
         profile_dir: ProfileDirEnv::Custom(""),
+        isolated_extra_env: &[],
         subscription_env_removals: &[],
         isolated_only_subscription_removals: &[],
         subscription_guard: SubscriptionGuard::Off,

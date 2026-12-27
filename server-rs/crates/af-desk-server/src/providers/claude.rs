@@ -1249,6 +1249,7 @@ impl ProviderAdapter for ClaudeAdapter {
         }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::ClaudeConfigDir,
+            isolated_extra_env: &[],
             subscription_env_removals: super::claude_auth::CLAUDE_SUBSCRIPTION_BLOCKED_ENV_VARS,
             isolated_only_subscription_removals: &["CLAUDE_CODE_OAUTH_TOKEN"],
             subscription_guard: SubscriptionGuard::StripEnvAndPreflight,
