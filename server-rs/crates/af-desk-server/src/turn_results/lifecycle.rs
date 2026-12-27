@@ -327,7 +327,7 @@ async fn settle_turn(run: TurnResultsRun, release_guard: TrackerReleaseGuard) {
     }
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
-    let batch = match copy_changed_files_async(
+    let staged = match copy_changed_files_async(
         after.root_dir,
         run.data_dir.clone(),
         run.session_id.clone(),
@@ -338,7 +338,7 @@ async fn settle_turn(run: TurnResultsRun, release_guard: TrackerReleaseGuard) {
     )
     .await
     {
-        Ok(batch) => batch,
+        Ok(staged) => staged,
         Err(err) => {
             eprintln!(
                 "turn_results copy failed for {}:{}: {err}",
@@ -348,10 +348,11 @@ async fn settle_turn(run: TurnResultsRun, release_guard: TrackerReleaseGuard) {
         }
     };
     if is_class_b_off() || OverlapTracker::global().is_tainted(&run.key, run.token) {
-        cleanup_newly_created_files(batch.results_dir.as_deref(), &batch.copied);
+        drop(staged);
         return;
     }
     cancel_guard.disarm();
+    let batch = staged.disarm();
     drop(release_guard);
     persist_batch(
         &run.db,

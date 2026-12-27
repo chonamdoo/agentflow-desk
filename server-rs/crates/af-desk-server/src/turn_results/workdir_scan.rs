@@ -817,7 +817,7 @@ fn collect_by_walk(
         };
         let dir_handle = owned_sub.as_ref().unwrap_or(root_dir.as_ref());
         let mut walk_err: Option<SnapshotError> = None;
-        let visit_res = visit_dir_names_pinned(dir_handle, |name| {
+        let visit_res = visit_dir_names_pinned(dir_handle, |maybe_name| {
             if Instant::now() >= deadline {
                 walk_err = Some(SnapshotError::TimedOut);
                 return Ok(false);
@@ -829,6 +829,9 @@ fn collect_by_walk(
                 ));
                 return Ok(false);
             }
+            let Some(name) = maybe_name else {
+                return Ok(true);
+            };
             if !is_single_safe_component(name) || ExclusionGuard::is_excluded_dir_segment(name) {
                 return Ok(true);
             }

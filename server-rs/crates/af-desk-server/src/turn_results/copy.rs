@@ -103,6 +103,29 @@ impl CopyBatchResult {
     }
 }
 
+#[derive(Debug)]
+pub struct StagedCopyBatch {
+    batch: Option<CopyBatchResult>,
+}
+
+impl StagedCopyBatch {
+    pub(crate) fn new(batch: CopyBatchResult) -> Self {
+        Self { batch: Some(batch) }
+    }
+
+    pub fn disarm(mut self) -> CopyBatchResult {
+        self.batch.take().unwrap_or_default()
+    }
+}
+
+impl Drop for StagedCopyBatch {
+    fn drop(&mut self) {
+        if let Some(batch) = self.batch.take() {
+            cleanup_newly_created_files(batch.results_dir.as_deref(), &batch.copied);
+        }
+    }
+}
+
 pub(crate) fn cleanup_newly_created_files(results_dir: Option<&PinnedDir>, copied: &[CopiedFile]) {
     let Some(dir) = results_dir else {
         return;
@@ -134,7 +157,7 @@ pub async fn copy_changed_files_async(
     changes: Vec<ChangedFile>,
     disk_guard: Arc<DiskGuard>,
     cancelled: Arc<AtomicBool>,
-) -> Result<CopyBatchResult, String> {
+) -> Result<StagedCopyBatch, String> {
     tokio::task::spawn_blocking(move || {
         let home = std::env::var("HOME").ok();
         let mut res = copy_changed_files_with_root(CopyRequest {
@@ -151,7 +174,7 @@ pub async fn copy_changed_files_async(
             cleanup_newly_created_files(res.results_dir.as_deref(), &res.copied);
             res.copied.clear();
         }
-        res
+        StagedCopyBatch::new(res)
     })
     .await
     .map_err(|err| format!("copy task join failed: {err}"))
@@ -909,6 +932,67 @@ mod tests {
                 .iter()
                 .any(|s| s.name == "overflow.md" && s.reason == SkipReason::TurnTotalSizeLimit)
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staged_copy_batch_drop_removes_only_newly_created_files_unless_disarmed() {
+        let base = temp_root("staged-guard");
+        let (workdir, data_dir, home_dir) = (base.join("w"), base.join("d"), base.join("h"));
+        for d in [&workdir, &data_dir, &home_dir] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        fs::write(workdir.join("keep.md"), b"keep").expect("write keep");
+        let root_pin = open_pinned_dir(&workdir).expect("pin");
+        let ok = DiskGuard::new();
+        ok.set_override_free_bytes(Some(MIN_FREE_DISK_BYTES + 10 * 1024 * 1024));
+        let keep_first = copy_changed_files_with_root(CopyRequest {
+            root_dir: &root_pin,
+            data_dir: &data_dir,
+            home: home_dir.to_str(),
+            session_id: "s-guard",
+            turn_key: "t1",
+            changes: &[added("keep.md", 4)],
+            disk_guard: &ok,
+            cancelled: None,
+        });
+        let keep_path = data_dir.join(&keep_first.copied[0].rel_path);
+        assert!(keep_path.exists());
+
+        fs::write(workdir.join("staged.md"), b"staged").expect("write staged");
+        let mixed = copy_changed_files_with_root(CopyRequest {
+            root_dir: &root_pin,
+            data_dir: &data_dir,
+            home: home_dir.to_str(),
+            session_id: "s-guard",
+            turn_key: "t1",
+            changes: &[added("keep.md", 4), added("staged.md", 6)],
+            disk_guard: &ok,
+            cancelled: None,
+        });
+        let staged_path = data_dir.join(&mixed.copied[1].rel_path);
+        assert!(staged_path.exists());
+        assert!(!mixed.copied[0].newly_created);
+        assert!(mixed.copied[1].newly_created);
+        drop(StagedCopyBatch::new(mixed));
+        assert!(keep_path.exists());
+        assert!(!staged_path.exists());
+
+        let disarmed_res = copy_changed_files_with_root(CopyRequest {
+            root_dir: &root_pin,
+            data_dir: &data_dir,
+            home: home_dir.to_str(),
+            session_id: "s-guard",
+            turn_key: "t1",
+            changes: &[added("staged.md", 6)],
+            disk_guard: &ok,
+            cancelled: None,
+        });
+        let disarmed_path = data_dir.join(&disarmed_res.copied[0].rel_path);
+        let committed = StagedCopyBatch::new(disarmed_res).disarm();
+        drop(committed);
+        assert!(disarmed_path.exists());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

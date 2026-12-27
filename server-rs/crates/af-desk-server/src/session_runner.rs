@@ -2127,12 +2127,9 @@ fn spawn_cli_clear_drain_waiter(
             if state.subscribe_shutdown().is_some_and(|rx| *rx.borrow()) {
                 return;
             }
-            let still_active = state
-                .active_turns
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains_key(&sid);
-            if still_active {
+            let session_lock = state.session_lock(&sid);
+            let _session_guard = session_lock.lock().await;
+            if has_active_turn(&state, &sid) {
                 continue;
             }
             drop(waiter_guard);
@@ -9026,6 +9023,14 @@ pub fn spawn_session_turn_with_provenance(
             .active_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if params.is_queued_recovery
+            && let Some(active) = guard.get(&params.session.id)
+        {
+            let running_turn_id = active.turn_id.clone();
+            drop(guard);
+            keep_running_bot_login(&params, &running_turn_id);
+            return;
+        }
         if let Some(prev) = guard.remove(&params.session.id) {
             let _ = prev.cancel_tx.send(());
         }
@@ -23575,32 +23580,92 @@ sys.stdout.flush()
             )
             .expect("open db"),
         );
+        let (sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": base.to_string_lossy() }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        let t1 = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "live turn" }),
+                TurnOrigin::Host,
+            )
+            .expect("t1");
+        let t1_id = t1["turnId"].as_str().expect("t1 id").to_string();
+        let t2 = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "queued turn" }),
+                TurnOrigin::Host,
+            )
+            .expect("t2 queued");
+        assert_eq!(t2["status"], "queued");
+        let t2_id = t2["turnId"].as_str().expect("t2 id").to_string();
+        let t2_thread_id = t2["threadId"].as_str().expect("t2 thread").to_string();
         let env = std::sync::Arc::new(crate::runtime_state::ExecEnvState::default());
         let bot = std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(env));
         let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(bot));
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
+        assert!(
+            crate::policy_shadow::enforce_stop_policy(&db, state.current_host_mode(), false, false)
+                .is_ok()
+        );
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
         {
             let mut active = state.active_turns.lock().expect("lock active turns");
             active.insert(
-                "s-active".to_string(),
+                sess.id.clone(),
                 crate::runtime_state::ActiveTurnHandle {
-                    turn_id: "turn-live".to_string(),
+                    turn_id: t1_id.clone(),
                     cancel_tx,
                     done_rx: None,
                     af_bound: false,
                 },
             );
         }
-        super::drain_next_queued_turn(&db, &state, &realtime, &base, "s-active").await;
+        super::drain_next_queued_turn(&db, &state, &realtime, &base, &sess.id).await;
         assert!(cancel_rx.try_recv().is_err());
         let still_live = state
             .active_turns
             .lock()
             .expect("lock active turns")
-            .get("s-active")
+            .get(&sess.id)
             .map(|h| h.turn_id.clone());
-        assert_eq!(still_live.as_deref(), Some("turn-live"));
+        assert_eq!(still_live.as_deref(), Some(t1_id.as_str()));
+        let still_queued = db
+            .next_queued_session_turn_with_attachments(&sess.id)
+            .expect("query queued")
+            .map(|(_, tid, _, _)| tid);
+        assert_eq!(still_queued.as_deref(), Some(t2_id.as_str()));
+
+        super::spawn_session_turn_with_provenance(
+            super::SpawnTurnParams {
+                db: std::sync::Arc::clone(&db),
+                state: std::sync::Arc::clone(&state),
+                realtime: std::sync::Arc::clone(&realtime),
+                data_dir: base.clone(),
+                session: sess.clone(),
+                thread_id: t2_thread_id,
+                turn_id: t2_id.clone(),
+                prompt: "queued turn".to_string(),
+                attachments: Vec::new(),
+                is_queued_recovery: true,
+                turn_wake: None,
+            },
+            crate::policy_shadow::TurnProvenance::narrowest(),
+        );
+        assert!(cancel_rx.try_recv().is_err());
+        let still_live_after_spawn = state
+            .active_turns
+            .lock()
+            .expect("lock active turns")
+            .get(&sess.id)
+            .map(|h| h.turn_id.clone());
+        assert_eq!(still_live_after_spawn.as_deref(), Some(t1_id.as_str()));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

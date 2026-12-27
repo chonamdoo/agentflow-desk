@@ -637,10 +637,13 @@ pub fn rename_child_noreplace(
     let src = parent.path.join(from);
     let target = parent.path.join(to);
     match std::fs::hard_link(&src, &target) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&src);
-            Ok(RenameNoReplaceOutcome::Renamed)
-        }
+        Ok(()) => match std::fs::remove_file(&src) {
+            Ok(()) => Ok(RenameNoReplaceOutcome::Renamed),
+            Err(e) => {
+                let _ = std::fs::remove_file(&target);
+                Err(e)
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             Ok(RenameNoReplaceOutcome::AlreadyExists)
         }
@@ -728,14 +731,25 @@ pub fn unlink_child_verified(
             "invalid unlink segment",
         ));
     }
-    let _ = parent;
-    Ok(false)
+    let st = match stat_child_nofollow(parent, name) {
+        Ok(st) => st,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if st.is_symlink || !st.is_file || st.nlink != 1 {
+        return Ok(false);
+    }
+    match std::fs::remove_file(parent.path.join(name)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(unix)]
 pub fn visit_dir_names_pinned<F>(dir: &PinnedDir, mut on_entry: F) -> std::io::Result<()>
 where
-    F: FnMut(&str) -> std::io::Result<bool>,
+    F: FnMut(Option<&str>) -> std::io::Result<bool>,
 {
     use rustix::fs::{Dir, Mode, OFlags, openat};
     let iter_fd = openat(
@@ -748,10 +762,8 @@ where
     let reader = Dir::read_from(iter_fd).map_err(errno_to_io)?;
     for entry_res in reader {
         let entry = entry_res.map_err(errno_to_io)?;
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        if matches!(name, "." | "..") {
+        let name = entry.file_name().to_str().ok();
+        if matches!(name, Some("." | "..")) {
             continue;
         }
         if !on_entry(name)? {
@@ -764,14 +776,13 @@ where
 #[cfg(not(unix))]
 pub fn visit_dir_names_pinned<F>(dir: &PinnedDir, mut on_entry: F) -> std::io::Result<()>
 where
-    F: FnMut(&str) -> std::io::Result<bool>,
+    F: FnMut(Option<&str>) -> std::io::Result<bool>,
 {
     for entry in std::fs::read_dir(&dir.path)? {
         let entry = entry?;
-        let Some(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        if matches!(name, "." | "..") {
+        let file_name = entry.file_name();
+        let name = file_name.to_str();
+        if matches!(name, Some("." | "..")) {
             continue;
         }
         if !on_entry(name)? {
