@@ -10171,6 +10171,8 @@ impl DeskApp {
                 });
             }
             BackendMsg::RealtimeResynced => {
+                self.factory_stop
+                    .update(cx, |control, cx| control.refresh(cx));
                 self.backend.refresh_resolved_inbox();
                 self.bots_pane
                     .update(cx, |pane, cx| pane.reload_open_page(cx));
@@ -10412,6 +10414,17 @@ impl DeskApp {
                 }
                 self.refresh_health_studio_if_open(cx);
                 cx.notify();
+            }
+            BackendMsg::FactoryChanged(project_id) => {
+                if self.center_mode == CenterMode::FactoryIncidents {
+                    self.factory_incidents_pane.update(cx, |pane, cx| {
+                        pane.reload_for_change(&project_id, cx);
+                    });
+                }
+            }
+            BackendMsg::FactoryStopChanged => {
+                self.factory_stop
+                    .update(cx, |control, cx| control.refresh(cx));
             }
             BackendMsg::AutomationsChanged => {
                 if self.center_mode == CenterMode::Automations {

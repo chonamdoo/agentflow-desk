@@ -39,6 +39,9 @@ pub mod evidence_decision_card_layout;
 #[cfg(unix)]
 #[path = "../factory_incidents_layout.rs"]
 pub mod factory_incidents_layout;
+#[cfg(unix)]
+#[path = "../factory_live_real_server_journey.rs"]
+pub mod factory_live_real_server_journey;
 #[path = "../factory_worker_status.rs"]
 pub mod factory_worker_status;
 #[cfg(unix)]
