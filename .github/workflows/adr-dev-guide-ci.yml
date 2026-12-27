@@ -496,7 +496,7 @@ jobs:
         shell: bash
         env:
           RUSTC_WRAPPER: sccache
-        run: cargo build --locked --manifest-path server-rs/Cargo.toml -p af-journey-runner --bin af-journey-runner -p af-qa-node --bin qa-node
+        run: cargo build --locked --manifest-path server-rs/Cargo.toml -p af-journey-runner --bin af-journey-runner -p af-qa-node --bin qa-node -p af-desk-tools --bin af-skill-eval-loop
 
       - name: Upload shard helper binaries
         if: needs.plan.outputs.run_rust_test_shard == 'true'
@@ -506,6 +506,7 @@ jobs:
           path: |
             server-rs/target/debug/af-journey-runner
             server-rs/target/debug/qa-node
+            server-rs/target/debug/af-skill-eval-loop
           retention-days: 1
 
       - name: Upload server nextest archive
@@ -577,9 +578,10 @@ jobs:
             echo "filterset.txt resolved to an empty expression" >&2
             exit 1
           fi
-          chmod +x "$RUNNER_TEMP/helper-bins/af-journey-runner" "$RUNNER_TEMP/helper-bins/qa-node"
+          chmod +x "$RUNNER_TEMP/helper-bins/af-journey-runner" "$RUNNER_TEMP/helper-bins/qa-node" "$RUNNER_TEMP/helper-bins/af-skill-eval-loop"
           export AFDESK_JOURNEY_RUNNER_BIN="$RUNNER_TEMP/helper-bins/af-journey-runner"
           export AFDESK_QA_NODE_BIN="$RUNNER_TEMP/helper-bins/qa-node"
+          export AF_SKILL_EVAL_LOOP_BIN="$RUNNER_TEMP/helper-bins/af-skill-eval-loop"
           cargo-nextest nextest run \
             --archive-file "$RUNNER_TEMP/archives/af-desk-server.tar.zst" \
             --workspace-remap server-rs \

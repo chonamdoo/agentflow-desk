@@ -752,6 +752,14 @@ async fn hill_climb_runs_reads_offline_reports_on_dedicated_bots_route_and_redac
 fn ensure_skill_eval_loop_bin() -> PathBuf {
     static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
+        if let Some(raw) = std::env::var_os("AF_SKILL_EVAL_LOOP_BIN")
+            && !raw.is_empty()
+        {
+            let bin = PathBuf::from(raw);
+            if bin.is_file() {
+                return bin;
+            }
+        }
         let exe = std::env::current_exe().expect("current_exe");
         if let Some(target_dir) = exe.parent().and_then(|p| p.parent()) {
             let bin = target_dir.join("af-skill-eval-loop");
@@ -839,7 +847,7 @@ fn spawn_server_with_skill_eval_runner(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::inherit());
     let mut child = cmd.spawn().expect("spawn af-desk-server");
     let stdout = child.stdout.take().expect("stdout pipe");
     let guard = SubprocessGuard(Some(child));
@@ -1592,7 +1600,7 @@ async fn hill_climb_packaged_app_bundle_resolves_runner_without_env_and_scripts_
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::inherit());
     let mut child = cmd.spawn().expect("spawn packaged af-desk-server");
     let stdout = child.stdout.take().expect("stdout pipe");
     let _guard = SubprocessGuard(Some(child));
