@@ -331,6 +331,7 @@ mod tests {
             match event {
                 NormalizedProgressEvent::ToolCall(call) => calls.push(*call),
                 NormalizedProgressEvent::TodoList { .. }
+                | NormalizedProgressEvent::TodoPlanChange(_)
                 | NormalizedProgressEvent::Subagent { .. } => panic!("expected a tool call"),
             }
         }

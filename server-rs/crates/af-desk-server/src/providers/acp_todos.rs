@@ -31,7 +31,11 @@ impl AcpTodoReader {
     }
 
     pub(crate) fn observe(&mut self, update: &Value) {
-        let _ = self.observe_inner(update, false);
+        if let Some(change) = self.observe_inner(update, true) {
+            let _ = self
+                .tx
+                .send(NormalizedProgressEvent::TodoPlanChange(Box::new(change)));
+        }
     }
 
     #[cfg(test)]
@@ -173,7 +177,7 @@ mod tests {
         }
         drop(reader);
         std::iter::from_fn(|| rx.try_recv().ok())
-            .map(|event| match event {
+            .filter_map(|event| match event {
                 NormalizedProgressEvent::TodoList {
                     provider_item_id,
                     status,
@@ -181,8 +185,11 @@ mod tests {
                 } => {
                     assert_eq!(provider_item_id, None);
                     assert_eq!(status, NormalizedItemStatus::InProgress);
-                    Value::Array(todos.iter().map(|todo| todo.to_wire_json()).collect())
+                    Some(Value::Array(
+                        todos.iter().map(|todo| todo.to_wire_json()).collect(),
+                    ))
                 }
+                NormalizedProgressEvent::TodoPlanChange(_) => None,
                 NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
                     panic!("expected a to-do list")
                 }
@@ -601,7 +608,9 @@ mod tests {
                 assert_eq!(todos.len(), 1);
                 assert_eq!(todos[0].text, "Inspect");
             }
-            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected todo list")
             }
         }
@@ -628,7 +637,9 @@ mod tests {
             NormalizedProgressEvent::TodoList { todos, .. } => {
                 assert!(todos.is_empty());
             }
-            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected todo list")
             }
         }
@@ -642,8 +653,26 @@ mod tests {
                 assert_eq!(todos.len(), 1);
                 assert_eq!(todos[0].text, "Live only");
             }
-            NormalizedProgressEvent::Subagent { .. } | NormalizedProgressEvent::ToolCall(_) => {
+            NormalizedProgressEvent::TodoPlanChange(_)
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
                 panic!("expected todo list")
+            }
+        }
+        match rx.try_recv().expect("normalized observe plan change") {
+            NormalizedProgressEvent::TodoPlanChange(change) => {
+                assert_eq!(
+                    change.semantics,
+                    NormalizedTodoChangeSemantics::ReplaceComplete
+                );
+                assert!(change.complete_input);
+                assert_eq!(change.entries.len(), 1);
+                assert_eq!(change.entries[0].text, "Live only");
+            }
+            NormalizedProgressEvent::TodoList { .. }
+            | NormalizedProgressEvent::Subagent { .. }
+            | NormalizedProgressEvent::ToolCall(_) => {
+                panic!("expected todo plan change")
             }
         }
     }
