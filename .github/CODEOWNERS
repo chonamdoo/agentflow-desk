@@ -1,3 +1,12 @@
 /skills/skills.lock.json @chonamdoo
 /.github/workflows/skills-overlap-ci.yml @chonamdoo
 /tools/check-skills-ci.sh @chonamdoo
+/AGENTS.md @chonamdoo
+/REVIEW.md @chonamdoo
+/.agent-flow/arch-rules.toml @chonamdoo
+/.claude/settings.json @chonamdoo
+/design/SPEC/CONTRACTS.md @chonamdoo
+/tools/lint-diff.sh @chonamdoo
+/tools/check-adr-ci.sh @chonamdoo
+/server-rs/crates/af-desk-server/src/auth.rs @chonamdoo
+/server-rs/crates/af-review-gate/ @chonamdoo
