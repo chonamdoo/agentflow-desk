@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::Violation;
-use crate::diff::{FileDiff, FileStatus, load_git_batch_blobs_map};
+use crate::diff::{FileDiff, FileStatus, load_git_batch_blobs_map_lossy};
 use crate::lexer::{Language, lex_source};
 use crate::text::{is_word_start, parallel_flat_map};
 
@@ -500,7 +500,7 @@ impl<'a> SourceSnapshot<'a> {
                 batch_paths.push(extra.to_string());
             }
         }
-        let blobs = load_git_batch_blobs_map(repo_root, "", &batch_paths);
+        let blobs = load_git_batch_blobs_map_lossy(repo_root, "", &batch_paths);
         Ok(Self::GitIndex {
             repo_root,
             files,
@@ -840,7 +840,7 @@ fn check_nested_cargo_growth(
         .filter(|path| listed.contains(*path))
         .cloned()
         .collect();
-    let base_blobs = load_git_batch_blobs_map(repo_root, comparison_ref, &paths);
+    let base_blobs = load_git_batch_blobs_map_lossy(repo_root, comparison_ref, &paths);
     for (path, lines) in actual {
         if !listed.contains(path) {
             continue;
@@ -939,7 +939,7 @@ pub fn check_server_test_time_repo(
                 STANDALONE_TESTS_LIST.to_string(),
                 NESTED_CARGO_TESTS_LIST.to_string(),
             ];
-            load_git_batch_blobs_map(repo_root, base, &paths)
+            load_git_batch_blobs_map_lossy(repo_root, base, &paths)
         })
         .unwrap_or_default();
 

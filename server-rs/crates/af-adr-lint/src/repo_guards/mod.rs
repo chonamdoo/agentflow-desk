@@ -411,18 +411,19 @@ pub fn check_repo_guards(
             h.join()
                 .unwrap_or_else(|_| Err("worker thread panicked".to_string()))
         };
-        let join_ok =
-            |h: thread::ScopedJoinHandle<'_, Vec<Violation>>| h.join().unwrap_or_default();
+        let join_vec = |h: thread::ScopedJoinHandle<'_, Vec<Violation>>| {
+            h.join().map_err(|_| "worker thread panicked".to_string())
+        };
 
         (
             join_err(main_h),
             join_err(server_h),
             join_err(af_h),
-            join_ok(desk_dep_h),
+            join_vec(desk_dep_h),
             join_err(bot_h),
             join_err(skill_h),
             join_err(cap_h),
-            join_ok(g3_h),
+            join_vec(g3_h),
             join_err(class_ab_h),
             join_err(ui_h),
         )
@@ -431,11 +432,11 @@ pub fn check_repo_guards(
     violations.extend(main_anti_slop?);
     violations.extend(server_anti_slop?);
     violations.extend(af_res?);
-    violations.extend(desk_dep_res);
+    violations.extend(desk_dep_res?);
     violations.extend(bot_res?);
     violations.extend(skill_res?);
     violations.extend(cap_res?);
-    violations.extend(g3_res);
+    violations.extend(g3_res?);
     violations.extend(class_ab_res?);
     violations.extend(ui_anti_slop?);
 

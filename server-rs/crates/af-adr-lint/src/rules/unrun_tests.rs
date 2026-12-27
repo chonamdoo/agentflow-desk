@@ -921,7 +921,7 @@ fn check_autotests_false_orphans(
     runs: &[CiRun],
     violations: &mut Vec<Violation>,
 ) {
-    let found = parallel_flat_map(crates, 1, |krate, out| {
+    let uncovered = parallel_flat_map(crates, 2, |krate, out| {
         let mut covered = BTreeSet::new();
         for (id, target) in targets {
             if target.manifest != krate.manifest
@@ -934,33 +934,26 @@ fn check_autotests_false_orphans(
             let root_file = repo_root.join(id);
             covered.extend(collect_transitive_mod_files(&root_file, true));
         }
-        let uncovered: Vec<(PathBuf, String)> = collect_autotests_false_candidates(&krate.dir)
-            .into_iter()
-            .filter_map(|candidate| {
-                let canon = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
-                if covered.contains(&canon) {
-                    return None;
-                }
-                let rel = relative_id(repo_root, &candidate);
-                if targets.contains_key(&rel) {
-                    return None;
-                }
-                Some((candidate, rel))
-            })
-            .collect();
-        let orphan_rels = parallel_flat_map(&uncovered, 8, |(candidate, rel), inner| {
-            if candidate_has_test_marker(candidate) {
-                inner.push(rel.clone());
+        for candidate in collect_autotests_false_candidates(&krate.dir) {
+            let canon = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            if covered.contains(&canon) {
+                continue;
             }
-        });
-        for rel in orphan_rels {
+            let rel = relative_id(repo_root, &candidate);
+            if targets.contains_key(&rel) {
+                continue;
+            }
+            out.push((krate.package.clone(), candidate, rel));
+        }
+    });
+    let found = parallel_flat_map(&uncovered, 8, |(package, candidate, rel), out| {
+        if candidate_has_test_marker(candidate) {
             out.push(Violation {
                 rule: UNRUN_TESTS_RULE,
                 path: rel.clone(),
                 line: 1,
                 message: format!(
-                    "test file `{rel}` in crate `{}` (with `autotests = false`) is neither an active CI-run `[[test]]` target nor included by one via `mod`/`#[path]`; wire it into `tests/suite/all.rs` or add a CI-run `[[test]]` entry (ADR-0029 §3.1)",
-                    krate.package
+                    "test file `{rel}` in crate `{package}` (with `autotests = false`) is neither an active CI-run `[[test]]` target nor included by one via `mod`/`#[path]`; wire it into `tests/suite/all.rs` or add a CI-run `[[test]]` entry (ADR-0029 §3.1)"
                 ),
             });
         }

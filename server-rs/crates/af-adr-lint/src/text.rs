@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -108,49 +109,147 @@ pub fn parallel_workers() -> usize {
         .clamp(1, 16)
 }
 
+static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static IN_PARALLEL_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+struct WorkerBudgetGuard(usize);
+
+impl Drop for WorkerBudgetGuard {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            ACTIVE_WORKERS.fetch_sub(self.0, Ordering::AcqRel);
+        }
+    }
+}
+
+struct InWorkerFlagGuard(bool);
+
+impl InWorkerFlagGuard {
+    fn enter() -> Self {
+        let prev = IN_PARALLEL_WORKER.with(|flag| flag.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for InWorkerFlagGuard {
+    fn drop(&mut self) {
+        IN_PARALLEL_WORKER.with(|flag| flag.set(self.0));
+    }
+}
+
+fn reserve_extra_workers(max_extra: usize) -> WorkerBudgetGuard {
+    if max_extra == 0 || IN_PARALLEL_WORKER.with(Cell::get) {
+        return WorkerBudgetGuard(0);
+    }
+    let limit = parallel_workers();
+    let per_call_cap = limit.div_ceil(2).min(max_extra);
+    let mut current = ACTIVE_WORKERS.load(Ordering::Relaxed);
+    loop {
+        if current >= limit {
+            return WorkerBudgetGuard(0);
+        }
+        let avail = limit - current;
+        let take = avail.min(per_call_cap);
+        match ACTIVE_WORKERS.compare_exchange_weak(
+            current,
+            current + take,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return WorkerBudgetGuard(take),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 pub fn parallel_flat_map<T, R, F>(items: &[T], min_parallel: usize, f: F) -> Vec<R>
 where
     T: Sync,
     R: Send,
     F: Fn(&T, &mut Vec<R>) + Sync,
 {
-    let workers = parallel_workers();
-    if workers <= 1 || items.len() < min_parallel {
+    if items.len() < min_parallel || IN_PARALLEL_WORKER.with(Cell::get) {
         let mut out = Vec::new();
         for item in items {
             f(item, &mut out);
         }
         return out;
     }
-    let workers = workers.min(items.len());
-    let next = AtomicUsize::new(0);
-    let buckets = thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| {
-                let mut local = Vec::new();
-                loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= items.len() {
-                        break;
-                    }
-                    f(&items[idx], &mut local);
-                }
-                local
-            }));
-        }
-        let mut out = Vec::with_capacity(workers);
-        for handle in handles {
-            if let Ok(local) = handle.join() {
-                out.push(local);
+    let chunk_size = min_parallel.max(16);
+    let mut offset = 0usize;
+    let mut merged = Vec::new();
+    while offset < items.len() {
+        let remaining = items.len() - offset;
+        let guard = reserve_extra_workers(remaining.saturating_sub(1));
+        if guard.0 == 0 {
+            let end = (offset + chunk_size).min(items.len());
+            for item in &items[offset..end] {
+                f(item, &mut merged);
             }
+            offset = end;
+            continue;
         }
-        out
-    });
-    let total: usize = buckets.iter().map(Vec::len).sum();
-    let mut merged = Vec::with_capacity(total);
-    for bucket in buckets {
-        merged.extend(bucket);
+        let slice = &items[offset..];
+        let extra = guard.0;
+        let next = AtomicUsize::new(0);
+        let mut indexed_buckets = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(extra);
+            for _ in 0..extra {
+                handles.push(scope.spawn(|| {
+                    let _flag = InWorkerFlagGuard::enter();
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= slice.len() {
+                            break;
+                        }
+                        let mut item_out = Vec::new();
+                        f(&slice[idx], &mut item_out);
+                        if !item_out.is_empty() {
+                            local.push((idx, item_out));
+                        }
+                    }
+                    local
+                }));
+            }
+            let _flag = InWorkerFlagGuard::enter();
+            let mut all = Vec::new();
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= slice.len() {
+                    break;
+                }
+                let mut item_out = Vec::new();
+                f(&slice[idx], &mut item_out);
+                if !item_out.is_empty() {
+                    all.push((idx, item_out));
+                }
+            }
+            let mut first_panic = None;
+            for handle in handles {
+                match handle.join() {
+                    Ok(local) => all.extend(local),
+                    Err(payload) => {
+                        if first_panic.is_none() {
+                            first_panic = Some(payload);
+                        }
+                    }
+                }
+            }
+            drop(guard);
+            if let Some(payload) = first_panic {
+                std::panic::resume_unwind(payload);
+            }
+            all
+        });
+        indexed_buckets.sort_by_key(|(idx, _)| *idx);
+        for (_, bucket) in indexed_buckets {
+            merged.extend(bucket);
+        }
+        break;
     }
     merged
 }
@@ -165,43 +264,79 @@ where
     R: Send,
     F: Fn(&T, &mut Vec<R>) -> Result<(), String> + Sync,
 {
-    let workers = parallel_workers();
-    if workers <= 1 || items.len() < min_parallel {
+    if items.len() < min_parallel || IN_PARALLEL_WORKER.with(Cell::get) {
         let mut out = Vec::new();
         for item in items {
             f(item, &mut out)?;
         }
         return Ok(out);
     }
-    let workers = workers.min(items.len());
-    let next = AtomicUsize::new(0);
-    let results = thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(|| -> Result<Vec<R>, String> {
+    let chunk_size = min_parallel.max(16);
+    let mut offset = 0usize;
+    let mut merged = Vec::new();
+    while offset < items.len() {
+        let remaining = items.len() - offset;
+        let guard = reserve_extra_workers(remaining.saturating_sub(1));
+        if guard.0 == 0 {
+            let end = (offset + chunk_size).min(items.len());
+            for item in &items[offset..end] {
+                f(item, &mut merged)?;
+            }
+            offset = end;
+            continue;
+        }
+        let slice = &items[offset..];
+        let extra = guard.0;
+        let next = AtomicUsize::new(0);
+        let first_err_idx = AtomicUsize::new(usize::MAX);
+        let (mut indexed_results, panicked) = thread::scope(|scope| {
+            let run_worker = || -> Vec<(usize, Result<Vec<R>, String>)> {
+                let _flag = InWorkerFlagGuard::enter();
                 let mut local = Vec::new();
                 loop {
                     let idx = next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= items.len() {
+                    if idx >= slice.len() || idx >= first_err_idx.load(Ordering::Acquire) {
                         break;
                     }
-                    f(&items[idx], &mut local)?;
+                    let mut item_out = Vec::new();
+                    match f(&slice[idx], &mut item_out) {
+                        Ok(()) => {
+                            if !item_out.is_empty() {
+                                local.push((idx, Ok(item_out)));
+                            }
+                        }
+                        Err(err) => {
+                            first_err_idx.fetch_min(idx, Ordering::AcqRel);
+                            local.push((idx, Err(err)));
+                            break;
+                        }
+                    }
                 }
-                Ok(local)
-            }));
-        }
-        let mut out = Vec::with_capacity(workers);
-        for handle in handles {
-            match handle.join() {
-                Ok(res) => out.push(res),
-                Err(_) => out.push(Err("worker thread panicked".to_string())),
+                local
+            };
+            let mut handles = Vec::with_capacity(extra);
+            for _ in 0..extra {
+                handles.push(scope.spawn(run_worker));
             }
+            let mut all = run_worker();
+            let mut panicked = false;
+            for handle in handles {
+                match handle.join() {
+                    Ok(local) => all.extend(local),
+                    Err(_) => panicked = true,
+                }
+            }
+            drop(guard);
+            (all, panicked)
+        });
+        if panicked {
+            return Err("worker thread panicked".to_string());
         }
-        out
-    });
-    let mut merged = Vec::new();
-    for res in results {
-        merged.extend(res?);
+        indexed_results.sort_by_key(|(idx, _)| *idx);
+        for (_, res) in indexed_results {
+            merged.extend(res?);
+        }
+        break;
     }
     Ok(merged)
 }
