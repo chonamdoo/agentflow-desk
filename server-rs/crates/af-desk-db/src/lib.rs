@@ -250,6 +250,11 @@ pub use multi_account::{
     AccountImpactScheduledJob, AccountImpactSummary, MAX_ACCOUNT_DISPLAY_ALIAS_CHARS,
     default_account_display_label,
 };
+pub use pm_swarm::coordination::{
+    ClaimPmCoordinationInput, DispatchPmCoordinationInput, PmCoordinationClaim,
+    PmCoordinationClaimOutcome, PmCoordinationSettleOutcome, PmCoordinationStatus, PmCoordinator,
+    SettlePmCoordinationInput,
+};
 pub use pm_swarm::work::{
     COMPOSITION_CHANGED, DeleteWork, NewPmWorkTask, NewWorkRequest, PAUSED_BY_INTERRUPT,
     PAUSED_BY_RESTART, PAUSED_BY_USER, PmAnswerSummary, PmWorkParentTarget, PmWorkPlanInput,

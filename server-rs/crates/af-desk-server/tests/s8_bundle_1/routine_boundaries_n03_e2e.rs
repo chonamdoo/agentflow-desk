@@ -2449,11 +2449,11 @@ async fn routine_precheck_mobile_owner_gate_overlap_orphan_patch_race_estop_and_
             .expect("try promote"),
         "needs_you routine must block queued promotion"
     );
-    let promoted = db
-        .promote_ready_queued_routine_runs()
-        .expect("promote ready");
+    let ready = db
+        .list_ready_queued_routine_runs_excluding(&std::collections::HashSet::new())
+        .expect("list ready");
     assert!(
-        !promoted.iter().any(|r| r["runId"] == ny_run_id),
+        !ready.iter().any(|r| r["runId"] == ny_run_id),
         "needs_you routine must be excluded from batch promotion"
     );
 

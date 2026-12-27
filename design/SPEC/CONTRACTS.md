@@ -1964,6 +1964,19 @@ gates:
   - **한도·인증 실패 시 동작:** 구독 한도 도달이나 인증 실패 시 요청을 즉시 멈춘다. 다른 구독 계정이나 API 과금 경로로 자동 재전송하지 않는다(대체 CLI 실행 `0`건, 다른 계정 원문 전달 `0`건). 화면에는 공급자 초기화 시각(`resetsAt`, 미확인 시 미제공 표기)과 **같은 계정**에서의 재시도 또는 새 대화의 수동 계정 선택만 안내한다.
   - **구형 설정 무효화 및 호환:** 기존 전역 `settings.providers.autoSwitchOnLimit`, 프로바이더별 `settings.providers.accountFailover.<provider>.autoSwitchOnLimit`·`backupAccountIds`, 과거 한도 모달의 "다음에 묻지 않기" 동의 이력이 디스크(`settings.json`)·DB·설정 백업 복원에 남아 있어도 서버는 **읽기만 허용하되 실행 권한으로 해석하지 않는다**(실효 자동 전환은 항상 `false`, 자동 순환 `0`회). `PATCH /api/settings`나 설정 복원으로 구형 키에 `true`가 들어와도 자동 전환 실행 권한으로 승격하지 않고 실효 `false`로 고정해 구형 앱의 무관한 설정 저장을 깨지 않으면서 재시작·복원 뒤 자동 전환 실행 `0`건을 보장한다. `POST /api/sessions/:id/switch-account`에서 `autoSwitchOnLimit: true`를 보내거나 `accountId` 없이 자동 백업 선택을 요청하면 `409 account_auto_switch_forbidden`으로 거절한다(부작용 `0`건).
   - **공식 CLI 직접 인증 및 비밀 비접근:** 구독 로그인은 설치 소유자 본인만 사용한다. 사용자는 수정하지 않은 공식 CLI로 직접 로그인하며, Desk는 자체 OAuth 창·콜백 중계·토큰 수집·자격 증명 파일/키체인/IDE DB 직접 열람·복사·교체·구독의 API 대행을 금지한다. 계약·DB·원장·감사 로그·오류 메시지에 프로필 비밀값(토큰·쿠키·세션 키·자격 증명 원문·대화 원문)을 넣지 않는다.
+  - **2026-12-27 소유자 옵트인 구독 계정 자동 순환 개정 (`B9-optin`, 소유자 승인 옵션 A):** 위의 `#1982` 기본 전면 금지(default-deny)와 구형 설정 무효화(`settings.providers.autoSwitchOnLimit`, `settings.providers.accountFailover.<provider>.autoSwitchOnLimit`, `POST /api/sessions/:id/switch-account`의 `autoSwitchOnLimit: true`·`accountId` 생략·비어 있지 않은 `backupAccountIds` → `409 account_auto_switch_forbidden`)는 그대로 유지한다. 이와 별개로, 소유자가 프로바이더별 신규 명시 필드 `settings.providers.accountFailover.<provider>.ownerAutoRotate`를 직접 `true`로 켠 경우에만 아래 경계 안에서 같은 프로바이더의 N-계정 자동 순환(`B9-optin`, 삭제 가능 Class B 하네스)을 허용한다.
+    - **데이터 기반 N-제공자 옵트인 필드 (`settings.providers.accountFailover.<provider>`, 3개 내장 제공자에 하드코딩하지 않고 모든 유효한 정규 제공자 키 지원):**
+      - `ownerAutoRotate: bool` — 기본값 `false`. `AFDESK_B_OFF=1` Class B 토글이 켜지면 즉시 비활성화한다(`ClassBDisabled`). 구형 `autoSwitchOnLimit: true`는 계속 실효 `false`로 무시하며 `ownerAutoRotate`로 승격하지 않는다.
+      - `proactiveSwitchRemainingPct: u8 | null` — `null`이면 0% 하드 한도 도달 시에만 전환한다. 정수 `1..=50`(UI 프리셋 `10`/`15`/`20`)이면 해당 계정의 `limitingRemainingPercent`가 임계치 이하일 때 같은 제공자의 더 건강한 비한도 형제 계정으로 선제 전환할 수 있다.
+      - `backupAccountIds: Vec<String>` — `ownerAutoRotate == true`일 때 선택적 명시 우선순위 목록으로 보존한다(삭제·비활성·`billing_inactive`·고아 ID는 오류 없이 무시). 목록이 비어 있으면 같은 제공자의 활성·검증 완료·격리·비`billing_inactive`·비한도 계정 전체를 **불변 계정 ID 기반 라운드 로빈 커서(permanent-ID round-robin cursor)**로 자동 순환한다(`A → B → C → A`, 중간 계정 삭제 시 커서 손상 0건). `ownerAutoRotate == false`일 때는 `backupAccountIds`를 비워 구형 설정만으로 활성화되지 않게 유지한다.
+    - **보존되는 Class A 안전 불변식:**
+      1. **소유자 전용 시작 (`initiator == Owner`):** 비소유자·외부 미승인·`mobile:standard` 시작 턴은 자동 순환 `0`건.
+      2. **수정 없는 공식 CLI 격리 프로필 한정:** `officialLogin && identityVerification && isolatedMultiProfile`이 모두 확인된 격리 프로필만 대상이며 OAuth 스크래핑·프록시·헤더 스푸핑을 금지한다(`ADR-0028` T1/T2/T3/T5/T6 유지).
+      3. **같은 제공자 내 전환 한정:** 교차 제공자 자동 점프 `0`건, API 과금 경로 무음 대체 `0`건.
+      4. **부작용 0건 턴 내 재시도 가드:** 도구 호출·텍스트 출력·토큰 사용 등 부작용이 발생한 뒤에는 턴 내 자동 재시도를 금지하고, 다음 턴에서 `#2738 reseed` 경로로 인계한다.
+      5. **클라이언트 전역 차단 서킷 브레이커:** 클라이언트 단위 차단·약관 차단 오류(`is_client_access_disabled_error`) 발생 시 형제 계정 연쇄 전환을 즉시 차단한다(연쇄 호출 `0`건).
+      6. **`BillingInactive` (`billing_inactive`) 분류 및 2회 관측 소프트 강등 확인:** `AccountFailureClass::BillingInactive`(`billing_inactive`)를 추가한다. 명시적 영구 실패 코드(`is_permanent_account_exclusion_error`)는 즉시 제외하고, 소프트 강등 신호는 `BillingDowngradeTracker`로 2회 연속 관측 시 제외하며 `Verified` 관측 시 초기화한다.
+      7. **`2 → 1` 우아한 폴백 및 `N → 0` 정직한 중단:** `ownerAutoRotate == true`일 때 요청 계정이 비활성·`billing_inactive` 등 사용 불가 상태(`RegisteredUnavailable`)면 같은 제공자의 첫 정상 활성 계정으로 우아하게 폴백한다(기본 `ownerAutoRotate == false`에서는 기존 `409 account_unavailable` 유지). 모든 후보가 한도에 도달하거나 사용 불가(`N → 0`)면 무한 루프 없이 `earliestResetsAt`과 함께 정직하게 중단한다.
 - **다중 로그인 신원 검증 · 프로필 격리 · 상태 전이 (`#1982`).** 서버는 계정별 **신원 검증**, **로그인 상태**, **프로필 격리**, **사용량 출처** 네 축을 분리해 판정한다. 별칭(`label`)이나 프로필 디렉터리 존재만으로 신원·로그인 일치를 판정하지 않는다.
   - **네 축의 구분:** (1) `isolationStatus`: `isolated_verified` | `host_shared` | `unsupported` | `unverified`, (2) `verificationState`(닫힌 상태 전이): `unsupported` | `unverified` | `needs_login` | `verified`(구형 클라이언트 호환을 위해 기존 `authState` 필드를 유지하되 서버 판정은 `verificationState`를 정본으로 삼는다), (3) `identitySource`: 공식 CLI의 비비밀 계정·조직 식별 출력(`cli_status` | `acp_session` | `none`), (4) `usageSource`: 아래 "사용량 단일 정책" 표를 따른다.
   - **상태 전이와 서버 거절 사유 표:**
@@ -2328,7 +2341,7 @@ gates:
 ### 27.1 단일 코어 비침범
 
 - **QA는 `af`의 입력이 아니다.** QA 결과(PASS 포함)는 `run.done`, 병합, 릴리스, 카드 완료를 승인하지 않는다(`isAfRunDone: false`).
-- **QA 코드는 `af`를 호출하지 않는다.** QA 모듈(`af_desk_db::qa_nodes_leases`, `af_desk_server::qa_browser`)은 호출기(`af_desk_server::features::af_cli`)를 참조할 수 없다(`af-arch-lint` 규칙 `qa-not-import-af-invoker`, `.agent-flow/arch-rules.toml`). 요청의 커밋 SHA는 서버가 가진 `af` 투영(`<home>/projection.db`, §20.1)의 `meta['project_board:<id>'].prs[].sha`에서만 고르며, 연결 열쇠는 core의 `af_run` id다.
+- **QA 코드는 `af`를 호출하지 않는다.** QA 모듈(`af_desk_db::qa_nodes_leases`, `af_desk_server::qa_browser`)은 호출기(`af_desk_server::features::af_cli`)를 참조할 수 없다(`af-arch-lint` 규칙 `qa-not-import-af-invoker`, `.agent-flow/arch-rules.toml`). 연결 열쇠는 core의 `af_run` id다. `projection.db`(§20.1) 추적 프로젝트의 요청 커밋 SHA는 `meta['project_board:<id>'].prs[].sha`에서만 고르며(`afRun` 생략 `400 invalid_request`, PR 없음 `409 pr_required`, 불일치 `409 commit_sha_mismatch`, 손상·불완전 `projection.db` `500`), 절대 `git HEAD`로 폴백하지 않는다. `projection.db`가 없거나 프로젝트가 미등록인 미추적 프로젝트(`X06b` 호환 경로)는 호출자 `commitSha` 호환을 유지하고, `commitSha`를 생략/`null`/빈 문자열로 보내면 서버가 등록된 프로젝트 Git 루트의 `HEAD^{commit}`을 격리 실행으로 직접 결정한다(`rev-parse --show-toplevel`이 정규화된 프로젝트 경로와 일치해야 함, `#3220`). 미추적 프로젝트에서 결정하지 못하면 QA 행을 만들지 않고 `404 project_not_found`, `409 project_archived`, `409 commit_sha_unavailable`(원시 git stderr·서버 절대 경로 비노출 고정 문구), `504 commit_sha_timeout`, 또는 `502 commit_sha_resolution_failed`로 거절한다. `git HEAD` 조회 뒤 단일 `agentflow.db` 쓰기 트랜잭션 안에서 보관 상태(`archived_at`)와 `projects.path`를 원자적으로 재검사하고, 삽입 직전에 외부 읽기 전용 `projection.db`(§20.1, `AfProjector` 비동기 기록) 추적 상태를 재조회한다(추적 전환 시 생략 규칙으로 `prs[].sha` 채움 또는 `409 pr_required`).
 - **서버가 Mac에 명령을 밀지 않는다.** Mac QA 노드가 당겨서(pull) 실행하며, 서버가 주는 것은 등록된 `suite_id`와 커밋 SHA뿐이다.
 
 ### 27.2 요청, 승인, 인증
@@ -5162,6 +5175,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 `POST /api/bots/:id/skills/activate`가 `skillId`만으로 켜지게 했다. 까닭: 앱은 서버 PC의 폴더 경로를 모르고 실행 기록도 없어 스킬 화면에서 켤 수 없었다(`#2714`). `skillDir`은 받지 않고 `runId`는 선택이며, 부를 수 있는 쪽을 소유자·`ssh-attach`·`mobile:standard`로 정했다. 소유자 승인은 2026-12-25다. 닿는 패키지는 `af-desk-db`, `af-desk-server`다.
 
+### 2026-12-27 · #3220 QA 커밋 SHA 서버 결정 (`§27.1`)
+
+`POST /api/qa/requests`에서 `projection.db` 미추적 프로젝트(`X06b` 호환 경로)가 `commitSha`를 생략/`null`/빈 문자열로 보낼 때, 서버가 등록된 프로젝트 Git 루트의 `HEAD^{commit}`을 격리 실행(`configure_isolated_git_cmd`, `GIT_NO_LAZY_FETCH=1`, `LC_ALL=C`, `--show-toplevel` 경계 검사, 프로세스 그룹 타임아웃 정리)으로 직접 결정하고 원시 `git stderr`와 서버 절대 경로를 응답에서 제외하도록 했다. `projection.db` 추적 프로젝트는 기존대로 `prs[].sha`만 허용하고(`afRun` 생략 `400 invalid_request`, PR 없음 `409 pr_required`, 불일치 `409 commit_sha_mismatch`, 손상·불완전 `500`) 절대 `git HEAD`로 폴백하지 않는다. 새 오류 코드 `409 commit_sha_unavailable`, `504 commit_sha_timeout`, `502 commit_sha_resolution_failed`와 단일 `agentflow.db` 쓰기 트랜잭션 내 `archived_at`·`projects.path` 원자적 재검사 및 삽입 직전 외부 읽기 전용 `projection.db` 추적 상태 재조회를 명시했다. 적용 대상은 `af-desk-db`, `af-desk-server`다.
+
 ### 2026-12-25 · #3162 상태 뿌리를 찾지 못할 때 (`§7.1`)
 
 소유자 승인(2026-12-25)에 따라 `af state-root`를 5초, 이어 20초 기한으로 부르고, 그래도 안 되면 확인하지 못한 `af`를 실행하지 않게 했다. 느린 기계에서 5초 안에 답이 없으면 바로 실패했고, 기능 확인은 확인하지 못한 `af`도 실행했기 때문이다. 적용 대상은 `af-desk-server`다.
@@ -5980,6 +5997,12 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|
 | 1 | `§20.3`에 프로젝트 제한 모바일 토큰(`allowed_project_ids` 비어 있지 않음)이 타 프로젝트·`project_id` 빈 문자열/`NULL`·타 프로젝트 세션 연결 DB 인박스를 읽기·쓰기·`/api/snapshot`·`/api/activity`·WS `inbox`/`inbox.*`에서 모두 제외하고, `GET /api/inbox/:id`·`resolve`·`retry`에서 `404 inbox_item_not_found`로 바이트 동일하게 숨기며 `dismiss`/`restore`에서 건너뛰는 규칙을 명시했다. 소유자·제한 없는 모바일의 `GET /api/inbox/:id` 부재 응답은 기존 `404 inbox_not_found`를 유지하고, `POST /api/sessions/:id/respond`의 프로젝트 없는 세션 응답(`#2761`)과 `mobile:readonly`의 쓰기 `403`·읽기 범위 필터링 경계를 명확히 적었다 | 소유자 위임 정책 결정(`#2616`, `#2808`)에 따라 프로젝트 제한 모바일이 프로젝트 없는 인박스와 타 프로젝트 세션 연결 인박스의 존재·상태를 보거나 바꿀 수 없게 막고, R1 듀얼 리뷰에서 확인된 WS 교차 세션 누출과 소유자/무제한 모바일 오류 코드 변경을 함께 바로잡기 위함 | `af-desk-db-core`, `af-desk-db-base`, `af-desk-db`, `af-desk-server` |
+### 2026-12-27 · 소유자 옵트인 N-계정 자동 순환 개정 (`B9-optin`, 옵션 A)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§26.7`과 `ADR-0028`에 `#1982` 기본 전면 금지·구형 설정 무효화를 그대로 유지한 채, 모든 유효한 정규 제공자 키에 적용되는 소유자 전용 명시 옵트인 필드(`ownerAutoRotate`, 기본 `false`, `AFDESK_B_OFF=1` 즉시 차단; `proactiveSwitchRemainingPct: 1..=50 \| null`; `backupAccountIds` 선택 우선순위 + 빈 목록 시 불변 ID 라운드 로빈 커서), `AccountFailureClass::BillingInactive` + 2회 관측 소프트 강등 확인(`BillingDowngradeTracker`) + 클라이언트 전역 차단 서킷 브레이커, 부작용 0건 턴 내 재시도 가드, `ownerAutoRotate == true` 시 `2 → 1` 우아한 폴백 및 `N → 0` 정직한 중단 규칙(`B9-optin`)을 추가하고 3종 형식 모델(`failover_model`, `session_failover_model`, `policy_model`)을 갱신했다 | 구형 `autoSwitchOnLimit`의 암묵 활성화를 영구 차단하면서, 소유자가 직접 승인하고 격리·신원을 검증한 복수 구독 계정 환경에서만 N-제공자 확장 가능한 안전한 자동 순환을 삭제 가능한 Class B(`B9-optin`) 경계로 제공하기 위함 | `af-desk-db-base`, `af-desk-server`, `design/model` |
+
 ### 2026-12-27 · #3254 서버 공장 자동 수정 루프와 항목 응답 정합
 
 §7.7과 §51.1을 갱신했다. (1) 서명된 리뷰 이력·체크포인트가 현재 PR·`head_sha`·실제 `git merge-base <base> <head>`와 맞으면 패스 증명 삭제·CI 실패 상태에서도 `changes_requested`/`human_review_required`를 판정하고, 낡은 거절이나 이력 검증 오류는 `lastError`에 남긴 채 패스 증명 경로로 떨어지지 않는다(서버 게이트 manifest와의 불일치 비교 제거). (2) `revise_requested`가 경로·메시지를 가리고 태그·줄바꿈을 중화한 리뷰 지적 사항(`<= 4,000`자)과 이전 PR을 `reviseFeedback`으로 저장해 다음 `StartRequest`에 싣고, `previousPrs`/`previousRuns`로 `maxOpenPrs`(종결·보류 항목의 열린 `previousPrs` 포함, 재수정 면제는 `reviseFeedback`+자신의 열린 이전 PR 조건) 및 `Building`·`Verifying`·`Ready`·`Queued` 누적 `itemBudgetUsd`를 계산한다(수동 `Retry`도 이전 run/PR을 기록하고 `reviseFeedback`을 비운다). (3) 일시 정지(`daily_budget`·`failures`·`regression`) 중에도 상한 도달·`human_review_required`는 즉시 `held(needs_human)`로 올리고, 잔여 횟수가 있는 `Ready` 항목은 `Rereview`로 내린다. (4) `admit`·`retry`·`dismiss`·`spec`·`spot-check`·`follow-ups`·구형 `update_factory_item_stage` 등 모든 항목 응답에 `fixAttempts`, `attempts`, `maxFixAttempts`, `work_type`/`workType`, `step`을 일관되게 노출하고 구형 저장 행의 `maxFixAttempts > 2`는 읽기 시 `2`로 클램프한다.

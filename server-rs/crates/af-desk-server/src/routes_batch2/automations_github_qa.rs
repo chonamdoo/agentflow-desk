@@ -6,7 +6,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex};
+use af_desk_db::projection::{ProjectionPrShaLookup, ProjectionReader};
+use af_desk_db::write::{QaArtifactInput, is_valid_qa_commit_sha, new_uuid, sha256_lower_hex};
 use af_desk_db::{
     AutomationRecord, AutomationRunRecord, CreateQaRequestOutcome, DbError, DeskDb,
     validate_usage_budget, validate_usage_percent, validate_usage_price,
@@ -1240,6 +1241,15 @@ fn automation_response(
         Ok(item)
     } else {
         map_target(&mut auto.target, |id| aliases.public_id(id));
+        if let Some(ev) = auto.trigger.get("event").and_then(Value::as_str) {
+            let canonical =
+                crate::automation_engine::canonical_automation_event_name(ev).to_string();
+            if canonical != ev
+                && let Some(obj) = auto.trigger.as_object_mut()
+            {
+                obj.insert("event".to_string(), json!(canonical));
+            }
+        }
         Ok(serde_json::to_value(auto)?)
     }
 }
@@ -3114,10 +3124,52 @@ async fn handle_github(
                 Ok(r) => r,
                 Err(resp) => return Some(*resp),
             };
-            let issues = match gh.sync_project_issues(&repo).await {
+            let mut issues = match gh.sync_project_issues(&repo).await {
                 Ok(list) => list,
                 Err(err) => return Some(fail_sync(ctx, &project_id, err).await),
             };
+            let pid_prev = project_id.clone();
+            let prev_comment_counts = run_db(ctx.db, move |db| {
+                db.github_synced_issue_comment_counts(&pid_prev)
+            })
+            .await
+            .unwrap_or_default();
+            if !prev_comment_counts.is_empty() {
+                let mut fetched = 0usize;
+                for issue in &mut issues {
+                    let Some(num) = issue.get("number").and_then(Value::as_i64) else {
+                        continue;
+                    };
+                    let new_count = issue.get("comments").and_then(Value::as_i64).unwrap_or(0);
+                    let Some(&prev_count) = prev_comment_counts.get(&num) else {
+                        continue;
+                    };
+                    if new_count > prev_count {
+                        if fetched >= 20 {
+                            if let Some(obj) = issue.as_object_mut() {
+                                obj.insert("commentsUnverified".into(), json!(true));
+                            }
+                            continue;
+                        }
+                        fetched += 1;
+                        match gh.view_issue_details(&repo, num as u64).await {
+                            Ok((detail, all_comments)) => {
+                                apply_issue_detail_comments(
+                                    issue,
+                                    prev_count,
+                                    &detail,
+                                    &all_comments,
+                                );
+                            }
+                            Err(_) => {
+                                if let Some(obj) = issue.as_object_mut() {
+                                    obj.insert("commentsUnverified".into(), json!(true));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut prs = match gh.sync_project_prs(&repo).await {
                 Ok(list) => list,
                 Err(err) => return Some(fail_sync(ctx, &project_id, err).await),
@@ -3381,6 +3433,401 @@ fn parse_qa_attempt_segment(
     })
 }
 
+const QA_COMMIT_SHA_GIT_TIMEOUT: Duration = Duration::from_secs(5);
+const QA_GIT_KILL_GRACE: Duration = Duration::from_millis(200);
+const MAX_QA_GIT_OUTPUT_BYTES: u64 = 64 * 1024;
+const QA_GIT_STERILE_ARGS: [&str; 6] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.excludesFile=/dev/null",
+];
+
+enum QaRequestCommitPlan {
+    Done(CreateQaRequestOutcome),
+    NeedsGitHead(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QaCommitShaError {
+    Unavailable(String),
+    Timeout,
+    SpawnFailed,
+}
+
+impl QaCommitShaError {
+    fn into_response(self, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+        match self {
+            Self::Unavailable(message) => json_error_opts(
+                StatusCode::CONFLICT,
+                "commit_sha_unavailable",
+                &message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Self::Timeout => json_error_opts(
+                StatusCode::GATEWAY_TIMEOUT,
+                "commit_sha_timeout",
+                "Timed out resolving git HEAD commit SHA for project",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            Self::SpawnFailed => json_error_opts(
+                StatusCode::BAD_GATEWAY,
+                "commit_sha_resolution_failed",
+                "Failed to execute git to resolve project HEAD",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+        }
+    }
+}
+
+fn prepare_qa_request_body(
+    body: &mut Value,
+) -> Result<(String, Option<String>, bool), (&'static str, String)> {
+    let Some(obj) = body.as_object_mut() else {
+        return Err(("invalid_request", "Expected JSON object body".to_string()));
+    };
+    let project_id = obj
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ("invalid_request", "projectId is required".to_string()))?
+        .to_string();
+    let af_run = match obj.get("afRun") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => {
+            return Err(("invalid_request", "afRun must be a string".to_string()));
+        }
+    };
+    if af_run
+        .as_deref()
+        .is_some_and(|run| run.starts_with(af_desk_db::qa_oncall_repro::ONCALL_REPRO_AF_RUN_PREFIX))
+    {
+        return Err((
+            "invalid_request",
+            "afRun must be an af run id, not an on-call repro key".to_string(),
+        ));
+    }
+    let needs_server_sha = match obj.get("commitSha") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) if s.trim().is_empty() => {
+            obj.remove("commitSha");
+            true
+        }
+        Some(Value::String(s)) if is_valid_qa_commit_sha(s.trim()) => false,
+        Some(_) => {
+            return Err((
+                "invalid_request",
+                "commitSha must be a 7-64 char non-zero hex git commit SHA".to_string(),
+            ));
+        }
+    };
+    Ok((project_id, af_run, needs_server_sha))
+}
+
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    stream: Option<R>,
+    limit: u64,
+) -> (Vec<u8>, bool) {
+    let Some(reader) = stream else {
+        return (Vec::new(), false);
+    };
+    let mut buf = Vec::new();
+    let mut limited = reader.take(limit.saturating_add(1));
+    let _ = limited.read_to_end(&mut buf).await;
+    if buf.len() as u64 > limit {
+        buf.truncate(limit as usize);
+        (buf, true)
+    } else {
+        (buf, false)
+    }
+}
+
+struct QaGitProcessGuard {
+    child: Option<tokio::process::Child>,
+    pgid: u32,
+    stdout_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+    stderr_task: Option<tokio::task::JoinHandle<(Vec<u8>, bool)>>,
+}
+
+impl QaGitProcessGuard {
+    fn disarm(&mut self) {
+        self.child = None;
+        self.stdout_task = None;
+        self.stderr_task = None;
+    }
+
+    async fn reap(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            af_desk_routes::process_group::reap_held_process_group(
+                child,
+                self.pgid,
+                QA_GIT_KILL_GRACE,
+            )
+            .await;
+            self.child = None;
+        }
+        if let Some(task) = self.stdout_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for QaGitProcessGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.stdout_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            #[cfg(unix)]
+            if af_desk_routes::process_group::is_safe_child_pgid(self.pgid) {
+                let _ = af_desk_routes::process_group::signal_process_group(self.pgid, "KILL");
+            }
+        }
+    }
+}
+
+async fn run_qa_git_command(
+    program: &std::ffi::OsStr,
+    workdir: &Path,
+    args: &[&str],
+    deadline: tokio::time::Instant,
+) -> Result<std::process::Output, QaCommitShaError> {
+    if deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .is_none_or(|d| d.is_zero())
+    {
+        return Err(QaCommitShaError::Timeout);
+    }
+    let mut cmd = crate::git_env::command_tokio_without_git_env(program);
+    af_desk_routes::isolated_git::configure_isolated_git_cmd(&mut cmd, workdir);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("LC_ALL", "C")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        .env_remove(crate::config::TOKEN_ENV_VAR)
+        .args(QA_GIT_STERILE_ARGS)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn().map_err(|err| {
+        eprintln!("qa commitSha git spawn failed: {err}");
+        QaCommitShaError::SpawnFailed
+    })?;
+    let pgid = child.id().unwrap_or(0);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task =
+        tokio::spawn(
+            async move { read_bounded_stream(stdout_pipe, MAX_QA_GIT_OUTPUT_BYTES).await },
+        );
+    let stderr_task =
+        tokio::spawn(
+            async move { read_bounded_stream(stderr_pipe, MAX_QA_GIT_OUTPUT_BYTES).await },
+        );
+    let mut guard = QaGitProcessGuard {
+        child: Some(child),
+        pgid,
+        stdout_task: Some(stdout_task),
+        stderr_task: Some(stderr_task),
+    };
+
+    let wait_and_read = async {
+        let Some(child_ref) = guard.child.as_mut() else {
+            return Err(std::io::Error::other("qa git child missing"));
+        };
+        let status = child_ref.wait().await?;
+        let (Some(stdout_handle), Some(stderr_handle)) =
+            (guard.stdout_task.as_mut(), guard.stderr_task.as_mut())
+        else {
+            return Err(std::io::Error::other("qa git pipe task missing"));
+        };
+        let (stdout_res, stderr_res) = tokio::join!(stdout_handle, stderr_handle);
+        guard.stdout_task = None;
+        guard.stderr_task = None;
+        Ok((
+            status,
+            stdout_res.unwrap_or((Vec::new(), false)),
+            stderr_res.unwrap_or((Vec::new(), false)),
+        ))
+    };
+
+    match tokio::time::timeout_at(deadline, wait_and_read).await {
+        Ok(Ok((status, (stdout, stdout_exceeded), (stderr, _)))) => {
+            guard.disarm();
+            if stdout_exceeded {
+                return Err(QaCommitShaError::Unavailable(
+                    "Failed to resolve git HEAD commit SHA for project".to_string(),
+                ));
+            }
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        Ok(Err(err)) => {
+            guard.reap().await;
+            eprintln!("qa commitSha git wait failed: {err}");
+            Err(QaCommitShaError::SpawnFailed)
+        }
+        Err(_) => {
+            guard.reap().await;
+            Err(QaCommitShaError::Timeout)
+        }
+    }
+}
+
+fn classify_qa_git_error(
+    context: &str,
+    status: std::process::ExitStatus,
+    stderr: &[u8],
+) -> QaCommitShaError {
+    let stderr_text = String::from_utf8_lossy(stderr);
+    let trimmed = stderr_text.trim();
+    if !trimmed.is_empty() {
+        eprintln!(
+            "qa commitSha git {context} failed (status {:?}): {trimmed}",
+            status.code()
+        );
+    }
+    let lower = stderr_text.to_ascii_lowercase();
+    let message = if lower.contains("not a git repository") {
+        "Project path is not a git repository; cannot resolve commitSha"
+    } else if lower.contains("needed a single revision")
+        || lower.contains("unknown revision")
+        || lower.contains("ambiguous argument")
+    {
+        "Project git repository has no commits; cannot resolve commitSha"
+    } else {
+        "Failed to resolve git HEAD commit SHA for project"
+    };
+    QaCommitShaError::Unavailable(message.to_string())
+}
+
+async fn resolve_qa_git_head_sha(repo_path: &str) -> Result<String, QaCommitShaError> {
+    resolve_qa_git_head_sha_with_timeout(repo_path, QA_COMMIT_SHA_GIT_TIMEOUT).await
+}
+
+async fn resolve_qa_git_head_sha_with_timeout(
+    repo_path: &str,
+    timeout: Duration,
+) -> Result<String, QaCommitShaError> {
+    resolve_qa_git_head_sha_with_program(std::ffi::OsStr::new("git"), repo_path, timeout).await
+}
+
+async fn resolve_qa_git_head_sha_with_program(
+    program: &std::ffi::OsStr,
+    repo_path: &str,
+    timeout: Duration,
+) -> Result<String, QaCommitShaError> {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(QaCommitShaError::Unavailable(
+            "Project path is empty or invalid; cannot resolve commitSha".to_string(),
+        ));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(QaCommitShaError::Unavailable(
+            "Project path must be an absolute server directory; cannot resolve commitSha"
+                .to_string(),
+        ));
+    }
+    let canonical = tokio::fs::canonicalize(path).await.map_err(|_| {
+        QaCommitShaError::Unavailable(
+            "Project directory does not exist on server; cannot resolve commitSha".to_string(),
+        )
+    })?;
+    let meta = tokio::fs::metadata(&canonical).await.map_err(|_| {
+        QaCommitShaError::Unavailable(
+            "Project directory does not exist on server; cannot resolve commitSha".to_string(),
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err(QaCommitShaError::Unavailable(
+            "Project path is not a directory on server; cannot resolve commitSha".to_string(),
+        ));
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let toplevel_out = run_qa_git_command(
+        program,
+        &canonical,
+        &["rev-parse", "--show-toplevel"],
+        deadline,
+    )
+    .await?;
+    if !toplevel_out.status.success() {
+        return Err(classify_qa_git_error(
+            "rev-parse --show-toplevel",
+            toplevel_out.status,
+            &toplevel_out.stderr,
+        ));
+    }
+    let toplevel_raw = String::from_utf8_lossy(&toplevel_out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    let canon_toplevel = tokio::fs::canonicalize(Path::new(&toplevel_raw))
+        .await
+        .map_err(|_| {
+            QaCommitShaError::Unavailable(
+                "Project path is not a git repository root; cannot resolve commitSha".to_string(),
+            )
+        })?;
+    if canon_toplevel != canonical {
+        return Err(QaCommitShaError::Unavailable(
+            "Project path is not a git repository root; cannot resolve commitSha".to_string(),
+        ));
+    }
+    let output = run_qa_git_command(
+        program,
+        &canonical,
+        &["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"],
+        deadline,
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(classify_qa_git_error(
+            "rev-parse HEAD",
+            output.status,
+            &output.stderr,
+        ));
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !is_valid_qa_commit_sha(&sha) {
+        return Err(QaCommitShaError::Unavailable(
+            "Resolved git HEAD is not a valid non-zero commit SHA".to_string(),
+        ));
+    }
+    Ok(sha.to_ascii_lowercase())
+}
+
 async fn handle_qa(
     method: &Method,
     path: &str,
@@ -3453,25 +3900,121 @@ async fn handle_qa(
                 })
             }
             Method::POST => {
-                let body = match parse_json_body(ctx.body, ctx) {
+                let mut body = match parse_json_body(ctx.body, ctx) {
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                let (project_id, af_run, needs_server_sha) =
+                    match prepare_qa_request_body(&mut body) {
+                        Ok(parsed) => parsed,
+                        Err((code, message)) => {
+                            return Some(json_error_opts(
+                                StatusCode::BAD_REQUEST,
+                                code,
+                                &message,
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                    };
                 let data_dir = ctx.data_dir.to_path_buf();
-                let res = run_db(ctx.db, move |db| {
-                    let project_visible = scope.project_filter(db)?;
-                    if body["projectId"]
-                        .as_str()
-                        .is_some_and(|project_id| !project_visible(project_id.trim()))
-                    {
+                let scope_first = scope.clone();
+                let project_id_first = project_id.clone();
+                let af_run_first = af_run.clone();
+                let body_first = body.clone();
+                let data_dir_first = data_dir.clone();
+                let plan = run_db(ctx.db, move |db| {
+                    let project_visible = scope_first.project_filter(db)?;
+                    if !project_visible(project_id_first.trim()) {
                         return Err(DbError::Forbidden {
                             code: "forbidden",
                             message: "Project access denied for QA request".to_string(),
                         });
                     }
-                    db.create_or_group_qa_request_with_projection(&body, &data_dir)
+                    if !needs_server_sha {
+                        return Ok(QaRequestCommitPlan::Done(
+                            db.create_or_group_qa_request_with_projection(
+                                &body_first,
+                                &data_dir_first,
+                            )?,
+                        ));
+                    }
+                    let project = match db.get_project(&project_id_first) {
+                        Ok(proj) => Some(proj),
+                        Err(DbError::NotFound { .. }) => None,
+                        Err(err) => return Err(err),
+                    };
+                    let project_path = project.as_ref().map(|proj| proj.path.as_str());
+                    match ProjectionReader::for_data_dir(&data_dir_first).lookup_pr_commit_sha(
+                        &project_id_first,
+                        project_path,
+                        af_run_first.as_deref(),
+                    )? {
+                        ProjectionPrShaLookup::Found(proj_sha) => {
+                            let mut resolved = body_first;
+                            if let Some(obj) = resolved.as_object_mut() {
+                                obj.insert("commitSha".to_string(), Value::String(proj_sha));
+                            }
+                            Ok(QaRequestCommitPlan::Done(
+                                db.create_or_group_qa_request(&resolved)?,
+                            ))
+                        }
+                        ProjectionPrShaLookup::NoPrForRun => {
+                            let run_label = af_run_first.as_deref().unwrap_or("");
+                            Err(DbError::Conflict {
+                                code: "pr_required",
+                                message: format!(
+                                    "No pull request commit SHA found in af projection for run '{run_label}'"
+                                ),
+                            })
+                        }
+                        ProjectionPrShaLookup::ProjectionUnavailable => {
+                            let Some(proj) = project else {
+                                return Err(DbError::NotFound {
+                                    code: "project_not_found",
+                                    message: format!(
+                                        "Project not found; cannot resolve commitSha for '{project_id_first}'"
+                                    ),
+                                });
+                            };
+                            if proj.archived_at.is_some() {
+                                return Err(DbError::Conflict {
+                                    code: "project_archived",
+                                    message: "Project is archived; cannot resolve commitSha"
+                                        .to_string(),
+                                });
+                            }
+                            Ok(QaRequestCommitPlan::NeedsGitHead(proj.path))
+                        }
+                    }
                 })
                 .await;
+                let res = match plan {
+                    Ok(QaRequestCommitPlan::Done(outcome)) => Ok(outcome),
+                    Ok(QaRequestCommitPlan::NeedsGitHead(project_path)) => {
+                        let resolved_sha = match resolve_qa_git_head_sha(&project_path).await {
+                            Ok(sha) => sha,
+                            Err(err) => return Some(err.into_response(ctx)),
+                        };
+                        run_db(ctx.db, move |db| {
+                            let project_visible = scope.project_filter(db)?;
+                            if !project_visible(project_id.trim()) {
+                                return Err(DbError::Forbidden {
+                                    code: "forbidden",
+                                    message: "Project access denied for QA request".to_string(),
+                                });
+                            }
+                            db.create_or_group_qa_request_with_projection_after_git(
+                                &body,
+                                &data_dir,
+                                &project_path,
+                                &resolved_sha,
+                            )
+                        })
+                        .await
+                    }
+                    Err(err) => Err(err),
+                };
                 Some(match res {
                     Ok(CreateQaRequestOutcome::Created(req)) => {
                         json_response_opts(StatusCode::CREATED, &req, ctx.csp_host, ctx.skip_csp)
@@ -4732,6 +5275,64 @@ fn read_remote_image(
     Ok((content_type, response.body))
 }
 
+pub fn apply_issue_detail_comments(
+    issue: &mut Value,
+    prev_count: i64,
+    detail: &Value,
+    all_comments: &[Value],
+) {
+    let detail_count = detail
+        .get("comments")
+        .and_then(Value::as_i64)
+        .unwrap_or(all_comments.len() as i64)
+        .max(0);
+    if let Some(obj) = issue.as_object_mut() {
+        obj.insert("comments".into(), json!(detail_count));
+    }
+    if detail_count <= prev_count {
+        return;
+    }
+    let Some((non_self, all_self)) =
+        slice_new_issue_comments(detail_count, prev_count, all_comments)
+    else {
+        if let Some(obj) = issue.as_object_mut() {
+            obj.insert("commentsUnverified".into(), json!(true));
+            obj.insert("commentsCapExceeded".into(), json!(true));
+        }
+        return;
+    };
+    if let Some(obj) = issue.as_object_mut() {
+        obj.insert("newComments".into(), Value::Array(non_self));
+        if all_self {
+            obj.insert("allCommentsSelf".into(), json!(true));
+        }
+    }
+}
+
+pub fn slice_new_issue_comments(
+    new_count: i64,
+    prev_count: i64,
+    all_comments: &[Value],
+) -> Option<(Vec<Value>, bool)> {
+    let delta = usize::try_from(new_count.checked_sub(prev_count)?).ok()?;
+    if delta == 0 || delta > all_comments.len() {
+        return None;
+    }
+    let fresh_slice = &all_comments[all_comments.len() - delta..];
+    let all_self = fresh_slice
+        .iter()
+        .all(|c| c.get("fromSelf").and_then(Value::as_bool) == Some(true));
+    let mut non_self: Vec<Value> = fresh_slice
+        .iter()
+        .filter(|c| c.get("fromSelf").and_then(Value::as_bool) != Some(true))
+        .cloned()
+        .collect();
+    if non_self.len() > 10 {
+        non_self = non_self[non_self.len() - 10..].to_vec();
+    }
+    Some((non_self, all_self))
+}
+
 #[cfg(test)]
 mod remote_image_tests {
     use super::{
@@ -4873,5 +5474,112 @@ mod merge_head_sha_tests {
             parse_merge_head_sha(&json!({ "sha": "", "headSha": "deadbeef" })),
             Ok(s) if s == "deadbeef"
         ));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod qa_git_head_resolution_tests {
+    use super::{QaCommitShaError, resolve_qa_git_head_sha_with_program};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn resolve_qa_git_head_sha_times_out_and_reaps_descendant_process_group() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("af-qa-git-timeout-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let pid_file = dir.join("grandchild.pid");
+        let script = dir.join("slow-git.sh");
+        let body = format!(
+            "#!/bin/sh\nsleep 10 &\necho $! > '{}'\nwait\n",
+            pid_file.display()
+        );
+        fs::write(&script, body).expect("write script");
+        let mut perms = fs::metadata(&script).expect("stat script").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod script");
+
+        let res = resolve_qa_git_head_sha_with_program(
+            script.as_os_str(),
+            dir.to_str().expect("utf8"),
+            Duration::from_millis(300),
+        )
+        .await;
+        assert_eq!(res, Err(QaCommitShaError::Timeout));
+
+        let read_deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        let pid = loop {
+            if let Ok(raw) = fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<u32>()
+                && parsed > 1
+            {
+                break parsed;
+            }
+            assert!(
+                tokio::time::Instant::now() < read_deadline,
+                "grandchild pid file was not written before timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        let dead_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while crate::lock::is_pid_alive(pid) {
+            assert!(
+                tokio::time::Instant::now() < dead_deadline,
+                "descendant pid {pid} remained alive after timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_qa_git_head_sha_times_out_when_descendant_holds_stdout_pipe_open() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("af-qa-git-pipe-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let pid_file = dir.join("pipe-holder.pid");
+        let script = dir.join("pipe-holder.sh");
+        let body = format!(
+            "#!/bin/sh\nsleep 10 &\necho $! > '{}'\nexit 0\n",
+            pid_file.display()
+        );
+        fs::write(&script, body).expect("write script");
+        let mut perms = fs::metadata(&script).expect("stat script").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod script");
+
+        let started = tokio::time::Instant::now();
+        let res = resolve_qa_git_head_sha_with_program(
+            script.as_os_str(),
+            dir.to_str().expect("utf8"),
+            Duration::from_millis(300),
+        )
+        .await;
+        assert_eq!(res, Err(QaCommitShaError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let raw = fs::read_to_string(&pid_file).expect("pipe holder pid file must exist");
+        let pid = raw.trim().parse::<u32>().expect("valid pipe holder pid");
+        let dead_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while crate::lock::is_pid_alive(pid) {
+            assert!(
+                tokio::time::Instant::now() < dead_deadline,
+                "pipe holder pid {pid} remained alive after timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
