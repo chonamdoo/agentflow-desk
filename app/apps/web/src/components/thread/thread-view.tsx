@@ -10,9 +10,9 @@ import { SessionComposer } from "@/components/composer/composer";
 import { NaraRun } from "@/components/nara";
 import type { HomeProjectInterceptDecision } from "@/components/orchestration/home-project-request-controller";
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
+import { WorktreeConflictNotice } from "@/components/thread/worktree-conflict-notice";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { WorktreeConflictNotice } from "@/components/work-assist/worktree-conflict-notice";
 import { useClient } from "@/lib/api";
 import {
   createClientMessageId,

@@ -1,4 +1,4 @@
-import type { RiskBriefing } from "@/lib/api/work-assist-api";
+import type { RiskBriefing } from "@/lib/api/risk-briefing-api";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
@@ -16,6 +16,8 @@ const PATH_REASON: Record<string, MessageKey> = {
   auth_security_path: "workAssist.risk.path.auth_security_path",
   ci_or_config_path: "workAssist.risk.path.ci_or_config_path",
   policy_path: "workAssist.risk.path.policy_path",
+  legal_notice_path: "workAssist.risk.path.legal_notice_path",
+  human_required_path: "workAssist.risk.path.human_required_path",
 };
 
 const CHECK_STATUS: Record<string, MessageKey> = {
@@ -31,6 +33,9 @@ const CHECK_REASON: Record<string, MessageKey> = {
   newer_turn: "workAssist.risk.reason.newer_turn",
   check_in_progress: "workAssist.risk.reason.check_in_progress",
   check_state_unavailable: "workAssist.risk.reason.check_state_unavailable",
+  superseded_by_retry: "workAssist.risk.reason.superseded_by_retry",
+  limit_reached: "workAssist.risk.reason.limit_reached",
+  stopped: "workAssist.risk.reason.stopped",
 };
 
 export function hasRiskBriefingContent(briefing: RiskBriefing): boolean {
@@ -89,7 +94,12 @@ export function RiskBriefingCard({ briefing }: { briefing: RiskBriefing }) {
           <ul>
             {unverified.map((check) => {
               const status = CHECK_STATUS[check.status];
-              const reason = check.reason ? CHECK_REASON[check.reason] : undefined;
+              const known = check.reason ? CHECK_REASON[check.reason] : undefined;
+              const reason = known
+                ? t(known)
+                : check.reason && check.reason !== check.status
+                  ? t("workAssist.risk.reason.other", { code: check.reason })
+                  : null;
               return (
                 <li key={JSON.stringify(check)}>
                   <span className={cn(check.status === "failed" && "text-[var(--failed)]")}>
@@ -101,7 +111,7 @@ export function RiskBriefingCard({ briefing }: { briefing: RiskBriefing }) {
                       <span className="break-all font-mono">{check.command}</span>
                     </>
                   ) : null}
-                  {reason ? ` · ${t(reason)}` : null}
+                  {reason ? ` · ${reason}` : null}
                 </li>
               );
             })}

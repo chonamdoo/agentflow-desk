@@ -118,11 +118,14 @@ import type {
 import type { IncidentsApi } from "./incidents-api";
 import type { MobileAccessApi } from "./mobile-access-api";
 import type { AuthApi, NetworkApi } from "./network-api";
+import type { PrFeedbackFixApi } from "./pr-feedback-fix-api";
 import type { ProviderAccountsApi } from "./provider-accounts-api";
 import type { QaApi } from "./qa-api";
 import type { QueueApi } from "./queue-api";
+import type { RiskBriefing } from "./risk-briefing-api";
 import type { SelfImprovementApi } from "./self-improvement-api";
 import type { StudiosApi } from "./studios-api";
+import type { TurnTimingApi } from "./turn-timing-api";
 import type {
   AfCompositionsApi,
   MentionCandidate,
@@ -131,7 +134,7 @@ import type {
   TerminalChannel,
 } from "./types";
 import type { UpdatesApi } from "./updates-api";
-import type { RiskBriefing, WorkAssistApi } from "./work-assist-api";
+import type { WorktreeConflictsApi } from "./worktree-conflicts-api";
 
 export type { AfCompositionsApi, SaveAfCompositionBody };
 
@@ -449,7 +452,9 @@ export interface CodeDenClient extends AfCompositionsApi {
   readonly decisionMetrics: DecisionMetricsApi;
   readonly diagnostics: DiagnosticsApi;
   readonly mobileAccess: MobileAccessApi;
-  readonly workAssist: WorkAssistApi;
+  readonly prFeedbackFix: PrFeedbackFixApi;
+  readonly turnTiming: TurnTimingApi;
+  readonly worktreeConflicts: WorktreeConflictsApi;
   readonly botBackups: BotBackupsApi;
   readonly selfImprovement: SelfImprovementApi;
 

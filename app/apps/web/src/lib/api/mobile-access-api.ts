@@ -5,8 +5,10 @@ const MobileAccessSchema = z.object({
   mobile: z.object({ allowAccountManagement: z.boolean().default(false) }).prefault({}),
 });
 
+export const mobileAccountManagementKey = ["mobile-access", "account-management"] as const;
+
 export interface MobileAccessApi {
-  getAccountManagement(): Promise<boolean>;
+  getAccountManagement(signal?: AbortSignal): Promise<boolean>;
   setAccountManagement(enabled: boolean): Promise<boolean>;
 }
 
@@ -15,7 +17,8 @@ const readAccountManagement = (value: unknown): boolean =>
 
 export function httpMobileAccessApi(http: Fetcher): MobileAccessApi {
   return {
-    getAccountManagement: () => http.get("/settings", readAccountManagement),
+    getAccountManagement: (signal) =>
+      http.get("/settings", readAccountManagement, signal ? { signal } : undefined),
     setAccountManagement: (enabled) =>
       http.call(
         "PATCH",

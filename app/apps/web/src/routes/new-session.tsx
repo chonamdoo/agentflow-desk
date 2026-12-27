@@ -18,7 +18,7 @@ import { useStartDraft } from "@/components/project/use-start-draft";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { NextChatMemories, QuoteDraftBanner } from "@/components/recall/recall-panels";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
-import { WorktreeConflictNotice } from "@/components/work-assist/worktree-conflict-notice";
+import { WorktreeConflictNotice } from "@/components/thread/worktree-conflict-notice";
 import { useClient } from "@/lib/api";
 import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";

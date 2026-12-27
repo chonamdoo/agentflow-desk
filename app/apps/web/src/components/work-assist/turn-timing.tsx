@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useClient } from "@/lib/api";
-import type { TurnTiming } from "@/lib/api/work-assist-api";
+import type { TurnTiming } from "@/lib/api/turn-timing-api";
 import { useI18n } from "@/lib/i18n";
 
 const RETRY_MS = 3000;
@@ -10,16 +10,13 @@ export function useTurnTiming(sessionId: string, turnId: string): TurnTiming | n
   const client = useClient();
   const { data } = useQuery({
     queryKey: ["turn-timing", sessionId, turnId],
-    queryFn: () => client.workAssist.getTurnTiming(sessionId),
+    queryFn: ({ signal }) => client.turnTiming.get(sessionId, signal),
     staleTime: Number.POSITIVE_INFINITY,
     retry: false,
-    refetchInterval: ({ state }) => {
-      const settled =
-        state.data?.turnId === turnId && state.data.startedAtSource === "agent.turn.started";
-      return settled || state.dataUpdateCount + state.errorUpdateCount >= MAX_READS
-        ? false
-        : RETRY_MS;
-    },
+    refetchInterval: ({ state }) =>
+      state.data?.startedAtSource === "turn.started_at" && state.dataUpdateCount < MAX_READS
+        ? RETRY_MS
+        : false,
   });
   return data?.turnId === turnId ? data : null;
 }

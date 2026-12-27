@@ -2,13 +2,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { Switch } from "@/components/ui/switch";
 import { ApiRequestError, useClient } from "@/lib/api";
+import { mobileAccountManagementKey as queryKey } from "@/lib/api/mobile-access-api";
 import { useI18n } from "@/lib/i18n";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { VIEW_ONLY_CHANGE_REASON } from "@/lib/view-only";
 import { useConnectionStore } from "@/stores/connection";
 import { SettingRow } from "./settings-ui";
-
-const queryKey = ["mobile-access", "account-management"] as const;
 
 export function MobileAccountManagementRow() {
   const client = useClient();
@@ -18,13 +17,20 @@ export function MobileAccountManagementRow() {
   const disconnected = useClientDisconnected();
   const setting = useQuery({
     queryKey,
-    queryFn: () => client.mobileAccess.getAccountManagement(),
+    queryFn: ({ signal }) => client.mobileAccess.getAccountManagement(signal),
   });
   const save = useMutation({
     mutationFn: (enabled: boolean) => client.mobileAccess.setAccountManagement(enabled),
-    onSuccess: (enabled) => queryClient.setQueryData(queryKey, enabled),
-    onError: (error) =>
-      toast.error(t("settings.mobileAccounts.saveFailed"), { description: error.message }),
+    onMutate: () => queryClient.cancelQueries({ queryKey }),
+    onSuccess: async (enabled) => {
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData(queryKey, enabled);
+      void queryClient.invalidateQueries({ queryKey });
+    },
+    onError: (error) => {
+      toast.error(t("settings.mobileAccounts.saveFailed"), { description: error.message });
+      void queryClient.invalidateQueries({ queryKey });
+    },
   });
   const ownerOnly = save.error instanceof ApiRequestError && save.error.code === "owner_required";
   const label = t("settings.mobileAccounts.label");

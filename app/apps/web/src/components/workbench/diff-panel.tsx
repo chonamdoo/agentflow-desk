@@ -39,7 +39,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import {
   hasRiskBriefingContent,
   RiskBriefingCard,
-} from "@/components/work-assist/risk-briefing-card";
+} from "@/components/workbench/risk-briefing-card";
 import { ApiRequestError, useClient } from "@/lib/api";
 import {
   decisionKeys,
