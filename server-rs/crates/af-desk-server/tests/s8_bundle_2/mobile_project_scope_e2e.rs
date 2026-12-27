@@ -1993,8 +1993,8 @@ async fn project_scoped_mobile_ws_drops_foreign_events_and_frames_across_aliases
             "{name} missing alpha inbox frame: {live}"
         );
         assert!(
-            live.contains("FREE_DB_INBOX"),
-            "{name} missing projectless inbox item: {live}"
+            !live.contains("FREE_DB_INBOX"),
+            "{name} leaked projectless inbox item: {live}"
         );
         assert!(
             !live.contains("qa-ev-bravo-secret"),
@@ -5590,7 +5590,37 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
             json!({"connectorId": "connector-shared", "kind": "telegram"}),
             true,
         ),
-        ("inbox.updated", None, json!({"id": "inbox-free"}), true),
+        ("inbox.updated", None, json!({"id": "inbox-free"}), false),
+        (
+            "inbox.updated",
+            None,
+            json!({"item": {"projectId": "proj-alpha", "sessionId": bravo}}),
+            false,
+        ),
+        (
+            "inbox.updated",
+            Some(bravo),
+            json!({"projectId": "pub-alpha"}),
+            false,
+        ),
+        (
+            "inbox.updated",
+            Some(alpha),
+            json!({"item": {"projectId": "proj-alpha", "sessionId": bravo}}),
+            false,
+        ),
+        (
+            "inbox.updated",
+            Some(bravo),
+            json!({"item": {"projectId": "proj-alpha", "sessionId": alpha}}),
+            false,
+        ),
+        (
+            "inbox.updated",
+            Some(alpha),
+            json!({"sessionId": bravo}),
+            false,
+        ),
         (
             "session.updated",
             Some(free),
@@ -6143,9 +6173,6 @@ async fn scoped_phone_uses_projectless_resources_and_loses_only_their_foreign_it
         ("/api/sessions".to_string(), free.as_str()),
         (format!("/api/sessions/{free}"), free.as_str()),
         ("/api/snapshot".to_string(), free.as_str()),
-        ("/api/snapshot".to_string(), "\"inbox-free\""),
-        ("/api/inbox".to_string(), "\"inbox-free\""),
-        ("/api/inbox/inbox-free".to_string(), "\"inbox-free\""),
     ];
     let read_tokens: Vec<&str> = restricted_phones()
         .into_iter()
@@ -6175,6 +6202,7 @@ async fn scoped_phone_uses_projectless_resources_and_loses_only_their_foreign_it
                     "/api/inbox/inbox-loose-bravosecret",
                     "/api/inbox/missing-2616",
                 ),
+                ("/api/inbox/inbox-free", "/api/inbox/missing-2616"),
             ] {
                 let (status, _, raw) = fx.get(token, hidden).await;
                 let (missing_status, _, missing_raw) = fx.get(token, missing).await;
@@ -6185,9 +6213,18 @@ async fn scoped_phone_uses_projectless_resources_and_loses_only_their_foreign_it
                     token_problems.push(format!("{token} {hidden}: {status} {raw:.300}"));
                 }
             }
+            let (_, snap_raw_val, snap_raw) = fx.get(token, "/api/snapshot").await;
+            let (_, inbox_val, inbox_raw) = fx.get(token, "/api/inbox").await;
+            if snap_raw.contains("\"inbox-free\"") == restricted
+                || inbox_raw.contains("\"inbox-free\"") == restricted
+            {
+                token_problems.push(format!(
+                    "{token} inbox-free visibility mismatch: {snap_raw_val} {inbox_val}"
+                ));
+            }
             let (_, counts, raw) = fx.get(token, "/api/inbox/counts").await;
             let (_, activity, _) = fx.get(token, "/api/activity").await;
-            let expected = if restricted { 2 } else { 4 };
+            let expected = if restricted { 1 } else { 4 };
             if counts["open"] != expected || activity["inbox"] != expected {
                 token_problems.push(format!("{token} inbox counts: {raw} {activity}"));
             }
@@ -6831,7 +6868,27 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
         async move { send_json(port, token, "POST", &path, Some(&body)).await }
     };
     let foreign = "inbox-bravosecret";
-    let foreign_before = (inbox_row(&db, foreign), inbox_events(&db, foreign));
+    let empty_project = "inbox-empty";
+    let null_alpha_session = "inbox-null-alpha-sess";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, project_id, created_at, updated_at) \
+             VALUES (?1, 'info', 'open', 'normal', 'needs_you', 'empty', '', ?2, ?2)",
+            [empty_project, SEED_NOW],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, project_id, session_id, created_at, updated_at) \
+             VALUES (?1, 'info', 'open', 'normal', 'needs_you', 'null-alpha', NULL, ?2, ?3, ?3)",
+            [null_alpha_session, fx.alpha_session.as_str(), SEED_NOW],
+        )?;
+        Ok(())
+    })
+    .expect("seed projectless inbox rows");
+    let hidden_ids = [foreign, "inbox-free", empty_project, null_alpha_session];
+    let hidden_before: Vec<_> = hidden_ids
+        .iter()
+        .map(|id| (id, inbox_row(&db, id), inbox_events(&db, id)))
+        .collect();
     let mut problems = Vec::new();
     for (token, scope, projects) in restricted_phones() {
         if scope == "mobile:readonly" {
@@ -6848,43 +6905,60 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
             assert_eq!(inbox_row(&db, "inbox-alpha"), before);
             continue;
         }
-        for (action, body) in [
-            ("resolve", json!({})),
-            ("resolve", json!({"status": "dismissed", "note": "x"})),
-            ("retry", json!({})),
-        ] {
-            let context = format!("{projects:?} {action} {body}");
-            let (status, _, raw) = post(
-                token,
-                format!("/api/inbox/{foreign}/{action}"),
-                body.clone(),
-            )
-            .await;
-            let (missing_status, missing, missing_raw) = post(
-                token,
-                format!("/api/inbox/missing-2616/{action}"),
-                body.clone(),
-            )
-            .await;
+        for hidden in hidden_ids {
+            let (status, _, raw) = fx.get(token, &format!("/api/inbox/{hidden}")).await;
+            let (missing_status, missing, missing_raw) =
+                fx.get(token, "/api/inbox/missing-2616").await;
             assert_eq!(
                 missing_status,
                 StatusCode::NOT_FOUND,
-                "{context}: {missing_raw}"
+                "{projects:?} GET {hidden}: {missing_raw}"
             );
             assert_eq!(
                 missing["error"]["code"], "inbox_item_not_found",
-                "{context}"
+                "{projects:?} GET {hidden}: {missing_raw}"
             );
             if status != missing_status
-                || raw.replace(foreign, "") != missing_raw.replace("missing-2616", "")
+                || raw.replace(hidden, "") != missing_raw.replace("missing-2616", "")
             {
                 problems.push(format!(
-                    "{context}: {status} {raw} != {missing_status} {missing_raw}"
+                    "{projects:?} GET {hidden}: {status} {raw} != {missing_status} {missing_raw}"
                 ));
+            }
+            for (action, body) in [
+                ("resolve", json!({})),
+                ("resolve", json!({"status": "dismissed", "note": "x"})),
+                ("retry", json!({})),
+            ] {
+                let context = format!("{projects:?} {hidden} {action} {body}");
+                let (status, _, raw) =
+                    post(token, format!("/api/inbox/{hidden}/{action}"), body.clone()).await;
+                let (missing_status, missing, missing_raw) = post(
+                    token,
+                    format!("/api/inbox/missing-2616/{action}"),
+                    body.clone(),
+                )
+                .await;
+                assert_eq!(
+                    missing_status,
+                    StatusCode::NOT_FOUND,
+                    "{context}: {missing_raw}"
+                );
+                assert_eq!(
+                    missing["error"]["code"], "inbox_item_not_found",
+                    "{context}"
+                );
+                if status != missing_status
+                    || raw.replace(hidden, "") != missing_raw.replace("missing-2616", "")
+                {
+                    problems.push(format!(
+                        "{context}: {status} {raw} != {missing_status} {missing_raw}"
+                    ));
+                }
             }
         }
         let mut invalid = Vec::new();
-        for id in [foreign, "missing-2616", "inbox-alpha"] {
+        for id in [foreign, "inbox-free", "missing-2616", "inbox-alpha"] {
             let (status, _, raw) = post(
                 token,
                 format!("/api/inbox/{id}/resolve"),
@@ -6900,22 +6974,32 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
         );
         for (action, target) in [("dismiss", "dismissed"), ("restore", "open")] {
             let path = format!("/api/inbox/{action}");
-            for body in [json!({"id": foreign}), json!({"ids": [foreign]})] {
-                let (status, _, raw) = post(token, path.clone(), body.clone()).await;
-                let (missing_status, _, missing_raw) =
-                    post(token, path.clone(), json!({"ids": ["missing-2616"]})).await;
-                assert_eq!(missing_status, StatusCode::OK, "{missing_raw}");
-                if (status, &raw) != (missing_status, &missing_raw) {
-                    problems.push(format!(
-                        "{projects:?} {action} {body}: {raw} != {missing_raw}"
-                    ));
+            for hidden in hidden_ids {
+                for body in [json!({"id": hidden}), json!({"ids": [hidden]})] {
+                    let (status, _, raw) = post(token, path.clone(), body.clone()).await;
+                    let (missing_status, _, missing_raw) =
+                        post(token, path.clone(), json!({"ids": ["missing-2616"]})).await;
+                    assert_eq!(missing_status, StatusCode::OK, "{missing_raw}");
+                    if (status, &raw) != (missing_status, &missing_raw) {
+                        problems.push(format!(
+                            "{projects:?} {action} {body}: {raw} != {missing_raw}"
+                        ));
+                    }
                 }
             }
             let seen = inbox_events(&db, "inbox-alpha");
-            let mixed = json!({"id": "inbox-alpha", "ids": [foreign, "missing-2616"]});
+            let mixed = json!({
+                "id": "inbox-alpha",
+                "ids": [foreign, "inbox-free", empty_project, null_alpha_session, "missing-2616"]
+            });
             let (status, reply, raw) = post(token, path.clone(), mixed).await;
             assert_eq!(status, StatusCode::OK, "{projects:?} {action}: {raw}");
-            if reply["updated"] != 1 || raw.contains("bravosecret") {
+            if reply["updated"] != 1
+                || raw.contains("bravosecret")
+                || raw.contains("inbox-free")
+                || raw.contains(empty_project)
+                || raw.contains(null_alpha_session)
+            {
                 problems.push(format!("{projects:?} mixed {action}: {raw}"));
             }
             assert_eq!(inbox_row(&db, "inbox-alpha")["status"], target, "{action}");
@@ -6938,25 +7022,6 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
         assert_eq!(status, StatusCode::OK, "{projects:?}: {raw}");
         assert_eq!(item["status"], "open", "{raw}");
         assert_eq!(inbox_row(&db, "inbox-alpha")["attempts"], attempts + 1);
-
-        let (status, _, raw) = fx.get(token, "/api/inbox/inbox-free").await;
-        assert_eq!(status, StatusCode::OK, "{projects:?}: {raw}");
-        let (status, reply, raw) = post(
-            token,
-            "/api/inbox/dismiss".to_string(),
-            json!({"ids": ["inbox-free"]}),
-        )
-        .await;
-        assert_eq!(
-            (status, &reply["updated"]),
-            (StatusCode::OK, &json!(1)),
-            "{raw}"
-        );
-        for action in ["resolve", "retry"] {
-            let (status, _, raw) =
-                post(token, format!("/api/inbox/inbox-free/{action}"), json!({})).await;
-            assert_eq!(status, StatusCode::OK, "{projects:?} {action}: {raw}");
-        }
 
         for action in ["resolve", "retry"] {
             let mut replies = Vec::new();
@@ -6988,43 +7053,47 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
             );
         }
     }
-    if (inbox_row(&db, foreign), inbox_events(&db, foreign)) != foreign_before {
+    let hidden_after: Vec<_> = hidden_ids
+        .iter()
+        .map(|id| (id, inbox_row(&db, id), inbox_events(&db, id)))
+        .collect();
+    if hidden_after != hidden_before {
         problems.push(format!(
-            "a restricted phone changed {foreign}: {} with {} events",
-            inbox_row(&db, foreign),
-            inbox_events(&db, foreign)
+            "a restricted phone changed hidden inbox rows: {hidden_after:?} != {hidden_before:?}"
         ));
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 
     for token in [UNRESTRICTED_PHONE, TEST_TOKEN] {
-        for (path, body, status_after) in [
-            (
-                "/api/inbox/dismiss".to_string(),
-                json!({"ids": [foreign]}),
-                "dismissed",
-            ),
-            (
-                "/api/inbox/restore".to_string(),
-                json!({"ids": [foreign]}),
-                "open",
-            ),
-            (
-                format!("/api/inbox/{foreign}/resolve"),
-                json!({}),
-                "resolved",
-            ),
-            (format!("/api/inbox/{foreign}/retry"), json!({}), "open"),
-        ] {
-            let seen = inbox_events(&db, foreign);
-            let (status, _, raw) = post(token, path.clone(), body).await;
-            assert_eq!(status, StatusCode::OK, "{token} {path}: {raw}");
-            assert_eq!(
-                inbox_row(&db, foreign)["status"],
-                status_after,
-                "{token} {path}"
-            );
-            assert!(inbox_events(&db, foreign) > seen, "{token} {path}");
+        let (miss_status, miss_body, miss_raw) = fx.get(token, "/api/inbox/missing-2616").await;
+        assert_eq!(miss_status, StatusCode::NOT_FOUND, "{token}: {miss_raw}");
+        assert_eq!(
+            miss_body["error"]["code"], "inbox_not_found",
+            "{token}: {miss_raw}"
+        );
+        for id in [foreign, "inbox-free", empty_project, null_alpha_session] {
+            let (status, _, raw) = fx.get(token, &format!("/api/inbox/{id}")).await;
+            assert_eq!(status, StatusCode::OK, "{token} GET {id}: {raw}");
+            for (path, body, status_after) in [
+                (
+                    "/api/inbox/dismiss".to_string(),
+                    json!({"ids": [id]}),
+                    "dismissed",
+                ),
+                (
+                    "/api/inbox/restore".to_string(),
+                    json!({"ids": [id]}),
+                    "open",
+                ),
+                (format!("/api/inbox/{id}/resolve"), json!({}), "resolved"),
+                (format!("/api/inbox/{id}/retry"), json!({}), "open"),
+            ] {
+                let seen = inbox_events(&db, id);
+                let (status, _, raw) = post(token, path.clone(), body).await;
+                assert_eq!(status, StatusCode::OK, "{token} {path}: {raw}");
+                assert_eq!(inbox_row(&db, id)["status"], status_after, "{token} {path}");
+                assert!(inbox_events(&db, id) > seen, "{token} {path}");
+            }
         }
     }
     fx.stop().await;

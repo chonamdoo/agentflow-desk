@@ -2240,11 +2240,26 @@ pub fn inbox_item_in_scope(
     scope: &RecallProjectScope,
     item: &InboxItemRecord,
 ) -> Result<bool, DbError> {
-    let (project_id, session_id) = (item.project_id.as_deref(), item.session_id.as_deref());
-    if item.id.starts_with("budget:") {
-        return Ok(scope.allows(project_id, aliases));
+    if !scope.is_restricted() {
+        return Ok(true);
     }
-    record_in_scope(db, aliases, scope, project_id, session_id)
+    let own_project = item
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let Some(project_id) = own_project else {
+        return Ok(false);
+    };
+    if !scope.allows(Some(project_id), aliases) {
+        return Ok(false);
+    }
+    if let Some(session_id) = item.session_id.as_deref()
+        && session_binding(db, aliases, scope, session_id)? == Binding::Foreign
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 pub fn record_in_scope(
@@ -2293,23 +2308,41 @@ fn check_inbox_bound(
     session_id: Option<&str>,
     payload: &Value,
 ) -> bool {
+    let linked_sessions = named_ids(session_id, payload, &["/item/sessionId", "/sessionId"]);
     if let Some(pid) = payload_first_project_id(payload, &["/item/projectId", "/projectId"]) {
-        return scope.allows(Some(pid), aliases);
+        if !scope.allows(Some(pid), aliases) {
+            return false;
+        }
+        return linked_sessions.into_iter().all(|sid| {
+            session_binding(db, aliases, scope, sid)
+                .is_ok_and(|binding| binding != Binding::Foreign)
+        });
     }
-    if let Some(sid) = session_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| non_empty_pointer(payload, "/item/sessionId"))
-        .or_else(|| non_empty_pointer(payload, "/sessionId"))
-    {
-        return session_in_scope(db, aliases, scope, sid).unwrap_or(false);
+    if payload.pointer("/item/projectId").is_some() || payload.pointer("/projectId").is_some() {
+        return false;
     }
     if let Some(item_id) = non_empty_pointer(payload, "/item/id")
         .or_else(|| non_empty_pointer(payload, "/inboxId"))
         .or_else(|| non_empty_pointer(payload, "/id"))
         && let Ok(item) = db.get_inbox_item(item_id)
     {
-        return inbox_item_in_scope(db, aliases, scope, &item).unwrap_or(false);
+        return inbox_item_in_scope(db, aliases, scope, &item).unwrap_or(false)
+            && linked_sessions.into_iter().all(|sid| {
+                session_binding(db, aliases, scope, sid)
+                    .is_ok_and(|binding| binding != Binding::Foreign)
+            });
+    }
+    if !linked_sessions.is_empty() {
+        let bindings: Vec<_> = linked_sessions
+            .into_iter()
+            .map(|sid| session_binding(db, aliases, scope, sid))
+            .collect();
+        return bindings
+            .iter()
+            .all(|binding| matches!(binding, Ok(binding) if *binding != Binding::Foreign))
+            && bindings
+                .iter()
+                .any(|binding| matches!(binding, Ok(Binding::Visible)));
     }
     false
 }
@@ -3116,7 +3149,7 @@ pub fn filter_raw_ws_frame(
                     Some("open"),
                     None,
                     None,
-                    scope.allowed_ids(None, aliases).as_deref(),
+                    scope.owned_ids(None, aliases).as_deref(),
                     AF_INBOX_FRAME_DB_LIMIT,
                 )
                 .ok()?;
