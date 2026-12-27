@@ -197,9 +197,9 @@ fn start_isolated_desk_server(
 
 struct StallingServer {
     url: String,
-    seen_rx: std::sync::mpsc::Receiver<()>,
+    seen_rx: std::sync::mpsc::Receiver<Result<String, String>>,
     release_tx: std::sync::mpsc::Sender<()>,
-    done_rx: std::sync::mpsc::Receiver<()>,
+    done_rx: std::sync::mpsc::Receiver<Result<(), String>>,
     stop_tx: std::sync::mpsc::Sender<()>,
     handle: Option<std::thread::JoinHandle<()>>,
     post_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
@@ -219,8 +219,106 @@ impl StallingServer {
     }
 }
 
+fn read_http_request(stream: &mut std::net::TcpStream) -> Result<(String, String), String> {
+    use std::io::Read;
+
+    let cloned = stream
+        .try_clone()
+        .map_err(|err| format!("clone tcp stream failed: {err}"))?;
+    let mut reader = BufReader::new(cloned);
+    let mut req_line = String::new();
+    reader
+        .read_line(&mut req_line)
+        .map_err(|err| format!("read request line failed: {err}"))?;
+    let mut content_length = 0usize;
+    let mut header = String::new();
+    loop {
+        header.clear();
+        let n = reader
+            .read_line(&mut header)
+            .map_err(|err| format!("read header line failed: {err}"))?;
+        if n == 0 || header == "\r\n" || header == "\n" {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = value
+                .trim()
+                .parse::<usize>()
+                .map_err(|err| format!("invalid content-length: {err}"))?;
+        }
+    }
+    let mut body_bytes = vec![0u8; content_length];
+    if content_length > 0 {
+        reader
+            .read_exact(&mut body_bytes)
+            .map_err(|err| format!("read request body failed: {err}"))?;
+    }
+    let body = String::from_utf8(body_bytes)
+        .map_err(|err| format!("request body is not valid utf-8: {err}"))?;
+    Ok((req_line.trim().to_string(), body))
+}
+
+fn send_http_response(
+    stream: &mut std::net::TcpStream,
+    body: &str,
+    wait_for_client_eof: bool,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream
+        .write_all(resp.as_bytes())
+        .map_err(|err| format!("write_all failed: {err}"))?;
+    stream
+        .flush()
+        .map_err(|err| format!("flush failed: {err}"))?;
+    if wait_for_client_eof {
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(|err| format!("shutdown(Write) failed: {err}"))?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|err| format!("set_read_timeout failed: {err}"))?;
+        let mut buf = [0u8; 64];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    return Err(format!("unexpected trailing {n} byte(s) after POST body"));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    return Err(format!("waiting for client close failed: {err}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn drain_client_and_ui_turns(cx: &mut gpui::AsyncApp, runtime: &tokio::runtime::Runtime) {
+    let (tx, rx) = async_channel::bounded::<()>(1);
+    runtime.spawn(async move {
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let _ = tx.send(()).await;
+    });
+    rx.recv()
+        .await
+        .expect("runtime fence task must finish after response EOF");
+    cx.background_executor()
+        .timer(Duration::from_millis(150))
+        .await;
+}
+
 fn spawn_stalling_server() -> StallingServer {
-    use std::io::Write;
     use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling listener");
@@ -228,10 +326,10 @@ fn spawn_stalling_server() -> StallingServer {
         .set_nonblocking(true)
         .expect("set stalling listener nonblocking");
     let addr = listener.local_addr().expect("stalling local_addr");
-    let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Result<String, String>>();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let release_rx = Arc::new(Mutex::new(release_rx));
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let post_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
     let post_handle_slot = Arc::clone(&post_handle);
@@ -246,58 +344,38 @@ fn spawn_stalling_server() -> StallingServer {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut req_line = String::new();
-                    let mut reader = BufReader::new(stream.try_clone().expect("clone tcp stream"));
-                    let _ = reader.read_line(&mut req_line);
-                    let mut header = String::new();
-                    while let Ok(n) = reader.read_line(&mut header) {
-                        if n == 0 || header == "\r\n" || header == "\n" {
-                            break;
-                        }
-                        header.clear();
-                    }
-                    let trimmed = req_line.trim();
+                    let Ok((trimmed, req_body)) = read_http_request(&mut stream) else {
+                        continue;
+                    };
                     if !stalled_once && trimmed.starts_with("POST /api/af/incidents/report") {
                         stalled_once = true;
                         let seen_tx = seen_tx.clone();
                         let release_rx = Arc::clone(&release_rx);
                         let done_tx = done_tx.clone();
                         let worker = std::thread::spawn(move || {
-                            let _ = seen_tx.send(());
-                            if let Ok(rx) = release_rx.lock() {
-                                let _ = rx.recv_timeout(Duration::from_secs(5));
+                            if seen_tx.send(Ok(req_body)).is_err() {
+                                let _ = done_tx.send(Err("seen_rx dropped".to_string()));
+                                return;
                             }
-                            let body = r#"{"ok":true,"id":"stale-inc","record":{"id":"stale-inc","action":"report"}}"#;
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                body.len(),
-                                body
-                            );
-                            let _ = stream.write_all(resp.as_bytes());
-                            let _ = stream.flush();
-                            let _ = done_tx.send(());
+                            let send_res = (|| -> Result<(), String> {
+                                let rx = release_rx
+                                    .lock()
+                                    .map_err(|_| "release_rx lock poisoned".to_string())?;
+                                rx.recv_timeout(Duration::from_secs(5))
+                                    .map_err(|err| format!("release_rx wait failed: {err}"))?;
+                                let body = r#"{"ok":true,"id":"stale-inc","record":{"id":"stale-inc","action":"report"}}"#;
+                                send_http_response(&mut stream, body, true)
+                            })();
+                            let _ = done_tx.send(send_res);
                         });
                         if let Ok(mut guard) = post_handle_slot.lock() {
                             *guard = Some(worker);
                         }
                     } else if trimmed.starts_with("GET /api/af/incidents") {
                         let body = r#"{"incidents":[],"drafts":{},"publishSupported":true}"#;
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.flush();
+                        let _ = send_http_response(&mut stream, body, false);
                     } else {
-                        let body = "{}";
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                        let _ = stream.flush();
+                        let _ = send_http_response(&mut stream, "{}", false);
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -321,6 +399,7 @@ fn spawn_stalling_server() -> StallingServer {
 async fn verify_connection_reset_and_server_switch(
     cx: &mut gpui::AsyncApp,
     pane: gpui::WindowHandle<FactoryIncidentsPane>,
+    runtime: Arc<tokio::runtime::Runtime>,
     real_client: DeskClient,
     live_caps: Option<Capabilities>,
 ) {
@@ -361,10 +440,15 @@ async fn verify_connection_reset_and_server_switch(
     })
     .expect("start stalled report on server 1");
 
-    stall1
+    let seen1 = stall1
         .seen_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("server 1 must receive POST /api/af/incidents/report");
+        .expect("server 1 must receive POST /api/af/incidents/report")
+        .expect("server 1 failed reading POST /api/af/incidents/report");
+    assert!(
+        seen1.contains("stale in-flight report"),
+        "server 1 received unexpected report payload: {seen1}"
+    );
 
     pane.update(cx, |p, _, cx| {
         p.reset_for_connection_change(cx);
@@ -390,19 +474,29 @@ async fn verify_connection_reset_and_server_switch(
     })
     .expect("verify reset_for_connection_change");
 
-    let _ = stall1.release_tx.send(());
     stall1
+        .release_tx
+        .send(())
+        .expect("release server 1 delayed report response");
+    let send_res1 = stall1
         .done_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("server 1 delayed report response must finish sending");
-    cx.background_executor()
-        .timer(Duration::from_millis(150))
-        .await;
+    assert_eq!(
+        send_res1,
+        Ok(()),
+        "server 1 delayed report response failed to deliver cleanly"
+    );
+    drain_client_and_ui_turns(cx, &runtime).await;
     pane.read_with(cx, |p, _| {
         assert!(!p.is_busy(), "late reset response must not leave busy=true");
         assert!(
             !p.incident_entries().iter().any(|e| e.id == "stale-inc"),
             "late reset response must be ignored"
+        );
+        assert!(
+            p.status_message().is_none(),
+            "late reset response must not set status_message"
         );
     })
     .expect("verify late reset response ignored");
@@ -440,10 +534,15 @@ async fn verify_connection_reset_and_server_switch(
     })
     .expect("start stalled report on server 2");
 
-    stall2
+    let seen2 = stall2
         .seen_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("server 2 must receive POST /api/af/incidents/report");
+        .expect("server 2 must receive POST /api/af/incidents/report")
+        .expect("server 2 failed reading POST /api/af/incidents/report");
+    assert!(
+        seen2.contains("old server report"),
+        "server 2 received unexpected report payload: {seen2}"
+    );
 
     pane.update(cx, |p, _, cx| {
         p.set_context(
@@ -473,19 +572,29 @@ async fn verify_connection_reset_and_server_switch(
     })
     .expect("verify same-project server switch releases busy");
 
-    let _ = stall2.release_tx.send(());
     stall2
+        .release_tx
+        .send(())
+        .expect("release server 2 delayed report response");
+    let send_res2 = stall2
         .done_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("server 2 delayed report response must finish sending");
-    cx.background_executor()
-        .timer(Duration::from_millis(150))
-        .await;
+    assert_eq!(
+        send_res2,
+        Ok(()),
+        "server 2 delayed report response failed to deliver cleanly"
+    );
+    drain_client_and_ui_turns(cx, &runtime).await;
     pane.read_with(cx, |p, _| {
         assert!(!p.is_busy(), "late stale response must not leave busy=true");
         assert!(
             !p.incident_entries().iter().any(|e| e.id == "stale-inc"),
             "late stale response must be ignored after generation bump"
+        );
+        assert!(
+            p.status_message().is_none(),
+            "late stale response must not set status_message"
         );
     })
     .expect("verify stale in-flight response ignored");
@@ -649,6 +758,7 @@ pub fn run() {
     Application::new().with_assets(DeskAssets).run(move |cx| {
         cx.bind_keys(build_app_keybindings());
         let bounds = test_window_bounds();
+        let rt_for_verify = Arc::clone(&runtime);
         let pane_win = cx
             .open_window(
                 WindowOptions {
@@ -714,7 +824,14 @@ pub fn run() {
             .take()
             .expect("DeskApp entity");
         cx.spawn(async move |cx| {
-            verify_connection_reset_and_server_switch(cx, pane_win, client, live_caps).await;
+            verify_connection_reset_and_server_switch(
+                cx,
+                pane_win,
+                rt_for_verify,
+                client,
+                live_caps,
+            )
+            .await;
             verify_desk_app_rebinds_without_resync(cx, app_entity, ui_tx).await;
             incident_values::verify(cx, pane_win, &server_for_app).await;
             cleanup_guards(&app_server_guard, &app_tmp_guard);
