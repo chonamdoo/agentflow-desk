@@ -3578,6 +3578,253 @@ async fn ls3_status_route_exposes_pending_proposal_and_omits_after_resolution_or
     manager.shutdown().await;
 }
 
+#[tokio::test]
+async fn ls3_pending_proposal_no_resurrection_rediscover_and_boot_hold() {
+    let tmp = TempTestDir::new("ls3-r2-pending-proposal");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let db = Arc::new(DeskDb::open(&data_dir.join("desk.sqlite"), None).expect("open db"));
+    let payload = ls3_fake_rust_payload();
+    let source = Arc::new(LocalFakeArtifactSource::new(
+        payload.clone(),
+        8,
+        Duration::from_millis(1),
+    ));
+    let manager = ls3_manager(data_dir.clone(), Arc::clone(&source), Some(Arc::clone(&db)));
+    let binding = owner_binding(&manager);
+    let preview_body = serde_json::to_value(ls3_rust_preview_input(&payload)).unwrap();
+
+    let (st_a, prev_a) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/preview",
+        LS3_OWNER,
+        Some(preview_body.clone()),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::OK, "{prev_a}");
+    let (st_b, prev_b) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/preview",
+        LS3_OWNER,
+        Some(preview_body.clone()),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::OK, "{prev_b}");
+
+    let (st_rd, rd_body) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/rediscover",
+        LS3_OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(st_rd, StatusCode::OK, "{rd_body}");
+    assert_eq!(
+        ls3_server_entry(&rd_body, "rust")["pendingProposal"],
+        prev_b
+    );
+
+    let surface_id_b = prev_b["proposalCard"]["surfaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let approval_id_b = prev_b["proposal"]["approvalId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st_rd_action, rd_action_body) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/action",
+        LS3_OWNER,
+        Some(json!({
+            "action": "lsp.rediscover",
+            "surfaceId": surface_id_b,
+            "approvalId": approval_id_b,
+        })),
+    )
+    .await;
+    assert_eq!(st_rd_action, StatusCode::OK, "{rd_action_body}");
+    assert_eq!(
+        ls3_server_entry(&rd_action_body["status"], "rust")["pendingProposal"],
+        prev_b
+    );
+
+    let (st_rd_non_owner, rd_non_owner_body) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/rediscover",
+        "ssh_attach:session-1",
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_rd_non_owner,
+        StatusCode::FORBIDDEN,
+        "{rd_non_owner_body}"
+    );
+    assert_eq!(rd_non_owner_body["error"]["code"], "lsp_owner_required");
+
+    let mut non_owner_binding = binding.clone();
+    non_owner_binding.owner = "ssh_attach:session-1".to_string();
+    let rd_non_owner_status = manager
+        .rediscover_for_worktree_with_binding(None, Some(&non_owner_binding))
+        .await
+        .expect("rediscover status");
+    assert!(
+        rd_non_owner_status
+            .servers
+            .iter()
+            .find(|s| s.language == LspLanguage::Rust)
+            .expect("rust server")
+            .pending_proposal
+            .is_none()
+    );
+    let rd_no_binding_status = manager
+        .rediscover_for_worktree_with_binding(None, None)
+        .await
+        .expect("rediscover status without binding");
+    assert!(
+        rd_no_binding_status
+            .servers
+            .iter()
+            .find(|s| s.language == LspLanguage::Rust)
+            .expect("rust server")
+            .pending_proposal
+            .is_none()
+    );
+
+    let boot_hold_resp = try_handle_lsp(
+        &Method::GET,
+        "/api/lsp/status",
+        &LspRouteContext {
+            manager: &manager,
+            host_mode: HostMode::BootHold,
+            ingress_mode: &crate::auth::IngressMode::Local,
+            actor: LS3_OWNER,
+            body: &[],
+            csp_host: None,
+            skip_csp: true,
+        },
+    )
+    .await
+    .expect("lsp route matches");
+    assert_eq!(boot_hold_resp.status(), StatusCode::OK);
+    let boot_hold_bytes = http_body_util::BodyExt::collect(boot_hold_resp.into_body())
+        .await
+        .expect("read body")
+        .to_bytes();
+    let boot_hold_json: Value = serde_json::from_slice(&boot_hold_bytes).expect("parse json");
+    assert!(
+        !ls3_server_entry(&boot_hold_json, "rust")
+            .as_object()
+            .unwrap()
+            .contains_key("pendingProposal")
+    );
+
+    let (st_cancel_b, cancel_b_body) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/action",
+        LS3_OWNER,
+        Some(json!({
+            "action": "lsp.install.cancel",
+            "surfaceId": surface_id_b,
+            "approvalId": approval_id_b,
+        })),
+    )
+    .await;
+    assert_eq!(st_cancel_b, StatusCode::OK, "{cancel_b_body}");
+    let (_, after_cancel_b) =
+        ls3_route(&manager, Method::GET, "/api/lsp/status", LS3_OWNER, None).await;
+    assert!(
+        !ls3_server_entry(&after_cancel_b, "rust")
+            .as_object()
+            .unwrap()
+            .contains_key("pendingProposal"),
+        "cancelling proposal B must not resurrect earlier proposal A: {after_cancel_b}"
+    );
+
+    let (st_c, prev_c) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/preview",
+        LS3_OWNER,
+        Some(preview_body.clone()),
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::OK, "{prev_c}");
+    let (st_d, prev_d) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/preview",
+        LS3_OWNER,
+        Some(preview_body),
+    )
+    .await;
+    assert_eq!(st_d, StatusCode::OK, "{prev_d}");
+    let surface_id_d = prev_d["proposalCard"]["surfaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let approval_id_d = prev_d["proposal"]["approvalId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st_cont_d, cont_d_body) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/action",
+        LS3_OWNER,
+        Some(json!({
+            "action": "lsp.install.continue_without",
+            "surfaceId": surface_id_d,
+            "approvalId": approval_id_d,
+            "language": "rust",
+        })),
+    )
+    .await;
+    assert_eq!(st_cont_d, StatusCode::OK, "{cont_d_body}");
+    let (_, after_cont_d) =
+        ls3_route(&manager, Method::GET, "/api/lsp/status", LS3_OWNER, None).await;
+    assert!(
+        !ls3_server_entry(&after_cont_d, "rust")
+            .as_object()
+            .unwrap()
+            .contains_key("pendingProposal"),
+        "continue_without on proposal D must not resurrect earlier proposal C: {after_cont_d}"
+    );
+
+    let (st_e, prev_e) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/preview",
+        LS3_OWNER,
+        Some(serde_json::to_value(ls3_rust_preview_input(&payload)).unwrap()),
+    )
+    .await;
+    assert_eq!(st_e, StatusCode::OK, "{prev_e}");
+    let mut stale_binding = owner_binding(&manager);
+    stale_binding.policy_generation = stale_binding.policy_generation.saturating_sub(1);
+    let stale_status = manager
+        .status_for_worktree_with_binding(None, Some(&stale_binding))
+        .await;
+    assert!(
+        stale_status
+            .servers
+            .iter()
+            .find(|s| s.language == LspLanguage::Rust)
+            .expect("rust server")
+            .pending_proposal
+            .is_none()
+    );
+
+    manager.shutdown().await;
+}
+
 fn ls4_request(
     worktree: &Path,
     operation: ReadQueryKind,

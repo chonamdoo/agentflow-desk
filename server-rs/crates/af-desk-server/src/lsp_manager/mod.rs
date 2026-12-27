@@ -1015,6 +1015,7 @@ impl LspManager {
                         install_state,
                         last_install_error: self.installs.last_error_for(lang),
                         pending_proposal: binding
+                            .filter(|b| b.policy_generation == self.policy_generation())
                             .and_then(|b| self.installs.pending_proposal_for(lang, b)),
                     }
                 })
@@ -1072,9 +1073,20 @@ impl LspManager {
         &self,
         worktree_root: Option<&Path>,
     ) -> Result<LspManagerStatus, LspError> {
+        self.rediscover_for_worktree_with_binding(worktree_root, None)
+            .await
+    }
+
+    pub async fn rediscover_for_worktree_with_binding(
+        &self,
+        worktree_root: Option<&Path>,
+        binding: Option<&InstallBinding>,
+    ) -> Result<LspManagerStatus, LspError> {
         self.ensure_operational().await?;
         self.installs.rediscover_all().await;
-        Ok(self.status_for_worktree(worktree_root).await)
+        Ok(self
+            .status_for_worktree_with_binding(worktree_root, binding)
+            .await)
     }
 
     pub(crate) async fn ensure_operational_for_route(&self) -> Result<(), LspError> {

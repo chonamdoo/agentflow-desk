@@ -4064,6 +4064,9 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 - 비-macOS `sourcekit-lsp` 설치 미리보기의 `501 unsupported_platform` 거절(`server-rs/crates/af-desk-server/src/lsp_manager/install.rs:1939-1945`)은 그대로 유지한다.
 - 후속 서버 구현에서는 `server-rs/crates/af-desk-server/src/lsp_manager/install.rs:698-726`의 `override_binary` 검사보다 플랫폼 검사를 먼저 수행하도록 정합화한다.
+- `GET /api/lsp/status`와 `POST /api/lsp/rediscover`(`lsp.rediscover` 액션 포함)의 언어별 상태에는 선택 필드 `pendingProposal`(`{ proposal, proposalCard }`, `POST /api/lsp/install/preview` 응답과 동일 모양)을 포함한다. 조건을 하나라도 만족하지 않으면 필드를 생략한다.
+  - 노출 조건: `IngressMode::Local` 및 로컬 소유자(`desktop_owner:`), 비-`BootHold`, 매니저 활성, `installState == "pending_approval"`, 신뢰 호스트 템플릿(`af.lsp.install_proposal`), `replay_only == false`, 표면·의도 모두 미만료·미소비, `owner`·`host`·`root`·`policyGeneration` 일치(상태 반환 직전 현재 `policy_generation` 재확인).
+  - 같은 언어에서 최신 제안을 취소·승인·`continue_without`으로 종결하면 `installState`가 `pending_approval`을 벗어나므로 이전 제안은 다시 노출되지 않는다.
 
 ### 50.4 기기별 조회 지원·허용 사전 탐색 (`R-07`, `POST /api/personal-connections/device/discovery`)
 

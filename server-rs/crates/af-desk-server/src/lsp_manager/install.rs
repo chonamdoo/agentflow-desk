@@ -1655,6 +1655,7 @@ pub struct IssuedProposalSurface {
 #[derive(Debug, Clone)]
 struct IssuedSurfaceRecord {
     surface: IssuedProposalSurface,
+    language: Option<LspLanguage>,
     seq: u64,
     card: Option<CompiledLspInstallProposalCard>,
 }
@@ -1701,6 +1702,7 @@ impl LspInstallCoordinator {
     fn insert_issued_surface(
         &self,
         surface: IssuedProposalSurface,
+        language: Option<LspLanguage>,
         card: Option<CompiledLspInstallProposalCard>,
     ) {
         let now = now_ms();
@@ -1722,20 +1724,26 @@ impl LspInstallCoordinator {
         }
         guard.insert(
             surface.surface_id.clone(),
-            IssuedSurfaceRecord { surface, seq, card },
+            IssuedSurfaceRecord {
+                surface,
+                language,
+                seq,
+                card,
+            },
         );
     }
 
     pub fn register_issued_surface(&self, surface: IssuedProposalSurface) {
-        self.insert_issued_surface(surface, None);
+        self.insert_issued_surface(surface, None, None);
     }
 
     pub fn register_issued_surface_with_card(
         &self,
         surface: IssuedProposalSurface,
+        language: LspLanguage,
         card: CompiledLspInstallProposalCard,
     ) {
-        self.insert_issued_surface(surface, Some(card));
+        self.insert_issued_surface(surface, Some(language), Some(card));
     }
 
     pub fn lookup_issued_surface(&self, surface_id: &str) -> Option<IssuedProposalSurface> {
@@ -1778,6 +1786,9 @@ impl LspInstallCoordinator {
         if !is_local_desktop_owner_actor(&binding.owner) {
             return None;
         }
+        if self.state_for(language) != InstallLifecycleState::PendingApproval {
+            return None;
+        }
         let now = now_ms();
         let mut candidates: Vec<(u64, u64, String, CompiledLspInstallProposalCard)> = {
             let guard = self
@@ -1787,6 +1798,9 @@ impl LspInstallCoordinator {
             guard
                 .values()
                 .filter_map(|record| {
+                    if record.language != Some(language) {
+                        return None;
+                    }
                     let surface = &record.surface;
                     if surface.replay_only
                         || surface.expires_at_ms <= now

@@ -115,12 +115,16 @@ pub async fn try_handle_lsp_with_query(
                 Ok(root) => root,
                 Err(err) => return Some(error_response(err, ctx.csp_host, ctx.skip_csp)),
             };
-            let binding = ctx.manager.install_binding_for(ctx.actor);
+            let binding = if matches!(ctx.host_mode, HostMode::BootHold) {
+                None
+            } else {
+                Some(ctx.manager.install_binding_for(ctx.actor))
+            };
             let snapshot = ctx
                 .manager
                 .status_for_worktree_with_binding(
                     worktree.as_ref().map(CanonicalWorktreeRoot::path),
-                    Some(&binding),
+                    binding.as_ref(),
                 )
                 .await;
             Some(json_response_opts(
@@ -138,9 +142,13 @@ pub async fn try_handle_lsp_with_query(
                 Ok(root) => root,
                 Err(err) => return Some(error_response(err, ctx.csp_host, ctx.skip_csp)),
             };
+            let binding = ctx.manager.install_binding_for(ctx.actor);
             match ctx
                 .manager
-                .rediscover_for_worktree(worktree.as_ref().map(CanonicalWorktreeRoot::path))
+                .rediscover_for_worktree_with_binding(
+                    worktree.as_ref().map(CanonicalWorktreeRoot::path),
+                    Some(&binding),
+                )
                 .await
             {
                 Ok(snapshot) => Some(json_response_opts(
@@ -273,6 +281,7 @@ pub async fn try_handle_lsp_with_query(
                                     expires_at_ms: intent.expires_at_ms,
                                     replay_only: false,
                                 },
+                                intent.language,
                                 card.clone(),
                             );
                             Some(json_response_opts(
@@ -720,7 +729,11 @@ async fn handle_install_action(
                 Err(err) => error_response(err, ctx.csp_host, ctx.skip_csp),
             }
         }
-        LSP_ACTION_REDISCOVER => match ctx.manager.rediscover().await {
+        LSP_ACTION_REDISCOVER => match ctx
+            .manager
+            .rediscover_for_worktree_with_binding(None, Some(&binding))
+            .await
+        {
             Ok(snapshot) => json_response_opts(
                 StatusCode::OK,
                 &json!({
