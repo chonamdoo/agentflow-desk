@@ -1,10 +1,28 @@
 #if os(macOS)
+@testable import AgentFlowAGUI
+@testable import AgentFlowData
 @testable import AgentFlowDesignSystem
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
 import AppKit
+import Factory
 import SwiftUI
 import XCTest
+
+private struct ConnectedAgUiStreamClient: AgUiStreamingClient {
+    func stream(url: URL, bearerToken: String?) -> AsyncStream<AgUiStreamOutput> {
+        AsyncStream { continuation in
+            continuation.yield(.status(.connected))
+            continuation.onTermination = { _ in }
+        }
+    }
+}
+
+private struct SilentDeskProgressClient: DeskProgressStreamingClient {
+    func streamProgressEvents(botId: String, runId: String?) -> AsyncStream<AgUiEvent> {
+        AsyncStream { _ in }
+    }
+}
 
 @MainActor
 @Observable
@@ -232,14 +250,14 @@ final class ConversationScrollAndStatusTests: XCTestCase {
         XCTAssertFalse(shortTracker.isShown)
     }
 
-    func testBotApprovalActionsHidePillAndDisconnectedDoesNotSpin() {
+    func testBotApprovalActionsHidePillAndDisconnectedDoesNotSpin() async throws {
         XCTAssertEqual(BotLiveRunView.connection(.disconnected), .disconnected(reason: nil))
         let disconnectedScreen = HostedScreen(
             ConversationConnectionLine(connection: BotLiveRunView.connection(.disconnected))
         )
-        defer { disconnectedScreen.close() }
         XCTAssertFalse(disconnectedScreen.shows("연결 중…"))
         XCTAssertNil(disconnectedScreen.element("conversation-connection-line"))
+        disconnectedScreen.close()
 
         let pendingTracker = ScrollToEndTracker()
         let pendingScreen = HostedScreen(
@@ -257,12 +275,17 @@ final class ConversationScrollAndStatusTests: XCTestCase {
             width: 320,
             height: 320
         )
-        defer { pendingScreen.close() }
-
         pendingTracker.scrolled(distanceFromEnd: 400, viewportHeight: 300)
         pendingScreen.settle()
         XCTAssertFalse(pendingTracker.isShown)
         XCTAssertFalse(pendingScreen.press(ScrollToEndPill.accessibilityId))
+        pendingScreen.close()
+
+        let desk = try await ScreenActionDesk()
+        Container.shared.remoteProfileStore.register { desk.profiles }
+        Container.shared.agUiStreamClient.register { ConnectedAgUiStreamClient() }
+        Container.shared.deskProgressStreamClient.register { SilentDeskProgressClient() }
+        defer { Container.shared.reset() }
 
         let runningMessage = BotChatMessage(
             messageId: "msg-run",
