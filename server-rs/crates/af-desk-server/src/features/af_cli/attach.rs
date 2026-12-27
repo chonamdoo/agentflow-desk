@@ -1157,6 +1157,29 @@ impl AfAttachSupervisor {
         .unwrap_or(false)
     }
 
+    async fn resolve_project_id(&self, project_id: &str, project_path: Option<&str>) -> String {
+        let Some(db) = self.db.clone() else {
+            return project_id.to_string();
+        };
+        let pid = project_id.to_string();
+        let ppath = project_path.map(ToString::to_string);
+        tokio::task::spawn_blocking(move || {
+            if let Ok(proj) = db.get_project(&pid)
+                && proj.archived_at.is_none()
+            {
+                return proj.id;
+            }
+            db.list_projects(false)
+                .ok()
+                .and_then(|projects| {
+                    find_attach_project(&projects, &pid, ppath.as_deref()).map(|p| p.id.clone())
+                })
+                .unwrap_or(pid)
+        })
+        .await
+        .unwrap_or_else(|_| project_id.to_string())
+    }
+
     async fn resolve_tick_context(
         &self,
         board_projects: Vec<(String, Option<String>)>,
@@ -2023,6 +2046,9 @@ impl AfAttachSupervisor {
         let project_ci_env = self
             .resolve_agent_ci_env(&target.project_id, target.project_path.as_deref())
             .await;
+        let canonical_project_id = self
+            .resolve_project_id(&target.project_id, target.project_path.as_deref())
+            .await;
 
         let spawned = match spawn_af_supervised(AfSupervisedSpawn {
             home_dir: &self.home_dir,
@@ -2040,6 +2066,7 @@ impl AfAttachSupervisor {
         };
 
         let mut child = spawned.child;
+        let child_pid = child.id().unwrap_or(0);
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let log_path = attach_dir
@@ -2067,7 +2094,16 @@ impl AfAttachSupervisor {
                 rec.admitted_at_ms = None;
                 rec.attached_fingerprint = Some(target.fingerprint);
                 let status_file_for_task = status_file.clone();
+                let host_child_guard = self.orchestration.as_ref().map(|rt| {
+                    rt.fair.track_host_live_child(
+                        target.run.clone(),
+                        canonical_project_id,
+                        child_pid,
+                        target.provider.id().to_string(),
+                    )
+                });
                 let watcher = tokio::spawn(async move {
+                    let mut host_child_guard = host_child_guard;
                     let mut obs_tx = Some(obs_tx);
                     let mut admitted_at_ms: Option<u64> = None;
                     let mut terminated_by_shutdown = false;
@@ -2168,6 +2204,7 @@ impl AfAttachSupervisor {
 
                     if let Ok(mut guard) = supervisor.inner.lock() {
                         guard.live_children.remove(&run_id);
+                        drop(host_child_guard.take());
                         if refusal_code.as_deref() == Some("no_scope")
                             || (refusal_code.is_none()
                                 && admitted_at_ms.is_none()
