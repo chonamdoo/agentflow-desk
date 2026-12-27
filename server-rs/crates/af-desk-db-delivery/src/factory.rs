@@ -619,6 +619,20 @@ fn ensure_active_project_on_conn(
     Ok(project)
 }
 
+fn is_project_draining_on_conn(conn: &Connection, project_id: &str) -> Result<bool, DbError> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT state, loop FROM factory_loops WHERE project_id = ?1 LIMIT 1",
+            [project_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.is_some_and(|(state, raw)| {
+        state == "draining"
+            || parse_factory_drain(parse_existing_loop_object(Some(raw)).get("drain")).is_some()
+    }))
+}
+
 fn validate_factory_control_on_conn(
     conn: &Connection,
     project_id: &str,
@@ -629,6 +643,12 @@ fn validate_factory_control_on_conn(
         return Err(DbError::Conflict {
             code: "project_kill_switch_active",
             message: "Project kill-switch is active; resume the project factory first".to_string(),
+        });
+    }
+    if action == "scout" && is_project_draining_on_conn(conn, project_id)? {
+        return Err(DbError::Conflict {
+            code: "draining",
+            message: "Factory is draining; scout cannot start new work".to_string(),
         });
     }
     if action == "scout" && project.autonomy_mode != "dark_factory" {
@@ -798,6 +818,213 @@ impl FactoryItemStateRow {
             "updatedAt": self.updated_at
         }))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactoryDrainRecord {
+    pub started_at: String,
+    pub item_ids: Vec<String>,
+    pub deadline: Option<String>,
+}
+
+impl FactoryDrainRecord {
+    pub fn deadline_ts(&self) -> Option<i64> {
+        self.deadline
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|dt| dt.timestamp())
+    }
+
+    pub fn to_loop_json(&self) -> Value {
+        json!({
+            "startedAt": self.started_at,
+            "itemIds": self.item_ids,
+            "deadline": self.deadline,
+        })
+    }
+
+    pub fn status_json(&self, in_flight: usize) -> Value {
+        json!({
+            "since": self.started_at,
+            "inFlight": in_flight,
+            "total": self.item_ids.len().max(in_flight),
+            "deadline": self.deadline,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum DrainCompletion {
+    NotDraining,
+    StillDraining { in_flight: usize, drain: Value },
+    Stopped { expired: bool, value: Value },
+}
+
+pub fn is_item_in_flight_for_drain(state: &ItemState) -> bool {
+    match &state.data {
+        StageData::Building { run: Some(_), .. } => true,
+        StageData::Building { run: None, .. } => !state.is_spec_blocking_build(),
+        StageData::Verifying { .. } | StageData::Watching { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn is_item_in_flight_for_drain_with_ids(
+    state: &ItemState,
+    drain_item_ids: &BTreeSet<String>,
+) -> bool {
+    match &state.data {
+        StageData::Building { run: Some(_), .. }
+        | StageData::Verifying { .. }
+        | StageData::Watching { .. } => true,
+        StageData::Building { run: None, .. } => {
+            !state.is_spec_blocking_build() && drain_item_ids.contains(&state.id)
+        }
+        StageData::Queued {
+            resume_required: false,
+            ..
+        } => drain_item_ids.contains(&state.id),
+        _ => false,
+    }
+}
+
+pub fn parse_factory_drain(raw: Option<&Value>) -> Option<FactoryDrainRecord> {
+    let obj = raw?.as_object()?;
+    let started_at = obj
+        .get("startedAt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let item_ids = obj
+        .get("itemIds")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let deadline = obj
+        .get("deadline")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(FactoryDrainRecord {
+        started_at,
+        item_ids,
+        deadline,
+    })
+}
+
+fn format_drain_ts(ts: i64) -> String {
+    DateTime::<Utc>::from_timestamp(ts, 0)
+        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn list_in_flight_drain_item_ids_on_conn(
+    conn: &Connection,
+    project_id: &str,
+    existing_drain_ids: Option<&BTreeSet<String>>,
+) -> Result<Vec<String>, DbError> {
+    let sql = if existing_drain_ids.is_some_and(|ids| !ids.is_empty()) {
+        "SELECT id, item FROM factory_items \
+         WHERE project_id = ?1 AND LOWER(stage) IN ('building', 'verifying', 'watching', 'queued') \
+         ORDER BY id ASC"
+    } else {
+        "SELECT id, item FROM factory_items \
+         WHERE project_id = ?1 AND LOWER(stage) IN ('building', 'verifying', 'watching') \
+         ORDER BY id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map([project_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    for (id, raw_item) in rows {
+        if let Ok(state) = serde_json::from_str::<ItemState>(&raw_item) {
+            let in_flight = match existing_drain_ids {
+                Some(ids) => is_item_in_flight_for_drain_with_ids(&state, ids),
+                None => is_item_in_flight_for_drain(&state),
+            };
+            if in_flight {
+                out.push(id);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn stop_project_with_kill_switch_on_conn(
+    tx: &Connection,
+    pid: &str,
+    now: &str,
+    set_stop_reason: bool,
+    on_project_paused: impl FnOnce(&Connection, &str, &str) -> Result<(), DbError>,
+) -> Result<Value, DbError> {
+    tx.execute(
+        "UPDATE projects SET kill_switch = 1, updated_at = ?1 WHERE id = ?2",
+        params![now, pid],
+    )?;
+    on_project_paused(tx, pid, now)?;
+    let existing_loop: Option<String> = tx
+        .query_row(
+            "SELECT loop FROM factory_loops WHERE project_id = ?1",
+            [pid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut loop_obj = parse_existing_loop_object(existing_loop);
+    if let Some(map) = loop_obj.as_object_mut() {
+        map.insert("killSwitch".to_string(), Value::Bool(true));
+        map.remove("drain");
+        if set_stop_reason {
+            map.insert(
+                "reason".to_string(),
+                Value::String("project_kill_switch".to_string()),
+            );
+        }
+    }
+    let loop_json = serde_json::to_string(&loop_obj)?;
+    tx.execute(
+        "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
+         VALUES (?1, 'stopped', ?2, ?3) \
+         ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
+        params![pid, loop_json, now],
+    )?;
+    let updated_project = get_project_on_conn(tx, pid)?;
+    append_event_on_conn(
+        tx,
+        None,
+        "project.updated",
+        &json!({ "project": updated_project }),
+    )?;
+    append_event_on_conn(
+        tx,
+        None,
+        "factory.loop.updated",
+        &json!({ "projectId": pid, "state": "stopped", "killSwitch": true, "draining": false }),
+    )?;
+    Ok(json!({
+        "ok": true,
+        "projectId": pid,
+        "on": true,
+        "stoppedSessions": [],
+        "draining": false,
+        "inFlight": 0,
+        "killSwitch": true,
+        "state": "stopped",
+        "drain": Value::Null,
+        "loop": filter_loop_limits_for_response(&loop_obj),
+        "updatedAt": now,
+        "project": updated_project
+    }))
 }
 
 #[derive(Debug, Clone)]
@@ -1525,10 +1752,16 @@ impl crate::DeliveryDb<'_> {
                         map.remove("factoryEnabledAt");
                         map.remove("worker");
                         map.remove("workerRefusal");
+                        map.remove("drain");
                     }
                 }
+                let is_draining = is_autonomous
+                    && !current_project.kill_switch
+                    && parse_factory_drain(loop_obj.get("drain")).is_some();
                 let loop_state = if current_project.kill_switch {
                     "stopped"
+                } else if is_draining {
+                    "draining"
                 } else {
                     "idle"
                 };
@@ -1567,7 +1800,6 @@ impl crate::DeliveryDb<'_> {
         })
     }
 
-    /// Atomically updates both `projects.kill_switch` and `factory_loops.state` (`stopped` or `idle`).
     pub fn set_project_kill_switch(
         &self,
         project_id: &str,
@@ -1576,21 +1808,23 @@ impl crate::DeliveryDb<'_> {
     ) -> Result<Value, DbError> {
         let pid = project_id.to_string();
         let now = now_iso();
-        let loop_state = if active { "stopped" } else { "idle" };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 if active {
                     let _ = get_project_on_conn(tx, &pid)?;
-                } else {
-                    let _ = ensure_active_project_on_conn(tx, &pid)?;
+                    return stop_project_with_kill_switch_on_conn(
+                        tx,
+                        &pid,
+                        &now,
+                        false,
+                        on_project_paused,
+                    );
                 }
+                let _ = ensure_active_project_on_conn(tx, &pid)?;
                 tx.execute(
-                    "UPDATE projects SET kill_switch = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![i64::from(active), now, pid],
+                    "UPDATE projects SET kill_switch = 0, updated_at = ?1 WHERE id = ?2",
+                    params![now, pid],
                 )?;
-                if active {
-                    on_project_paused(tx, &pid, &now)?;
-                }
                 let existing_loop: Option<String> = tx
                     .query_row(
                         "SELECT loop FROM factory_loops WHERE project_id = ?1",
@@ -1600,14 +1834,15 @@ impl crate::DeliveryDb<'_> {
                     .optional()?;
                 let mut loop_obj = parse_existing_loop_object(existing_loop);
                 if let Some(map) = loop_obj.as_object_mut() {
-                    map.insert("killSwitch".to_string(), Value::Bool(active));
+                    map.insert("killSwitch".to_string(), Value::Bool(false));
+                    map.remove("drain");
                 }
                 let loop_json = serde_json::to_string(&loop_obj)?;
                 tx.execute(
                     "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4) \
+                     VALUES (?1, 'idle', ?2, ?3) \
                      ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
-                    params![pid, loop_state, loop_json, now],
+                    params![pid, loop_json, now],
                 )?;
                 let updated_project = get_project_on_conn(tx, &pid)?;
                 append_event_on_conn(
@@ -1620,17 +1855,225 @@ impl crate::DeliveryDb<'_> {
                     tx,
                     None,
                     "factory.loop.updated",
-                    &json!({ "projectId": pid, "state": loop_state, "killSwitch": active }),
+                    &json!({ "projectId": pid, "state": "idle", "killSwitch": false, "draining": false }),
                 )?;
                 Ok(json!({
                     "ok": true,
                     "projectId": pid,
-                    "killSwitch": active,
-                    "state": loop_state,
+                    "on": false,
+                    "stoppedSessions": [],
+                    "draining": false,
+                    "inFlight": 0,
+                    "killSwitch": false,
+                    "state": "idle",
+                    "drain": Value::Null,
                     "loop": filter_loop_limits_for_response(&loop_obj),
                     "updatedAt": now,
                     "project": updated_project
                 }))
+            })
+        })
+    }
+
+    pub fn is_project_draining(&self, project_id: &str) -> Result<bool, DbError> {
+        let pid = project_id.to_string();
+        self.with_conn(|conn| is_project_draining_on_conn(conn, &pid))
+    }
+
+    pub fn can_start_item_during_drain(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<bool, DbError> {
+        let pid = project_id.to_string();
+        let iid = item_id.to_string();
+        self.with_conn(|conn| {
+            let row: Option<String> = conn
+                .query_row(
+                    "SELECT loop FROM factory_loops WHERE project_id = ?1 LIMIT 1",
+                    [&pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(drain) = parse_factory_drain(parse_existing_loop_object(row).get("drain"))
+            else {
+                return Ok(true);
+            };
+            Ok(drain.item_ids.iter().any(|id| id == &iid))
+        })
+    }
+
+    pub fn start_project_drain(
+        &self,
+        project_id: &str,
+        drain_limit_min: Option<Option<u64>>,
+        now_ts: i64,
+        on_project_paused: impl FnOnce(&Connection, &str, &str) -> Result<(), DbError>,
+    ) -> Result<Value, DbError> {
+        let pid = project_id.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let project = ensure_active_project_on_conn(tx, &pid)?;
+                if !matches!(
+                    project.autonomy_mode.as_str(),
+                    "software_factory" | "dark_factory"
+                ) {
+                    return Err(DbError::Conflict {
+                        code: "drain_unavailable",
+                        message: "Project is not in a factory mode".to_string(),
+                    });
+                }
+                if project.kill_switch {
+                    return stop_project_with_kill_switch_on_conn(
+                        tx,
+                        &pid,
+                        &now,
+                        false,
+                        on_project_paused,
+                    );
+                }
+                let (existing_state, existing_loop) = read_factory_loop_row_on_conn(tx, &pid)?;
+                let mut loop_obj = parse_existing_loop_object(existing_loop);
+                let existing_drain = parse_factory_drain(loop_obj.get("drain"));
+                let existing_ids: Option<BTreeSet<String>> = existing_drain
+                    .as_ref()
+                    .map(|prev| prev.item_ids.iter().cloned().collect());
+                let in_flight_ids =
+                    list_in_flight_drain_item_ids_on_conn(tx, &pid, existing_ids.as_ref())?;
+                if in_flight_ids.is_empty() {
+                    return stop_project_with_kill_switch_on_conn(
+                        tx,
+                        &pid,
+                        &now,
+                        true,
+                        on_project_paused,
+                    );
+                }
+                let deadline = drain_limit_min.flatten().map(|mins| {
+                    format_drain_ts(now_ts.saturating_add((mins as i64).saturating_mul(60)))
+                });
+                let drain = match existing_drain {
+                    Some(prev) => {
+                        let mut merged_ids: BTreeSet<String> =
+                            prev.item_ids.into_iter().collect();
+                        for id in &in_flight_ids {
+                            merged_ids.insert(id.clone());
+                        }
+                        FactoryDrainRecord {
+                            started_at: prev.started_at,
+                            item_ids: merged_ids.into_iter().collect(),
+                            deadline,
+                        }
+                    }
+                    None => FactoryDrainRecord {
+                        started_at: format_drain_ts(now_ts),
+                        item_ids: in_flight_ids.clone(),
+                        deadline,
+                    },
+                };
+                let in_flight = in_flight_ids.len();
+                let drain_status = drain.status_json(in_flight);
+                let next_state = if existing_state.as_deref() == Some("paused") {
+                    "paused"
+                } else {
+                    "draining"
+                };
+                if let Some(map) = loop_obj.as_object_mut() {
+                    map.insert("killSwitch".to_string(), Value::Bool(false));
+                    map.insert("drain".to_string(), drain.to_loop_json());
+                }
+                let loop_json = serde_json::to_string(&loop_obj)?;
+                tx.execute(
+                    "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
+                    params![pid, next_state, loop_json, now],
+                )?;
+                let updated_project = get_project_on_conn(tx, &pid)?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.loop.updated",
+                    &json!({
+                        "projectId": pid,
+                        "state": next_state,
+                        "killSwitch": false,
+                        "draining": true,
+                        "inFlight": in_flight,
+                        "drain": drain_status,
+                    }),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "projectId": pid,
+                    "on": false,
+                    "stoppedSessions": [],
+                    "draining": true,
+                    "inFlight": in_flight,
+                    "killSwitch": false,
+                    "state": next_state,
+                    "drain": drain_status,
+                    "loop": filter_loop_limits_for_response(&loop_obj),
+                    "updatedAt": now,
+                    "project": updated_project
+                }))
+            })
+        })
+    }
+
+    pub fn complete_project_drain_if_ready(
+        &self,
+        project_id: &str,
+        now_ts: i64,
+        on_project_paused: impl FnOnce(&Connection, &str, &str) -> Result<(), DbError>,
+    ) -> Result<DrainCompletion, DbError> {
+        let pid = project_id.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let project = get_project_on_conn(tx, &pid)?;
+                let existing_loop: Option<String> = tx
+                    .query_row(
+                        "SELECT loop FROM factory_loops WHERE project_id = ?1",
+                        [&pid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let loop_obj = parse_existing_loop_object(existing_loop);
+                let Some(drain) = parse_factory_drain(loop_obj.get("drain")) else {
+                    return Ok(DrainCompletion::NotDraining);
+                };
+                if project.kill_switch {
+                    let mut cleaned = loop_obj;
+                    if let Some(map) = cleaned.as_object_mut() {
+                        map.remove("drain");
+                    }
+                    let loop_json = serde_json::to_string(&cleaned)?;
+                    tx.execute(
+                        "UPDATE factory_loops SET state = 'stopped', loop = ?1, updated_at = ?2 WHERE project_id = ?3",
+                        params![loop_json, now, pid],
+                    )?;
+                    return Ok(DrainCompletion::NotDraining);
+                }
+                let drain_ids: BTreeSet<String> = drain.item_ids.iter().cloned().collect();
+                let in_flight =
+                    list_in_flight_drain_item_ids_on_conn(tx, &pid, Some(&drain_ids))?.len();
+                let expired = drain.deadline_ts().is_some_and(|dl| now_ts >= dl);
+                if in_flight == 0 || expired {
+                    let value = stop_project_with_kill_switch_on_conn(
+                        tx,
+                        &pid,
+                        &now,
+                        true,
+                        on_project_paused,
+                    )?;
+                    return Ok(DrainCompletion::Stopped { expired, value });
+                }
+                Ok(DrainCompletion::StillDraining {
+                    in_flight,
+                    drain: drain.status_json(in_flight),
+                })
             })
         })
     }
@@ -1661,6 +2104,7 @@ impl crate::DeliveryDb<'_> {
                         .saturating_add(1);
                     map.insert("resumeSeq".to_string(), Value::from(next_resume_seq));
                     map.insert("killSwitch".to_string(), Value::Bool(false));
+                    map.remove("drain");
                     map.insert("consecutiveFailures".to_string(), Value::from(0));
                     if map
                         .get("pausedReason")
@@ -1775,16 +2219,25 @@ impl crate::DeliveryDb<'_> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let project = validate_factory_control_on_conn(tx, &pid, &act)?;
-                let (_, existing_loop) = read_factory_loop_row_on_conn(tx, &pid)?;
+                let (existing_state, existing_loop) = read_factory_loop_row_on_conn(tx, &pid)?;
                 let loop_obj = parse_existing_loop_object(existing_loop);
                 let worker = extract_worker_status(Some(&loop_obj));
+                let state = if parse_factory_drain(loop_obj.get("drain")).is_some() {
+                    if existing_state.as_deref() == Some("paused") {
+                        "paused"
+                    } else {
+                        "draining"
+                    }
+                } else {
+                    "idle"
+                };
                 write_factory_control_record_on_conn(
                     tx,
                     &project,
                     loop_obj,
                     &FactoryPassOutcome {
                         action: act,
-                        state: "idle".to_string(),
+                        state: state.to_string(),
                         executed: false,
                         executed_count: 0,
                         intaken_queued: 0,
@@ -2777,12 +3230,26 @@ impl crate::DeliveryDb<'_> {
                     "updatedAt": updated_at
                 })
             });
+            let drain_status = match loop_val.as_ref().filter(|v| v["state"] != "stopped") {
+                Some(v) => match parse_factory_drain(v.pointer("/loop/drain")) {
+                    Some(drain) => {
+                        let drain_ids: BTreeSet<String> = drain.item_ids.iter().cloned().collect();
+                        let in_flight =
+                            list_in_flight_drain_item_ids_on_conn(conn, &pid, Some(&drain_ids))?
+                                .len();
+                        drain.status_json(in_flight)
+                    }
+                    None => Value::Null,
+                },
+                None => Value::Null,
+            };
             let worker = extract_worker_status(loop_val.as_ref().and_then(|v| v.get("loop")));
             let spot_check_summary =
                 spot_check_summary_on_conn(conn, &pid, Utc::now(), max_fix_attempts)?;
             Ok(json!({
                 "projectId": pid,
                 "loop": loop_val,
+                "drain": drain_status,
                 "items": items,
                 "spotCheckSummary": spot_check_summary,
                 "held": held,
@@ -2855,23 +3322,49 @@ impl crate::DeliveryDb<'_> {
                 };
                 if let (Some(dst), Some(src)) = (merged.as_object_mut(), chosen_patch.as_object()) {
                     for (k, v) in src {
-                        dst.insert(k.clone(), v.clone());
+                        if k == "drain" && v.is_null() {
+                            dst.remove(k);
+                        } else {
+                            dst.insert(k.clone(), v.clone());
+                        }
                     }
                 }
+                let project_kill_switch = tx
+                    .query_row(
+                        "SELECT kill_switch FROM projects WHERE id = ?1 LIMIT 1",
+                        [&pid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .is_some_and(|v| v != 0);
+                let final_state = if project_kill_switch {
+                    if let Some(map) = merged.as_object_mut() {
+                        map.insert("killSwitch".to_string(), Value::Bool(true));
+                        map.remove("drain");
+                    }
+                    "stopped".to_string()
+                } else if !matches!(chosen_state.as_str(), "stopped" | "paused")
+                    && !chosen_patch.get("drain").is_some_and(Value::is_null)
+                    && parse_factory_drain(merged.get("drain")).is_some()
+                {
+                    "draining".to_string()
+                } else {
+                    chosen_state
+                };
                 let loop_json = serde_json::to_string(&merged)?;
                 tx.execute(
                     "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
                      VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
-                    params![pid, chosen_state, loop_json, now],
+                    params![pid, final_state, loop_json, now],
                 )?;
                 append_event_on_conn(
                     tx,
                     None,
                     "factory.loop.updated",
-                    &json!({ "projectId": pid, "state": chosen_state }),
+                    &json!({ "projectId": pid, "state": final_state }),
                 )?;
-                Ok(json!({ "projectId": pid, "state": chosen_state, "loop": merged, "updatedAt": now }))
+                Ok(json!({ "projectId": pid, "state": final_state, "loop": merged, "updatedAt": now }))
             })
         })
     }
