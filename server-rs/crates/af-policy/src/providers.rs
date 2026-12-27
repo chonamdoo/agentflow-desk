@@ -297,6 +297,52 @@ provider_registry! {
     },
 }
 
+pub const HOST_DEFAULT_ACCOUNT_ID: &str = "default";
+pub const HOST_ACCOUNT_ID_PREFIXES: &[&str] = &["default:", "host:"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountSource {
+    Registered,
+    HostLogin,
+}
+
+impl AccountSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Registered => "account",
+            Self::HostLogin => "host",
+        }
+    }
+}
+
+pub fn is_host_login_account_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case(HOST_DEFAULT_ACCOUNT_ID) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if HOST_ACCOUNT_ID_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    ProviderId::ALL.iter().any(|provider| {
+        provider
+            .registration()
+            .legacy_account_aliases
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(trimmed))
+    })
+}
+
+pub fn account_source_is_host(source: Option<&str>) -> bool {
+    source == Some(AccountSource::HostLogin.as_str())
+}
+
 impl ProviderId {
     pub const fn id(self) -> &'static str {
         self.registration().id
@@ -837,5 +883,48 @@ mod tests {
         assert_eq!(model_family("gpt4o"), Some("gpt"));
         assert_eq!(model_family("meta/llama3-70b"), Some("llama"));
         assert_eq!(model_family("never-seen-model"), None);
+    }
+
+    #[test]
+    fn reserved_host_login_ids_cover_registered_and_future_providers() {
+        for reserved in [
+            "default",
+            "DEFAULT",
+            "default:claude",
+            "DEFAULT:CLAUDE",
+            "default:codex",
+            "default:agy",
+            "legacy:agy",
+            "host:claude",
+            "host:codex",
+            "host:agy",
+            "default:future-provider",
+            "host:future-provider",
+        ] {
+            assert!(is_host_login_account_id(reserved), "{reserved}");
+        }
+        for provider in ProviderId::ALL {
+            assert!(is_host_login_account_id(&alloc::format!(
+                "default:{}",
+                provider.id()
+            )));
+            assert!(is_host_login_account_id(&alloc::format!(
+                "host:{}",
+                provider.id()
+            )));
+            for alias in provider.registration().legacy_account_aliases {
+                assert!(is_host_login_account_id(alias), "{alias}");
+            }
+        }
+        for normal in ["", "   ", "work-claude", "acc-1", "default-work", "host-1"] {
+            assert!(!is_host_login_account_id(normal), "{normal}");
+        }
+        assert!(account_source_is_host(Some(
+            AccountSource::HostLogin.as_str()
+        )));
+        assert!(!account_source_is_host(Some(
+            AccountSource::Registered.as_str()
+        )));
+        assert!(!account_source_is_host(None));
     }
 }

@@ -195,6 +195,9 @@ pub async fn handle(
                         ));
                     }
                 }
+                if let Some(rejection) = reserved_account_id_rejection(&body, ctx) {
+                    return Some(rejection);
+                }
                 if let Err(err) =
                     validate_create_provider_account_profile_input(ctx.data_dir, &body)
                 {
@@ -413,29 +416,10 @@ pub async fn handle(
                 let secrets = read_secrets_map(ctx.data_dir);
                 let probe_env = ctx.state.setup_status_cache.probe_env(ctx.data_dir);
                 let disabled = read_disabled_providers(ctx.data_dir);
-                let mut candidates: Vec<(SupportedProvider, String, Option<&Value>)> = Vec::new();
-                for provider in SupportedProvider::ALL
-                    .into_iter()
-                    .filter(|p| p.descriptor().quota_refresh == QuotaRefreshPolicy::AutomaticProbe)
-                {
-                    let include_host = !is_provider_disabled(provider.id(), &disabled)
-                        && ctx
-                            .model_discovery
-                            .is_some_and(|cache| cache.has_verified_host_quota_provider(provider))
-                        && !list
-                            .iter()
-                            .any(|a| is_host_quota_subscription_for(a, provider));
-                    for acc in &list {
-                        if eligible_quota_subscription_for(acc, provider)
-                            && let Some(id) = acc["id"].as_str()
-                        {
-                            candidates.push((provider, id.to_owned(), Some(acc)));
-                        }
-                    }
-                    if include_host {
-                        candidates.push((provider, format!("default:{}", provider.id()), None));
-                    }
-                }
+                let candidates = build_probe_all_candidates(&list, &disabled, |provider| {
+                    ctx.model_discovery
+                        .is_some_and(|cache| cache.has_verified_host_quota_provider(provider))
+                });
                 let mut pending = stream::FuturesUnordered::new();
                 let mut results = Vec::new();
                 for (provider, id, account) in candidates {
@@ -1050,9 +1034,13 @@ pub async fn handle(
                         .unwrap_or(false);
                     let manual_refresh =
                         has_explicit_manual_refresh(ctx.raw_query, &body) || refresh_token;
-                    if let Some(legacy_provider) = SupportedProvider::ALL
-                        .into_iter()
-                        .find(|p| p.descriptor().setup.matches_legacy_account_alias(&id))
+                    let lookup_id = id.clone();
+                    let stored_account =
+                        run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await;
+                    if matches!(stored_account, Err(DbError::NotFound { .. }))
+                        && let Some(legacy_provider) = SupportedProvider::ALL
+                            .into_iter()
+                            .find(|p| p.descriptor().setup.matches_legacy_account_alias(&id))
                     {
                         let desc = legacy_provider.descriptor();
                         if !manual_refresh {
@@ -1523,9 +1511,13 @@ pub async fn handle(
                             );
                         }
                     };
-                    if let Some(legacy_provider) = SupportedProvider::ALL
-                        .into_iter()
-                        .find(|p| p.descriptor().setup.matches_legacy_account_alias(&id))
+                    let lookup_id = id.clone();
+                    let stored_account =
+                        run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await;
+                    if matches!(stored_account, Err(DbError::NotFound { .. }))
+                        && let Some(legacy_provider) = SupportedProvider::ALL
+                            .into_iter()
+                            .find(|p| p.descriptor().setup.matches_legacy_account_alias(&id))
                     {
                         let Some(payload) = build_login_command_payload(
                             &id,
@@ -1553,7 +1545,7 @@ pub async fn handle(
                             ctx.skip_csp,
                         ));
                     }
-                    let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
+                    let res = stored_account;
                     return Some(match res {
                         Ok(acc) => {
                             if let Some(raw) = acc["providerKind"].as_str()
@@ -3098,7 +3090,8 @@ async fn build_account_status_context(
             continue;
         }
         if let Some(first) = ws.first()
-            && (account_id.starts_with("default:") || account_id.starts_with("host:"))
+            && !account_generations.contains_key(account_id)
+            && af_protocol::providers::is_host_login_account_id(account_id)
             && let Some(snap) = crate::quota_summary::peek_usage_snapshot(
                 &ctx.state.usage_cache,
                 ctx.data_dir,
@@ -3881,7 +3874,9 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
         .filter(|(p, _)| *p == norm_provider)
         .map(|(_, g)| *g)
         .unwrap_or_else(|| {
-            if account_id.starts_with("default:") || account_id.starts_with("host:") {
+            if af_protocol::providers::account_source_is_host(
+                account.get("source").and_then(Value::as_str),
+            ) {
                 0
             } else {
                 account
@@ -4104,17 +4099,53 @@ fn infer_account_host_compatibility(account: &Value) -> &'static str {
     }
 }
 
+fn build_probe_all_candidates<'a>(
+    list: &'a [Value],
+    disabled: &[String],
+    has_verified_host: impl Fn(SupportedProvider) -> bool,
+) -> Vec<(SupportedProvider, String, Option<&'a Value>)> {
+    let mut candidates = Vec::new();
+    for provider in SupportedProvider::ALL
+        .into_iter()
+        .filter(|p| p.descriptor().quota_refresh == QuotaRefreshPolicy::AutomaticProbe)
+    {
+        let host_id = format!("default:{}", provider.id());
+        let host_id_taken = list.iter().any(|a| {
+            a.get("id").and_then(Value::as_str) == Some(host_id.as_str())
+                && !af_protocol::providers::account_source_is_host(
+                    a.get("source").and_then(Value::as_str),
+                )
+        });
+        let include_host = !is_provider_disabled(provider.id(), disabled)
+            && has_verified_host(provider)
+            && !host_id_taken
+            && !list
+                .iter()
+                .any(|a| is_host_quota_subscription_for(a, provider));
+        for acc in list {
+            if eligible_quota_subscription_for(acc, provider)
+                && let Some(id) = acc["id"].as_str()
+            {
+                candidates.push((provider, id.to_owned(), Some(acc)));
+            }
+        }
+        if include_host {
+            candidates.push((provider, host_id, None));
+        }
+    }
+    candidates
+}
+
 fn is_host_quota_subscription_for(account: &Value, provider: SupportedProvider) -> bool {
     let matches_provider = account["providerKind"]
         .as_str()
         .is_some_and(|raw| SupportedProvider::from_id(raw) == Ok(provider));
-    let host_alias = format!("host:{}", provider.id());
-    let default_alias = format!("default:{}", provider.id());
     matches_provider
         && account["authMode"] == "subscription_cli"
-        && (account["profileIsolation"] == "host_default"
-            || account["id"] == host_alias.as_str()
-            || account["id"] == default_alias.as_str())
+        && account["profileIsolation"] == "host_default"
+        && !af_protocol::providers::account_source_is_host(
+            account.get("source").and_then(Value::as_str),
+        )
 }
 
 fn eligible_quota_subscription_for(account: &Value, provider: SupportedProvider) -> bool {
@@ -4580,6 +4611,7 @@ fn build_default_legacy_probe_account(id: &str, legacy_provider: SupportedProvid
         "id": id,
         "providerKind": legacy_provider.id(),
         "label": format!("{} Default", desc.display_name),
+        "source": af_protocol::providers::AccountSource::HostLogin.as_str(),
         "authGeneration": 0_i64,
         "authMode": "subscription_cli",
         "profileIsolation": "host_default",
@@ -4748,6 +4780,23 @@ fn verify_existing_profile_components(
         }
     }
     Ok(())
+}
+
+fn reserved_account_id_rejection(
+    body: &Value,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let raw_id = body.get("id").and_then(Value::as_str)?;
+    if !af_protocol::providers::is_host_login_account_id(raw_id) {
+        return None;
+    }
+    Some(json_error_opts(
+        StatusCode::BAD_REQUEST,
+        "reserved_account_id",
+        "Account id is reserved for the host CLI login",
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
 }
 
 fn validate_create_provider_account_profile_input(
@@ -5203,25 +5252,36 @@ async fn handle_provider_login_session(
         PROVIDER_LOGIN_DEFAULT_TTL_SECS, ProviderLoginCommandRequest,
     };
 
-    let legacy_provider = SupportedProvider::ALL
-        .into_iter()
-        .find(|p| p.descriptor().setup.matches_legacy_account_alias(&id));
-    let (acc_id, kind, auth_generation, account_opt) = if let Some(provider) = legacy_provider {
-        (id.clone(), provider.id().to_string(), 0_u64, None)
-    } else {
-        let lookup_id = id.clone();
-        let acc = match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await {
-            Ok(acc) => acc,
+    let lookup_id = id.clone();
+    let (acc_id, kind, auth_generation, account_opt) =
+        match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await {
+            Ok(acc) => {
+                let acc_id = acc["id"].as_str().unwrap_or("").to_string();
+                let kind = acc["providerKind"].as_str().unwrap_or("").to_string();
+                let auth_gen = acc
+                    .get("authGeneration")
+                    .and_then(Value::as_i64)
+                    .and_then(|g| u64::try_from(g).ok())
+                    .unwrap_or(0);
+                (acc_id, kind, auth_gen, Some(acc))
+            }
+            Err(DbError::NotFound { .. }) => {
+                let Some(provider) = SupportedProvider::ALL
+                    .into_iter()
+                    .find(|p| p.descriptor().setup.matches_legacy_account_alias(&id))
+                else {
+                    return db_error_response(
+                        DbError::NotFound {
+                            code: "provider_account_not_found",
+                            message: format!("No provider account {id}"),
+                        },
+                        b1,
+                    );
+                };
+                (id.clone(), provider.id().to_string(), 0_u64, None)
+            }
             Err(err) => return db_error_response(err, b1),
         };
-        let acc_id = acc["id"].as_str().unwrap_or("").to_string();
-        let kind = acc["providerKind"].as_str().unwrap_or("").to_string();
-        let auth_gen = acc
-            .get("authGeneration")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        (acc_id, kind, auth_gen, Some(acc))
-    };
 
     match req {
         ProviderLoginCommandRequest::CopyCommand { .. } => json_error_opts(
@@ -7394,5 +7454,218 @@ exit 1
 
         let _ = db.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn create_provider_account_rejects_reserved_host_login_ids_with_400() {
+        let dir =
+            std::env::temp_dir().join(format!("af-reserved-acc-{}", af_desk_db::write::new_uuid()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(None).expect("db"));
+        let state = std::sync::Arc::new(crate::batch2_state::Batch2State::default());
+        let host_state =
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+        let ingress = crate::auth::IngressMode::Local;
+        let reserved_ids = [
+            "default",
+            "DEFAULT",
+            "default:claude",
+            "default:codex",
+            "default:agy",
+            "legacy:agy",
+            "host:claude",
+            "host:codex",
+            "host:agy",
+            "default:future-provider",
+            "host:future-provider",
+        ];
+        for reserved in reserved_ids {
+            let body = serde_json::json!({
+                "id": reserved,
+                "providerKind": "claude",
+                "label": "Reserved Test",
+                "authMode": "subscription_cli",
+                "profileIsolation": "host_default",
+            })
+            .to_string();
+            let ctx = crate::routes_batch2::Batch2Context {
+                db: &db,
+                state: &state,
+                server_state: None,
+                tailscale_serve: None,
+                ssh_attach: None,
+                ingress_mode: &ingress,
+                attach_session: None,
+                actor: "desktop_owner:local-human",
+                origin: None,
+                peer_ip: None,
+                bearer_token: None,
+                tailscale_ingress_host: None,
+                tailscale_authenticated: false,
+                data_dir: &dir,
+                host_state: &host_state,
+                model_discovery: None,
+                install_token: "",
+                version: "test",
+                port: 0,
+                csp_host: None,
+                skip_csp: true,
+                raw_query: None,
+                content_type: Some("application/json"),
+                body: body.as_bytes(),
+            };
+            let res = super::handle(&http::Method::POST, "/provider-accounts", &ctx)
+                .await
+                .expect("handled");
+            assert_eq!(res.status(), http::StatusCode::BAD_REQUEST, "{reserved}");
+            let bytes = http_body_util::BodyExt::collect(res.into_body())
+                .await
+                .expect("body")
+                .to_bytes();
+            let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(
+                payload["error"]["code"], "reserved_account_id",
+                "{reserved}"
+            );
+        }
+
+        let valid_body = serde_json::json!({
+            "id": "work-acc-1",
+            "providerKind": "claude",
+            "label": "Work Account",
+            "authMode": "subscription_cli",
+            "profileIsolation": "host_default",
+        })
+        .to_string();
+        let ctx = crate::routes_batch2::Batch2Context {
+            db: &db,
+            state: &state,
+            server_state: None,
+            tailscale_serve: None,
+            ssh_attach: None,
+            ingress_mode: &ingress,
+            attach_session: None,
+            actor: "desktop_owner:local-human",
+            origin: None,
+            peer_ip: None,
+            bearer_token: None,
+            tailscale_ingress_host: None,
+            tailscale_authenticated: false,
+            data_dir: &dir,
+            host_state: &host_state,
+            model_discovery: None,
+            install_token: "",
+            version: "test",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            content_type: Some("application/json"),
+            body: valid_body.as_bytes(),
+        };
+        let res = super::handle(&http::Method::POST, "/provider-accounts", &ctx)
+            .await
+            .expect("handled");
+        assert!(res.status().is_success(), "status={}", res.status());
+        let bytes = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .expect("body")
+            .to_bytes();
+        let created: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(
+            created["account"]["source"],
+            af_protocol::providers::AccountSource::Registered.as_str()
+        );
+
+        let _ = db.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stored_colliding_account_is_separated_from_host_login_by_source() {
+        let status_ctx = super::AccountStatusContext {
+            secrets_map: std::collections::BTreeMap::new(),
+            direct_ready: std::collections::HashSet::new(),
+            probes_map: std::collections::BTreeMap::new(),
+            windows_by_account: std::collections::HashMap::new(),
+            window_meta: std::collections::HashMap::new(),
+            usage_snapshots: std::collections::HashMap::new(),
+            account_generations: std::collections::HashMap::new(),
+        };
+        for provider in crate::providers::SupportedProvider::ALL {
+            let colliding_id = format!("default:{}", provider.id());
+            let stored = serde_json::json!({
+                "id": colliding_id,
+                "providerKind": provider.id(),
+                "label": "Stored Legacy",
+                "source": af_protocol::providers::AccountSource::Registered.as_str(),
+                "authMode": "subscription_cli",
+                "profileIsolation": "host_default",
+                "enabled": true,
+                "archivedAt": null,
+                "authGeneration": 3,
+            });
+            let host = super::build_default_legacy_probe_account(&colliding_id, provider);
+            let wrapped_stored =
+                super::wrap_provider_account_with_status(stored.clone(), &status_ctx);
+            let wrapped_host = super::wrap_provider_account_with_status(host.clone(), &status_ctx);
+            assert_eq!(
+                wrapped_stored["status"]["authGeneration"],
+                3,
+                "{}",
+                provider.id()
+            );
+            assert_eq!(
+                wrapped_host["status"]["authGeneration"],
+                0,
+                "{}",
+                provider.id()
+            );
+            assert!(super::is_host_quota_subscription_for(&stored, provider));
+            assert!(!super::is_host_quota_subscription_for(&host, provider));
+
+            let mixed = vec![host, stored.clone()];
+            let picked = super::select_active_account_for_provider(
+                &mixed,
+                provider.id(),
+                Some(&colliding_id),
+            )
+            .expect("registered account must win over host login");
+            assert_eq!(
+                picked["source"],
+                af_protocol::providers::AccountSource::Registered.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn probe_all_skips_host_synthesis_when_colliding_isolated_account_exists() {
+        let colliding_isolated = serde_json::json!({
+            "id": "default:codex",
+            "providerKind": "codex",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "enabled": true,
+            "archivedAt": null,
+            "authGeneration": 2,
+        });
+        let list = [colliding_isolated];
+        let with_collision = super::build_probe_all_candidates(&list, &[], |_| true);
+        let codex_with_collision: Vec<_> = with_collision
+            .iter()
+            .filter(|(p, _, _)| *p == crate::providers::SupportedProvider::Codex)
+            .collect();
+        assert_eq!(codex_with_collision.len(), 1);
+        assert!(codex_with_collision[0].2.is_some());
+
+        let without_collision = super::build_probe_all_candidates(&[], &[], |_| true);
+        let codex_without_collision: Vec<_> = without_collision
+            .iter()
+            .filter(|(p, _, _)| *p == crate::providers::SupportedProvider::Codex)
+            .collect();
+        assert_eq!(codex_without_collision.len(), 1);
+        assert!(codex_without_collision[0].2.is_none());
+        assert_eq!(codex_without_collision[0].1, "default:codex");
     }
 }

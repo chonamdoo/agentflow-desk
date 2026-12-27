@@ -54,16 +54,19 @@ pub fn select_active_account_for_provider(
 ) -> Option<Value> {
     let norm_provider = normalize_account_provider_kind(provider);
     if let Some(req_id) = requested_account_id {
+        if let Some(exact) = accounts.iter().find(|a| {
+            a.get("id").and_then(Value::as_str) == Some(req_id)
+                && !af_protocol::providers::account_source_is_host(
+                    a.get("source").and_then(Value::as_str),
+                )
+                && account_matches_enabled_provider(a, norm_provider)
+        }) {
+            return Some(exact.clone());
+        }
         if SupportedProvider::from_id(norm_provider)
             .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(req_id))
         {
             return None;
-        }
-        if let Some(exact) = accounts.iter().find(|a| {
-            a.get("id").and_then(Value::as_str) == Some(req_id)
-                && account_matches_enabled_provider(a, norm_provider)
-        }) {
-            return Some(exact.clone());
         }
     }
     accounts
