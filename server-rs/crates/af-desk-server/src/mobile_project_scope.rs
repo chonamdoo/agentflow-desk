@@ -461,6 +461,16 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::GlobalSafeNoProjectData,
     ),
     route_policy(
+        "/api/bots/knowledge-folders",
+        "/api/bots/knowledge-folders",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
+        "/api/bots/knowledge-folders/*",
+        "/api/bots/knowledge-folders/kf-1",
+        MobileReadScopePolicy::GlobalSafeNoProjectData,
+    ),
+    route_policy(
         "/api/bots/estop",
         "/api/bots/estop",
         MobileReadScopePolicy::GlobalSafeNoProjectData,

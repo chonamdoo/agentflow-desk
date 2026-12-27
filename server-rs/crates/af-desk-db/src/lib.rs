@@ -11,6 +11,7 @@ pub mod bot_browser_db;
 pub mod bot_dashboard;
 pub mod bot_genui;
 pub mod bot_home_skills;
+pub mod bot_knowledge_folders;
 pub mod bot_policy;
 pub mod bot_result_checklists;
 pub mod bot_skill_health;
@@ -152,6 +153,15 @@ pub use bot_approvals::{
     AttachPendingApprovalMetaInput, BotApprovalCardsResult, ConsumeLiveSessionQuestionInput,
     ConsumedLiveSessionQuestion, CreateLiveSessionQuestionInput, DenyBotApprovalInput,
     LiveSessionQuestionCreated,
+};
+pub use bot_knowledge_folders::{
+    BotKnowledgeFolderView, CreateKnowledgeFolderInput, ERR_INVALID_KNOWLEDGE_FOLDER,
+    ERR_INVALID_KNOWLEDGE_FOLDER_ACCESS, ERR_KNOWLEDGE_FOLDER_CONFLICT,
+    ERR_KNOWLEDGE_FOLDER_NOT_FOUND, KNOWLEDGE_ACCESS_NONE, KNOWLEDGE_ACCESS_READ_ONLY,
+    KNOWLEDGE_ACCESS_READ_WRITE, KnowledgeFolderBindingRecord, KnowledgeFolderRecord,
+    RecordKnowledgeFolderWriteEventInput, UpdateKnowledgeFolderInput,
+    UpsertKnowledgeFolderBindingInput, is_valid_binding_access, is_valid_default_access,
+    is_valid_knowledge_folder_id,
 };
 pub use bot_result_checklists::{
     BotResultChecklistItemRecord, BotResultChecklistResponse,

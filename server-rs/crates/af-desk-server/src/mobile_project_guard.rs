@@ -435,7 +435,7 @@ impl BoundResource {
                 "",
                 "api",
                 "bots",
-                "rooms" | "workflows" | "tool-output" | "approvals",
+                "rooms" | "workflows" | "tool-output" | "approvals" | "knowledge-folders",
                 ..,
             ] => None,
             ["", "api", "bots", id, ..] | ["", "api", "ag-ui" | "connectors", "bots", id, ..] => {

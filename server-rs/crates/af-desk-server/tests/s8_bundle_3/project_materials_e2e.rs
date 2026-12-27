@@ -2313,3 +2313,539 @@ async fn material_ref_queued_session_message_rejects_edit_and_allows_delete() {
     fs::write(&gate_release, "go").expect("release gate");
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
+    let harness = Harness::start("d27kf", None).await;
+    let mobile_std = harness.pair_token_for("mobile:standard", &["proj-a"]).await;
+    let mobile_ro = harness.pair_token("mobile:readonly").await;
+
+    let proj_a_dir = harness.root.join("proj-a");
+    let proj_b_dir = harness.root.join("proj-b");
+    let kb_dir = harness.root.join("obsidian-kb");
+    let kb_team_notes = kb_dir.join("team").join("notes");
+    let kb_team_notes2 = kb_dir.join("team").join("notes2");
+    let kb_plugins = kb_dir.join(".obsidian").join("plugins");
+    let outside_dir = harness.root.join("outside");
+    let kb_symlink = harness.root.join("obsidian-kb-link");
+    let vault_named = harness.root.join("vault");
+    for dir in [
+        &proj_a_dir,
+        &proj_b_dir,
+        &kb_team_notes,
+        &kb_team_notes2,
+        &kb_plugins,
+        &outside_dir,
+        &vault_named,
+    ] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+
+    let secret_sample = concat!("sk-ant-", "api03-", "TESTSECRET12345678901234567890");
+    fs::write(
+        kb_dir.join("readme.md"),
+        format!("# Team Vault\n\nWelcome to shared notes.\nToken: {secret_sample}\n"),
+    )
+    .expect("write readme");
+    fs::write(kb_team_notes.join("guide.markdown"), "Initial guide body\n").expect("write guide");
+    fs::write(kb_team_notes2.join("secret_sibling.md"), "Outside scope\n").expect("write sibling");
+    fs::write(kb_plugins.join("evil.md"), "plugin payload").expect("write plugin");
+    fs::write(kb_dir.join(".env"), "API_KEY=should-never-show").expect("write env");
+    fs::write(outside_dir.join("escape.md"), "outside vault").expect("write outside");
+    fs::write(kb_dir.join("hardlink_target.txt"), "linked").expect("write target");
+    fs::hard_link(
+        kb_dir.join("hardlink_target.txt"),
+        kb_dir.join("hardlink_copy.txt"),
+    )
+    .expect("hardlink");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&kb_dir, &kb_symlink).expect("symlink root");
+        std::os::unix::fs::symlink(
+            outside_dir.join("escape.md"),
+            kb_team_notes.join("escape_link.md"),
+        )
+        .expect("symlink note");
+    }
+
+    for (id, name, dir) in [
+        ("proj-a", "Alpha", &proj_a_dir),
+        ("proj-b", "Beta", &proj_b_dir),
+    ] {
+        let (st, _, body) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            "/api/projects",
+            Some(&json!({ "id": id, "name": name, "path": dir.display().to_string() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+    }
+
+    for (bid, harness_name, pid) in [
+        ("bot-a", "claude", "proj-a"),
+        ("bot-b", "codex", "proj-a"),
+        ("bot-c", "agy", "proj-b"),
+    ] {
+        let (st, _, body) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            "/api/bots",
+            Some(&json!({
+                "botId": bid,
+                "slug": bid,
+                "displayName": bid,
+                "role": "general",
+                "agentHarness": harness_name,
+                "projectId": pid
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+    }
+
+    let kb_str = kb_dir.display().to_string();
+    let (st, _, body) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/bots/knowledge-folders",
+        Some(&json!({ "label": "KB", "rootPath": kb_str, "confirmedByOwner": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "owner_confirmation_required");
+
+    let (st, _, body) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/bots/knowledge-folders",
+        Some(&json!({
+            "label": "KB",
+            "rootPath": kb_str,
+            "defaultAccess": "read_write",
+            "confirmedByOwner": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_knowledge_folder_access");
+
+    for (bad_path, expected_status) in [
+        (kb_symlink.display().to_string(), StatusCode::FORBIDDEN),
+        (vault_named.display().to_string(), StatusCode::FORBIDDEN),
+        (
+            harness.data_dir.display().to_string(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            harness.root.join("nonexistent").display().to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            kb_dir.join("readme.md").display().to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (st, _, body) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::POST,
+            "/api/bots/knowledge-folders",
+            Some(&json!({
+                "label": "Bad",
+                "rootPath": bad_path,
+                "confirmedByOwner": true
+            })),
+        )
+        .await;
+        assert_eq!(st, expected_status, "{bad_path}: {body}");
+    }
+
+    let (st, _, created) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/bots/knowledge-folders",
+        Some(&json!({
+            "label": "Team Obsidian",
+            "rootPath": kb_str,
+            "defaultAccess": "none",
+            "confirmedByOwner": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let folder_id = created["folder"]["folderId"]
+        .as_str()
+        .expect("folderId")
+        .to_string();
+
+    let (st, _, body) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PUT,
+        &format!("/api/bots/bot-a/knowledge-folders/{folder_id}"),
+        Some(&json!({
+            "access": "read_only",
+            "allowedSubpaths": [],
+            "confirmedByOwner": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let (st, _, body) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PUT,
+        &format!("/api/bots/bot-b/knowledge-folders/{folder_id}"),
+        Some(&json!({
+            "access": "read_write",
+            "allowedSubpaths": ["team/notes"],
+            "confirmedByOwner": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "owner_confirmation_required");
+
+    let (st, _, body) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PUT,
+        &format!("/api/bots/bot-b/knowledge-folders/{folder_id}"),
+        Some(&json!({
+            "access": "read_write",
+            "allowedSubpaths": ["team/notes"],
+            "confirmedByOwner": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let (st, _, listed_a) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        &format!("/api/bots/bot-a/knowledge-folders/{folder_id}/notes"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{listed_a}");
+    let paths_a: Vec<&str> = listed_a["notes"]
+        .as_array()
+        .expect("notes")
+        .iter()
+        .filter_map(|n| n["path"].as_str())
+        .collect();
+    assert!(paths_a.contains(&"readme.md"), "{paths_a:?}");
+    assert!(
+        paths_a.contains(&"team/notes/guide.markdown"),
+        "{paths_a:?}"
+    );
+    assert!(
+        !paths_a.iter().any(|p| p.contains(".obsidian")),
+        "{paths_a:?}"
+    );
+    assert!(!paths_a.iter().any(|p| p.contains(".env")), "{paths_a:?}");
+    assert!(
+        !paths_a.iter().any(|p| p.contains("escape_link")),
+        "{paths_a:?}"
+    );
+    assert!(
+        !paths_a.iter().any(|p| p.contains("hardlink")),
+        "{paths_a:?}"
+    );
+
+    let (st, _, note_a) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        &format!("/api/bots/bot-a/knowledge-folders/{folder_id}/note?path=readme.md"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{note_a}");
+    assert_eq!(note_a["redacted"], true, "{note_a}");
+    assert!(
+        !note_a["content"]
+            .as_str()
+            .expect("content")
+            .contains(secret_sample),
+        "{note_a}"
+    );
+
+    let (st, _, deny_a_write) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PUT,
+        &format!("/api/bots/bot-a/knowledge-folders/{folder_id}/note"),
+        Some(&json!({ "path": "readme.md", "content": "nope" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{deny_a_write}");
+    assert_eq!(
+        deny_a_write["error"]["code"],
+        "knowledge_folder_write_forbidden"
+    );
+
+    let (st, _, deny_c_read) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        &format!("/api/bots/bot-c/knowledge-folders/{folder_id}/note?path=readme.md"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{deny_c_read}");
+    assert_eq!(deny_c_read["error"]["code"], "knowledge_folder_forbidden");
+
+    let (st, _, write_ok) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PUT,
+        &format!("/api/bots/bot-b/knowledge-folders/{folder_id}/note"),
+        Some(&json!({ "path": "team/notes/todo.md", "content": "line 1\n", "mode": "write" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{write_ok}");
+
+    let (st, _, append_ok) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PUT,
+        &format!("/api/bots/bot-b/knowledge-folders/{folder_id}/note"),
+        Some(&json!({ "path": "team/notes/todo.md", "content": "line 2\n", "mode": "append" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{append_ok}");
+
+    let (st, _, read_b) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        &format!("/api/bots/bot-b/knowledge-folders/{folder_id}/note?path=team/notes/todo.md"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{read_b}");
+    assert_eq!(read_b["content"], "line 1\nline 2\n");
+
+    let (st, _, search_b) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        &format!("/api/bots/bot-b/knowledge-folders/{folder_id}/notes?q=line%202"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{search_b}");
+    assert_eq!(search_b["notes"].as_array().expect("notes").len(), 1);
+
+    for bad_target in [
+        "readme.md",
+        "team/notes2/secret_sibling.md",
+        ".obsidian/plugins/evil.md",
+        ".env",
+        "team/notes/../../outside/escape.md",
+        "team/notes/escape_link.md",
+        "team/notes/．ｅｎｖ.md",
+    ] {
+        let (st, _, body) = request_with_body(
+            harness.port(),
+            Some(TOKEN),
+            Method::PUT,
+            &format!("/api/bots/bot-b/knowledge-folders/{folder_id}/note"),
+            Some(&json!({ "path": bad_target, "content": "blocked" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{bad_target}: {body}");
+    }
+
+    let (st, _, estop_on) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/bots/estop",
+        Some(&json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{estop_on}");
+
+    let (st, _, estop_blocked) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PUT,
+        &format!("/api/bots/bot-b/knowledge-folders/{folder_id}/note"),
+        Some(&json!({ "path": "team/notes/todo.md", "content": "blocked by estop" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{estop_blocked}");
+    assert_eq!(estop_blocked["error"]["code"], "estop_active");
+
+    let (st, _, estop_off) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/bots/estop",
+        Some(&json!({ "active": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{estop_off}");
+
+    let (st, _, bind_c) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PUT,
+        &format!("/api/bots/bot-c/knowledge-folders/{folder_id}"),
+        Some(&json!({
+            "access": "read_only",
+            "allowedSubpaths": [],
+            "confirmedByOwner": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bind_c}");
+
+    let (st, _, read_c) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        &format!("/api/bots/bot-c/knowledge-folders/{folder_id}/note?path=readme.md"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{read_c}");
+
+    for (tok, is_ro) in [(&mobile_std, false), (&mobile_ro, true)] {
+        let check_denied = |st: StatusCode, body: &Value| {
+            assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+            let code = body["error"]["code"].as_str().unwrap_or("");
+            if is_ro {
+                assert!(
+                    matches!(code, "owner_required" | "forbidden" | "readonly_forbidden"),
+                    "unexpected ro error code: {body}"
+                );
+            } else {
+                assert_eq!(code, "owner_required", "{body}");
+            }
+        };
+
+        let (st, _, body) = request_with_body(
+            harness.port(),
+            Some(tok),
+            Method::POST,
+            "/api/bots/knowledge-folders",
+            Some(&json!({
+                "label": "Mobile Hack",
+                "rootPath": kb_str,
+                "confirmedByOwner": true
+            })),
+        )
+        .await;
+        check_denied(st, &body);
+
+        let (st, _, body) = request_with_body(
+            harness.port(),
+            Some(tok),
+            Method::PATCH,
+            &format!("/api/bots/knowledge-folders/{folder_id}"),
+            Some(&json!({ "label": "Renamed", "confirmedByOwner": true })),
+        )
+        .await;
+        check_denied(st, &body);
+
+        let (st, _, body) = request_with_body(
+            harness.port(),
+            Some(tok),
+            Method::DELETE,
+            &format!("/api/bots/knowledge-folders/{folder_id}?confirmedByOwner=true"),
+            None,
+        )
+        .await;
+        check_denied(st, &body);
+
+        let (st, _, body) = request_with_body(
+            harness.port(),
+            Some(tok),
+            Method::PUT,
+            &format!("/api/bots/bot-a/knowledge-folders/{folder_id}"),
+            Some(&json!({ "access": "read_write", "confirmedByOwner": true })),
+        )
+        .await;
+        check_denied(st, &body);
+
+        let (st, _, list_m) = request_with_body(
+            harness.port(),
+            Some(tok),
+            Method::GET,
+            "/api/bots/knowledge-folders",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{list_m}");
+        let raw_list = list_m.to_string();
+        assert!(!raw_list.contains("rootPath"), "{raw_list}");
+        assert!(!raw_list.contains(&kb_str), "{raw_list}");
+    }
+
+    let (st, _, scoped_view) = request_with_body(
+        harness.port(),
+        Some(&mobile_std),
+        Method::GET,
+        &format!("/api/bots/knowledge-folders/{folder_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{scoped_view}");
+    let scoped_bindings = scoped_view["folder"]["bindings"]
+        .as_array()
+        .expect("bindings");
+    assert!(
+        scoped_bindings.iter().all(|b| b["botId"] != "bot-c"),
+        "foreign bot leaked: {scoped_bindings:?}"
+    );
+    assert!(!scoped_view.to_string().contains("rootPath"));
+
+    let (st, _, ro_write) = request_with_body(
+        harness.port(),
+        Some(&mobile_ro),
+        Method::PUT,
+        &format!("/api/bots/bot-b/knowledge-folders/{folder_id}/note"),
+        Some(&json!({ "path": "team/notes/todo.md", "content": "ro denied" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_write}");
+    assert!(
+        matches!(
+            ro_write["error"]["code"].as_str(),
+            Some("readonly_forbidden" | "forbidden")
+        ),
+        "{ro_write}"
+    );
+
+    let db = harness.open_db();
+    let write_event_payloads: Vec<String> = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT payload FROM events WHERE type = 'bot.knowledge_folder.note_written' ORDER BY seq ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .expect("query write events");
+    assert_eq!(write_event_payloads.len(), 2, "{write_event_payloads:?}");
+    for payload in &write_event_payloads {
+        assert!(!payload.contains("line 1"), "{payload}");
+        assert!(!payload.contains("line 2"), "{payload}");
+        assert!(!payload.contains(&kb_str), "{payload}");
+    }
+
+    harness.shutdown().await;
+}

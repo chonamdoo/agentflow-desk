@@ -622,6 +622,52 @@ pub fn rename_child_noreplace(
     }
 }
 
+#[cfg(unix)]
+pub fn rename_child_replace_nofollow(
+    parent: &PinnedDir,
+    from: &str,
+    to: &str,
+) -> std::io::Result<()> {
+    use rustix::fs::renameat;
+    if !is_single_safe_component(from) || !is_single_safe_component(to) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid rename segment",
+        ));
+    }
+    match stat_child_nofollow(parent, to) {
+        Ok(st) => {
+            if st.is_symlink || !st.is_file || st.nlink > 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "destination must be a regular single-link file",
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    renameat(&parent.fd, from, &parent.fd, to).map_err(errno_to_io)
+}
+
+#[cfg(not(unix))]
+pub fn rename_child_replace_nofollow(
+    _parent: &PinnedDir,
+    from: &str,
+    to: &str,
+) -> std::io::Result<()> {
+    if !is_single_safe_component(from) || !is_single_safe_component(to) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid rename segment",
+        ));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic knowledge folder write requires unix openat/renameat",
+    ))
+}
+
 #[cfg(not(unix))]
 pub fn rename_child_noreplace(
     parent: &PinnedDir,

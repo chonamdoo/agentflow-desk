@@ -2263,6 +2263,33 @@ gates:
 3. 켜 둔 동안 Mac이 자거나 서버가 꺼져서 받지 못한 글은 다시 켜졌을 때 모두 처리한다. 텔레그램이 보관하는 24시간을 넘긴 글은 받을 수 없다. 같은 글은 한 번만 실행한다.
 4. 자동으로 받은 글의 짝짓기·권한·허용 목록 검사와 답의 승인은 직접 동기화할 때와 같다. 답은 매번 승인해야 나간다.
 
+### 26.13 봇 공용 지식 폴더 (`knowledge-folders`, D27-Server #3)
+
+데스크톱 소유자가 로컬 마크다운 보관함(Obsidian 볼트 또는 팀 마크다운 폴더)을 공용 지식 폴더로 등록하고, 봇별 접근 범위(`none` | `read_only` | `read_write`)와 허용 하위 경로(`allowedSubpaths`)를 명시적으로 묶는다. 저장은 `<home>/agentflow.db` 마이그레이션 `server-rs/crates/af-desk-db/migrations/20261227060000_bot_knowledge_folders/migration.sql`의 `bot_knowledge_folders`·`bot_knowledge_folder_bindings` 표를 쓰고, 구현 모듈은 `server-rs/crates/af-desk-server/src/bot_knowledge_folder.rs`에 격리한다.
+
+| 경로 | 메서드 | 권한 | 동작 |
+|---|---|---|---|
+| `/api/bots/knowledge-folders` | `GET` | 소유자·인증 클라이언트 | 등록된 폴더와 연결 목록 조회. 모바일 토큰(`mobile:*`)은 `rootPath`를 생략하고 프로젝트 범위 안의 봇 연결만 반환한다. |
+| `/api/bots/knowledge-folders` | `POST` | 소유자 전용 (`confirmedByOwner: true`) | `{ label, rootPath, defaultAccess?: "none" \| "read_only", confirmedByOwner: true }` 등록. `defaultAccess` 기본값은 `"none"`이며 `"read_write"`는 거부한다. |
+| `/api/bots/knowledge-folders/:folderId` | `GET` | 소유자·인증 클라이언트 | 단일 폴더 조회. 모바일은 `rootPath` 생략 및 범위 필터 적용. |
+| `/api/bots/knowledge-folders/:folderId` | `PATCH` | 소유자 전용 (`confirmedByOwner: true`) | `label`·`defaultAccess`(`"none"` \| `"read_only"`) 수정. `rootPath` 제자리 변경은 허용하지 않는다. |
+| `/api/bots/knowledge-folders/:folderId` | `DELETE` | 소유자 전용 (`confirmedByOwner: true`) | 폴더와 연결 삭제(`confirmedByOwner` 본문 또는 쿼리 파라미터 필수). |
+| `/api/bots/:botId/knowledge-folders` | `GET` | 소유자·인증 클라이언트 | 봇이 연결됐거나 기본 읽기가 열린 폴더 목록과 유효 권한 조회(모바일은 `rootPath` 생략). |
+| `/api/bots/:botId/knowledge-folders/:folderId` | `GET` | 소유자·인증 클라이언트 | 특정 폴더에 대한 봇의 유효 접근 범위 조회(모바일은 `rootPath` 생략). |
+| `/api/bots/:botId/knowledge-folders/:folderId` | `PUT` | 소유자 전용 (`confirmedByOwner: true`) | `{ access: "none" \| "read_only" \| "read_write", allowedSubpaths?: string[], confirmedByOwner: true }` 설정. `read_write`는 `owner_confirmed = 1`일 때만 유효하다. |
+| `/api/bots/:botId/knowledge-folders/:folderId` | `DELETE` | 소유자 전용 (`confirmedByOwner: true`) | 명시적 봇 연결 해제. |
+| `/api/bots/:botId/knowledge-folders/:folderId/notes` | `GET` | 유효 권한 `read_only` \| `read_write` | `.md`·`.markdown`·`.txt` 목록 및 검색(`prefix`, `q`, `limit` 최대 500). 검색 스니펫은 `af-redact`로 마스킹한다. |
+| `/api/bots/:botId/knowledge-folders/:folderId/note?path=...` | `GET` | 유효 권한 `read_only` \| `read_write` | 단일 노트 읽기(최대 512 KiB, UTF-8, `af-redact` 마스킹 및 `redacted` 반환). |
+| `/api/bots/:botId/knowledge-folders/:folderId/note` | `PUT` | `owner_confirmed = 1`인 `read_write` | `{ path, content, mode?: "write" \| "append" }` 원자적 쓰기(512 KiB 상한). `mobile:readonly`와 `estop_active`를 `403`으로 차단하고 감사 이벤트 `bot.knowledge_folder.note_written`을 기록한다(원문·호스트 경로 미기록). |
+
+**보안 불변식 (fail-closed):**
+
+- 모바일(`mobile:readonly`, `mobile:standard`)의 폴더·연결 변경 요청은 모두 `403 owner_required`로 거부한다.
+- 폴더 등록 시 심볼릭 링크, 없는 경로, 파일, 루트·시스템 디렉터리, `$HOME` 자체, `.ssh`·`.aws`·`.gnupg`·`vault`·`AFDESK_HOME`·`CODEDEN_HOME`·`data_dir`·`LoginGuard` 보호 경로와 겹치는 경로를 거부한다.
+- 모든 노트 접근은 `PinnedDir` + `openat`/`O_NOFOLLOW`로 수행하며, `..`, 절대 경로, 역슬래시, 제어·bidi·전각 우회 문자, 하드링크(`nlink > 1`), `.obsidian/**`·`.git/**`·`.agent-flow/**`·`vault/**`, 비밀 파일명(`.env*`, `credentials*`, `secrets*`, 키·인증서), 비대상 확장자를 차단한다.
+- 쓰기는 `is_estop_active()` 시 `403 estop_active`로 차단하고, 비-Unix 환경에서는 `501 unsupported_platform`으로 닫아 실패한다. Unix에서는 동일 부모 `PinnedDir` 안에서 `O_CREAT | O_EXCL | O_NOFOLLOW` 임시 파일(`0600`)과 `sync_all()` 뒤 `renameat`으로 원자 교체한다.
+- 공용 지식 폴더 접근은 봇의 백킹 프로바이더 이름과 무관하게 모든 봇에 동일하게 적용한다(`ADR-0013 §2.8`).
+
 ## 27. 모바일 QA (#135)
 
 모바일 QA는 Desk 서버 DB(`<home>/agentflow.db`, 마이그레이션 `server-rs/crates/af-desk-db/migrations/20261126203756_qa_persistence`)와 Mac 실행기(`app-qa` CLI, P1에서는 `codeden qa-node`)가 담당하는 별도 도메인이다. `af` 원장·중단 프로토콜의 일부가 아니며 모델 13(`design/model/src/bin/qa_lease_model.rs`)이 임대·결과·취소 불변식을 검증한다.
