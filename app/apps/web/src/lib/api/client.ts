@@ -282,7 +282,7 @@ export interface CodeDenClient extends AfCompositionsApi {
    * "Compact now": the next turn starts from a handoff of the conversation. A running turn is
    * interrupted and the waiting messages then go out in order. Rejects with 409 when archived.
    */
-  compactSession(sessionId: string): Promise<CompactSessionResponse>;
+  compactSession(sessionId: string, body?: { focus?: string }): Promise<CompactSessionResponse>;
   respond(sessionId: string, requestId: string, response: RuntimeResponse): Promise<void>;
   startSession(input: StartSessionRequestInit): Promise<StartSessionResponse>;
   sessionPolicy?: {
@@ -499,7 +499,11 @@ export interface CodeDenClient extends AfCompositionsApi {
     signal?: AbortSignal,
   ): Promise<MentionCandidate[]>;
   /** The session's `/` commands and skills for the composer, sorted by name. */
-  listSlashCommands(sessionId: string, signal?: AbortSignal): Promise<SlashCommand[]>;
+  listSlashCommands(
+    sessionId: string,
+    signal?: AbortSignal,
+    provider?: string,
+  ): Promise<SlashCommand[]>;
   /** `@` mention candidates from the project folder, for the New session draft. */
   searchProjectMentions(
     projectId: string,

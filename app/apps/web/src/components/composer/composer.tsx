@@ -24,6 +24,7 @@ import {
   wasHomeProjectErrorShownInline,
 } from "@/components/orchestration/home-project-request-controller";
 import { Button } from "@/components/ui/button";
+import { usageKeys } from "@/components/usage/api";
 import { type SendMode, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import {
@@ -78,6 +79,11 @@ import { useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
 import { parseSideChatDraft } from "./side-chat-command";
 import { SideChatMenuItem } from "./side-chat-item";
+import {
+  COMPACT_FOCUS_MAX_BYTES,
+  measureCompactFocusBytes,
+  parseCompactSlashDraft,
+} from "./slash-command-compat";
 import { clearSubmittedDraft } from "./submitted-draft";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
 import { useComposerSuggestions } from "./use-composer-suggestions";
@@ -530,6 +536,7 @@ export function SessionComposer({
   const goToSideChat = useOpenSideChat();
   const sideChatEntry = useSideChatEntry(session);
   const [sideChatPending, setSideChatPending] = useState(false);
+  const [compactPending, setCompactPending] = useState(false);
   const [validatingSession, setValidatingSession] = useState<{
     readonly token: number;
     readonly sessionId: string;
@@ -721,6 +728,7 @@ export function SessionComposer({
     isValidatingHere ||
     send.isPending ||
     sideChatPending ||
+    compactPending ||
     interceptedSend.isPending ||
     interceptSending ||
     updatingOptions;
@@ -778,6 +786,78 @@ export function SessionComposer({
         .finally(() => {
           inFlightSendSessionsRef.current.delete(targetSessionId);
           setSideChatPending(false);
+        });
+      return;
+    }
+    const compactDraft = parseCompactSlashDraft(input.text);
+    if (compactDraft) {
+      if (submittedDraft.pmIssue || submittedDraft.recipient) {
+        toast.error(
+          lang === "ko"
+            ? "압축하기 전에 대상 연결을 해제해 주세요"
+            : "Clear the linked target before compacting",
+        );
+        return;
+      }
+      if (input.attachments && input.attachments.length > 0) {
+        toast.error(
+          lang === "ko"
+            ? "문맥 압축에는 파일을 첨부할 수 없어요"
+            : "Compaction does not support attachments",
+        );
+        return;
+      }
+      if (provider && provider.capabilities.compact !== true) {
+        toast.error(
+          lang === "ko"
+            ? "이 프로바이더는 수동 문맥 압축을 지원하지 않아요"
+            : "This provider does not support manual compaction",
+        );
+        return;
+      }
+      if (
+        compactDraft.focus &&
+        measureCompactFocusBytes(compactDraft.focus) > COMPACT_FOCUS_MAX_BYTES
+      ) {
+        toast.error(
+          lang === "ko"
+            ? `압축 초점은 ${COMPACT_FOCUS_MAX_BYTES}바이트 이하여야 해요`
+            : `Compact focus must be ${COMPACT_FOCUS_MAX_BYTES} bytes or less`,
+        );
+        return;
+      }
+      if (isClientDisconnected()) {
+        toast.error(
+          lang === "ko" ? "문맥 압축을 요청하지 못했습니다" : "Couldn't compact the session",
+          { description: offlineActionErrorMessage(lang) },
+        );
+        return;
+      }
+      inFlightSendSessionsRef.current.add(targetSessionId);
+      const restore = clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
+      setCompactPending(true);
+      const body = compactDraft.focus ? { focus: compactDraft.focus } : undefined;
+      void client
+        .compactSession(targetSessionId, body)
+        .then(() => {
+          if (epoch !== getComposerDraftAuthEpoch()) return;
+          void queryClient.invalidateQueries({ queryKey: usageKeys.session(targetSessionId) });
+          toast(lang === "ko" ? "문맥 압축을 요청했습니다" : "Compaction requested");
+          onMessageSent?.();
+          onSendSuccess?.(targetProjectId);
+        })
+        .catch((e: unknown) => {
+          if (epoch !== getComposerDraftAuthEpoch()) return;
+          restore(e);
+          onSendErrorRef.current?.(e);
+          toast.error(
+            lang === "ko" ? "문맥 압축을 요청하지 못했습니다" : "Couldn't compact the session",
+            { description: e instanceof Error ? e.message : String(e) },
+          );
+        })
+        .finally(() => {
+          inFlightSendSessionsRef.current.delete(targetSessionId);
+          setCompactPending(false);
         });
       return;
     }
@@ -892,7 +972,13 @@ export function SessionComposer({
     <div ref={attachMountRef} className="contents">
       <Composer
         draftKey={session.id}
-        source={{ kind: "session", sessionId: session.id, sideChatDisabledReason, homeMentions }}
+        source={{
+          kind: "session",
+          sessionId: session.id,
+          provider: session.provider,
+          sideChatDisabledReason,
+          homeMentions,
+        }}
         placeholder={
           compact
             ? t("composer.sideChatPlaceholder")
