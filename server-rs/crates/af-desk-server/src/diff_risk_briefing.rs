@@ -421,18 +421,49 @@ fn has_shell_control_syntax(script: &str) -> bool {
         || script.contains('|')
 }
 
-fn quoted_token_contains_sensitive_flag_or_key(unquoted: &str) -> bool {
-    if !unquoted.chars().any(char::is_whitespace) {
+fn is_pure_single_header_token(unquoted: &str) -> bool {
+    let Some(colon) = unquoted.find(':') else {
+        return false;
+    };
+    let name = unquoted[..colon].trim();
+    let value = unquoted[colon + 1..].trim();
+    if name.is_empty()
+        || value.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || !(af_redact::is_sensitive_header_name(name) || is_secret_env_key(name))
+    {
+        return false;
+    }
+    !value.split_whitespace().any(|part| {
+        let piece = part.trim_matches(['"', '\'', '\\']);
+        is_sensitive_cli_flag(piece)
+            || is_sensitive_header_label(piece)
+            || piece
+                .split_once('=')
+                .is_some_and(|(key, _)| is_sensitive_cli_flag(key) || is_secret_env_key(key))
+    })
+}
+
+fn token_contains_sensitive_flag_or_key(unquoted: &str) -> bool {
+    if !unquoted.chars().any(char::is_whitespace) || is_pure_single_header_token(unquoted) {
         return false;
     }
     unquoted.split_whitespace().any(|part| {
-        let piece = strip_matching_quotes(part);
-        if is_sensitive_cli_flag(piece) || is_sensitive_header_label(piece) {
+        let cleaned = part.trim_matches(['"', '\'', '\\']);
+        if is_sensitive_cli_flag(cleaned) || is_sensitive_header_label(cleaned) {
             return true;
         }
-        piece
-            .split_once('=')
-            .is_some_and(|(key, _)| is_sensitive_cli_flag(key) || is_secret_env_key(key))
+        if let Some((lhs, rhs)) = cleaned.split_once('=') {
+            let key = lhs.trim_matches(['"', '\'', '\\']);
+            let val = rhs.trim_matches(['"', '\'', '\\']);
+            return is_sensitive_cli_flag(key)
+                || is_secret_env_key(key)
+                || is_sensitive_cli_flag(val)
+                || is_sensitive_header_label(val);
+        }
+        false
     })
 }
 
@@ -488,16 +519,17 @@ pub fn sanitize_command_for_display(raw: &str) -> Option<String> {
     let mut redact_next = false;
 
     for tok in tokens {
+        let unquoted = strip_matching_quotes(&tok);
+        let lower = unquoted.to_ascii_lowercase();
+
+        if is_shell_wrapper_bin(unquoted) || token_contains_sensitive_flag_or_key(unquoted) {
+            return None;
+        }
+
         if redact_next {
             out.push("[REDACTED]".to_string());
             redact_next = false;
             continue;
-        }
-        let unquoted = strip_matching_quotes(&tok);
-        let lower = unquoted.to_ascii_lowercase();
-
-        if is_shell_wrapper_bin(unquoted) {
-            return None;
         }
 
         if let Some(redacted_header) = redact_header_token(&tok) {
@@ -522,10 +554,6 @@ pub fn sanitize_command_for_display(raw: &str) -> Option<String> {
             out.push(tok);
             redact_next = true;
             continue;
-        }
-
-        if unquoted != tok && quoted_token_contains_sensitive_flag_or_key(unquoted) {
-            return None;
         }
 
         out.push(tok);
@@ -1599,6 +1627,33 @@ mod tests {
         assert_eq!(
             sanitize_command_for_display("wrapper \"run --password secret\""),
             None
+        );
+        assert_eq!(
+            sanitize_command_for_display("tool --password /bin/bash"),
+            None
+        );
+        assert_eq!(
+            sanitize_command_for_display("tool \"--password hunter2\""),
+            None
+        );
+        assert_eq!(
+            sanitize_command_for_display("tool \"--password hunter2 --retries=3\""),
+            None
+        );
+        assert_eq!(
+            sanitize_command_for_display("make test ARGS=\"--token abc123\""),
+            None
+        );
+        assert_eq!(
+            sanitize_command_for_display(
+                "wrapper \"curl --password hunter2 -H 'Authorization: Bearer abc'\""
+            ),
+            None
+        );
+        assert_eq!(
+            sanitize_command_for_display("curl -H \"Authorization: Bearer abc123\" https://x")
+                .as_deref(),
+            Some("curl -H \"Authorization: Bearer [REDACTED]\" https://x")
         );
         assert_eq!(
             sanitize_command_for_display("tool \"--password\" sample123").as_deref(),
