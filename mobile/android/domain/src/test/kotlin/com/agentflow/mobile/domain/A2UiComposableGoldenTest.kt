@@ -4,6 +4,7 @@ import com.agentflow.mobile.core.model.A2UiComposer
 import com.agentflow.mobile.core.model.A2UiPolicyText
 import com.agentflow.mobile.core.model.A2UiSurface
 import com.agentflow.mobile.core.model.A2UiSurfaceReader
+import com.agentflow.mobile.core.model.ComposedCard
 import com.agentflow.mobile.core.model.ComposedType
 import com.agentflow.mobile.core.model.ComposedVerdict
 import com.agentflow.mobile.core.model.GenUiAllowedKind
@@ -159,6 +160,94 @@ class A2UiComposableGoldenTest {
     }
 
     @Test
+    fun aMultipleSelectionPickerKeepsAnOrderedListInTheModelAndSendsEveryPick() {
+        val options = """"options":[{"id":"a","label":"가"},{"id":"b","label":"나"},{"id":"c","label":"다"}]"""
+        fun card(model: String, variant: String) = A2UiComposer.compose(
+            surfaceWith(
+                model,
+                """{"id":"root","component":"Card","child":"col"}""",
+                """{"id":"col","component":"Column","children":["pick","go"]}""",
+                """{"id":"pick","component":"ChoicePicker","label":"대상","value":{"@path":"/picks"},$variant$options}""",
+                """{"id":"go","component":"Button","text":"보내기","enabled":{"@call":"required","args":{"value":{"@path":"/picks"}}},""" +
+                    """"action":{"event":{"name":"form.submit","context":{"picks":{"@path":"/picks"}}}}}""",
+            ),
+        ).let { (it as ComposedVerdict.Rendered).card }
+        val multiple = """"variant":"multipleSelection","""
+        val single = """"variant":"mutuallyExclusive","""
+
+        val parsed = listOf(
+            card("""{"picks":["b","b","a"]}""", ""),
+            card("""{"picks":"b"}""", multiple),
+            card("{}", multiple),
+            card("""{"picks":"b"}""", single),
+        ).map { it.inputs.single().multiple to it.inputs.single().picked() }
+        assertEquals(listOf(true to listOf("b", "a"), true to listOf("b"), true to emptyList(), false to listOf("b")), parsed)
+
+        val start = card("""{"picks":["b"]}""", multiple)
+        fun toggle(from: ComposedCard, id: String): ComposedCard {
+            val input = from.inputs.single()
+            return (A2UiComposer.live(start, mapOf(input.key to input.toggled(input.value, id))) as ComposedVerdict.Rendered).card
+        }
+        val added = toggle(start, "a")
+        assertEquals(listOf("b", "a"), added.surface?.dataModel?.get("picks"))
+        assertEquals("대상: 나, 가", added.reply(added.buttons.single(), emptyMap()))
+        val removed = toggle(added, "b")
+        assertEquals(listOf("a"), removed.surface?.dataModel?.get("picks"))
+        val emptied = toggle(removed, "a")
+        assertEquals(emptyList<String>(), emptied.surface?.dataModel?.get("picks"))
+        assertEquals("false", emptied.buttons.single().value)
+
+        val restored = listOf("""{"picks":"b"}""", """{"picks":["b","b"]}""").map { model ->
+            val card = card(model, multiple)
+            val input = card.inputs.single()
+            val back = input.toggled(input.toggled(input.value, "a"), "a")
+            (A2UiComposer.live(card, mapOf(input.key to back)) as ComposedVerdict.Rendered).card.surface?.dataModel?.get("picks")
+        }
+        assertEquals(listOf(listOf("b"), listOf("b")), restored)
+    }
+
+    @Test
+    fun requiredInputsAndChecksCloseTheButtonUntilTheyAreMet() {
+        fun open(field: String, model: String, typed: Map<String, String> = emptyMap(), button: String = ""): Boolean {
+            val composed = A2UiComposer.compose(
+                surfaceWith(
+                    model,
+                    """{"id":"root","component":"Card","child":"col"}""",
+                    """{"id":"col","component":"Column","children":["go","field"]}""",
+                    """{"id":"field",$field}""",
+                    """{"id":"go","component":"Button","text":"보내기",$button"action":{"event":{"name":"form.submit"}}}""",
+                ),
+            ) as ComposedVerdict.Rendered
+            val live = A2UiComposer.live(composed.card, typed) as ComposedVerdict.Rendered
+            return live.card.buttons.single().value == "true"
+        }
+        val pick = """"component":"ChoicePicker","variant":"multipleSelection","required":true,"options":[{"id":"a","label":"가"}]"""
+        val bound = """$pick,"value":{"@path":"/v"}"""
+        val text = """"component":"TextField","label":"이름","value":{"@path":"/v"}"""
+        val rule = """[{"condition":{"@call":"required","args":{"value":{"@path":"/v"}}},"message":"고르세요"}]"""
+        val cases = listOf(
+            "empty list" to open(bound, """{"v":[]}"""),
+            "blank entry" to open(bound, """{"v":[""]}"""),
+            "unknown option" to open(bound, """{"v":["gone"]}"""),
+            "picked" to open(bound, "{}", mapOf("/v" to """["a"]""")),
+            "unbound empty" to open(pick, "{}"),
+            "unbound picked" to open(pick, "{}", mapOf("field" to """["a"]""")),
+            "blank text" to open("""$text,"required":true""", """{"v":" "}"""),
+            "typed text" to open("""$text,"required":true""", "{}", mapOf("/v" to "남두")),
+            "unchecked box" to open(""""component":"CheckBox","label":"동의","required":true,"value":{"@path":"/v"}""", """{"v":false}"""),
+            "input check unmet" to open("""$text,"checks":$rule""", "{}"),
+            "input check met" to open("""$text,"checks":$rule""", """{"v":"x"}"""),
+            "button check unmet" to open(text, "{}", button = """"@checks":$rule,"""),
+            "button check met" to open(text, """{"v":"x"}""", button = """"@checks":$rule,"""),
+            "broken checks" to open("""$text,"checks":true""", """{"v":"x"}"""),
+        )
+        assertEquals(
+            listOf("picked", "unbound picked", "typed text", "input check met", "button check met"),
+            cases.filter { it.second }.map { it.first },
+        )
+    }
+
+    @Test
     fun splitLabelsAreJudgedAsOnePhraseAndUnreadableConditionsStayClosed() {
         fun button(first: String, second: String, enabled: String = "true") = surface(
             """{"id":"root","component":"Card","child":"go"}""",
@@ -185,7 +274,11 @@ class A2UiComposableGoldenTest {
     ).jsonObject
 
     private fun surface(vararg components: String): A2UiSurface {
-        val content = Json.parseToJsonElement("""{"components":[${components.joinToString(",")}],"dataModel":{}}""").jsonObject
+        return surfaceWith("{}", *components)
+    }
+
+    private fun surfaceWith(model: String, vararg components: String): A2UiSurface {
+        val content = Json.parseToJsonElement("""{"components":[${components.joinToString(",")}],"dataModel":$model}""").jsonObject
         return requireNotNull(A2UiSurfaceReader.unlinked(content, "local"))
     }
 

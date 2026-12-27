@@ -9,11 +9,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
@@ -21,6 +27,7 @@ import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -96,6 +103,69 @@ class ProjectSessionChoiceRenderTest {
         assertTrue(submitted.isEmpty())
         composeRule.onNodeWithText("계속").performScrollTo().performClick()
         assertEquals(listOf("카나리 배포"), submitted)
+    }
+
+    @Test
+    fun severalPicksSurvivePagingAndAreSentTogetherUntilTheCardIsClosed() {
+        val picker = """{"component":"ChoicePicker","id":"c4","label":"전략","variant":"multipleSelection","""
+        val second = """{"component":"ChoicePicker","id":"c7","label":"시각","options":[{"id":"now","label":"지금"}],"value":{"@path":"/when"}},"""
+        val blocks = expressChoice
+            .replace("""{"component":"ChoicePicker","id":"c4",""", second + picker)
+            .replace(""""c4","c5"]""", """"c4","c7","c5"]""")
+            .replace(""""context":{"selected":{"@path":"/selected"}},""", "")
+        val submitted = mutableListOf<String>()
+        var enabled by mutableStateOf(true)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    SessionMessageRow(assistantMessage(blocks = blocks), if (enabled) { text -> submitted += text } else null)
+                }
+            }
+        }
+        fun option(id: String) = composeRule.onNodeWithTag("composed_option_$id").performScrollTo()
+        fun turn(to: String) = composeRule.onNodeWithTag("composed_$to").performScrollTo().performClick()
+
+        option("canary").assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Checkbox)).assertIsOff().performClick()
+        option("bluegreen").performClick().assertIsOn()
+        option("canary").assertIsOn().performClick().assertIsOff().performClick()
+        turn("next")
+        option("now").assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton)).performClick()
+        turn("prev")
+        option("bluegreen").assertIsOn()
+        turn("next")
+        composeRule.onNodeWithText("계속").performScrollTo().performClick()
+        assertEquals(listOf("배포 전략 선택\n전략: 블루그린 배포, 카나리 배포\n시각: 지금"), submitted)
+
+        composeRule.runOnIdle { enabled = false }
+        turn("prev")
+        option("canary").assertIsNotEnabled().performClick().assertIsOn()
+        assertEquals(1, submitted.size)
+    }
+
+    @Test
+    fun aSinglePickerSessionCardTakesSeveralPicksButNeverAnEmptyAnswer() {
+        val blocks = expressChoice.replace(""""id":"c4",""", """"id":"c4","variant":"multipleSelection",""")
+        val submitted = mutableListOf<String>()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    SessionMessageRow(assistantMessage(blocks = blocks), onChoiceSubmit = { submitted += it })
+                }
+            }
+        }
+        fun option(id: String) = composeRule.onNodeWithTag("composed_option_$id").performScrollTo()
+        fun send() = composeRule.onNodeWithTag("composed_button_c5").performScrollTo()
+
+        send().assertIsNotEnabled().performClick()
+        assertTrue(submitted.isEmpty())
+        option("canary").performClick()
+        send().assertIsEnabled()
+        option("canary").performClick()
+        send().assertIsNotEnabled()
+        option("bluegreen").performClick()
+        option("canary").performClick()
+        send().assertIsEnabled().performClick()
+        assertEquals(listOf("배포 전략 선택\n선택: 블루그린 배포, 카나리 배포"), submitted)
     }
 
     @Test

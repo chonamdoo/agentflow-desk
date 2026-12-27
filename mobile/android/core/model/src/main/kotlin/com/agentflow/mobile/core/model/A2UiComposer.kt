@@ -14,9 +14,12 @@ object A2UiComposer {
     const val CATALOG_ID = "agentflow.a2ui.v1"
     const val REFUSAL_MESSAGE = "보여 줄 수 없는 카드예요"
     private const val UNREADABLE = "유효하지 않은 A2UI 블록입니다."
+    private const val MULTIPLE_SELECTION = "multipleSelection"
     private const val MAX_DEPTH = 16
     private const val MAX_NODES = 200
+    private const val MAX_CHECKS = 32
 
+    private val checkKeys = setOf("condition", "message")
     private val replyActions = setOf("choice.submit", "form.submit", "card.reply")
     private val forbiddenComponents = setOf(
         "tabs", "modal", "map", "favicon", "linkcard", "link_card", "citation", "approval_button", "approvalbutton",
@@ -43,23 +46,37 @@ object A2UiComposer {
 
     fun live(card: ComposedCard, values: Map<String, String>): ComposedVerdict {
         val surface = card.surface ?: return ComposedVerdict.Rendered(card)
+        val byId = surface.components.associateBy { it.id }
+        val unbound = mutableMapOf<String, Any>()
         var model = surface.dataModel
-        card.inputs.filter { it.path.isNotEmpty() }.forEach { input ->
+        card.inputs.forEach { input ->
             val segments = A2UiJsonPointer.decodeSegments(input.path) ?: return@forEach
-            val current = A2UiJsonPointer.resolve(model, input.path)
+            val current = if (segments.isEmpty()) {
+                evaluate(byId[input.id]?.props?.get("value"), model)
+            } else {
+                A2UiJsonPointer.resolve(model, input.path)
+            }
             val typed = values[input.key]
                 ?: input.value.takeIf { input.type == ComposedType.SLIDER && current == null }
                 ?: return@forEach
-            if (typed == input.value && current != null) return@forEach
             val written: Any = when (input.type) {
                 ComposedType.CHECKBOX -> typed == "true"
                 ComposedType.SLIDER -> typed.toDoubleOrNull() ?: typed
-                ComposedType.CHOICE -> if (current is List<*>) listOf(typed) else typed
+                ComposedType.CHOICE -> if (input.multiple) input.picked(typed) else typed
                 else -> typed
+            }
+            val unchanged = if (input.multiple) current == written else typed == input.value && current != null
+            if (unchanged) return@forEach
+            if (segments.isEmpty()) {
+                unbound[input.id] = written
+                return@forEach
             }
             model = (put(model, segments, written) as Map<*, *>).entries.associate { it.key.toString() to it.value }
         }
-        return verdict(surface.copy(dataModel = model)) {}
+        val components = surface.components.map { node ->
+            unbound[node.id]?.let { node.copy(props = node.props + ("value" to it)) } ?: node
+        }
+        return verdict(surface.copy(components = components, dataModel = model)) {}
     }
 
     private fun verdict(surface: A2UiSurface, check: () -> Unit): ComposedVerdict {
@@ -122,7 +139,7 @@ object A2UiComposer {
         if (hasTrustKey(node.props)) throw Refusal()
         val shown = textKeys.map { resolveText(node.props[it], model) }
         if (shown.any(A2UiPolicyText::isAuthorityTitle)) throw Refusal()
-        if (ComposedType.entries.any { it.isInput && it.component == node.component }) inspectInput(node, model)
+        if (isInput(node)) inspectInput(node, model)
         if (node.props.containsKey("action") || node.component == ComposedType.BUTTON.component) {
             val action = node.props["action"] as? Map<*, *> ?: throw Refusal()
             val name = (action["event"] as? Map<*, *>)?.get("name") as? String ?: throw Refusal()
@@ -206,11 +223,16 @@ object A2UiComposer {
                 val max = number(props["max"], model)?.takeIf { it > 0f } ?: 1f
                 base.copy(max = max, value = ((number(props["value"], model) ?: 0f) / max).coerceIn(0f, 1f).toString())
             }
-            ComposedType.CHOICE -> base.copy(
-                path = path,
-                value = value,
-                options = options(props["options"], model).toImmutableList(),
-            )
+            ComposedType.CHOICE -> {
+                val bound = evaluate(props["value"], model)
+                val multiple = bound is List<*> || resolveText(props["variant"], model) == MULTIPLE_SELECTION
+                base.copy(
+                    path = path,
+                    value = if (multiple) ComposedNode.encodePicks((bound as? List<*> ?: listOf(bound)).map(::plainText)) else value,
+                    options = options(props["options"], model).toImmutableList(),
+                    multiple = multiple,
+                )
+            }
             ComposedType.TEXT_FIELD -> base.copy(
                 path = path,
                 value = value,
@@ -256,11 +278,35 @@ object A2UiComposer {
         val event = (node.props["action"] as? Map<*, *>)?.get("event") as? Map<*, *>
         val context = (event?.get("context") as? Map<*, *>).orEmpty()
         val enabled = !node.props.containsKey("enabled") || evaluate(node.props["enabled"], model) == true
+        val ready = enabled && checksPass(node, model) && byId.values.filter(::isInput).all { isAnswered(it, model) && checksPass(it, model) }
         return base.copy(
             text = caption,
-            value = enabled.toString(),
+            value = ready.toString(),
             sentPaths = context.values.map(::boundPath).filter { it.isNotEmpty() }.toImmutableList(),
         )
+    }
+
+    private fun isInput(node: A2UiComponentNode): Boolean =
+        ComposedType.entries.any { it.isInput && it.component == node.component }
+
+    private fun isAnswered(node: A2UiComponentNode, model: Map<String, Any?>): Boolean {
+        if (!resolveText(node.props["required"], model).equals("true", ignoreCase = true)) return true
+        val value = evaluate(node.props["value"], model)
+        val answers = (value as? List<*> ?: listOf(value)).map(::plainText)
+        return when (node.component) {
+            ComposedType.CHECKBOX.component -> answers.singleOrNull() == "true"
+            ComposedType.CHOICE.component -> options(node.props["options"], model).any { it.id in answers }
+            else -> answers.any { it.isNotBlank() }
+        }
+    }
+
+    private fun checksPass(node: A2UiComponentNode, model: Map<String, Any?>): Boolean {
+        val declared = listOf("checks", "@checks").filter { it in node.props }.map { node.props[it] }
+        val checks = declared.flatMap { it as? List<*> ?: return false }
+        return checks.size <= MAX_CHECKS && checks.all { item ->
+            val check = item as? Map<*, *>
+            check != null && check.keys == checkKeys && evaluate(check["condition"], model) == true
+        }
     }
 
     private fun options(raw: Any?, model: Map<String, Any?>): List<GenUiSelectOption> {
@@ -284,9 +330,11 @@ object A2UiComposer {
             null
         }
 
-    private fun resolveText(raw: Any?, model: Map<String, Any?>): String =
+    private fun resolveText(raw: Any?, model: Map<String, Any?>): String = plainText(evaluate(raw, model)).trim()
+
+    private fun plainText(value: Any?): String =
         try {
-            A2UiExpression.text(evaluate(raw, model)).trim()
+            A2UiExpression.text(value)
         } catch (unproven: A2UiExpression.Unproven) {
             ""
         }

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -251,7 +252,14 @@ private fun Node(node: ComposedNode, scope: NodeScope) {
         ComposedType.CHOICE -> Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
             if (node.text.isNotBlank()) Text(node.text, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
             node.options.forEach { option ->
-                val selected = scope.value(node) == option.id
+                val selected = option.id in node.picked(scope.value(node))
+                val interaction = if (node.multiple) {
+                    Modifier.toggleable(selected, enabled = scope.enabled, role = Role.Checkbox) {
+                        scope.values[node.key] = node.toggled(scope.value(node), option.id)
+                    }
+                } else {
+                    Modifier.clickable(enabled = scope.enabled, role = Role.RadioButton) { scope.values[node.key] = option.id }
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -262,14 +270,15 @@ private fun Node(node: ComposedNode, scope: NodeScope) {
                             if (selected) tokens.fg else tokens.line2,
                             RoundedCornerShape(AgentFlowRadius.md),
                         )
-                        .clickable(enabled = scope.enabled, role = Role.RadioButton) { scope.values[node.key] = option.id }
+                        .then(interaction)
                         .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
                         .testTag("composed_option_${option.id}"),
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    if (node.multiple) DsCheckbox(checked = selected, enabled = scope.enabled)
                     Text(option.displayName, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, modifier = Modifier.weight(1f))
-                    if (selected) Icon(DsIcons.Check, "선택됨", tint = tokens.fg, modifier = Modifier.size(16.dp))
+                    if (selected && !node.multiple) Icon(DsIcons.Check, "선택됨", tint = tokens.fg, modifier = Modifier.size(16.dp))
                 }
             }
         }
