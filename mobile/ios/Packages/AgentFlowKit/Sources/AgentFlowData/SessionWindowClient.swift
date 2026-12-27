@@ -165,7 +165,8 @@ extension WorkspaceClient {
             observedSubagents: detail.observedSubagents,
             userQuestions: detail.userQuestions,
             queuedMessages: detail.queuedMessages,
-            activeTurnStartedAt: detail.activeTurnStartedAt
+            activeTurnStartedAt: detail.activeTurnStartedAt,
+            activeTurnId: detail.activeTurnId
         )
     }
 }

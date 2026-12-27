@@ -788,6 +788,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let completionChecks: [CompletionCheck]
     public let automaticReturns: [AutomaticReturn]
     public let activeTurnStartedAt: Date?
+    public let activeTurnId: String?
 
     public init(
         session: ProjectSessionSummary,
@@ -801,7 +802,8 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         queuedMessages: [QueuedSessionMessage] = [],
         completionChecks: [CompletionCheck] = [],
         automaticReturns: [AutomaticReturn] = [],
-        activeTurnStartedAt: Date? = nil
+        activeTurnStartedAt: Date? = nil,
+        activeTurnId: String? = nil
     ) {
         self.session = session
         self.messages = messages
@@ -815,6 +817,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         self.completionChecks = completionChecks
         self.automaticReturns = automaticReturns
         self.activeTurnStartedAt = activeTurnStartedAt
+        self.activeTurnId = activeTurnId
     }
 
     public func resolvingCardState(session: ProjectSessionSummary, isResolved: Bool) -> ProjectSessionDetail {
@@ -830,7 +833,8 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
             queuedMessages: queuedMessages,
             completionChecks: completionChecks,
             automaticReturns: automaticReturns,
-            activeTurnStartedAt: activeTurnStartedAt
+            activeTurnStartedAt: activeTurnStartedAt,
+            activeTurnId: activeTurnId
         )
     }
 }

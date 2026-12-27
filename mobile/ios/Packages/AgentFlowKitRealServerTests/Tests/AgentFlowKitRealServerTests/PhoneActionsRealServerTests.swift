@@ -695,6 +695,16 @@ final class PhoneActionsRealServerTests: XCTestCase {
                 _ = try await viewer.repository.sendQueuedMessageNow(sessionId: sessionId, messageId: second)
             }
             XCTAssertEqual(readonlySendNow, "mobile_readonly")
+            let cancelHttpStatus = try await status(
+                server, "DELETE", "/api/sessions/\(sessionId)/queue/\(second)", token: viewer.token
+            )
+            XCTAssertEqual(cancelHttpStatus, 403)
+            let sendNowHttpStatus = try await status(
+                server, "POST", "/api/sessions/\(sessionId)/queue/\(second)/send-now", token: viewer.token, [:]
+            )
+            XCTAssertEqual(sendNowHttpStatus, 403)
+            let afterReadonlyHttp = try await phone.repository.fetchSessionDetail(sessionId: sessionId).queuedMessages.map(\.text)
+            XCTAssertEqual(afterReadonlyHttp, ["바로 보낼 말", "나중 할 말"])
             try await wait("대기열 시트에서 둘째 말 지금 보내기") {
                 NSApp.windows.contains { $0 !== window && self.press("session-queue-sheet-send-now-\(second)", in: $0) }
             }
@@ -947,17 +957,27 @@ final class PhoneActionsRealServerTests: XCTestCase {
             let remainingAfterDelete = try await phone.repository.deleteQueuedMessage(sessionId: sessionId, messageId: msg1)
             XCTAssertEqual(remainingAfterDelete?.map(\.id), [msg2])
 
+            let viewer = try await pair(server, scope: .readonly)
+            let cancelHttpStatus = try await status(
+                server, "DELETE", "/api/sessions/\(sessionId)/queue/\(msg2)", token: viewer.token
+            )
+            XCTAssertEqual(cancelHttpStatus, 403)
+            let sendNowHttpStatus = try await status(
+                server, "POST", "/api/sessions/\(sessionId)/queue/\(msg2)/send-now", token: viewer.token, [:]
+            )
+            XCTAssertEqual(sendNowHttpStatus, 403)
+            let unchanged = try await phone.repository.fetchSessionDetail(sessionId: sessionId).queuedMessages.map(\.id)
+            XCTAssertEqual(unchanged, [msg2])
+            let readonlyCode = try await refusalCode {
+                _ = try await viewer.repository.deleteQueuedMessage(sessionId: sessionId, messageId: msg2)
+            }
+            XCTAssertEqual(readonlyCode, "mobile_readonly")
+
             let sendNowError = try await refusalCode {
                 let remaining = try await phone.repository.sendQueuedMessageNow(sessionId: sessionId, messageId: msg2)
                 XCTAssertEqual(remaining?.isEmpty ?? true, true)
             }
             XCTAssertNil(sendNowError)
-
-            let viewer = try await pair(server, scope: .readonly)
-            let readonlyCode = try await refusalCode {
-                _ = try await viewer.repository.deleteQueuedMessage(sessionId: sessionId, messageId: msg2)
-            }
-            XCTAssertEqual(readonlyCode, "mobile_readonly")
 
             do {
                 _ = try await phone.repository.fetchSessionDetail(sessionId: "does-not-exist-\(UUID().uuidString)")

@@ -129,5 +129,26 @@ final class RoomBotStopAndHaltCancelTests: XCTestCase {
         )
         XCTAssertEqual(GlobalHaltReducer().reduce(state: sending, intent: .cancelRelease).state, sending)
     }
+
+    func testDisconnectedLinkDisablesRoomComposerSendAndStop() {
+        var roomState = RoomDetailState(roomId: "r1", room: room)
+        roomState.composerText = "전송 대기"
+        roomState.awaitingReplySince = Date()
+        let roomStore = RoomDetailStore(initialState: roomState, reducer: RoomDetailReducer()) { _, _ in }
+        let roomScreen = HostedScreen(
+            RoomDetailView(
+                roomId: "r1",
+                initialRoomName: "회의",
+                store: roomStore,
+                allBots: [],
+                realtimeClient: SilentRoomRealtimeClient(),
+                sessionScope: .standard
+            )
+            .environment(\.naraMotionPausedAt, Date())
+        )
+        defer { roomScreen.close() }
+        XCTAssertNil(roomScreen.element("composer-stop-button"))
+        XCTAssertFalse(roomScreen.press("composer-send"))
+    }
 }
 #endif

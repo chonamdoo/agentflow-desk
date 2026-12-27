@@ -1675,6 +1675,7 @@ public struct RoomDetailView: View {
                     .padding(.top, AgentFlowSpace.u2)
             }
 
+            let isComposerDisconnected = linkPausedAt != nil || isOfflineError
             UnifiedChatComposer(
                 text: Binding(
                     get: { store.state.composerText },
@@ -1693,11 +1694,12 @@ public struct RoomDetailView: View {
                     sendMode: store.state.selectedSendMode
                 ),
                 isSending: store.state.isSending,
-                canSend: canSendNow,
+                canSend: canSendNow && !isComposerDisconnected,
                 isInputDisabled: !canCompose,
+                isDisconnected: isComposerDisconnected,
                 isRunning: store.state.isRunning || store.state.awaitingReplySince != nil,
                 isStopping: store.state.isStopping,
-                onStop: (canMutate && !store.state.isStopping) ? { store.send(.stopRoom) } : nil,
+                onStop: (canMutate && !isComposerDisconnected && !store.state.isStopping) ? { store.send(.stopRoom) } : nil,
                 isFocused: $composerFocused,
                 quickActions: ComposerMaterialAccess.quickActions(for: materialAccess, canCompose: canCompose),
                 onQuickAction: { _ in openMaterialPicker?() },

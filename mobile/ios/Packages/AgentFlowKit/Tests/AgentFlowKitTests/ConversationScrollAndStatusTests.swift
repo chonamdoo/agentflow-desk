@@ -263,6 +263,25 @@ final class ConversationScrollAndStatusTests: XCTestCase {
         pendingScreen.settle()
         XCTAssertFalse(pendingTracker.isShown)
         XCTAssertFalse(pendingScreen.press(ScrollToEndPill.accessibilityId))
+
+        let pausedBotScreen = HostedScreen(
+            BotLiveRunView(
+                botId: "bot-a",
+                botName: "기획자",
+                runId: "run-1",
+                hasPendingApproval: false,
+                onSendPrompt: { _, _, _, _ in XCTFail("단절 중 전송 불가") },
+                onSubmitForm: { _, _ in },
+                onOpenApproval: { _ in },
+                onOpenApprovals: {}
+            )
+            .environment(\.naraMotionPausedAt, Date()),
+            width: 390,
+            height: 640
+        )
+        defer { pausedBotScreen.close() }
+        XCTAssertNil(pausedBotScreen.element("composer-stop-button"))
+        XCTAssertFalse(pausedBotScreen.press("bot-composer-send"))
     }
 
     func testTrackerResetClearsShownStateAndPreservesPillOverlapDetection() {

@@ -1568,17 +1568,22 @@ public struct BotLiveRunView: View {
                     RefusalNoticeBanner(title: "중단 요청을 확인하지 못했습니다", detail: stopError)
                         .padding(.horizontal, AgentFlowSpace.u4)
                 }
+                let isComposerDisconnected: Bool = {
+                    if case .disconnected = connection { return true }
+                    return linkPausedAt != nil
+                }()
                 UnifiedChatComposer(
                     text: $draft,
                     voiceContext: [botId, activeConversationId, hostId, dashboardAuthContextKey],
                     placeholder: Self.composerPlaceholder(botName: botName, isKnownBot: botSummary != nil),
                     compactPlaceholder: "봇과 대화",
                     isSending: sending,
-                    canSend: canSend,
+                    canSend: canSend && !isComposerDisconnected,
                     isInputDisabled: !canCompose,
+                    isDisconnected: isComposerDisconnected,
                     isRunning: hasActiveConversationTurn,
                     isStopping: isConversationStopInProgress,
-                    onStop: stopActionIfAllowed,
+                    onStop: isComposerDisconnected ? nil : stopActionIfAllowed,
                     isFocused: $composerFocused,
                     directoryTarget: .bot(botId),
                     quickActions: ComposerMaterialAccess.quickActions(for: materialAccess, canCompose: canCompose),

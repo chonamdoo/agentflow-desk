@@ -639,6 +639,10 @@ public struct SessionTurnDTO: Decodable, Sendable {
         status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
     }
 
+    static func activeTurnId(in turns: [SessionTurnDTO]) -> String? {
+        turns.last { ["running", "starting"].contains($0.normalizedStatus) }?.id
+    }
+
     static func activeStart(in turns: [SessionTurnDTO]) -> Date? {
         let indexed = Array(turns.enumerated())
         return indexed.filter { ["running", "starting"].contains($0.element.normalizedStatus) }.compactMap { runningIndex, running -> Date? in
@@ -2340,7 +2344,8 @@ extension DtoMapper {
                 automaticTurnIds: automaticTurnIds,
                 sessionId: session.id
             ),
-            activeTurnStartedAt: SessionTurnDTO.activeStart(in: dto.turns ?? [])
+            activeTurnStartedAt: SessionTurnDTO.activeStart(in: dto.turns ?? []),
+            activeTurnId: SessionTurnDTO.activeTurnId(in: dto.turns ?? [])
         )
     }
 

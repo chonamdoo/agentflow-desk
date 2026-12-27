@@ -1148,7 +1148,13 @@ public struct ProjectSessionView: View {
 
     static func currentSubagents(state: ProjectSessionState) -> [SessionObservedSubagent] {
         let observed = state.observedSubagents
-        guard let latest = observed.last(where: { $0.status == .running }) ?? observed.last else { return [] }
+        if let activeTurnId = state.activeTurnId, !activeTurnId.isEmpty {
+            return observed.filter { $0.turnId == activeTurnId }
+        }
+        if let latestRunning = observed.last(where: { $0.status == .running }) {
+            return observed.filter { $0.turnId == latestRunning.turnId }
+        }
+        guard !state.isTurnInFlight, let latest = observed.last else { return [] }
         return observed.filter { $0.turnId == latest.turnId }
     }
 
@@ -1216,26 +1222,39 @@ public struct ProjectSessionView: View {
         palette: AgentFlowPalette
     ) -> some View {
         let hasPendingQuestion = state.userQuestions.contains(where: state.acceptsQuestionInput)
-        if !disconnected && !hasPendingQuestion {
-            if isTurnInFlight {
-                TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                    cardDeck(
-                        entries: Self.deckEntries(
-                            state: state,
-                            isTurnInFlight: true,
-                            now: min(context.date, linkPausedAt ?? context.date)
-                        ),
-                        palette: palette
-                    )
+        if !hasPendingQuestion {
+            if let pausedAt = linkPausedAt {
+                cardDeck(
+                    entries: Self.deckEntries(
+                        state: state,
+                        isTurnInFlight: isTurnInFlight,
+                        now: pausedAt
+                    ),
+                    palette: palette,
+                    canAct: false
+                )
+            } else if !disconnected {
+                if isTurnInFlight {
+                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                        cardDeck(
+                            entries: Self.deckEntries(
+                                state: state,
+                                isTurnInFlight: true,
+                                now: context.date
+                            ),
+                            palette: palette,
+                            canAct: true
+                        )
+                    }
+                } else {
+                    cardDeck(entries: Self.deckEntries(state: state, isTurnInFlight: false), palette: palette, canAct: true)
                 }
-            } else {
-                cardDeck(entries: Self.deckEntries(state: state, isTurnInFlight: false), palette: palette)
             }
         }
     }
 
     @ViewBuilder
-    private func cardDeck(entries: [DeckEntry], palette: AgentFlowPalette) -> some View {
+    private func cardDeck(entries: [DeckEntry], palette: AgentFlowPalette, canAct: Bool = true) -> some View {
         if let head = entries.first {
             let extra = entries.count - 1
             let hasSubagents = entries.contains { $0.id == Self.subagentsEntryId }
@@ -1258,6 +1277,7 @@ public struct ProjectSessionView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .disabled(!canAct)
                         .accessibilityIdentifier("session-card-deck-collapse")
                     }
                     .padding(.horizontal, AgentFlowSpace.u3)
@@ -1267,7 +1287,7 @@ public struct ProjectSessionView: View {
                             title: entry.title,
                             subtitle: entry.detail,
                             state: .normal,
-                            action: rowOpensSubagents ? { openDetailSheet(.subagents) } : nil
+                            action: (canAct && rowOpensSubagents) ? { openDetailSheet(.subagents) } : nil
                         ) {
                             Image(systemName: entry.icon)
                                 .font(.system(size: AgentFlowComponentSize.iconMd))
@@ -1295,7 +1315,7 @@ public struct ProjectSessionView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(extra == 0 && !opensSubagents)
+                    .disabled(!canAct || (extra == 0 && !opensSubagents))
                     .accessibilityIdentifier("session-card-deck-summary")
                 }
             }

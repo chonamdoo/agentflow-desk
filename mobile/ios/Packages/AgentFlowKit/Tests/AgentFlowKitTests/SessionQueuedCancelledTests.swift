@@ -700,10 +700,22 @@ final class SessionQueuedCancelledTests: XCTestCase {
             SessionObservedSubagent(id: "done-1", turnId: "t-2", childThreadId: "c-1", status: .completed, description: "첫 작업"),
             SessionObservedSubagent(id: "done-2", turnId: "t-2", childThreadId: "c-2", status: .completed, description: "둘째 작업")
         ]
+        state.activeTurnId = "t-2"
         let completedDeck = ProjectSessionView.deckEntries(state: state, isTurnInFlight: true, now: startedAt.addingTimeInterval(20_820))
         XCTAssertEqual(completedDeck.first?.detail, "5시간 47분 · 하위 작업 2")
         XCTAssertEqual(completedDeck.last?.id, "subagents")
         XCTAssertEqual(completedDeck.last?.title, "하위 작업 2")
+
+        state.observedSubagents = [
+            SessionObservedSubagent(id: "old-done", turnId: "t-1", childThreadId: "c-old", status: .completed, description: "이전 턴")
+        ]
+        state.activeTurnId = "t-3"
+        XCTAssertTrue(ProjectSessionView.currentSubagents(state: state).isEmpty)
+        let newTurnDeck = ProjectSessionView.deckEntries(state: state, isTurnInFlight: true, now: startedAt.addingTimeInterval(40))
+        XCTAssertEqual(newTurnDeck.count, 1)
+        XCTAssertEqual(newTurnDeck.first?.detail, "40초")
+        state.activeTurnId = nil
+        XCTAssertTrue(ProjectSessionView.currentSubagents(state: state).isEmpty)
     }
 
     func testActiveStartIgnoresQueuedTurnInterruptedAfterRunningStarted() throws {
@@ -782,22 +794,29 @@ final class SessionQueuedCancelledTests: XCTestCase {
         XCTAssertNil(readonly.element("session-queue-sheet-send-now-q-1"))
         XCTAssertNil(readonly.element("session-queue-sheet-cancel-q-1"))
 
+        let pausedStartedAt = Date().addingTimeInterval(-760)
+        var pausedState = state
+        pausedState.turnStartedAt = pausedStartedAt
+        let pausedStore = ProjectSessionStore(initialState: pausedState, reducer: ProjectSessionReducer()) { _, _ in }
         let paused = HostedScreen(
             ProjectSessionView(
                 sessionId: "s-sheet",
                 projectName: "P",
                 initialTitle: "시트",
-                store: store,
+                store: pausedStore,
                 cachedSession: session,
                 sessionScope: .standard
             )
-            .environment(\.naraMotionPausedAt, Date())
+            .environment(\.naraMotionPausedAt, pausedStartedAt.addingTimeInterval(40))
             .environment(\.naraSheetCoordinator, coordinator)
         )
         defer { paused.close() }
         XCTAssertTrue(paused.shows("글은 남겨 두고, 이어지면 보낼 수 있어요"))
         XCTAssertNil(paused.element("composer-stop-button"))
         XCTAssertFalse(paused.press("project-composer-send"))
+        XCTAssertNotNil(paused.element("session-card-deck"))
+        XCTAssertTrue(paused.texts().contains { $0.contains("40초 · 하위 작업 1") })
+        XCTAssertFalse(paused.press("session-card-deck-summary"))
     }
     #endif
 }
