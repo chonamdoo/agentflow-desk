@@ -18,6 +18,7 @@ use crate::phone_send::is_send_execute;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobileWriteScopePolicy {
     DeniedForMobile,
+    DeniedByDefaultMobileOptIn,
     DeniedWhenProjectScoped,
     OwnerOnlyInHandler,
     ProjectScopedGuard,
@@ -281,28 +282,28 @@ pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
     ),
     write_policy(
         "/api/providers/*/update*",
-        "/api/providers/claude/update",
+        "/api/providers/sample-provider/update",
         MobileWriteScopePolicy::DeniedForMobile,
     ),
     write_policy(
         "/api/providers/*/history/hide",
-        "/api/providers/claude/history/hide",
-        MobileWriteScopePolicy::OwnerOnlyInHandler,
+        "/api/providers/sample-provider/history/hide",
+        MobileWriteScopePolicy::ProjectScopedGuard,
     ),
     write_policy(
         "/api/providers/**",
-        "/api/providers/claude/test",
-        MobileWriteScopePolicy::OwnerOnlyInHandler,
+        "/api/providers/sample-provider/refresh-models",
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
     ),
     write_policy(
         "/api/provider-accounts",
         "/api/provider-accounts",
-        MobileWriteScopePolicy::DeniedForMobile,
+        MobileWriteScopePolicy::DeniedByDefaultMobileOptIn,
     ),
     write_policy(
         "/api/provider-accounts/**",
         "/api/provider-accounts/acc-1",
-        MobileWriteScopePolicy::DeniedForMobile,
+        MobileWriteScopePolicy::DeniedByDefaultMobileOptIn,
     ),
     write_policy(
         "/api/studios/backup/**",
@@ -310,9 +311,14 @@ pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
         MobileWriteScopePolicy::DeniedForMobile,
     ),
     write_policy(
+        "/api/studios",
+        "/api/studios",
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
+    ),
+    write_policy(
         "/api/studios/**",
         "/api/studios/bot/command",
-        MobileWriteScopePolicy::OwnerOnlyInHandler,
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
     ),
     write_policy(
         "/api/updates/deployment",
@@ -322,7 +328,7 @@ pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
     write_policy(
         "/api/updates/**",
         "/api/updates/install",
-        MobileWriteScopePolicy::OwnerOnlyInHandler,
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
     ),
     write_policy(
         "/api/settings",
@@ -332,7 +338,7 @@ pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
     write_policy(
         "/api/settings/**",
         "/api/settings/mobile",
-        MobileWriteScopePolicy::OwnerOnlyInHandler,
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
     ),
     write_policy(
         "/api/usage/**",
@@ -346,18 +352,18 @@ pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
     ),
     write_policy(
         "/api/personal-assist/**",
-        "/api/personal-assist/settings",
-        MobileWriteScopePolicy::OwnerOnlyInHandler,
+        "/api/personal-assist/drafts",
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
     ),
     write_policy(
         "/api/computer/**",
-        "/api/computer/permissions/open",
-        MobileWriteScopePolicy::OwnerOnlyInHandler,
+        "/api/computer/permissions/reset",
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
     ),
     write_policy(
         "/api/setup/**",
         "/api/setup/claude-sdk/install",
-        MobileWriteScopePolicy::OwnerOnlyInHandler,
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
     ),
     write_policy(
         "/api/oncall/**",
@@ -397,7 +403,7 @@ pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
     write_policy(
         "/api/images/**",
         "/api/images/test",
-        MobileWriteScopePolicy::OwnerOnlyInHandler,
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
     ),
     write_policy(
         "/api/schedules/**",
@@ -437,17 +443,17 @@ pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
     write_policy(
         "/api/notifications/**",
         "/api/notifications/test",
-        MobileWriteScopePolicy::OwnerOnlyInHandler,
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
     ),
     write_policy(
         "/api/mcp/**",
         "/api/mcp/servers",
-        MobileWriteScopePolicy::OwnerOnlyInHandler,
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
     ),
     write_policy(
         "/api/skills/**",
-        "/api/skills/sync",
-        MobileWriteScopePolicy::OwnerOnlyInHandler,
+        "/api/skills/sync/run",
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
     ),
 ];
 
@@ -656,31 +662,28 @@ impl NamedItem {
                 })
                 .into_iter()
                 .collect(),
-            "/api/bots/tickets/dispatch" => {
-                let mut items: Vec<Self> = named("/ticket/ticketId")
-                    .map(|id| {
-                        Self::new(
-                            Item::Ticket,
-                            id,
-                            "ticket_not_found",
-                            "Action ticket not found".to_string(),
-                        )
-                    })
-                    .into_iter()
-                    .collect();
-                if let Some(id) = named("/approvalId") {
-                    items.push(Self {
-                        item: Item::BotOwned(BotOwned::Approval),
-                        id: id.to_string(),
-                        refusal: Refusal {
-                            status: StatusCode::CONFLICT,
-                            code: "resume_approval_not_found",
-                            message: "Matching resume_run approval not found".to_string(),
-                        },
-                    });
-                }
-                items
-            }
+            "/api/bots/tickets/dispatch" => named("/ticket/ticketId")
+                .map(|id| {
+                    Self::new(
+                        Item::Ticket,
+                        id,
+                        "ticket_not_found",
+                        "Action ticket not found".to_string(),
+                    )
+                })
+                .into_iter()
+                .collect(),
+            "/api/bots/tickets/biometric-challenge" => named("/ticketId")
+                .map(|id| {
+                    Self::new(
+                        Item::Ticket,
+                        id,
+                        "approval_ticket_not_found",
+                        "Approval action ticket was not found.".to_string(),
+                    )
+                })
+                .into_iter()
+                .collect(),
             _ => Vec::new(),
         }
     }

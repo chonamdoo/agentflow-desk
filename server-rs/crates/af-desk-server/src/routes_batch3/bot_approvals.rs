@@ -393,7 +393,10 @@ async fn handle_answer_approval(
             db.lookup_bot_approval_run_id(&approval_id)?
                 .unwrap_or_default()
         } else {
-            String::new()
+            return Err(DbError::Conflict {
+                code: "resume_approval_not_found",
+                message: "Matching resume_run approval not found".to_string(),
+            });
         };
         let approval_id_opt = if approval_id.starts_with("needs_you:") {
             None

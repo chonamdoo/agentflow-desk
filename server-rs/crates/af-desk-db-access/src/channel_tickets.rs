@@ -1688,28 +1688,44 @@ impl crate::AccessDb<'_> {
         input: &AnswerNeedsYouRunInput,
         lookup_options: impl FnOnce(&Connection, &str) -> Result<Vec<String>, DbError>,
     ) -> Result<Value, DbError> {
+        let bot_id = input.bot_id.trim();
+        let run_id = input.run_id.trim();
+        if bot_id.is_empty() || run_id.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_answer_target",
+                message: "botId and runId must be non-empty strings".to_string(),
+            });
+        }
+        let requested_approval_id = input
+            .approval_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(aid) = requested_approval_id {
+            let owned = self.with_conn(|conn| {
+                let owner_bot: Option<String> = conn
+                    .query_row(
+                        "SELECT bot_id FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                        [aid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(owner_bot.as_deref() == Some(bot_id))
+            })?;
+            if !owned {
+                return Err(DbError::Conflict {
+                    code: "resume_approval_not_found",
+                    message: "Matching resume_run approval not found".to_string(),
+                });
+            }
+        }
         let selected = input.selected_option.trim();
         let is_standard_opt = matches!(selected, "continue" | "cancel");
         if !is_standard_opt {
             let allowed_custom = if selected.is_empty() {
                 false
-            } else if let Some(aid) = input
-                .approval_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            } else if let Some(aid) = requested_approval_id {
                 self.with_conn(|conn| {
-                    let owner_bot: Option<String> = conn
-                        .query_row(
-                            "SELECT bot_id FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
-                            [aid],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if owner_bot.as_deref() != Some(input.bot_id.trim()) {
-                        return Ok(false);
-                    }
                     let opts = lookup_options(conn, aid)?;
                     Ok(opts.iter().any(|opt| opt == selected))
                 })?
@@ -1724,14 +1740,6 @@ impl crate::AccessDb<'_> {
                             .to_string(),
                 });
             }
-        }
-        let bot_id = input.bot_id.trim();
-        let run_id = input.run_id.trim();
-        if bot_id.is_empty() || run_id.is_empty() {
-            return Err(DbError::InvalidInput {
-                code: "invalid_answer_target",
-                message: "botId and runId must be non-empty strings".to_string(),
-            });
         }
         let actor = input.actor.trim();
         let now = now_millis();
@@ -1926,7 +1934,13 @@ impl crate::AccessDb<'_> {
                     });
                 };
 
-                if row_bot_id != bot_id || row_run_id != run_id {
+                if row_bot_id != bot_id {
+                    return Err(DbError::Conflict {
+                        code: "resume_approval_not_found",
+                        message: "Matching resume_run approval not found".to_string(),
+                    });
+                }
+                if row_run_id != run_id {
                     return Err(DbError::Conflict {
                         code: "resume_approval_mismatch",
                         message: "Resume approval does not match requested botId and runId"

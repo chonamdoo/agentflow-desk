@@ -104,6 +104,7 @@ pub(super) async fn refuse_out_of_scope(
         return None;
     }
     let b1 = ctx.as_batch1();
+    let is_deny = matches!(target, Target::Approval(_)) && trimmed.ends_with("/deny");
     let bot_id = match run_db(ctx.db, move |db| target.bot_id(db)).await {
         Ok(bot_id) => bot_id?,
         Err(err) => return Some(db_error_response(err, &b1)),
@@ -118,6 +119,11 @@ pub(super) async fn refuse_out_of_scope(
     .await;
     match allowed {
         Ok(true) => None,
+        Ok(false) if is_deny => Some(ctx.err(
+            StatusCode::NOT_FOUND,
+            "approval_not_found",
+            "Approval not found",
+        )),
         Ok(false) => Some(ctx.err(
             StatusCode::FORBIDDEN,
             "project_forbidden",

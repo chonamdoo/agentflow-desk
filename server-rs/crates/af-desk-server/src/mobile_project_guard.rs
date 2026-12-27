@@ -334,7 +334,13 @@ fn is_static_bot_write_route(method: &Method, path: &str) -> bool {
         (&Method::POST, ["", "api", "bots", "watches"])
             | (
                 &Method::POST,
-                ["", "api", "bots", "tickets", "issue" | "dispatch"]
+                [
+                    "",
+                    "api",
+                    "bots",
+                    "tickets",
+                    "issue" | "dispatch" | "biometric-challenge",
+                ],
             )
             | (&Method::PUT, ["", "api", "bots", "provider-bindings", _])
             | (
