@@ -10643,7 +10643,8 @@ impl DeskApp {
                 if let Ok(st) = result
                     && self.host_status_revision_guard.accept_strict(stamp)
                 {
-                    self.backend.update_active_host_mode(st.mode);
+                    self.backend
+                        .update_active_host_mode_if_current(connection, st.mode);
                     self.surface_state
                         .set_host_mode(st.mode, st.headless_host, st.reason);
                     self.sync_safety_gates(cx);
@@ -10651,7 +10652,8 @@ impl DeskApp {
                 }
             }
             BackendMsg::HostModeChanged(mode) => {
-                self.backend.update_active_host_mode(mode);
+                self.backend
+                    .update_active_host_mode_if_current(generation, mode);
                 let host_epoch = self.backend.bump_host_status_epoch();
                 self.host_status_revision_guard
                     .advance_resync_epoch(generation, host_epoch);
@@ -10664,7 +10666,8 @@ impl DeskApp {
             BackendMsg::HostResumeResult(res) => {
                 match res {
                     Ok(resp) => {
-                        self.backend.update_active_host_mode(resp.mode);
+                        self.backend
+                            .update_active_host_mode_if_current(generation, resp.mode);
                         let host_epoch = self.backend.bump_host_status_epoch();
                         self.host_status_revision_guard
                             .advance_resync_epoch(generation, host_epoch);
@@ -13372,6 +13375,7 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::HostSessionStarted { .. } => {}
             BackendMsg::SessionStarted(result) => match result {
                 Ok(StartSessionOutcome::Started { session_id, .. })
                 | Ok(StartSessionOutcome::Queued { session_id, .. })
@@ -17835,10 +17839,10 @@ impl DeskApp {
                 &settings_doc.models,
             );
             let response_style = settings_doc.response_style.clone();
+            let gen_id = self.quota_connection_generation.load(Ordering::Acquire);
             let snap_caps = snap.capabilities.clone();
-            if let Some(caps) = snap_caps.clone() {
-                self.backend.update_active_host_capabilities(caps);
-            }
+            self.backend
+                .update_active_host_capabilities_if_current(gen_id, snap_caps.clone());
             self.settings_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
                 p.sync_from_snapshot(
@@ -17912,7 +17916,8 @@ impl DeskApp {
                 self.backend.load_provider_cli_updates(gen_id, cli_ids);
             }
             if let Some(mode) = snap.host_mode {
-                self.backend.update_active_host_mode(mode);
+                self.backend
+                    .update_active_host_mode_if_current(gen_id, mode);
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
                 self.surface_state.set_snapshot_host_mode(mode, headless);

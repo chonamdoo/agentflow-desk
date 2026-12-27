@@ -202,32 +202,25 @@ impl MultiHostPool {
         tunnel: Option<ManagedSshTunnel>,
     ) -> Option<ManagedSshTunnel> {
         let prev = self.entries.remove(&host_id);
-        let preserved_caps = capabilities.or_else(|| {
-            prev.as_ref().and_then(|existing| {
-                (existing.connection_mode.as_ref() == Some(&mode))
-                    .then(|| existing.capabilities.clone())
-                    .flatten()
-            })
-        });
-        let effective_host_mode = match &mode {
-            ConnectionMode::Local { .. } => host_mode.or(Some(HostMode::Normal)),
-            ConnectionMode::Remote { .. } => host_mode,
-        };
         let entry = PoolEntry {
             status: HostConnectionStatus::Connected,
             client: Some(client),
             connection_mode: Some(mode),
-            capabilities: preserved_caps,
-            host_mode: effective_host_mode,
+            capabilities,
+            host_mode,
             tunnel,
         };
         self.entries.insert(host_id, entry);
         prev.and_then(|existing| existing.tunnel)
     }
 
-    pub fn update_host_capabilities(&mut self, host_id: &HostId, capabilities: Capabilities) {
+    pub fn update_host_capabilities(
+        &mut self,
+        host_id: &HostId,
+        capabilities: Option<Capabilities>,
+    ) {
         if let Some(entry) = self.entries.get_mut(host_id) {
-            entry.capabilities = Some(capabilities);
+            entry.capabilities = capabilities;
         }
     }
 
@@ -296,10 +289,12 @@ impl MultiHostPool {
         tunnels
     }
 
-    pub fn has_live_remote_tunnel(&self) -> bool {
-        self.entries.iter().any(|(id, entry)| {
-            !id.is_local()
-                && entry.status == HostConnectionStatus::Connected
+    pub fn has_live_remote_tunnel_for(&self, host_id: &HostId) -> bool {
+        if host_id.is_local() {
+            return false;
+        }
+        self.entries.get(host_id).is_some_and(|entry| {
+            entry.status == HostConnectionStatus::Connected
                 && entry
                     .tunnel
                     .as_ref()
@@ -752,6 +747,26 @@ mod tests {
             pool.check_action(&mac_host, HostCapabilityAction::ManagedCodingWorker),
             ActionEligibility::Unavailable { reason_code, .. }
                 if reason_code == "unsupported_platform"
+        ));
+
+        pool.update_host_capabilities(&linux_host, None);
+        assert!(matches!(
+            pool.check_action(&linux_host, HostCapabilityAction::ManagedCodingWorker),
+            ActionEligibility::Unavailable { reason_code, .. } if reason_code == "not_built"
+        ));
+
+        pool.register_connected(
+            HostId::local(),
+            dummy_client(4317),
+            local_mode(),
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(
+            pool.check_action(&HostId::local(), HostCapabilityAction::InteractiveSession),
+            ActionEligibility::Unavailable { reason_code, .. }
+                if reason_code == "host_mode_unknown"
         ));
     }
 }

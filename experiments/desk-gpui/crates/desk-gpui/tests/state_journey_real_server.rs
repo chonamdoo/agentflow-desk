@@ -3685,10 +3685,11 @@ fn multi_host_pool_backend_dispatch_fail_closed_and_recovery_e2e() {
             is_standalone: false,
             identity: None,
         },
-        snap_a.host_mode,
+        snap_a.host_mode.or(Some(HostMode::Normal)),
         None,
     );
-    controller.update_active_host_capabilities(caps_a);
+    let conn_gen = controller.connection_generation();
+    controller.update_active_host_capabilities_if_current(conn_gen, Some(caps_a));
 
     controller.register_pool_host(
         host_b.clone(),
@@ -3820,37 +3821,70 @@ fn multi_host_pool_backend_dispatch_fail_closed_and_recovery_e2e() {
     controller.start_session(submit_a);
     controller.start_session_on_host(host_b.clone(), submit_b);
 
-    let recv_session_started = |rx: &async_channel::Receiver<BackendMsg>| {
+    let recv_host_session_started = |rx: &async_channel::Receiver<BackendMsg>,
+                                     expected: &HostId| {
         runtime.block_on(async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             loop {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 assert!(
                     !remaining.is_zero(),
-                    "timed out waiting for BackendMsg::SessionStarted"
+                    "timed out waiting for BackendMsg::HostSessionStarted"
                 );
                 let msg = tokio::time::timeout(remaining, rx.recv())
                     .await
-                    .expect("SessionStarted recv timeout")
+                    .expect("HostSessionStarted recv timeout")
                     .expect("ui channel open");
-                if let BackendMsg::SessionStarted(res) = msg {
-                    return res;
+                if let BackendMsg::HostSessionStarted { host_id, result } = msg {
+                    assert_eq!(&host_id, expected);
+                    return result;
                 }
             }
         })
     };
 
-    let mut started_ids = Vec::new();
-    for _ in 0..2 {
-        let outcome = recv_session_started(&ui_rx).expect("concurrent start_session succeeds");
-        match outcome {
-            StartSessionOutcome::Started { session_id, .. }
-            | StartSessionOutcome::Queued { session_id, .. }
-            | StartSessionOutcome::Joined { session_id } => started_ids.push(session_id),
-            other => panic!("unexpected start outcome: {other:?}"),
+    let mut active_started = None;
+    let mut remote_started = None;
+    runtime.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while active_started.is_none() || remote_started.is_none() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for concurrent active+remote session starts"
+            );
+            let msg = tokio::time::timeout(remaining, ui_rx.recv())
+                .await
+                .expect("concurrent session start timeout")
+                .expect("ui channel open");
+            match msg {
+                BackendMsg::SessionStarted(res) => {
+                    active_started = Some(res.expect("host A start_session succeeds"));
+                }
+                BackendMsg::HostSessionStarted { host_id, result } => {
+                    assert_eq!(host_id, host_b);
+                    remote_started = Some(result.expect("host B start_session_on_host succeeds"));
+                }
+                _ => {}
+            }
         }
-    }
-    assert_eq!(started_ids.len(), 2);
+    });
+    assert!(matches!(
+        active_started,
+        Some(
+            StartSessionOutcome::Started { .. }
+                | StartSessionOutcome::Queued { .. }
+                | StartSessionOutcome::Joined { .. }
+        )
+    ));
+    assert!(matches!(
+        remote_started,
+        Some(
+            StartSessionOutcome::Started { .. }
+                | StartSessionOutcome::Queued { .. }
+                | StartSessionOutcome::Joined { .. }
+        )
+    ));
 
     let (after_a, after_b) = runtime.block_on(async {
         let (a, b) = tokio::join!(client_a.get_snapshot(), client_b.get_snapshot());
@@ -3883,7 +3917,7 @@ fn multi_host_pool_backend_dispatch_fail_closed_and_recovery_e2e() {
             issue: None,
         },
     );
-    let quarantine_err = recv_session_started(&ui_rx)
+    let quarantine_err = recv_host_session_started(&ui_rx, &host_b)
         .expect_err("quarantine mode must fail closed before HTTP dispatch");
     assert!(
         quarantine_err.contains("host_quarantine"),
@@ -3905,7 +3939,7 @@ fn multi_host_pool_backend_dispatch_fail_closed_and_recovery_e2e() {
             issue: None,
         },
     );
-    let boot_hold_err = recv_session_started(&ui_rx)
+    let boot_hold_err = recv_host_session_started(&ui_rx, &host_b)
         .expect_err("boot-hold mode must fail closed before HTTP dispatch");
     assert!(
         boot_hold_err.contains("host_boot_hold"),
@@ -3947,7 +3981,7 @@ fn multi_host_pool_backend_dispatch_fail_closed_and_recovery_e2e() {
             issue: None,
         },
     );
-    let disconnect_err = recv_session_started(&ui_rx)
+    let disconnect_err = recv_host_session_started(&ui_rx, &host_b)
         .expect_err("disconnected remote host must reject session start");
     assert!(
         disconnect_err.contains("exit 75"),
@@ -4019,7 +4053,7 @@ fn multi_host_pool_backend_dispatch_fail_closed_and_recovery_e2e() {
             issue: None,
         },
     );
-    let post_restart_id = match recv_session_started(&ui_rx)
+    let post_restart_id = match recv_host_session_started(&ui_rx, &host_b)
         .expect("post-restart start_session on host B succeeds")
     {
         StartSessionOutcome::Started { session_id, .. }

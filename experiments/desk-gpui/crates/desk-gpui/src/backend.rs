@@ -732,6 +732,10 @@ pub enum BackendMsg {
     ImagePreviewSelect(usize),
     CloseImagePreview,
     SessionStarted(Result<StartSessionOutcome, String>),
+    HostSessionStarted {
+        host_id: HostId,
+        result: Result<StartSessionOutcome, String>,
+    },
     DiffLoaded {
         session_id: String,
         generation: u64,
@@ -2118,13 +2122,19 @@ async fn restart_local_desk_once(args: Args) -> Result<Option<RestartedManagedDe
     let launch_opts = launch_options_from_args(&args);
     let (discovered, managed_server) = ensure_local_desk_running(&launch_opts).await?;
     match build_from_discovered(&args, explicit_token, discovered, managed_server)? {
-        ResolvedConnection::Connected(conn) => Ok(Some(RestartedManagedDesk {
-            client: conn.client,
-            auto_discovered: conn.auto_discovered,
-            managed_server: conn.managed_server,
-            connection_mode: conn.connection_mode,
-            initial_host_mode: conn.initial_host_mode,
-        })),
+        ResolvedConnection::Connected(mut conn) => {
+            if conn.initial_host_mode.is_none() {
+                conn.initial_host_mode =
+                    probe_local_host_mode(conn.client.config().base_url().as_str()).await;
+            }
+            Ok(Some(RestartedManagedDesk {
+                client: conn.client,
+                auto_discovered: conn.auto_discovered,
+                managed_server: conn.managed_server,
+                connection_mode: conn.connection_mode,
+                initial_host_mode: conn.initial_host_mode,
+            }))
+        }
         ResolvedConnection::DiscoveryFailed { error } => {
             bail!("{error}")
         }
@@ -2463,6 +2473,7 @@ pub struct BackendController {
     pub host_pool: Arc<Mutex<MultiHostPool>>,
     realtime_slot: Arc<Mutex<Option<RealtimeHandle>>>,
     pub(crate) realtime_gen: Arc<AtomicU64>,
+    discovery_attempt_gen: Arc<AtomicU64>,
     tailscale_op_gen: Arc<AtomicU64>,
     network_status_gen: Arc<AtomicU64>,
     host_status_epoch: Arc<AtomicU64>,
@@ -2659,15 +2670,26 @@ fn format_discovered_server_label(home_dir: &std::path::Path, managed_pid: Optio
     }
 }
 
-async fn explicit_local_connection(url: &str, token: &str) -> Result<ResolvedConnection> {
-    let client = DeskClient::new(DeskConfig::new(url, token)?)?;
-    let identity = DeskClient::probe_health(url)
+async fn probe_local_host_mode(url: &str) -> Option<HostMode> {
+    DeskClient::probe_health(url)
         .await
         .ok()
         .filter(|health| health.ok)
-        .and_then(|health| health.instance_id)
+        .and_then(|health| health.host_mode)
+}
+
+async fn explicit_local_connection(url: &str, token: &str) -> Result<ResolvedConnection> {
+    let client = DeskClient::new(DeskConfig::new(url, token)?)?;
+    let health = DeskClient::probe_health(url)
+        .await
+        .ok()
+        .filter(|health| health.ok);
+    let identity = health
+        .as_ref()
+        .and_then(|h| h.instance_id.as_deref())
         .filter(|id| !id.is_empty())
         .map(|id| Arc::from(format!("local-instance:{id}")));
+    let initial_host_mode = health.and_then(|h| h.host_mode);
     Ok(ResolvedConnection::Connected(Box::new(ConnectedDesk {
         client,
         auto_discovered: false,
@@ -2677,7 +2699,7 @@ async fn explicit_local_connection(url: &str, token: &str) -> Result<ResolvedCon
             is_standalone: false,
             identity,
         },
-        initial_host_mode: None,
+        initial_host_mode,
     })))
 }
 
@@ -2716,12 +2738,18 @@ pub fn resolve_connection_sync(
 
     let launch_opts = launch_options_from_args(args);
     match runtime.block_on(ensure_local_desk_running(&launch_opts)) {
-        Ok((discovered, managed_server)) => Ok(build_from_discovered(
-            args,
-            explicit_token,
-            discovered,
-            managed_server,
-        )?),
+        Ok((discovered, managed_server)) => {
+            let mut resolved =
+                build_from_discovered(args, explicit_token, discovered, managed_server)?;
+            if let ResolvedConnection::Connected(conn) = &mut resolved
+                && conn.initial_host_mode.is_none()
+            {
+                conn.initial_host_mode = runtime.block_on(probe_local_host_mode(
+                    conn.client.config().base_url().as_str(),
+                ));
+            }
+            Ok(resolved)
+        }
         Err(err) => Ok(ResolvedConnection::DiscoveryFailed {
             error: err.to_string(),
         }),
@@ -2806,6 +2834,7 @@ impl BackendController {
             host_pool: Arc::new(Mutex::new(MultiHostPool::new())),
             realtime_slot,
             realtime_gen,
+            discovery_attempt_gen: Arc::new(AtomicU64::new(0)),
             tailscale_op_gen,
             network_status_gen,
             host_status_epoch: Arc::new(AtomicU64::new(0)),
@@ -2862,10 +2891,13 @@ impl BackendController {
     }
 
     pub fn has_live_remote_tunnel(&self) -> bool {
+        let Some(active) = self.active_host_id() else {
+            return false;
+        };
         self.host_pool
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .has_live_remote_tunnel()
+            .has_live_remote_tunnel_for(&active)
     }
 
     pub(crate) fn bump_host_status_epoch(&self) -> u64 {
@@ -2935,19 +2967,37 @@ impl BackendController {
         }
     }
 
-    pub fn update_active_host_capabilities(&self, capabilities: desk_protocol::Capabilities) {
-        if let Some(host_id) = self.active_host_id() {
-            self.host_pool
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .update_host_capabilities(&host_id, capabilities);
+    pub fn update_active_host_capabilities_if_current(
+        &self,
+        expected_gen: u64,
+        capabilities: Option<desk_protocol::Capabilities>,
+    ) {
+        if self.connection_generation() != expected_gen {
+            return;
         }
+        let Some(host_id) = self.active_host_id() else {
+            return;
+        };
+        if self.connection_generation() != expected_gen {
+            return;
+        }
+        self.host_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .update_host_capabilities(&host_id, capabilities);
     }
 
-    pub fn update_active_host_mode(&self, host_mode: HostMode) {
-        if let Some(host_id) = self.active_host_id() {
-            self.update_pool_host_mode(&host_id, host_mode);
+    pub fn update_active_host_mode_if_current(&self, expected_gen: u64, host_mode: HostMode) {
+        if self.connection_generation() != expected_gen {
+            return;
         }
+        let Some(host_id) = self.active_host_id() else {
+            return;
+        };
+        if self.connection_generation() != expected_gen {
+            return;
+        }
+        self.update_pool_host_mode(&host_id, host_mode);
     }
 
     pub fn update_pool_host_mode(&self, host_id: &HostId, host_mode: HostMode) {
@@ -2958,16 +3008,17 @@ impl BackendController {
     }
 
     pub fn reap_revoked_remote_tunnels(&self, reason: Option<String>) {
+        let active = self.active_host_id();
         let mut tunnels = {
             let mut pool = self
                 .host_pool
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let mut reaped = pool.reap_revoked_remote_tunnels(reason.clone());
-            if !pool.has_live_remote_tunnel()
-                && let Some(active) = self.active_host_id()
-                && !active.is_local()
-                && let Some(tunnel) = pool.mark_disconnected(&active, reason)
+            if let Some(active_id) = active
+                && !active_id.is_local()
+                && !pool.has_live_remote_tunnel_for(&active_id)
+                && let Some(tunnel) = pool.mark_disconnected(&active_id, reason)
             {
                 reaped.push(tunnel);
             }
@@ -3075,6 +3126,14 @@ impl BackendController {
             .take();
         if let Some(mut server) = managed {
             server.shutdown();
+            let _ = self
+                .host_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .mark_disconnected(
+                    &HostId::local(),
+                    Some("managed local server stopped".to_string()),
+                );
         }
     }
 
@@ -3274,6 +3333,9 @@ impl BackendController {
         host_mode: Option<HostMode>,
         tunnel: Option<ManagedSshTunnel>,
     ) {
+        self.discovery_attempt_gen.fetch_add(1, Ordering::AcqRel);
+        let prev_host_id = self.active_host_id();
+        let next_host_id = host_id_for_mode(&mode);
         let expected_gen = install_desk_client_with_mode(
             &self.client_slot,
             &self.connection_mode_slot,
@@ -3281,11 +3343,32 @@ impl BackendController {
             &client,
             mode.clone(),
         );
-        if let Some(mut old_tunnel) =
-            register_connected_in_pool(&self.host_pool, &client, &mode, host_mode, tunnel)
+        let mut tunnels_to_shutdown = Vec::new();
         {
+            let mut pool = self
+                .host_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(prev_id) = prev_host_id
+                && !prev_id.is_local()
+                && next_host_id.as_ref() != Some(&prev_id)
+                && let Some(prev_tunnel) =
+                    pool.mark_disconnected(&prev_id, Some("switched active host".to_string()))
+            {
+                tunnels_to_shutdown.push(prev_tunnel);
+            }
+            if let Some(host_id) = next_host_id
+                && let Some(replaced) =
+                    pool.register_connected(host_id, client.clone(), mode, None, host_mode, tunnel)
+            {
+                tunnels_to_shutdown.push(replaced);
+            }
+        }
+        if !tunnels_to_shutdown.is_empty() {
             self.runtime.spawn_blocking(move || {
-                old_tunnel.shutdown();
+                for tunnel in &mut tunnels_to_shutdown {
+                    tunnel.shutdown();
+                }
             });
         }
         self.start_connected_client(client, expected_gen);
@@ -3342,6 +3425,7 @@ impl BackendController {
     }
 
     pub fn retry_discovery(&self, args: Args) {
+        let attempt_gen = self.discovery_attempt_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.stop_managed_server_supervisor();
         self.trigger_manual_reconnect_reset();
         let prev_mode = {
@@ -3395,6 +3479,7 @@ impl BackendController {
         let host_pool = self.host_pool.clone();
         let rt_slot = self.realtime_slot.clone();
         let rt_gen = self.realtime_gen.clone();
+        let discovery_attempt_gen = self.discovery_attempt_gen.clone();
         let managed_slot = self.managed_server_slot.clone();
         let supervisor_gen = self.managed_supervisor_gen.clone();
         let supervisor_handle = self.managed_supervisor_handle.clone();
@@ -3406,6 +3491,9 @@ impl BackendController {
                 let opts = match RemoteAttachOptions::from_args(&args) {
                     Ok(o) => o,
                     Err(err) => {
+                        if discovery_attempt_gen.load(Ordering::Acquire) != attempt_gen {
+                            return;
+                        }
                         let destination = args.remote_ssh.clone().unwrap_or_default();
                         if let Some(host_id) = HostId::remote(&destination) {
                             let old = host_pool
@@ -3428,7 +3516,12 @@ impl BackendController {
                 };
                 let destination = opts.destination.clone();
                 match connect_remote_desk(&opts, Some(tx.clone())).await {
-                    Ok(attached) => {
+                    Ok(mut attached) => {
+                        if discovery_attempt_gen.load(Ordering::Acquire) != attempt_gen {
+                            let _ = tokio::task::spawn_blocking(move || attached.tunnel.shutdown())
+                                .await;
+                            return;
+                        }
                         let remote_mode = ConnectionMode::Remote {
                             destination: attached.destination.clone(),
                             instance_id: attached.instance_id.clone(),
@@ -3472,6 +3565,9 @@ impl BackendController {
                         start_realtime_on(attached.client, rt_slot, rt_gen, expected_gen, tx).await;
                     }
                     Err(err) => {
+                        if discovery_attempt_gen.load(Ordering::Acquire) != attempt_gen {
+                            return;
+                        }
                         if let Some(host_id) = HostId::remote(&destination) {
                             let old = host_pool
                                 .lock()
@@ -3496,6 +3592,9 @@ impl BackendController {
             let explicit_token = match args.resolve_explicit_token() {
                 Ok(t) => t,
                 Err(err) => {
+                    if discovery_attempt_gen.load(Ordering::Acquire) != attempt_gen {
+                        return;
+                    }
                     let _ = tx
                         .send(BackendMsg::ServerDiscoveryFailed(err.to_string()))
                         .await;
@@ -3510,14 +3609,30 @@ impl BackendController {
                 match ensure_local_desk_running(&launch_opts).await {
                     Ok((discovered, managed_server)) => {
                         found_pid = Some(discovered.server_pid);
-                        build_from_discovered(&args, explicit_token, discovered, managed_server)
+                        let mut built = build_from_discovered(
+                            &args,
+                            explicit_token,
+                            discovered,
+                            managed_server,
+                        );
+                        if let Ok(ResolvedConnection::Connected(conn)) = &mut built
+                            && conn.initial_host_mode.is_none()
+                        {
+                            conn.initial_host_mode =
+                                probe_local_host_mode(conn.client.config().base_url().as_str())
+                                    .await;
+                        }
+                        built
                     }
                     Err(err) => Err(err),
                 }
             };
             match resolved {
                 Ok(ResolvedConnection::Connected(mut conn)) => {
-                    if *shutdown_rx.borrow() || shutdown_rx.has_changed().unwrap_or(false) {
+                    if *shutdown_rx.borrow()
+                        || shutdown_rx.has_changed().unwrap_or(false)
+                        || discovery_attempt_gen.load(Ordering::Acquire) != attempt_gen
+                    {
                         if let Some(mut managed) = conn.managed_server.take() {
                             if managed.is_adopted() {
                                 let _ =
@@ -3527,6 +3642,9 @@ impl BackendController {
                                 let _ =
                                     tokio::task::spawn_blocking(move || managed.shutdown()).await;
                             }
+                        }
+                        if let Some(mut tunnel) = conn.remote_tunnel.take() {
+                            let _ = tokio::task::spawn_blocking(move || tunnel.shutdown()).await;
                         }
                         return;
                     }
@@ -5646,38 +5764,80 @@ impl BackendController {
     }
 
     pub fn start_session(&self, submit: NewSessionSubmit) {
-        let host_id = self.active_host_id().unwrap_or_else(HostId::local);
+        let Some(host_id) = self.active_host_id() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionStarted(Err(
+                "Not connected to Nara server".to_string(),
+            )));
+            return;
+        };
         self.start_session_on_host(host_id, submit);
     }
 
     pub fn start_session_on_host(&self, host_id: HostId, submit: NewSessionSubmit) {
+        let expected_gen = self.connection_generation();
+        let is_active_host = self.active_host_id().as_ref() == Some(&host_id);
         let client =
             match self.prepare_host_dispatch(&host_id, HostCapabilityAction::InteractiveSession) {
                 Ok(client) => client,
                 Err(err) => {
-                    let _ = self
-                        .ui_tx
-                        .try_send(BackendMsg::SessionStarted(Err(err.to_string())));
+                    if is_active_host {
+                        let _ = self
+                            .ui_tx
+                            .try_send(BackendMsg::SessionStarted(Err(err.to_string())));
+                    } else {
+                        let _ = self.ui_tx.try_send(BackendMsg::HostSessionStarted {
+                            host_id,
+                            result: Err(err.to_string()),
+                        });
+                    }
                     return;
                 }
             };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
+        let rt_gen = self.realtime_gen.clone();
+        let mode_slot = self.connection_mode_slot.clone();
         self.runtime.spawn(async move {
             let req = build_new_session_start_request(submit);
             let res = client
                 .start_session(&req)
                 .await
                 .map_err(|e| format_start_session_error(&e));
-            if matches!(
-                res,
-                Ok(StartSessionOutcome::Started { .. }
-                    | StartSessionOutcome::Queued { .. }
-                    | StartSessionOutcome::Joined { .. })
-            ) {
-                refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            if is_active_host {
+                let still_active = rt_gen.load(Ordering::Acquire) == expected_gen
+                    && mode_slot
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                        .and_then(host_id_for_mode)
+                        .as_ref()
+                        == Some(&host_id);
+                if still_active {
+                    if matches!(
+                        res,
+                        Ok(StartSessionOutcome::Started { .. }
+                            | StartSessionOutcome::Queued { .. }
+                            | StartSessionOutcome::Joined { .. })
+                    ) {
+                        refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    }
+                    let _ = tx.send(BackendMsg::SessionStarted(res)).await;
+                } else {
+                    let _ = tx
+                        .send(BackendMsg::HostSessionStarted {
+                            host_id,
+                            result: res,
+                        })
+                        .await;
+                }
+            } else {
+                let _ = tx
+                    .send(BackendMsg::HostSessionStarted {
+                        host_id,
+                        result: res,
+                    })
+                    .await;
             }
-            let _ = tx.send(BackendMsg::SessionStarted(res)).await;
         });
     }
 
@@ -20445,7 +20605,15 @@ Idle: 2
         let (tx, rx) = async_channel::unbounded();
         let backend = BackendController::new(Arc::clone(&runtime), tx);
         let client = DeskClient::new(DeskConfig::new(&base_url, "test-token").unwrap()).unwrap();
-        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        backend.connect_client_with_host_state(
+            client,
+            ConnectionMode::Local {
+                is_standalone: false,
+                identity: None,
+            },
+            Some(HostMode::Normal),
+            None,
+        );
 
         backend.start_session(submit);
 
@@ -22448,6 +22616,109 @@ Idle: 2
         }
         assert_eq!(failures.len(), 1);
         assert!(failures[0].contains("백업을 복원하세요"), "{}", failures[0]);
+    }
+
+    #[test]
+    fn switching_remote_hosts_revokes_old_tunnel_and_tracks_active_tunnel_exit() {
+        let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let (tx, _rx) = async_channel::unbounded();
+        let controller = BackendController::new(Arc::clone(&runtime), tx);
+
+        let gate_a = desk_protocol::SessionGate::open();
+        let gate_b = desk_protocol::SessionGate::open();
+        let client_a =
+            DeskClient::new(DeskConfig::new("http://127.0.0.1:4327", "t".repeat(32)).unwrap())
+                .unwrap();
+        let client_b =
+            DeskClient::new(DeskConfig::new("http://127.0.0.1:4328", "t".repeat(32)).unwrap())
+                .unwrap();
+
+        controller.connect_client_with_host_state(
+            client_a,
+            ConnectionMode::Remote {
+                destination: "ops@host-a".to_string(),
+                instance_id: "inst-a".to_string(),
+                local_port: 4327,
+            },
+            Some(HostMode::Normal),
+            Some(ManagedSshTunnel::from_gate_for_test(gate_a.clone())),
+        );
+        assert!(controller.has_live_remote_tunnel());
+        assert!(!gate_a.is_revoked());
+
+        controller.connect_client_with_host_state(
+            client_b,
+            ConnectionMode::Remote {
+                destination: "ops@host-b".to_string(),
+                instance_id: "inst-b".to_string(),
+                local_port: 4328,
+            },
+            Some(HostMode::Normal),
+            Some(ManagedSshTunnel::from_gate_for_test(gate_b.clone())),
+        );
+        for _ in 0..40 {
+            if gate_a.is_revoked() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(gate_a.is_revoked());
+        assert!(controller.has_live_remote_tunnel());
+
+        gate_b.revoke();
+        controller.reap_revoked_remote_tunnels(Some("tunnel B exited".to_string()));
+        assert!(!controller.has_live_remote_tunnel());
+        assert!(matches!(
+            controller.prepare_host_dispatch(
+                &HostId::remote("ops@host-b").unwrap(),
+                HostCapabilityAction::InteractiveSession,
+            ),
+            Err(HostDispatchError::HostDisconnected {
+                exit_code: Some(75),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn start_session_rejects_without_local_fallback_when_active_host_cleared() {
+        let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let (tx, rx) = async_channel::unbounded();
+        let controller = BackendController::new(Arc::clone(&runtime), tx);
+
+        let local_client =
+            DeskClient::new(DeskConfig::new("http://127.0.0.1:4317", "t".repeat(32)).unwrap())
+                .unwrap();
+        controller.register_pool_host(
+            HostId::local(),
+            local_client,
+            ConnectionMode::Local {
+                is_standalone: false,
+                identity: None,
+            },
+            None,
+            Some(HostMode::Normal),
+            None,
+        );
+        assert!(controller.active_host_id().is_none());
+
+        controller.start_session(NewSessionSubmit {
+            project_id: Some("proj-1".to_string()),
+            provider: Some("claude".to_string()),
+            model: Some("claude-sonnet-4-6".to_string()),
+            effort: None,
+            account_id: None,
+            text: "must fail closed without active host".to_string(),
+            attachments: Vec::new(),
+            work_key: None,
+            issue: None,
+        });
+
+        let msg = rx.try_recv().expect("session error message");
+        assert!(matches!(
+            msg,
+            BackendMsg::SessionStarted(Err(ref err)) if err.contains("Not connected")
+        ));
     }
 
     #[tokio::test]
