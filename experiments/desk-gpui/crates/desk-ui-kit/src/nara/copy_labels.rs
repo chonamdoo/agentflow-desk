@@ -291,6 +291,86 @@ impl NaraSentStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NaraLimitResumeReason {
+    SettingOff,
+    ResetUnknown,
+    AttemptsExhausted,
+    Stopped,
+    Expired,
+    AccountChanged,
+    PolicyDenied,
+    Unknown,
+}
+
+impl NaraLimitResumeReason {
+    pub fn from_wire(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).unwrap_or_default() {
+            "setting_off" => Self::SettingOff,
+            "reset_unknown" => Self::ResetUnknown,
+            "attempts_exhausted" => Self::AttemptsExhausted,
+            "stopped" => Self::Stopped,
+            "expired" => Self::Expired,
+            "account_changed" => Self::AccountChanged,
+            "policy_denied" => Self::PolicyDenied,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub const fn message(self, lang: NaraDisplayLang) -> &'static str {
+        match (self, lang) {
+            (Self::SettingOff, NaraDisplayLang::Ko) => {
+                "자동 이어 하기가 꺼져 있어요. 직접 다시 보내 주세요."
+            }
+            (Self::SettingOff, NaraDisplayLang::En) => {
+                "Auto-continue is off. Send your message again yourself."
+            }
+            (Self::ResetUnknown, NaraDisplayLang::Ko) => {
+                "언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요."
+            }
+            (Self::ResetUnknown, NaraDisplayLang::En) => {
+                "The reset time is unknown. Send your message again later."
+            }
+            (Self::AttemptsExhausted, NaraDisplayLang::Ko) => {
+                "연속으로 이어 해 보았지만 계속 한도에 닿아 멈췄어요. 직접 다시 보내 주세요."
+            }
+            (Self::AttemptsExhausted, NaraDisplayLang::En) => {
+                "Auto-continue reached its retry limit. Send your message again yourself."
+            }
+            (Self::Stopped, NaraDisplayLang::Ko) => {
+                "중단되어 저절로 이어 하지 않아요. 직접 다시 보내 주세요."
+            }
+            (Self::Stopped, NaraDisplayLang::En) => {
+                "Stopped, so auto-continue is cancelled. Send your message again yourself."
+            }
+            (Self::Expired, NaraDisplayLang::Ko) => {
+                "보낼 시각이 너무 지나 이어 하지 않아요. 직접 다시 보내 주세요."
+            }
+            (Self::Expired, NaraDisplayLang::En) => {
+                "The resume time passed too long ago. Send again yourself."
+            }
+            (Self::AccountChanged, NaraDisplayLang::Ko) => {
+                "계정이나 로그인 상태가 바뀌어 이어 하지 않아요. 직접 다시 보내 주세요."
+            }
+            (Self::AccountChanged, NaraDisplayLang::En) => {
+                "The account or sign-in changed, so auto-continue was cancelled. Send again yourself."
+            }
+            (Self::PolicyDenied, NaraDisplayLang::Ko) => {
+                "지금 설정으로는 저절로 이어 하지 않아요. 직접 다시 보내 주세요."
+            }
+            (Self::PolicyDenied, NaraDisplayLang::En) => {
+                "Current policy does not allow auto-continue. Send again yourself."
+            }
+            (Self::Unknown, NaraDisplayLang::Ko) => {
+                "저절로 이어 하지 않아요. 직접 다시 보내 주세요."
+            }
+            (Self::Unknown, NaraDisplayLang::En) => {
+                "Auto-continue is not scheduled. Send again yourself."
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NaraSentItem {
     pub id: String,
@@ -380,6 +460,32 @@ mod tests {
         assert_eq!(
             NaraSentStatus::Resolved.action_label(NaraDisplayLang::Ko),
             None
+        );
+    }
+
+    #[test]
+    fn limit_resume_reasons_cover_contract_values_and_fail_closed() {
+        let cases = [
+            ("setting_off", NaraLimitResumeReason::SettingOff),
+            ("reset_unknown", NaraLimitResumeReason::ResetUnknown),
+            (
+                "attempts_exhausted",
+                NaraLimitResumeReason::AttemptsExhausted,
+            ),
+            ("stopped", NaraLimitResumeReason::Stopped),
+            ("expired", NaraLimitResumeReason::Expired),
+            ("account_changed", NaraLimitResumeReason::AccountChanged),
+            ("policy_denied", NaraLimitResumeReason::PolicyDenied),
+            ("future_reason", NaraLimitResumeReason::Unknown),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(NaraLimitResumeReason::from_wire(Some(raw)), expected);
+            assert!(!expected.message(NaraDisplayLang::Ko).is_empty());
+            assert!(!expected.message(NaraDisplayLang::En).is_empty());
+        }
+        assert_eq!(
+            NaraLimitResumeReason::from_wire(None),
+            NaraLimitResumeReason::Unknown
         );
     }
 }

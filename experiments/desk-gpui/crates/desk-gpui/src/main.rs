@@ -11294,7 +11294,21 @@ impl DeskApp {
                     });
                 }
                 self.refresh_health_studio_if_open(cx);
+                if self.thread_pane.read(cx).has_limit_resume()
+                    && let Some(sid) = self.active_session_id.clone()
+                {
+                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend.request_thread(sid, t_gen);
+                }
                 cx.notify();
+            }
+            BackendMsg::SessionsAutoRetryChanged => {
+                if self.thread_pane.read(cx).has_limit_resume()
+                    && let Some(sid) = self.active_session_id.clone()
+                {
+                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend.request_thread(sid, t_gen);
+                }
             }
             BackendMsg::BotsListChanged { bot_id } => {
                 if self.center_mode == CenterMode::Bots {
@@ -12891,6 +12905,12 @@ impl DeskApp {
                                     resolved_autonomy,
                                     requested_autonomy,
                                     effective_autonomy,
+                                );
+                                pane.set_limit_resume_state(
+                                    payload.limit_resume,
+                                    payload.latest_turn_id,
+                                    payload.latest_limit_resets_at,
+                                    payload.item_error_resets_at,
                                 );
                                 pane.session_title = clean_title;
                                 pane.session_status = payload.status;
@@ -16617,6 +16637,11 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::ProviderLimitReached(connection, notice) => {
+                if self.active_session_id.as_deref() == Some(notice.session_id.as_str()) {
+                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                    self.backend
+                        .request_thread(notice.session_id.clone(), t_gen);
+                }
                 self.open_limit_switch(connection, notice, cx)
             }
             BackendMsg::PersonalAssistChanged { revoked, .. } => {
@@ -30100,6 +30125,7 @@ mod tests {
                 account_id: None,
                 autonomy: None,
                 effective_autonomy: None,
+                limit_resume: None,
                 status: desk_protocol::SessionStatus::Idle,
                 cwd: "/tmp".to_string(),
                 worktree_path: None,

@@ -426,6 +426,10 @@ fn apply_session_event(snapshot: &mut Snapshot, payload: &Value, created: bool) 
         })
         .or_else(|| session.project_id.clone());
 
+    let has_limit_resume_key = payload
+        .get("session")
+        .and_then(Value::as_object)
+        .is_some_and(|obj| obj.contains_key("limitResume"));
     let mut next_session = session.clone();
     if next_session.effective_autonomy.is_none()
         && let Some(existing) = prev.as_ref()
@@ -434,6 +438,12 @@ fn apply_session_event(snapshot: &mut Snapshot, payload: &Value, created: bool) 
             existing.effective_autonomy.as_deref(),
             next_session.autonomy.as_deref(),
         );
+    }
+    if !has_limit_resume_key
+        && next_session.limit_resume.is_none()
+        && let Some(existing) = prev.as_ref()
+    {
+        next_session.limit_resume = existing.limit_resume.clone();
     }
     if parsed.original_project_id.is_some()
         && let Some(existing) = prev.as_ref()

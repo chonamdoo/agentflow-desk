@@ -149,6 +149,10 @@ pub struct ThreadLoadedPayload {
     pub provider: String,
     pub autonomy: Option<String>,
     pub effective_autonomy: Option<String>,
+    pub limit_resume: Option<desk_protocol::LimitResume>,
+    pub latest_turn_id: Option<String>,
+    pub latest_limit_resets_at: Option<String>,
+    pub item_error_resets_at: HashMap<String, String>,
     pub items: Vec<ThreadItemView>,
     pub item_thread_ids: HashMap<String, String>,
     pub raw_item_count: usize,
@@ -365,6 +369,7 @@ pub enum BackendMsg {
         project_id: Option<String>,
     },
     BotsEstopUpdated(Option<bool>),
+    SessionsAutoRetryChanged,
     BotsListChanged {
         bot_id: Option<String>,
     },
@@ -1553,6 +1558,7 @@ impl BackendMsg {
                 | Self::BotsBusy(_)
                 | Self::FactoryChanged(_)
                 | Self::FactoryStopChanged
+                | Self::SessionsAutoRetryChanged
         )
     }
 
@@ -3997,6 +4003,9 @@ impl BackendController {
                     let provider = snap.session.provider.clone();
                     let autonomy = snap.session.autonomy.clone();
                     let effective_autonomy = snap.session.effective_autonomy.clone();
+                    let limit_resume = snap.session.limit_resume.clone();
+                    let (item_error_resets_at, latest_turn_id, latest_limit_resets_at) =
+                        extract_error_resets_at(&snap);
                     let user_questions: Vec<desk_protocol::UserQuestionItemFields> = snap
                         .items
                         .iter()
@@ -4022,6 +4031,10 @@ impl BackendController {
                         provider,
                         autonomy,
                         effective_autonomy,
+                        limit_resume,
+                        latest_turn_id,
+                        latest_limit_resets_at,
+                        item_error_resets_at,
                         items: views,
                         item_thread_ids,
                         raw_item_count,
@@ -14509,6 +14522,10 @@ pub fn map_realtime_notice_to_backend_msg(
             connection,
             msg: Box::new(BackendMsg::FactoryStopChanged),
         }),
+        RealtimeNotice::SessionsAutoRetryChanged => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::SessionsAutoRetryChanged),
+        }),
         RealtimeNotice::ConnectorsUpdated { .. } => Some(BackendMsg::ConnectorsChanged),
         RealtimeNotice::WorkflowUpdated { bot_id, run_id, .. } => {
             Some(BackendMsg::WorkflowChanged { bot_id, run_id })
@@ -15163,6 +15180,92 @@ pub fn build_subagent_projection(
         desk_protocol::LiveStreamSupport::Unknown,
         parent_autonomy,
     )
+}
+
+pub fn extract_error_resets_at(
+    snap: &SessionSnapshot,
+) -> (HashMap<String, String>, Option<String>, Option<String>) {
+    let valid_rfc3339 = |raw: Option<&str>| -> Option<String> {
+        let trimmed = raw?.trim();
+        if trimmed.is_empty() || chrono::DateTime::parse_from_rfc3339(trimmed).is_err() {
+            return None;
+        }
+        Some(trimmed.to_string())
+    };
+
+    let mut turn_by_key: HashMap<(&str, &str), &desk_protocol::Turn> = HashMap::new();
+    for turn in &snap.turns {
+        if turn.session_id == snap.session.id {
+            turn_by_key.insert((turn.thread_id.as_str(), turn.id.as_str()), turn);
+        }
+    }
+
+    let mut item_resets_at = HashMap::new();
+    let mut item_reset_by_turn: HashMap<(&str, &str), String> = HashMap::new();
+    for rec in &snap.items {
+        if rec.session_id != snap.session.id {
+            continue;
+        }
+        let Item::Error(err_item) = &rec.item else {
+            continue;
+        };
+        let same_turn = turn_by_key
+            .get(&(rec.thread_id.as_str(), rec.turn_id.as_str()))
+            .copied();
+        let item_code = err_item.error.code.as_deref().map(str::trim);
+        let turn_reset = same_turn.and_then(|turn| {
+            let err = turn.error.as_ref()?;
+            let turn_code = err.code.as_deref().map(str::trim);
+            if item_code.is_some() && turn_code.is_some() && item_code != turn_code {
+                return None;
+            }
+            valid_rfc3339(err.resets_at.as_deref())
+        });
+        let resolved = valid_rfc3339(err_item.error.resets_at.as_deref()).or(turn_reset);
+        if let Some(reset) = resolved {
+            item_resets_at.insert(err_item.id.clone(), reset.clone());
+            if item_code == Some("usage_limit_reached") {
+                item_reset_by_turn
+                    .entry((rec.thread_id.as_str(), rec.turn_id.as_str()))
+                    .or_insert(reset);
+            }
+        }
+    }
+
+    let root = snap
+        .session
+        .root_thread_id
+        .as_deref()
+        .filter(|id| !id.is_empty());
+    let latest_turn = snap
+        .turns
+        .iter()
+        .filter(|turn| {
+            turn.session_id == snap.session.id && root.is_none_or(|id| turn.thread_id == id)
+        })
+        .max_by_key(|turn| {
+            (
+                turn.row_id,
+                chrono::DateTime::parse_from_rfc3339(&turn.started_at).ok(),
+            )
+        });
+    let latest_turn_id = latest_turn.map(|t| t.id.clone());
+    let latest_limit_resets_at = latest_turn.and_then(|turn| {
+        if turn.status != TurnStatus::Failed {
+            return None;
+        }
+        let err = turn.error.as_ref()?;
+        if err.code.as_deref().map(str::trim) != Some("usage_limit_reached") {
+            return None;
+        }
+        valid_rfc3339(err.resets_at.as_deref()).or_else(|| {
+            item_reset_by_turn
+                .get(&(turn.thread_id.as_str(), turn.id.as_str()))
+                .cloned()
+        })
+    });
+
+    (item_resets_at, latest_turn_id, latest_limit_resets_at)
 }
 
 pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
@@ -17525,6 +17628,7 @@ mod tests {
             account_id: None,
             autonomy: None,
             effective_autonomy: None,
+            limit_resume: None,
             status: SessionStatus::Idle,
             cwd: "/tmp/repo".to_string(),
             worktree_path: None,
@@ -23065,6 +23169,7 @@ Idle: 2
                     code: Some("unauthorized".to_string()),
                     message: "Token expired\nplease re-login".to_string(),
                     retryable: None,
+                    resets_at: None,
                 }),
                 duration_ms: Some(15),
                 command: None,
@@ -23555,6 +23660,7 @@ Idle: 2
                     code: Some("E_SECRET".to_string()),
                     message: "[REDACTED sha256:0123456789ab]".to_string(),
                     retryable: None,
+                    resets_at: None,
                 }),
                 None,
                 Some(1),
@@ -23586,6 +23692,7 @@ Idle: 2
                     code: Some("E_SECRET".to_string()),
                     message: "[REDACTED sha256:0123456789ab]".to_string(),
                     retryable: None,
+                    resets_at: None,
                 }),
                 None,
                 Some(1),
@@ -23617,6 +23724,7 @@ Idle: 2
                     code: Some("E_SECRET".to_string()),
                     message: r#"{"message":"[REDACTED sha256:0123456789ab]"}"#.to_string(),
                     retryable: None,
+                    resets_at: None,
                 }),
                 None,
                 Some(1),
@@ -23643,6 +23751,7 @@ Idle: 2
                     code: None,
                     message: "[REDACTED]".to_string(),
                     retryable: None,
+                    resets_at: None,
                 }),
                 None,
                 Some(1),
@@ -24294,5 +24403,88 @@ Idle: 2
         let shown = sanitize_queue_error_ko(&raw, "대기 메시지를 수정하지 못했어요.");
         assert_eq!(shown, "대기 메시지를 수정하지 못했어요.");
         assert!(!shown.contains("sk-secret"));
+    }
+
+    #[test]
+    fn extract_error_resets_at_preserves_same_turn_and_latest_limit_only() {
+        let snap: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "seq": 20,
+            "session": {
+                "id": "sess-1",
+                "provider": "claude",
+                "status": "failed",
+                "rootThreadId": "th-root"
+            },
+            "turns": [
+                {
+                    "id": "t-1",
+                    "threadId": "th-root",
+                    "sessionId": "sess-1",
+                    "status": "failed",
+                    "startedAt": "2026-12-27T08:00:00Z",
+                    "rowId": 1,
+                    "error": {
+                        "code": "usage_limit_reached",
+                        "message": "limit 1",
+                        "resetsAt": "2099-01-01T00:00:00Z"
+                    }
+                },
+                {
+                    "id": "t-2",
+                    "threadId": "th-root",
+                    "sessionId": "sess-1",
+                    "status": "failed",
+                    "startedAt": "2026-12-27T09:00:00Z",
+                    "rowId": 2,
+                    "error": {
+                        "code": "usage_limit_reached",
+                        "message": "limit 2",
+                        "resetsAt": "2099-01-01T02:00:00Z"
+                    }
+                }
+            ],
+            "items": [
+                {
+                    "sessionId": "sess-1",
+                    "threadId": "th-root",
+                    "turnId": "t-1",
+                    "position": 1,
+                    "item": {
+                        "id": "err-1",
+                        "kind": "error",
+                        "status": "failed",
+                        "error": {
+                            "code": "usage_limit_reached",
+                            "message": "limit 1"
+                        }
+                    }
+                },
+                {
+                    "sessionId": "sess-1",
+                    "threadId": "th-root",
+                    "turnId": "t-2",
+                    "position": 1,
+                    "item": {
+                        "id": "err-2",
+                        "kind": "error",
+                        "status": "failed",
+                        "error": {
+                            "code": "other_error",
+                            "message": "unrelated"
+                        }
+                    }
+                }
+            ]
+        }))
+        .expect("decode snapshot");
+
+        let (item_map, latest_turn_id, latest_reset) = extract_error_resets_at(&snap);
+        assert_eq!(
+            item_map.get("err-1").map(String::as_str),
+            Some("2099-01-01T00:00:00Z")
+        );
+        assert_eq!(item_map.get("err-2"), None);
+        assert_eq!(latest_turn_id.as_deref(), Some("t-2"));
+        assert_eq!(latest_reset.as_deref(), Some("2099-01-01T02:00:00Z"));
     }
 }
