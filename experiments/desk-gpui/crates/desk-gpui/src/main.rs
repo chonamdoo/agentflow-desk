@@ -15005,6 +15005,12 @@ impl DeskApp {
                 });
                 cx.notify();
             }
+            BackendMsg::BotBrowserWallResolveFailed { bot_id, run_id } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.fail_browser_wall_resolve_for_run(&bot_id, run_id.as_deref(), cx);
+                });
+                cx.notify();
+            }
             BackendMsg::BotsBusy(busy) => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_busy(busy, cx);
@@ -17580,9 +17586,30 @@ impl DeskApp {
                         .collect()
                 })
                 .unwrap_or_default();
+            let starter_project_github_hosts: HashMap<
+                String,
+                crate::new_session_modal::ProjectGitHubHost,
+            > = state
+                .snapshot
+                .as_ref()
+                .map(|snap| {
+                    snap.projects
+                        .iter()
+                        .filter_map(|p| {
+                            let host = crate::new_session_modal::resolve_project_github_host(
+                                p.github.as_ref()?,
+                            )?;
+                            Some((p.id.clone(), host))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             self.new_session_modal.update(cx, |modal, cx| {
                 modal.state.set_registry(snap_registry);
                 modal.state.sync_project_meta(starter_project_meta);
+                modal
+                    .state
+                    .sync_project_github_hosts(starter_project_github_hosts);
                 modal
                     .state
                     .sync_read_only_context(global_autonomy_read_only, read_only_project_ids);

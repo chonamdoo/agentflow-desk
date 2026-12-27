@@ -390,8 +390,8 @@ pub use session_question::{
 pub use sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, FileAttachmentSource, ImageAttachmentSource,
     MessageAttachment, ResumableSessionEntry, ResumableSessionsResponse, ResumeRecoveryResponse,
-    SendMessageModelSelection, StartSessionOutcome, StartSessionRequest, UpdateSessionRequest,
-    WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
+    SendMessageModelSelection, StartSessionIssueRef, StartSessionOutcome, StartSessionRequest,
+    UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
 };
 pub use settings_ext::{
     ActiveImageEngine, AppearanceSettings, AutomationsSettings, AutonomySettings,

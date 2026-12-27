@@ -986,6 +986,10 @@ pub enum BackendMsg {
         bot_id: String,
         run_id: Option<String>,
     },
+    BotBrowserWallResolveFailed {
+        bot_id: String,
+        run_id: Option<String>,
+    },
     BotsBusy(bool),
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
@@ -1446,6 +1450,7 @@ impl BackendMsg {
                 | Self::BotBrowserScreenshot { .. }
                 | Self::BotBrowserWall(_)
                 | Self::BotBrowserWallResolved { .. }
+                | Self::BotBrowserWallResolveFailed { .. }
                 | Self::ConnectorsLoaded(_)
                 | Self::ConnectorUpserted { .. }
                 | Self::ConnectorOAuthStarted { .. }
@@ -2639,6 +2644,8 @@ pub(crate) fn build_new_session_start_request(submit: NewSessionSubmit) -> Start
         text: Some(submit.text),
         attachments: submit.attachments,
         create_worktree: None,
+        work_key: submit.work_key,
+        issue: submit.issue,
     }
 }
 
@@ -8723,6 +8730,7 @@ impl BackendController {
     pub fn resolve_bot_browser_wall(&self, bot_id: String, action: String, run_id: Option<String>) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::BotBrowserWallResolveFailed { bot_id, run_id });
             let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Not connected to Nara server".to_string(),
             )));
@@ -8753,7 +8761,12 @@ impl BackendController {
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
-                Err(err) => Err(err.to_string()),
+                Err(err) => {
+                    let _ = tx
+                        .send(BackendMsg::BotBrowserWallResolveFailed { bot_id, run_id })
+                        .await;
+                    Err(err.to_string())
+                }
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
         });
@@ -19573,6 +19586,19 @@ Idle: 2
             Some("작업 폴더에서 새 대화 시작")
         );
         assert_eq!(built_req.create_worktree, None);
+        assert_eq!(built_req.work_key, None);
+        assert_eq!(built_req.issue, None);
+
+        let mut linked_submit = submit.clone();
+        linked_submit.work_key = Some("issue:42".to_string());
+        linked_submit.issue = Some(desk_protocol::StartSessionIssueRef {
+            number: 42,
+            url: "https://github.com/acme/desk/issues/42".to_string(),
+            title: "Login crash".to_string(),
+        });
+        let linked_req = build_new_session_start_request(linked_submit.clone());
+        assert_eq!(linked_req.work_key.as_deref(), Some("issue:42"));
+        assert_eq!(linked_req.issue, linked_submit.issue);
 
         let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
         let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));

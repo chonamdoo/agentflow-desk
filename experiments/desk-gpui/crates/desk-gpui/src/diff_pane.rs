@@ -7,7 +7,7 @@ use crate::ui_components::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use desk_protocol::types::{
     SessionFileContentResponse, SessionFileEntry, SessionFileListResponse, SessionGitStatusFile,
@@ -244,6 +244,7 @@ pub struct DiffPane {
     viewer_md_scroll: ScrollHandle,
     summary_scroll: ScrollHandle,
     callbacks: DiffPaneCallbacks,
+    current_scope_slot: Arc<Mutex<(DiffScopeChoice, Option<String>)>>,
     pub browser: Entity<QaBrowserPanel>,
     pub workbench_git: Entity<WorkbenchGitPane>,
     workbench_git_dirty: bool,
@@ -256,6 +257,34 @@ pub struct DiffPane {
     inspector_visible: bool,
     browser_project: Option<String>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
+    #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
+    last_applied_diff_scope: Option<desk_protocol::DiffScope>,
+    #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
+    diff_apply_count: u64,
+}
+
+fn build_git_mutated_callback(
+    scope_slot: Arc<Mutex<(DiffScopeChoice, Option<String>)>>,
+    on_refresh_all: DiffRefreshAllHandler,
+) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        let (scope, turn_id) = scope_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        on_refresh_all(scope, turn_id);
+    })
+}
+
+fn sync_scope_slot(
+    scope_slot: &Arc<Mutex<(DiffScopeChoice, Option<String>)>>,
+    scope: DiffScopeChoice,
+    turn_id: Option<String>,
+) {
+    let mut slot = scope_slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = (scope, turn_id);
 }
 
 impl DiffPane {
@@ -266,16 +295,17 @@ impl DiffPane {
         callbacks: DiffPaneCallbacks,
     ) -> Self {
         let browser = cx.new(|cx| QaBrowserPanel::new(callbacks.on_browser_request.clone(), cx));
-        let on_refresh_cb = callbacks.on_refresh_all.clone();
-        let scope_for_cb = initial_scope;
+        let current_scope_slot = Arc::new(Mutex::new((initial_scope, None)));
+        let on_git_mutated = build_git_mutated_callback(
+            Arc::clone(&current_scope_slot),
+            callbacks.on_refresh_all.clone(),
+        );
         let workbench_git = cx.new(|cx| {
             WorkbenchGitPane::new(
                 cx,
                 runtime,
                 WorkbenchGitCallbacks {
-                    on_git_mutated: Some(Arc::new(move || {
-                        on_refresh_cb(scope_for_cb, None);
-                    })),
+                    on_git_mutated: Some(on_git_mutated),
                 },
             )
         });
@@ -334,6 +364,7 @@ impl DiffPane {
             viewer_md_scroll: ScrollHandle::new(),
             summary_scroll: ScrollHandle::new(),
             callbacks,
+            current_scope_slot,
             browser,
             workbench_git,
             workbench_git_dirty: false,
@@ -346,6 +377,10 @@ impl DiffPane {
             inspector_visible: false,
             browser_project: None,
             layout_probe: None,
+            #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
+            last_applied_diff_scope: None,
+            #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
+            diff_apply_count: 0,
         };
         let self_entity = cx.entity();
         cx.observe(&self_entity, |this, _, cx| {
@@ -372,6 +407,11 @@ impl DiffPane {
             self.line_count = 0;
             self.selected_file_index = 0;
             self.selected_turn_id = None;
+            sync_scope_slot(&self.current_scope_slot, self.scope, None);
+            #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
+            {
+                self.last_applied_diff_scope = None;
+            }
             self.file_picker_open = false;
             self.changes_filter_composer = ComposerBuffer::new();
             self.file_list = None;
@@ -446,6 +486,11 @@ impl DiffPane {
         self.line_count = 0;
         self.selected_file_index = 0;
         self.selected_turn_id = None;
+        sync_scope_slot(&self.current_scope_slot, self.scope, None);
+        #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
+        {
+            self.last_applied_diff_scope = None;
+        }
         self.file_picker_open = false;
         self.changes_filter_composer = ComposerBuffer::new();
         self.loading = false;
@@ -545,6 +590,11 @@ impl DiffPane {
     }
 
     pub fn apply_result(&mut self, sid: String, result: DiffResult) {
+        #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
+        {
+            self.last_applied_diff_scope = Some(result.scope.clone());
+            self.diff_apply_count = self.diff_apply_count.wrapping_add(1);
+        }
         let file_count = result.files.len();
         let rows = flatten_diff(&result);
         let mut first_row_by_file = vec![0usize; file_count];
@@ -588,6 +638,16 @@ impl DiffPane {
         self.loading = false;
         self.error_message = None;
         self.reconcile_follow_changes();
+    }
+
+    #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
+    pub(crate) fn last_applied_diff_scope(&self) -> Option<&desk_protocol::DiffScope> {
+        self.last_applied_diff_scope.as_ref()
+    }
+
+    #[cfg(all(feature = "test-support", feature = "gallery-observe"))]
+    pub(crate) fn diff_apply_count(&self) -> u64 {
+        self.diff_apply_count
     }
 
     pub fn changed_files(&self) -> Vec<ChangedFileSummary> {
@@ -984,6 +1044,7 @@ impl DiffPane {
     ) {
         self.scope = scope;
         self.selected_turn_id = turn_id.clone();
+        sync_scope_slot(&self.current_scope_slot, scope, turn_id.clone());
         self.loading = true;
         self.error_message = None;
         (self.callbacks.on_reload)(scope, turn_id);
@@ -5433,5 +5494,41 @@ mod tests {
             Some("t1"),
             "t3"
         ));
+    }
+
+    #[test]
+    fn git_mutated_refresh_reads_latest_scope_and_turn_id() {
+        let recorded: Arc<Mutex<Vec<(DiffScopeChoice, Option<String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let recorded_cb = Arc::clone(&recorded);
+        let scope_slot = Arc::new(Mutex::new((DiffScopeChoice::Session, None)));
+        let on_git_mutated = build_git_mutated_callback(
+            Arc::clone(&scope_slot),
+            Arc::new(move |scope, turn_id| {
+                recorded_cb.lock().expect("recorded").push((scope, turn_id));
+            }),
+        );
+
+        sync_scope_slot(&scope_slot, DiffScopeChoice::Uncommitted, None);
+        on_git_mutated();
+
+        sync_scope_slot(
+            &scope_slot,
+            DiffScopeChoice::Turn,
+            Some("turn-7".to_string()),
+        );
+        on_git_mutated();
+
+        sync_scope_slot(&scope_slot, DiffScopeChoice::Session, None);
+        on_git_mutated();
+
+        assert_eq!(
+            *recorded.lock().expect("recorded"),
+            vec![
+                (DiffScopeChoice::Uncommitted, None),
+                (DiffScopeChoice::Turn, Some("turn-7".to_string())),
+                (DiffScopeChoice::Session, None),
+            ]
+        );
     }
 }

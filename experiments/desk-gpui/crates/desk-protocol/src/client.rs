@@ -3405,6 +3405,8 @@ mod tests {
                 text: Some("hello".to_string()),
                 attachments: Vec::new(),
                 create_worktree: Some(false),
+                work_key: None,
+                issue: None,
             })
             .await
             .unwrap();

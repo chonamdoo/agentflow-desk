@@ -673,6 +673,8 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
         text: Some("Run cargo test".to_string()),
         attachments: Vec::new(),
         create_worktree: Some(true),
+        work_key: None,
+        issue: None,
     };
     assert_eq!(
         serde_json::to_value(&req).unwrap(),
@@ -683,6 +685,30 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
             "title": "P3 Session",
             "input": { "text": "Run cargo test", "attachments": [] },
             "workspace": { "mode": "worktree" }
+        })
+    );
+
+    let linked_req = StartSessionRequest {
+        project_id: Some("proj-1".to_string()),
+        work_key: Some(" issue:42 ".to_string()),
+        issue: Some(desk_protocol::StartSessionIssueRef {
+            number: 42,
+            url: "https://github.com/acme/desk/issues/42".to_string(),
+            title: "Bug report".to_string(),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&linked_req).unwrap(),
+        json!({
+            "projectId": "proj-1",
+            "workKey": "issue:42",
+            "issue": {
+                "number": 42,
+                "url": "https://github.com/acme/desk/issues/42",
+                "title": "Bug report"
+            },
+            "workspace": {}
         })
     );
 
@@ -1172,6 +1198,27 @@ fn project_deserializes_factory_limits_and_handles_missing_or_null() {
     }))
     .expect("project with null factoryLimits");
     assert_eq!(null_limits.factory_limits, None);
+
+    let non_string_github_host: Project = serde_json::from_value(json!({
+        "id": "proj-gh-num",
+        "name": "GH Numeric Host",
+        "path": "/tmp/gh-num",
+        "kind": "github",
+        "github": {
+            "owner": "acme",
+            "repo": "desk",
+            "remoteUrl": "https://github.com/acme/desk.git",
+            "defaultBranch": "main",
+            "host": 123,
+            "url": null,
+            "htmlUrl": null
+        }
+    }))
+    .expect("project with non-string github.host");
+    let gh = non_string_github_host.github.expect("github metadata");
+    assert_eq!(gh.host, Some(json!(123)));
+    assert_eq!(gh.url, None);
+    assert_eq!(gh.html_url, None);
 }
 
 #[test]

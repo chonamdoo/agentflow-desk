@@ -432,6 +432,12 @@ pub struct GitHubRepo {
     pub repo: String,
     pub remote_url: String,
     pub default_branch: String,
+    #[serde(default)]
+    pub host: Option<serde_json::Value>,
+    #[serde(default)]
+    pub url: Option<serde_json::Value>,
+    #[serde(default)]
+    pub html_url: Option<serde_json::Value>,
 }
 
 /// Project entry in `Snapshot.projects`.
