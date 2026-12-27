@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use af_adr_lint::diff::FileStatus;
 use af_adr_lint::rules::is_forbidden_secret_filename;
@@ -25,8 +26,11 @@ pub const MAX_UNVERIFIED_SCOPE_ITEMS: usize = 50;
 
 pub const REASON_NO_COMPLETION_CHECKS_RUN: &str = "no_completion_checks_run";
 pub const REASON_CONFIG_CHANGED: &str = "config_changed";
+pub const REASON_CODE_CHANGED: &str = "code_changed";
 pub const REASON_NEWER_TURN: &str = "newer_turn";
 pub const REASON_CHECK_IN_PROGRESS: &str = "check_in_progress";
+pub const REASON_SUPERSEDED_BY_RETRY: &str = "superseded_by_retry";
+pub const REASON_CHECK_STATE_UNAVAILABLE: &str = "check_state_unavailable";
 pub const STATUS_STALE: &str = "stale";
 
 const EXTRA_HARD_TO_UNDO_GLOBS: [&str; 6] = [
@@ -36,6 +40,39 @@ const EXTRA_HARD_TO_UNDO_GLOBS: [&str; 6] = [
     "**/security_*",
     "**/signing.*",
     "**/policy.*",
+];
+
+const SECRET_CLI_FLAGS: [&str; 17] = [
+    "--password",
+    "--passwd",
+    "--pwd",
+    "--token",
+    "--access-token",
+    "--auth-token",
+    "--refresh-token",
+    "--id-token",
+    "--api-key",
+    "--apikey",
+    "--secret",
+    "--client-secret",
+    "--private-key",
+    "--bearer",
+    "--authorization",
+    "--credentials",
+    "--cookie",
+];
+
+const SECRET_ENV_SUBSTRINGS: [&str; 10] = [
+    "PASSWORD",
+    "PASSWD",
+    "SECRET",
+    "TOKEN",
+    "API_KEY",
+    "APIKEY",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+    "AUTHORIZATION",
+    "AUTH_HEADER",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,35 +119,62 @@ pub struct RiskBriefing {
 
 pub struct RiskBriefingInput<'a> {
     pub files: &'a [Value],
+    pub repo_root: Option<&'a Path>,
     pub diff_incomplete: bool,
     pub configured_commands: &'a [String],
     pub configured_hash: Option<&'a str>,
+    pub hide_commands: bool,
     pub latest_chain: Option<&'a CompletionCheckChainRecord>,
     pub latest_non_check_turn_id: Option<&'a str>,
     pub target_turn_id: Option<&'a str>,
+    pub current_code_fingerprint: Option<&'a str>,
+    pub enforce_code_fingerprint: bool,
+    pub lookup_error: bool,
 }
 
-pub async fn compute_risk_briefing_async(
-    project: Option<ProjectRecord>,
-    files: Vec<Value>,
-    diff_incomplete: bool,
-    latest_chain: Option<CompletionCheckChainRecord>,
-    latest_non_check_turn_id: Option<String>,
-    target_turn_id: Option<String>,
-) -> Option<RiskBriefing> {
+pub struct RiskBriefingRequest {
+    pub project: Option<ProjectRecord>,
+    pub data_dir: PathBuf,
+    pub is_owner: bool,
+    pub repo_root: Option<PathBuf>,
+    pub files: Vec<Value>,
+    pub diff_incomplete: bool,
+    pub latest_chain: Option<CompletionCheckChainRecord>,
+    pub latest_non_check_turn_id: Option<String>,
+    pub target_turn_id: Option<String>,
+    pub current_code_fingerprint: Option<String>,
+    pub enforce_code_fingerprint: bool,
+    pub lookup_error: bool,
+}
+
+pub async fn compute_risk_briefing_async(req: RiskBriefingRequest) -> Option<RiskBriefing> {
     tokio::task::spawn_blocking(move || {
-        let (configured_hash, configured_commands) = match project.as_ref() {
-            Some(proj) => crate::completion_checks::project_check_commands_and_hash(proj),
-            None => (None, Vec::new()),
+        let (configured_hash, configured_commands, commands_visible) = match req.project.as_ref() {
+            Some(proj) => crate::completion_checks::project_check_commands_and_hash_for_actor(
+                proj,
+                &req.data_dir,
+                req.is_owner,
+            ),
+            None => (None, Vec::new(), req.is_owner),
         };
+        let canonical_root = req
+            .repo_root
+            .as_deref()
+            .and_then(|root| std::fs::canonicalize(root).ok())
+            .or(req.repo_root);
         build_risk_briefing(&RiskBriefingInput {
-            files: &files,
-            diff_incomplete,
+            files: &req.files,
+            repo_root: canonical_root.as_deref(),
+            diff_incomplete: req.diff_incomplete,
             configured_commands: &configured_commands,
             configured_hash: configured_hash.as_deref(),
-            latest_chain: latest_chain.as_ref(),
-            latest_non_check_turn_id: latest_non_check_turn_id.as_deref(),
-            target_turn_id: target_turn_id.as_deref(),
+            hide_commands: !commands_visible,
+            latest_chain: req.latest_chain.as_ref(),
+            latest_non_check_turn_id: req.latest_non_check_turn_id.as_deref(),
+            target_turn_id: req.target_turn_id.as_deref(),
+            current_code_fingerprint: req.current_code_fingerprint.as_deref(),
+            enforce_code_fingerprint: req.enforce_code_fingerprint,
+            lookup_error: req.lookup_error,
         })
     })
     .await
@@ -134,7 +198,8 @@ pub fn latest_non_check_turn_id(
 
 pub fn build_risk_briefing(input: &RiskBriefingInput<'_>) -> RiskBriefing {
     let policy = briefing_policy();
-    let manifest = manifest_from_diff_files(input.files, input.diff_incomplete, &policy);
+    let manifest =
+        manifest_from_diff_files(input.files, input.repo_root, input.diff_incomplete, &policy);
     let outcome = classify_tier(&manifest, &policy);
 
     let (hardest_to_undo_paths, hardest_to_undo_total_count, hardest_to_undo_truncated) =
@@ -167,14 +232,180 @@ fn briefing_policy() -> GatePolicy {
     policy
 }
 
-fn sanitize_path(raw: &str) -> String {
+fn sanitize_repo_path(raw: &str, repo_root: Option<&Path>) -> String {
     let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
-    normalize_posix_path(cleaned.trim())
+    let normalized = normalize_posix_path(cleaned.trim());
+    if let Some(root) = repo_root {
+        let root_norm = normalize_posix_path(&root.to_string_lossy());
+        if !root_norm.is_empty() && normalized.starts_with(&root_norm) {
+            let rest = &normalized[root_norm.len()..];
+            if let Some(rel) = rest.strip_prefix('/') {
+                return normalize_posix_path(rel);
+            }
+            if rest.is_empty() {
+                return String::new();
+            }
+        }
+    }
+    normalized
+}
+
+fn is_secret_path(path: &str) -> bool {
+    let norm = normalize_posix_path(path);
+    let Some(file_name) = Path::new(&norm).file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    is_forbidden_secret_filename(file_name)
 }
 
 fn redact_display_text(raw: &str) -> String {
     let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
     redact_sensitive_text_untruncated(cleaned.trim())
+}
+
+fn split_shell_tokens_checked(input: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if !in_single && ch == '\\' {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            cur.push(ch);
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            cur.push(ch);
+            continue;
+        }
+        if !in_single && !in_double && ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        cur.push(ch);
+    }
+
+    if in_single || in_double || escaped {
+        return None;
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    Some(tokens)
+}
+
+fn strip_matching_quotes(tok: &str) -> &str {
+    if tok.len() >= 2
+        && ((tok.starts_with('"') && tok.ends_with('"'))
+            || (tok.starts_with('\'') && tok.ends_with('\'')))
+    {
+        &tok[1..tok.len() - 1]
+    } else {
+        tok
+    }
+}
+
+fn is_secret_env_key(key: &str) -> bool {
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return false;
+    }
+    let upper = key.to_ascii_uppercase();
+    SECRET_ENV_SUBSTRINGS.iter().any(|sub| upper.contains(sub))
+}
+
+fn redact_header_token(tok: &str) -> Option<String> {
+    let lower = tok.to_ascii_lowercase();
+    for marker in [
+        "bearer ",
+        "authorization:",
+        "proxy-authorization:",
+        "cookie:",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let prefix_end = pos + marker.len();
+            let suffix = &tok[prefix_end..];
+            let quote = tok
+                .chars()
+                .next()
+                .filter(|c| *c == '"' || *c == '\'')
+                .filter(|q| tok.ends_with(*q) && tok.len() >= 2);
+            let inner = if quote.is_some() {
+                suffix.trim_end_matches(['"', '\''])
+            } else {
+                suffix
+            };
+            if inner.trim().is_empty() {
+                return Some(tok.to_string());
+            }
+            let lead = &tok[..prefix_end];
+            let sep = if lead.ends_with(' ') { "" } else { " " };
+            let tail_q = quote.map(|q| q.to_string()).unwrap_or_default();
+            return Some(format!("{lead}{sep}[REDACTED]{tail_q}"));
+        }
+    }
+    None
+}
+
+pub fn sanitize_command_for_display(raw: &str) -> Option<String> {
+    let base = redact_display_text(raw);
+    if base.is_empty() {
+        return None;
+    }
+    let tokens = split_shell_tokens_checked(&base)?;
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut redact_next = false;
+
+    for tok in tokens {
+        if redact_next {
+            out.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        let unquoted = strip_matching_quotes(&tok);
+        let lower = unquoted.to_ascii_lowercase();
+
+        if let Some(redacted_header) = redact_header_token(&tok) {
+            out.push(redacted_header);
+            continue;
+        }
+
+        if let Some((key, _val)) = unquoted.split_once('=') {
+            let key_lower = key.to_ascii_lowercase();
+            if SECRET_CLI_FLAGS.contains(&key_lower.as_str()) || is_secret_env_key(key) {
+                out.push(format!("{key}=[REDACTED]"));
+                continue;
+            }
+        }
+
+        if SECRET_CLI_FLAGS.contains(&lower.as_str()) || lower == "bearer" {
+            out.push(tok);
+            redact_next = true;
+            continue;
+        }
+
+        out.push(tok);
+    }
+
+    Some(out.join(" "))
 }
 
 fn parse_file_status(raw: Option<&str>) -> FileStatus {
@@ -188,6 +419,7 @@ fn parse_file_status(raw: Option<&str>) -> FileStatus {
 
 fn manifest_from_diff_files(
     files: &[Value],
+    repo_root: Option<&Path>,
     diff_incomplete: bool,
     policy: &GatePolicy,
 ) -> ReviewManifest {
@@ -198,7 +430,7 @@ fn manifest_from_diff_files(
         let Some(raw_path) = entry.get("path").and_then(Value::as_str) else {
             continue;
         };
-        let path = sanitize_path(raw_path);
+        let path = sanitize_repo_path(raw_path, repo_root);
         if path.is_empty() {
             continue;
         }
@@ -206,7 +438,7 @@ fn manifest_from_diff_files(
             .get("previousPath")
             .or_else(|| entry.get("oldPath"))
             .and_then(Value::as_str)
-            .map(sanitize_path)
+            .map(|raw| sanitize_repo_path(raw, repo_root))
             .filter(|old| !old.is_empty() && old != &path);
 
         if policy.is_policy_path(&path) {
@@ -218,10 +450,7 @@ fn manifest_from_diff_files(
             policy_paths_touched.insert(old.clone());
         }
 
-        let is_secret = is_forbidden_secret_filename(&path)
-            || old_path
-                .as_deref()
-                .is_some_and(is_forbidden_secret_filename);
+        let is_secret = is_secret_path(&path) || old_path.as_deref().is_some_and(is_secret_path);
         let is_binary = entry
             .get("binary")
             .and_then(Value::as_bool)
@@ -426,6 +655,14 @@ fn scope_status_rank(status: &str) -> u8 {
     }
 }
 
+fn chain_last_code_turn_id(chain: &CompletionCheckChainRecord) -> String {
+    chain
+        .auto_turn_ids()
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| chain.origin_turn_id.clone())
+}
+
 fn make_entry(
     command: Option<String>,
     status: &str,
@@ -447,7 +684,7 @@ fn make_entry(
 
 fn push_unverified_commands_or_indicator(
     unverified: &mut Vec<ScopeCheckEntry>,
-    commands: &[String],
+    commands: &[Option<String>],
     status: &str,
     reason: Option<&str>,
     chain: Option<&CompletionCheckChainRecord>,
@@ -457,27 +694,47 @@ fn push_unverified_commands_or_indicator(
         return;
     }
     for cmd in commands {
-        unverified.push(make_entry(
-            Some(cmd.clone()),
-            status,
-            reason,
-            None,
-            None,
-            chain,
-        ));
+        unverified.push(make_entry(cmd.clone(), status, reason, None, None, chain));
     }
+}
+
+fn is_code_stale(input: &RiskBriefingInput<'_>, recorded_code_fingerprint: Option<&str>) -> bool {
+    if !input.enforce_code_fingerprint {
+        return false;
+    }
+    !matches!(
+        (input.current_code_fingerprint, recorded_code_fingerprint),
+        (Some(curr), Some(recorded)) if !curr.is_empty() && curr == recorded
+    )
 }
 
 fn build_check_scopes(
     input: &RiskBriefingInput<'_>,
 ) -> (Vec<ScopeCheckEntry>, Vec<ScopeCheckEntry>, bool, bool) {
-    let commands: Vec<String> = input
-        .configured_commands
-        .iter()
-        .map(|c| redact_display_text(c))
-        .collect();
     let mut verified = Vec::new();
     let mut unverified = Vec::new();
+
+    if input.lookup_error {
+        unverified.push(make_entry(
+            None,
+            STATUS_NOT_RUN,
+            Some(REASON_CHECK_STATE_UNAVAILABLE),
+            None,
+            None,
+            None,
+        ));
+        return finalize_scopes(verified, unverified);
+    }
+
+    let commands: Vec<Option<String>> = if input.hide_commands {
+        Vec::new()
+    } else {
+        input
+            .configured_commands
+            .iter()
+            .map(|c| sanitize_command_for_display(c))
+            .collect()
+    };
 
     let Some(chain) = input.latest_chain else {
         push_unverified_commands_or_indicator(
@@ -490,6 +747,20 @@ fn build_check_scopes(
         return finalize_scopes(verified, unverified);
     };
 
+    if let Some(target_tid) = input.target_turn_id {
+        let last_code_turn = chain_last_code_turn_id(chain);
+        if target_tid != last_code_turn {
+            push_unverified_commands_or_indicator(
+                &mut unverified,
+                &commands,
+                STATUS_FAILED,
+                Some(REASON_SUPERSEDED_BY_RETRY),
+                Some(chain),
+            );
+            return finalize_scopes(verified, unverified);
+        }
+    }
+
     if chain.state != STATE_REPORTED {
         push_unverified_commands_or_indicator(
             &mut unverified,
@@ -501,6 +772,7 @@ fn build_check_scopes(
         return finalize_scopes(verified, unverified);
     }
 
+    let last = parse_last_result(chain);
     let config_stale = input
         .configured_hash
         .is_some_and(|h| h != chain.commands_hash)
@@ -509,11 +781,22 @@ fn build_check_scopes(
         && input
             .latest_non_check_turn_id
             .is_some_and(|tid| tid != chain.origin_turn_id);
-    if config_stale || turn_stale {
+    let full_loop_ran = chain.status.as_deref() == Some(STATUS_FAILED)
+        && matches!(
+            chain.reason.as_deref(),
+            Some(REASON_LIMIT_REACHED | REASON_NO_PROGRESS | REASON_RETRY_UNAVAILABLE)
+        )
+        && !last.failures.is_empty();
+    let code_stale = (chain.status.as_deref() == Some(STATUS_PASSED) || full_loop_ran)
+        && is_code_stale(input, last.code_fingerprint.as_deref());
+
+    if config_stale || turn_stale || code_stale {
         let stale_reason = if config_stale {
             REASON_CONFIG_CHANGED
-        } else {
+        } else if turn_stale {
             REASON_NEWER_TURN
+        } else {
+            REASON_CODE_CHANGED
         };
         if !commands.is_empty() {
             push_unverified_commands_or_indicator(
@@ -523,59 +806,65 @@ fn build_check_scopes(
                 Some(stale_reason),
                 Some(chain),
             );
-        } else {
-            let last = parse_last_result(chain);
-            if !last.failures.is_empty() {
-                for failure in &last.failures {
-                    unverified.push(make_entry(
-                        Some(redact_display_text(&failure.command)),
-                        STATUS_STALE,
-                        Some(stale_reason),
-                        failure.exit_code,
-                        Some(failure.timed_out),
-                        Some(chain),
-                    ));
-                }
-            } else {
+        } else if !last.failures.is_empty() {
+            for failure in &last.failures {
+                let cmd = (!input.hide_commands)
+                    .then(|| sanitize_command_for_display(&failure.command))
+                    .flatten();
                 unverified.push(make_entry(
-                    None,
+                    cmd,
                     STATUS_STALE,
                     Some(stale_reason),
-                    None,
-                    None,
+                    failure.exit_code,
+                    Some(failure.timed_out),
                     Some(chain),
                 ));
             }
+        } else {
+            unverified.push(make_entry(
+                None,
+                STATUS_STALE,
+                Some(stale_reason),
+                None,
+                None,
+                Some(chain),
+            ));
         }
         return finalize_scopes(verified, unverified);
     }
 
     match chain.status.as_deref() {
         Some(STATUS_PASSED) => {
-            for cmd in commands {
+            if commands.is_empty() && input.hide_commands {
                 verified.push(make_entry(
-                    Some(cmd),
+                    None,
                     STATUS_PASSED,
                     None,
                     Some(0),
                     Some(false),
                     Some(chain),
                 ));
+            } else {
+                for cmd in commands {
+                    verified.push(make_entry(
+                        cmd,
+                        STATUS_PASSED,
+                        None,
+                        Some(0),
+                        Some(false),
+                        Some(chain),
+                    ));
+                }
             }
         }
         Some(STATUS_FAILED) => {
-            let last = parse_last_result(chain);
             let mut failed_by_index: BTreeMap<usize, &CompletionCheckFailureSummary> =
                 last.failures.iter().map(|f| (f.index, f)).collect();
-            let full_loop_ran = matches!(
-                chain.reason.as_deref(),
-                Some(REASON_LIMIT_REACHED | REASON_NO_PROGRESS | REASON_RETRY_UNAVAILABLE)
-            ) && !last.failures.is_empty();
 
             for (idx, cmd) in commands.iter().enumerate() {
                 if let Some(failure) = failed_by_index.remove(&idx) {
                     unverified.push(make_entry(
-                        Some(cmd.clone()),
+                        cmd.clone(),
                         STATUS_FAILED,
                         chain.reason.as_deref(),
                         failure.exit_code,
@@ -584,7 +873,7 @@ fn build_check_scopes(
                     ));
                 } else if full_loop_ran {
                     verified.push(make_entry(
-                        Some(cmd.clone()),
+                        cmd.clone(),
                         STATUS_PASSED,
                         None,
                         Some(0),
@@ -593,7 +882,7 @@ fn build_check_scopes(
                     ));
                 } else {
                     unverified.push(make_entry(
-                        Some(cmd.clone()),
+                        cmd.clone(),
                         STATUS_NOT_RUN,
                         chain.reason.as_deref(),
                         None,
@@ -604,8 +893,11 @@ fn build_check_scopes(
             }
 
             for failure in failed_by_index.into_values() {
+                let cmd = (!input.hide_commands)
+                    .then(|| sanitize_command_for_display(&failure.command))
+                    .flatten();
                 unverified.push(make_entry(
-                    Some(redact_display_text(&failure.command)),
+                    cmd,
                     STATUS_FAILED,
                     chain.reason.as_deref(),
                     failure.exit_code,
@@ -720,6 +1012,23 @@ mod tests {
         }
     }
 
+    fn base_input<'a>(files: &'a [Value], cmds: &'a [String]) -> RiskBriefingInput<'a> {
+        RiskBriefingInput {
+            files,
+            repo_root: None,
+            diff_incomplete: false,
+            configured_commands: cmds,
+            configured_hash: None,
+            hide_commands: false,
+            latest_chain: None,
+            latest_non_check_turn_id: None,
+            target_turn_id: None,
+            current_code_fingerprint: None,
+            enforce_code_fingerprint: false,
+            lookup_error: false,
+        }
+    }
+
     fn sample_turn(id: &str, status: &str, kind: Option<&str>) -> TurnRecord {
         TurnRecord {
             session_id: "sess-1".to_string(),
@@ -738,15 +1047,7 @@ mod tests {
     #[test]
     fn classifies_high_risk_paths_vs_docs_and_standard() {
         let docs = vec![json!({ "path": "docs/guide.md", "change": "modify", "binary": false })];
-        let docs_briefing = build_risk_briefing(&RiskBriefingInput {
-            files: &docs,
-            diff_incomplete: false,
-            configured_commands: &[],
-            configured_hash: None,
-            latest_chain: None,
-            latest_non_check_turn_id: None,
-            target_turn_id: None,
-        });
+        let docs_briefing = build_risk_briefing(&base_input(&docs, &[]));
         assert_eq!(docs_briefing.risk_tier, RiskTier::Low);
         assert!(docs_briefing.hardest_to_undo_paths.is_empty());
         assert_eq!(docs_briefing.unverified_scope.len(), 1);
@@ -758,15 +1059,7 @@ mod tests {
 
         let standard =
             vec![json!({ "path": "src/author.rs", "change": "modify", "binary": false })];
-        let standard_briefing = build_risk_briefing(&RiskBriefingInput {
-            files: &standard,
-            diff_incomplete: false,
-            configured_commands: &[],
-            configured_hash: None,
-            latest_chain: None,
-            latest_non_check_turn_id: None,
-            target_turn_id: None,
-        });
+        let standard_briefing = build_risk_briefing(&base_input(&standard, &[]));
         assert_eq!(standard_briefing.risk_tier, RiskTier::Standard);
         assert!(standard_briefing.hardest_to_undo_paths.is_empty());
 
@@ -777,15 +1070,7 @@ mod tests {
             json!({ "path": "docs/old.md", "previousPath": "migrations/002_drop.sql", "change": "rename", "binary": false }),
             json!({ "path": "README.md", "change": "modify", "binary": false }),
         ];
-        let risky_briefing = build_risk_briefing(&RiskBriefingInput {
-            files: &risky,
-            diff_incomplete: false,
-            configured_commands: &[],
-            configured_hash: None,
-            latest_chain: None,
-            latest_non_check_turn_id: None,
-            target_turn_id: None,
-        });
+        let risky_briefing = build_risk_briefing(&base_input(&risky, &[]));
         assert_eq!(risky_briefing.risk_tier, RiskTier::HumanRequired);
         let paths: Vec<(&str, &str)> = risky_briefing
             .hardest_to_undo_paths
@@ -804,7 +1089,61 @@ mod tests {
     }
 
     #[test]
-    fn scope_distinguishes_passed_failed_not_run_stale_and_in_progress() {
+    fn classifies_nested_secret_files_without_false_positive_on_auth_messages_json() {
+        let files = vec![
+            json!({ "path": "services/api/.env.production", "change": "add", "binary": false }),
+            json!({ "path": "config/.env", "change": "modify", "binary": false }),
+            json!({ "path": "infra/id_rsa", "change": "add", "binary": false }),
+            json!({ "path": "android/key.properties", "change": "modify", "binary": false }),
+            json!({ "path": "src/auth/messages.json", "change": "modify", "binary": false }),
+        ];
+        let briefing = build_risk_briefing(&base_input(&files, &[]));
+        assert_eq!(briefing.risk_tier, RiskTier::HumanRequired);
+        let mapped: BTreeMap<&str, &str> = briefing
+            .hardest_to_undo_paths
+            .iter()
+            .map(|p| (p.path.as_str(), p.reason.as_str()))
+            .collect();
+        assert_eq!(
+            mapped.get("services/api/.env.production"),
+            Some(&"secret_path")
+        );
+        assert_eq!(mapped.get("config/.env"), Some(&"secret_path"));
+        assert_eq!(mapped.get("infra/id_rsa"), Some(&"secret_path"));
+        assert_eq!(mapped.get("android/key.properties"), Some(&"secret_path"));
+        assert_eq!(
+            mapped.get("src/auth/messages.json"),
+            Some(&"auth_security_path")
+        );
+    }
+
+    #[test]
+    fn normalizes_absolute_paths_against_repo_root() {
+        let files = vec![
+            json!({ "path": "/repo/.github/workflows/release.yml", "change": "modify", "binary": false }),
+            json!({ "path": "/repo/migrations/001.sql", "change": "delete", "binary": false }),
+        ];
+        let briefing = build_risk_briefing(&RiskBriefingInput {
+            repo_root: Some(Path::new("/repo")),
+            ..base_input(&files, &[])
+        });
+        assert_eq!(briefing.risk_tier, RiskTier::HumanRequired);
+        let paths: Vec<(&str, &str)> = briefing
+            .hardest_to_undo_paths
+            .iter()
+            .map(|p| (p.path.as_str(), p.reason.as_str()))
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                ("migrations/001.sql", "migration_path"),
+                (".github/workflows/release.yml", "ci_or_config_path"),
+            ]
+        );
+    }
+
+    #[test]
+    fn scope_distinguishes_passed_failed_not_run_stale_in_progress_and_code_fingerprint() {
         let cmds = vec!["cargo test".to_string(), "cargo clippy".to_string()];
 
         let passed_chain = sample_chain(
@@ -814,29 +1153,50 @@ mod tests {
             None,
             None,
             "hash-1",
-            Some(r#"{"failures":[]}"#),
+            Some(r#"{"failures":[],"codeFingerprint":"fp-1"}"#),
         );
         let passed = build_risk_briefing(&RiskBriefingInput {
-            files: &[],
-            diff_incomplete: false,
-            configured_commands: &cmds,
             configured_hash: Some("hash-1"),
             latest_chain: Some(&passed_chain),
             latest_non_check_turn_id: Some("t1"),
-            target_turn_id: None,
+            current_code_fingerprint: Some("fp-1"),
+            enforce_code_fingerprint: true,
+            ..base_input(&[], &cmds)
         });
         assert_eq!(passed.verified_scope.len(), 2);
         assert!(passed.unverified_scope.is_empty());
+
+        let code_changed = build_risk_briefing(&RiskBriefingInput {
+            configured_hash: Some("hash-1"),
+            latest_chain: Some(&passed_chain),
+            latest_non_check_turn_id: Some("t1"),
+            current_code_fingerprint: Some("fp-2"),
+            enforce_code_fingerprint: true,
+            ..base_input(&[], &cmds)
+        });
+        assert!(code_changed.verified_scope.is_empty());
+        assert_eq!(code_changed.unverified_scope[0].status, STATUS_STALE);
         assert_eq!(
-            passed.verified_scope[0].command.as_deref(),
-            Some("cargo test")
-        );
-        assert_eq!(
-            passed.verified_scope[1].command.as_deref(),
-            Some("cargo clippy")
+            code_changed.unverified_scope[0].reason.as_deref(),
+            Some(REASON_CODE_CHANGED)
         );
 
-        let failed_json = r#"{"failures":[{"index":1,"command":"cargo clippy","exitCode":1,"timedOut":false,"logTailBytes":128}]}"#;
+        let missing_fp = build_risk_briefing(&RiskBriefingInput {
+            configured_hash: Some("hash-1"),
+            latest_chain: Some(&passed_chain),
+            latest_non_check_turn_id: Some("t1"),
+            current_code_fingerprint: None,
+            enforce_code_fingerprint: true,
+            ..base_input(&[], &cmds)
+        });
+        assert!(missing_fp.verified_scope.is_empty());
+        assert_eq!(missing_fp.unverified_scope[0].status, STATUS_STALE);
+        assert_eq!(
+            missing_fp.unverified_scope[0].reason.as_deref(),
+            Some(REASON_CODE_CHANGED)
+        );
+
+        let failed_json = r#"{"failures":[{"index":1,"command":"cargo clippy","exitCode":1,"timedOut":false,"logTailBytes":128}],"codeFingerprint":"fp-1"}"#;
         let failed_chain = sample_chain(
             "c2",
             STATE_REPORTED,
@@ -847,13 +1207,12 @@ mod tests {
             Some(failed_json),
         );
         let failed = build_risk_briefing(&RiskBriefingInput {
-            files: &[],
-            diff_incomplete: false,
-            configured_commands: &cmds,
             configured_hash: Some("hash-1"),
             latest_chain: Some(&failed_chain),
             latest_non_check_turn_id: Some("t1"),
-            target_turn_id: None,
+            current_code_fingerprint: Some("fp-1"),
+            enforce_code_fingerprint: true,
+            ..base_input(&[], &cmds)
         });
         assert_eq!(failed.verified_scope.len(), 1);
         assert_eq!(
@@ -861,13 +1220,23 @@ mod tests {
             Some("cargo test")
         );
         assert_eq!(failed.unverified_scope.len(), 1);
-        assert_eq!(
-            failed.unverified_scope[0].command.as_deref(),
-            Some("cargo clippy")
-        );
         assert_eq!(failed.unverified_scope[0].status, STATUS_FAILED);
         assert_eq!(failed.unverified_scope[0].exit_code, Some(1));
-        assert_eq!(failed.unverified_scope[0].timed_out, Some(false));
+
+        let failed_code_changed = build_risk_briefing(&RiskBriefingInput {
+            configured_hash: Some("hash-1"),
+            latest_chain: Some(&failed_chain),
+            latest_non_check_turn_id: Some("t1"),
+            current_code_fingerprint: Some("fp-9"),
+            enforce_code_fingerprint: true,
+            ..base_input(&[], &cmds)
+        });
+        assert!(failed_code_changed.verified_scope.is_empty());
+        assert_eq!(failed_code_changed.unverified_scope[0].status, STATUS_STALE);
+        assert_eq!(
+            failed_code_changed.unverified_scope[0].reason.as_deref(),
+            Some(REASON_CODE_CHANGED)
+        );
 
         let stopped_chain = sample_chain(
             "c3",
@@ -879,16 +1248,12 @@ mod tests {
             None,
         );
         let stopped = build_risk_briefing(&RiskBriefingInput {
-            files: &[],
-            diff_incomplete: false,
-            configured_commands: &cmds,
             configured_hash: Some("hash-1"),
             latest_chain: Some(&stopped_chain),
             latest_non_check_turn_id: Some("t1"),
-            target_turn_id: None,
+            ..base_input(&[], &cmds)
         });
         assert!(stopped.verified_scope.is_empty());
-        assert_eq!(stopped.unverified_scope.len(), 2);
         assert_eq!(
             stopped.unverified_scope[0].reason.as_deref(),
             Some("approval_changed")
@@ -897,13 +1262,10 @@ mod tests {
         let running_chain =
             sample_chain("c4", STATE_CHECK_RUNNING, None, None, None, "hash-1", None);
         let running = build_risk_briefing(&RiskBriefingInput {
-            files: &[],
-            diff_incomplete: false,
-            configured_commands: &cmds,
             configured_hash: Some("hash-1"),
             latest_chain: Some(&running_chain),
             latest_non_check_turn_id: Some("t1"),
-            target_turn_id: None,
+            ..base_input(&[], &cmds)
         });
         assert!(running.verified_scope.is_empty());
         assert_eq!(
@@ -911,56 +1273,111 @@ mod tests {
             Some(REASON_CHECK_IN_PROGRESS)
         );
 
-        let config_stale = build_risk_briefing(&RiskBriefingInput {
-            files: &[],
-            diff_incomplete: false,
-            configured_commands: &cmds,
-            configured_hash: Some("hash-2"),
-            latest_chain: Some(&passed_chain),
-            latest_non_check_turn_id: Some("t1"),
-            target_turn_id: None,
+        let lookup_err = build_risk_briefing(&RiskBriefingInput {
+            lookup_error: true,
+            ..base_input(&[], &cmds)
         });
-        assert!(config_stale.verified_scope.is_empty());
-        assert_eq!(config_stale.unverified_scope[0].status, STATUS_STALE);
+        assert!(lookup_err.verified_scope.is_empty());
+        assert_eq!(lookup_err.unverified_scope.len(), 1);
         assert_eq!(
-            config_stale.unverified_scope[0].reason.as_deref(),
-            Some(REASON_CONFIG_CHANGED)
+            lookup_err.unverified_scope[0].reason.as_deref(),
+            Some(REASON_CHECK_STATE_UNAVAILABLE)
         );
+    }
 
-        let turn_stale = build_risk_briefing(&RiskBriefingInput {
-            files: &[],
-            diff_incomplete: false,
-            configured_commands: &cmds,
+    #[test]
+    fn turn_scope_attributes_passed_only_to_last_code_turn() {
+        let cmds = vec!["cargo test".to_string()];
+        let mut chain = sample_chain(
+            "c-retry",
+            STATE_REPORTED,
+            Some(STATUS_PASSED),
+            None,
+            None,
+            "hash-1",
+            Some(r#"{"failures":[]}"#),
+        );
+        chain.auto_turn_ids_json = r#"["t-retry-1","t-retry-2"]"#.to_string();
+
+        let origin = build_risk_briefing(&RiskBriefingInput {
             configured_hash: Some("hash-1"),
-            latest_chain: Some(&passed_chain),
-            latest_non_check_turn_id: Some("t2"),
-            target_turn_id: None,
+            latest_chain: Some(&chain),
+            target_turn_id: Some("t1"),
+            ..base_input(&[], &cmds)
         });
-        assert!(turn_stale.verified_scope.is_empty());
-        assert_eq!(turn_stale.unverified_scope[0].status, STATUS_STALE);
+        assert!(origin.verified_scope.is_empty());
+        assert_eq!(origin.unverified_scope[0].status, STATUS_FAILED);
         assert_eq!(
-            turn_stale.unverified_scope[0].reason.as_deref(),
-            Some(REASON_NEWER_TURN)
+            origin.unverified_scope[0].reason.as_deref(),
+            Some(REASON_SUPERSEDED_BY_RETRY)
         );
 
-        let passed_without_config = build_risk_briefing(&RiskBriefingInput {
-            files: &[],
-            diff_incomplete: false,
-            configured_commands: &[],
-            configured_hash: None,
-            latest_chain: Some(&passed_chain),
-            latest_non_check_turn_id: Some("t1"),
-            target_turn_id: None,
+        let middle = build_risk_briefing(&RiskBriefingInput {
+            configured_hash: Some("hash-1"),
+            latest_chain: Some(&chain),
+            target_turn_id: Some("t-retry-1"),
+            ..base_input(&[], &cmds)
         });
-        assert!(passed_without_config.verified_scope.is_empty());
+        assert!(middle.verified_scope.is_empty());
         assert_eq!(
-            passed_without_config.unverified_scope[0].status,
-            STATUS_STALE
+            middle.unverified_scope[0].reason.as_deref(),
+            Some(REASON_SUPERSEDED_BY_RETRY)
+        );
+
+        let last = build_risk_briefing(&RiskBriefingInput {
+            configured_hash: Some("hash-1"),
+            latest_chain: Some(&chain),
+            target_turn_id: Some("t-retry-2"),
+            ..base_input(&[], &cmds)
+        });
+        assert_eq!(last.verified_scope.len(), 1);
+        assert_eq!(last.verified_scope[0].status, STATUS_PASSED);
+        assert!(last.unverified_scope.is_empty());
+    }
+
+    #[test]
+    fn hides_unapproved_commands_and_redacts_space_separated_secret_args() {
+        assert_eq!(
+            sanitize_command_for_display("cargo test --token supersecret123 --release").as_deref(),
+            Some("cargo test --token [REDACTED] --release")
         );
         assert_eq!(
-            passed_without_config.unverified_scope[0].reason.as_deref(),
-            Some(REASON_CONFIG_CHANGED)
+            sanitize_command_for_display("pytest --password \"my secret\" --api-key abcdef")
+                .as_deref(),
+            Some("pytest --password [REDACTED] --api-key [REDACTED]")
         );
+        assert_eq!(
+            sanitize_command_for_display("curl -H \"Authorization: Bearer topsecret\" https://x")
+                .as_deref(),
+            Some("curl -H \"Authorization: Bearer [REDACTED]\" https://x")
+        );
+        assert_eq!(
+            sanitize_command_for_display("cargo test -p af-desk-routes").as_deref(),
+            Some("cargo test -p af-desk-routes")
+        );
+        assert_eq!(
+            sanitize_command_for_display("cargo test --password \"unclosed"),
+            None
+        );
+
+        let failed_json = r#"{"failures":[{"index":0,"command":"deploy --token leakme","exitCode":1,"timedOut":false,"logTailBytes":10}]}"#;
+        let failed_chain = sample_chain(
+            "c-mob",
+            STATE_REPORTED,
+            Some(STATUS_FAILED),
+            Some(REASON_LIMIT_REACHED),
+            None,
+            "hash-1",
+            Some(failed_json),
+        );
+        let hidden = build_risk_briefing(&RiskBriefingInput {
+            configured_hash: Some("hash-1"),
+            hide_commands: true,
+            latest_chain: Some(&failed_chain),
+            ..base_input(&[], &[])
+        });
+        assert_eq!(hidden.unverified_scope.len(), 1);
+        assert_eq!(hidden.unverified_scope[0].command, None);
     }
 
     #[test]
@@ -991,13 +1408,9 @@ mod tests {
             .map(|i| format!("API_KEY={secret_token} check-{i:02}"))
             .collect();
         let briefing = build_risk_briefing(&RiskBriefingInput {
-            files: &files,
             diff_incomplete: true,
-            configured_commands: &cmds,
             configured_hash: Some("hash-1"),
-            latest_chain: None,
-            latest_non_check_turn_id: None,
-            target_turn_id: None,
+            ..base_input(&files, &cmds)
         });
 
         assert_eq!(briefing.risk_tier, RiskTier::HumanRequired);

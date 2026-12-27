@@ -2620,32 +2620,43 @@ fn split_unified_diff_by_file(raw: &str) -> Vec<(String, String, &str)> {
     chunks
 }
 
+#[cfg(test)]
 fn parse_numstat_files_z(raw: &[u8], diff_text: &str) -> Vec<Value> {
+    parse_numstat_files_z_checked(raw, diff_text).0
+}
+
+fn parse_numstat_files_z_checked(raw: &[u8], diff_text: &str) -> (Vec<Value>, bool) {
     let patches = split_unified_diff_by_file(diff_text);
     let mut files = Vec::new();
+    let mut incomplete = false;
     let mut parts = raw.split(|b| *b == 0);
     while let Some(entry) = parts.next() {
         if entry.is_empty() {
             continue;
         }
         let Ok(header) = std::str::from_utf8(entry) else {
+            incomplete = true;
             continue;
         };
         let mut cols = header.splitn(3, '\t');
         let (Some(add), Some(del), Some(path_field)) = (cols.next(), cols.next(), cols.next())
         else {
+            incomplete = true;
             continue;
         };
         let (old_path, new_path) = if path_field.is_empty() {
             let Some(old_raw) = parts.next() else {
+                incomplete = true;
                 break;
             };
             let Some(new_raw) = parts.next() else {
+                incomplete = true;
                 break;
             };
             let (Ok(old_s), Ok(new_s)) =
                 (std::str::from_utf8(old_raw), std::str::from_utf8(new_raw))
             else {
+                incomplete = true;
                 continue;
             };
             (Some(old_s), new_s)
@@ -2678,7 +2689,7 @@ fn parse_numstat_files_z(raw: &[u8], diff_text: &str) -> Vec<Value> {
         }
         files.push(file);
     }
-    files
+    (files, incomplete)
 }
 
 const MAX_UNTRACKED_DIFF_FILES: usize = 50;
@@ -2838,7 +2849,7 @@ async fn append_untracked_files_to_diff(
     track_policy_truncation: bool,
     omit_oversized: bool,
     patch_budget_used: &mut usize,
-) -> Result<(bool, bool), PinnedGitError> {
+) -> Result<(bool, bool, bool), PinnedGitError> {
     let (scan_dir, root_handle, repo_prefix) = if use_toplevel {
         (
             boundary.toplevel.as_path(),
@@ -2861,10 +2872,10 @@ async fn append_untracked_files_to_diff(
     {
         Ok(out) => out,
         Err(err @ PinnedGitError::Changed(_)) => return Err(err),
-        Err(PinnedGitError::CommandFailed(_)) => return Ok((false, false)),
+        Err(PinnedGitError::CommandFailed(_)) => return Ok((false, false, true)),
     };
     if !out.status.success() {
-        return Ok((false, false));
+        return Ok((false, false, true));
     }
     let existing_paths: std::collections::HashSet<String> = files
         .iter()
@@ -2877,7 +2888,7 @@ async fn append_untracked_files_to_diff(
     let prefix_owned = repo_prefix.to_string();
     let initial_count = *patch_budget_used;
     let stdout = out.stdout;
-    let Ok((extra_diff, extra_files, policy_truncated, any_truncated, new_count)) =
+    let Ok((extra_diff, extra_files, policy_truncated, any_truncated, listing_incomplete, new_count)) =
         tokio::task::spawn_blocking(move || {
             let mut seen = existing_paths;
             let mut patch_buf = String::new();
@@ -2885,11 +2896,13 @@ async fn append_untracked_files_to_diff(
             let mut added_count = initial_count;
             let mut truncated = false;
             let mut any_truncated = false;
+            let mut listing_incomplete = false;
             for raw_rel in stdout.split(|b| *b == 0) {
                 if raw_rel.is_empty() {
                     continue;
                 }
                 let Ok(rel_path) = std::str::from_utf8(raw_rel) else {
+                    listing_incomplete = true;
                     continue;
                 };
                 let repo_rel = format!("{prefix_owned}{rel_path}");
@@ -3004,11 +3017,18 @@ async fn append_untracked_files_to_diff(
                     "patch": patch,
                 }));
             }
-            (patch_buf, added_files, truncated, any_truncated, added_count)
+            (
+                patch_buf,
+                added_files,
+                truncated,
+                any_truncated,
+                listing_incomplete,
+                added_count,
+            )
         })
         .await
     else {
-        return Ok((false, false));
+        return Ok((false, false, true));
     };
     *patch_budget_used = new_count;
     if !extra_diff.is_empty() {
@@ -3018,7 +3038,7 @@ async fn append_untracked_files_to_diff(
         diff_text.push_str(&extra_diff);
     }
     files.extend(extra_files);
-    Ok((policy_truncated, any_truncated))
+    Ok((policy_truncated, any_truncated, listing_incomplete))
 }
 
 fn load_diff_turns(
@@ -3063,6 +3083,63 @@ fn load_diff_turns(
     Ok(out)
 }
 
+fn extract_historical_risk_inputs(evidence: &Value) -> (Vec<Value>, bool) {
+    let mut risk_files = Vec::new();
+    let mut incomplete = evidence["truncated"] == true;
+    for record in evidence["files"].as_array().into_iter().flatten() {
+        if record["state"] != "applied" {
+            continue;
+        }
+        if record["patchTruncated"] == true {
+            incomplete = true;
+        }
+        let raw_action = record["action"].as_str().unwrap_or("");
+        let change = match raw_action {
+            "edit" => "modify",
+            action @ ("add" | "delete" | "rename" | "modify") => action,
+            _ => {
+                incomplete = true;
+                "modify"
+            }
+        };
+        let path = record["path"].as_str().map(str::trim).unwrap_or("");
+        if path.is_empty() {
+            incomplete = true;
+            continue;
+        }
+        let previous_path = record
+            .get("previousPath")
+            .or_else(|| record.get("oldPath"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_patch = record
+            .get("patch")
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.is_empty());
+        if matches!(change, "modify" | "delete") && !has_patch {
+            incomplete = true;
+        }
+        if change == "rename" && previous_path.is_none() {
+            incomplete = true;
+        }
+        let binary = record
+            .get("binary")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut entry = json!({
+            "path": path,
+            "change": change,
+            "binary": binary,
+        });
+        if let Some(prev) = previous_path {
+            entry["previousPath"] = json!(prev);
+        }
+        risk_files.push(entry);
+    }
+    (risk_files, incomplete)
+}
+
 async fn historical_diff(
     ctx: &Batch3Context<'_>,
     session_id: &str,
@@ -3083,78 +3160,140 @@ async fn historical_diff(
     let sid = session_id.to_owned();
     let tid = turn_id.map(str::to_owned);
     let target_turn_id = tid.clone();
-    let (evidence, no_comment_policy, turns, risk_project, latest_chain, latest_non_check_turn_id) =
-        match run_db(ctx.db, move |db| {
-            let evidence = db.historical_file_evidence(&sid, tid.as_deref())?;
-            let (policy_on, turns, project, latest_chain, latest_non_check_turn_id) =
-                if evidence.is_some() {
-                    let project = db
-                        .get_session(&sid)
-                        .ok()
-                        .and_then(|s| s.project_id)
-                        .and_then(|pid| db.get_project(&pid).ok());
-                    let policy_on = project.as_ref().is_some_and(|p| p.no_comment_policy);
-                    let turns = load_diff_turns(db, &sid)?;
-                    let latest_chain = db
-                        .get_latest_completion_check_chain_for_session(&sid, tid.as_deref())
-                        .ok()
-                        .flatten();
-                    let latest_non_check_turn_id = if tid.is_none() {
-                        let excluded = latest_chain
-                            .as_ref()
-                            .map(|c| c.auto_turn_ids())
-                            .unwrap_or_default();
-                        db.list_turns(&sid).ok().and_then(|all| {
-                            crate::diff_risk_briefing::latest_non_check_turn_id(&all, &excluded)
-                        })
-                    } else {
-                        None
+    let (
+        evidence,
+        no_comment_policy,
+        turns,
+        risk_project,
+        risk_repo_root,
+        latest_chain,
+        latest_non_check_turn_id,
+        risk_lookup_error,
+    ) = match run_db(ctx.db, move |db| {
+        let evidence = db.historical_file_evidence(&sid, tid.as_deref())?;
+        let (
+            policy_on,
+            turns,
+            project,
+            repo_root,
+            latest_chain,
+            latest_non_check_turn_id,
+            lookup_error,
+        ) = if evidence.is_some() {
+            let mut lookup_error = false;
+            let (project, repo_root) = match db.get_session(&sid) {
+                Ok(sess) => {
+                    let root = sess
+                        .worktree_path
+                        .as_deref()
+                        .filter(|p| !p.trim().is_empty())
+                        .map(PathBuf::from)
+                        .or_else(|| {
+                            (!sess.cwd.trim().is_empty()).then(|| PathBuf::from(&sess.cwd))
+                        });
+                    let proj = match sess.project_id.as_deref() {
+                        Some(pid) => match db.get_project(pid) {
+                            Ok(p) => Some(p),
+                            Err(_) => {
+                                lookup_error = true;
+                                None
+                            }
+                        },
+                        None => None,
                     };
-                    (
-                        policy_on,
-                        turns,
-                        project,
-                        latest_chain,
-                        latest_non_check_turn_id,
-                    )
-                } else {
-                    (false, Vec::new(), None, None, None)
+                    let repo_root = root.or_else(|| proj.as_ref().map(|p| PathBuf::from(&p.path)));
+                    (proj, repo_root)
+                }
+                Err(_) => {
+                    lookup_error = true;
+                    (None, None)
+                }
+            };
+            let policy_on = project.as_ref().is_some_and(|p| p.no_comment_policy);
+            let turns = load_diff_turns(db, &sid)?;
+            let latest_chain =
+                match db.get_latest_completion_check_chain_for_session(&sid, tid.as_deref()) {
+                    Ok(chain) => chain,
+                    Err(_) => {
+                        lookup_error = true;
+                        None
+                    }
                 };
-            Ok((
-                evidence,
+            let latest_non_check_turn_id = if tid.is_none() {
+                let excluded = latest_chain
+                    .as_ref()
+                    .map(|c| c.auto_turn_ids())
+                    .unwrap_or_default();
+                match db.list_turns(&sid) {
+                    Ok(all) => crate::diff_risk_briefing::latest_non_check_turn_id(&all, &excluded),
+                    Err(_) => {
+                        lookup_error = true;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            (
                 policy_on,
                 turns,
                 project,
+                repo_root,
                 latest_chain,
                 latest_non_check_turn_id,
-            ))
-        })
-        .await
-        {
-            Ok((Some(evidence), policy_on, turns, project, latest_chain, latest_turn_id)) => (
-                evidence,
-                policy_on,
-                turns,
-                project,
-                latest_chain,
-                latest_turn_id,
-            ),
-            Ok((None, _, _, _, _, _)) => {
-                let (code, message) = if turn_id.is_some() {
-                    (
-                        "turn_file_evidence_unavailable",
-                        "이 응답에는 저장된 파일 기록이 없습니다.",
-                    )
-                } else {
-                    (
-                        "session_file_evidence_unavailable",
-                        "이 대화에는 저장된 파일 기록이 없습니다.",
-                    )
-                };
-                return ctx.err(StatusCode::CONFLICT, code, message);
-            }
-            Err(err) => return db_error_response(err, &ctx.as_batch1()),
+                lookup_error,
+            )
+        } else {
+            (false, Vec::new(), None, None, None, None, false)
         };
+        Ok((
+            evidence,
+            policy_on,
+            turns,
+            project,
+            repo_root,
+            latest_chain,
+            latest_non_check_turn_id,
+            lookup_error,
+        ))
+    })
+    .await
+    {
+        Ok((
+            Some(evidence),
+            policy_on,
+            turns,
+            project,
+            repo_root,
+            latest_chain,
+            latest_turn_id,
+            lookup_error,
+        )) => (
+            evidence,
+            policy_on,
+            turns,
+            project,
+            repo_root,
+            latest_chain,
+            latest_turn_id,
+            lookup_error,
+        ),
+        Ok((None, _, _, _, _, _, _, _)) => {
+            let (code, message) = if turn_id.is_some() {
+                (
+                    "turn_file_evidence_unavailable",
+                    "이 응답에는 저장된 파일 기록이 없습니다.",
+                )
+            } else {
+                (
+                    "session_file_evidence_unavailable",
+                    "이 대화에는 저장된 파일 기록이 없습니다.",
+                )
+            };
+            return ctx.err(StatusCode::CONFLICT, code, message);
+        }
+        Err(err) => return db_error_response(err, &ctx.as_batch1()),
+    };
     let files: Vec<Value> = evidence["files"]
         .as_array()
         .into_iter()
@@ -3167,18 +3306,28 @@ async fn historical_diff(
             .into_iter()
             .flatten()
             .any(|record| record["state"] == "applied" && record["patchTruncated"] == true);
+    let (risk_files, risk_incomplete) = extract_historical_risk_inputs(&evidence);
     let comment_policy = if no_comment_policy {
         crate::comment_policy::check_historical_diff(&files, input_truncated).await
     } else {
         None
     };
+    let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
     let risk_briefing = crate::diff_risk_briefing::compute_risk_briefing_async(
-        risk_project,
-        files.clone(),
-        input_truncated,
-        latest_chain,
-        latest_non_check_turn_id,
-        target_turn_id,
+        crate::diff_risk_briefing::RiskBriefingRequest {
+            project: risk_project,
+            data_dir: ctx.data_dir.to_path_buf(),
+            is_owner,
+            repo_root: risk_repo_root,
+            files: risk_files,
+            diff_incomplete: risk_incomplete,
+            latest_chain,
+            latest_non_check_turn_id,
+            target_turn_id,
+            current_code_fingerprint: None,
+            enforce_code_fingerprint: false,
+            lookup_error: risk_lookup_error,
+        },
     )
     .await;
     let scope = match turn_id {
@@ -4425,12 +4574,24 @@ struct CompareReconcileContext<'a> {
     track_policy_truncation: bool,
 }
 
+#[cfg(test)]
 async fn reconcile_compare_untracked_files(
     rc: CompareReconcileContext<'_>,
     diff_text: &mut String,
     files: &mut Vec<Value>,
     patch_budget_used: &mut usize,
 ) -> Result<bool, PinnedGitError> {
+    reconcile_compare_untracked_files_checked(rc, diff_text, files, patch_budget_used)
+        .await
+        .map(|(truncated, _)| truncated)
+}
+
+async fn reconcile_compare_untracked_files_checked(
+    rc: CompareReconcileContext<'_>,
+    diff_text: &mut String,
+    files: &mut Vec<Value>,
+    patch_budget_used: &mut usize,
+) -> Result<(bool, bool), PinnedGitError> {
     let CompareReconcileContext {
         boundary,
         use_toplevel,
@@ -4459,18 +4620,22 @@ async fn reconcile_compare_untracked_files(
     {
         Ok(out) => out,
         Err(err @ PinnedGitError::Changed(_)) => return Err(err),
-        Err(PinnedGitError::CommandFailed(_)) => return Ok(false),
+        Err(PinnedGitError::CommandFailed(_)) => return Ok((false, true)),
     };
     if !untracked_out.status.success() {
-        return Ok(false);
+        return Ok((false, true));
     }
+    let listing_incomplete = untracked_out
+        .stdout
+        .split(|b| *b == 0)
+        .any(|part| !part.is_empty() && std::str::from_utf8(part).is_err());
     let untracked: std::collections::HashMap<String, String> =
         parse_nul_utf8_paths(&untracked_out.stdout)
             .into_iter()
             .map(|local_rel| (format!("{repo_prefix}{local_rel}"), local_rel))
             .collect();
     if untracked.is_empty() {
-        return Ok(false);
+        return Ok((false, listing_incomplete));
     }
     let mut reconcile_entries: Vec<(String, String)> = files
         .iter()
@@ -4482,7 +4647,7 @@ async fn reconcile_compare_untracked_files(
         })
         .collect();
     if reconcile_entries.is_empty() {
-        return Ok(false);
+        return Ok((false, listing_incomplete));
     }
     let mut truncated = false;
     let mut updates: std::collections::HashMap<String, Option<Value>> =
@@ -4530,12 +4695,12 @@ async fn reconcile_compare_untracked_files(
         Err(err @ PinnedGitError::Changed(_)) => return Err(err),
         Err(PinnedGitError::CommandFailed(_)) => {
             apply_compare_updates(diff_text, files, &updates);
-            return Ok(truncated);
+            return Ok((truncated, true));
         }
     };
     if !tree_out.status.success() {
         apply_compare_updates(diff_text, files, &updates);
-        return Ok(truncated);
+        return Ok((truncated, true));
     }
     let tree_blobs = parse_ls_tree_blobs_z(&tree_out.stdout);
     let tmp_dir = crate::git_checkpoint::TempIndexDir::create("wb-compare").ok();
@@ -4769,7 +4934,7 @@ async fn reconcile_compare_untracked_files(
         }
     }
     apply_compare_updates(diff_text, files, &updates);
-    Ok(truncated)
+    Ok((truncated, listing_incomplete))
 }
 
 fn apply_compare_updates(
@@ -5106,7 +5271,7 @@ async fn handle_workbench(
                 stat_args.push("--");
                 stat_args.push(".");
             }
-            let (mut files, stat_truncated) = if compare_against.is_some() {
+            let (mut files, stat_truncated, stat_incomplete) = if compare_against.is_some() {
                 match git_boundary
                     .run_readonly_capped(&stat_args, &[], MAX_COMPARE_NUMSTAT_BYTES)
                     .await
@@ -5120,9 +5285,10 @@ async fn handle_workbench(
                                 stat_bytes.clear();
                             }
                         }
-                        (parse_numstat_files_z(&stat_bytes, &diff_text), o.truncated)
+                        let (parsed, bad) = parse_numstat_files_z_checked(&stat_bytes, &diff_text);
+                        (parsed, o.truncated, bad)
                     }
-                    Ok(_) | Err(PinnedGitError::CommandFailed(_)) => (Vec::new(), false),
+                    Ok(_) | Err(PinnedGitError::CommandFailed(_)) => (Vec::new(), false, true),
                     Err(err @ PinnedGitError::Changed(_)) => {
                         return Some(err.into_diff_response(ctx));
                     }
@@ -5130,9 +5296,10 @@ async fn handle_workbench(
             } else {
                 match git_boundary.run_readonly(&stat_args).await {
                     Ok(o) if o.status.success() => {
-                        (parse_numstat_files_z(&o.stdout, &diff_text), false)
+                        let (parsed, bad) = parse_numstat_files_z_checked(&o.stdout, &diff_text);
+                        (parsed, false, bad)
                     }
-                    Ok(_) | Err(PinnedGitError::CommandFailed(_)) => (Vec::new(), false),
+                    Ok(_) | Err(PinnedGitError::CommandFailed(_)) => (Vec::new(), false, true),
                     Err(err @ PinnedGitError::Changed(_)) => {
                         return Some(err.into_diff_response(ctx));
                     }
@@ -5141,81 +5308,109 @@ async fn handle_workbench(
             let compare_truncated = diff_truncated || stat_truncated;
             let sid_for_diff = session.id.clone();
             let pid_for_diff = session.project_id.clone();
-            let (no_comment_policy, turns, risk_project, latest_chain, latest_non_check_turn_id) =
-                run_db(ctx.db, move |db| {
-                    let project = pid_for_diff
-                        .as_deref()
-                        .and_then(|pid| db.get_project(pid).ok());
-                    let policy_on = project.as_ref().is_some_and(|p| p.no_comment_policy);
-                    let turns = load_diff_turns(db, &sid_for_diff).unwrap_or_default();
-                    let latest_chain = db
-                        .get_latest_completion_check_chain_for_session(&sid_for_diff, None)
-                        .ok()
-                        .flatten();
-                    let excluded = latest_chain
-                        .as_ref()
-                        .map(|c| c.auto_turn_ids())
-                        .unwrap_or_default();
-                    let latest_non_check_turn_id =
-                        db.list_turns(&sid_for_diff).ok().and_then(|all| {
-                            crate::diff_risk_briefing::latest_non_check_turn_id(&all, &excluded)
-                        });
-                    Ok((
-                        policy_on,
-                        turns,
-                        project,
-                        latest_chain,
-                        latest_non_check_turn_id,
-                    ))
-                })
-                .await
-                .unwrap_or((false, Vec::new(), None, None, None));
+            let (
+                no_comment_policy,
+                turns,
+                risk_project,
+                latest_chain,
+                latest_non_check_turn_id,
+                risk_lookup_error,
+            ) = match run_db(ctx.db, move |db| {
+                let mut lookup_error = false;
+                let project = match pid_for_diff.as_deref() {
+                    Some(pid) => match db.get_project(pid) {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            lookup_error = true;
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let policy_on = project.as_ref().is_some_and(|p| p.no_comment_policy);
+                let turns = load_diff_turns(db, &sid_for_diff).unwrap_or_default();
+                let latest_chain =
+                    match db.get_latest_completion_check_chain_for_session(&sid_for_diff, None) {
+                        Ok(chain) => chain,
+                        Err(_) => {
+                            lookup_error = true;
+                            None
+                        }
+                    };
+                let excluded = latest_chain
+                    .as_ref()
+                    .map(|c| c.auto_turn_ids())
+                    .unwrap_or_default();
+                let latest_non_check_turn_id = match db.list_turns(&sid_for_diff) {
+                    Ok(all) => crate::diff_risk_briefing::latest_non_check_turn_id(&all, &excluded),
+                    Err(_) => {
+                        lookup_error = true;
+                        None
+                    }
+                };
+                Ok((
+                    policy_on,
+                    turns,
+                    project,
+                    latest_chain,
+                    latest_non_check_turn_id,
+                    lookup_error,
+                ))
+            })
+            .await
+            {
+                Ok(tuple) => tuple,
+                Err(_) => (false, Vec::new(), None, None, None, true),
+            };
             let mut untracked_patch_count = 0usize;
             let use_toplevel = !scope_to_workdir && !repo_prefix.is_empty();
-            let (untracked_truncated, untracked_any_truncated) = if include_untracked {
-                let (append_truncated, append_any_truncated) = match append_untracked_files_to_diff(
-                    &git_boundary,
-                    use_toplevel,
-                    &mut diff_text,
-                    &mut files,
-                    no_comment_policy,
-                    compare_against.is_some(),
-                    &mut untracked_patch_count,
-                )
-                .await
-                {
-                    Ok(pair) => pair,
-                    Err(err) => return Some(err.into_diff_response(ctx)),
-                };
-                let reconcile_truncated = if compare_against.is_some()
-                    && let Some(ref target) = target_ref
-                {
-                    match reconcile_compare_untracked_files(
-                        CompareReconcileContext {
-                            boundary: &git_boundary,
+            let (untracked_truncated, untracked_any_truncated, untracked_incomplete) =
+                if include_untracked {
+                    let (append_truncated, append_any_truncated, append_incomplete) =
+                        match append_untracked_files_to_diff(
+                            &git_boundary,
                             use_toplevel,
-                            target_ref: target,
-                            track_policy_truncation: no_comment_policy,
-                        },
-                        &mut diff_text,
-                        &mut files,
-                        &mut untracked_patch_count,
-                    )
-                    .await
+                            &mut diff_text,
+                            &mut files,
+                            no_comment_policy,
+                            compare_against.is_some(),
+                            &mut untracked_patch_count,
+                        )
+                        .await
+                        {
+                            Ok(triple) => triple,
+                            Err(err) => return Some(err.into_diff_response(ctx)),
+                        };
+                    let (reconcile_truncated, reconcile_incomplete) = if compare_against.is_some()
+                        && let Some(ref target) = target_ref
                     {
-                        Ok(val) => val,
-                        Err(err) => return Some(err.into_diff_response(ctx)),
-                    }
+                        match reconcile_compare_untracked_files_checked(
+                            CompareReconcileContext {
+                                boundary: &git_boundary,
+                                use_toplevel,
+                                target_ref: target,
+                                track_policy_truncation: no_comment_policy,
+                            },
+                            &mut diff_text,
+                            &mut files,
+                            &mut untracked_patch_count,
+                        )
+                        .await
+                        {
+                            Ok(pair) => pair,
+                            Err(err) => return Some(err.into_diff_response(ctx)),
+                        }
+                    } else {
+                        (false, false)
+                    };
+                    (
+                        append_truncated || reconcile_truncated,
+                        append_any_truncated || reconcile_truncated,
+                        append_incomplete || reconcile_incomplete,
+                    )
                 } else {
-                    false
+                    (false, false, false)
                 };
-                (
-                    append_truncated || reconcile_truncated,
-                    append_any_truncated || reconcile_truncated,
-                )
-            } else {
-                (false, false)
-            };
             let comment_policy = if no_comment_policy {
                 crate::comment_policy::check_worktree_diff(
                     &git_boundary.workdir,
@@ -5226,13 +5421,32 @@ async fn handle_workbench(
             } else {
                 None
             };
+            let current_code_fingerprint = if latest_chain.is_some() {
+                crate::completion_checks::compute_code_fingerprint(&git_boundary.workdir)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
             let risk_briefing = crate::diff_risk_briefing::compute_risk_briefing_async(
-                risk_project,
-                files.clone(),
-                compare_truncated || untracked_any_truncated,
-                latest_chain,
-                latest_non_check_turn_id,
-                None,
+                crate::diff_risk_briefing::RiskBriefingRequest {
+                    project: risk_project,
+                    data_dir: ctx.data_dir.to_path_buf(),
+                    is_owner,
+                    repo_root: Some(git_boundary.toplevel.clone()),
+                    files: files.clone(),
+                    diff_incomplete: compare_truncated
+                        || untracked_any_truncated
+                        || stat_incomplete
+                        || untracked_incomplete,
+                    latest_chain,
+                    latest_non_check_turn_id,
+                    target_turn_id: None,
+                    current_code_fingerprint,
+                    enforce_code_fingerprint: true,
+                    lookup_error: risk_lookup_error,
+                },
             )
             .await;
             if let Err(err) = git_boundary.verify().await {
@@ -11025,10 +11239,17 @@ mod workbench_conflict_commit_tests {
             })
             .expect("create chain")
             .expect("chain inserted");
+        let initial_fp = crate::completion_checks::compute_code_fingerprint(&repo)
+            .await
+            .expect("initial fingerprint");
         db.try_start_completion_check(&chain.id, None)
             .expect("start chain");
-        db.finish_completion_check_close(&chain.id, 0, CompletionCheckClose::passed())
-            .expect("close passed");
+        db.finish_completion_check_close(
+            &chain.id,
+            0,
+            CompletionCheckClose::passed().with_code_fingerprint(Some(&initial_fp)),
+        )
+        .expect("close passed");
 
         let resp_after = try_handle_batch3(&Method::POST, &route, &ctx)
             .await
@@ -11078,12 +11299,40 @@ mod workbench_conflict_commit_tests {
         };
         let restricted =
             crate::approved_recall::RecallProjectScope::from_allowed(Some(vec![proj.id.clone()]));
+        let resp_ro_unapproved = crate::mobile_project_guard::with_request_scope(
+            restricted.clone(),
+            try_handle_batch3(&Method::POST, &route, &ro_ctx),
+        )
+        .await
+        .expect("readonly unapproved diff response");
+        assert_eq!(resp_ro_unapproved.status(), StatusCode::OK);
+        let body_ro_unapproved: Value = serde_json::from_slice(
+            &resp_ro_unapproved
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(
+            body_ro_unapproved["riskBriefing"]["riskTier"],
+            "human_required"
+        );
+        let ro_unapproved_verified = body_ro_unapproved["riskBriefing"]["verifiedScope"]
+            .as_array()
+            .expect("ro unapproved verified");
+        assert_eq!(ro_unapproved_verified.len(), 1, "{body_ro_unapproved}");
+        assert!(ro_unapproved_verified[0].get("command").is_none());
+
+        db.save_project_completion_checks(&base, &proj.id, true, Some(&hash))
+            .expect("approve project checks");
         let resp_ro = crate::mobile_project_guard::with_request_scope(
             restricted,
             try_handle_batch3(&Method::POST, &route, &ro_ctx),
         )
         .await
-        .expect("readonly diff response");
+        .expect("readonly approved diff response");
         assert_eq!(resp_ro.status(), StatusCode::OK);
         let body_ro: Value = serde_json::from_slice(
             &resp_ro
@@ -11102,6 +11351,257 @@ mod workbench_conflict_commit_tests {
                 .len(),
             2
         );
+
+        fs::write(repo.join("README.md"), "edited after pass\n").expect("edit after pass");
+        let resp_stale = try_handle_batch3(&Method::POST, &route, &ctx)
+            .await
+            .expect("diff response after edit");
+        assert_eq!(resp_stale.status(), StatusCode::OK);
+        let body_stale: Value = serde_json::from_slice(
+            &resp_stale
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(body_stale["riskBriefing"]["verifiedScope"], json!([]));
+        assert_eq!(
+            body_stale["riskBriefing"]["unverifiedScope"][0]["status"], "stale",
+            "{body_stale}"
+        );
+        assert_eq!(
+            body_stale["riskBriefing"]["unverifiedScope"][0]["reason"], "code_changed",
+            "{body_stale}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn historical_risk_inputs_preserve_patchless_deletes_and_mark_incomplete() {
+        let evidence = json!({
+            "truncated": false,
+            "files": [
+                {
+                    "state": "applied",
+                    "action": "delete",
+                    "path": "/repo/migrations/001.sql"
+                },
+                {
+                    "state": "applied",
+                    "action": "modify",
+                    "path": "/repo/.github/workflows/ci.yml",
+                    "patch": "@@ -1 +1 @@\n-a\n+b\n"
+                },
+                {
+                    "state": "applied",
+                    "action": "rename",
+                    "path": "/repo/docs/renamed.md",
+                    "patch": "@@ -1 +1 @@\n-a\n+b\n"
+                }
+            ]
+        });
+        let (risk_files, incomplete) = super::extract_historical_risk_inputs(&evidence);
+        assert!(incomplete);
+        let briefing = crate::diff_risk_briefing::build_risk_briefing(
+            &crate::diff_risk_briefing::RiskBriefingInput {
+                files: &risk_files,
+                repo_root: Some(Path::new("/repo")),
+                diff_incomplete: incomplete,
+                configured_commands: &[],
+                configured_hash: None,
+                hide_commands: false,
+                latest_chain: None,
+                latest_non_check_turn_id: None,
+                target_turn_id: None,
+                current_code_fingerprint: None,
+                enforce_code_fingerprint: false,
+                lookup_error: false,
+            },
+        );
+        assert!(briefing.diff_incomplete);
+        assert_eq!(
+            briefing.risk_tier,
+            af_review_gate::tier::RiskTier::HumanRequired
+        );
+        let paths: Vec<&str> = briefing
+            .hardest_to_undo_paths
+            .iter()
+            .map(|p| p.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec!["migrations/001.sql", ".github/workflows/ci.yml"]
+        );
+    }
+
+    #[test]
+    fn latest_chain_lookup_matches_auto_turn_ids_and_attributes_last_code_turn() {
+        use af_desk_db::completion_checks::{
+            CompletionCheckClose, CompletionCheckFailureSummary, CreateCompletionCheckChainInput,
+            EnqueueRetryTurnInput, EnqueueRetryTurnOutcome,
+        };
+        use af_desk_db::write_sessions::TurnOrigin;
+        use af_desk_db::{DeskDb, UsageInitiatorKind};
+
+        let base = std::env::temp_dir().join(format!(
+            "af-risk-briefing-retry-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        fs::create_dir_all(&base).expect("mkdir base");
+        let db = DeskDb::open(
+            &base.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db");
+        let (proj, _) = db
+            .create_project(&json!({
+                "id": "p-retry",
+                "name": "p-retry",
+                "path": base.to_string_lossy(),
+            }))
+            .expect("project");
+        let (session, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "startedBy": { "kind": "user" },
+                    "purpose": "retry attribution test",
+                    "provider": "codex",
+                    "cwd": base.to_string_lossy(),
+                    "baseBranch": "main",
+                }),
+                UsageInitiatorKind::Owner,
+            )
+            .expect("session");
+        let turn = db
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({ "text": "origin turn" }),
+                TurnOrigin::Owner,
+            )
+            .expect("turn");
+        let origin_turn_id = turn["turnId"].as_str().expect("turnId").to_string();
+        let thread_id = turn["threadId"].as_str().expect("threadId").to_string();
+
+        let chain = db
+            .create_completion_check_chain(CreateCompletionCheckChainInput {
+                project_id: &proj.id,
+                session_id: &session.id,
+                origin_turn_id: &origin_turn_id,
+                origin_thread_id: &thread_id,
+                commands_hash: "hash-1",
+                code_fingerprint: Some("fp-0"),
+                origin_elevation_grant: "owner",
+                origin_autonomy: "full",
+                initial_close: None,
+            })
+            .expect("create chain")
+            .expect("chain");
+        db.try_start_completion_check(&chain.id, None)
+            .expect("start chain 1");
+        let failures = vec![CompletionCheckFailureSummary {
+            index: 0,
+            command: "cargo test".to_string(),
+            exit_code: Some(1),
+            timed_out: false,
+            log_tail_bytes: 12,
+        }];
+        let EnqueueRetryTurnOutcome::Enqueued { auto_turn_id, .. } = db
+            .finish_completion_check_and_enqueue_retry(EnqueueRetryTurnInput {
+                chain_id: &chain.id,
+                expected_returned_count: 0,
+                code_fingerprint: "fp-0",
+                failure_signature: "sig-0",
+                failures: &failures,
+                prompt: "fix failure",
+                origin_thread_id: &thread_id,
+                origin_elevation_grant: "owner",
+            })
+            .expect("enqueue retry")
+        else {
+            panic!("expected retry turn enqueued");
+        };
+        db.try_start_completion_check_auto_turn(
+            &chain.id,
+            &auto_turn_id,
+            af_desk_db::completion_checks::AutoTurnGate::Allow,
+        )
+        .expect("start auto turn");
+        db.finish_completion_check_auto_turn(
+            &chain.id,
+            af_desk_db::completion_checks::AutoTurnEnd::Changed {
+                code_fingerprint: "fp-1",
+            },
+            None,
+            &thread_id,
+        )
+        .expect("finish auto turn");
+        db.try_start_completion_check(&chain.id, None)
+            .expect("start chain 2");
+        db.finish_completion_check_close(
+            &chain.id,
+            1,
+            CompletionCheckClose::passed().with_code_fingerprint(Some("fp-1")),
+        )
+        .expect("close passed");
+
+        let for_origin = db
+            .get_latest_completion_check_chain_for_session(&session.id, Some(&origin_turn_id))
+            .expect("query origin")
+            .expect("chain for origin");
+        let for_auto = db
+            .get_latest_completion_check_chain_for_session(&session.id, Some(&auto_turn_id))
+            .expect("query auto")
+            .expect("chain for auto");
+        assert_eq!(for_origin.id, for_auto.id);
+
+        let cmds = vec!["cargo test".to_string()];
+        let origin_briefing = crate::diff_risk_briefing::build_risk_briefing(
+            &crate::diff_risk_briefing::RiskBriefingInput {
+                files: &[],
+                repo_root: None,
+                diff_incomplete: false,
+                configured_commands: &cmds,
+                configured_hash: Some("hash-1"),
+                hide_commands: false,
+                latest_chain: Some(&for_origin),
+                latest_non_check_turn_id: None,
+                target_turn_id: Some(&origin_turn_id),
+                current_code_fingerprint: None,
+                enforce_code_fingerprint: false,
+                lookup_error: false,
+            },
+        );
+        assert!(origin_briefing.verified_scope.is_empty());
+        assert_eq!(
+            origin_briefing.unverified_scope[0].reason.as_deref(),
+            Some(crate::diff_risk_briefing::REASON_SUPERSEDED_BY_RETRY)
+        );
+
+        let auto_briefing = crate::diff_risk_briefing::build_risk_briefing(
+            &crate::diff_risk_briefing::RiskBriefingInput {
+                files: &[],
+                repo_root: None,
+                diff_incomplete: false,
+                configured_commands: &cmds,
+                configured_hash: Some("hash-1"),
+                hide_commands: false,
+                latest_chain: Some(&for_auto),
+                latest_non_check_turn_id: None,
+                target_turn_id: Some(&auto_turn_id),
+                current_code_fingerprint: None,
+                enforce_code_fingerprint: false,
+                lookup_error: false,
+            },
+        );
+        assert_eq!(auto_briefing.verified_scope.len(), 1);
+        assert_eq!(auto_briefing.verified_scope[0].status, "passed");
+        assert!(auto_briefing.unverified_scope.is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }

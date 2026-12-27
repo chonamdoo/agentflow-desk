@@ -383,6 +383,32 @@ struct ConfigEvaluation {
     unavailable_reason: Option<&'static str>,
 }
 
+pub fn project_check_commands_and_hash_for_actor(
+    project: &ProjectRecord,
+    data_dir: &Path,
+    is_owner: bool,
+) -> (Option<String>, Vec<String>, bool) {
+    let eval = evaluate_project_checks_config(project);
+    let commands = eval
+        .checks
+        .iter()
+        .map(|check| check_command_str(check).to_string())
+        .collect();
+    if is_owner {
+        return (eval.current_hash, commands, true);
+    }
+    let setting =
+        read_project_completion_checks_setting(&read_settings_json(data_dir), &project.id);
+    let approved = setting.enabled
+        && setting.approved_hash.is_some()
+        && setting.approved_hash == eval.current_hash;
+    if approved {
+        (eval.current_hash, commands, true)
+    } else {
+        (eval.current_hash, Vec::new(), false)
+    }
+}
+
 pub fn project_check_commands_and_hash(project: &ProjectRecord) -> (Option<String>, Vec<String>) {
     let eval = evaluate_project_checks_config(project);
     let commands = eval
@@ -1893,11 +1919,30 @@ async fn run_started_check(
     if !checks.register_active_check(&chain.id, cancel_tx, done_rx) {
         return;
     }
+    let before_fp = compute_code_fingerprint(cwd).await.ok();
     let end = execute_checks(env, chain, project, cwd, &mut signals).await;
+    let after_fp = compute_code_fingerprint(cwd).await.ok();
+    let stable_fp = match (before_fp, after_fp) {
+        (Some(before), Some(after)) if before == after => Some(before),
+        _ => None,
+    };
     if !checks.is_shutting_down() {
         match end {
-            ChecksEnd::Close(close) => close_check(env, chain, close),
-            ChecksEnd::Failed(failures) => return_failures(env, chain, &failures),
+            ChecksEnd::Close(close) => {
+                let close = if matches!(
+                    close.status,
+                    af_desk_db::completion_checks::STATUS_PASSED
+                        | af_desk_db::completion_checks::STATUS_FAILED
+                ) {
+                    close.with_code_fingerprint(stable_fp.as_deref())
+                } else {
+                    close
+                };
+                close_check(env, chain, close);
+            }
+            ChecksEnd::Failed(failures) => {
+                return_failures(env, chain, &failures, stable_fp.as_deref());
+            }
         }
         env.publish().await;
     }
@@ -2006,12 +2051,23 @@ async fn execute_checks(
     ChecksEnd::Failed(failures)
 }
 
-fn return_failures(env: &CheckEnv, chain: &CompletionCheckChainRecord, failures: &[CheckFailure]) {
+fn return_failures(
+    env: &CheckEnv,
+    chain: &CompletionCheckChainRecord,
+    failures: &[CheckFailure],
+    stable_fp: Option<&str>,
+) {
     let summaries: Vec<CompletionCheckFailureSummary> = failures
         .iter()
         .map(|(summary, _)| summary.clone())
         .collect();
-    let fail = |reason| close_check(env, chain, CompletionCheckClose::failed(reason, &summaries));
+    let fail = |reason| {
+        close_check(
+            env,
+            chain,
+            CompletionCheckClose::failed(reason, &summaries).with_code_fingerprint(stable_fp),
+        );
+    };
     let failure_signature = compute_failure_signature(&summaries);
     let pending = env
         .db
@@ -2043,6 +2099,7 @@ fn return_failures(env: &CheckEnv, chain: &CompletionCheckChainRecord, failures:
             CompletionCheckClose {
                 stop_detail: Some(detail),
                 ..CompletionCheckClose::failed(REASON_RETRY_UNAVAILABLE, &summaries)
+                    .with_code_fingerprint(stable_fp)
             },
         );
     };
@@ -2080,6 +2137,7 @@ fn return_failures(env: &CheckEnv, chain: &CompletionCheckChainRecord, failures:
                 stopped_by: Some(stopped_by),
                 stop_detail: Some(detail),
                 ..CompletionCheckClose::failed(REASON_STOPPED, &summaries)
+                    .with_code_fingerprint(stable_fp)
             },
         );
         return;
