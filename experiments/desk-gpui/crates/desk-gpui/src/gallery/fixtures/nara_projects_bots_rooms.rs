@@ -79,6 +79,7 @@ fn build_projects_view(
         let header_bar = render_project_header_tab_bar(
             ProjectHeaderBarProps {
                 palette,
+                lang: NaraDisplayLang::Ko,
                 active_tab: ProjectHeaderTab::Chat,
                 task_count: if state == PartState::Empty { 0 } else { 4 },
                 branch,

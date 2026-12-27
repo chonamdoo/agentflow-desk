@@ -12,6 +12,7 @@ use crate::theme::{
     MONO_FONT_FAMILY, ThemePalette, border, component_size, dim, nara_layout, primary_action_style,
     radius, space, transparent, type_scale,
 };
+use crate::ui_components::nara::{NaraDisplayLang, UiCopyKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectHeaderTab {
@@ -38,6 +39,7 @@ pub struct ProjectHeaderLayoutProbe {
 
 pub struct ProjectHeaderBarProps<'a> {
     pub palette: &'static ThemePalette,
+    pub lang: NaraDisplayLang,
     pub active_tab: ProjectHeaderTab,
     pub task_count: usize,
     pub branch: Option<&'a str>,
@@ -141,6 +143,7 @@ pub fn render_project_header_tab_bar(
     probe: Option<Rc<RefCell<ProjectHeaderLayoutProbe>>>,
 ) -> Div {
     let palette = props.palette;
+    let lang = props.lang;
     let chat_active = props.active_tab == ProjectHeaderTab::Chat;
     let tasks_active = props.active_tab == ProjectHeaderTab::TasksPr;
     let qa_active = props.active_tab == ProjectHeaderTab::Qa;
@@ -153,32 +156,50 @@ pub fn render_project_header_tab_bar(
         .gap_x(px(space::S1U))
         .gap_y(px(space::S1U))
         .child(
-            nara_header_tab("project-tab-chat", "대화", chat_active, palette)
-                .on_click(actions.on_chat),
+            nara_header_tab(
+                "project-tab-chat",
+                UiCopyKey::ProjectTabChat.text(lang),
+                chat_active,
+                palette,
+            )
+            .on_click(actions.on_chat),
         )
         .child(
-            nara_header_tab("project-tab-tasks-pr", "작업 · PR", tasks_active, palette)
-                .on_click(actions.on_tasks_pr)
-                .when(props.task_count > 0, |d| {
-                    d.child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(space::S1_5U))
-                            .rounded(px(radius::PILL))
-                            .bg(rgb(palette.s1))
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::XS3))
-                            .text_color(rgb(palette.fg3))
-                            .child(props.task_count.to_string()),
-                    )
-                }),
+            nara_header_tab(
+                "project-tab-tasks-pr",
+                UiCopyKey::ProjectTabTasksPr.text(lang),
+                tasks_active,
+                palette,
+            )
+            .on_click(actions.on_tasks_pr)
+            .when(props.task_count > 0, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(space::S1_5U))
+                        .rounded(px(radius::PILL))
+                        .bg(rgb(palette.s1))
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg3))
+                        .child(props.task_count.to_string()),
+                )
+            }),
         )
-        .child(nara_header_tab("project-tab-qa", "QA", qa_active, palette).on_click(actions.on_qa))
+        .child(
+            nara_header_tab(
+                "project-tab-qa",
+                UiCopyKey::ProjectTabQa.text(lang),
+                qa_active,
+                palette,
+            )
+            .on_click(actions.on_qa),
+        )
         .child(
             nara_header_tab(
                 "project-tab-factory-incidents",
-                "팩토리 · 장애",
+                UiCopyKey::ProjectTabFactory.text(lang),
                 false,
                 palette,
             )
@@ -228,7 +249,7 @@ pub fn render_project_header_tab_bar(
         })
         .when(props.has_project, |d| {
             let mut btn = nara_header_secondary_btn("project-workflows-btn", palette, false)
-                .child("작업 흐름")
+                .child(UiCopyKey::ProjectWorkflows.text(lang))
                 .when(props.custom_workflow_count > 0, |btn| {
                     btn.child(
                         div()
@@ -276,7 +297,7 @@ pub fn render_project_header_tab_bar(
                     component_size::ICON_SM,
                     Hsla::from(action_fg),
                 ))
-                .child("새 작업"),
+                .child(UiCopyKey::ProjectNewTask.text(lang)),
         )
         .when(props.has_project, |d| {
             let mut btn = nara_header_secondary_btn("project-header-delete-btn", palette, true)
@@ -285,7 +306,7 @@ pub fn render_project_header_tab_bar(
                     component_size::ICON_SM,
                     Hsla::from(rgb(palette.fg3)),
                 ))
-                .child("프로젝트 제거");
+                .child(UiCopyKey::ProjectRemove.text(lang));
             if let Some(on_delete_project) = actions.on_delete_project {
                 btn = btn.on_click(on_delete_project);
             }

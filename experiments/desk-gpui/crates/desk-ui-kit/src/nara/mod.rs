@@ -2,6 +2,7 @@ mod bot_face;
 mod chat_parts;
 mod copy_labels;
 mod shell_parts;
+mod ui_copy;
 mod work_parts;
 
 use gpui::{
@@ -33,6 +34,7 @@ pub use shell_parts::{
     nara_host_notice_box, nara_pip_frame, nara_rstack, nara_rstack_with_pip,
     nara_running_servers_section, nara_sheet, nara_shell,
 };
+pub use ui_copy::{UiCopyKey, has_hangul, ui_copy};
 pub use work_parts::{
     NaraCalItem, NaraFormRow, NaraHistRow, NaraNumCard, NaraPickMenu, NaraRow, NaraSentRow,
     NaraSiftCard, NaraStopControl, NaraViewFrame, nara_cal, nara_cal_with_slots, nara_form,
