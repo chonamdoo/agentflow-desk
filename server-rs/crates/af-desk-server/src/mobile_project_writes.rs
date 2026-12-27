@@ -59,7 +59,7 @@ pub(crate) enum WriteCheck {
     },
 }
 
-const FIXED_PATH_WORDS: [&str; 32] = [
+const FIXED_PATH_WORDS: [&str; 31] = [
     "backups",
     "board",
     "clone",
@@ -74,7 +74,6 @@ const FIXED_PATH_WORDS: [&str; 32] = [
     "hill-climb-runs",
     "hosts",
     "import",
-    "knowledge-folders",
     "library",
     "order",
     "packs",

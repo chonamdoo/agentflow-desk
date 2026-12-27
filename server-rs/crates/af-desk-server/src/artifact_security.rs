@@ -381,6 +381,40 @@ pub fn open_pinned_dir(path: &std::path::Path) -> std::io::Result<PinnedDir> {
 }
 
 #[cfg(unix)]
+pub fn clone_dir_nofollow(dir: &PinnedDir) -> std::io::Result<PinnedDir> {
+    use rustix::fs::{Mode, OFlags, fstat, openat};
+    let fd = openat(
+        &dir.fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(errno_to_io)?;
+    let st = fstat(&fd).map_err(errno_to_io)?;
+    let cstat = stat_to_child_stat(st);
+    if cstat.is_symlink || !cstat.is_dir || (cstat.dev, cstat.ino) != (dir.dev, dir.ino) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pinned directory handle changed",
+        ));
+    }
+    Ok(PinnedDir {
+        fd,
+        path: dir.path.clone(),
+        dev: cstat.dev,
+        ino: cstat.ino,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn clone_dir_nofollow(_dir: &PinnedDir) -> std::io::Result<PinnedDir> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "pinned directory cloning requires unix openat",
+    ))
+}
+
+#[cfg(unix)]
 pub fn open_child_dir_nofollow(parent: &PinnedDir, name: &str) -> std::io::Result<PinnedDir> {
     use rustix::fs::{Mode, OFlags, fstat, openat};
     if !is_single_safe_component(name) {
@@ -627,12 +661,26 @@ pub fn rename_child_replace_nofollow(
     parent: &PinnedDir,
     from: &str,
     to: &str,
+    expected_from_dev: u64,
+    expected_from_ino: u64,
 ) -> std::io::Result<()> {
     use rustix::fs::renameat;
     if !is_single_safe_component(from) || !is_single_safe_component(to) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "invalid rename segment",
+        ));
+    }
+    let src_st = stat_child_nofollow(parent, from)?;
+    if src_st.is_symlink
+        || !src_st.is_file
+        || src_st.nlink != 1
+        || src_st.dev != expected_from_dev
+        || src_st.ino != expected_from_ino
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "temporary source file changed before rename",
         ));
     }
     match stat_child_nofollow(parent, to) {
@@ -655,6 +703,8 @@ pub fn rename_child_replace_nofollow(
     _parent: &PinnedDir,
     from: &str,
     to: &str,
+    _expected_from_dev: u64,
+    _expected_from_ino: u64,
 ) -> std::io::Result<()> {
     if !is_single_safe_component(from) || !is_single_safe_component(to) {
         return Err(std::io::Error::new(

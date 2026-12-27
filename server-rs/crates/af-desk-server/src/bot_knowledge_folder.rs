@@ -1,16 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 
 use af_desk_db::bot_knowledge_folders::{
     BotKnowledgeFolderView, CreateKnowledgeFolderInput, KNOWLEDGE_ACCESS_NONE,
-    KNOWLEDGE_ACCESS_READ_ONLY, KNOWLEDGE_ACCESS_READ_WRITE, KnowledgeFolderBindingRecord,
-    KnowledgeFolderRecord, RecordKnowledgeFolderWriteEventInput, UpdateKnowledgeFolderInput,
+    KNOWLEDGE_ACCESS_READ_WRITE, KnowledgeFolderBindingRecord, KnowledgeFolderRecord,
+    RecordKnowledgeFolderWriteEventInput, UpdateKnowledgeFolderInput,
     UpsertKnowledgeFolderBindingInput, is_valid_binding_access, is_valid_default_access,
     is_valid_knowledge_folder_id,
 };
-use af_desk_db::write::sha256_lower_hex;
 use af_desk_db::{DbError, DeskDb};
 use af_protocol::policy::{
     fold_path_case, is_protected_write_target, path_equals_or_under_folded,
@@ -23,11 +23,13 @@ use http_body_util::Full;
 use hyper::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::artifact_security::{
-    PinnedDir, create_new_child_file_0600, ensure_child_dir_0700, file_dev_ino, is_eloop_error,
-    is_forbidden_secret_filename, is_nlink_single, is_single_safe_component,
+    PinnedDir, clone_dir_nofollow, create_new_child_file_0600, ensure_child_dir_0700, file_dev_ino,
+    is_eloop_error, is_forbidden_secret_filename, is_nlink_single, is_single_safe_component,
     open_child_dir_nofollow, open_child_file_readonly_nofollow, open_pinned_dir,
     rename_child_replace_nofollow, stat_child_nofollow, unlink_child_temp, visit_dir_names_pinned,
 };
@@ -136,8 +138,21 @@ impl FolderError {
         Self::new(StatusCode::BAD_REQUEST, code, message)
     }
 
+    fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
+    }
+
     fn not_found(code: &'static str, message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, code, message)
+    }
+
+    #[cfg(not(unix))]
+    fn unsupported_platform() -> Self {
+        Self::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported_platform",
+            "Knowledge folder operations require Unix openat/O_NOFOLLOW support.",
+        )
     }
 
     fn into_response(self, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
@@ -190,29 +205,146 @@ struct WriteNoteBody {
     content: String,
     #[serde(default)]
     mode: Option<String>,
+    #[serde(default)]
+    expected_version: Option<String>,
+}
+
+fn version_hmac_key() -> &'static [u8; 32] {
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        if getrandom::fill(&mut key).is_err() {
+            let fallback = Uuid::new_v4();
+            let fallback2 = Uuid::new_v4();
+            key[..16].copy_from_slice(fallback.as_bytes());
+            key[16..].copy_from_slice(fallback2.as_bytes());
+        }
+        key
+    })
+}
+
+fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for (idx, byte) in key.iter().enumerate() {
+        ipad[idx] ^= byte;
+        opad[idx] ^= byte;
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
+}
+
+fn opaque_note_version(folder_id: &str, rel_path: &str, content: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(folder_id.as_bytes());
+    hasher.update([0]);
+    hasher.update(rel_path.as_bytes());
+    hasher.update([0]);
+    hasher.update(content);
+    let digest = hasher.finalize();
+    let mac = hmac_sha256(version_hmac_key(), &digest);
+    let mut out = String::with_capacity(3 + 64);
+    out.push_str("kv_");
+    for byte in mac {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn version_matches(expected: &str, actual: &str) -> bool {
+    expected.as_bytes().ct_eq(actual.as_bytes()).into()
+}
+
+type FileLockMap = HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>;
+
+fn acquire_file_write_lock(folder_id: &str, rel_path: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<FileLockMap>> = OnceLock::new();
+    let map_mutex = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut map = map_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (folder_id.to_string(), rel_path.to_string());
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    map.retain(|_, weak| weak.strong_count() > 0);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
 }
 
 fn is_mobile_actor(actor: &str) -> bool {
     actor.starts_with("mobile:")
 }
 
+fn folds_to_ascii(ch: char) -> bool {
+    if ch.is_ascii() {
+        return false;
+    }
+    matches!(
+        ch,
+        '\u{017f}' | '\u{212a}' | '\u{0130}' | '\u{0131}' | '\u{00df}' | '\u{1e9e}' | '\u{fb00}'
+            ..='\u{fb06}'
+                | '\u{00aa}'
+                | '\u{00ba}'
+                | '\u{00b5}'
+                | '\u{039c}'
+                | '\u{2126}'
+                | '\u{212b}'
+                | '\u{ff0e}'
+                | '\u{3002}'
+                | '\u{2024}'
+                | '\u{fe52}'
+                | '\u{ff0f}'
+                | '\u{ff3c}'
+    ) || ('\u{ff01}'..='\u{ff5e}').contains(&ch)
+        || ch.to_lowercase().any(|c| c.is_ascii())
+        || ch.to_uppercase().any(|c| c.is_ascii())
+}
+
 fn is_suspicious_unicode_segment(segment: &str) -> bool {
-    segment.chars().any(|ch| {
-        is_bidi_or_invisible_control(ch)
-            || ch.is_control()
-            || matches!(
-                ch,
-                '\u{ff0e}' | '\u{3002}' | '\u{2024}' | '\u{fe52}' | '\u{ff0f}' | '\u{ff3c}'
-            )
-            || ('\u{ff01}'..='\u{ff5e}').contains(&ch)
-    })
+    segment
+        .chars()
+        .any(|ch| is_bidi_or_invisible_control(ch) || ch.is_control() || folds_to_ascii(ch))
+}
+
+fn fold_segment_ascii_lower(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for ch in segment.chars() {
+        match ch {
+            '\u{017f}' => out.push('s'),
+            '\u{212a}' => out.push('k'),
+            '\u{0130}' | '\u{0131}' => out.push('i'),
+            '\u{00df}' | '\u{1e9e}' => out.push_str("ss"),
+            '\u{fb00}' => out.push_str("ff"),
+            '\u{fb01}' => out.push_str("fi"),
+            '\u{fb02}' => out.push_str("fl"),
+            '\u{fb03}' => out.push_str("ffi"),
+            '\u{fb04}' => out.push_str("ffl"),
+            '\u{fb05}' | '\u{fb06}' => out.push_str("st"),
+            '\u{ff0e}' | '\u{3002}' | '\u{2024}' | '\u{fe52}' => out.push('.'),
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn is_forbidden_knowledge_filename(name: &str) -> bool {
     if is_suspicious_unicode_segment(name) || is_forbidden_secret_filename(name) {
         return true;
     }
-    let lower = name.to_ascii_lowercase();
+    let lower = fold_segment_ascii_lower(name);
     lower == ".env"
         || lower.starts_with(".env.")
         || lower.starts_with(".env")
@@ -243,7 +375,7 @@ fn is_forbidden_dir_segment(segment: &str) -> bool {
     if is_suspicious_unicode_segment(segment) {
         return true;
     }
-    let lower = segment.to_ascii_lowercase();
+    let lower = fold_segment_ascii_lower(segment);
     FORBIDDEN_DIR_SEGMENTS.contains(&lower.as_str()) || is_forbidden_knowledge_filename(segment)
 }
 
@@ -401,8 +533,25 @@ fn is_forbidden_root_path(canon: &Path, data_dir: &Path, home: Option<&str>) -> 
 
     for comp in canon.components() {
         if let Component::Normal(seg) = comp {
-            let lower = seg.to_string_lossy().to_ascii_lowercase();
-            if matches!(lower.as_str(), ".ssh" | ".aws" | ".gnupg" | "vault") {
+            let Some(seg_str) = seg.to_str() else {
+                return true;
+            };
+            if is_suspicious_unicode_segment(seg_str) {
+                return true;
+            }
+            let lower = fold_segment_ascii_lower(seg_str);
+            if matches!(
+                lower.as_str(),
+                ".obsidian"
+                    | ".ssh"
+                    | ".aws"
+                    | ".gnupg"
+                    | ".kube"
+                    | ".docker"
+                    | ".agent-flow"
+                    | "agent-flow"
+                    | "vault"
+            ) {
                 return true;
             }
         }
@@ -462,11 +611,11 @@ fn is_forbidden_root_path(canon: &Path, data_dir: &Path, home: Option<&str>) -> 
     false
 }
 
-pub fn validate_host_knowledge_root(
+fn validate_and_open_host_knowledge_root(
     raw_path: &str,
     data_dir: &Path,
     home: Option<&str>,
-) -> Result<String, FolderError> {
+) -> Result<(String, PinnedDir), FolderError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty()
         || trimmed.contains('\0')
@@ -538,38 +687,48 @@ pub fn validate_host_knowledge_root(
             "This host directory is protected and cannot be registered as a shared knowledge folder.",
         ));
     }
-    let canon_str = canon.to_str().ok_or_else(|| {
-        FolderError::bad_request(
-            "invalid_knowledge_folder_path",
-            "Knowledge folder path must be valid UTF-8.",
-        )
-    })?;
-    Ok(canon_str.to_string())
+    let canon_str = canon
+        .to_str()
+        .ok_or_else(|| {
+            FolderError::bad_request(
+                "invalid_knowledge_folder_path",
+                "Knowledge folder path must be valid UTF-8.",
+            )
+        })?
+        .to_string();
+    Ok((canon_str, pinned))
+}
+
+pub fn validate_host_knowledge_root(
+    raw_path: &str,
+    data_dir: &Path,
+    home: Option<&str>,
+) -> Result<String, FolderError> {
+    let (canon_str, _pinned) = validate_and_open_host_knowledge_root(raw_path, data_dir, home)?;
+    Ok(canon_str)
 }
 
 fn open_validated_root(
-    root_path: &str,
+    stored_root_path: &str,
     data_dir: &Path,
     home: Option<&str>,
 ) -> Result<PinnedDir, FolderError> {
-    let checked = validate_host_knowledge_root(root_path, data_dir, home)?;
-    open_pinned_dir(Path::new(&checked)).map_err(|err| {
-        if is_eloop_error(&err) {
-            FolderError::forbidden("symlink_rejected", "Knowledge folder symlink was rejected.")
-        } else {
-            FolderError::bad_request(
-                "invalid_knowledge_folder_path",
-                "Knowledge folder could not be opened safely.",
-            )
-        }
-    })
+    let (canon_str, pinned) =
+        validate_and_open_host_knowledge_root(stored_root_path, data_dir, home)?;
+    if canon_str != stored_root_path {
+        return Err(FolderError::forbidden(
+            "symlink_rejected",
+            "Knowledge folder canonical path changed since registration.",
+        ));
+    }
+    Ok(pinned)
 }
 
 fn binding_to_json(binding: &KnowledgeFolderBindingRecord) -> Value {
     json!({
         "folderId": binding.folder_id,
         "botId": binding.bot_id,
-        "access": binding.access,
+        "access": if binding.allowed_subpaths_invalid { KNOWLEDGE_ACCESS_NONE } else { &binding.access },
         "allowedSubpaths": binding.allowed_subpaths,
         "ownerConfirmed": binding.owner_confirmed,
         "updatedAt": binding.updated_at,
@@ -597,6 +756,7 @@ fn folder_to_json(
 
 fn bot_folder_view_to_json(view: &BotKnowledgeFolderView, include_root_path: bool) -> Value {
     let mut obj = serde_json::Map::new();
+    obj.insert("botId".to_string(), json!(view.bot_id));
     obj.insert("folderId".to_string(), json!(view.folder_id));
     obj.insert("label".to_string(), json!(view.label));
     if include_root_path {
@@ -719,7 +879,10 @@ fn read_regular_single_link_file_utf8(
     })
 }
 
+#[cfg(unix)]
 fn read_note_at(
+    folder_id: &str,
+    rel_path: &str,
     root: &PinnedDir,
     segments: &[String],
 ) -> Result<(String, bool, usize, String), FolderError> {
@@ -747,25 +910,66 @@ fn read_note_at(
     let file_name = &segments[segments.len() - 1];
     let raw_content = read_regular_single_link_file_utf8(parent, file_name)?;
     let byte_len = raw_content.len();
-    let sha256 = sha256_lower_hex(raw_content.as_bytes());
+    let version = opaque_note_version(folder_id, rel_path, raw_content.as_bytes());
     let redacted_content = redact_sensitive_text_untruncated(&raw_content);
     let redacted = redacted_content != raw_content;
-    Ok((redacted_content, redacted, byte_len, sha256))
+    Ok((redacted_content, redacted, byte_len, version))
 }
 
-fn build_search_snippet(text: &str, needle_lower: &str) -> Option<String> {
-    let lower = text.to_lowercase();
-    let match_idx = lower.find(needle_lower)?;
-    let prefix_chars = text[..match_idx].chars().count();
-    let start_char = prefix_chars.saturating_sub(60);
-    let snippet: String = text
-        .chars()
+#[cfg(not(unix))]
+fn read_note_at(
+    _folder_id: &str,
+    _rel_path: &str,
+    _root: &PinnedDir,
+    _segments: &[String],
+) -> Result<(String, bool, usize, String), FolderError> {
+    Err(FolderError::unsupported_platform())
+}
+
+fn find_case_insensitive_char_index(text_chars: &[char], needle: &str) -> Option<usize> {
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return None;
+    }
+    let mut folded: Vec<(char, usize)> = Vec::with_capacity(text_chars.len());
+    for (orig_idx, ch) in text_chars.iter().enumerate() {
+        for lower_ch in ch.to_lowercase() {
+            folded.push((lower_ch, orig_idx));
+        }
+    }
+    if needle_chars.len() > folded.len() {
+        return None;
+    }
+    for start in 0..=(folded.len() - needle_chars.len()) {
+        if folded[start..start + needle_chars.len()]
+            .iter()
+            .zip(&needle_chars)
+            .all(|((fc, _), nc)| fc == nc)
+        {
+            return Some(folded[start].1);
+        }
+    }
+    None
+}
+
+fn build_search_snippet(text: &str, needle: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let match_idx = find_case_insensitive_char_index(&chars, needle)?;
+    let start_char = match_idx.saturating_sub(60);
+    let snippet: String = chars
+        .into_iter()
         .skip(start_char)
         .take(MAX_SNIPPET_CHARS)
         .collect();
     Some(snippet.replace(['\r', '\n'], " "))
 }
 
+fn contains_case_insensitive_safe(text: &str, needle: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    find_case_insensitive_char_index(&chars, needle).is_some()
+}
+
+#[cfg(unix)]
 fn list_notes_in_root(
     root: &PinnedDir,
     allowed_subpaths: &[String],
@@ -778,10 +982,7 @@ fn list_notes_in_root(
         .filter(|s| !s.is_empty())
         .map(normalize_relative_subpath)
         .transpose()?;
-    let needle = query
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
+    let needle = query.map(str::trim).filter(|s| !s.is_empty());
     let mut stack: Vec<(PinnedDir, String, usize)> = Vec::new();
     let mut results = Vec::new();
     let mut truncated = false;
@@ -795,15 +996,12 @@ fn list_notes_in_root(
             "Knowledge folder changed on disk; read refused.",
         ));
     }
-    let start_dir = match open_pinned_dir(root.path()) {
-        Ok(dir) => dir,
-        Err(_) => {
-            return Err(FolderError::forbidden(
-                "knowledge_folder_unavailable",
-                "Knowledge folder is unavailable or changed unexpectedly.",
-            ));
-        }
-    };
+    let start_dir = clone_dir_nofollow(root).map_err(|_| {
+        FolderError::forbidden(
+            "knowledge_folder_unavailable",
+            "Knowledge folder handle could not be reused safely.",
+        )
+    })?;
     stack.push((start_dir, String::new(), 0));
 
     while let Some((dir, rel_dir, depth)) = stack.pop() {
@@ -884,9 +1082,8 @@ fn list_notes_in_root(
             {
                 continue;
             }
-            let snippet = if let Some(ref q) = needle {
-                let path_matches = rel_path.to_lowercase().contains(q);
-                if path_matches {
+            let snippet = if let Some(q) = needle {
+                if contains_case_insensitive_safe(&rel_path, q) {
                     None
                 } else {
                     if searched_files >= MAX_SEARCH_FILES {
@@ -922,13 +1119,34 @@ fn list_notes_in_root(
     Ok((results, truncated))
 }
 
+#[cfg(not(unix))]
+fn list_notes_in_root(
+    _root: &PinnedDir,
+    _allowed_subpaths: &[String],
+    _prefix: Option<&str>,
+    _query: Option<&str>,
+    _limit: usize,
+) -> Result<(Vec<Value>, bool), FolderError> {
+    Err(FolderError::unsupported_platform())
+}
+
 #[cfg(unix)]
 fn write_note_atomic_pinned(
+    folder_id: &str,
+    rel_path: &str,
     root: &PinnedDir,
     segments: &[String],
     content: &str,
     append: bool,
+    expected_version: Option<&str>,
 ) -> Result<(usize, String), FolderError> {
+    if content.len() as u64 > MAX_NOTE_BYTES {
+        return Err(FolderError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "note_too_large",
+            format!("Knowledge note exceeds {MAX_NOTE_BYTES} bytes."),
+        ));
+    }
     if !root.matches_live_path() {
         return Err(FolderError::forbidden(
             "knowledge_folder_changed",
@@ -956,7 +1174,7 @@ fn write_note_atomic_pinned(
     let parent = cur_storage.as_ref().unwrap_or(root);
     let file_name = &segments[segments.len() - 1];
 
-    let existing_for_append = match stat_child_nofollow(parent, file_name) {
+    let existing_content = match stat_child_nofollow(parent, file_name) {
         Ok(st) => {
             if st.is_symlink {
                 return Err(FolderError::forbidden(
@@ -976,11 +1194,7 @@ fn write_note_atomic_pinned(
                     "Cannot write over a hardlinked file.",
                 ));
             }
-            if append {
-                Some(read_regular_single_link_file_utf8(parent, file_name)?)
-            } else {
-                None
-            }
+            Some(read_regular_single_link_file_utf8(parent, file_name)?)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) if is_eloop_error(&err) => {
@@ -997,8 +1211,31 @@ fn write_note_atomic_pinned(
         }
     };
 
-    let final_bytes = match existing_for_append {
-        Some(mut prev) => {
+    if let Some(ref prev) = existing_content {
+        if let Some(expected) = expected_version {
+            let current_version = opaque_note_version(folder_id, rel_path, prev.as_bytes());
+            if !version_matches(expected, &current_version) {
+                return Err(FolderError::conflict(
+                    "knowledge_note_version_conflict",
+                    "Knowledge note changed since it was read; reload and retry.",
+                ));
+            }
+        }
+        if !append && redact_sensitive_text_untruncated(prev) != *prev {
+            return Err(FolderError::conflict(
+                "knowledge_note_contains_secret",
+                "Refused to overwrite a note containing secret material; use append or edit locally.",
+            ));
+        }
+    } else if expected_version.is_some() {
+        return Err(FolderError::conflict(
+            "knowledge_note_version_conflict",
+            "Target knowledge note no longer exists at expectedVersion.",
+        ));
+    }
+
+    let final_bytes = match (append, existing_content) {
+        (true, Some(mut prev)) => {
             if (prev.len() as u64).saturating_add(content.len() as u64) > MAX_NOTE_BYTES {
                 return Err(FolderError::new(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -1009,7 +1246,7 @@ fn write_note_atomic_pinned(
             prev.push_str(content);
             prev.into_bytes()
         }
-        None => content.as_bytes().to_vec(),
+        _ => content.as_bytes().to_vec(),
     };
     if final_bytes.len() as u64 > MAX_NOTE_BYTES {
         return Err(FolderError::new(
@@ -1028,16 +1265,31 @@ fn write_note_atomic_pinned(
     })?;
     let write_res = tmp_file
         .write_all(&final_bytes)
-        .and_then(|()| tmp_file.sync_all());
+        .and_then(|()| tmp_file.sync_all())
+        .and_then(|()| tmp_file.metadata());
+    let tmp_meta = match write_res {
+        Ok(meta) => meta,
+        Err(_) => {
+            drop(tmp_file);
+            let _ = unlink_child_temp(parent, &tmp_name);
+            return Err(FolderError::bad_request(
+                "knowledge_write_failed",
+                "Unable to write temporary note file.",
+            ));
+        }
+    };
+    let (tmp_dev, tmp_ino) = file_dev_ino(&tmp_meta);
+    let tmp_valid = tmp_meta.file_type().is_file() && is_nlink_single(&tmp_meta);
     drop(tmp_file);
-    if write_res.is_err() {
+    if !tmp_valid {
         let _ = unlink_child_temp(parent, &tmp_name);
-        return Err(FolderError::bad_request(
-            "knowledge_write_failed",
-            "Unable to write temporary note file.",
+        return Err(FolderError::forbidden(
+            "symlink_rejected",
+            "Temporary note file failed regular single-link verification.",
         ));
     }
-    if let Err(err) = rename_child_replace_nofollow(parent, &tmp_name, file_name) {
+    if let Err(err) = rename_child_replace_nofollow(parent, &tmp_name, file_name, tmp_dev, tmp_ino)
+    {
         let _ = unlink_child_temp(parent, &tmp_name);
         if is_eloop_error(&err) || err.kind() == ErrorKind::PermissionDenied {
             return Err(FolderError::forbidden(
@@ -1050,22 +1302,21 @@ fn write_note_atomic_pinned(
             "Unable to commit knowledge note atomically.",
         ));
     }
-    let sha256 = sha256_lower_hex(&final_bytes);
-    Ok((final_bytes.len(), sha256))
+    let version = opaque_note_version(folder_id, rel_path, &final_bytes);
+    Ok((final_bytes.len(), version))
 }
 
 #[cfg(not(unix))]
 fn write_note_atomic_pinned(
+    _folder_id: &str,
+    _rel_path: &str,
     _root: &PinnedDir,
     _segments: &[String],
     _content: &str,
     _append: bool,
+    _expected_version: Option<&str>,
 ) -> Result<(usize, String), FolderError> {
-    Err(FolderError::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "unsupported_platform",
-        "Atomic knowledge folder writes require Unix openat/O_NOFOLLOW support.",
-    ))
+    Err(FolderError::unsupported_platform())
 }
 
 fn require_owner_actor(actor: &str) -> Result<(), FolderError> {
@@ -1104,6 +1355,20 @@ fn env_home() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+async fn run_fs_blocking<T, F>(work: F) -> Result<T, FolderError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, FolderError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work).await.map_err(|_| {
+        FolderError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "knowledge_fs_task_failed",
+            "Knowledge folder operation failed unexpectedly.",
+        )
+    })?
+}
+
 pub async fn handle_registry_route(
     method: &Method,
     sub: &str,
@@ -1123,11 +1388,15 @@ pub async fn handle_registry_route(
         match *method {
             Method::GET => {
                 let res = run_db(ctx.db, move |db| {
+                    let restricted = scope.is_restricted();
                     let folders = db.list_knowledge_folders()?;
                     let mut items = Vec::with_capacity(folders.len());
                     for folder in &folders {
                         let visible_bindings =
                             filter_bindings_for_scope(db, &scope, &folder.bindings)?;
+                        if restricted && visible_bindings.is_empty() {
+                            continue;
+                        }
                         items.push(folder_to_json(folder, include_root_path, visible_bindings));
                     }
                     Ok(items)
@@ -1186,11 +1455,12 @@ pub async fn handle_registry_route(
                         .into_response(ctx),
                     );
                 }
-                let canon_root = match validate_host_knowledge_root(
-                    &parsed.root_path,
-                    &data_dir,
-                    home.as_deref(),
-                ) {
+                let raw_root = parsed.root_path.clone();
+                let canon_root = match run_fs_blocking(move || {
+                    validate_host_knowledge_root(&raw_root, &data_dir, home.as_deref())
+                })
+                .await
+                {
                     Ok(path) => path,
                     Err(err) => return Some(err.into_response(ctx)),
                 };
@@ -1229,9 +1499,17 @@ pub async fn handle_registry_route(
         }
     }
 
-    let folder_id = sub.strip_prefix("/knowledge-folders/")?;
+    let Some(folder_id) = sub.strip_prefix("/knowledge-folders/") else {
+        return Some(
+            FolderError::not_found("knowledge_folder_not_found", "Knowledge folder not found.")
+                .into_response(ctx),
+        );
+    };
     if folder_id.is_empty() || folder_id.contains('/') {
-        return None;
+        return Some(
+            FolderError::not_found("knowledge_folder_not_found", "Knowledge folder not found.")
+                .into_response(ctx),
+        );
     }
     if !is_valid_knowledge_folder_id(folder_id) {
         return Some(
@@ -1244,8 +1522,15 @@ pub async fn handle_registry_route(
         Method::GET => {
             let fid = folder_id.to_string();
             let res = run_db(ctx.db, move |db| {
+                let restricted = scope.is_restricted();
                 let folder = db.get_knowledge_folder(&fid)?;
                 let visible_bindings = filter_bindings_for_scope(db, &scope, &folder.bindings)?;
+                if restricted && visible_bindings.is_empty() {
+                    return Err(DbError::NotFound {
+                        code: "knowledge_folder_not_found",
+                        message: format!("Knowledge folder {fid} not found"),
+                    });
+                }
                 Ok(folder_to_json(&folder, include_root_path, visible_bindings))
             })
             .await;
@@ -1392,13 +1677,17 @@ pub async fn handle_bot_knowledge_folder_route(
         let res = run_db(ctx.db, move |db| db.list_bot_knowledge_folders(&bid)).await;
         return Some(match res {
             Ok(views) => {
+                let canonical_bot_id = views
+                    .first()
+                    .map(|v| v.bot_id.clone())
+                    .unwrap_or_else(|| bot_id.clone());
                 let items: Vec<Value> = views
                     .iter()
                     .map(|v| bot_folder_view_to_json(v, include_root_path))
                     .collect();
                 json_response_opts(
                     StatusCode::OK,
-                    &json!({ "botId": bot_id, "folders": items }),
+                    &json!({ "botId": canonical_bot_id, "folders": items }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 )
@@ -1430,7 +1719,7 @@ pub async fn handle_bot_knowledge_folder_route(
                     Ok(view) => json_response_opts(
                         StatusCode::OK,
                         &json!({
-                            "botId": bot_id,
+                            "botId": view.bot_id,
                             "folder": bot_folder_view_to_json(&view, include_root_path),
                         }),
                         ctx.csp_host,
@@ -1572,7 +1861,7 @@ pub async fn handle_bot_knowledge_folder_route(
                 Ok(view) => view,
                 Err(err) => return Some(db_error_response(err, &b1)),
             };
-            if view.effective_access == KNOWLEDGE_ACCESS_NONE {
+            if view.allowed_subpaths_invalid || view.effective_access == KNOWLEDGE_ACCESS_NONE {
                 return Some(
                     FolderError::forbidden(
                         "knowledge_folder_forbidden",
@@ -1581,31 +1870,34 @@ pub async fn handle_bot_knowledge_folder_route(
                     .into_response(ctx),
                 );
             }
-            let root = match open_validated_root(&view.root_path, &data_dir, home.as_deref()) {
-                Ok(root) => root,
-                Err(err) => return Some(err.into_response(ctx)),
-            };
             let limit = q
                 .get("limit")
                 .and_then(|v| v.parse::<usize>().ok())
                 .map(|n| n.clamp(1, MAX_LIST_ENTRIES))
                 .unwrap_or(DEFAULT_LIST_ENTRIES);
-            let prefix = q.get("prefix").map(String::as_str);
-            let search = q.get("q").map(String::as_str);
-            let (notes, truncated) = match list_notes_in_root(
-                &root,
-                &view.allowed_subpaths,
-                prefix,
-                search,
-                limit,
-            ) {
+            let prefix = q.get("prefix").cloned();
+            let search = q.get("q").cloned();
+            let root_path = view.root_path.clone();
+            let allowed_subpaths = view.allowed_subpaths.clone();
+            let (notes, truncated) = match run_fs_blocking(move || {
+                let root = open_validated_root(&root_path, &data_dir, home.as_deref())?;
+                list_notes_in_root(
+                    &root,
+                    &allowed_subpaths,
+                    prefix.as_deref(),
+                    search.as_deref(),
+                    limit,
+                )
+            })
+            .await
+            {
                 Ok(res) => res,
                 Err(err) => return Some(err.into_response(ctx)),
             };
             Some(json_response_opts(
                 StatusCode::OK,
                 &json!({
-                    "botId": bot_id,
+                    "botId": view.bot_id,
                     "folderId": fid,
                     "access": view.effective_access,
                     "notes": notes,
@@ -1633,7 +1925,7 @@ pub async fn handle_bot_knowledge_folder_route(
                     Ok(view) => view,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                if view.effective_access == KNOWLEDGE_ACCESS_NONE {
+                if view.allowed_subpaths_invalid || view.effective_access == KNOWLEDGE_ACCESS_NONE {
                     return Some(
                         FolderError::forbidden(
                             "knowledge_folder_forbidden",
@@ -1651,24 +1943,28 @@ pub async fn handle_bot_knowledge_folder_route(
                         .into_response(ctx),
                     );
                 }
-                let root = match open_validated_root(&view.root_path, &data_dir, home.as_deref()) {
-                    Ok(root) => root,
-                    Err(err) => return Some(err.into_response(ctx)),
-                };
-                let (content, redacted, byte_len, sha256) = match read_note_at(&root, &segments) {
+                let root_path = view.root_path.clone();
+                let fid_owned = (*fid).to_string();
+                let rel_owned = rel_path.clone();
+                let (content, redacted, byte_len, version) = match run_fs_blocking(move || {
+                    let root = open_validated_root(&root_path, &data_dir, home.as_deref())?;
+                    read_note_at(&fid_owned, &rel_owned, &root, &segments)
+                })
+                .await
+                {
                     Ok(data) => data,
                     Err(err) => return Some(err.into_response(ctx)),
                 };
                 Some(json_response_opts(
                     StatusCode::OK,
                     &json!({
-                        "botId": bot_id,
+                        "botId": view.bot_id,
                         "folderId": fid,
                         "path": rel_path,
                         "content": content,
                         "redacted": redacted,
                         "byteLen": byte_len,
-                        "sha256": sha256,
+                        "version": version,
                         "access": view.effective_access,
                     }),
                     ctx.csp_host,
@@ -1708,7 +2004,7 @@ pub async fn handle_bot_knowledge_folder_route(
                         return Some(
                             FolderError::bad_request(
                                 "invalid_knowledge_note_write",
-                                "Expected JSON body {path, content, mode?: 'write' | 'append'}.",
+                                "Expected JSON body {path, content, mode?: 'write' | 'append', expectedVersion?: string}.",
                             )
                             .into_response(ctx),
                         );
@@ -1737,6 +2033,16 @@ pub async fn handle_bot_knowledge_folder_route(
                         .into_response(ctx),
                     );
                 }
+                if parsed.content.len() as u64 > MAX_NOTE_BYTES {
+                    return Some(
+                        FolderError::new(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "note_too_large",
+                            format!("Knowledge note exceeds {MAX_NOTE_BYTES} bytes."),
+                        )
+                        .into_response(ctx),
+                    );
+                }
                 let segments = match normalize_relative_note_path(&parsed.path) {
                     Ok(segs) => segs,
                     Err(err) => return Some(err.into_response(ctx)),
@@ -1752,7 +2058,10 @@ pub async fn handle_bot_knowledge_folder_route(
                     Ok(view) => view,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
-                if view.effective_access != KNOWLEDGE_ACCESS_READ_WRITE || !view.owner_confirmed {
+                if view.allowed_subpaths_invalid
+                    || view.effective_access != KNOWLEDGE_ACCESS_READ_WRITE
+                    || !view.owner_confirmed
+                {
                     return Some(
                         FolderError::forbidden(
                             "knowledge_folder_write_forbidden",
@@ -1770,43 +2079,61 @@ pub async fn handle_bot_knowledge_folder_route(
                         .into_response(ctx),
                     );
                 }
-                let root = match open_validated_root(&view.root_path, &data_dir, home.as_deref()) {
-                    Ok(root) => root,
+                let file_lock = acquire_file_write_lock(fid, &rel_path);
+                let _guard = file_lock.lock().await;
+                let root_path = view.root_path.clone();
+                let fid_owned = (*fid).to_string();
+                let rel_owned = rel_path.clone();
+                let content_owned = parsed.content;
+                let expected_version = parsed.expected_version;
+                let (byte_len, version) = match run_fs_blocking(move || {
+                    let root = open_validated_root(&root_path, &data_dir, home.as_deref())?;
+                    write_note_atomic_pinned(
+                        &fid_owned,
+                        &rel_owned,
+                        &root,
+                        &segments,
+                        &content_owned,
+                        append,
+                        expected_version.as_deref(),
+                    )
+                })
+                .await
+                {
+                    Ok(res) => res,
                     Err(err) => return Some(err.into_response(ctx)),
                 };
-                let (byte_len, sha256) =
-                    match write_note_atomic_pinned(&root, &segments, &parsed.content, append) {
-                        Ok(res) => res,
-                        Err(err) => return Some(err.into_response(ctx)),
-                    };
                 let ev_fid = (*fid).to_string();
-                let ev_bid = bot_id.clone();
+                let ev_bid = view.bot_id.clone();
                 let ev_rel = rel_path.clone();
                 let ev_mode = mode.to_string();
-                let ev_sha = sha256.clone();
+                let ev_ver = version.clone();
                 let ev_actor = ctx.actor.to_string();
-                let _ = run_db(ctx.db, move |db| {
+                if let Err(err) = run_db(ctx.db, move |db| {
                     db.record_knowledge_folder_write_event(RecordKnowledgeFolderWriteEventInput {
                         folder_id: &ev_fid,
                         bot_id: &ev_bid,
                         rel_path: &ev_rel,
                         mode: &ev_mode,
                         byte_len,
-                        sha256: &ev_sha,
+                        sha256: &ev_ver,
                         actor: &ev_actor,
                     })
                 })
-                .await;
+                .await
+                {
+                    return Some(db_error_response(err, &b1));
+                }
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                 Some(json_response_opts(
                     StatusCode::OK,
                     &json!({
-                        "botId": bot_id,
+                        "botId": view.bot_id,
                         "folderId": fid,
                         "path": rel_path,
                         "mode": mode,
                         "byteLen": byte_len,
-                        "sha256": sha256,
+                        "version": version,
                         "access": KNOWLEDGE_ACCESS_READ_WRITE,
                     }),
                     ctx.csp_host,
@@ -1821,10 +2148,6 @@ pub async fn handle_bot_knowledge_folder_route(
         },
         _ => None,
     }
-}
-
-pub fn bot_knowledge_access_is_read_only(access: &str) -> bool {
-    access == KNOWLEDGE_ACCESS_READ_ONLY
 }
 
 #[cfg(test)]
@@ -1857,6 +2180,9 @@ mod tests {
             "team/../other",
             "team\\notes",
             ".obsidian/plugins",
+            ".ob\u{017f}idian/plugins",
+            ".\u{017f}\u{017f}h",
+            ".\u{212a}ube",
             ".git",
             ".ssh",
             ".aws",
@@ -1881,13 +2207,17 @@ mod tests {
             "dir/",
             ".obsidian/plugins/p.md",
             ".obsidian/app.json",
+            ".ob\u{017f}idian/plugins/p.md",
             ".git/HEAD",
             ".env",
             ".env.local",
             "notes/.env.md",
             "credentials.md",
+            "credential\u{017f}.md",
             "secrets.txt",
+            "\u{017f}ecrets.md",
             "id_ed25519.md",
+            "\u{0130}d_rsa.md",
             "server.key",
             "notes/．ｅｎｖ.md",
             "notes/evil\u{202e}md.txt",
@@ -1915,16 +2245,39 @@ mod tests {
     }
 
     #[test]
+    fn search_snippet_handles_expanding_unicode_case_folding_without_panic() {
+        let s1 = build_search_snippet("İ 가나 needle", "needle").expect("match");
+        assert!(s1.contains("needle"), "{s1}");
+        let s2 = build_search_snippet("İİx", "x").expect("match");
+        assert!(s2.contains('x'), "{s2}");
+        let s3 = build_search_snippet("İİx", "i\u{0307}x").expect("match");
+        assert!(s3.contains('x'), "{s3}");
+        assert!(build_search_snippet("İİx", "ix").is_none());
+        assert!(build_search_snippet("İİ", "needle").is_none());
+        assert!(contains_case_insensitive_safe("docs/İ-note.md", "note"));
+    }
+
+    #[test]
     fn host_root_validation_rejects_protected_dirs_and_symlinks() {
         let base = std::env::temp_dir().join(format!("af-kf-unit-{}", Uuid::new_v4()));
         let data_dir = base.join("data");
         let home_dir = base.join("home");
         let ssh_dir = home_dir.join(".ssh");
+        let obsidian_dir = base.join("kb").join(".obsidian");
+        let kube_confusable = base.join(".\u{212a}ube");
         let vault_seg = base.join("vault");
         let good_dir = base.join("obsidian-kb");
         let link_dir = base.join("kb-link");
         let file_path = base.join("not-a-dir.md");
-        for dir in [&data_dir, &home_dir, &ssh_dir, &vault_seg, &good_dir] {
+        for dir in [
+            &data_dir,
+            &home_dir,
+            &ssh_dir,
+            &obsidian_dir,
+            &kube_confusable,
+            &vault_seg,
+            &good_dir,
+        ] {
             fs::create_dir_all(dir).expect("mkdir");
         }
         fs::write(&file_path, "hello").expect("write");
@@ -1938,6 +2291,18 @@ mod tests {
         assert!(
             validate_host_knowledge_root(&ssh_dir.to_string_lossy(), &data_dir, Some(&home_s))
                 .is_err()
+        );
+        assert!(
+            validate_host_knowledge_root(&obsidian_dir.to_string_lossy(), &data_dir, Some(&home_s))
+                .is_err()
+        );
+        assert!(
+            validate_host_knowledge_root(
+                &kube_confusable.to_string_lossy(),
+                &data_dir,
+                Some(&home_s)
+            )
+            .is_err()
         );
         assert!(
             validate_host_knowledge_root(&data_dir.to_string_lossy(), &data_dir, Some(&home_s))
@@ -1973,22 +2338,90 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn note_size_limit_rejects_oversized_read_and_write() {
-        let base = std::env::temp_dir().join(format!("af-kf-size-{}", Uuid::new_v4()));
-        fs::create_dir_all(&base).expect("mkdir");
+    fn note_size_limit_parent_symlink_swap_and_overwrite_guards() {
+        let base = std::env::temp_dir().join(format!("af-kf-guards-{}", Uuid::new_v4()));
+        let data_dir = base.join("data");
+        let real_parent = base.join("real-parent");
+        let moved_parent = base.join("moved-parent");
+        let vault = real_parent.join("kb");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&vault).expect("mkdir vault");
+        let registered =
+            validate_host_knowledge_root(&vault.to_string_lossy(), &data_dir, None).expect("reg");
+
         let oversize = "x".repeat(MAX_NOTE_BYTES as usize + 1);
-        fs::write(base.join("big.md"), &oversize).expect("write big");
-        let root = open_pinned_dir(&base).expect("open root");
+        fs::write(vault.join("big.md"), &oversize).expect("write big");
+        let root = open_validated_root(&registered, &data_dir, None).expect("open root");
 
         let read_err = read_regular_single_link_file_utf8(&root, "big.md").expect_err("too large");
         assert_eq!(read_err.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(read_err.code, "note_too_large");
 
-        let write_err =
-            write_note_atomic_pinned(&root, &["new_big.md".to_string()], &oversize, false)
-                .expect_err("write too large");
+        let write_err = write_note_atomic_pinned(
+            "kf-1",
+            "newdir/new_big.md",
+            &root,
+            &["newdir".to_string(), "new_big.md".to_string()],
+            &oversize,
+            false,
+            None,
+        )
+        .expect_err("write too large");
         assert_eq!(write_err.status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(write_err.code, "note_too_large");
+        assert!(
+            !vault.join("newdir").exists(),
+            "oversized write must not create empty directories"
+        );
+
+        let secret_val = concat!("sk-ant-", "api03-", "TESTSECRET12345678901234567890");
+        fs::write(vault.join("secret_note.md"), format!("key: {secret_val}\n")).expect("write sec");
+        let sec_err = write_note_atomic_pinned(
+            "kf-1",
+            "secret_note.md",
+            &root,
+            &["secret_note.md".to_string()],
+            "clobber",
+            false,
+            None,
+        )
+        .expect_err("secret overwrite refused");
+        assert_eq!(sec_err.status, StatusCode::CONFLICT);
+        assert_eq!(sec_err.code, "knowledge_note_contains_secret");
+
+        fs::write(vault.join("cas.md"), "v1").expect("write cas");
+        let cas_err = write_note_atomic_pinned(
+            "kf-1",
+            "cas.md",
+            &root,
+            &["cas.md".to_string()],
+            "v2",
+            false,
+            Some("kv_wrong"),
+        )
+        .expect_err("cas mismatch");
+        assert_eq!(cas_err.status, StatusCode::CONFLICT);
+        assert_eq!(cas_err.code, "knowledge_note_version_conflict");
+
+        let (len, ver) = write_note_atomic_pinned(
+            "kf-1",
+            "cas.md",
+            &root,
+            &["cas.md".to_string()],
+            "v2",
+            false,
+            Some(&opaque_note_version("kf-1", "cas.md", b"v1")),
+        )
+        .expect("cas ok");
+        assert_eq!(len, 2);
+        assert!(ver.starts_with("kv_"));
+
+        fs::rename(&real_parent, &moved_parent).expect("rename parent");
+        std::os::unix::fs::symlink(&moved_parent, &real_parent).expect("symlink swapped parent");
+        let swap_err =
+            open_validated_root(&registered, &data_dir, None).expect_err("swapped parent rejected");
+        assert_eq!(swap_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(swap_err.code, "symlink_rejected");
 
         let _ = fs::remove_dir_all(&base);
     }

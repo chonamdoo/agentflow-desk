@@ -26,6 +26,8 @@ pub struct KnowledgeFolderBindingRecord {
     pub bot_id: String,
     pub access: String,
     pub allowed_subpaths: Vec<String>,
+    #[serde(skip_serializing, default)]
+    pub allowed_subpaths_invalid: bool,
     pub owner_confirmed: bool,
     pub updated_at: String,
     #[serde(skip_serializing, default)]
@@ -50,6 +52,7 @@ pub struct KnowledgeFolderRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotKnowledgeFolderView {
+    pub bot_id: String,
     pub folder_id: String,
     pub label: String,
     pub root_path: String,
@@ -57,6 +60,8 @@ pub struct BotKnowledgeFolderView {
     pub effective_access: String,
     pub explicitly_bound: bool,
     pub allowed_subpaths: Vec<String>,
+    #[serde(skip_serializing, default)]
+    pub allowed_subpaths_invalid: bool,
     pub owner_confirmed: bool,
     pub updated_at: String,
 }
@@ -140,8 +145,24 @@ fn folder_not_found(folder_id: &str) -> DbError {
     }
 }
 
-fn parse_allowed_subpaths(raw: &str) -> Vec<String> {
-    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+fn parse_allowed_subpaths(raw: &str) -> (Vec<String>, bool) {
+    match serde_json::from_str::<Vec<String>>(raw) {
+        Ok(paths) => (paths, false),
+        Err(_) => (Vec::new(), true),
+    }
+}
+
+fn resolve_canonical_bot_id(conn: &Connection, bot_id_or_slug: &str) -> Result<String, DbError> {
+    let bot = get_bot_on_conn(conn, bot_id_or_slug)?;
+    bot.get("botId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| DbError::NotFound {
+            code: "bot_not_found",
+            message: format!("Bot {bot_id_or_slug} not found"),
+        })
 }
 
 fn validate_label(raw: &str) -> Result<String, DbError> {
@@ -184,11 +205,13 @@ fn load_bindings_for_folder(
     let rows = stmt.query_map([folder_id], |row| {
         let subpaths_json: String = row.get(3)?;
         let owner_confirmed: i64 = row.get(4)?;
+        let (allowed_subpaths, allowed_subpaths_invalid) = parse_allowed_subpaths(&subpaths_json);
         Ok(KnowledgeFolderBindingRecord {
             folder_id: row.get(0)?,
             bot_id: row.get(1)?,
             access: row.get(2)?,
-            allowed_subpaths: parse_allowed_subpaths(&subpaths_json),
+            allowed_subpaths,
+            allowed_subpaths_invalid,
             owner_confirmed: owner_confirmed != 0,
             updated_by_actor: row.get(5)?,
             updated_at: row.get(6)?,
@@ -229,18 +252,21 @@ fn get_folder_on_conn(
 }
 
 fn effective_view_for_bot(
+    bot_id: &str,
     folder: &KnowledgeFolderRecord,
     binding: Option<&KnowledgeFolderBindingRecord>,
 ) -> BotKnowledgeFolderView {
     match binding {
         Some(binding) => {
-            let effective_access =
-                if binding.access == KNOWLEDGE_ACCESS_READ_WRITE && !binding.owner_confirmed {
-                    KNOWLEDGE_ACCESS_NONE.to_string()
-                } else {
-                    binding.access.clone()
-                };
+            let effective_access = if binding.allowed_subpaths_invalid
+                || (binding.access == KNOWLEDGE_ACCESS_READ_WRITE && !binding.owner_confirmed)
+            {
+                KNOWLEDGE_ACCESS_NONE.to_string()
+            } else {
+                binding.access.clone()
+            };
             BotKnowledgeFolderView {
+                bot_id: bot_id.to_string(),
                 folder_id: folder.folder_id.clone(),
                 label: folder.label.clone(),
                 root_path: folder.root_path.clone(),
@@ -248,6 +274,7 @@ fn effective_view_for_bot(
                 effective_access,
                 explicitly_bound: true,
                 allowed_subpaths: binding.allowed_subpaths.clone(),
+                allowed_subpaths_invalid: binding.allowed_subpaths_invalid,
                 owner_confirmed: binding.owner_confirmed,
                 updated_at: binding.updated_at.clone(),
             }
@@ -259,6 +286,7 @@ fn effective_view_for_bot(
                 KNOWLEDGE_ACCESS_NONE.to_string()
             };
             BotKnowledgeFolderView {
+                bot_id: bot_id.to_string(),
                 folder_id: folder.folder_id.clone(),
                 label: folder.label.clone(),
                 root_path: folder.root_path.clone(),
@@ -266,6 +294,7 @@ fn effective_view_for_bot(
                 effective_access,
                 explicitly_bound: false,
                 allowed_subpaths: Vec::new(),
+                allowed_subpaths_invalid: false,
                 owner_confirmed: folder.owner_confirmed,
                 updated_at: folder.updated_at.clone(),
             }
@@ -502,7 +531,7 @@ impl BotsDb<'_> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let _ = get_folder_on_conn(tx, input.folder_id)?;
-                let _ = get_bot_on_conn(tx, input.bot_id)?;
+                let canonical_bot_id = resolve_canonical_bot_id(tx, input.bot_id)?;
                 tx.execute(
                     "INSERT INTO bot_knowledge_folder_bindings \
                      (folder_id, bot_id, access, allowed_subpaths_json, owner_confirmed, updated_by_actor, updated_at) \
@@ -515,7 +544,7 @@ impl BotsDb<'_> {
                          updated_at = excluded.updated_at",
                     params![
                         input.folder_id,
-                        input.bot_id,
+                        canonical_bot_id,
                         input.access,
                         subpaths_json,
                         input.actor,
@@ -528,7 +557,7 @@ impl BotsDb<'_> {
                     "bot.knowledge_folder.binding_updated",
                     &json!({
                         "folderId": input.folder_id,
-                        "botId": input.bot_id,
+                        "botId": canonical_bot_id,
                         "access": input.access,
                         "allowedSubpaths": input.allowed_subpaths,
                         "actor": input.actor,
@@ -536,9 +565,10 @@ impl BotsDb<'_> {
                 )?;
                 Ok(KnowledgeFolderBindingRecord {
                     folder_id: input.folder_id.to_string(),
-                    bot_id: input.bot_id.to_string(),
+                    bot_id: canonical_bot_id,
                     access: input.access.to_string(),
                     allowed_subpaths: input.allowed_subpaths.to_vec(),
+                    allowed_subpaths_invalid: false,
                     owner_confirmed: true,
                     updated_by_actor: input.actor.to_string(),
                     updated_at: now,
@@ -567,15 +597,17 @@ impl BotsDb<'_> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let _ = get_folder_on_conn(tx, folder_id)?;
-                let _ = get_bot_on_conn(tx, bot_id)?;
+                let canonical_bot_id = resolve_canonical_bot_id(tx, bot_id)?;
                 let deleted = tx.execute(
                     "DELETE FROM bot_knowledge_folder_bindings WHERE folder_id = ?1 AND bot_id = ?2",
-                    params![folder_id, bot_id],
+                    params![folder_id, canonical_bot_id],
                 )?;
                 if deleted == 0 {
                     return Err(DbError::NotFound {
                         code: "knowledge_folder_binding_not_found",
-                        message: format!("No binding between bot {bot_id} and folder {folder_id}"),
+                        message: format!(
+                            "No binding between bot {canonical_bot_id} and folder {folder_id}"
+                        ),
                     });
                 }
                 append_event_on_conn(
@@ -584,7 +616,7 @@ impl BotsDb<'_> {
                     "bot.knowledge_folder.binding_deleted",
                     &json!({
                         "folderId": folder_id,
-                        "botId": bot_id,
+                        "botId": canonical_bot_id,
                         "actor": actor,
                     }),
                 )?;
@@ -598,13 +630,16 @@ impl BotsDb<'_> {
         bot_id: &str,
     ) -> Result<Vec<BotKnowledgeFolderView>, DbError> {
         self.with_conn(|conn| {
-            let _ = get_bot_on_conn(conn, bot_id)?;
+            let canonical_bot_id = resolve_canonical_bot_id(conn, bot_id)?;
             let folders = list_knowledge_folders_on_conn(conn)?;
             Ok(folders
                 .iter()
                 .filter_map(|folder| {
-                    let binding = folder.bindings.iter().find(|b| b.bot_id == bot_id);
-                    let view = effective_view_for_bot(folder, binding);
+                    let binding = folder
+                        .bindings
+                        .iter()
+                        .find(|b| b.bot_id == canonical_bot_id);
+                    let view = effective_view_for_bot(&canonical_bot_id, folder, binding);
                     (view.explicitly_bound || view.effective_access != KNOWLEDGE_ACCESS_NONE)
                         .then_some(view)
                 })
@@ -621,10 +656,13 @@ impl BotsDb<'_> {
             return Err(invalid_folder("Invalid knowledge folder id."));
         }
         self.with_conn(|conn| {
-            let _ = get_bot_on_conn(conn, bot_id)?;
+            let canonical_bot_id = resolve_canonical_bot_id(conn, bot_id)?;
             let folder = get_folder_on_conn(conn, folder_id)?;
-            let binding = folder.bindings.iter().find(|b| b.bot_id == bot_id);
-            Ok(effective_view_for_bot(&folder, binding))
+            let binding = folder
+                .bindings
+                .iter()
+                .find(|b| b.bot_id == canonical_bot_id);
+            Ok(effective_view_for_bot(&canonical_bot_id, &folder, binding))
         })
     }
 
@@ -634,17 +672,18 @@ impl BotsDb<'_> {
     ) -> Result<(), DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let canonical_bot_id = resolve_canonical_bot_id(tx, input.bot_id)?;
                 append_event_on_conn(
                     tx,
                     None,
                     "bot.knowledge_folder.note_written",
                     &json!({
                         "folderId": input.folder_id,
-                        "botId": input.bot_id,
+                        "botId": canonical_bot_id,
                         "path": input.rel_path,
                         "mode": input.mode,
                         "byteLen": input.byte_len,
-                        "sha256": input.sha256,
+                        "version": input.sha256,
                         "actor": input.actor,
                     }),
                 )?;

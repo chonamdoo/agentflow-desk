@@ -2265,30 +2265,34 @@ gates:
 
 ### 26.13 봇 공용 지식 폴더 (`knowledge-folders`, D27-Server #3)
 
-데스크톱 소유자가 로컬 마크다운 보관함(Obsidian 볼트 또는 팀 마크다운 폴더)을 공용 지식 폴더로 등록하고, 봇별 접근 범위(`none` | `read_only` | `read_write`)와 허용 하위 경로(`allowedSubpaths`)를 명시적으로 묶는다. 저장은 `<home>/agentflow.db` 마이그레이션 `server-rs/crates/af-desk-db/migrations/20261227060000_bot_knowledge_folders/migration.sql`의 `bot_knowledge_folders`·`bot_knowledge_folder_bindings` 표를 쓰고, 구현 모듈은 `server-rs/crates/af-desk-server/src/bot_knowledge_folder.rs`에 격리한다.
+데스크톱 소유자가 로컬 마크다운 보관함(Obsidian 볼트 또는 팀 마크다운 폴더)을 공용 지식 폴더로 등록하고, 봇별 접근 범위(`none` | `read_only` | `read_write`)와 허용 하위 경로(`allowedSubpaths`)를 명시적으로 묶는다. 현재 단계는 REST+DB 기반 API 표면이며, 에이전트 도구 자동 주입은 포함하지 않는다. 저장은 `<home>/agentflow.db` 마이그레이션 `server-rs/crates/af-desk-db/migrations/20261227060000_bot_knowledge_folders/migration.sql`의 `bot_knowledge_folders`·`bot_knowledge_folder_bindings` 표를 쓰고, 구현 모듈은 `server-rs/crates/af-desk-server/src/bot_knowledge_folder.rs`에 격리한다.
 
 | 경로 | 메서드 | 권한 | 동작 |
 |---|---|---|---|
-| `/api/bots/knowledge-folders` | `GET` | 소유자·인증 클라이언트 | 등록된 폴더와 연결 목록 조회. 모바일 토큰(`mobile:*`)은 `rootPath`를 생략하고 프로젝트 범위 안의 봇 연결만 반환한다. |
+| `/api/bots/knowledge-folders` | `GET` | 소유자·인증 클라이언트 | 등록된 폴더와 연결 목록 조회. 모바일 토큰(`mobile:*`)은 `rootPath`를 생략하며, 프로젝트 범위 제한 모바일은 허용 프로젝트 봇 연결이 있는 폴더·연결만 반환한다. |
 | `/api/bots/knowledge-folders` | `POST` | 소유자 전용 (`confirmedByOwner: true`) | `{ label, rootPath, defaultAccess?: "none" \| "read_only", confirmedByOwner: true }` 등록. `defaultAccess` 기본값은 `"none"`이며 `"read_write"`는 거부한다. |
-| `/api/bots/knowledge-folders/:folderId` | `GET` | 소유자·인증 클라이언트 | 단일 폴더 조회. 모바일은 `rootPath` 생략 및 범위 필터 적용. |
+| `/api/bots/knowledge-folders/:folderId` | `GET` | 소유자·인증 클라이언트 | 단일 폴더 조회. 모바일은 `rootPath` 생략 및 범위 필터 적용(무관 폴더는 `404`). |
 | `/api/bots/knowledge-folders/:folderId` | `PATCH` | 소유자 전용 (`confirmedByOwner: true`) | `label`·`defaultAccess`(`"none"` \| `"read_only"`) 수정. `rootPath` 제자리 변경은 허용하지 않는다. |
 | `/api/bots/knowledge-folders/:folderId` | `DELETE` | 소유자 전용 (`confirmedByOwner: true`) | 폴더와 연결 삭제(`confirmedByOwner` 본문 또는 쿼리 파라미터 필수). |
-| `/api/bots/:botId/knowledge-folders` | `GET` | 소유자·인증 클라이언트 | 봇이 연결됐거나 기본 읽기가 열린 폴더 목록과 유효 권한 조회(모바일은 `rootPath` 생략). |
-| `/api/bots/:botId/knowledge-folders/:folderId` | `GET` | 소유자·인증 클라이언트 | 특정 폴더에 대한 봇의 유효 접근 범위 조회(모바일은 `rootPath` 생략). |
+| `/api/bots/:botId/knowledge-folders` | `GET` | 소유자·인증 클라이언트 | `:botId`를 정규 `bot_id`로 해소해 연결됐거나 기본 읽기가 열린 폴더 목록과 유효 권한 조회(모바일은 `rootPath` 생략). |
+| `/api/bots/:botId/knowledge-folders/:folderId` | `GET` | 소유자·인증 클라이언트 | 특정 폴더에 대한 정규 `bot_id`의 유효 접근 범위 조회(모바일은 `rootPath` 생략). |
 | `/api/bots/:botId/knowledge-folders/:folderId` | `PUT` | 소유자 전용 (`confirmedByOwner: true`) | `{ access: "none" \| "read_only" \| "read_write", allowedSubpaths?: string[], confirmedByOwner: true }` 설정. `read_write`는 `owner_confirmed = 1`일 때만 유효하다. |
 | `/api/bots/:botId/knowledge-folders/:folderId` | `DELETE` | 소유자 전용 (`confirmedByOwner: true`) | 명시적 봇 연결 해제. |
-| `/api/bots/:botId/knowledge-folders/:folderId/notes` | `GET` | 유효 권한 `read_only` \| `read_write` | `.md`·`.markdown`·`.txt` 목록 및 검색(`prefix`, `q`, `limit` 최대 500). 검색 스니펫은 `af-redact`로 마스킹한다. |
-| `/api/bots/:botId/knowledge-folders/:folderId/note?path=...` | `GET` | 유효 권한 `read_only` \| `read_write` | 단일 노트 읽기(최대 512 KiB, UTF-8, `af-redact` 마스킹 및 `redacted` 반환). |
-| `/api/bots/:botId/knowledge-folders/:folderId/note` | `PUT` | `owner_confirmed = 1`인 `read_write` | `{ path, content, mode?: "write" \| "append" }` 원자적 쓰기(512 KiB 상한). `mobile:readonly`와 `estop_active`를 `403`으로 차단하고 감사 이벤트 `bot.knowledge_folder.note_written`을 기록한다(원문·호스트 경로 미기록). |
+| `/api/bots/:botId/knowledge-folders/:folderId/notes` | `GET` | 유효 권한 `read_only` \| `read_write` | `.md`·`.markdown`·`.txt` 목록 및 검색(`prefix`, `q`, `limit` 최대 500). 검색 스니펫은 문자 인덱스 기반 대소문자 매칭 후 `af-redact`로 마스킹한다. |
+| `/api/bots/:botId/knowledge-folders/:folderId/note?path=...` | `GET` | 유효 권한 `read_only` \| `read_write` | 단일 노트 읽기(최대 512 KiB, UTF-8, `af-redact` 마스킹, `redacted`, 불투명 HMAC 버전 토큰 `version` 반환). |
+| `/api/bots/:botId/knowledge-folders/:folderId/note` | `PUT` | `owner_confirmed = 1`인 `read_write` | `{ path, content, mode?: "write" \| "append", expectedVersion?: string }` 원자적 쓰기(512 KiB 상한, 파일별 잠금). `expectedVersion` 불일치 시 `409 knowledge_note_version_conflict`, 비밀 스팬 포함 파일 덮어쓰기 시 `409 knowledge_note_contains_secret`, `estop_active` 시 `403 estop_active`. 감사 이벤트 `bot.knowledge_folder.note_written` 저장 실패 시 오류를 반환한다(원문·호스트 경로·원문 해시 미기록). |
 
 **보안 불변식 (fail-closed):**
 
-- 모바일(`mobile:readonly`, `mobile:standard`)의 폴더·연결 변경 요청은 모두 `403 owner_required`로 거부한다.
-- 폴더 등록 시 심볼릭 링크, 없는 경로, 파일, 루트·시스템 디렉터리, `$HOME` 자체, `.ssh`·`.aws`·`.gnupg`·`vault`·`AFDESK_HOME`·`CODEDEN_HOME`·`data_dir`·`LoginGuard` 보호 경로와 겹치는 경로를 거부한다.
-- 모든 노트 접근은 `PinnedDir` + `openat`/`O_NOFOLLOW`로 수행하며, `..`, 절대 경로, 역슬래시, 제어·bidi·전각 우회 문자, 하드링크(`nlink > 1`), `.obsidian/**`·`.git/**`·`.agent-flow/**`·`vault/**`, 비밀 파일명(`.env*`, `credentials*`, `secrets*`, 키·인증서), 비대상 확장자를 차단한다.
-- 쓰기는 `is_estop_active()` 시 `403 estop_active`로 차단하고, 비-Unix 환경에서는 `501 unsupported_platform`으로 닫아 실패한다. Unix에서는 동일 부모 `PinnedDir` 안에서 `O_CREAT | O_EXCL | O_NOFOLLOW` 임시 파일(`0600`)과 `sync_all()` 뒤 `renameat`으로 원자 교체한다.
-- 공용 지식 폴더 접근은 봇의 백킹 프로바이더 이름과 무관하게 모든 봇에 동일하게 적용한다(`ADR-0013 §2.8`).
+- 모바일 변경 요청: `mobile:standard`는 `403 owner_required`, `mobile:readonly`는 전역 readonly 가드(`403 forbidden`) 또는 핸들러(`403 readonly_forbidden`)로 거부한다.
+- `:botId` 스코프 의미: 모든 조회·연결·쓰기는 `get_bot_on_conn`으로 해소한 정규 `bot_id`를 기준으로 권한·감사·응답을 통일해 `slug` 별칭 우회를 차단한다.
+- 라우트 충돌 방지: `BoundResource::from_path`의 `knowledge-folders` 예외는 정확한 등록부 경로(`/api/bots/knowledge-folders`, `/api/bots/knowledge-folders/:id`, `/api/bots/knowledge-folders/:id/bindings`, `/api/bots/knowledge-folders/:id/bindings/:botId`)로만 제한하고, 매칭되지 않는 등록부 하위 경로는 일반 봇 처리기로 fall-through하지 않고 `404`를 반환한다.
+- `allowed_subpaths_json` 파싱이 깨지면 전체 허용(`[]`) 대신 유효 권한을 `none`으로 닫아 실패한다.
+- 폴더 등록 시 심볼릭 링크(중간 부모 교체 포함), 없는 경로, 파일, 루트·시스템 디렉터리, `$HOME` 자체, `$HOME/Library`, `.obsidian`·`.ssh`·`.aws`·`.gnupg`·`.kube`·`.docker`·`.agent-flow`·`vault`·`AFDESK_HOME`·`CODEDEN_HOME`·`data_dir`·`LoginGuard` 보호 경로와 겹치는 경로를 거부한다.
+- 모든 노트 접근은 검증한 `PinnedDir` 핸들을 재사용해 `openat`/`O_NOFOLLOW`로 수행하며, `..`, 절대 경로, 역슬래시, 제어·bidi·전각 및 ASCII로 접히는 비-ASCII 문자(`ſ`, `K` U+212A, `İ`, `ı`, `ß` 등), 하드링크(`nlink > 1`), `.obsidian/**`·`.git/**`·`.agent-flow/**`·`vault/**`, 비밀 파일명(`.env*`, `credentials*`, `secrets*`, 키·인증서), 비대상 확장자를 차단한다.
+- 파일 I/O는 `tokio::task::spawn_blocking`에서 실행한다. 비-Unix 환경에서는 읽기·검색·쓰기 모두 `501 unsupported_platform`으로 닫아 실패한다. Unix 쓰기는 크기 선검증 후 동일 부모 `PinnedDir` 안에서 `O_CREAT | O_EXCL | O_NOFOLLOW` 임시 파일(`0600`), `sync_all()`, `(dev, ino)`·`nlink == 1` 재검증 뒤 `renameat`으로 원자 교체한다.
+- 실시간 이벤트 정책: `bot.knowledge_folder.created`·`updated`·`deleted`는 `OwnerOnly`, `binding_updated`·`binding_deleted`·`note_written`은 `BotOrRoomBound`로 `REALTIME_EVENT_POLICIES`에 등록한다.
+- 공용 지식 폴더 접근은 봇의 백킹 프로바이더 이름과 무관하게 모든 봇에 동일하게 적용한다(`ADR-0013 §2.8`). Class A/B 경계는 `ADR-0002 §2.3`을 따른다.
 
 ## 27. 모바일 QA (#135)
 

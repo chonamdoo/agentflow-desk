@@ -2353,13 +2353,13 @@ async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
     fs::write(kb_dir.join(".env"), "API_KEY=should-never-show").expect("write env");
     fs::write(outside_dir.join("escape.md"), "outside vault").expect("write outside");
     fs::write(kb_dir.join("hardlink_target.txt"), "linked").expect("write target");
-    fs::hard_link(
-        kb_dir.join("hardlink_target.txt"),
-        kb_dir.join("hardlink_copy.txt"),
-    )
-    .expect("hardlink");
     #[cfg(unix)]
     {
+        fs::hard_link(
+            kb_dir.join("hardlink_target.txt"),
+            kb_dir.join("hardlink_copy.txt"),
+        )
+        .expect("hardlink");
         std::os::unix::fs::symlink(&kb_dir, &kb_symlink).expect("symlink root");
         std::os::unix::fs::symlink(
             outside_dir.join("escape.md"),
@@ -2383,10 +2383,11 @@ async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
         assert_eq!(st, StatusCode::CREATED, "{body}");
     }
 
-    for (bid, harness_name, pid) in [
-        ("bot-a", "claude", "proj-a"),
-        ("bot-b", "codex", "proj-a"),
-        ("bot-c", "agy", "proj-b"),
+    for (bid, slug, harness_name, pid) in [
+        ("bot-a", "bot-a", "claude", "proj-a"),
+        ("bot-b", "bot-b-slug", "codex", "proj-a"),
+        ("bot-c", "bot-c", "agy", "proj-b"),
+        ("knowledge-folders", "kf-colliding-bot", "codex", "proj-b"),
     ] {
         let (st, _, body) = request_with_body(
             harness.port(),
@@ -2395,7 +2396,7 @@ async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
             "/api/bots",
             Some(&json!({
                 "botId": bid,
-                "slug": bid,
+                "slug": slug,
                 "displayName": bid,
                 "role": "general",
                 "agentHarness": harness_name,
@@ -2613,16 +2614,58 @@ async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{write_ok}");
+    let v1 = write_ok["version"]
+        .as_str()
+        .expect("version token")
+        .to_string();
+    assert!(v1.starts_with("kv_"), "{write_ok}");
+    assert!(write_ok.get("sha256").is_none(), "{write_ok}");
+
+    let (st, _, cas_conflict) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PUT,
+        &format!("/api/bots/bot-b/knowledge-folders/{folder_id}/note"),
+        Some(&json!({
+            "path": "team/notes/todo.md",
+            "content": "stale\n",
+            "mode": "write",
+            "expectedVersion": "kv_stale"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{cas_conflict}");
+    assert_eq!(
+        cas_conflict["error"]["code"],
+        "knowledge_note_version_conflict"
+    );
 
     let (st, _, append_ok) = request_with_body(
         harness.port(),
         Some(TOKEN),
         Method::PUT,
-        &format!("/api/bots/bot-b/knowledge-folders/{folder_id}/note"),
-        Some(&json!({ "path": "team/notes/todo.md", "content": "line 2\n", "mode": "append" })),
+        &format!("/api/bots/bot-b-slug/knowledge-folders/{folder_id}/note"),
+        Some(&json!({
+            "path": "team/notes/todo.md",
+            "content": "line 2\n",
+            "mode": "append",
+            "expectedVersion": v1
+        })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{append_ok}");
+    assert_eq!(append_ok["botId"], "bot-b", "{append_ok}");
+
+    let (st, _, slug_escape) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        &format!("/api/bots/bot-b-slug/knowledge-folders/{folder_id}/note?path=readme.md"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{slug_escape}");
+    assert_eq!(slug_escape["error"]["code"], "knowledge_subpath_forbidden");
 
     let (st, _, read_b) = request_with_body(
         harness.port(),
@@ -2634,6 +2677,13 @@ async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
     .await;
     assert_eq!(st, StatusCode::OK, "{read_b}");
     assert_eq!(read_b["content"], "line 1\nline 2\n");
+    assert!(read_b.get("sha256").is_none(), "{read_b}");
+    assert!(
+        read_b["version"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("kv_")),
+        "{read_b}"
+    );
 
     let (st, _, search_b) = request_with_body(
         harness.port(),
@@ -2828,7 +2878,120 @@ async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
         "{ro_write}"
     );
 
+    let (st, _, collide_reg) = request_with_body(
+        harness.port(),
+        Some(&mobile_std),
+        Method::GET,
+        "/api/bots/knowledge-folders/memory",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{collide_reg}");
+    assert_eq!(collide_reg["error"]["code"], "knowledge_folder_not_found");
+
+    let (st, _, collide_bot) = request_with_body(
+        harness.port(),
+        Some(&mobile_std),
+        Method::GET,
+        "/api/bots/knowledge-folders/conv-1/messages",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{collide_bot}");
+    assert_eq!(collide_bot["error"]["code"], "bot_not_found");
+
+    let (st, _, unknown_reg) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        &format!("/api/bots/knowledge-folders/{folder_id}/unknown/path"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{unknown_reg}");
+    assert_eq!(unknown_reg["error"]["code"], "knowledge_folder_not_found");
+
+    let other_kb = harness.root.join("other-kb");
+    fs::create_dir_all(&other_kb).expect("mkdir other-kb");
+    let (st, _, other_created) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::POST,
+        "/api/bots/knowledge-folders",
+        Some(&json!({
+            "label": "Foreign Only KB",
+            "rootPath": other_kb.display().to_string(),
+            "defaultAccess": "none",
+            "confirmedByOwner": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{other_created}");
+    let other_folder_id = other_created["folder"]["folderId"]
+        .as_str()
+        .expect("other folderId")
+        .to_string();
+    let (st, _, _) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::PUT,
+        &format!("/api/bots/bot-c/knowledge-folders/{other_folder_id}"),
+        Some(&json!({
+            "access": "read_only",
+            "allowedSubpaths": [],
+            "confirmedByOwner": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, scoped_list) = request_with_body(
+        harness.port(),
+        Some(&mobile_std),
+        Method::GET,
+        "/api/bots/knowledge-folders",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{scoped_list}");
+    assert!(
+        scoped_list["folders"]
+            .as_array()
+            .expect("folders")
+            .iter()
+            .all(|f| f["folderId"] != other_folder_id),
+        "unrelated folder leaked: {scoped_list}"
+    );
+    let (st, _, scoped_other) = request_with_body(
+        harness.port(),
+        Some(&mobile_std),
+        Method::GET,
+        &format!("/api/bots/knowledge-folders/{other_folder_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{scoped_other}");
+
     let db = harness.open_db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE bot_knowledge_folder_bindings SET allowed_subpaths_json = '{corrupt' WHERE folder_id = ?1 AND bot_id = 'bot-c'",
+            [&folder_id],
+        )?;
+        Ok(())
+    })
+    .expect("corrupt subpaths");
+    let (st, _, corrupt_deny) = request_with_body(
+        harness.port(),
+        Some(TOKEN),
+        Method::GET,
+        &format!("/api/bots/bot-c/knowledge-folders/{folder_id}/note?path=readme.md"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{corrupt_deny}");
+    assert_eq!(corrupt_deny["error"]["code"], "knowledge_folder_forbidden");
+
     let write_event_payloads: Vec<String> = db
         .with_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -2845,6 +3008,8 @@ async fn d27_bot_knowledge_folder_scopes_security_mobile_and_estop() {
         assert!(!payload.contains("line 1"), "{payload}");
         assert!(!payload.contains("line 2"), "{payload}");
         assert!(!payload.contains(&kb_str), "{payload}");
+        assert!(payload.contains("\"botId\":\"bot-b\""), "{payload}");
+        assert!(payload.contains("\"version\":\"kv_"), "{payload}");
     }
 
     harness.shutdown().await;

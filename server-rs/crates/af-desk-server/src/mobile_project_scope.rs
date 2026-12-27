@@ -1340,6 +1340,30 @@ pub const REALTIME_EVENT_POLICIES: &[RealtimeEventPolicyEntry] = &[
         RealtimeEventScopePolicy::BotOrRoomBound,
     ),
     event_policy(
+        "bot.knowledge_folder.binding_deleted",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.knowledge_folder.binding_updated",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.knowledge_folder.created",
+        RealtimeEventScopePolicy::OwnerOnly,
+    ),
+    event_policy(
+        "bot.knowledge_folder.deleted",
+        RealtimeEventScopePolicy::OwnerOnly,
+    ),
+    event_policy(
+        "bot.knowledge_folder.note_written",
+        RealtimeEventScopePolicy::BotOrRoomBound,
+    ),
+    event_policy(
+        "bot.knowledge_folder.updated",
+        RealtimeEventScopePolicy::OwnerOnly,
+    ),
+    event_policy(
         "bot.dashboard.revoked",
         RealtimeEventScopePolicy::BotOrRoomBound,
     ),
