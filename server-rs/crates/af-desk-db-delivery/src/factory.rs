@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use af_factory_core::{
-    EventRecord, InboxKind, ItemCostRecord, ItemEvent, ItemState, MergedCommit, MetricsExtras,
-    REVERT_WINDOW_SECONDS, RevertCommit, StageData, compute_metrics_with_extras,
+    EventRecord, InboxKind, IssueRef, ItemCostRecord, ItemEvent, ItemState, MergedCommit,
+    MetricsExtras, REVERT_WINDOW_SECONDS, RevertCommit, SpecApprovalRecord, SpecApprovalState,
+    SpecDecision, StageData, TrustKind, WorkType, compute_metrics_with_extras,
     next as next_factory_item_state, shas_match,
 };
 use af_protocol::factory::{
@@ -922,6 +923,125 @@ fn append_factory_item_event_on_conn(
     Ok(next_seq)
 }
 
+fn spec_version_matches(current_requested_at: Option<&str>, expected_ms: i64) -> bool {
+    current_requested_at
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|dt| dt.timestamp_millis() == expected_ms)
+}
+
+fn parse_legacy_issue_ref(work_key: &str, raw: &Value, created_at: &str) -> Option<IssueRef> {
+    if let Some(issue_obj) = raw.get("issue")
+        && let Ok(parsed) = serde_json::from_value::<IssueRef>(issue_obj.clone())
+        && parsed.number > 0
+        && !parsed.repo.trim().is_empty()
+    {
+        return Some(parsed);
+    }
+    let rest = work_key.strip_prefix("issue:")?;
+    let (repo, number) = if let Some((repo_part, num_part)) = rest.split_once('#') {
+        let repo_clean = repo_part.trim();
+        let num = num_part.trim().parse::<u64>().ok()?;
+        if repo_clean.is_empty() || num == 0 {
+            return None;
+        }
+        (repo_clean.to_string(), num)
+    } else {
+        let num = rest.trim().parse::<u64>().ok()?;
+        if num == 0 {
+            return None;
+        }
+        ("local".to_string(), num)
+    };
+    let title = raw
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(work_key)
+        .to_string();
+    let author = raw
+        .get("author")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("owner")
+        .to_string();
+    let created_ts = DateTime::parse_from_rfc3339(created_at.trim())
+        .map(|dt| dt.timestamp())
+        .unwrap_or(0);
+    Some(IssueRef {
+        repo,
+        number,
+        title,
+        author,
+        labels: Vec::new(),
+        created_at: created_ts,
+    })
+}
+
+fn build_item_state_from_legacy_spec(
+    item_id: &str,
+    work_key: &str,
+    raw: &Value,
+    created_at: &str,
+    requested_at: Option<String>,
+    feedback: Option<String>,
+    rounds: u32,
+) -> Option<ItemState> {
+    let issue = parse_legacy_issue_ref(work_key, raw, created_at)?;
+    let trust = raw
+        .get("trust")
+        .and_then(|v| serde_json::from_value::<TrustKind>(v.clone()).ok())?;
+    let request_id = raw
+        .get("requestId")
+        .or_else(|| raw.get("request_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(new_uuid);
+    let work_type = raw
+        .get("workType")
+        .or_else(|| raw.get("work_type"))
+        .and_then(|v| serde_json::from_value::<WorkType>(v.clone()).ok());
+    let provider = raw
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    Some(ItemState {
+        id: item_id.to_string(),
+        issue,
+        work_type,
+        trust: Some(trust),
+        last_request_id: Some(request_id.clone()),
+        protected_touched: false,
+        retry_count: 0,
+        fix_attempts: 0,
+        revise_feedback: None,
+        previous_prs: Vec::new(),
+        previous_runs: Vec::new(),
+        spec_approval: Some(SpecApprovalRecord {
+            state: SpecApprovalState::Pending,
+            requested_at,
+            decided_at: None,
+            by: None,
+            feedback,
+            rounds,
+            sent_at: None,
+        }),
+        provider,
+        post_merge: None,
+        data: StageData::Building {
+            request_id,
+            run: None,
+        },
+    })
+}
+
 pub(crate) fn apply_item_event_on_conn(
     tx: &Connection,
     project_id: &str,
@@ -929,6 +1049,26 @@ pub(crate) fn apply_item_event_on_conn(
     expected_rev: i64,
     event: &ItemEvent,
     at: &str,
+) -> Result<FactoryItemStateRow, DbError> {
+    apply_item_event_with_spec_fallback_on_conn(
+        tx,
+        project_id,
+        item_id,
+        expected_rev,
+        event,
+        at,
+        None,
+    )
+}
+
+fn apply_item_event_with_spec_fallback_on_conn(
+    tx: &Connection,
+    project_id: &str,
+    item_id: &str,
+    expected_rev: i64,
+    event: &ItemEvent,
+    at: &str,
+    fallback_requested_at: Option<&str>,
 ) -> Result<FactoryItemStateRow, DbError> {
     let existing: Option<(String, String, i64, String)> = tx
         .query_row(
@@ -955,13 +1095,26 @@ pub(crate) fn apply_item_event_on_conn(
     let mut raw: Value = serde_json::from_str(&raw_item)?;
     let previous_sample = raw.as_object_mut().and_then(|obj| obj.remove("spotCheck"));
     let current_state: ItemState = serde_json::from_value(raw)?;
-    let next_state =
+    let mut next_state =
         next_factory_item_state(&current_state, event.clone()).map_err(|rejected| {
             DbError::Conflict {
                 code: "invalid_factory_transition",
                 message: rejected.to_string(),
             }
         })?;
+    if matches!(event, ItemEvent::StartAccepted { .. })
+        && let Some(spec) = next_state.spec_approval.as_mut()
+        && spec.state == SpecApprovalState::Approved
+        && spec.sent_at.is_none()
+    {
+        spec.sent_at = Some(at.to_string());
+    }
+    if let Some(fallback_ts) = fallback_requested_at
+        && let Some(spec) = next_state.spec_approval.as_mut()
+        && spec.requested_at.is_none()
+    {
+        spec.requested_at = Some(fallback_ts.to_string());
+    }
     let next_stage = next_state.stage().as_str().to_string();
     let next_rev = current_rev.saturating_add(1);
     let mut projection = factory_item_projection(&next_state)?;
@@ -1932,6 +2085,335 @@ impl crate::DeliveryDb<'_> {
         })
     }
 
+    pub fn decide_factory_item_spec_for_active_project(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        expected_version_ms: Option<i64>,
+        event: &ItemEvent,
+        at: &str,
+    ) -> Result<Value, DbError> {
+        self.with_write_tx(|tx| {
+            let _ = ensure_active_project_on_conn(tx, project_id)?;
+            let existing: Option<(String, String, i64, String, String, String)> = tx
+                .query_row(
+                    "SELECT work_key, item, rev, created_at, updated_at, stage FROM factory_items \
+                     WHERE id = ?1 AND project_id = ?2 LIMIT 1",
+                    params![item_id, project_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((work_key, raw_item, current_rev, created_at, updated_at, stage)) = existing
+            else {
+                return Err(DbError::NotFound {
+                    code: "item_not_found",
+                    message: format!("Factory item {item_id} not found"),
+                });
+            };
+            let mut raw: Value = serde_json::from_str(&raw_item)?;
+            let previous_sample = raw.as_object_mut().and_then(|obj| obj.remove("spotCheck"));
+            let max_fix = project_max_fix_attempts_on_conn(tx, project_id)?;
+            if let Ok(current_state) = serde_json::from_value::<ItemState>(raw.clone()) {
+                if !current_state.is_spec_pending() {
+                    return Err(DbError::Conflict {
+                        code: "spec_not_pending",
+                        message: format!("Item {item_id} has no spec waiting for approval"),
+                    });
+                }
+                if let Some(expected_ms) = expected_version_ms {
+                    let version_ref = current_state
+                        .spec_approval
+                        .as_ref()
+                        .and_then(|s| s.requested_at.as_deref())
+                        .or(Some(updated_at.as_str()));
+                    if !spec_version_matches(version_ref, expected_ms) {
+                        return Err(DbError::Conflict {
+                            code: "spec_changed",
+                            message: "The spec changed since it was shown: read the revised spec, then decide again".to_string(),
+                        });
+                    }
+                }
+                let fallback_requested_at = current_state
+                    .spec_approval
+                    .as_ref()
+                    .and_then(|s| s.requested_at.is_none().then_some(updated_at.as_str()));
+                let updated = apply_item_event_with_spec_fallback_on_conn(
+                    tx,
+                    project_id,
+                    item_id,
+                    current_rev,
+                    event,
+                    at,
+                    fallback_requested_at,
+                )?;
+                return updated.to_api_json_with_max_fix_attempts(max_fix);
+            }
+            let existing_spec = raw.get("specApproval");
+            let spec_state = existing_spec
+                .and_then(|s| s.get("state"))
+                .and_then(Value::as_str);
+            if stage != "building" || spec_state != Some("pending") {
+                return Err(DbError::Conflict {
+                    code: "spec_not_pending",
+                    message: format!("Item {item_id} has no spec waiting for approval"),
+                });
+            }
+            let requested_at = existing_spec
+                .and_then(|s| s.get("requestedAt"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            if let Some(expected_ms) = expected_version_ms {
+                let version_ref = requested_at.as_deref().or(Some(updated_at.as_str()));
+                if !spec_version_matches(version_ref, expected_ms) {
+                    return Err(DbError::Conflict {
+                        code: "spec_changed",
+                        message: "The spec changed since it was shown: read the revised spec, then decide again".to_string(),
+                    });
+                }
+            }
+            let ItemEvent::SpecDecided {
+                decision,
+                by,
+                feedback,
+                decided_at,
+            } = event
+            else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_request",
+                    message: "expected spec_decided event".to_string(),
+                });
+            };
+            let legacy_run = [raw.get("run"), raw.get("runId"), raw.pointer("/data/run")]
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let prev_rounds = existing_spec
+                .and_then(|s| s.get("rounds"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let prev_feedback = existing_spec
+                .and_then(|s| s.get("feedback"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(af_redact::redact_sensitive_text_untruncated);
+            let effective_requested_at = requested_at.or_else(|| Some(updated_at.clone()));
+            let next_rev = current_rev.saturating_add(1);
+            let legacy_state = if legacy_run.is_none() {
+                build_item_state_from_legacy_spec(
+                    item_id,
+                    &work_key,
+                    &raw,
+                    &created_at,
+                    effective_requested_at.clone(),
+                    prev_feedback.clone(),
+                    prev_rounds,
+                )
+            } else {
+                None
+            };
+            if let Some(legacy_state) = legacy_state {
+                let next_state = next_factory_item_state(&legacy_state, event.clone()).map_err(
+                    |rejected| DbError::Conflict {
+                        code: "spec_not_pending",
+                        message: rejected.to_string(),
+                    },
+                )?;
+                let mut projection = factory_item_projection(&next_state)?;
+                if let Some(sample) = previous_sample {
+                    projection["spotCheck"] = sample;
+                }
+                let encoded = serde_json::to_string(&projection)?;
+                let changed = tx.execute(
+                    "UPDATE factory_items SET stage = ?3, item = ?4, rev = ?5, updated_at = ?6 \
+                     WHERE id = ?1 AND project_id = ?2 AND rev = ?7",
+                    params![
+                        item_id,
+                        project_id,
+                        next_state.stage().as_str(),
+                        encoded,
+                        next_rev,
+                        at,
+                        current_rev
+                    ],
+                )?;
+                if changed != 1 {
+                    return Err(DbError::Conflict {
+                        code: "factory_item_rev_mismatch",
+                        message: format!("Factory item {item_id} changed concurrently"),
+                    });
+                }
+                if let Some(prior_fb) = prev_feedback.clone() {
+                    let has_spec_decided: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM factory_item_events \
+                         WHERE project_id = ?1 AND item_id = ?2 AND json_extract(event, '$.type') = 'spec_decided'",
+                        params![project_id, item_id],
+                        |r| r.get(0),
+                    )?;
+                    if has_spec_decided == 0 {
+                        let prior_event = ItemEvent::SpecDecided {
+                            decision: SpecDecision::ChangesRequested,
+                            by: "user".to_string(),
+                            feedback: Some(prior_fb),
+                            decided_at: updated_at.clone(),
+                        };
+                        append_factory_item_event_on_conn(
+                            tx,
+                            project_id,
+                            item_id,
+                            &prior_event,
+                            &updated_at,
+                        )?;
+                    }
+                }
+                append_factory_item_event_on_conn(tx, project_id, item_id, event, at)?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.item.updated",
+                    &json!({
+                        "projectId": project_id,
+                        "itemId": item_id,
+                        "stage": next_state.stage().as_str(),
+                        "rev": next_rev,
+                    }),
+                )?;
+                let row = FactoryItemStateRow {
+                    id: item_id.to_string(),
+                    project_id: project_id.to_string(),
+                    rev: next_rev,
+                    work_key,
+                    state: next_state,
+                    created_at,
+                    updated_at: at.to_string(),
+                };
+                return row.to_api_json_with_max_fix_attempts(max_fix);
+            }
+            let (next_spec_state, next_rounds) = match decision {
+                SpecDecision::Approve => ("approved", prev_rounds),
+                SpecDecision::ChangesRequested => {
+                    ("changes_requested", prev_rounds.saturating_add(1))
+                }
+            };
+            let next_feedback = feedback
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(af_redact::redact_sensitive_text_untruncated)
+                .or(prev_feedback.clone());
+            if let Some(sample) = previous_sample {
+                raw["spotCheck"] = sample;
+            }
+            raw["specApproval"] = json!({
+                "state": next_spec_state,
+                "requestedAt": effective_requested_at,
+                "decidedAt": decided_at,
+                "by": by,
+                "feedback": next_feedback,
+                "rounds": next_rounds,
+                "sentAt": Value::Null
+            });
+            let encoded = serde_json::to_string(&raw)?;
+            let changed = tx.execute(
+                "UPDATE factory_items SET stage = ?3, item = ?4, rev = ?5, updated_at = ?6 \
+                 WHERE id = ?1 AND project_id = ?2 AND rev = ?7",
+                params![item_id, project_id, stage, encoded, next_rev, at, current_rev],
+            )?;
+            if changed != 1 {
+                return Err(DbError::Conflict {
+                    code: "factory_item_rev_mismatch",
+                    message: format!("Factory item {item_id} changed concurrently"),
+                });
+            }
+            if let Some(prior_fb) = prev_feedback {
+                let has_spec_decided: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM factory_item_events \
+                     WHERE project_id = ?1 AND item_id = ?2 AND json_extract(event, '$.type') = 'spec_decided'",
+                    params![project_id, item_id],
+                    |r| r.get(0),
+                )?;
+                if has_spec_decided == 0 {
+                    let prior_event = ItemEvent::SpecDecided {
+                        decision: SpecDecision::ChangesRequested,
+                        by: "user".to_string(),
+                        feedback: Some(prior_fb),
+                        decided_at: updated_at.clone(),
+                    };
+                    append_factory_item_event_on_conn(
+                        tx,
+                        project_id,
+                        item_id,
+                        &prior_event,
+                        &updated_at,
+                    )?;
+                }
+            }
+            append_factory_item_event_on_conn(tx, project_id, item_id, event, at)?;
+            append_event_on_conn(
+                tx,
+                None,
+                "factory.item.updated",
+                &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
+            )?;
+            prepare_item_for_api_with_meta(&mut raw, &stage, max_fix);
+            Ok(json!({
+                "id": item_id,
+                "projectId": project_id,
+                "stage": stage,
+                "workKey": work_key,
+                "rev": next_rev,
+                "item": raw,
+                "createdAt": created_at,
+                "updatedAt": at
+            }))
+        })
+    }
+
+    pub fn list_factory_item_spec_feedback(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let pid = project_id.to_string();
+        let iid = item_id.to_string();
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT event FROM factory_item_events \
+                 WHERE project_id = ?1 AND item_id = ?2 ORDER BY seq ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![pid, iid], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::new();
+            for raw in rows {
+                if let Ok(ItemEvent::SpecDecided {
+                    feedback: Some(fb), ..
+                }) = serde_json::from_str::<ItemEvent>(&raw)
+                {
+                    let redacted = af_redact::redact_sensitive_text_untruncated(fb.trim());
+                    let trimmed = redacted.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
     pub fn apply_item_event(
         &self,
         project_id: &str,
@@ -2101,6 +2583,24 @@ impl crate::DeliveryDb<'_> {
                 )?;
                 Ok(true)
             })
+        })
+    }
+
+    pub fn get_open_factory_inbox_body(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        let id = factory_inbox_row_id(project_id, item_id);
+        self.with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT body FROM inbox_items WHERE id = ?1 AND status = 'open' LIMIT 1",
+                    [&id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
         })
     }
 
