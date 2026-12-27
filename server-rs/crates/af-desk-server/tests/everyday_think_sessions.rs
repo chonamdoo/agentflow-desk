@@ -117,6 +117,7 @@ async fn post_sessions_persists_and_round_trips_think_mode_and_lens_and_rejects_
         instance_id: "think-inst".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

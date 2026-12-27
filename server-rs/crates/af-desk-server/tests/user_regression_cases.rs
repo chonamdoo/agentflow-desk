@@ -139,6 +139,7 @@ async fn spawn_in_process_server(root: &Path, fake_cli: Option<PathBuf>) -> Runn
         host_mode: HostMode::Normal,
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         resume_cmd: None,
     };
     let srv = spawn_server_with_isolated_discovery(cfg, home_dir, discovery_bin, true)

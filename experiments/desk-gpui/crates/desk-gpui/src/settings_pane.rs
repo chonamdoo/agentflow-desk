@@ -7264,6 +7264,7 @@ pub fn measure_settings_pane_layout_in_window(
                 CapabilityId::AfParallelReview.id().to_string(),
                 CapabilityState::Available,
             )]),
+            ..Default::default()
         });
         let mut review_models = HashMap::new();
         review_models.insert(
@@ -7803,6 +7804,7 @@ pub fn measure_settings_pane_layout_in_window(
                 },
             ),
         ]),
+        ..Default::default()
     };
     let enabled_caps = Capabilities {
         schema: desk_protocol::CAPABILITIES_SCHEMA,
@@ -7816,6 +7818,7 @@ pub fn measure_settings_pane_layout_in_window(
                 CapabilityState::Available,
             ),
         ]),
+        ..Default::default()
     };
     gated_pane.update(cx, |p, cx| {
         p.set_capabilities(None, cx);
@@ -8353,6 +8356,7 @@ mod tests {
                     },
                 ),
             ]),
+            ..Default::default()
         };
         assert_eq!(
             pane_capability_unavailable_text(
@@ -8373,6 +8377,7 @@ mod tests {
                 CapabilityId::VoiceSpeech.id().to_string(),
                 CapabilityState::Available,
             )]),
+            ..Default::default()
         };
         assert!(!should_refresh_voice_inventory(Some(&future_schema_caps)));
 
@@ -8392,6 +8397,7 @@ mod tests {
                     CapabilityState::Available,
                 ),
             ]),
+            ..Default::default()
         };
         assert_eq!(
             resolve_pane_capability_state(
@@ -8458,6 +8464,7 @@ mod tests {
                     },
                 ),
             ]),
+            ..Default::default()
         };
         assert_eq!(
             SettingsPane::resolve_next_utility_model_choice(
@@ -8481,6 +8488,7 @@ mod tests {
                     CapabilityState::Available,
                 ),
             ]),
+            ..Default::default()
         };
         assert_eq!(
             SettingsPane::resolve_next_utility_model_choice(

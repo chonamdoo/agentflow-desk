@@ -32,6 +32,7 @@ async fn real_http_router_returns_503_by_default_without_writing() {
         instance_id: "pa-1082-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: crate::config::HostMode::Normal,
         resume_cmd: None,
     };

@@ -227,6 +227,7 @@ async fn server_json_only_removed_when_pid_matches_and_never_written_in_strangle
         instance_id: "gap-srv-json".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -262,6 +263,7 @@ async fn server_json_only_removed_when_pid_matches_and_never_written_in_strangle
         instance_id: "gap-strangler".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -371,6 +373,7 @@ async fn gap_closure_bots_channels_usage_workbench_studios_qa_and_factory() {
         instance_id: "gap-inst".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -1896,6 +1899,7 @@ async fn factory_digest_lists_newest_first_and_says_how_many_it_left_out() {
         instance_id: "digest-inst".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

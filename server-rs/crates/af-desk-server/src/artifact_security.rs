@@ -367,7 +367,7 @@ pub fn open_pinned_dir(path: &std::path::Path) -> std::io::Result<PinnedDir> {
 pub fn open_pinned_dir(path: &std::path::Path) -> std::io::Result<PinnedDir> {
     let canon = std::fs::canonicalize(path)?;
     let meta = std::fs::symlink_metadata(&canon)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "path is symlink or non-directory",
@@ -378,6 +378,87 @@ pub fn open_pinned_dir(path: &std::path::Path) -> std::io::Result<PinnedDir> {
         dev: 0,
         ino: 0,
     })
+}
+
+#[cfg(unix)]
+pub fn open_pinned_dir_exact(path: &std::path::Path) -> std::io::Result<PinnedDir> {
+    use rustix::fs::{Mode, OFlags, fstat, open};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(errno_to_io)?;
+    let st = fstat(&fd).map_err(errno_to_io)?;
+    let cstat = stat_to_child_stat(st);
+    if cstat.is_symlink || !cstat.is_dir {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened handle is not a directory",
+        ));
+    }
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is symlink or non-directory",
+        ));
+    }
+    let (dev, ino) = file_dev_ino(&lmeta);
+    if (cstat.dev, cstat.ino) != (dev, ino) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory changed while opening",
+        ));
+    }
+    Ok(PinnedDir {
+        fd,
+        path: path.to_path_buf(),
+        dev: cstat.dev,
+        ino: cstat.ino,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn open_pinned_dir_exact(_path: &std::path::Path) -> std::io::Result<PinnedDir> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "exact no-follow directory pinning is unavailable on this platform",
+    ))
+}
+
+#[cfg(unix)]
+pub fn clone_dir_nofollow(dir: &PinnedDir) -> std::io::Result<PinnedDir> {
+    use rustix::fs::{Mode, OFlags, fstat, openat};
+    let fd = openat(
+        &dir.fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(errno_to_io)?;
+    let st = fstat(&fd).map_err(errno_to_io)?;
+    let cstat = stat_to_child_stat(st);
+    if cstat.is_symlink || !cstat.is_dir || (cstat.dev, cstat.ino) != (dir.dev, dir.ino) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pinned directory handle changed",
+        ));
+    }
+    Ok(PinnedDir {
+        fd,
+        path: dir.path.clone(),
+        dev: cstat.dev,
+        ino: cstat.ino,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn clone_dir_nofollow(_dir: &PinnedDir) -> std::io::Result<PinnedDir> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "pinned directory cloning requires unix openat",
+    ))
 }
 
 #[cfg(unix)]
@@ -620,6 +701,68 @@ pub fn rename_child_noreplace(
         Err(rustix::io::Errno::EXIST) => Ok(RenameNoReplaceOutcome::AlreadyExists),
         Err(err) => Err(errno_to_io(err)),
     }
+}
+
+#[cfg(unix)]
+pub fn rename_child_replace_nofollow(
+    parent: &PinnedDir,
+    from: &str,
+    to: &str,
+    expected_from_dev: u64,
+    expected_from_ino: u64,
+) -> std::io::Result<()> {
+    use rustix::fs::renameat;
+    if !is_single_safe_component(from) || !is_single_safe_component(to) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid rename segment",
+        ));
+    }
+    let src_st = stat_child_nofollow(parent, from)?;
+    if src_st.is_symlink
+        || !src_st.is_file
+        || src_st.nlink != 1
+        || src_st.dev != expected_from_dev
+        || src_st.ino != expected_from_ino
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "temporary source file changed before rename",
+        ));
+    }
+    match stat_child_nofollow(parent, to) {
+        Ok(st) => {
+            if st.is_symlink || !st.is_file || st.nlink > 1 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "destination must be a regular single-link file",
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    renameat(&parent.fd, from, &parent.fd, to).map_err(errno_to_io)
+}
+
+#[cfg(not(unix))]
+pub fn rename_child_replace_nofollow(
+    _parent: &PinnedDir,
+    from: &str,
+    to: &str,
+    _expected_from_dev: u64,
+    _expected_from_ino: u64,
+) -> std::io::Result<()> {
+    if !is_single_safe_component(from) || !is_single_safe_component(to) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid rename segment",
+        ));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic knowledge folder write requires unix openat/renameat",
+    ))
 }
 
 #[cfg(not(unix))]

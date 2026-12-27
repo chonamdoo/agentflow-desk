@@ -140,6 +140,7 @@ impl Fixture {
             version: "0.0.0-test".to_string(),
             host_mode,
             headless_host: true,
+            enable_ssh_attach: false,
             instance_id: "hot-journal-test".to_string(),
             legacy_upstream: None,
             shadow_log: None,

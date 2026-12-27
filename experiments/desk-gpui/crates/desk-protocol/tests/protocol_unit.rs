@@ -1382,6 +1382,7 @@ mod wave2_2368_protocol {
         let mut caps = Capabilities {
             schema: 1,
             items: std::collections::BTreeMap::new(),
+            ..Default::default()
         };
         assert!(!is_capability_available(
             None,

@@ -57,6 +57,7 @@ fn make_config(
         version: "0.9.1-desired".to_string(),
         host_mode,
         headless_host,
+        enable_ssh_attach: false,
         instance_id: instance_id.to_string(),
         legacy_upstream: None,
         shadow_log: None,

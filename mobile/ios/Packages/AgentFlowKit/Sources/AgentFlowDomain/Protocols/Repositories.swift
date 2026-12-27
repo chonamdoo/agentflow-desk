@@ -805,6 +805,7 @@ public protocol ProjectRepository: Sendable {
         input: ConfirmHomeProjectRequestInput
     ) async throws -> HomeProjectRequestResult
     func fetchSessionDetail(sessionId: String) async throws -> ProjectSessionDetail
+    func compactSession(sessionId: String, focus: String?) async throws
     func sendSessionMessage(sessionId: String, text: String, model: ComposerModel?) async throws -> String
     func sendSessionMessage(
         sessionId: String,
@@ -851,6 +852,10 @@ public protocol ProjectRepository: Sendable {
 }
 
 public extension ProjectRepository {
+    func compactSession(sessionId: String, focus: String?) async throws {
+        throw DomainError.invalidInput("문맥 압축을 실행할 수 있는 연결이 없습니다.")
+    }
+
     func fetchProjectsWithCapabilities() async throws -> (projects: [ProjectSummary], capabilities: PhaseBServerCapabilities) {
         (projects: try await fetchProjects(), capabilities: .unavailable)
     }

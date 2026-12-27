@@ -20,7 +20,6 @@ pub const BOT_TURN_LOGIN_PREFIX: &str = "bot_turn_login:";
 pub const SKILL_SCRIPT_ACTION_PREFIX: &str = "skill_script:";
 pub type ProtectedLoginDirs = fn(&Path, Option<&str>) -> Vec<String>;
 pub const MAINTENANCE_BATCH_ROWS: usize = 50;
-pub const BUDGET_ALERT_SQL: &str = "inbox_items.id LIKE 'budget:%'";
 pub const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy, default_accounts_json FROM projects";
 
 pub struct QaArtifactInput<'a> {
@@ -662,9 +661,12 @@ pub fn row_or_session_in_allowed_projects(table: &str, param: usize) -> String {
 
 pub fn inbox_in_allowed_projects(param: usize) -> String {
     format!(
-        "{} AND (?{param} IS NULL OR NOT ({BUDGET_ALERT_SQL}) \
-         OR COALESCE(TRIM(inbox_items.project_id), '') != '')",
-        row_or_session_in_allowed_projects("inbox_items", param)
+        "(?{param} IS NULL OR (COALESCE(TRIM(inbox_items.project_id), '') != '' \
+         AND {} AND (inbox_items.session_id IS NULL \
+         OR COALESCE((SELECT TRIM(project_id) FROM sessions WHERE sessions.id = inbox_items.session_id), '') = '' \
+         OR {})))",
+        in_allowed_projects("inbox_items.project_id", param),
+        session_in_allowed_projects("inbox_items.session_id", param)
     )
 }
 

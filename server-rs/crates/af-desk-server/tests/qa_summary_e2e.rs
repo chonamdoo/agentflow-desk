@@ -70,6 +70,7 @@ async fn spawn_test_server(host_mode: HostMode) -> (RunningServer, PathBuf, Stri
         instance_id: "qa167-inst".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode,
         resume_cmd: None,
     };

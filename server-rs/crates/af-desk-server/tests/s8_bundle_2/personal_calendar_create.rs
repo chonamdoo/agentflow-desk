@@ -87,6 +87,7 @@ impl TestHarness {
             instance_id: "pa14-inst".to_string(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };

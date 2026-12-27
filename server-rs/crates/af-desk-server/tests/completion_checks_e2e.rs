@@ -196,6 +196,7 @@ fn test_config(data_dir: PathBuf, lock_dir: PathBuf, label: &str) -> Config {
         instance_id: format!("cc-test-{label}"),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     }

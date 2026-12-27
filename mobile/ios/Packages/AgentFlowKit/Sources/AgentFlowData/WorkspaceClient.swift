@@ -634,7 +634,11 @@ extension WorkspaceClient {
         }
     }
 
-    package func composerNames(for destination: ComposerDestination, skills: Bool) async throws -> [String] {
+    package func composerEntries(
+        for destination: ComposerDestination,
+        slash: Bool,
+        provider: String? = nil
+    ) async throws -> [ComposerDirectoryEntry] {
         let path: String
         switch destination {
         case .home: path = "/api"
@@ -643,10 +647,10 @@ extension WorkspaceClient {
         case .bot(let id): path = "/api/bots/\(try segment(id))"
         }
         return try await execute { context in
-            func load<T: Decodable & Sendable>(_ suffix: String) async throws -> T {
-                try await api.get(baseURL: context.profile.baseURL, path: path + suffix, bearerToken: context.token)
+            func load<T: Decodable & Sendable>(_ suffix: String, query: [URLQueryItem] = []) async throws -> T {
+                try await api.get(baseURL: context.profile.baseURL, path: path + suffix, queryItems: query, bearerToken: context.token)
             }
-            if !skills {
+            if !slash {
                 guard destination.hasFiles else { return [] }
                 struct Entry: Decodable {
                     let path: String
@@ -654,7 +658,7 @@ extension WorkspaceClient {
                 }
                 struct Folder: Decodable { let entries: [Entry] }
                 let folder: Folder = try await load("/files")
-                return folder.entries.filter { $0.kind == "file" }.map(\.path)
+                return folder.entries.filter { $0.kind == "file" }.map { ComposerDirectoryEntry(name: $0.path, kind: .file) }
             }
             if case .bot(let id) = destination {
                 struct Pin: Decodable {
@@ -668,16 +672,16 @@ extension WorkspaceClient {
                 let pinned: Pinned = try await load("/skills")
                 guard pinned.botId == id else { throw Self.mismatch }
                 return pinned.skills.map { pin in
-                    guard let name = pin.name, !name.isEmpty else { return pin.skillId }
-                    return name
+                    let name = pin.name.flatMap { $0.isEmpty ? nil : $0 } ?? pin.skillId
+                    return ComposerDirectoryEntry(name: name, kind: .skill)
                 }
             }
-            struct Command: Decodable {
-                let name: String
-                let kind: String
-            }
-            let commands: [Command] = try await load("/commands")
-            return commands.filter { $0.kind == "skill" }.map(\.name)
+            let requested = provider.flatMap { $0.isEmpty ? nil : $0 }
+            let commands: [SlashDirectoryWireEntry] = try await load(
+                "/commands",
+                query: requested.map { [URLQueryItem(name: "provider", value: $0)] } ?? []
+            )
+            return SlashDirectoryCompat.entries(from: commands, provider: requested)
         }
     }
 }

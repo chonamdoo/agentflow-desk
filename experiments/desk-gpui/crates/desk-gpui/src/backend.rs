@@ -367,8 +367,10 @@ pub enum BackendMsg {
     },
     OrchestratorStartedFresh(Result<Option<String>, String>),
     SlashCommandsLoaded {
+        connection: u64,
+        request_seq: u64,
         scope_key: String,
-        commands: Vec<SlashCommand>,
+        result: Result<Vec<SlashCommand>, String>,
     },
     SideChatStarted {
         parent_session_id: String,
@@ -1610,6 +1612,10 @@ impl BackendMsg {
                 ..
             }
             | Self::SessionCompacted {
+                connection: generation,
+                ..
+            }
+            | Self::SlashCommandsLoaded {
                 connection: generation,
                 ..
             }
@@ -4236,62 +4242,104 @@ impl BackendController {
         });
     }
 
-    pub fn load_session_slash_commands(&self, scope_key: String, session_id: String) {
+    pub fn load_session_slash_commands(
+        &self,
+        connection: u64,
+        request_seq: u64,
+        scope_key: String,
+        session_id: String,
+        provider: Option<String>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SlashCommandsLoaded {
+                connection,
+                request_seq,
+                scope_key,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            if let Ok(commands) = client.list_session_slash_commands(&session_id).await {
-                let _ = tx
-                    .send(BackendMsg::SlashCommandsLoaded {
-                        scope_key,
-                        commands,
-                    })
-                    .await;
-            }
+            let result = client
+                .list_session_slash_commands(&session_id, provider.as_deref())
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::SlashCommandsLoaded {
+                    connection,
+                    request_seq,
+                    scope_key,
+                    result,
+                })
+                .await;
         });
     }
 
     pub fn load_project_slash_commands(
         &self,
+        connection: u64,
+        request_seq: u64,
         scope_key: String,
         project_id: String,
-        provider: String,
+        provider: Option<String>,
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SlashCommandsLoaded {
+                connection,
+                request_seq,
+                scope_key,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            if let Ok(commands) = client
-                .list_project_slash_commands(&project_id, &provider)
+            let result = client
+                .list_project_slash_commands(&project_id, provider.as_deref())
                 .await
-            {
-                let _ = tx
-                    .send(BackendMsg::SlashCommandsLoaded {
-                        scope_key,
-                        commands,
-                    })
-                    .await;
-            }
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::SlashCommandsLoaded {
+                    connection,
+                    request_seq,
+                    scope_key,
+                    result,
+                })
+                .await;
         });
     }
 
-    pub fn load_global_slash_commands(&self, scope_key: String, provider: Option<String>) {
+    pub fn load_global_slash_commands(
+        &self,
+        connection: u64,
+        request_seq: u64,
+        scope_key: String,
+        provider: Option<String>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SlashCommandsLoaded {
+                connection,
+                request_seq,
+                scope_key,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            if let Ok(commands) = client.list_global_slash_commands(provider.as_deref()).await {
-                let _ = tx
-                    .send(BackendMsg::SlashCommandsLoaded {
-                        scope_key,
-                        commands,
-                    })
-                    .await;
-            }
+            let result = client
+                .list_global_slash_commands(provider.as_deref())
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::SlashCommandsLoaded {
+                    connection,
+                    request_seq,
+                    scope_key,
+                    result,
+                })
+                .await;
         });
     }
 
@@ -15806,6 +15854,7 @@ mod tests {
         let with_parallel_review = |state: CapabilityState| Capabilities {
             schema: CAPABILITIES_SCHEMA,
             items: BTreeMap::from([(CapabilityId::AfParallelReview.id().to_string(), state)]),
+            ..Default::default()
         };
         let disabled = with_parallel_review(CapabilityState::Unavailable {
             reason: CapabilityUnavailableReason::Disabled,
@@ -16219,6 +16268,7 @@ mod tests {
                             desk_protocol::CapabilityId::AfStageModels.id().to_string(),
                             desk_protocol::CapabilityState::Available,
                         )]),
+                        ..Default::default()
                     }));
                     modal.reset_for_project(connection, project.into(), project.into());
                     modal.clone_builtin_template("core-stage1");

@@ -4847,6 +4847,7 @@ fn all_available_caps() -> desk_protocol::Capabilities {
                 )
             })
             .collect(),
+        ..Default::default()
     }
 }
 

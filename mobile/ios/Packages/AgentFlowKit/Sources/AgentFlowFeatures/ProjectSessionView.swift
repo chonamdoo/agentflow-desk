@@ -2125,6 +2125,14 @@ public struct ProjectSessionView: View {
                         onDismiss: { store.send(.dismissFollowupSuggestion) }
                     )
                 }
+                if state.compactedSessionId == state.sessionId, !isTurnInFlight {
+                    Text("문맥 압축을 요청했습니다. 다음 턴부터 압축된 문맥을 사용합니다.")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .accessibilityIdentifier("project-composer-compacted-notice")
+                }
                 if disconnected {
                     Text("글은 남겨 두고, 이어지면 보낼 수 있어요")
                         .font(AgentFlowFont.xxs)

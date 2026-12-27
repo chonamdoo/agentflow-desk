@@ -2223,7 +2223,7 @@ async fn slash_commands_side_chat_and_compact_endpoints_roundtrip_g54() {
     let addr = listener.local_addr().expect("addr");
     let server = tokio::spawn(async move {
         let mut requests = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..7 {
             let (mut socket, _) = listener.accept().await.expect("accept");
             let mut buf = [0u8; 4096];
             let n = socket.read(&mut buf).await.expect("read");
@@ -2316,17 +2316,29 @@ async fn slash_commands_side_chat_and_compact_endpoints_roundtrip_g54() {
     assert_eq!(global_cmds[0].kind, SlashCommandKind::Skill);
 
     let proj_cmds = client
-        .list_project_slash_commands("p-1", "codex")
+        .list_project_slash_commands("p-1", Some("codex"))
         .await
         .expect("project commands");
     assert_eq!(proj_cmds[0].name, "deploy-check");
     assert_eq!(proj_cmds[0].kind, SlashCommandKind::Command);
 
     let sess_cmds = client
-        .list_session_slash_commands("s-1")
+        .list_session_slash_commands("s-1", None)
         .await
         .expect("session commands");
     assert_eq!(sess_cmds[0].name, "triage");
+
+    let sess_override = client
+        .list_session_slash_commands("s-1", Some("codex"))
+        .await
+        .expect("session commands with provider override");
+    assert_eq!(sess_override[0].name, "triage");
+
+    let proj_encoded = client
+        .list_project_slash_commands("p-1", Some("custom provider/v1"))
+        .await
+        .expect("project commands encoded");
+    assert_eq!(proj_encoded[0].name, "deploy-check");
 
     let side = client
         .start_side_chat(
@@ -2345,9 +2357,11 @@ async fn slash_commands_side_chat_and_compact_endpoints_roundtrip_g54() {
     let seen = server.await.expect("server join");
     assert!(seen[0].starts_with("GET /api/commands?provider=claude"));
     assert!(seen[1].starts_with("GET /api/projects/p-1/commands?provider=codex"));
-    assert!(seen[2].starts_with("GET /api/sessions/s-1/commands"));
-    assert!(seen[3].starts_with("POST /api/sessions/s-1/side-chat"));
-    assert!(seen[4].starts_with("POST /api/sessions/s-1/compact"));
+    assert!(seen[2].starts_with("GET /api/sessions/s-1/commands "));
+    assert!(seen[3].starts_with("GET /api/sessions/s-1/commands?provider=codex"));
+    assert!(seen[4].starts_with("GET /api/projects/p-1/commands?provider=custom+provider%2Fv1"));
+    assert!(seen[5].starts_with("POST /api/sessions/s-1/side-chat"));
+    assert!(seen[6].starts_with("POST /api/sessions/s-1/compact"));
 }
 
 #[tokio::test]

@@ -397,6 +397,7 @@ public final class PersonalDeviceStore {
             }
             deviceId = payload.deviceId
         } catch {
+            if error is CancellationError || Task.isCancelled { return }
             guard gate.isCurrent(token), overviewSeq == mySeq else { return }
             handleNetworkError(error)
         }
@@ -1189,9 +1190,15 @@ public final class PersonalDeviceStore {
     }
 
     private func handleNetworkError(_ error: Error) {
+        if error is CancellationError || Task.isCancelled { return }
         if let domain = error as? DomainError {
-            if case .unauthorized = domain {
+            switch domain {
+            case .unauthorized:
                 invalidateAndDiscard(reason: .permissionRevoked, clearLoadedState: true)
+            case .serverRefused(let code, _) where OptionalRead.isAuthFailure(code: code):
+                invalidateAndDiscard(reason: .permissionRevoked, clearLoadedState: true)
+            default:
+                break
             }
             errorBanner = domain.userFacingMessageKo
             return

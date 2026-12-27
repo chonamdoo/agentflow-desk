@@ -391,6 +391,7 @@ async fn http_routes_sse_stream_and_mcp_tools_work_end_to_end() {
         instance_id: "cu-e2e".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -889,6 +890,7 @@ async fn direct_api_pre_dispatch_release_overrun_lock_and_server_boot_reconcile(
         host_mode: HostMode::Normal,
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: "inst-direct-api-boot".to_string(),
         legacy_upstream: None,
         shadow_log: None,

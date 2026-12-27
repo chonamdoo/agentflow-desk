@@ -1,5 +1,6 @@
 mod archived_turns;
 mod conflicts;
+mod pr_feedback_fix;
 
 use af_desk_db::write_sessions::conflicts::CheckedStart;
 use std::path::{Path, PathBuf};
@@ -622,6 +623,7 @@ async fn dispatch_granted_role_turn(
     body: Value,
     origin: TurnOrigin,
 ) -> Result<Value, SessionTurnDispatchError> {
+    af_desk_db::write_sessions::reject_reserved_client_message_id(&body)?;
     let recall_scope = crate::routes_batch3::recall_scope_for_request(ctx)
         .map_err(SessionTurnDispatchError::Recall)?;
     let mut val = dispatch_session_turn_action_inner(
@@ -4255,6 +4257,11 @@ pub async fn handle(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                if let Err(err) =
+                    af_desk_db::write_sessions::reject_reserved_client_message_id(&body)
+                {
+                    return Some(db_error_response(err, &b1));
+                }
                 if matches!(action, "messages" | "steer") {
                     if let Err(resp) = accept_session_material(ctx, &mut body, &sid).await {
                         return Some(*resp);
@@ -4625,6 +4632,11 @@ pub async fn handle(
     }
 
     if let Some(rest) = path.strip_prefix("/inbox/") {
+        if let Some(raw_iid) = rest.strip_suffix("/pr-feedback/fix")
+            && *method == Method::POST
+        {
+            return pr_feedback_fix::handle(raw_iid, ctx).await;
+        }
         let scope = crate::routes_batch3::request_read_scope(ctx);
         if (rest == "dismiss" || rest == "restore") && *method == Method::POST {
             let body = match ctx.parse_json() {
@@ -4660,7 +4672,7 @@ pub async fn handle(
                 }
             }
             let res = run_db(ctx.db, move |db| {
-                let allowed = scope.allowed_in(db)?;
+                let allowed = scope.owned_in(db)?;
                 if dismiss {
                     db.dismiss_open_inbox_items(&ids, allowed.as_deref())
                 } else {
@@ -4730,7 +4742,7 @@ pub async fn handle(
                     &ids,
                     status,
                     Some(&body),
-                    scope.allowed_in(db)?.as_deref(),
+                    scope.owned_in(db)?.as_deref(),
                 )?;
                 if count == 0 {
                     return Err(af_desk_db::DbError::NotFound {
@@ -4751,7 +4763,7 @@ pub async fn handle(
         {
             let id = try_decode_uri_component(raw_iid);
             let res = run_db(ctx.db, move |db| {
-                db.retry_inbox_item(&id, scope.allowed_in(db)?.as_deref())
+                db.retry_inbox_item(&id, scope.owned_in(db)?.as_deref())
             })
             .await;
             return Some(match res {
@@ -5796,6 +5808,9 @@ async fn handle_queue(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&body) {
+            return Some(db_error_response(err, &b1));
+        }
         let sender = body
             .get("sender")
             .and_then(Value::as_str)
@@ -5807,6 +5822,10 @@ async fn handle_queue(
         let mut raw_input = queued_input(body);
         if let (Some(cmid), Some(obj)) = (top_client_message_id, raw_input.as_object_mut()) {
             obj.entry("clientMessageId".to_string()).or_insert(cmid);
+        }
+        if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&raw_input)
+        {
+            return Some(db_error_response(err, &b1));
         }
         let sender_device = match super::queued_turns::verified_sender_device_for_ctx(ctx) {
             Ok(device) => device,
@@ -6110,6 +6129,9 @@ async fn handle_queue(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&body) {
+                return Some(db_error_response(err, &b1));
+            }
             let mut raw_input = queued_input(body);
             if let Err(resp) = accept_session_material(ctx, &mut raw_input, &sid).await {
                 return Some(*resp);

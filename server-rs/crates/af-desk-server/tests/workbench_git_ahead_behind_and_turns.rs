@@ -74,6 +74,7 @@ async fn start_test_server(root: &Path) -> RunningServer {
         instance_id: "wb-g36-g37-test".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

@@ -195,6 +195,7 @@ fn workflow_capabilities() -> Capabilities {
         .into_iter()
         .map(|id| (id.id().to_string(), CapabilityState::Available))
         .collect::<BTreeMap<_, _>>(),
+        ..Default::default()
     }
 }
 

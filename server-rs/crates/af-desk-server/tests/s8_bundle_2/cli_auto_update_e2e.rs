@@ -297,6 +297,7 @@ impl AutoUpdateFx {
             instance_id: format!("inst-auto-{}", uuid::Uuid::new_v4()),
             attach_port: None,
             headless_host: host_mode != HostMode::Normal,
+            enable_ssh_attach: false,
             host_mode,
             resume_cmd: None,
         };

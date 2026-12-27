@@ -438,6 +438,10 @@ impl BoundResource {
                 "rooms" | "workflows" | "tool-output" | "approvals",
                 ..,
             ] => None,
+            ["", "api", "bots", "knowledge-folders"]
+            | ["", "api", "bots", "knowledge-folders", _]
+            | ["", "api", "bots", "knowledge-folders", _, "bindings"]
+            | ["", "api", "bots", "knowledge-folders", _, "bindings", _] => None,
             ["", "api", "bots", id, ..] | ["", "api", "ag-ui" | "connectors", "bots", id, ..] => {
                 Some(Self::Bot((*id).to_string()))
             }

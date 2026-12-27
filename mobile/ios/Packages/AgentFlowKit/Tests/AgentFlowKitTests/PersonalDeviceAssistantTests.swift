@@ -103,6 +103,7 @@ private actor MockPersonalDeviceClient: PersonalDeviceClientProtocol {
     var handoffStatusCallCount = 0
     var overviewDelayNs: UInt64 = 0
     var respondError: Error?
+    var overviewError: Error?
     var respondDelayNs: UInt64 = 0
     var webHandoffResult: PersonalWebHandoffStatus = .ownerHostGuidance(capability: .available)
 
@@ -110,12 +111,16 @@ private actor MockPersonalDeviceClient: PersonalDeviceClientProtocol {
     func setOverviewDelayNs(_ ns: UInt64) { overviewDelayNs = ns }
     func setAction(_ action: PersonalActionRecord) { actionById[action.actionId] = action }
     func setRespondError(_ error: Error?) { respondError = error }
+    func setOverviewError(_ error: Error?) { overviewError = error }
     func setRespondDelayNs(_ ns: UInt64) { respondDelayNs = ns }
     func setWebHandoffResult(_ status: PersonalWebHandoffStatus) { webHandoffResult = status }
 
     func fetchOverview(webSessionId: String?) async throws -> PersonalOverviewPayload {
         if overviewDelayNs > 0 {
             try await Task.sleep(nanoseconds: overviewDelayNs)
+        }
+        if let overviewError {
+            throw overviewError
         }
         return overview
     }
@@ -702,6 +707,42 @@ final class PersonalDeviceAssistantTests: XCTestCase {
         let approveCalls = await client.approveCallCount
         XCTAssertEqual(refetchCalls, 0)
         XCTAssertEqual(approveCalls, 0)
+    }
+
+    @MainActor
+    func testCancelledOverviewStaysQuietAndRejectedSignInDiscardsState() async {
+        let client = MockPersonalDeviceClient()
+        let store = PersonalDeviceStore(
+            boundary: makeStandardBoundary(),
+            client: client,
+            calendarProvider: StubCalendarBusyProvider(),
+            biometrics: StubBiometricAuth()
+        )
+        await store.refreshOverview()
+
+        await client.setOverviewError(CancellationError())
+        await store.refreshOverview()
+        XCTAssertNil(store.errorBanner)
+        XCTAssertFalse(store.connections.isEmpty)
+        XCTAssertFalse(store.isLoading)
+
+        await client.setOverviewError(DomainError.networkFailure("cut off"))
+        let cancelled = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await store.refreshOverview()
+        }
+        await cancelled.value
+        XCTAssertNil(store.errorBanner)
+
+        for code in ["token_revoked", "session_expired"] {
+            await client.setOverviewError(nil)
+            await store.refreshOverview()
+            XCTAssertFalse(store.connections.isEmpty, code)
+            await client.setOverviewError(DomainError.serverRefused(code: code, message: ""))
+            await store.refreshOverview()
+            XCTAssertTrue(store.connections.isEmpty, code)
+            XCTAssertNotNil(store.errorBanner, code)
+        }
     }
 
     @MainActor

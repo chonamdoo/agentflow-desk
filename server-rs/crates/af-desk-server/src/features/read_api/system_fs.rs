@@ -154,14 +154,20 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             "backends": [
                 {
                     "id": "local",
+                    "backend": "local",
                     "available": true,
+                    "code": "ok",
+                    "version": ctx.version,
                     "label": "Local",
                     "reason": Value::Null,
                     "fix": Value::Null
                 },
                 {
                     "id": "docker",
+                    "backend": "docker",
                     "available": false,
+                    "code": "detect_failed",
+                    "version": Value::Null,
                     "label": "Docker",
                     "reason": "Docker backend check disabled in standalone read mode",
                     "fix": Value::Null
@@ -1627,6 +1633,45 @@ mod is_executable_tests {
         .await;
         assert_eq!(st_bad, StatusCode::BAD_REQUEST);
         assert_eq!(err_bad["error"]["code"].as_str(), Some("invalid_path"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn execution_backends_reports_web_contract_and_legacy_fields() {
+        let root = std::env::temp_dir().join(format!(
+            "af-exec-backends-test-{}-{}",
+            std::process::id(),
+            af_desk_db::write::new_uuid()
+        ));
+        fs::create_dir_all(&root).expect("mkdir root");
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let (st, json) = call_route(&db, &root, "/execution/backends", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let backends = json["backends"].as_array().expect("backends array");
+        assert_eq!(backends.len(), 2);
+
+        let local = &backends[0];
+        assert_eq!(local["id"], "local");
+        assert_eq!(local["backend"], "local");
+        assert_eq!(local["available"], true);
+        assert_eq!(local["code"], "ok");
+        assert_eq!(local["version"], "test");
+        assert_eq!(local["label"], "Local");
+        assert!(local["reason"].is_null());
+        assert!(local["fix"].is_null());
+
+        let docker = &backends[1];
+        assert_eq!(docker["id"], "docker");
+        assert_eq!(docker["backend"], "docker");
+        assert_eq!(docker["available"], false);
+        assert_eq!(docker["code"], "detect_failed");
+        assert!(docker["version"].is_null());
+        assert_eq!(docker["label"], "Docker");
+        assert!(docker["reason"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(docker["fix"].is_null());
 
         let _ = fs::remove_dir_all(&root);
     }

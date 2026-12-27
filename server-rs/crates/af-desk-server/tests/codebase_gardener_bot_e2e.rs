@@ -103,6 +103,7 @@ impl GardenerFixture {
                 instance_id: format!("gardener-e2e-{label}"),
                 attach_port: None,
                 headless_host: true,
+                enable_ssh_attach: false,
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
             },

@@ -2079,6 +2079,76 @@ impl DeskDb {
         self.get_mcp_install(install_id)
     }
 
+    pub fn replace_mcp_install_vault_ref(
+        &self,
+        install_id: &str,
+        ref_name: &str,
+        vault_ref: &str,
+    ) -> Result<McpInstallUpsertResult, DbError> {
+        let now_ms = now_millis();
+        let iid = install_id.to_string();
+        let rname = ref_name.to_string();
+        let vref = vault_ref.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let raw_refs: String = tx
+                    .query_row(
+                        "SELECT vault_refs_json FROM mcp_marketplace_installs WHERE install_id = ?1 LIMIT 1",
+                        [&iid],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| DbError::NotFound {
+                        code: "mcp_install_not_found",
+                        message: format!("No MCP install {iid}"),
+                    })?;
+                let mut prev_keys = std::collections::BTreeSet::new();
+                collect_vault_keys_from_refs_json(&raw_refs, &mut prev_keys);
+                let mut refs_obj = match serde_json::from_str::<Value>(&raw_refs) {
+                    Ok(Value::Object(map)) => map,
+                    _ => serde_json::Map::new(),
+                };
+                refs_obj.insert(rname, Value::String(vref));
+                let next_refs_json = serde_json::to_string(&Value::Object(refs_obj))?;
+                tx.execute(
+                    "UPDATE mcp_marketplace_installs
+                     SET vault_refs_json = ?1,
+                         last_test_ok = NULL,
+                         last_test_error = NULL,
+                         updated_at = MAX(?2, updated_at + 1)
+                     WHERE install_id = ?3",
+                    params![next_refs_json, now_ms, iid],
+                )?;
+                let mut orphan_vault_keys = Vec::new();
+                if !prev_keys.is_empty() {
+                    let owner_prefix = (!iid.is_empty()).then(|| format!("mcp.{iid}."));
+                    let mut referenced_keys = std::collections::BTreeSet::new();
+                    let mut stmt =
+                        tx.prepare("SELECT vault_refs_json FROM mcp_marketplace_installs")?;
+                    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                    for row in rows {
+                        let raw = row?;
+                        collect_vault_keys_from_refs_json(&raw, &mut referenced_keys);
+                    }
+                    orphan_vault_keys = prev_keys
+                        .into_iter()
+                        .filter(|k| {
+                            owner_prefix
+                                .as_deref()
+                                .is_some_and(|prefix| k.starts_with(prefix))
+                                && !referenced_keys.contains(k)
+                        })
+                        .collect();
+                }
+                let install = query_mcp_install_on_conn(tx, &iid)?;
+                Ok(McpInstallUpsertResult {
+                    install,
+                    orphan_vault_keys,
+                })
+            })
+        })
+    }
+
     pub fn delete_mcp_install(&self, install_id: &str) -> Result<(), DbError> {
         let _ = self.get_mcp_install(install_id)?;
         let iid = install_id.to_string();

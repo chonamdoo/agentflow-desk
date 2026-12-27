@@ -4,6 +4,8 @@ Provisioning, host-mode guard, systemd units, firewall, SSH key policies, and ve
 
 Spec reference: `design/SPEC/notes/cloud-desk-final.md` (§3.3, §3.4, §3.6, §5.2, §6.3, §7.1–7.4, §11.2 CD-2).
 
+Non-GCP host expansion (bare-metal Linux, AWS EC2, Mac Mini), 6-month history retention, and GCP Seoul operational tips: [`NON-GCP-HOSTS.md`](NON-GCP-HOSTS.md).
+
 ## Layout & Volume Separation (§7.1)
 
 | Volume | Paths | Notes |

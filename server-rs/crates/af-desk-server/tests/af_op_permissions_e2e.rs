@@ -142,6 +142,7 @@ impl Harness {
                 instance_id: format!("inst-af-op-{label}"),
                 attach_port: Some(0),
                 headless_host: true,
+                enable_ssh_attach: false,
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
             },

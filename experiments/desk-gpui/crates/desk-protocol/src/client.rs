@@ -1678,8 +1678,12 @@ impl DeskClient {
     pub async fn list_session_slash_commands(
         &self,
         session_id: &str,
+        provider: Option<&str>,
     ) -> Result<Vec<SlashCommand>, DeskError> {
-        let url = self.session_url(session_id, "commands")?;
+        let mut url = self.session_url(session_id, "commands")?;
+        if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("provider", p);
+        }
         let response = self
             .authorized_request(Method::GET, url)?
             .send()
@@ -1693,7 +1697,7 @@ impl DeskClient {
     pub async fn list_project_slash_commands(
         &self,
         project_id: &str,
-        provider: &str,
+        provider: Option<&str>,
     ) -> Result<Vec<SlashCommand>, DeskError> {
         let clean_pid = project_id.trim();
         if clean_pid.is_empty() {
@@ -1706,9 +1710,8 @@ impl DeskClient {
             .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
             .push(clean_pid)
             .push("commands");
-        if !provider.trim().is_empty() {
-            url.query_pairs_mut()
-                .append_pair("provider", provider.trim());
+        if let Some(p) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("provider", p);
         }
         let response = self
             .authorized_request(Method::GET, url)?

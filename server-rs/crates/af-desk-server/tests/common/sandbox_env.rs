@@ -284,6 +284,7 @@ impl SandboxHarness {
             instance_id: format!("combo-e2e-{seq}"),
             attach_port: None,
             headless_host: true,
+            enable_ssh_attach: false,
             host_mode,
             resume_cmd: None,
         };
