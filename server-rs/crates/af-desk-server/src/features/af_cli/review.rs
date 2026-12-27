@@ -615,7 +615,14 @@ async fn invoke_af_write_with_stdin(
         stdin_bytes,
     )
     .await
-    .map_err(|err| Box::new(review_error(StatusCode::BAD_GATEWAY, err.code, &err.message, ctx)))
+    .map_err(|err| {
+        Box::new(review_error(
+            StatusCode::BAD_GATEWAY,
+            err.code,
+            &err.message,
+            ctx,
+        ))
+    })
 }
 
 async fn build_review_status(

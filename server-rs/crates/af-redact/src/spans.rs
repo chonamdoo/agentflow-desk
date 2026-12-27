@@ -764,9 +764,8 @@ fn scan_prefix_and_jwt_spans(text: &str, spans: &mut Vec<SecretSpan>) {
                         }
                     }
                 }
-                let mut run = count_following_bytes(bytes, i, |c| {
-                    is_jwt_char(c) || matches!(c, b'.' | b'=')
-                });
+                let mut run =
+                    count_following_bytes(bytes, i, |c| is_jwt_char(c) || matches!(c, b'.' | b'='));
                 while run > 0 && bytes[i + run - 1] == b'.' {
                     run -= 1;
                 }

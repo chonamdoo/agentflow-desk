@@ -3330,9 +3330,9 @@ impl BotCliTurn {
                 }) {
                     Ok(mut t) => {
                         if let Some(format) = &self.decision {
-                            format
-                                .configure(&mut t)
-                                .map_err(|err| Box::new((err, snapshot_evidence(&evidence_sink))))?;
+                            format.configure(&mut t).map_err(|err| {
+                                Box::new((err, snapshot_evidence(&evidence_sink)))
+                            })?;
                         }
                         t.with_trace(&self.trace)
                     }

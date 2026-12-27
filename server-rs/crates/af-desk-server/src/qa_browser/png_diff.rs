@@ -148,7 +148,12 @@ pub fn decode_png(bytes: &[u8]) -> QaResult<DecodedPng> {
                 if !data.len().is_multiple_of(3) {
                     return Err(QaError::browser("Invalid PNG palette chunk"));
                 }
-                palette = data.as_chunks::<3>().0.iter().map(|c| [c[0], c[1], c[2]]).collect();
+                palette = data
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .map(|c| [c[0], c[1], c[2]])
+                    .collect();
             }
             b"IDAT" => {
                 if idat.len().saturating_add(data.len()) > MAX_INFLATE_BYTES {

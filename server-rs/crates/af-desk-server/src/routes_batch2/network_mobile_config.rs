@@ -1887,7 +1887,13 @@ async fn resolve_agent_config_file_target(
 
     let target_path = finalize_contained_agent_config_target(&base, root_name, &normalized_rel)
         .map_err(|(status, code, msg)| {
-            Box::new(json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp))
+            Box::new(json_error_opts(
+                status,
+                code,
+                &msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ))
         })?;
 
     Ok(ResolvedAgentConfigTarget {

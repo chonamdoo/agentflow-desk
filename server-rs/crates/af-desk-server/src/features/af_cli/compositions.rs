@@ -614,7 +614,12 @@ pub(super) async fn resolve_project_root(
     }
     find_project(ctx.db, ctx.data_dir, project_id)
         .await
-        .map_err(|err| Box::new(crate::batch1_context::db_error_response(err, &ctx.as_batch1())))
+        .map_err(|err| {
+            Box::new(crate::batch1_context::db_error_response(
+                err,
+                &ctx.as_batch1(),
+            ))
+        })
 }
 
 pub(crate) async fn find_project(
