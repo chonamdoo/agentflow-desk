@@ -156,6 +156,40 @@ async function sessionFixture(page: Page) {
   };
 }
 
+type Api = Awaited<ReturnType<typeof sessionFixture>>["api"];
+
+function phonePairing(api: Api, url: string) {
+  return async (deviceName: string) => {
+    const pair = await api<{ code: string; environmentId: string }>("/network/mobile-pair", {
+      allowLoopback: true,
+    });
+    const exchanged = await fetch(`${url}/api/auth/pair/exchange`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: pair.code, env: pair.environmentId, deviceName }),
+    });
+    expect(exchanged.status).toBe(200);
+    const device = (await exchanged.json()) as {
+      sessionId: string;
+      sessionToken: string;
+      boundHost: string;
+    };
+    const call = async (path: string, body?: unknown) => {
+      const response = await fetch(`http://${device.boundHost}/api${path}`, {
+        method: body ? "POST" : "GET",
+        headers: {
+          authorization: `Bearer ${device.sessionToken}`,
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      expect(response.ok, `phone ${path} (${response.status})`).toBe(true);
+      return response.json();
+    };
+    return { id: device.sessionId, call };
+  };
+}
+
 test("messages sent during a turn wait in the tray, can be edited or deleted, then deliver", async ({
   page,
 }) => {
@@ -445,35 +479,7 @@ test("messages from a disconnected phone stay held until the owner sends or canc
     const sessionId = started.sessionId;
     await expect.poll(hits, { timeout: 30_000 }).toEqual(["BUSYHOLD"]);
 
-    const pairPhone = async (deviceName: string) => {
-      const pair = await api<{ code: string; environmentId: string }>("/network/mobile-pair", {
-        allowLoopback: true,
-      });
-      const exchanged = await fetch(`${url}/api/auth/pair/exchange`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ code: pair.code, env: pair.environmentId, deviceName }),
-      });
-      expect(exchanged.status).toBe(200);
-      const device = (await exchanged.json()) as {
-        sessionId: string;
-        sessionToken: string;
-        boundHost: string;
-      };
-      const call = async (path: string, body?: unknown) => {
-        const response = await fetch(`http://${device.boundHost}/api${path}`, {
-          method: body ? "POST" : "GET",
-          headers: {
-            authorization: `Bearer ${device.sessionToken}`,
-            ...(body ? { "content-type": "application/json" } : {}),
-          },
-          body: body ? JSON.stringify(body) : undefined,
-        });
-        expect(response.ok, `phone ${path} (${response.status})`).toBe(true);
-        return response.json();
-      };
-      return { id: device.sessionId, call };
-    };
+    const pairPhone = phonePairing(api, url);
 
     const sender = await pairPhone("Hall Phone");
     const viewer = await pairPhone("Desk Phone");
@@ -529,9 +535,51 @@ test("messages from a disconnected phone stay held until the owner sends or canc
     if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
     await rows.nth(1).getByTestId("queued-cancel-btn").click();
     await expect(rows).toHaveCount(2);
+    await expect(composer(page)).toHaveValue("");
     await rows.nth(0).getByTestId("queued-send-now-btn").click();
     await expect.poll(hits, { timeout: 30_000 }).toEqual(["BUSYHOLD", "PHONE", "OWNER"]);
     await expect(page.getByTestId("queued-messages")).toHaveCount(0);
+  } finally {
+    await close();
+  }
+});
+
+test("the owner deletes a held phone message from an archived PM conversation", async ({
+  page,
+}) => {
+  test.setTimeout(150_000);
+  const { setup, api, model, url, hits, close } = await sessionFixture(page);
+  try {
+    const project = await setup();
+    const { sessionId } = await api<{ sessionId: string }>("/sessions", {
+      projectId: project,
+      ...model,
+      role: "pm",
+      input: { text: "AFX-PMHOLD" },
+    });
+    await expect.poll(hits, { timeout: 30_000 }).toEqual(["PMHOLD"]);
+    const sender = await phonePairing(api, url)("Hall Phone");
+    await sender.call(`/sessions/${sessionId}/messages`, {
+      input: { text: "Left on the phone AFX-PHONE" },
+      whenBusy: "queue",
+    });
+    await api(`/sessions/${sessionId}/archive`, { force: true });
+    await api(`/network/devices/${sender.id}`, undefined, "DELETE");
+
+    await page.goto(`${url}/sessions/${sessionId}`);
+    const rows = tray(page).getByTestId("queued-message");
+    await expect(rows).toHaveCount(1);
+    await expect(rows.getByTestId("queued-status")).toHaveText("Held message from Hall Phone.");
+    await expect(rows.getByTestId("queued-send-now-btn")).toHaveCount(0);
+    await expect(composer(page)).toHaveCount(0);
+    await expectFitsEverywhere(page, "archived-pm-held", async () => tray(page));
+    await rows.getByTestId("queued-cancel-btn").click();
+    await expect(page.getByTestId("queued-messages")).toHaveCount(0);
+    const left = await api<{ messages: unknown[] }>(`/sessions/${sessionId}/queue`);
+    expect(left.messages).toEqual([]);
+    const detail = await api<{ session: { archivedAt: string | null } }>(`/sessions/${sessionId}`);
+    expect(detail.session.archivedAt).not.toBeNull();
+    expect(hits()).toEqual(["PMHOLD"]);
   } finally {
     await close();
   }

@@ -300,6 +300,11 @@ describe("queue with the mock client", () => {
     expect(within(held).queryAllByTestId("queued-send-now-btn")).toHaveLength(owner ? 1 : 0);
     expect(within(held).queryAllByTestId("queued-cancel-btn")).toHaveLength(owner ? 1 : 0);
     expect(within(held).queryByTestId("queued-after-turn-btn")).toBeNull();
+    for (const row of [held, behind]) {
+      expect(within(row).queryAllByRole("button", { name: /^(Edit|수정)$/ })).toHaveLength(
+        owner ? 1 : 0,
+      );
+    }
     expect(within(behind).queryAllByTestId("queued-send-now-btn")).toHaveLength(owner ? 1 : 0);
     expect(within(behind).getByTestId("queued-cancel-btn")).toBeTruthy();
     expect(within(behind).getByTestId("queued-status").textContent).toMatch(
@@ -308,5 +313,25 @@ describe("queue with the mock client", () => {
     expect(within(held).getByTestId("queued-status").textContent).toMatch(
       owner ? /Hall phone/ : /Only the owner|소유자만/,
     );
+  });
+
+  it("lets the owner delete only the held message of an archived role session", async () => {
+    let items = [{ ...queued("a", "from the phone"), state: "held", deviceName: "Hall phone" }];
+    const remove = vi.fn(async () => {
+      items = [];
+    });
+    useComposerStore.getState().setText("s-q", "owner draft");
+    renderWithClient(
+      <QueuedMessages
+        session={session({ role: "pm", archivedAt: ts })}
+        running={false}
+        onlyWhenHeld
+      />,
+      withQueue({ list: async () => items, remove }),
+    );
+    fireEvent.click(await screen.findByTestId("queued-cancel-btn"));
+    await waitFor(() => expect(screen.queryByTestId("queued-messages")).toBeNull());
+    expect(remove).toHaveBeenCalledExactlyOnceWith("s-q", "a");
+    expect(getDraft(useComposerStore.getState(), "s-q").text).toBe("owner draft");
   });
 });

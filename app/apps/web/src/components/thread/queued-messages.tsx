@@ -139,7 +139,7 @@ function QueuedRow({
     onSuccess: () => {
       const hasText = Boolean(message.input.text.trim());
       const hasAttachments = message.input.attachments.length > 0;
-      if (message.from === "user" && hasText) {
+      if (!isHeld(message) && message.from === "user" && hasText) {
         restoreToComposer(session.id, message.input.text);
         toast.info(
           t(
@@ -186,7 +186,7 @@ function QueuedRow({
   const ownerOnly = held && !ownerViewer;
   const sendNowShown = canSendNow && !ownerOnly && (ownerViewer || !behindHeld);
   const cancelLocked = locked && !(held && Boolean(session.archivedAt) && !busy && !offline);
-  const canEdit = message.editable !== false && !ownerOnly;
+  const canEdit = message.editable !== false && ownerViewer;
   const holdStatus = held
     ? [
         message.deviceName
@@ -508,7 +508,15 @@ function QueuedMessagesTray({
   );
 }
 
-export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
+export function QueuedMessages({
+  session,
+  running,
+  onlyWhenHeld = false,
+}: {
+  session: Session;
+  running: boolean;
+  onlyWhenHeld?: boolean;
+}) {
   const { t } = useI18n();
   const { data: messages = [] } = useQueuedMessages(session.id);
   const projectArchived = useProjectArchived(session.projectId);
@@ -520,7 +528,7 @@ export function QueuedMessages({ session, running }: { session: Session; running
   const writeBlockedReason = useWriteBlockedReason();
   const blockedReason =
     writeBlockedReason ?? (readOnly ? t("composer.archivedSessionReadonly") : null);
-  if (messages.length === 0) return null;
+  if (messages.length === 0 || (onlyWhenHeld && !messages.some(isHeld))) return null;
   return (
     <QueuedMessagesTray
       session={session}

@@ -160,8 +160,12 @@ export function ModelPicker({
     switchHint,
   });
   const openTabs = openProviderTabs(tabs);
-  const tab: PickerTab | undefined = tabs.find((t) => t.id === tabId) ?? openTabs[0];
+  const tab: PickerTab | undefined =
+    tabs.find((t) => t.id === tabId && !(t.kind === "provider" && roleBlock(t.provider))) ??
+    openTabs[0];
   const provider = providers.find((p) => p.id === shown?.provider);
+  const blockedChoice = (providerId: string) =>
+    roleBlocked.some((entry) => entry.id === providerId);
   const resolved = resolveModel(provider, shown?.model ?? null);
   const model = shown ? resolved.model : undefined;
   const { levels, defaultEffort } = shown
@@ -169,7 +173,9 @@ export function ModelPicker({
     : { levels: [], defaultEffort: undefined };
   const effort = shown ? effectiveEffort(levels, shown.effort, defaultEffort) : null;
   const selectedKey = provider && model ? rowKey(provider.id, model.id) : null;
-  const showColumn = offerEffort && openTabs.some((t) => t.provider.capabilities.reasoningEffort);
+  const columnOffered =
+    offerEffort && openTabs.some((t) => t.provider.capabilities.reasoningEffort);
+  const showColumn = columnOffered && !(shown && blockedChoice(shown.provider));
   // "Refresh models" asks the shown provider again; on Favourites, every provider offered here.
   const models = useRefreshModels();
   const refreshIds =
@@ -260,6 +266,7 @@ export function ModelPicker({
   }
 
   const commit = (next: ModelChoice) => {
+    if (blockedChoice(next.provider)) return;
     setOptimistic(next);
     onChange(next);
   };
@@ -270,7 +277,7 @@ export function ModelPicker({
     // Picking the checked row keeps "the default" as the default rather than pinning it.
     if (row.key === selectedKey) next.model = current.model;
     commit(next);
-    if (showColumn && effortLevels(row.provider, row.model).length > 0) {
+    if (columnOffered && effortLevels(row.provider, row.model).length > 0) {
       requestAnimationFrame(() => focusEffort(contentRef.current));
     } else {
       setOpen(false);
