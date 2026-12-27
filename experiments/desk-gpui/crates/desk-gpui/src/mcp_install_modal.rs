@@ -162,7 +162,7 @@ pub fn host_incompat_warning(preview: &McpMarketplacePreviewResponse) -> Option<
 
 #[derive(Clone)]
 pub struct McpInstallCallbacks {
-    pub on_request_preview: Arc<dyn Fn(McpMarketplacePreviewRequest) + Send + Sync>,
+    pub on_request_preview: Arc<dyn Fn(u64, McpMarketplacePreviewRequest) + Send + Sync>,
     pub on_test_preview: Arc<dyn Fn(u64, McpMarketplacePreviewTestRequest) + Send + Sync>,
     pub on_confirm_install: Arc<dyn Fn(u64, McpMarketplaceInstallRequest) + Send + Sync>,
     pub on_test_custom: Arc<dyn Fn(u64, McpCustomPreviewTestRequest) + Send + Sync>,
@@ -221,7 +221,10 @@ pub struct McpInstallModalState {
     pub preview_test_result: Option<McpServerTestResult>,
     pub step: McpInstallStep,
     pub active_field: Option<ModalInputKey>,
+    pub cleared_catalog_secret_keys: Vec<String>,
+    pub cleared_oauth_fields: Vec<String>,
     pub form_rev: u64,
+    pub in_flight_preview_id: Option<u64>,
     pub in_flight_test_rev: Option<u64>,
     pub in_flight_submit_id: Option<u64>,
     next_request_id: u64,
@@ -258,6 +261,12 @@ impl std::fmt::Debug for McpInstallModalState {
             .field("confirmed_by_owner", &self.confirmed_by_owner)
             .field("step", &self.step)
             .field("form_rev", &self.form_rev)
+            .field("in_flight_preview_id", &self.in_flight_preview_id)
+            .field(
+                "cleared_catalog_secret_keys",
+                &self.cleared_catalog_secret_keys,
+            )
+            .field("cleared_oauth_fields", &self.cleared_oauth_fields)
             .field("in_flight_test_rev", &self.in_flight_test_rev)
             .field("in_flight_submit_id", &self.in_flight_submit_id)
             .field("submitting_preview", &self.submitting_preview)
@@ -382,6 +391,88 @@ impl McpInstallModalState {
         true
     }
 
+    pub fn begin_preview(&mut self) -> u64 {
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        let id = self.next_request_id;
+        self.in_flight_preview_id = Some(id);
+        self.submitting_preview = true;
+        self.error_message = None;
+        id
+    }
+
+    pub fn is_preview_current(&self, request_id: u64) -> bool {
+        self.in_flight_preview_id == Some(request_id)
+    }
+
+    pub fn apply_preview_result(
+        &mut self,
+        request_id: u64,
+        result: Result<McpMarketplacePreviewResponse, String>,
+    ) -> bool {
+        if !self.is_preview_current(request_id) {
+            return false;
+        }
+        self.in_flight_preview_id = None;
+        self.submitting_preview = false;
+        match result {
+            Ok(preview) => {
+                self.preview = Some(preview);
+                self.step = McpInstallStep::Confirm;
+                self.confirmed_by_owner = false;
+                self.error_message = None;
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+            }
+        }
+        true
+    }
+
+    pub fn clear_catalog_secrets_for_submit(&mut self) {
+        self.cleared_catalog_secret_keys.clear();
+        for (key, buf) in &mut self.secret_composers {
+            if !buf.text().trim().is_empty() {
+                self.cleared_catalog_secret_keys.push(key.clone());
+            }
+            clear_composer(buf);
+        }
+    }
+
+    pub fn clear_oauth_secrets_for_submit(&mut self) {
+        self.cleared_oauth_fields.clear();
+        if !self.oauth_refresh_token.text().trim().is_empty() {
+            self.cleared_oauth_fields.push("refresh_token".to_string());
+        }
+        if !self.oauth_client_secret.text().trim().is_empty() {
+            self.cleared_oauth_fields.push("client_secret".to_string());
+        }
+        clear_composer(&mut self.oauth_access_token);
+        clear_composer(&mut self.oauth_refresh_token);
+        clear_composer(&mut self.oauth_client_secret);
+    }
+
+    pub fn dismiss_cleared_catalog_secret(&mut self, key: &str) {
+        self.cleared_catalog_secret_keys.retain(|k| k != key);
+        self.mark_form_edited();
+    }
+
+    pub fn dismiss_cleared_oauth_field(&mut self, field: &str) {
+        self.cleared_oauth_fields.retain(|f| f != field);
+        self.mark_form_edited();
+    }
+
+    pub fn pending_cleared_oauth_error(&self) -> Option<String> {
+        let field = self.cleared_oauth_fields.first()?;
+        let label = match field.as_str() {
+            "refresh_token" => "리프레시 토큰",
+            "client_secret" => "클라이언트 시크릿",
+            other => other,
+        };
+        Some(format!(
+            "이전 요청에서 비워진 OAuth 항목({label})을 다시 입력하거나 제외해 주세요."
+        ))
+    }
+
     pub fn is_submit_current(&self, request_id: u64) -> bool {
         self.in_flight_submit_id == Some(request_id)
     }
@@ -393,7 +484,25 @@ impl McpInstallModalState {
         self.in_flight_submit_id = None;
         self.installing = false;
         self.confirmed_by_owner = false;
-        self.error_message = Some(err);
+        let extra = match self.mode {
+            McpInstallModalMode::Catalog => {
+                if !self.cleared_catalog_secret_keys.is_empty() {
+                    self.step = McpInstallStep::Configure;
+                    Some(format!(
+                        "비워진 자격 증명({})을 다시 입력하거나 제외해 주세요.",
+                        self.cleared_catalog_secret_keys.join(", ")
+                    ))
+                } else {
+                    None
+                }
+            }
+            McpInstallModalMode::OAuth { .. } => self.pending_cleared_oauth_error(),
+            McpInstallModalMode::Custom => None,
+        };
+        self.error_message = Some(match extra {
+            Some(hint) => format!("{err}\n{hint}"),
+            None => err,
+        });
         true
     }
 
@@ -401,8 +510,33 @@ impl McpInstallModalState {
         if self.is_busy() {
             return false;
         }
+        let active = self.active_field.clone();
         let changed = self.active_composer_mut().map(op).unwrap_or(false);
         if changed {
+            if let Some(key) = active {
+                match key {
+                    ModalInputKey::Secret(sec_key) => {
+                        if self
+                            .secret_composers
+                            .get(&sec_key)
+                            .is_some_and(|b| !b.text().trim().is_empty())
+                        {
+                            self.cleared_catalog_secret_keys.retain(|k| k != &sec_key);
+                        }
+                    }
+                    ModalInputKey::OAuthRefreshToken => {
+                        if !self.oauth_refresh_token.text().trim().is_empty() {
+                            self.cleared_oauth_fields.retain(|f| f != "refresh_token");
+                        }
+                    }
+                    ModalInputKey::OAuthClientSecret => {
+                        if !self.oauth_client_secret.text().trim().is_empty() {
+                            self.cleared_oauth_fields.retain(|f| f != "client_secret");
+                        }
+                    }
+                    _ => {}
+                }
+            }
             self.mark_form_edited();
         }
         changed
@@ -506,9 +640,12 @@ impl McpInstallModalState {
         self.confirmed_by_owner = false;
         self.preview = None;
         self.preview_test_result = None;
+        self.cleared_catalog_secret_keys.clear();
+        self.cleared_oauth_fields.clear();
         self.step = McpInstallStep::Configure;
         self.active_field = None;
         self.form_rev = self.form_rev.wrapping_add(1);
+        self.in_flight_preview_id = None;
         self.in_flight_test_rev = None;
         self.in_flight_submit_id = None;
         self.submitting_preview = false;
@@ -764,9 +901,10 @@ impl McpInstallModalState {
     pub fn can_save_oauth_token(&self) -> bool {
         matches!(self.mode, McpInstallModalMode::OAuth { .. })
             && !self.oauth_access_token.text().trim().is_empty()
+            && self.pending_cleared_oauth_error().is_none()
             && self.confirmed_by_owner
             && parse_oauth_expiry_seconds(self.oauth_expires_in.text()).is_ok()
-            && !self.installing
+            && !self.is_busy()
     }
 
     pub fn build_oauth_save_request(&self) -> Result<(String, McpOAuthSaveTokenRequest), String> {
@@ -776,6 +914,9 @@ impl McpInstallModalState {
         let access_token = self.oauth_access_token.text().trim().to_string();
         if access_token.is_empty() {
             return Err("액세스 토큰을 입력해 주세요.".to_string());
+        }
+        if let Some(err) = self.pending_cleared_oauth_error() {
+            return Err(err);
         }
         let expires_in = parse_oauth_expiry_seconds(self.oauth_expires_in.text())?;
         if !self.confirmed_by_owner {
@@ -859,6 +1000,18 @@ impl McpInstallModalState {
                 if val.is_empty() && !has_existing {
                     return Some(format!("필수 자격 증명을 입력해 주세요: {}", sec.label_ko));
                 }
+            }
+        }
+        for key in &self.cleared_catalog_secret_keys {
+            let val = self
+                .secret_composers
+                .get(key)
+                .map(|b| b.text().trim())
+                .unwrap_or("");
+            if val.is_empty() {
+                return Some(format!(
+                    "이전 요청에서 비워진 자격 증명을 다시 입력하거나 제외해 주세요: {key}"
+                ));
             }
         }
         None
@@ -992,14 +1145,13 @@ impl McpInstallModal {
     }
 
     fn request_preview(&mut self, cx: &mut Context<Self>) {
-        if self.state.submitting_preview {
+        if self.state.is_busy() {
             return;
         }
         match self.state.build_preview_request() {
             Ok(req) => {
-                self.state.submitting_preview = true;
-                self.state.error_message = None;
-                (self.callbacks.on_request_preview)(req);
+                let request_id = self.state.begin_preview();
+                (self.callbacks.on_request_preview)(request_id, req);
                 cx.notify();
             }
             Err(err) => {
@@ -1032,7 +1184,7 @@ impl McpInstallModal {
         }
         match self.state.build_install_request() {
             Ok(req) => {
-                self.state.clear_secret_inputs();
+                self.state.clear_catalog_secrets_for_submit();
                 let request_id = self.state.begin_submit();
                 (self.callbacks.on_confirm_install)(request_id, req);
                 cx.notify();
@@ -1085,7 +1237,7 @@ impl McpInstallModal {
         }
         match self.state.build_oauth_save_request() {
             Ok((install_id, req)) => {
-                self.state.clear_secret_inputs();
+                self.state.clear_oauth_secrets_for_submit();
                 let request_id = self.state.begin_submit();
                 (self.callbacks.on_save_oauth_token)(request_id, install_id, req);
                 cx.notify();
@@ -1981,108 +2133,162 @@ impl McpInstallModal {
             );
         }
 
-        body = body
-            .child(
+        body = body.child(
+            div()
+                .id("mcp-oauth-remember-secrets")
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.state.is_busy() {
+                        return;
+                    }
+                    this.state.remember_secrets = !this.state.remember_secrets;
+                    this.state.mark_form_edited();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::XS))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(if self.state.remember_secrets {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg))
+                        .child(if self.state.remember_secrets {
+                            "✓"
+                        } else {
+                            " "
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child("재시작 후에도 Vault에 암호화 보관 (기본: 메모리 전용)"),
+                ),
+        );
+
+        for field in self.state.cleared_oauth_fields.clone() {
+            let field_label = match field.as_str() {
+                "refresh_token" => "리프레시 토큰",
+                "client_secret" => "클라이언트 시크릿",
+                other => other,
+            };
+            body = body.child(
                 div()
-                    .id("mcp-oauth-remember-secrets")
                     .w_full()
+                    .p(px(space::S2U))
+                    .rounded(px(radius::SM))
+                    .bg(palette.tint_bg(palette.needs))
+                    .border_1()
+                    .border_color(palette.needs_rim_border())
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(px(space::S2U))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.state.is_busy() {
-                            return;
-                        }
-                        this.state.remember_secrets = !this.state.remember_secrets;
-                        this.state.mark_form_edited();
-                        cx.notify();
-                    }))
                     .child(
                         div()
-                            .px(px(space::S1_5U))
-                            .py(px(space::S0_5U))
-                            .rounded(px(radius::XS))
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg))
+                            .child(format!(
+                                "이전 제출에서 비워진 {field_label} 항목을 다시 입력하거나 제외해 주세요."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("mcp-oauth-skip-{field}")))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::SM))
                             .bg(rgb(palette.s2))
                             .border_1()
-                            .border_color(if self.state.remember_secrets {
-                                palette.active_border()
-                            } else {
-                                rgba(palette.line)
-                            })
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg))
-                            .child(if self.state.remember_secrets {
-                                "✓"
-                            } else {
-                                " "
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
+                            .border_color(rgba(palette.line2))
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg2))
-                            .child("재시작 후에도 Vault에 암호화 보관 (기본: 메모리 전용)"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("mcp-oauth-owner-confirm")
-                    .w_full()
-                    .p(px(space::S2_5U))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s2))
-                    .border_1()
-                    .border_color(if self.state.confirmed_by_owner {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line2)
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S2U))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.state.is_busy() {
-                            return;
-                        }
-                        this.state.confirmed_by_owner = !this.state.confirmed_by_owner;
-                        this.state.error_message = None;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(space::S1_5U))
-                            .py(px(space::S0_5U))
-                            .rounded(px(radius::XS))
-                            .bg(rgb(palette.sunk))
-                            .border_1()
-                            .border_color(if self.state.confirmed_by_owner {
-                                palette.active_border()
-                            } else {
-                                rgba(palette.line)
-                            })
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg))
-                            .child(if self.state.confirmed_by_owner {
-                                "✓"
-                            } else {
-                                " "
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child("원격 MCP OAuth 자격 증명 저장을 소유자로 승인합니다."),
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.state.is_busy() {
+                                    return;
+                                }
+                                this.state.dismiss_cleared_oauth_field(&field);
+                                cx.notify();
+                            }))
+                            .child("제외하고 진행"),
                     ),
             );
+        }
+
+        body = body.child(
+            div()
+                .id("mcp-oauth-owner-confirm")
+                .w_full()
+                .p(px(space::S2_5U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(if self.state.confirmed_by_owner {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line2)
+                })
+                .flex()
+                .items_center()
+                .gap(px(space::S2U))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.state.is_busy() {
+                        return;
+                    }
+                    this.state.confirmed_by_owner = !this.state.confirmed_by_owner;
+                    this.state.error_message = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(space::S1_5U))
+                        .py(px(space::S0_5U))
+                        .rounded(px(radius::XS))
+                        .bg(rgb(palette.sunk))
+                        .border_1()
+                        .border_color(if self.state.confirmed_by_owner {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line)
+                        })
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg))
+                        .child(if self.state.confirmed_by_owner {
+                            "✓"
+                        } else {
+                            " "
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("원격 MCP OAuth 자격 증명 저장을 소유자로 승인합니다."),
+                ),
+        );
 
         let footer = div()
             .flex_shrink_0()
@@ -2896,6 +3102,55 @@ impl Render for McpInstallModal {
                     body = body.child(sec_col);
                 }
 
+                for key in self.state.cleared_catalog_secret_keys.clone() {
+                    body = body.child(
+                        div()
+                            .w_full()
+                            .p(px(space::S2U))
+                            .rounded(px(radius::SM))
+                            .bg(palette.tint_bg(palette.needs))
+                            .border_1()
+                            .border_color(palette.needs_rim_border())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg))
+                                    .child(format!(
+                                        "이전 제출에서 비워진 자격 증명({key})을 다시 입력하거나 제외해 주세요."
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("mcp-sec-skip-{key}")))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.state.is_busy() {
+                                            return;
+                                        }
+                                        this.state.dismiss_cleared_catalog_secret(&key);
+                                        cx.notify();
+                                    }))
+                                    .child("제외하고 진행"),
+                            ),
+                    );
+                }
+
                 let mut providers_row = render_fixed_wrap_row_tight();
                 for (idx, target) in McpMarketplaceProviderTarget::ALL.iter().enumerate() {
                     let active = self.state.target_providers.contains(target);
@@ -2919,13 +3174,18 @@ impl Render for McpInstallModal {
                             })
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if active {
+                            .text_color(if busy {
+                                rgb(palette.fg4)
+                            } else if active {
                                 rgb(palette.fg)
                             } else {
                                 rgb(palette.fg3)
                             })
-                            .cursor_pointer()
+                            .when(!busy, |d| d.cursor_pointer())
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.state.is_busy() {
+                                    return;
+                                }
                                 if let Some(pos) = this
                                     .state
                                     .target_providers
@@ -2936,6 +3196,7 @@ impl Render for McpInstallModal {
                                 } else {
                                     this.state.target_providers.push(chosen);
                                 }
+                                this.state.mark_form_edited();
                                 cx.notify();
                             }))
                             .child(target.label(&self.state.registry)),
@@ -2981,13 +3242,18 @@ impl Render for McpInstallModal {
                                 })
                                 .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if active {
+                                .text_color(if busy {
+                                    rgb(palette.fg4)
+                                } else if active {
                                     rgb(palette.fg)
                                 } else {
                                     rgb(palette.fg3)
                                 })
-                                .cursor_pointer()
+                                .when(!busy, |d| d.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.state.is_busy() {
+                                        return;
+                                    }
                                     if let Some(pos) = this
                                         .state
                                         .target_bot_ids
@@ -2998,6 +3264,7 @@ impl Render for McpInstallModal {
                                     } else {
                                         this.state.target_bot_ids.push(id_clone.clone());
                                     }
+                                    this.state.mark_form_edited();
                                     cx.notify();
                                 }))
                                 .child(format!("이 봇에 연결 · {bot_title}")),
@@ -3027,9 +3294,13 @@ impl Render for McpInstallModal {
                         .flex()
                         .items_center()
                         .gap(px(space::S2U))
-                        .cursor_pointer()
+                        .when(!busy, |d| d.cursor_pointer())
                         .on_click(cx.listener(|this, _, _, cx| {
+                            if this.state.is_busy() {
+                                return;
+                            }
                             this.state.sync_native_files = !this.state.sync_native_files;
+                            this.state.mark_form_edited();
                             cx.notify();
                         }))
                         .child(
@@ -3252,8 +3523,11 @@ impl Render for McpInstallModal {
                         .flex()
                         .items_center()
                         .gap(px(space::S2U))
-                        .cursor_pointer()
+                        .when(!busy, |d| d.cursor_pointer())
                         .on_click(cx.listener(|this, _, _, cx| {
+                            if this.state.is_busy() {
+                                return;
+                            }
                             this.state.confirmed_by_owner = !this.state.confirmed_by_owner;
                             this.state.error_message = None;
                             cx.notify();
@@ -3319,9 +3593,16 @@ impl Render for McpInstallModal {
                         .border_1()
                         .border_color(rgba(palette.line))
                         .text_size(px(type_scale::legacy::T12))
-                        .text_color(rgb(palette.fg2))
-                        .cursor_pointer()
+                        .text_color(if busy {
+                            rgb(palette.fg4)
+                        } else {
+                            rgb(palette.fg2)
+                        })
+                        .when(!busy, |d| d.cursor_pointer())
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.state.is_busy() {
+                                return;
+                            }
                             this.state.reset();
                             on_close_footer();
                             cx.notify();
@@ -3963,5 +4244,98 @@ mod tests {
         state.open_oauth(&install);
         assert!(state.oauth_token_endpoint.text().is_empty());
         assert_eq!(state.oauth_client_id.text(), "cid-prefill");
+    }
+
+    #[test]
+    fn r3_cleared_catalog_and_oauth_secrets_and_preview_id_guard() {
+        let mut state = McpInstallModalState::default();
+        state.open(sample_entry_with_secret(), None, Vec::new());
+        let p_id = state.begin_preview();
+        assert!(!state.apply_preview_result(p_id + 1, Ok(sample_preview(true))));
+        assert!(state.submitting_preview);
+        assert!(state.apply_preview_result(p_id, Ok(sample_preview(true))));
+        assert!(!state.submitting_preview);
+        assert_eq!(state.step, McpInstallStep::Confirm);
+
+        if let Some(buf) = state.secret_composers.get_mut("GITHUB_TOKEN") {
+            buf.replace_text_in_range(None, "ghp_retry_secret");
+        }
+        state.confirmed_by_owner = true;
+        state.clear_catalog_secrets_for_submit();
+        assert_eq!(state.cleared_catalog_secret_keys, vec!["GITHUB_TOKEN"]);
+        let s_id = state.begin_submit();
+        assert!(state.on_submit_error(s_id, "403 forbidden".to_string()));
+        assert_eq!(state.step, McpInstallStep::Configure);
+        assert!(!state.confirmed_by_owner);
+        assert!(state.missing_required_inputs().is_some());
+        assert!(!state.can_confirm_install());
+        state.dismiss_cleared_catalog_secret("GITHUB_TOKEN");
+        assert!(state.cleared_catalog_secret_keys.is_empty());
+
+        let install = McpMarketplaceInstallView {
+            install_id: "remote-mcp".to_string(),
+            catalog_id: "custom".to_string(),
+            name: "Remote".to_string(),
+            title_ko: "원격 MCP".to_string(),
+            publisher: "custom".to_string(),
+            trust_tier: McpMarketplaceTrustTier::CommunityPinned,
+            category: McpMarketplaceCategory::DevCode,
+            transport: McpMarketplaceTransport::StreamableHttp,
+            risk_tier: McpMarketplaceRiskTier::MutatingRequiresApproval,
+            pinned_version: "custom".to_string(),
+            enabled: true,
+            spec_without_secrets: McpServerSpec::Http {
+                url: "https://mcp.example.com/mcp".to_string(),
+                headers: None,
+                enabled: None,
+            },
+            vault_refs: BTreeMap::new(),
+            target_providers: vec![McpMarketplaceProviderTarget::Claude],
+            target_bot_ids: Vec::new(),
+            tool_manifest_sha256: None,
+            last_test_ok: None,
+            last_test_error: None,
+            last_tool_count: None,
+            discovered_tools: Vec::new(),
+            installed_at: 1,
+            updated_at: 2,
+            owner_confirmed: true,
+            oauth: None,
+        };
+        state.open_oauth(&install);
+        state
+            .oauth_access_token
+            .replace_text_in_range(None, "acc-1");
+        state
+            .oauth_refresh_token
+            .replace_text_in_range(None, "ref-1");
+        state
+            .oauth_client_secret
+            .replace_text_in_range(None, "cs-1");
+        state.confirmed_by_owner = true;
+        state.clear_oauth_secrets_for_submit();
+        assert_eq!(
+            state.cleared_oauth_fields,
+            vec!["refresh_token", "client_secret"]
+        );
+        let o_id = state.begin_submit();
+        assert!(state.on_submit_error(o_id, "400 invalid".to_string()));
+        assert!(!state.can_save_oauth_token());
+        state
+            .oauth_access_token
+            .replace_text_in_range(None, "acc-2");
+        state.confirmed_by_owner = true;
+        assert!(state.build_oauth_save_request().is_err());
+
+        state.active_field = Some(ModalInputKey::OAuthRefreshToken);
+        assert!(state.edit_active_input(|c| {
+            c.replace_text_in_range(None, "ref-2");
+            true
+        }));
+        assert_eq!(state.cleared_oauth_fields, vec!["client_secret"]);
+        state.dismiss_cleared_oauth_field("client_secret");
+        state.confirmed_by_owner = true;
+        assert!(state.can_save_oauth_token());
+        assert!(state.build_oauth_save_request().is_ok());
     }
 }

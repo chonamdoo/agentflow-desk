@@ -1100,7 +1100,10 @@ pub enum BackendMsg {
             String,
         >,
     ),
-    McpMarketplacePreviewLoaded(Result<Box<McpMarketplacePreviewResponse>, String>),
+    McpMarketplacePreviewLoaded {
+        request_id: u64,
+        result: Result<Box<McpMarketplacePreviewResponse>, String>,
+    },
     McpMarketplacePreviewTestLoaded {
         form_rev: Option<u64>,
         result: Result<Box<McpServerTestResult>, String>,
@@ -1569,6 +1572,8 @@ impl BackendMsg {
                 | Self::ConnectorOAuthStarted { .. }
                 | Self::ConnectorActionDone(_)
                 | Self::McpPreviewLoaded { .. }
+                | Self::McpMarketplaceLoaded(_)
+                | Self::McpMarketplacePreviewLoaded { .. }
                 | Self::McpMarketplaceInstalled { .. }
                 | Self::McpMarketplacePreviewTestLoaded { .. }
                 | Self::McpOAuthTokenSaved { .. }
@@ -11647,10 +11652,13 @@ impl BackendController {
     }
 
     pub fn refresh_mcp_marketplace(&self) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::McpMarketplaceLoaded(Err(
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
+            )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let (catalog_res, installs_res) = tokio::join!(
                 client.get_mcp_marketplace_catalog(),
@@ -11664,23 +11672,24 @@ impl BackendController {
         });
     }
 
-    pub fn preview_mcp_marketplace(&self, req: McpMarketplacePreviewRequest) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self
-                .ui_tx
-                .try_send(BackendMsg::McpMarketplacePreviewLoaded(Err(
-                    "Nara 서버에 연결되지 않았습니다.".to_string(),
-                )));
+    pub fn preview_mcp_marketplace(&self, request_id: u64, req: McpMarketplacePreviewRequest) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::McpMarketplacePreviewLoaded {
+                request_id,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let res = client
+            let result = client
                 .preview_mcp_marketplace(&req)
                 .await
                 .map(Box::new)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::McpMarketplacePreviewLoaded(res)).await;
+                .map_err(|e| format_refusal_or_fallback(&e, "MCP 미리보기를 불러오지 못했습니다"));
+            let _ = tx
+                .send(BackendMsg::McpMarketplacePreviewLoaded { request_id, result })
+                .await;
         });
     }
 
@@ -11843,10 +11852,14 @@ impl BackendController {
     }
 
     pub fn test_mcp_marketplace_install(&self, install_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::McpMarketplaceActionResult {
+                message: Some("Nara 서버에 연결되지 않았습니다.".to_string()),
+                installs: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let outcome = client.test_mcp_marketplace_install(&install_id).await;
             let message = match &outcome {
@@ -11856,7 +11869,7 @@ impl BackendController {
                     }
                     McpServerTestResult::Err { error, .. } => Some(format!("연결 오류: {error}")),
                 },
-                Err(err) => Some(format!("테스트 실패: {err}")),
+                Err(err) => Some(format_refusal_or_fallback(err, "테스트 실패")),
             };
             let installs = client
                 .list_mcp_marketplace_installs()
@@ -11870,10 +11883,14 @@ impl BackendController {
     }
 
     pub fn toggle_mcp_marketplace_install(&self, install_id: String, enabled: bool) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::McpMarketplaceActionResult {
+                message: Some("Nara 서버에 연결되지 않았습니다.".to_string()),
+                installs: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let req = McpMarketplaceToggleRequest {
                 enabled: Some(enabled),
@@ -11890,7 +11907,7 @@ impl BackendController {
                 } else {
                     format!("{} 비활성화됨", env.install.title_ko)
                 }),
-                Err(err) => Some(format!("상태 변경 실패: {err}")),
+                Err(err) => Some(format_refusal_or_fallback(&err, "상태 변경 실패")),
             };
             let installs = client
                 .list_mcp_marketplace_installs()
@@ -11904,14 +11921,18 @@ impl BackendController {
     }
 
     pub fn uninstall_mcp_marketplace(&self, install_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::McpMarketplaceActionResult {
+                message: Some("Nara 서버에 연결되지 않았습니다.".to_string()),
+                installs: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let message = match client.uninstall_mcp_marketplace(&install_id).await {
                 Ok(()) => Some("MCP 서버를 제거했습니다.".to_string()),
-                Err(err) => Some(format!("제거 실패: {err}")),
+                Err(err) => Some(format_refusal_or_fallback(&err, "제거 실패")),
             };
             let installs = client
                 .list_mcp_marketplace_installs()

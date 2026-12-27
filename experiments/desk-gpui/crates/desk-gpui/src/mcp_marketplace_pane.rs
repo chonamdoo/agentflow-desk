@@ -276,6 +276,30 @@ pub struct McpMarketplacePane {
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
+pub fn mcp_actions_locked(connected: bool, read_only_connection: bool) -> bool {
+    !connected || read_only_connection
+}
+
+pub fn mcp_local_owner_locked(
+    connected: bool,
+    read_only_connection: bool,
+    is_remote_connection: bool,
+) -> bool {
+    mcp_actions_locked(connected, read_only_connection) || is_remote_connection
+}
+
+pub fn mcp_custom_add_locked(
+    connected: bool,
+    read_only_connection: bool,
+    is_remote_connection: bool,
+    loading: bool,
+    installs_loaded: bool,
+) -> bool {
+    mcp_local_owner_locked(connected, read_only_connection, is_remote_connection)
+        || loading
+        || !installs_loaded
+}
+
 impl McpMarketplacePane {
     pub fn new(cx: &mut Context<Self>, callbacks: McpMarketplaceCallbacks) -> Self {
         Self {
@@ -306,15 +330,25 @@ impl McpMarketplacePane {
     }
 
     pub fn actions_locked(&self) -> bool {
-        !self.connected || self.read_only_connection
+        mcp_actions_locked(self.connected, self.read_only_connection)
     }
 
     pub fn local_owner_locked(&self) -> bool {
-        self.actions_locked() || self.is_remote_connection
+        mcp_local_owner_locked(
+            self.connected,
+            self.read_only_connection,
+            self.is_remote_connection,
+        )
     }
 
     pub fn custom_add_locked(&self) -> bool {
-        self.local_owner_locked() || self.loading || !self.installs_loaded
+        mcp_custom_add_locked(
+            self.connected,
+            self.read_only_connection,
+            self.is_remote_connection,
+            self.loading,
+            self.installs_loaded,
+        )
     }
 
     pub fn reset_for_connection(&mut self, is_remote: bool) {
@@ -448,9 +482,9 @@ impl McpMarketplacePane {
         let next_enabled = !install.enabled;
         let locked = self.actions_locked();
         let oauth_register_locked = self.local_owner_locked();
-        let busy = self.busy_install_id.as_deref() == Some(install.install_id.as_str());
-        let row_disabled = busy || locked;
-        let oauth_register_disabled = busy || oauth_register_locked;
+        let any_busy = self.busy_install_id.is_some();
+        let row_disabled = any_busy || locked;
+        let oauth_register_disabled = any_busy || oauth_register_locked;
         let on_test = self.callbacks.on_test_install.clone();
         let on_toggle = self.callbacks.on_toggle_install.clone();
         let on_uninstall = self.callbacks.on_uninstall.clone();
@@ -1601,14 +1635,23 @@ impl Render for McpMarketplacePane {
                                     .py(px(space::S1U))
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .when(self.connected && !self.loading, |d| {
+                                        d.hover(|s| s.bg(rgb(palette.s3)))
+                                    })
                                     .border_1()
                                     .border_color(rgba(palette.line2))
                                     .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg2))
-                                    .cursor_pointer()
+                                    .text_color(if self.connected && !self.loading {
+                                        rgb(palette.fg2)
+                                    } else {
+                                        rgb(palette.fg4)
+                                    })
+                                    .when(self.connected && !self.loading, |d| d.cursor_pointer())
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.connected || this.loading {
+                                            return;
+                                        }
                                         this.loading = true;
                                         cx.notify();
                                         on_refresh();
@@ -1967,47 +2010,52 @@ mod tests {
 
     #[test]
     fn remote_and_loading_guards_lock_only_local_owner_and_custom_add() {
-        let mut connected = true;
-        let mut read_only = false;
-        let mut remote = false;
-        let mut loading = false;
-        let mut installs_loaded = false;
-        let eval = |c: bool, r: bool, rm: bool, l: bool, il: bool| {
-            let actions_locked = !c || r;
-            let local_owner_locked = actions_locked || rm;
-            let custom_add_locked = local_owner_locked || l || !il;
-            (actions_locked, local_owner_locked, custom_add_locked)
-        };
         assert_eq!(
-            eval(connected, read_only, remote, loading, installs_loaded),
+            (
+                mcp_actions_locked(true, false),
+                mcp_local_owner_locked(true, false, false),
+                mcp_custom_add_locked(true, false, false, false, false),
+            ),
             (false, false, true)
         );
-        installs_loaded = true;
         assert_eq!(
-            eval(connected, read_only, remote, loading, installs_loaded),
+            (
+                mcp_actions_locked(true, false),
+                mcp_local_owner_locked(true, false, false),
+                mcp_custom_add_locked(true, false, false, false, true),
+            ),
             (false, false, false)
         );
-        loading = true;
         assert_eq!(
-            eval(connected, read_only, remote, loading, installs_loaded),
+            (
+                mcp_actions_locked(true, false),
+                mcp_local_owner_locked(true, false, false),
+                mcp_custom_add_locked(true, false, false, true, true),
+            ),
             (false, false, true)
         );
-        loading = false;
-        remote = true;
         assert_eq!(
-            eval(connected, read_only, remote, loading, installs_loaded),
+            (
+                mcp_actions_locked(true, false),
+                mcp_local_owner_locked(true, false, true),
+                mcp_custom_add_locked(true, false, true, false, true),
+            ),
             (false, true, true)
         );
-        read_only = true;
         assert_eq!(
-            eval(connected, read_only, remote, loading, installs_loaded),
+            (
+                mcp_actions_locked(true, true),
+                mcp_local_owner_locked(true, true, true),
+                mcp_custom_add_locked(true, true, true, false, true),
+            ),
             (true, true, true)
         );
-        connected = false;
-        read_only = false;
-        remote = false;
         assert_eq!(
-            eval(connected, read_only, remote, loading, installs_loaded),
+            (
+                mcp_actions_locked(false, false),
+                mcp_local_owner_locked(false, false, false),
+                mcp_custom_add_locked(false, false, false, false, true),
+            ),
             (true, true, true)
         );
     }

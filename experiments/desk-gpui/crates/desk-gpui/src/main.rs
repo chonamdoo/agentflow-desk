@@ -208,7 +208,7 @@ use crate::health_studio::{HealthStudioCallbacks, HealthStudioPane};
 use crate::icons::{DeskAssets, IconName, icon_svg};
 use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::mcp_install_modal::{
-    McpInstallCallbacks, McpInstallModal, McpInstallPaste, McpInstallStep,
+    McpInstallCallbacks, McpInstallModal, McpInstallPaste,
 };
 use crate::mcp_marketplace_pane::{
     McpMarketplaceCallbacks, McpMarketplacePane, McpMarketplaceSearchPaste,
@@ -5647,8 +5647,9 @@ impl DeskApp {
         let mcp_oauth_refresh_backend = backend.clone();
         let mcp_toggle_backend = backend.clone();
         let mcp_uninstall_backend = backend.clone();
+        let mcp_install_is_remote = initial_connection_mode.is_remote();
         let mcp_marketplace_pane = cx.new(|cx| {
-            McpMarketplacePane::new(
+            let mut pane = McpMarketplacePane::new(
                 cx,
                 McpMarketplaceCallbacks {
                     on_refresh: Arc::new(move || {
@@ -5685,7 +5686,9 @@ impl DeskApp {
                             .try_send(BackendMsg::OpenConnectWizard(Some(kind)));
                     }),
                 },
-            )
+            );
+            pane.is_remote_connection = mcp_install_is_remote;
+            pane
         });
         let mcp_preview_backend = backend.clone();
         let mcp_preview_test_backend = backend.clone();
@@ -5698,8 +5701,8 @@ impl DeskApp {
             McpInstallModal::new(
                 cx,
                 McpInstallCallbacks {
-                    on_request_preview: Arc::new(move |req| {
-                        mcp_preview_backend.preview_mcp_marketplace(req);
+                    on_request_preview: Arc::new(move |request_id, req| {
+                        mcp_preview_backend.preview_mcp_marketplace(request_id, req);
                     }),
                     on_test_preview: Arc::new(move |form_rev, req| {
                         mcp_preview_test_backend.preview_test_mcp_marketplace(Some(form_rev), req);
@@ -10685,6 +10688,12 @@ impl DeskApp {
                     pane.connected = false;
                     cx.notify();
                 });
+                self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                    pane.connected = false;
+                    pane.busy_install_id = None;
+                    cx.notify();
+                });
+                self.close_mcp_install_modal_and_clear_secrets(cx);
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.on_work_items_connection_reset();
                     cx.notify();
@@ -10733,6 +10742,12 @@ impl DeskApp {
                     pane.connected = false;
                     cx.notify();
                 });
+                self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                    pane.connected = false;
+                    pane.busy_install_id = None;
+                    cx.notify();
+                });
+                self.close_mcp_install_modal_and_clear_secrets(cx);
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.on_work_items_connection_reset();
                     cx.notify();
@@ -10775,6 +10790,12 @@ impl DeskApp {
                     pane.connected = false;
                     cx.notify();
                 });
+                self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                    pane.connected = false;
+                    pane.busy_install_id = None;
+                    cx.notify();
+                });
+                self.close_mcp_install_modal_and_clear_secrets(cx);
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.on_work_items_connection_reset();
                     cx.notify();
@@ -16547,6 +16568,10 @@ impl DeskApp {
                 self.apply_bots_action_result(result, true, cx);
             }
             BackendMsg::OpenMcpMarketplaceInstall { entry, existing } => {
+                let locked = self.mcp_marketplace_pane.read(cx).actions_locked();
+                if locked || self.mcp_install_modal.read(cx).state.is_busy() {
+                    return;
+                }
                 let bot_opts = self.bot_options.clone();
                 let mcp_registry = self.provider_registry.clone();
                 self.show_mcp_install_modal = true;
@@ -16621,25 +16646,14 @@ impl DeskApp {
                     });
                 }
             },
-            BackendMsg::McpMarketplacePreviewLoaded(result) => match result {
-                Ok(preview) => {
-                    self.mcp_install_modal.update(cx, |modal, cx| {
-                        modal.state.submitting_preview = false;
-                        modal.state.preview = Some(*preview);
-                        modal.state.step = McpInstallStep::Confirm;
-                        modal.state.confirmed_by_owner = false;
-                        modal.state.error_message = None;
+            BackendMsg::McpMarketplacePreviewLoaded { request_id, result } => {
+                self.mcp_install_modal.update(cx, |modal, cx| {
+                    let mapped = result.map(|b| *b);
+                    if modal.state.apply_preview_result(request_id, mapped) {
                         cx.notify();
-                    });
-                }
-                Err(err) => {
-                    self.mcp_install_modal.update(cx, |modal, cx| {
-                        modal.state.submitting_preview = false;
-                        modal.state.error_message = Some(err);
-                        cx.notify();
-                    });
-                }
-            },
+                    }
+                });
+            }
             BackendMsg::McpMarketplacePreviewTestLoaded { form_rev, result } => {
                 self.mcp_install_modal.update(cx, |modal, cx| {
                     let rev = form_rev.unwrap_or(modal.state.form_rev);
@@ -16654,13 +16668,12 @@ impl DeskApp {
                     Some(id) => self.mcp_install_modal.read(cx).state.is_submit_current(id),
                     None => true,
                 };
-                if !is_current {
-                    return;
-                }
                 match result {
                     Ok((installed, warnings)) => {
                         let warn_banner = backend::format_vault_warnings(&warnings);
-                        self.close_mcp_install_modal_and_clear_secrets(cx);
+                        if is_current {
+                            self.close_mcp_install_modal_and_clear_secrets(cx);
+                        }
                         self.mcp_marketplace_pane.update(cx, |pane, cx| {
                             pane.status_message =
                                 Some(format!("{} 설치가 완료되었습니다.", installed.title_ko));
@@ -16682,6 +16695,9 @@ impl DeskApp {
                         cx.notify();
                     }
                     Err(err) => {
+                        if !is_current {
+                            return;
+                        }
                         self.mcp_install_modal.update(cx, |modal, cx| {
                             let id = request_id
                                 .or(modal.state.in_flight_submit_id)
@@ -16694,18 +16710,17 @@ impl DeskApp {
                 }
             }
             BackendMsg::McpOAuthTokenSaved { request_id, result } => {
-                if !self
+                let is_current = self
                     .mcp_install_modal
                     .read(cx)
                     .state
-                    .is_submit_current(request_id)
-                {
-                    return;
-                }
+                    .is_submit_current(request_id);
                 match result {
                     Ok((installed, warnings)) => {
                         let warn_banner = backend::format_vault_warnings(&warnings);
-                        self.close_mcp_install_modal_and_clear_secrets(cx);
+                        if is_current {
+                            self.close_mcp_install_modal_and_clear_secrets(cx);
+                        }
                         self.mcp_marketplace_pane.update(cx, |pane, cx| {
                             pane.status_message = Some(format!(
                                 "{} OAuth 토큰을 저장했습니다.",
@@ -16720,6 +16735,9 @@ impl DeskApp {
                         cx.notify();
                     }
                     Err(err) => {
+                        if !is_current {
+                            return;
+                        }
                         self.mcp_install_modal.update(cx, |modal, cx| {
                             if modal.state.on_submit_error(request_id, err) {
                                 cx.notify();

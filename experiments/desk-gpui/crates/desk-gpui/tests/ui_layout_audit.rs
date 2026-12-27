@@ -1136,7 +1136,7 @@ fn audit_other_modals(
         let mut m = McpInstallModal::new(
             cx,
             McpInstallCallbacks {
-                on_request_preview: Arc::new(|_| {}),
+                on_request_preview: Arc::new(|_, _| {}),
                 on_test_preview: Arc::new(|_, _| {}),
                 on_confirm_install: Arc::new(|_, _| {}),
                 on_test_custom: Arc::new(|_, _| {}),

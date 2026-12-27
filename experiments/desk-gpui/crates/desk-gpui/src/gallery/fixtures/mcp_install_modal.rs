@@ -165,7 +165,7 @@ fn modal_view(fx: &mut FixtureCx, configure_fn: fn(&mut McpInstallModal)) -> Gal
         let mut modal = McpInstallModal::new(
             cx,
             McpInstallCallbacks {
-                on_request_preview: Arc::new(|_| {}),
+                on_request_preview: Arc::new(|_, _| {}),
                 on_test_preview: Arc::new(|_, _| {}),
                 on_confirm_install: Arc::new(|_, _| {}),
                 on_test_custom: Arc::new(|_, _| {}),
