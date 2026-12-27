@@ -383,6 +383,8 @@ pub enum BackendMsg {
     StateUpdated(Box<DeskState>),
     ConnectionSnapshotUpdated(u64, Box<DeskState>),
     StateError(String),
+    RealtimeConnectionBound,
+    RealtimeGapResynced,
     RealtimeResynced,
     ProvidersUpdated {
         connection: u64,
@@ -2116,12 +2118,39 @@ pub const RECONNECT_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(60);
 const CRASH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+pub fn apply_bounded_jitter(base: Duration, seed: u64, attempt: u32, max: Duration) -> Duration {
+    if base.is_zero() || max.is_zero() {
+        return Duration::ZERO;
+    }
+    let capped_max = max.as_nanos();
+    let base_nanos = base.as_nanos().min(capped_max);
+    let spread = base_nanos / 5;
+    let lo = base_nanos.saturating_sub(spread);
+    let hi = base_nanos.saturating_add(spread).min(capped_max);
+    if hi <= lo {
+        let secs = (lo / 1_000_000_000) as u64;
+        let subsec = (lo % 1_000_000_000) as u32;
+        return Duration::new(secs, subsec).min(max);
+    }
+    let mut state = seed
+        ^ u64::from(attempt)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mixed = u128::from(desk_protocol::resilience::splitmix64(&mut state));
+    let span = hi - lo;
+    let total = lo + (mixed % (span + 1));
+    let secs = (total / 1_000_000_000) as u64;
+    let subsec = (total % 1_000_000_000) as u32;
+    Duration::new(secs, subsec).min(max)
+}
+
 /// Class A bounded exponential backoff state (`1s -> 2s -> ... -> 60s`) with explicit reset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundedReconnectBackoff {
     initial: Duration,
     max: Duration,
     attempt: u32,
+    jitter_seed: Option<u64>,
 }
 
 impl Default for BoundedReconnectBackoff {
@@ -2137,13 +2166,23 @@ impl BoundedReconnectBackoff {
             initial,
             max: max.max(initial),
             attempt: 0,
+            jitter_seed: None,
         }
+    }
+
+    pub fn with_jitter_seed(mut self, seed: u64) -> Self {
+        self.jitter_seed = Some(seed);
+        self
     }
 
     /// Returns the delay for the current failure attempt without advancing.
     pub fn current_delay(&self) -> Duration {
         let shift = self.attempt.min(31);
-        self.initial.saturating_mul(1u32 << shift).min(self.max)
+        let base = self.initial.saturating_mul(1u32 << shift).min(self.max);
+        match self.jitter_seed {
+            Some(seed) => apply_bounded_jitter(base, seed, self.attempt, self.max),
+            None => base,
+        }
     }
 
     /// Returns the delay for the current attempt and advances the exponential counter.
@@ -2328,6 +2367,7 @@ struct ManagedSupervisorContext {
     shutdown_rx: watch::Receiver<bool>,
     reset_rx: watch::Receiver<u64>,
     policy: CrashRestartPolicy,
+    mcp_preview_cache: Arc<Mutex<McpPreviewCache>>,
 }
 
 async fn supervise_managed_server_with_restart<F, Fut>(
@@ -2338,7 +2378,8 @@ async fn supervise_managed_server_with_restart<F, Fut>(
     Fut: std::future::Future<Output = Result<Option<RestartedManagedDesk>>>,
 {
     let mut backoff =
-        BoundedReconnectBackoff::new(ctx.policy.initial_backoff, ctx.policy.max_backoff);
+        BoundedReconnectBackoff::new(ctx.policy.initial_backoff, ctx.policy.max_backoff)
+            .with_jitter_seed(snapshot_jitter_seed());
     let mut healthy_since = Instant::now();
 
     loop {
@@ -2442,6 +2483,10 @@ async fn supervise_managed_server_with_restart<F, Fut>(
                         &restarted.client,
                         restarted.connection_mode.clone(),
                     );
+                    ctx.mcp_preview_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .invalidate_all();
                     if let Some(mut old_tunnel) = register_connected_in_pool(
                         &ctx.host_pool,
                         &restarted.client,
@@ -2534,7 +2579,8 @@ struct BotComputerStreamLoop {
 }
 
 async fn run_bot_computer_stream_loop(mut params: BotComputerStreamLoop) {
-    let mut backoff = BoundedReconnectBackoff::new(params.initial_backoff, params.max_backoff);
+    let mut backoff = BoundedReconnectBackoff::new(params.initial_backoff, params.max_backoff)
+        .with_jitter_seed(snapshot_jitter_seed());
     loop {
         if *params.shutdown_rx.borrow()
             || params.generation.load(Ordering::Acquire) != params.conn_gen
@@ -2636,6 +2682,93 @@ impl Drop for CliUpdatePollerGuard {
     }
 }
 
+const MCP_PREVIEW_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type McpPreviewCacheKey = (u64, Option<String>, Option<String>);
+
+enum McpPreviewFetchStart {
+    Hit(Vec<McpPreviewServer>),
+    Coalesced,
+    Fetch { epoch: u64 },
+}
+
+struct McpPreviewCacheEntry {
+    cached_at: Instant,
+    servers: Vec<McpPreviewServer>,
+}
+
+struct McpPreviewCache {
+    epoch: u64,
+    ttl: Duration,
+    entries: HashMap<McpPreviewCacheKey, McpPreviewCacheEntry>,
+    in_flight: HashMap<McpPreviewCacheKey, u64>,
+}
+
+impl Default for McpPreviewCache {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            ttl: MCP_PREVIEW_CACHE_TTL,
+            entries: HashMap::new(),
+            in_flight: HashMap::new(),
+        }
+    }
+}
+
+impl McpPreviewCache {
+    fn begin(
+        &mut self,
+        key: McpPreviewCacheKey,
+        force: bool,
+        now: Instant,
+    ) -> McpPreviewFetchStart {
+        if !force {
+            if let Some(entry) = self.entries.get(&key) {
+                if now.duration_since(entry.cached_at) < self.ttl {
+                    return McpPreviewFetchStart::Hit(entry.servers.clone());
+                }
+                self.entries.remove(&key);
+            }
+            if self.in_flight.get(&key) == Some(&self.epoch) {
+                return McpPreviewFetchStart::Coalesced;
+            }
+        }
+        let epoch = self.epoch;
+        self.in_flight.insert(key, epoch);
+        McpPreviewFetchStart::Fetch { epoch }
+    }
+
+    fn finish(
+        &mut self,
+        epoch: u64,
+        key: &McpPreviewCacheKey,
+        result: Option<Vec<McpPreviewServer>>,
+        still_current_gen: bool,
+        now: Instant,
+    ) -> bool {
+        if self.in_flight.get(key) == Some(&epoch) {
+            self.in_flight.remove(key);
+        }
+        let accept = epoch == self.epoch && still_current_gen;
+        if accept && let Some(servers) = result {
+            self.entries.insert(
+                key.clone(),
+                McpPreviewCacheEntry {
+                    cached_at: now,
+                    servers,
+                },
+            );
+        }
+        accept
+    }
+
+    fn invalidate_all(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.entries.clear();
+        self.in_flight.clear();
+    }
+}
+
 pub struct BackendController {
     pub runtime: Arc<Runtime>,
     pub ui_tx: async_channel::Sender<BackendMsg>,
@@ -2679,6 +2812,7 @@ pub struct BackendController {
     in_flight_script_approvals: Arc<Mutex<HashSet<(u64, String)>>>,
     read_only_script_conn_gen: Arc<Mutex<Option<u64>>>,
     computer_stream_slot: Arc<Mutex<Option<ComputerStream>>>,
+    mcp_preview_cache: Arc<Mutex<McpPreviewCache>>,
     room_outbox_dir: OnceLock<std::path::PathBuf>,
 }
 
@@ -3056,6 +3190,7 @@ impl BackendController {
             in_flight_script_approvals: Arc::new(Mutex::new(HashSet::new())),
             read_only_script_conn_gen: Arc::new(Mutex::new(None)),
             computer_stream_slot,
+            mcp_preview_cache: Arc::new(Mutex::new(McpPreviewCache::default())),
             room_outbox_dir: OnceLock::new(),
         }
     }
@@ -3283,6 +3418,7 @@ impl BackendController {
                 shutdown_rx: self.shutdown_tx.subscribe(),
                 reset_rx: self.manual_reset_tx.subscribe(),
                 policy: CrashRestartPolicy::default(),
+                mcp_preview_cache: self.mcp_preview_cache.clone(),
             };
             spawn_managed_server_supervisor(
                 &self.runtime,
@@ -3582,6 +3718,7 @@ impl BackendController {
         self.host_status_epoch.fetch_add(1, Ordering::AcqRel);
         self.trigger_manual_reconnect_reset();
         self.clear_all_bot_patch_state();
+        self.invalidate_mcp_preview_cache();
         let tx = self.ui_tx.clone();
         let _ = tx.try_send(BackendMsg::ConnectionGenerationChanged);
 
@@ -3661,6 +3798,7 @@ impl BackendController {
             });
         }
         self.clear_all_bot_patch_state();
+        self.invalidate_mcp_preview_cache();
         let tx = self.ui_tx.clone();
         let runtime_handle = self.runtime.handle().clone();
         let client_slot = self.client_slot.clone();
@@ -3672,6 +3810,7 @@ impl BackendController {
         let managed_slot = self.managed_server_slot.clone();
         let supervisor_gen = self.managed_supervisor_gen.clone();
         let supervisor_handle = self.managed_supervisor_handle.clone();
+        let mcp_preview_cache = self.mcp_preview_cache.clone();
         let shutdown_rx = self.shutdown_tx.subscribe();
         let reset_rx = self.manual_reset_tx.subscribe();
 
@@ -3913,6 +4052,7 @@ impl BackendController {
                             shutdown_rx: shutdown_rx.clone(),
                             reset_rx: reset_rx.clone(),
                             policy: CrashRestartPolicy::default(),
+                            mcp_preview_cache: mcp_preview_cache.clone(),
                         };
                         let args_for_sup = args.clone();
                         let sup_handle = runtime_handle.spawn(async move {
@@ -6151,24 +6291,94 @@ impl BackendController {
         });
     }
 
+    pub fn invalidate_mcp_preview_cache(&self) {
+        self.mcp_preview_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .invalidate_all();
+    }
+
     pub fn refresh_mcp_preview(&self, project_id: Option<String>, bot_id: Option<String>) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            return;
+        let (client, expected_gen) = {
+            let slot = self.client_slot.lock().expect("client");
+            let Some(client) = slot.clone() else {
+                return;
+            };
+            (client, self.connection_generation())
         };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let servers = client
-                .preview_mcp_servers(project_id.as_deref(), bot_id.as_deref())
-                .await
-                .map(|r| r.servers)
-                .unwrap_or_default();
-            let _ = tx
-                .send(BackendMsg::McpPreviewLoaded {
+        let key = (expected_gen, project_id.clone(), bot_id.clone());
+        let mut epoch = match self
+            .mcp_preview_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin(key.clone(), false, Instant::now())
+        {
+            McpPreviewFetchStart::Hit(servers) => {
+                let _ = self.ui_tx.try_send(BackendMsg::McpPreviewLoaded {
                     project_id,
                     bot_id,
                     servers,
-                })
-                .await;
+                });
+                return;
+            }
+            McpPreviewFetchStart::Coalesced => return,
+            McpPreviewFetchStart::Fetch { epoch } => epoch,
+        };
+        let tx = self.ui_tx.clone();
+        let cache = self.mcp_preview_cache.clone();
+        let rt_gen = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            let mut retried = false;
+            loop {
+                let fetched = client
+                    .preview_mcp_servers(project_id.as_deref(), bot_id.as_deref())
+                    .await
+                    .map(|r| r.servers)
+                    .ok();
+                let still_current = rt_gen.load(Ordering::Acquire) == expected_gen;
+                let accept = cache.lock().unwrap_or_else(PoisonError::into_inner).finish(
+                    epoch,
+                    &key,
+                    fetched.clone(),
+                    still_current,
+                    Instant::now(),
+                );
+                if accept {
+                    let _ = tx
+                        .send(BackendMsg::McpPreviewLoaded {
+                            project_id,
+                            bot_id,
+                            servers: fetched.unwrap_or_default(),
+                        })
+                        .await;
+                    break;
+                }
+                if !still_current || retried {
+                    break;
+                }
+                retried = true;
+                let next = cache.lock().unwrap_or_else(PoisonError::into_inner).begin(
+                    key.clone(),
+                    false,
+                    Instant::now(),
+                );
+                match next {
+                    McpPreviewFetchStart::Hit(servers) => {
+                        let _ = tx
+                            .send(BackendMsg::McpPreviewLoaded {
+                                project_id,
+                                bot_id,
+                                servers,
+                            })
+                            .await;
+                        break;
+                    }
+                    McpPreviewFetchStart::Coalesced => break,
+                    McpPreviewFetchStart::Fetch { epoch: next_epoch } => {
+                        epoch = next_epoch;
+                    }
+                }
+            }
         });
     }
 
@@ -12323,12 +12533,17 @@ impl BackendController {
             });
             return;
         };
+        let cache = self.mcp_preview_cache.clone();
         self.runtime.spawn(async move {
             let result = client
                 .install_mcp_marketplace(&req)
                 .await
                 .map(|env| (Box::new(env.install), env.vault_warnings))
                 .map_err(|e| format_refusal_or_fallback(&e, "MCP 도구를 설치하지 못했습니다"));
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let _ = tx
                 .send(BackendMsg::McpMarketplaceInstalled {
                     request_id: Some(request_id),
@@ -12375,12 +12590,17 @@ impl BackendController {
             });
             return;
         };
+        let cache = self.mcp_preview_cache.clone();
         self.runtime.spawn(async move {
             let result = client
                 .install_custom_mcp_marketplace(&req)
                 .await
                 .map(|env| (Box::new(env.install), env.vault_warnings))
                 .map_err(|e| format_refusal_or_fallback(&e, "직접 추가 MCP를 등록하지 못했습니다"));
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let _ = tx
                 .send(BackendMsg::McpMarketplaceInstalled {
                     request_id: Some(request_id),
@@ -12404,12 +12624,17 @@ impl BackendController {
             });
             return;
         };
+        let cache = self.mcp_preview_cache.clone();
         self.runtime.spawn(async move {
             let result = client
                 .save_mcp_oauth_token(&install_id, &req)
                 .await
                 .map(|env| (Box::new(env.install), env.vault_warnings))
                 .map_err(|e| format_refusal_or_fallback(&e, "OAuth 토큰을 저장하지 못했습니다"));
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let _ = tx
                 .send(BackendMsg::McpOAuthTokenSaved { request_id, result })
                 .await;
@@ -12425,6 +12650,7 @@ impl BackendController {
             });
             return;
         };
+        let cache = self.mcp_preview_cache.clone();
         self.runtime.spawn(async move {
             let message = match client.refresh_mcp_oauth_token(&install_id).await {
                 Ok(env) => Some(format!(
@@ -12436,6 +12662,10 @@ impl BackendController {
                     "OAuth 토큰을 갱신하지 못했습니다",
                 )),
             };
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let installs = client
                 .list_mcp_marketplace_installs()
                 .await
@@ -12456,8 +12686,13 @@ impl BackendController {
             });
             return;
         };
+        let cache = self.mcp_preview_cache.clone();
         self.runtime.spawn(async move {
             let outcome = client.test_mcp_marketplace_install(&install_id).await;
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let message = match &outcome {
                 Ok(resp) => match &resp.result {
                     McpServerTestResult::Ok { tool_count, .. } => {
@@ -12487,6 +12722,7 @@ impl BackendController {
             });
             return;
         };
+        let cache = self.mcp_preview_cache.clone();
         self.runtime.spawn(async move {
             let req = McpMarketplaceToggleRequest {
                 enabled: Some(enabled),
@@ -12497,6 +12733,10 @@ impl BackendController {
             let action = client
                 .toggle_mcp_marketplace_install(&install_id, &req)
                 .await;
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let message = match action {
                 Ok(env) => Some(if env.install.enabled {
                     format!("{} 활성화됨", env.install.title_ko)
@@ -12525,11 +12765,16 @@ impl BackendController {
             });
             return;
         };
+        let cache = self.mcp_preview_cache.clone();
         self.runtime.spawn(async move {
             let message = match client.uninstall_mcp_marketplace(&install_id).await {
                 Ok(()) => Some("MCP 서버를 제거했습니다.".to_string()),
                 Err(err) => Some(format_refusal_or_fallback(&err, "제거 실패")),
             };
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let installs = client
                 .list_mcp_marketplace_installs()
                 .await
@@ -14282,11 +14527,13 @@ fn is_transient_snapshot_error(err: &DeskError) -> bool {
 }
 
 fn snapshot_jitter_seed() -> u64 {
+    static JITTER_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
-    nanos ^ (u64::from(std::process::id()) << 32)
+    let seq = JITTER_SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    nanos ^ (u64::from(std::process::id()) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: u64) -> Duration {
@@ -15211,9 +15458,8 @@ pub fn map_realtime_notice_to_backend_msg(
                 Some(BackendMsg::BotScopeChanged(bot_id))
             }
         }
-        RealtimeNotice::Resynced { .. } | RealtimeNotice::ConnectionBound => {
-            Some(BackendMsg::RealtimeResynced)
-        }
+        RealtimeNotice::ConnectionBound => Some(BackendMsg::RealtimeConnectionBound),
+        RealtimeNotice::Resynced { .. } => Some(BackendMsg::RealtimeGapResynced),
         RealtimeNotice::HeartbeatAck => Some(BackendMsg::HeartbeatAck),
         RealtimeNotice::HeartbeatMissed => Some(BackendMsg::HeartbeatMissed),
         RealtimeNotice::HostModeChanged { mode, .. } => Some(BackendMsg::HostModeChanged(mode)),
@@ -20089,7 +20335,17 @@ Idle: 2
         ));
         assert!(matches!(
             map_realtime_notice_to_backend_msg(RealtimeNotice::ConnectionBound, 3),
-            Some(BackendMsg::RealtimeResynced)
+            Some(BackendMsg::RealtimeConnectionBound)
+        ));
+        assert!(matches!(
+            map_realtime_notice_to_backend_msg(
+                RealtimeNotice::Resynced {
+                    reason: desk_protocol::types::ResyncReason::Gap,
+                    seq: 12,
+                },
+                3
+            ),
+            Some(BackendMsg::RealtimeGapResynced)
         ));
     }
 
@@ -23829,6 +24085,7 @@ Idle: 2
                 poll_interval: Duration::from_millis(5),
                 reset_after_uptime: Duration::from_secs(30),
             },
+            mcp_preview_cache: Arc::new(Mutex::new(McpPreviewCache::default())),
         };
 
         let sup_task = tokio::spawn(async move {
@@ -23957,6 +24214,7 @@ Idle: 2
                 poll_interval: Duration::from_millis(5),
                 reset_after_uptime: Duration::from_secs(30),
             },
+            mcp_preview_cache: Arc::new(Mutex::new(McpPreviewCache::default())),
         };
         let attempts = Arc::new(AtomicU64::new(0));
         let attempts_cb = attempts.clone();
@@ -24221,6 +24479,7 @@ Idle: 2
                 poll_interval: Duration::from_millis(5),
                 reset_after_uptime: Duration::from_secs(60),
             },
+            mcp_preview_cache: Arc::new(Mutex::new(McpPreviewCache::default())),
         };
 
         let sup_task = tokio::spawn(async move {
@@ -25733,5 +25992,512 @@ Idle: 2
             resolve_reinstall_refresh_providers("acme-ai", &[]),
             vec!["acme-ai"]
         );
+    }
+
+    #[test]
+    fn g3_preview_mcp_servers_caches_coalesces_and_invalidates() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let (addr, server) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 2048];
+                    if stream.read(&mut buf).await.unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let n = hits_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    let body = serde_json::json!({
+                        "servers": [{
+                            "id": format!("inst-{n}"),
+                            "name": "테스트",
+                            "transport": "stdio",
+                            "status": "ready"
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            (addr, server)
+        });
+
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&rt), tx);
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "t".repeat(32)).expect("c"))
+                .expect("client");
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+
+        rt.block_on(async {
+            backend.refresh_mcp_preview(Some("proj-1".into()), Some("bot-1".into()));
+            let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("first timeout")
+                .expect("first msg");
+            assert!(matches!(
+                &first,
+                BackendMsg::McpPreviewLoaded { servers, .. }
+                    if servers.first().map(|s| s.id.as_str()) == Some("inst-1")
+            ));
+            assert_eq!(hits.load(Ordering::Acquire), 1);
+
+            for _ in 0..9 {
+                backend.refresh_mcp_preview(Some("proj-1".into()), Some("bot-1".into()));
+                let cached = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                    .await
+                    .expect("cached timeout")
+                    .expect("cached msg");
+                assert!(matches!(
+                    &cached,
+                    BackendMsg::McpPreviewLoaded { servers, .. }
+                        if servers.first().map(|s| s.id.as_str()) == Some("inst-1")
+                ));
+            }
+            assert_eq!(hits.load(Ordering::Acquire), 1);
+
+            backend.invalidate_mcp_preview_cache();
+            backend.refresh_mcp_preview(Some("proj-1".into()), Some("bot-1".into()));
+            let after_mut = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("mut timeout")
+                .expect("mut msg");
+            assert!(matches!(
+                &after_mut,
+                BackendMsg::McpPreviewLoaded { servers, .. }
+                    if servers.first().map(|s| s.id.as_str()) == Some("inst-2")
+            ));
+            assert_eq!(hits.load(Ordering::Acquire), 2);
+
+            install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+            backend.refresh_mcp_preview(Some("proj-1".into()), Some("bot-1".into()));
+            let after_conn = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("conn timeout")
+                .expect("conn msg");
+            assert!(matches!(
+                &after_conn,
+                BackendMsg::McpPreviewLoaded { servers, .. }
+                    if servers.first().map(|s| s.id.as_str()) == Some("inst-3")
+            ));
+            assert_eq!(hits.load(Ordering::Acquire), 3);
+
+            backend.invalidate_mcp_preview_cache();
+            for _ in 0..5 {
+                backend.refresh_mcp_preview(Some("proj-2".into()), None);
+            }
+            let coalesced = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("coalesced timeout")
+                .expect("coalesced msg");
+            assert!(matches!(
+                &coalesced,
+                BackendMsg::McpPreviewLoaded { servers, .. }
+                    if servers.first().map(|s| s.id.as_str()) == Some("inst-4")
+            ));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(hits.load(Ordering::Acquire), 4);
+        });
+
+        server.abort();
+        drop(backend);
+    }
+
+    #[tokio::test]
+    async fn g2_reconnect_emits_zero_extra_snapshots_on_bound_and_one_on_resync() {
+        use base64::Engine as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn ws_send_text(stream: &mut tokio::net::TcpStream, text: &str) -> bool {
+            let bytes = text.as_bytes();
+            let mut frame = Vec::with_capacity(bytes.len() + 4);
+            frame.push(0x81);
+            if bytes.len() < 126 {
+                frame.push(bytes.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(bytes);
+            stream.write_all(&frame).await.is_ok()
+        }
+
+        async fn ws_read_one_frame(stream: &mut tokio::net::TcpStream) -> bool {
+            let mut hdr = [0u8; 2];
+            if stream.read_exact(&mut hdr).await.is_err() {
+                return false;
+            }
+            let masked = (hdr[1] & 0x80) != 0;
+            let len = (hdr[1] & 0x7f) as usize;
+            let ext_len = if len == 126 {
+                let mut b = [0u8; 2];
+                if stream.read_exact(&mut b).await.is_err() {
+                    return false;
+                }
+                u16::from_be_bytes(b) as usize
+            } else {
+                len
+            };
+            let mask_bytes = if masked { 4 } else { 0 };
+            let mut rest = vec![0u8; mask_bytes + ext_len];
+            stream.read_exact(&mut rest).await.is_ok()
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let snapshot_hits = Arc::new(AtomicU64::new(0));
+        let snapshot_hits_srv = Arc::clone(&snapshot_hits);
+        let ws_round = Arc::new(AtomicU64::new(0));
+        let ws_round_srv = Arc::clone(&ws_round);
+        let drop_first = Arc::new(tokio::sync::Notify::new());
+        let drop_first_srv = Arc::clone(&drop_first);
+        let send_resync = Arc::new(tokio::sync::Notify::new());
+        let send_resync_srv = Arc::clone(&send_resync);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if req.starts_with("GET /api/snapshot ") {
+                    let count = snapshot_hits_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    let body = serde_json::json!({
+                        "seq": count * 10,
+                        "runner": { "state": "connected" },
+                        "projects": [],
+                        "sessions": [],
+                        "inbox": []
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    continue;
+                }
+                if req.starts_with("GET /ws ") {
+                    let key = req
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let accept_src = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                    let digest = ring::digest::digest(
+                        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                        accept_src.as_bytes(),
+                    );
+                    let accept = base64::engine::general_purpose::STANDARD.encode(digest.as_ref());
+                    let upgrade = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    let round = ws_round_srv.fetch_add(1, Ordering::AcqRel);
+                    let drop_notify = Arc::clone(&drop_first_srv);
+                    let resync_notify = Arc::clone(&send_resync_srv);
+                    tokio::spawn(async move {
+                        if stream.write_all(upgrade.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let cid = format!("wsc_g2_round_{round}");
+                        let hello = serde_json::json!({
+                            "type": "hello",
+                            "protocolVersion": 1,
+                            "serverVersion": "0.1.0",
+                            "seq": 10,
+                            "connectionId": cid
+                        })
+                        .to_string();
+                        if !ws_send_text(&mut stream, &hello).await {
+                            return;
+                        }
+                        if !ws_read_one_frame(&mut stream).await {
+                            return;
+                        }
+                        if round == 0 {
+                            drop_notify.notified().await;
+                            let _ = stream.write_all(&[0x88, 0x00]).await;
+                            return;
+                        }
+                        resync_notify.notified().await;
+                        let resync = serde_json::json!({
+                            "type": "resync",
+                            "reason": "gap",
+                            "seq": 20
+                        })
+                        .to_string();
+                        let _ = ws_send_text(&mut stream, &resync).await;
+                        while ws_read_one_frame(&mut stream).await {}
+                    });
+                }
+            }
+        });
+
+        let cfg = DeskConfig::new(format!("http://{addr}"), "t".repeat(32)).expect("cfg");
+        let client = DeskClient::new(cfg).expect("client");
+        let rt_slot = Arc::new(Mutex::new(None));
+        let rt_gen = Arc::new(AtomicU64::new(1));
+        let (tx, rx) = async_channel::unbounded();
+        let rt_slot_run = Arc::clone(&rt_slot);
+        let rt_gen_run = Arc::clone(&rt_gen);
+        let task = tokio::spawn(async move {
+            start_realtime_on(client, rt_slot_run, rt_gen_run, 1, tx).await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(rx.recv().await, Ok(BackendMsg::RealtimeConnectionBound)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("initial bound");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(snapshot_hits.load(Ordering::Acquire), 1);
+
+        drop_first.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match rx.recv().await {
+                    Ok(BackendMsg::RealtimeConnectionBound) => break,
+                    Ok(BackendMsg::RealtimeResynced | BackendMsg::RealtimeGapResynced) => {
+                        panic!("clean reconnect must not emit resync");
+                    }
+                    Err(_) => panic!("channel closed"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("reconnect bound");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(snapshot_hits.load(Ordering::Acquire), 1);
+
+        send_resync.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match rx.recv().await {
+                    Ok(BackendMsg::RealtimeGapResynced) => break,
+                    Ok(BackendMsg::RealtimeResynced) => {
+                        panic!("ws resync must map to RealtimeGapResynced");
+                    }
+                    Err(_) => panic!("channel closed"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("gap resync");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(snapshot_hits.load(Ordering::Acquire), 2);
+
+        rt_gen.store(2, Ordering::Release);
+        let handle = rt_slot.lock().expect("slot").take();
+        if let Some(h) = handle {
+            h.shutdown().await;
+        }
+        task.abort();
+        server.abort();
+    }
+
+    #[test]
+    fn g5_jittered_reconnect_backoff_stays_within_20_percent_and_cap() {
+        let initial = Duration::from_secs(1);
+        let max = Duration::from_secs(60);
+        for attempt in 0..8u32 {
+            let expected_base = initial.saturating_mul(1u32 << attempt).min(max);
+            let lo = Duration::from_nanos((expected_base.as_nanos() * 4 / 5) as u64);
+            let hi = Duration::from_nanos((expected_base.as_nanos() * 6 / 5) as u64).min(max);
+            let mut distinct = std::collections::BTreeSet::new();
+            for seed in 0..64u64 {
+                let mut backoff = BoundedReconnectBackoff::new(initial, max).with_jitter_seed(seed);
+                for _ in 0..attempt {
+                    let _ = backoff.next_delay();
+                }
+                let d = backoff.next_delay();
+                assert!(
+                    d >= lo && d <= hi,
+                    "attempt={attempt} seed={seed} d={d:?} not in [{lo:?}, {hi:?}]"
+                );
+                assert!(d <= max);
+                distinct.insert(d);
+            }
+            assert!(
+                distinct.len() > 1,
+                "attempt={attempt} must spread delays across seeds"
+            );
+        }
+        let mut a = BoundedReconnectBackoff::new(initial, max).with_jitter_seed(42);
+        let mut b = BoundedReconnectBackoff::new(initial, max).with_jitter_seed(42);
+        for _ in 0..6 {
+            assert_eq!(a.next_delay(), b.next_delay());
+        }
+        let seeds: std::collections::BTreeSet<u64> =
+            (0..16).map(|_| snapshot_jitter_seed()).collect();
+        assert_eq!(seeds.len(), 16);
+    }
+
+    #[test]
+    fn g3_mcp_preview_cache_respects_ttl_and_rejects_stale_epoch_finish() {
+        let mut cache = McpPreviewCache::default();
+        let t0 = Instant::now();
+        let key = (1, Some("proj-1".to_string()), None);
+        let McpPreviewFetchStart::Fetch { epoch } = cache.begin(key.clone(), false, t0) else {
+            panic!("expected initial fetch");
+        };
+        assert!(matches!(
+            cache.begin(key.clone(), false, t0),
+            McpPreviewFetchStart::Coalesced
+        ));
+        let server = McpPreviewServer {
+            id: "srv-1".to_string(),
+            name: "n".to_string(),
+            transport: "stdio".to_string(),
+            status: desk_protocol::McpPreviewStatus::Ready,
+            scope: None,
+        };
+        assert!(cache.finish(epoch, &key, Some(vec![server.clone()]), true, t0));
+        assert!(matches!(
+            cache.begin(key.clone(), false, t0 + Duration::from_secs(59)),
+            McpPreviewFetchStart::Hit(ref list) if list.len() == 1 && list[0].id == "srv-1"
+        ));
+        assert!(matches!(
+            cache.begin(key.clone(), false, t0 + Duration::from_secs(60)),
+            McpPreviewFetchStart::Fetch { .. }
+        ));
+        let McpPreviewFetchStart::Fetch { epoch: stale_epoch } =
+            cache.begin(key.clone(), true, t0 + Duration::from_secs(61))
+        else {
+            panic!("expected forced fetch");
+        };
+        cache.invalidate_all();
+        assert!(!cache.finish(
+            stale_epoch,
+            &key,
+            Some(vec![server]),
+            true,
+            t0 + Duration::from_secs(62),
+        ));
+        assert!(matches!(
+            cache.begin(key, false, t0 + Duration::from_secs(62)),
+            McpPreviewFetchStart::Fetch { .. }
+        ));
+    }
+
+    #[test]
+    fn g3_in_flight_invalidation_retries_once_and_emits_fresh_preview() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let first_started_srv = Arc::clone(&first_started);
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let release_first_srv = Arc::clone(&release_first);
+
+        let (addr, server) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 2048];
+                    if stream.read(&mut buf).await.unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let n = hits_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    if n == 1 {
+                        first_started_srv.notify_one();
+                        release_first_srv.notified().await;
+                    }
+                    let body = serde_json::json!({
+                        "servers": [{
+                            "id": format!("inst-{n}"),
+                            "name": "테스트",
+                            "transport": "stdio",
+                            "status": "ready"
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            (addr, server)
+        });
+
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&rt), tx);
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "t".repeat(32)).expect("c"))
+                .expect("client");
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+
+        rt.block_on(async {
+            backend.refresh_mcp_preview(Some("proj-retry".into()), None);
+            tokio::time::timeout(Duration::from_secs(3), first_started.notified())
+                .await
+                .expect("first started");
+            backend.invalidate_mcp_preview_cache();
+            release_first.notify_one();
+
+            let msg = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("fresh preview timeout")
+                .expect("fresh preview msg");
+            assert!(matches!(
+                &msg,
+                BackendMsg::McpPreviewLoaded { servers, .. }
+                    if servers.first().map(|s| s.id.as_str()) == Some("inst-2")
+            ));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(hits.load(Ordering::Acquire), 2);
+        });
+
+        server.abort();
+        drop(backend);
     }
 }

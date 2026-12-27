@@ -2904,6 +2904,98 @@ struct BotUsageFetch {
 
 pub type QuestionRespondQueues = Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>>;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct StartupHydrationGate {
+    hydrated_generation: Option<u64>,
+    settings_refreshed_generation: Option<u64>,
+}
+
+impl StartupHydrationGate {
+    fn try_claim_startup_burst(&mut self, generation: u64) -> bool {
+        if self.hydrated_generation == Some(generation) {
+            return false;
+        }
+        self.hydrated_generation = Some(generation);
+        true
+    }
+
+    fn try_claim_settings_refresh(&mut self, generation: u64) -> bool {
+        if self.settings_refreshed_generation == Some(generation) {
+            return false;
+        }
+        self.settings_refreshed_generation = Some(generation);
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReconnectRestorePlan {
+    refresh_snapshot: bool,
+    refresh_resolved_inbox: bool,
+    reload_pending_tool_approvals: bool,
+    reload_session_queue: bool,
+    refresh_rooms: bool,
+    refresh_bots_surface: bool,
+    reload_open_tab: bool,
+    refresh_diff_inspector: bool,
+}
+
+impl ReconnectRestorePlan {
+    fn for_clean_reconnect(has_active_session: bool, diff_open: bool) -> Self {
+        Self {
+            refresh_snapshot: false,
+            refresh_resolved_inbox: true,
+            reload_pending_tool_approvals: true,
+            reload_session_queue: has_active_session,
+            refresh_rooms: true,
+            refresh_bots_surface: true,
+            reload_open_tab: true,
+            refresh_diff_inspector: has_active_session && diff_open,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UsagePollGate {
+    last_poll_at: Option<Instant>,
+    stale_after: Duration,
+}
+
+impl UsagePollGate {
+    fn new(now: Instant, stale_after: Duration) -> Self {
+        Self {
+            last_poll_at: Some(now),
+            stale_after,
+        }
+    }
+
+    fn take_timer_poll(&mut self, connected: bool, window_active: bool, now: Instant) -> bool {
+        if !connected || !window_active {
+            return false;
+        }
+        let stale = self
+            .last_poll_at
+            .is_none_or(|ts| now.duration_since(ts) >= self.stale_after);
+        if stale {
+            self.last_poll_at = Some(now);
+        }
+        stale
+    }
+
+    fn take_reactivation_poll(&mut self, connected: bool, now: Instant) -> bool {
+        if !connected {
+            return false;
+        }
+        let stale = self
+            .last_poll_at
+            .is_none_or(|ts| now.duration_since(ts) >= self.stale_after);
+        if stale {
+            self.last_poll_at = Some(now);
+        }
+        stale
+    }
+}
+
 pub struct DeskApp {
     args: Args,
     pub(crate) task_pane: Entity<TaskListPane>,
@@ -2969,6 +3061,8 @@ pub struct DeskApp {
     pub(crate) provider_accounts_state: ProviderAccountsViewState,
     open_subscription: Option<subscription_rail::Selection>,
     usage_window_active: bool,
+    usage_poll_gate: UsagePollGate,
+    startup_hydration_gate: StartupHydrationGate,
     subscription_focus: subscription_rail::SubscriptionFocus,
     subscription_anchor: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pending_auth_expired_sessions: PendingAuthExpiredSessions,
@@ -5440,6 +5534,7 @@ impl DeskApp {
         let agent_cfg_back_tx = backend.ui_tx.clone();
         let agent_cfg_style_tx = backend.ui_tx.clone();
         let agent_cfg_sync_backend = backend.clone();
+        let agent_cfg_mcp_backend = backend.clone();
         let agent_config_pane = cx.new(|cx| {
             let mut pane = AgentConfigPane::new(cx);
             pane.set_on_back_to_settings(Arc::new(move |_, _| {
@@ -5450,6 +5545,9 @@ impl DeskApp {
             }));
             pane.set_on_sync_cli(Arc::new(move |project_id| {
                 agent_cfg_sync_backend.sync_agent_config_to_cli(project_id, None);
+            }));
+            pane.set_on_mcp_changed(Arc::new(move || {
+                agent_cfg_mcp_backend.invalidate_mcp_preview_cache();
             }));
             pane.set_backend_context(agent_cfg_client_slot, agent_cfg_runtime, cx);
             pane
@@ -5829,6 +5927,7 @@ impl DeskApp {
                 cx,
                 McpMarketplaceCallbacks {
                     on_refresh: Arc::new(move || {
+                        mcp_refresh_backend.invalidate_mcp_preview_cache();
                         mcp_refresh_backend.refresh_mcp_marketplace();
                         mcp_refresh_backend.refresh_connectors();
                     }),
@@ -6467,6 +6566,8 @@ impl DeskApp {
             provider_accounts_state: ProviderAccountsViewState::default(),
             open_subscription: None,
             usage_window_active: window.is_window_active(),
+            usage_poll_gate: UsagePollGate::new(Instant::now(), Duration::from_secs(60)),
+            startup_hydration_gate: StartupHydrationGate::default(),
             subscription_anchor: Default::default(),
             subscription_focus: subscription_rail::SubscriptionFocus::new(cx),
             pending_auth_expired_sessions: HashMap::new(),
@@ -6726,15 +6827,27 @@ impl DeskApp {
         .detach();
         app.sync_factory_stop(cx);
         if initial_server_error.is_none() && app.remote_attach_progress.is_none() {
-            app.backend.refresh_bots_summary();
-            app.backend.refresh_provider_accounts();
-            app.backend.refresh_usage_limits();
-            app.backend.fetch_host_status();
-            app.backend.refresh_settings_document();
-            app.sync_status_bar_usage(true);
-            let initial_generation = app.quota_connection_generation.load(Ordering::Acquire);
-            app.setup_state.loading = true;
-            app.backend.fetch_setup_status(initial_generation, false);
+            let initial_generation = app.backend.connection_generation();
+            if app
+                .startup_hydration_gate
+                .try_claim_startup_burst(initial_generation)
+            {
+                app.backend.refresh_bots_summary();
+                app.hydration.bots_dirty = true;
+                app.backend.refresh_rooms(None);
+                app.backend.refresh_provider_accounts();
+                app.backend.refresh_usage_limits();
+                app.backend.fetch_host_status();
+                if app
+                    .startup_hydration_gate
+                    .try_claim_settings_refresh(initial_generation)
+                {
+                    app.backend.refresh_settings_document();
+                }
+                app.sync_status_bar_usage(true);
+                app.setup_state.loading = true;
+                app.backend.fetch_setup_status(initial_generation, false);
+            }
         }
 
         match app.center_mode {
@@ -6781,6 +6894,12 @@ impl DeskApp {
         cx.observe_window_activation(window, |app, window, cx| {
             app.usage_window_active = window.is_window_active();
             if app.usage_window_active {
+                if app
+                    .usage_poll_gate
+                    .take_reactivation_poll(app.surface_state.connection.connected, Instant::now())
+                {
+                    app.run_periodic_usage_poll(cx);
+                }
                 cx.notify();
             } else {
                 let card = app.thread_pane.read(cx).secret_requests.clone();
@@ -6838,13 +6957,12 @@ impl DeskApp {
                     .timer(Duration::from_secs(60))
                     .await;
                 let alive = this.update(cx, |app, cx| {
-                    if app.surface_state.connection.connected {
-                        app.sync_bot_usage(cx);
-                        if app.center_mode == CenterMode::Reports {
-                            app.backend.load_usage_server_limits();
-                        }
-                        app.sync_status_bar_usage(false);
-                        app.backend.fetch_host_status();
+                    if app.usage_poll_gate.take_timer_poll(
+                        app.surface_state.connection.connected,
+                        app.usage_window_active,
+                        Instant::now(),
+                    ) {
+                        app.run_periodic_usage_poll(cx);
                     }
                 });
                 if alive.is_err() {
@@ -10602,6 +10720,149 @@ impl DeskApp {
         }
     }
 
+    fn run_periodic_usage_poll(&mut self, cx: &mut Context<Self>) {
+        self.sync_bot_usage(cx);
+        if self.center_mode == CenterMode::Reports {
+            self.backend.load_usage_server_limits();
+        }
+        self.sync_status_bar_usage(false);
+        self.backend.fetch_host_status();
+    }
+
+    fn handle_realtime_resynced(
+        &mut self,
+        generation: u64,
+        fetch_snapshot: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.backend.invalidate_mcp_preview_cache();
+        self.thread_pane.update(cx, |pane, _| {
+            pane.clear_all_failover_notices();
+        });
+        if fetch_snapshot {
+            self.backend.refresh_connection_snapshot(generation);
+        }
+        self.factory_stop
+            .update(cx, |control, cx| control.refresh(cx));
+        self.backend.refresh_resolved_inbox();
+        self.reload_pending_tool_approvals();
+        if let Some(sid) = self.active_session_id.clone() {
+            let load = self
+                .thread_pane
+                .update(cx, |pane, _| pane.reload_tool_approvals(&sid));
+            self.load_tool_approvals(load);
+            self.reload_session_queue(sid, cx);
+        }
+        self.bots_pane
+            .update(cx, |pane, cx| pane.reload_open_page(cx));
+        self.settings_pane
+            .update(cx, |pane, cx| pane.personal_capability_changed(cx));
+        if let Some(sid) = self.active_session_id.clone() {
+            self.request_thread_tracked(sid.clone());
+            if self.right_panel.diff_open {
+                self.refresh_active_workspace_inspector(&sid, cx);
+            }
+        }
+        if let Some(pid) = self.active_project_id.clone() {
+            let modal_open = self.show_af_workflow_modal || self.show_af_start_modal;
+            if SecondaryHydrationTracker::should_fetch_project_compositions(
+                self.center_mode,
+                self.active_project_id.as_deref(),
+                modal_open,
+                &pid,
+            ) {
+                self.backend.list_af_compositions(generation, pid);
+            } else {
+                self.af_compositions_by_project.remove(&pid);
+            }
+        }
+        match self.center_mode {
+            CenterMode::Schedule => {
+                self.schedule_pane.update(cx, |pane, cx| {
+                    pane.reload_current_range(cx);
+                });
+            }
+            CenterMode::HealthStudio => {
+                self.refresh_health_studio_if_open(cx);
+            }
+            CenterMode::AgentConfig => {
+                self.agent_config_pane.update(cx, |pane, cx| {
+                    pane.reload_all(cx);
+                });
+            }
+            CenterMode::Automations => {
+                self.automations_pane.update(cx, |pane, cx| {
+                    pane.refresh(cx);
+                });
+            }
+            CenterMode::Connections => {
+                self.backend.refresh_connectors();
+                self.connections_pane.update(cx, |pane, cx| {
+                    pane.reload_ops(cx);
+                });
+            }
+            CenterMode::FactoryIncidents => {
+                let client = self.backend.current_desk_client();
+                let pid = self.active_project_id.clone();
+                let pname = self.active_project().map(|p| p.name.clone());
+                let has_snap_proj = pid
+                    .as_deref()
+                    .is_some_and(|p| self.workflow_records.has_project(p));
+                let mode = pid
+                    .as_deref()
+                    .and_then(|p| self.workflow_records.project_mode(p));
+                let limits = pid
+                    .as_deref()
+                    .and_then(|p| self.workflow_records.project_factory_limits(p))
+                    .cloned();
+                self.factory_incidents_pane.update(cx, |pane, cx| {
+                    pane.set_context(client, pid, pname, mode, cx);
+                    if has_snap_proj {
+                        pane.sync_snapshot_autonomy(mode, limits, cx);
+                    }
+                });
+            }
+            CenterMode::Settings => {
+                self.backend.refresh_settings_document();
+            }
+            CenterMode::Reports => {
+                self.reports_pane.update(cx, |pane, cx| {
+                    pane.reload_all(cx);
+                });
+            }
+            CenterMode::Project if self.project_tab == ProjectTab::Qa => {
+                self.ensure_qa_hydrated(self.active_project_id.clone(), self.active_qa_run.clone());
+            }
+            _ => {}
+        }
+        if self.center_mode == CenterMode::Bots {
+            let active_room = self.bots_pane.read(cx).active_room_id().map(str::to_string);
+            self.bots_pane.update(cx, |pane, cx| {
+                pane.reset_chat_streams();
+                pane.notify_wake(cx);
+            });
+            self.backend.refresh_bots();
+            self.backend.refresh_rooms(None);
+            if let Some(room_id) = active_room {
+                self.read_room(room_id, cx);
+            } else if let Some(bot_id) = self.active_bot_id.clone() {
+                self.backend.load_bot_scope(bot_id);
+            }
+            self.hydration.bots_dirty = false;
+        } else {
+            self.backend.refresh_bots_summary();
+            self.backend.refresh_rooms(None);
+            self.hydration.bots_dirty = true;
+        }
+        if let Some((pid, project_gen, epoch)) = self.swarm_batches_state.begin_refresh_active() {
+            self.swarm_batches_state
+                .seed_open_question_keys(&self.swarm_inbox_snapshot);
+            self.backend.load_swarm_batches(pid, project_gen, epoch);
+        }
+        self.sync_swarm_submit_guard();
+        self.sync_status_bar_usage(false);
+    }
+
     pub(crate) fn handle_backend_msg(
         &mut self,
         msg: BackendMsg,
@@ -11018,12 +11279,17 @@ impl DeskApp {
                     .lock()
                     .expect("bench")
                     .mark_auto_discovered(auto_discovered);
-                if self.center_mode == CenterMode::Bots {
-                    self.backend.refresh_bots();
-                    self.hydration.bots_dirty = false;
-                } else {
-                    self.backend.refresh_bots_summary();
-                    self.hydration.bots_dirty = true;
+                let should_hydrate_startup = self
+                    .startup_hydration_gate
+                    .try_claim_startup_burst(generation);
+                if should_hydrate_startup {
+                    if self.center_mode == CenterMode::Bots {
+                        self.backend.refresh_bots();
+                        self.hydration.bots_dirty = false;
+                    } else {
+                        self.backend.refresh_bots_summary();
+                        self.hydration.bots_dirty = true;
+                    }
                 }
                 if SecondaryHydrationTracker::should_hydrate_connections_now(
                     self.center_mode,
@@ -11033,11 +11299,13 @@ impl DeskApp {
                 } else {
                     self.hydration.connections_hydrated = false;
                 }
-                self.backend.refresh_provider_accounts();
-                self.backend.refresh_usage_limits();
-                self.setup_state.reset_for_new_connection();
-                self.setup_state.loading = true;
-                self.backend.fetch_setup_status(generation, false);
+                if should_hydrate_startup {
+                    self.backend.refresh_provider_accounts();
+                    self.backend.refresh_usage_limits();
+                    self.setup_state.reset_for_new_connection();
+                    self.setup_state.loading = true;
+                    self.backend.fetch_setup_status(generation, false);
+                }
                 if SecondaryHydrationTracker::should_hydrate_qa_now(
                     self.center_mode,
                     self.project_tab,
@@ -11054,11 +11322,13 @@ impl DeskApp {
                 } else {
                     self.hydration.mcp_marketplace_hydrated = false;
                 }
-                self.backend.refresh_resumable_sessions();
-                self.backend
-                    .refresh_mcp_preview(self.active_project_id.clone(), None);
-                self.backend.refresh_rooms(None);
-                self.sync_status_bar_usage(true);
+                if should_hydrate_startup {
+                    self.backend.refresh_resumable_sessions();
+                    self.backend
+                        .refresh_mcp_preview(self.active_project_id.clone(), None);
+                    self.backend.refresh_rooms(None);
+                    self.sync_status_bar_usage(true);
+                }
                 if self.center_mode == CenterMode::Connections
                     && self.connections_pane.read(cx).active_tab
                         != crate::connections_pane::ConnectionsTab::Connectors
@@ -11098,7 +11368,13 @@ impl DeskApp {
                     });
                 }
                 self.refresh_health_studio_if_open(cx);
-                self.backend.refresh_settings_document();
+                if should_hydrate_startup
+                    && self
+                        .startup_hydration_gate
+                        .try_claim_settings_refresh(generation)
+                {
+                    self.backend.refresh_settings_document();
+                }
                 self.backend.refresh_resolved_inbox();
                 self.clear_approvals_and_queue_on_disconnect(cx);
                 self.reset_live_surface_for_transition(self.active_session_id.clone(), cx);
@@ -11371,6 +11647,10 @@ impl DeskApp {
                             self.backend.refresh_bot_scope(bot_id);
                         }
                         if was_disconnected {
+                            let plan = ReconnectRestorePlan::for_clean_reconnect(
+                                self.active_session_id.is_some(),
+                                self.right_panel.diff_open,
+                            );
                             let ready_client = self.backend.current_desk_client();
                             let pid = self.active_project_id.clone();
                             let pname = self.active_project().map(|p| p.name.clone());
@@ -11379,7 +11659,72 @@ impl DeskApp {
                             });
                             self.settings_pane
                                 .update(cx, |pane, cx| pane.personal_capability_changed(cx));
-                            self.backend.refresh_snapshot();
+                            if plan.refresh_snapshot {
+                                self.backend.refresh_snapshot();
+                            }
+                            if plan.refresh_resolved_inbox {
+                                self.backend.refresh_resolved_inbox();
+                            }
+                            if plan.reload_pending_tool_approvals {
+                                self.reload_pending_tool_approvals();
+                            }
+                            if plan.refresh_rooms {
+                                self.backend.refresh_rooms(None);
+                            }
+                            if plan.refresh_bots_surface {
+                                self.bots_pane
+                                    .update(cx, |pane, cx| pane.reload_open_page(cx));
+                                if self.center_mode == CenterMode::Bots {
+                                    self.backend.refresh_bots();
+                                    self.hydration.bots_dirty = false;
+                                } else {
+                                    self.backend.refresh_bots_summary();
+                                    self.hydration.bots_dirty = true;
+                                }
+                            }
+                            if plan.reload_open_tab {
+                                match self.center_mode {
+                                    CenterMode::Schedule => {
+                                        self.schedule_pane.update(cx, |pane, cx| {
+                                            pane.reload_current_range(cx);
+                                        });
+                                    }
+                                    CenterMode::HealthStudio => {
+                                        self.refresh_health_studio_if_open(cx);
+                                    }
+                                    CenterMode::AgentConfig => {
+                                        self.agent_config_pane.update(cx, |pane, cx| {
+                                            pane.reload_all(cx);
+                                        });
+                                    }
+                                    CenterMode::Automations => {
+                                        self.automations_pane.update(cx, |pane, cx| {
+                                            pane.refresh(cx);
+                                        });
+                                    }
+                                    CenterMode::Connections => {
+                                        self.backend.refresh_connectors();
+                                        self.connections_pane.update(cx, |pane, cx| {
+                                            pane.reload_ops(cx);
+                                        });
+                                    }
+                                    CenterMode::Settings => {
+                                        self.backend.refresh_settings_document();
+                                    }
+                                    CenterMode::Reports => {
+                                        self.reports_pane.update(cx, |pane, cx| {
+                                            pane.reload_all(cx);
+                                        });
+                                    }
+                                    CenterMode::Project if self.project_tab == ProjectTab::Qa => {
+                                        self.ensure_qa_hydrated(
+                                            self.active_project_id.clone(),
+                                            self.active_qa_run.clone(),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
                             if let Some((pid, project_gen, epoch)) =
                                 self.swarm_batches_state.begin_refresh_active()
                             {
@@ -11388,6 +11733,9 @@ impl DeskApp {
                                 self.backend.load_swarm_batches(pid, project_gen, epoch);
                             }
                             if let Some(active_sid) = self.active_session_id.clone() {
+                                if plan.reload_session_queue {
+                                    self.reload_session_queue(active_sid.clone(), cx);
+                                }
                                 let pane_active = {
                                     let pane = self.thread_pane.read(cx);
                                     pane.awaiting_turn_confirmation
@@ -11395,7 +11743,10 @@ impl DeskApp {
                                         || is_active_turn_status(&pane.session_status)
                                 };
                                 if self.last_active_session_was_running || pane_active {
-                                    self.request_thread_tracked(active_sid);
+                                    self.request_thread_tracked(active_sid.clone());
+                                }
+                                if plan.refresh_diff_inspector {
+                                    self.refresh_active_workspace_inspector(&active_sid, cx);
                                 }
                             }
                             if let Some(active_rid) =
@@ -11759,135 +12110,12 @@ impl DeskApp {
                     cx.notify();
                 });
             }
+            BackendMsg::RealtimeConnectionBound => {}
+            BackendMsg::RealtimeGapResynced => {
+                self.handle_realtime_resynced(generation, false, cx);
+            }
             BackendMsg::RealtimeResynced => {
-                self.thread_pane.update(cx, |pane, _| {
-                    pane.clear_all_failover_notices();
-                });
-                self.backend.refresh_connection_snapshot(generation);
-                self.factory_stop
-                    .update(cx, |control, cx| control.refresh(cx));
-                self.backend.refresh_resolved_inbox();
-                self.reload_pending_tool_approvals();
-                if let Some(sid) = self.active_session_id.clone() {
-                    let load = self
-                        .thread_pane
-                        .update(cx, |pane, _| pane.reload_tool_approvals(&sid));
-                    self.load_tool_approvals(load);
-                    self.reload_session_queue(sid, cx);
-                }
-                self.bots_pane
-                    .update(cx, |pane, cx| pane.reload_open_page(cx));
-                self.settings_pane
-                    .update(cx, |pane, cx| pane.personal_capability_changed(cx));
-                if let Some(sid) = self.active_session_id.clone() {
-                    self.request_thread_tracked(sid.clone());
-                    if self.right_panel.diff_open {
-                        self.refresh_active_workspace_inspector(&sid, cx);
-                    }
-                }
-                if let Some(pid) = self.active_project_id.clone() {
-                    let modal_open = self.show_af_workflow_modal || self.show_af_start_modal;
-                    if SecondaryHydrationTracker::should_fetch_project_compositions(
-                        self.center_mode,
-                        self.active_project_id.as_deref(),
-                        modal_open,
-                        &pid,
-                    ) {
-                        self.backend.list_af_compositions(generation, pid);
-                    } else {
-                        self.af_compositions_by_project.remove(&pid);
-                    }
-                }
-                match self.center_mode {
-                    CenterMode::Schedule => {
-                        self.schedule_pane.update(cx, |pane, cx| {
-                            pane.reload_current_range(cx);
-                        });
-                    }
-                    CenterMode::HealthStudio => {
-                        self.refresh_health_studio_if_open(cx);
-                    }
-                    CenterMode::AgentConfig => {
-                        self.agent_config_pane.update(cx, |pane, cx| {
-                            pane.reload_all(cx);
-                        });
-                    }
-                    CenterMode::Automations => {
-                        self.automations_pane.update(cx, |pane, cx| {
-                            pane.refresh(cx);
-                        });
-                    }
-                    CenterMode::Connections => {
-                        self.backend.refresh_connectors();
-                        self.connections_pane.update(cx, |pane, cx| {
-                            pane.reload_ops(cx);
-                        });
-                    }
-                    CenterMode::FactoryIncidents => {
-                        let client = self.backend.current_desk_client();
-                        let pid = self.active_project_id.clone();
-                        let pname = self.active_project().map(|p| p.name.clone());
-                        let has_snap_proj = pid
-                            .as_deref()
-                            .is_some_and(|p| self.workflow_records.has_project(p));
-                        let mode = pid
-                            .as_deref()
-                            .and_then(|p| self.workflow_records.project_mode(p));
-                        let limits = pid
-                            .as_deref()
-                            .and_then(|p| self.workflow_records.project_factory_limits(p))
-                            .cloned();
-                        self.factory_incidents_pane.update(cx, |pane, cx| {
-                            pane.set_context(client, pid, pname, mode, cx);
-                            if has_snap_proj {
-                                pane.sync_snapshot_autonomy(mode, limits, cx);
-                            }
-                        });
-                    }
-                    CenterMode::Settings => {
-                        self.backend.refresh_settings_document();
-                    }
-                    CenterMode::Reports => {
-                        self.reports_pane.update(cx, |pane, cx| {
-                            pane.reload_all(cx);
-                        });
-                    }
-                    CenterMode::Project if self.project_tab == ProjectTab::Qa => {
-                        self.ensure_qa_hydrated(
-                            self.active_project_id.clone(),
-                            self.active_qa_run.clone(),
-                        );
-                    }
-                    _ => {}
-                }
-                if self.center_mode == CenterMode::Bots {
-                    let active_room = self.bots_pane.read(cx).active_room_id().map(str::to_string);
-                    self.bots_pane.update(cx, |pane, cx| {
-                        pane.reset_chat_streams();
-                        pane.notify_wake(cx);
-                    });
-                    self.backend.refresh_bots();
-                    self.backend.refresh_rooms(None);
-                    if let Some(room_id) = active_room {
-                        self.read_room(room_id, cx);
-                    } else if let Some(bot_id) = self.active_bot_id.clone() {
-                        self.backend.load_bot_scope(bot_id);
-                    }
-                    self.hydration.bots_dirty = false;
-                } else {
-                    self.backend.refresh_bots_summary();
-                    self.backend.refresh_rooms(None);
-                    self.hydration.bots_dirty = true;
-                }
-                if let Some((pid, project_gen, epoch)) =
-                    self.swarm_batches_state.begin_refresh_active()
-                {
-                    self.swarm_batches_state
-                        .seed_open_question_keys(&self.swarm_inbox_snapshot);
-                    self.backend.load_swarm_batches(pid, project_gen, epoch);
-                }
-                self.sync_swarm_submit_guard();
-                self.sync_status_bar_usage(false);
+                self.handle_realtime_resynced(generation, true, cx);
             }
             BackendMsg::ProvidersUpdated { reason, .. } => {
                 if reason.as_deref() == Some("account_changed")
@@ -13165,7 +13393,12 @@ impl DeskApp {
                 self.last_snapshot_inbox.clear();
                 self.last_resolved_inbox_seq = 0;
                 self.sync_inbox_sent_items(cx);
-                self.backend.refresh_settings_document();
+                if self
+                    .startup_hydration_gate
+                    .try_claim_settings_refresh(generation)
+                {
+                    self.backend.refresh_settings_document();
+                }
                 self.backend.refresh_resolved_inbox();
                 self.clear_approvals_and_queue_on_disconnect(cx);
                 self.reset_live_surface_for_transition(self.active_session_id.clone(), cx);
@@ -37181,5 +37414,81 @@ mod tests {
         let mut sc_en_notice = Some(("Added to the main chat's message box".to_string(), false));
         clear_side_chat_action_notice(&mut sc_en_notice);
         assert_eq!(sc_en_notice, None);
+    }
+
+    #[test]
+    fn g1_startup_hydration_gate_deduplicates_per_generation() {
+        let mut gate = StartupHydrationGate::default();
+        let mut startup_calls = 0usize;
+        let mut settings_calls = 0usize;
+        if gate.try_claim_startup_burst(1) {
+            startup_calls += 7;
+            if gate.try_claim_settings_refresh(1) {
+                settings_calls += 1;
+            }
+        }
+        if gate.try_claim_settings_refresh(1) {
+            settings_calls += 1;
+        }
+        if gate.try_claim_startup_burst(1) {
+            startup_calls += 7;
+            if gate.try_claim_settings_refresh(1) {
+                settings_calls += 1;
+            }
+        }
+        assert_eq!(startup_calls, 7);
+        assert_eq!(settings_calls, 1);
+
+        let mut retry_settings = 0usize;
+        if gate.try_claim_settings_refresh(2) {
+            retry_settings += 1;
+        }
+        assert!(gate.try_claim_startup_burst(2));
+        if gate.try_claim_settings_refresh(2) {
+            retry_settings += 1;
+        }
+        assert_eq!(retry_settings, 1);
+        assert!(!gate.try_claim_startup_burst(2));
+    }
+
+    #[test]
+    fn g2_clean_reconnect_restore_plan_recovers_state_without_snapshot() {
+        let with_session_diff = ReconnectRestorePlan::for_clean_reconnect(true, true);
+        assert!(!with_session_diff.refresh_snapshot);
+        assert!(with_session_diff.refresh_resolved_inbox);
+        assert!(with_session_diff.reload_pending_tool_approvals);
+        assert!(with_session_diff.reload_session_queue);
+        assert!(with_session_diff.refresh_rooms);
+        assert!(with_session_diff.refresh_bots_surface);
+        assert!(with_session_diff.reload_open_tab);
+        assert!(with_session_diff.refresh_diff_inspector);
+
+        let with_session_no_diff = ReconnectRestorePlan::for_clean_reconnect(true, false);
+        assert!(!with_session_no_diff.refresh_diff_inspector);
+
+        let without_session = ReconnectRestorePlan::for_clean_reconnect(false, true);
+        assert!(!without_session.refresh_snapshot);
+        assert!(!without_session.reload_session_queue);
+        assert!(!without_session.refresh_diff_inspector);
+        assert!(without_session.refresh_rooms);
+    }
+
+    #[test]
+    fn g4_usage_poll_gate_skips_inactive_and_catches_up_on_reactivation() {
+        let start = Instant::now();
+        let mut gate = UsagePollGate::new(start, Duration::from_secs(60));
+        let mut polls = 0usize;
+        for step in 1..=5u64 {
+            if gate.take_timer_poll(true, false, start + Duration::from_secs(step * 60)) {
+                polls += 1;
+            }
+        }
+        assert_eq!(polls, 0);
+        assert!(gate.take_reactivation_poll(true, start + Duration::from_secs(300)));
+        assert!(!gate.take_timer_poll(true, true, start + Duration::from_secs(310)));
+        assert!(!gate.take_timer_poll(true, true, start + Duration::from_secs(359)));
+        assert!(!gate.take_reactivation_poll(true, start + Duration::from_secs(320)));
+        assert!(gate.take_timer_poll(true, true, start + Duration::from_secs(360)));
+        assert!(!gate.take_reactivation_poll(false, start + Duration::from_secs(500)));
     }
 }
