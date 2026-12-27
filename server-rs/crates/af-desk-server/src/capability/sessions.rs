@@ -65,6 +65,14 @@ pub(crate) fn approved_recall_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
+pub(crate) fn pr_feedback_state(_probe: &ProbeCtx<'_>) -> State {
+    if crate::mcp_schema_compat::is_class_b_off() {
+        State::Unavailable(Reason::Disabled)
+    } else {
+        State::Available
+    }
+}
+
 pub(crate) fn completion_checks_state(probe: &ProbeCtx<'_>) -> State {
     if crate::mcp_schema_compat::is_class_b_off() {
         return State::Unavailable(Reason::Disabled);
@@ -167,7 +175,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::SessionsPrFeedback,
         routes: &[],
-        state: available,
+        state: pr_feedback_state,
     },
     Row {
         capability: Capability::SessionsConversationQuote,

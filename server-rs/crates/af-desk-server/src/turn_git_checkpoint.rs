@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use af_desk_db::DeskDb;
@@ -20,13 +20,18 @@ pub fn is_af_run_session(session: &SessionRecord) -> bool {
     session.is_af_bound()
 }
 
-pub(crate) async fn capture_git_checkpoint_for_turn(
-    db: &Arc<DeskDb>,
-    realtime: &Arc<crate::event_hub::Batch4State>,
+pub(crate) struct PreparedGitCheckpoint {
+    top: PathBuf,
+    session_id: String,
+    turn_id: Option<String>,
+    tree: String,
+}
+
+pub(crate) async fn prepare_git_checkpoint_tree(
     session: &SessionRecord,
     workdir: &Path,
     turn_id: Option<&str>,
-) -> Option<CheckpointRecord> {
+) -> Option<PreparedGitCheckpoint> {
     if is_everyday_session_record(session)
         || is_af_run_session(session)
         || !session.role.eq_ignore_ascii_case("agent")
@@ -34,13 +39,32 @@ pub(crate) async fn capture_git_checkpoint_for_turn(
         return None;
     }
     let top = git_top_level(workdir).await.ok()?;
-    let sid = session.id.clone();
+    let tree = snapshot_tree(&top, &session.id).await.ok()?;
+    Some(PreparedGitCheckpoint {
+        top,
+        session_id: session.id.clone(),
+        turn_id: turn_id.map(ToString::to_string),
+        tree,
+    })
+}
+
+pub(crate) async fn commit_prepared_git_checkpoint(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<crate::event_hub::Batch4State>,
+    prepared: PreparedGitCheckpoint,
+) -> Option<CheckpointRecord> {
+    let PreparedGitCheckpoint {
+        top,
+        session_id,
+        turn_id,
+        tree,
+    } = prepared;
+    let sid = session_id.clone();
     let db_idx = Arc::clone(db);
     let mut index = tokio::task::spawn_blocking(move || db_idx.next_checkpoint_index(&sid))
         .await
         .ok()?
         .ok()?;
-    let tree = snapshot_tree(&top, &session.id).await.ok()?;
     let envs = [
         ("GIT_AUTHOR_NAME", "Nara"),
         ("GIT_AUTHOR_EMAIL", "codeden@localhost"),
@@ -50,14 +74,14 @@ pub(crate) async fn capture_git_checkpoint_for_turn(
     let mut chosen = None;
     for _ in 0..MAX_CHECKPOINT_CAS_ATTEMPTS {
         let parent = if index > 0 {
-            git_resolve_commit(&top, &checkpoint_ref(&session.id, index - 1)).await
+            git_resolve_commit(&top, &checkpoint_ref(&session_id, index - 1)).await
         } else {
             None
         }
         .or(git_resolve_commit(&top, "HEAD").await);
 
-        let mut msg = format!("Nara checkpoint {index}\n\nSession: {}\n", session.id);
-        if let Some(tid) = turn_id {
+        let mut msg = format!("Nara checkpoint {index}\n\nSession: {session_id}\n");
+        if let Some(ref tid) = turn_id {
             msg.push_str(&format!("Turn: {tid}\n"));
         }
         let mut args = vec!["commit-tree", tree.as_str()];
@@ -77,10 +101,10 @@ pub(crate) async fn capture_git_checkpoint_for_turn(
         if !is_valid_oid(&commit_sha) {
             return None;
         }
-        let ref_name = checkpoint_ref(&session.id, index);
+        let ref_name = checkpoint_ref(&session_id, index);
         if update_checkpoint_ref_cas(
             &top,
-            &session.id,
+            &session_id,
             &ref_name,
             &commit_sha,
             None,
@@ -95,14 +119,14 @@ pub(crate) async fn capture_git_checkpoint_for_turn(
         if !ref_exists(&top, &ref_name).await {
             return None;
         }
-        let sid_next = session.id.clone();
+        let sid_next = session_id.clone();
         let db_next = Arc::clone(db);
         let next_db_index =
             tokio::task::spawn_blocking(move || db_next.next_checkpoint_index(&sid_next))
                 .await
                 .ok()?
                 .ok()?;
-        let next_ref_index = max_session_checkpoint_ref_index(&top, &session.id)
+        let next_ref_index = max_session_checkpoint_ref_index(&top, &session_id)
             .await
             .map(|m| m.saturating_add(1))
             .unwrap_or(0);
@@ -112,10 +136,10 @@ pub(crate) async fn capture_git_checkpoint_for_turn(
     }
     let (index, ref_name, commit_sha) = chosen?;
     let created_at = now_iso();
-    let sid_i = session.id.clone();
+    let sid_i = session_id;
     let ref_i = ref_name.clone();
     let sha_i = commit_sha.clone();
-    let tid_i = turn_id.map(ToString::to_string);
+    let tid_i = turn_id;
     let db_i = Arc::clone(db);
     let rec = tokio::task::spawn_blocking(move || {
         db_i.insert_session_checkpoint(&sid_i, index, &ref_i, &sha_i, tid_i.as_deref(), &created_at)
@@ -126,6 +150,17 @@ pub(crate) async fn capture_git_checkpoint_for_turn(
     .0;
     sync_db_events_and_notify(db, realtime).await;
     Some(rec)
+}
+
+pub(crate) async fn capture_git_checkpoint_for_turn(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<crate::event_hub::Batch4State>,
+    session: &SessionRecord,
+    workdir: &Path,
+    turn_id: Option<&str>,
+) -> Option<CheckpointRecord> {
+    let prepared = prepare_git_checkpoint_tree(session, workdir, turn_id).await?;
+    commit_prepared_git_checkpoint(db, realtime, prepared).await
 }
 
 pub(crate) async fn ensure_baseline_git_checkpoint(

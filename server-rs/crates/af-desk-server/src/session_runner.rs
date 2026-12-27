@@ -12195,6 +12195,29 @@ pub fn spawn_session_turn_with_provenance(
             }
             Err(_) => crate::session_genui::SessionGenuiBlocks::default(),
         };
+        let mut pending_turn_results = turn_results.stage().await;
+        let prepared_checkpoint = if outcome.is_ok() {
+            crate::turn_git_checkpoint::prepare_git_checkpoint_tree(
+                &session,
+                Path::new(&preferred_cwd),
+                Some(&turn_id),
+            )
+            .await
+        } else {
+            None
+        };
+        let completion_check_end_fp = if outcome.is_ok()
+            && completion_check_start_fp
+                .as_ref()
+                .is_some_and(Result::is_ok)
+        {
+            Some(
+                crate::completion_checks::compute_code_fingerprint(Path::new(&preferred_cwd)).await,
+            )
+        } else {
+            None
+        };
+        drop(_write_lease);
         let session_lock = state.session_lock(&session.id);
         let _session_guard = session_lock.lock().await;
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
@@ -12237,8 +12260,9 @@ pub fn spawn_session_turn_with_provenance(
             handle_non_success_compaction_boundary(&db, &data_dir, &session.id, fallback.as_ref())
                 .await;
             drop(_session_guard);
-            turn_results.finish().await;
-            drop(_write_lease);
+            if let Some(pending) = pending_turn_results.take() {
+                pending.commit().await;
+            }
             return;
         }
         match outcome {
@@ -12473,6 +12497,9 @@ pub fn spawn_session_turn_with_provenance(
                         files,
                     )
                     .await;
+                    if let Some(pending) = pending_turn_results.take() {
+                        pending.commit().await;
+                    }
                 } else {
                     let observed_agy_id = output.observed_account_identity.clone();
                     let persisted_resume_token = if has_one_shot_quotes {
@@ -12509,6 +12536,9 @@ pub fn spawn_session_turn_with_provenance(
                             files,
                         )
                         .await;
+                        if let Some(pending) = pending_turn_results.take() {
+                            pending.commit().await;
+                        }
                     } else {
                         let reply_preview: String = final_text.chars().take(512).collect();
                         let focus_delivery = observed_compact_focus_gen.map_or(
@@ -12528,6 +12558,9 @@ pub fn spawn_session_turn_with_provenance(
                             final_genui_blocks,
                         )
                         .await;
+                        if let Some(pending) = pending_turn_results.take() {
+                            pending.commit().await;
+                        }
                         if committed && let Some(ref mut ask_turn) = human_check_turn {
                             ask_turn.disarm();
                         }
@@ -12554,14 +12587,12 @@ pub fn spawn_session_turn_with_provenance(
                                 session.project_id.clone(),
                                 session.worktree_path.clone(),
                             );
-                            crate::turn_git_checkpoint::capture_git_checkpoint_for_turn(
-                                &db,
-                                &realtime,
-                                &session,
-                                Path::new(&preferred_cwd),
-                                Some(&turn_id),
-                            )
-                            .await;
+                            if let Some(prepared) = prepared_checkpoint {
+                                crate::turn_git_checkpoint::commit_prepared_git_checkpoint(
+                                    &db, &realtime, prepared,
+                                )
+                                .await;
+                            }
                             crate::completion_checks::on_turn_completed(
                                 crate::completion_checks::TurnCompletedContext {
                                     db: &db,
@@ -12574,6 +12605,7 @@ pub fn spawn_session_turn_with_provenance(
                                     provenance,
                                     cwd: Path::new(&preferred_cwd),
                                     start_fingerprint: completion_check_start_fp,
+                                    end_fingerprint: completion_check_end_fp,
                                 },
                             )
                             .await;
@@ -12882,11 +12914,12 @@ pub fn spawn_session_turn_with_provenance(
                 })
                 .await;
                 sync_db_events_and_notify(&db, &realtime).await;
+                if let Some(pending) = pending_turn_results.take() {
+                    pending.commit().await;
+                }
             }
         }
         drop(_session_guard);
-        turn_results.finish().await;
-        drop(_write_lease);
         let session_lock = state.session_lock(&session.id);
         let _drain_guard = session_lock.lock().await;
         if !has_active_turn(&state, &session.id) {
