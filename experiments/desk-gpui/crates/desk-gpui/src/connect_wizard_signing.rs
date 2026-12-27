@@ -16,18 +16,63 @@ pub(super) fn field(kind: ExternalConnectorKind) -> Option<(&'static str, &'stat
     }
 }
 
-pub(super) fn next_field(kind: ExternalConnectorKind, from: WizardField) -> WizardField {
-    match from {
-        WizardField::Label => WizardField::Account,
-        WizardField::Account => WizardField::PrimarySecret,
-        WizardField::PrimarySecret if kind == ExternalConnectorKind::Telegram => {
-            WizardField::SigningSecret
+pub(super) fn next_field(state: &ConnectWizardState, from: WizardField) -> WizardField {
+    let mut visible = Vec::with_capacity(6);
+    if state.is_oauth_kind() {
+        if state.use_oauth_paste {
+            visible.push(WizardField::OAuthCode);
         }
-        WizardField::PrimarySecret => WizardField::SecondarySecret,
-        WizardField::SecondarySecret if field(kind).is_some() => WizardField::SigningSecret,
-        WizardField::SecondarySecret | WizardField::SigningSecret => WizardField::AllowlistSenders,
-        WizardField::AllowlistSenders => WizardField::OAuthCode,
-        WizardField::OAuthCode => WizardField::Label,
+        if state.show_advanced {
+            visible.extend([
+                WizardField::Label,
+                WizardField::Account,
+                WizardField::PrimarySecret,
+                WizardField::SecondarySecret,
+                WizardField::AllowlistSenders,
+            ]);
+            if state.pending_oauth_state.is_some() && !state.use_oauth_paste {
+                visible.push(WizardField::OAuthCode);
+            }
+        }
+    } else {
+        match state.step {
+            WizardStep::Credentials => {
+                let needs_account = matches!(
+                    state.kind,
+                    ExternalConnectorKind::ImapSmtp | ExternalConnectorKind::Whatsapp
+                );
+                if needs_account {
+                    visible.push(WizardField::Account);
+                }
+                visible.push(WizardField::PrimarySecret);
+                if matches!(
+                    state.kind,
+                    ExternalConnectorKind::Slack
+                        | ExternalConnectorKind::Whatsapp
+                        | ExternalConnectorKind::ImapSmtp
+                ) {
+                    visible.push(WizardField::SecondarySecret);
+                }
+                if field(state.kind).is_some() {
+                    visible.push(WizardField::SigningSecret);
+                }
+                if state.show_advanced {
+                    visible.push(WizardField::Label);
+                    if !needs_account {
+                        visible.push(WizardField::Account);
+                    }
+                }
+            }
+            WizardStep::SafetyPolicy => visible.push(WizardField::AllowlistSenders),
+            WizardStep::VerifyAndSave => {}
+        }
+    }
+    if visible.is_empty() {
+        return from;
+    }
+    match visible.iter().position(|f| *f == from) {
+        Some(idx) => visible[(idx + 1) % visible.len()],
+        None => visible[0],
     }
 }
 
@@ -124,17 +169,52 @@ mod tests {
 
     #[test]
     fn tab_from_the_token_reaches_only_a_field_that_is_shown() {
+        let mut tg = ConnectWizardState::default();
+        tg.reset_for_kind(ExternalConnectorKind::Telegram, false);
         assert_eq!(
-            next_field(ExternalConnectorKind::Telegram, WizardField::PrimarySecret),
+            next_field(&tg, WizardField::PrimarySecret),
             WizardField::SigningSecret
         );
         assert_eq!(
-            next_field(ExternalConnectorKind::Slack, WizardField::PrimarySecret),
+            next_field(&tg, WizardField::SigningSecret),
+            WizardField::PrimarySecret
+        );
+
+        let mut slack = ConnectWizardState::default();
+        slack.reset_for_kind(ExternalConnectorKind::Slack, false);
+        assert_eq!(
+            next_field(&slack, WizardField::PrimarySecret),
             WizardField::SecondarySecret
         );
         assert_eq!(
-            next_field(ExternalConnectorKind::Slack, WizardField::SecondarySecret),
+            next_field(&slack, WizardField::SecondarySecret),
             WizardField::SigningSecret
+        );
+        assert_eq!(
+            next_field(&slack, WizardField::SigningSecret),
+            WizardField::PrimarySecret
+        );
+
+        slack.step = WizardStep::SafetyPolicy;
+        assert_eq!(
+            next_field(&slack, WizardField::AllowlistSenders),
+            WizardField::AllowlistSenders
+        );
+        assert_eq!(
+            next_field(&slack, WizardField::PrimarySecret),
+            WizardField::AllowlistSenders
+        );
+
+        slack.step = WizardStep::Credentials;
+        slack.show_advanced = true;
+        assert_eq!(
+            next_field(&slack, WizardField::SigningSecret),
+            WizardField::Label
+        );
+        assert_eq!(next_field(&slack, WizardField::Label), WizardField::Account);
+        assert_eq!(
+            next_field(&slack, WizardField::Account),
+            WizardField::PrimarySecret
         );
     }
 

@@ -18,20 +18,21 @@ impl ConnectWizardState {
         }
     }
 
-    pub(super) fn submit(&mut self) -> Option<UpsertConnectorRequest> {
+    pub(super) fn submit(&mut self) -> Option<(u64, UpsertConnectorRequest)> {
         if self.busy {
             return None;
         }
         let built = self.build_upsert_request();
-        self.sending(built)
+        self.sending(built).map(|req| (self.request_gen, req))
     }
 
-    pub(super) fn submit_code(&mut self) -> Option<(String, OAuthCompleteRequest)> {
+    pub(super) fn submit_code(&mut self) -> Option<(u64, String, OAuthCompleteRequest)> {
         if self.busy {
             return None;
         }
         let built = self.build_oauth_complete_request();
         self.sending(built)
+            .map(|(id, req)| (self.request_gen, id, req))
     }
 
     pub(crate) fn saved(&mut self) {
@@ -45,11 +46,39 @@ impl ConnectWizardState {
         self.error_message = Some(why);
     }
 
-    pub(crate) fn reset_for_reconnect(&mut self) {
+    pub(crate) fn reset_for_reconnect(&mut self, is_remote: bool) {
+        self.request_gen = self.request_gen.wrapping_add(1);
         self.clear_secrets();
+        self.use_oauth_paste = is_remote;
+        self.oauth_configured_providers.clear();
+        self.picking_credentials = false;
         self.busy = false;
         self.error_message = None;
         self.verify_message = None;
+    }
+
+    pub(super) fn apply_picked_credentials(
+        &mut self,
+        pick_gen: u64,
+        loaded: Option<(Option<String>, Result<String, String>)>,
+    ) -> bool {
+        if self.request_gen != pick_gen {
+            return false;
+        }
+        self.picking_credentials = false;
+        if let Some((filename, read_res)) = loaded {
+            match read_res {
+                Ok(raw) => {
+                    if let Err(err) = self.apply_credentials_json(filename, &raw) {
+                        self.error_message = Some(err);
+                    }
+                }
+                Err(err) => {
+                    self.error_message = Some(err);
+                }
+            }
+        }
+        true
     }
 }
 
@@ -129,14 +158,46 @@ mod tests {
     fn reconnect_clears_typed_secrets_and_busy_state() {
         let mut state = typed(ExternalConnectorKind::Slack);
         state.pending_oauth_state = Some("state-1".to_owned());
+        state.oauth_configured_providers = vec!["gmail".to_owned()];
+        state.use_oauth_paste = true;
+        state.picking_credentials = true;
         state.busy = true;
         state.error_message = Some(WHY.to_owned());
         state.verify_message = Some("확인 중".to_owned());
-        state.reset_for_reconnect();
+        let before = state.request_gen;
+        state.reset_for_reconnect(false);
         assert_eq!(inputs(&state), ["", "", "", ""]);
         assert_eq!(state.pending_oauth_state, None);
+        assert!(state.oauth_configured_providers.is_empty());
+        assert!(!state.use_oauth_paste);
+        assert!(!state.picking_credentials);
         assert!(!state.busy);
         assert_eq!(state.error_message, None);
         assert_eq!(state.verify_message, None);
+        assert_ne!(state.request_gen, before);
+    }
+
+    #[test]
+    fn stale_file_pick_and_channel_switch_generations_are_rejected() {
+        let mut state = ConnectWizardState::default();
+        state.reset_for_kind(ExternalConnectorKind::Gmail, false);
+        let old_pick = state.request_gen;
+        state.picking_credentials = true;
+        state.reset_for_reconnect(true);
+        assert!(!state.apply_picked_credentials(
+            old_pick,
+            Some((
+                Some("old.json".to_owned()),
+                Ok(r#"{"client_id":"old-client-id"}"#.to_owned()),
+            )),
+        ));
+        assert!(state.primary_secret_composer.text().is_empty());
+        assert_eq!(state.loaded_credentials_filename, None);
+
+        let before_switch = state.request_gen;
+        state.busy = true;
+        state.reset_for_kind(ExternalConnectorKind::Telegram, true);
+        assert_ne!(state.request_gen, before_switch);
+        assert!(!state.busy);
     }
 }

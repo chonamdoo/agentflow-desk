@@ -151,6 +151,7 @@ pub struct ConnectWizardState {
     pub picking_credentials: bool,
     pub pending_oauth_state: Option<String>,
     pub pending_authorize_url: Option<String>,
+    pub request_gen: u64,
     pub busy: bool,
     pub error_message: Option<String>,
     pub verify_message: Option<String>,
@@ -178,6 +179,7 @@ impl Default for ConnectWizardState {
             picking_credentials: false,
             pending_oauth_state: None,
             pending_authorize_url: None,
+            request_gen: 0,
             busy: false,
             error_message: None,
             verify_message: None,
@@ -187,6 +189,7 @@ impl Default for ConnectWizardState {
 
 impl ConnectWizardState {
     pub fn reset_for_kind(&mut self, kind: ExternalConnectorKind, is_remote: bool) {
+        self.request_gen = self.request_gen.wrapping_add(1);
         self.clear_secrets();
         self.label_composer.clear();
         self.account_composer.clear();
@@ -497,9 +500,9 @@ pub fn mask_secret_display(raw: &str, is_secret: bool) -> String {
 
 #[derive(Clone)]
 pub struct ConnectWizardCallbacks {
-    pub on_submit_upsert: Arc<dyn Fn(UpsertConnectorRequest) + Send + Sync>,
-    pub on_start_oauth: Arc<dyn Fn(String, OAuthStartRequest) + Send + Sync>,
-    pub on_complete_oauth: Arc<dyn Fn(String, OAuthCompleteRequest) + Send + Sync>,
+    pub on_submit_upsert: Arc<dyn Fn(u64, UpsertConnectorRequest) + Send + Sync>,
+    pub on_start_oauth: Arc<dyn Fn(u64, String, OAuthStartRequest) + Send + Sync>,
+    pub on_complete_oauth: Arc<dyn Fn(u64, String, OAuthCompleteRequest) + Send + Sync>,
     pub on_open_url: Arc<dyn Fn(String) + Send + Sync>,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
 }
@@ -568,6 +571,13 @@ impl ConnectWizardModal {
         cx.notify();
     }
 
+    pub fn reset_for_reconnect(&mut self, is_remote: bool, cx: &mut Context<Self>) {
+        self.is_remote = is_remote;
+        self.server_oauth_providers_synced = false;
+        self.state.reset_for_reconnect(is_remote);
+        cx.notify();
+    }
+
     pub fn open_for_kind(
         &mut self,
         kind: ExternalConnectorKind,
@@ -590,6 +600,7 @@ impl ConnectWizardModal {
         }
         self.state.picking_credentials = true;
         self.state.error_message = None;
+        let pick_gen = self.state.request_gen;
         cx.notify();
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -628,20 +639,9 @@ impl ConnectWizardModal {
                 None
             };
             let _ = this.update(cx, |modal, cx| {
-                modal.state.picking_credentials = false;
-                if let Some((filename, read_res)) = loaded {
-                    match read_res {
-                        Ok(raw) => {
-                            if let Err(err) = modal.state.apply_credentials_json(filename, &raw) {
-                                modal.state.error_message = Some(err);
-                            }
-                        }
-                        Err(err) => {
-                            modal.state.error_message = Some(err);
-                        }
-                    }
+                if modal.state.apply_picked_credentials(pick_gen, loaded) {
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -656,8 +656,9 @@ impl ConnectWizardModal {
             Ok((id, req)) => {
                 self.state.busy = true;
                 self.state.error_message = None;
+                let request_gen = self.state.request_gen;
                 cx.notify();
-                (self.callbacks.on_start_oauth)(id, req);
+                (self.callbacks.on_start_oauth)(request_gen, id, req);
             }
             Err(msg) => {
                 self.state.error_message = Some(msg);
@@ -702,7 +703,7 @@ impl ConnectWizardModal {
             return;
         }
         if key == "tab" {
-            self.state.active_field = signing::next_field(self.state.kind, self.state.active_field);
+            self.state.active_field = signing::next_field(&self.state, self.state.active_field);
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
             return;
@@ -1120,8 +1121,10 @@ impl ConnectWizardModal {
                             .when(can_submit, |d| {
                                 d.cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some((id, req)) = this.state.submit_code() {
-                                            on_complete_oauth(id, req);
+                                        if let Some((request_gen, id, req)) =
+                                            this.state.submit_code()
+                                        {
+                                            on_complete_oauth(request_gen, id, req);
                                         }
                                         cx.notify();
                                     }))
@@ -1330,8 +1333,8 @@ impl ConnectWizardModal {
                                 .when(can_submit, |d| {
                                     d.cursor_pointer().on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            if let Some(req) = this.state.submit() {
-                                                on_submit(req);
+                                            if let Some((request_gen, req)) = this.state.submit() {
+                                                on_submit(request_gen, req);
                                             }
                                             cx.notify();
                                         },
@@ -1366,8 +1369,10 @@ impl ConnectWizardModal {
                             .when(can_submit, |d| {
                                 d.cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some((id, req)) = this.state.submit_code() {
-                                            on_complete_oauth(id, req);
+                                        if let Some((request_gen, id, req)) =
+                                            this.state.submit_code()
+                                        {
+                                            on_complete_oauth(request_gen, id, req);
                                         }
                                         cx.notify();
                                     }))
@@ -2075,8 +2080,10 @@ impl Render for ConnectWizardModal {
                                         .when(can_submit, |d| {
                                             d.cursor_pointer().on_click(cx.listener(
                                                 move |this, _, _, cx| {
-                                                    if let Some(req) = this.state.submit() {
-                                                        on_submit(req);
+                                                    if let Some((request_gen, req)) =
+                                                        this.state.submit()
+                                                    {
+                                                        on_submit(request_gen, req);
                                                     }
                                                     cx.notify();
                                                 },

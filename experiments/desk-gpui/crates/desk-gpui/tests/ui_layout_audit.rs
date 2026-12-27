@@ -1089,9 +1089,9 @@ fn audit_other_modals(
         let mut m = ConnectWizardModal::new(
             cx,
             ConnectWizardCallbacks {
-                on_submit_upsert: Arc::new(|_| {}),
-                on_start_oauth: Arc::new(|_, _| {}),
-                on_complete_oauth: Arc::new(|_, _| {}),
+                on_submit_upsert: Arc::new(|_, _| {}),
+                on_start_oauth: Arc::new(|_, _, _| {}),
+                on_complete_oauth: Arc::new(|_, _, _| {}),
                 on_open_url: Arc::new(|_| {}),
                 on_close: Arc::new(|| {}),
             },
