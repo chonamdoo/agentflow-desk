@@ -9,7 +9,7 @@ const WQO=['글자 크기도 봐 줘','끝나면 PR 만들어 줘. 제목은 저
 const WQD=()=>S.wqo===0?[]:S.wqo||WQO
 const WQL=()=>[...WQD(),...wqM().slice(0,-1).map(x=>x.t)]
 const wqQ=n=>{const L=[...WQD()],k=L.length;if(+n>=k)return wqT(+n-k);const[t]=L.splice(+n,1);S.wqo=L;return{t,raw:t}}
-const wqR=(t,n)=>sh('row','기다리는 말 줄',`<p title="${esq(t)}">${t}</p><div>${`<button class="lk" data-a="wqs:${n}" aria-describedby="wqw">지금 보내기</button>`}${LK('wqc:'+n,'취소')}${LK('done:입력창에서 고쳐요','고치기')}</div>`,'wqr')
+const wqR=(t,n)=>sh('row','기다리는 말 줄',`<p title="${esh(t)}">${t}</p><div>${`<button class="lk" data-a="wqs:${n}" aria-describedby="wqw">지금 보내기</button>`}${LK('wqc:'+n,'취소')}${LK('done:입력창에서 고쳐요','고치기')}</div>`,'wqr')
 const wqB=(x,n)=>sh('msg','대기 말',`<p class="me">${x.t}</p><div class="wqa"><span role="status">${x.h?'답이 끝나면 보내요':'대기 중'}</span><button class="lk" data-a="wqn:${n}" aria-describedby="wqd${n}">지금 보내기</button><button class="lk" data-a="wqh:${n}" aria-pressed="${!!x.h}">끝난 뒤</button>${LK('wqx:'+n,'취소')}</div><p class="wqd" id="wqd${n}">지금 보내면 하던 답을 멈춰요</p>`,'wq')
 const wqS=()=>{const L=wqM();return busy()?L.slice(-1).map(x=>wqB(x,L.length-1)).join(''):L.map(x=>C.me(x.t)).join('')}
 const snw=()=>(S.said[S.job]||[]).some(x=>x.t&&x.mo===S.mo)
@@ -30,7 +30,7 @@ if(S.cd||nd())return L
 const r=runT();if(r&&j.flow.length)L.push(['run','진행 카드',SPN,r[1],r[2]+(sb?` · 하위 작업 ${sb}`:''),sb?'sheet:n_c_sub':'pan:flow'])
 if(L.length&&on('todo'))L.push(['todo','할 일 카드',i('todo',20),`할 일 ${j.rows.todo[0]}`,`다음: ${TDX[S.job]}`,'pan:todo'])
 return L}
-const dkC=([p,s,ic,t,v,a],more)=>pt(p=='todo'?'row':p,`<i class="ld">${ic}</i><span class="tx"><b title="${esq(t)}">${t}</b>${v?`<small class="num" title="${esq(v)}">${v}</small>`:''}</span>${more?`<em class="num">외 ${more}</em>${i('d',16)}`:i('r',16)}`,'rw ovi dkc','button',`data-shape="${s}" data-a="${more?'open:dk':a}"${more?' aria-expanded="false"':''}`)
+const dkC=([p,s,ic,t,v,a],more)=>pt(p=='todo'?'row':p,`<i class="ld">${ic}</i><span class="tx"><b title="${esh(t)}">${t}</b>${v?`<small class="num" title="${esh(v)}">${v}</small>`:''}</span>${more?`<em class="num">외 ${more}</em>${i('d',16)}`:i('r',16)}`,'rw ovi dkc','button',`data-shape="${s}" data-a="${more?'open:dk':a}"${more?' aria-expanded="false"':''}`)
 const dkV=(L,op)=>!L.length?'':L.length<2?`<div class="dks">${dkC(L[0])}</div>`:op?`<div class="dks op"><button class="dkh" data-part="row" data-shape="펼치는 줄" data-a="open:dk" aria-expanded="true"><b>지금 ${L.length}</b><span class="grow"></span><span>접기</span>${i('d',16)}</button><div class="dkl">${L.map(x=>dkC(x)).join('')}</div></div>`:`<div class="dks cl n${Math.min(L.length,3)}">${dkC(L[0],L.length-1)}</div>`
 const dks=()=>dkV(dkL(),!!S.open.dk)
 

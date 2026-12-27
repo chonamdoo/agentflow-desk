@@ -61,6 +61,10 @@ impl BrowserField {
         self.focus.is_focused(window)
     }
 
+    pub fn is_composing(&self) -> bool {
+        self.buffer.is_composing()
+    }
+
     pub(crate) fn run_shortcut(
         &mut self,
         key: &str,

@@ -905,6 +905,7 @@ pub enum ActiveRightPanel {
     None,
     DiffOrBrowser,
     ImagePreview,
+    LiveSurface,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -912,6 +913,7 @@ pub struct RightPanelSlotState {
     pub diff_open: bool,
     pub browser_in_bots: bool,
     pub image_preview: Option<ImagePreviewGallery>,
+    pub live_surface_open: bool,
 }
 
 impl RightPanelSlotState {
@@ -920,13 +922,26 @@ impl RightPanelSlotState {
             diff_open: initial_diff_open,
             browser_in_bots: false,
             image_preview: None,
+            live_surface_open: false,
         }
+    }
+
+    pub fn open_live_surface(&mut self) {
+        self.image_preview = None;
+        self.diff_open = false;
+        self.browser_in_bots = false;
+        self.live_surface_open = true;
+    }
+
+    pub fn close_live_surface(&mut self) {
+        self.live_surface_open = false;
     }
 
     pub fn open_image_preview(&mut self, items: Vec<ChatImageRef>, active_index: usize) -> bool {
         let Some(gallery) = ImagePreviewGallery::new(items, active_index) else {
             return false;
         };
+        self.live_surface_open = false;
         self.image_preview = Some(gallery);
         true
     }
@@ -955,6 +970,7 @@ impl RightPanelSlotState {
 
     pub fn open_qa_browser(&mut self, in_bots: bool) {
         self.image_preview = None;
+        self.live_surface_open = false;
         self.diff_open = true;
         if in_bots {
             self.browser_in_bots = true;
@@ -967,8 +983,9 @@ impl RightPanelSlotState {
     }
 
     pub fn toggle_diff_pane(&mut self) -> bool {
-        if self.image_preview.is_some() {
+        if self.image_preview.is_some() || self.live_surface_open {
             self.image_preview = None;
+            self.live_surface_open = false;
             self.diff_open = true;
             return true;
         }
@@ -981,7 +998,9 @@ impl RightPanelSlotState {
 
     pub fn set_diff_open(&mut self, open: bool) {
         self.diff_open = open;
-        if !open {
+        if open {
+            self.live_surface_open = false;
+        } else {
             self.browser_in_bots = false;
         }
     }
@@ -993,6 +1012,9 @@ impl RightPanelSlotState {
     ) -> ActiveRightPanel {
         if self.image_preview.is_some() && (is_chat_workspace || is_bots_view) {
             return ActiveRightPanel::ImagePreview;
+        }
+        if self.live_surface_open && is_chat_workspace {
+            return ActiveRightPanel::LiveSurface;
         }
         if self.diff_open && (is_chat_workspace || (is_bots_view && self.browser_in_bots)) {
             return ActiveRightPanel::DiffOrBrowser;
@@ -2071,6 +2093,33 @@ http://127.0.0.1:9999/ignored
         );
 
         slot.close_image_preview();
+        assert_eq!(
+            slot.resolve_active_panel(true, false),
+            ActiveRightPanel::None
+        );
+
+        slot.open_live_surface();
+        assert_eq!(
+            slot.resolve_active_panel(true, false),
+            ActiveRightPanel::LiveSurface
+        );
+        assert_eq!(
+            slot.resolve_active_panel(false, true),
+            ActiveRightPanel::None
+        );
+        assert!(slot.toggle_diff_pane());
+        assert!(!slot.live_surface_open);
+        assert_eq!(
+            slot.resolve_active_panel(true, false),
+            ActiveRightPanel::DiffOrBrowser
+        );
+        slot.open_live_surface();
+        assert!(!slot.diff_open);
+        assert_eq!(
+            slot.resolve_active_panel(true, false),
+            ActiveRightPanel::LiveSurface
+        );
+        slot.close_live_surface();
         assert_eq!(
             slot.resolve_active_panel(true, false),
             ActiveRightPanel::None
