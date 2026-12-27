@@ -1017,6 +1017,7 @@ async fn a_warning_lives_as_long_as_its_editor(screen: &Screen<'_>, cx: &mut Asy
             CapabilityState::Available,
         )]
         .into(),
+        ..Default::default()
     };
     for step in ["project", "context", "capabilities"] {
         screen.act(cx, |pane, _, cx| match step {

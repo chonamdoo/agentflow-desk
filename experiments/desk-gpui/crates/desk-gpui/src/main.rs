@@ -32366,6 +32366,7 @@ mod tests {
         let caps = Capabilities {
             schema: CAPABILITIES_SCHEMA,
             items,
+            ..Default::default()
         };
 
         let hs_missing = collect_unavailable_capabilities(

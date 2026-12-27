@@ -113,6 +113,7 @@ fn test_config(data_dir: PathBuf, lock_dir: PathBuf) -> Config {
         allowed_origins: Vec::new(),
         instance_id: "inst-setup-test".to_string(),
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     }

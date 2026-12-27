@@ -123,6 +123,7 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
         instance_id: "b4-inst".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

@@ -1605,6 +1605,7 @@ mod tests {
             instance_id: "894-inst".to_string(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };

@@ -168,6 +168,7 @@ async fn spawn_test_server(root: &Path) -> RunningServer {
             instance_id: "fork-contract-test".to_string(),
             attach_port: None,
             headless_host: true,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         },

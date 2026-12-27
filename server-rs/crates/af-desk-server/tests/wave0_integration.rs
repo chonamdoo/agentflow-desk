@@ -61,6 +61,7 @@ fn test_config(port: u16, host_mode: HostMode) -> Config {
         host_mode,
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: "inst-wave0".to_string(),
         legacy_upstream: None,
         shadow_log: None,

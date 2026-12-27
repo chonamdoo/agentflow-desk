@@ -917,6 +917,7 @@ mod tests {
         let mut caps = Capabilities {
             schema: CAPABILITIES_SCHEMA,
             items: [(quote.id().into(), CapabilityState::Available)].into(),
+            ..Default::default()
         };
         assert!(!recall_allowed(None, memory, false));
         assert!(recall_allowed(Some(&caps), quote, false));

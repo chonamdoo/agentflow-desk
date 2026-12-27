@@ -172,6 +172,7 @@ async fn spawn_in_process_server(
         host_mode: HostMode::Normal,
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: "inst-g47-g50".to_string(),
         legacy_upstream: None,
         shadow_log: None,

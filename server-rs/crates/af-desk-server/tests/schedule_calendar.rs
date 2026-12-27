@@ -64,6 +64,7 @@ async fn spawn_test_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningSer
         token: TEST_TOKEN.to_string(),
         host_mode: HostMode::Normal,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: "inst-sched".to_string(),
         allowed_origins: Vec::new(),
         legacy_upstream: None,

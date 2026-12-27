@@ -1116,6 +1116,7 @@ done
         instance_id: "agy-chat-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -1211,6 +1212,7 @@ async fn ws_receives_turn_lifecycle_events_and_resume_recovery_runs_last_user_pr
         instance_id: "ws-rec-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -1362,6 +1364,7 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
         instance_id: "empty-attach-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -1479,6 +1482,7 @@ async fn concurrent_messages_and_interrupt_never_drop_turns_or_leave_running() {
         instance_id: "race-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -1652,6 +1656,7 @@ async fn claude_429_json_on_exit_one_and_exit_zero_fails_cleanly_without_raw_jso
             instance_id: format!("claude-429-{label}"),
             attach_port: None,
             headless_host: true,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
@@ -1746,6 +1751,7 @@ async fn patch_session_provider_and_account_switches_live_and_clears_resume_toke
         instance_id: "provider-switch-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -2538,6 +2544,7 @@ async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_w
         instance_id: "role-prompt-e2e-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -2716,6 +2723,7 @@ async fn concurrent_omitted_when_busy_queues_without_interrupting_and_preserves_
         instance_id: "omitted-queue-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -2869,6 +2877,7 @@ async fn resume_recovery_executes_persisted_queued_turns_after_restart() {
         instance_id: "restart-q-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -3003,6 +3012,7 @@ async fn db_first_queue_executes_recovered_and_newly_queued_turns_in_strict_orde
         instance_id: "db-first-q-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -3179,6 +3189,7 @@ async fn worktree_subdir_cwd_preserved_and_root_subdir_writes_serialized_e2e() {
         instance_id: "f5-subdir-lock-e2e".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -3404,6 +3415,7 @@ done
         instance_id: "agy-fallback-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -3809,6 +3821,7 @@ async fn restart_never_signals_unowned_or_reused_pid_and_blocks_turns_when_cli_u
         instance_id: "orphan-cli-safety-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -4015,6 +4028,7 @@ async fn restart_never_signals_unowned_or_reused_pid_and_blocks_turns_when_cli_u
         instance_id: "orphan-cli-hold-inst".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::BootHold,
         resume_cmd: None,
     };

@@ -192,6 +192,7 @@ async fn auth_required_turn_refreshes_only_that_providers_cached_login_status() 
         instance_id: "setup-status-auth-invalidation".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

@@ -1954,6 +1954,7 @@ fn verify_adr35_pr10_reconnect_capability_lifecycle(
             .iter()
             .map(|id| (id.id().to_string(), CapabilityState::Available))
             .collect(),
+        ..Default::default()
     };
     let snap: Snapshot = serde_json::from_value(json!({
         "seq": 1,

@@ -348,6 +348,7 @@ impl TestEnv {
             version: "0.7.10-test".to_string(),
             instance_id: format!("inst-{:?}", host_mode),
             headless_host,
+            enable_ssh_attach: false,
             host_mode,
             resume_cmd: None,
             attach_port: None,

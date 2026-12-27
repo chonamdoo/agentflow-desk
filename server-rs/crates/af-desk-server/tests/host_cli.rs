@@ -304,6 +304,7 @@ async fn host_status_and_resume_against_live_rust_server_in_boot_hold() {
         version: "0.7.10-test".to_string(),
         instance_id: "inst-cli-live".to_string(),
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::BootHold,
         resume_cmd: None,
         attach_port: None,

@@ -51,6 +51,7 @@ fn build_panel(
                 .iter()
                 .map(|id| (id.id().to_string(), CapabilityState::Available))
                 .collect(),
+            ..Default::default()
         };
         panel.set_capabilities(Some(caps), cx);
         panel.set_context(false, theme, Some("proj-qa"), cx);

@@ -52,6 +52,7 @@ impl Fx {
                 instance_id: "dc3-wiring".to_string(),
                 attach_port: None,
                 headless_host: false,
+                enable_ssh_attach: false,
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
             },

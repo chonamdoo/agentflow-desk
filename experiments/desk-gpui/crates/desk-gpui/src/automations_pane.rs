@@ -3678,6 +3678,7 @@ mod tests {
         let mut caps = Capabilities {
             schema: 1,
             items: std::collections::BTreeMap::new(),
+            ..Default::default()
         };
         assert!(!upcoming_allowed(None));
         assert!(!upcoming_allowed(Some(&caps)));

@@ -104,6 +104,7 @@ async fn w8_2b_real_server_thread_export_and_factory_stage_durations_e2e() {
         instance_id: "w8-2b-e2e".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

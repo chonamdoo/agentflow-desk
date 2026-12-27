@@ -97,6 +97,7 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
         version: "0.7.10-subagent-stop-e2e".to_string(),
         host_mode: HostMode::Normal,
         headless_host: false,
+        enable_ssh_attach: false,
         instance_id: "inst-subagent-stop-e2e".to_string(),
         legacy_upstream: None,
         shadow_log: None,

@@ -80,6 +80,7 @@ impl TestServer {
             host_mode: HostMode::Normal,
             attach_port: None,
             headless_host: true,
+            enable_ssh_attach: false,
             instance_id: format!("inst-ext-mcp-{label}"),
             legacy_upstream: None,
             shadow_log: None,
@@ -1339,6 +1340,7 @@ mod c30_per_bot_mcp {
                 instance_id: "c30-bot-mcp-e2e".into(),
                 attach_port: None,
                 headless_host: false,
+                enable_ssh_attach: false,
                 host_mode: HostMode::Normal,
                 resume_cmd: None,
             };

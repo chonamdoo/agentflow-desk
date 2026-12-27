@@ -117,6 +117,8 @@ define_capability_ids!(
     SessionsInlineReports => "sessions.inline_reports",
     SessionsResults => "sessions.results",
     SessionsHumanChecks => "sessions.human_checks",
+    HostManagedCodingWorker => "host.managed_coding_worker",
+    HostMobileQa => "host.mobile_qa",
 );
 
 impl CapabilityId {
@@ -171,9 +173,31 @@ pub enum CapabilityState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
 pub struct Capabilities {
     pub schema: u32,
     pub items: BTreeMap<String, CapabilityState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-gen", ts(optional))]
+    pub ssh_attach_enabled: Option<bool>,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::new(),
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,11 +250,31 @@ mod tests {
                 ),
                 (CapabilityId::GithubSync.id().to_string(), unavailable),
             ]),
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
         };
         let encoded = serde_json::to_value(&caps).expect("encode caps");
+        assert!(encoded.get("os").is_none());
+        assert!(encoded.get("arch").is_none());
+        assert!(encoded.get("sshAttachEnabled").is_none());
         assert_eq!(
             serde_json::from_value::<Capabilities>(encoded).expect("decode caps"),
             caps
+        );
+        let with_host = Capabilities {
+            os: Some("macos".to_string()),
+            arch: Some("aarch64".to_string()),
+            ssh_attach_enabled: Some(true),
+            ..caps
+        };
+        let host_encoded = serde_json::to_value(&with_host).expect("encode host caps");
+        assert_eq!(host_encoded["os"], "macos");
+        assert_eq!(host_encoded["arch"], "aarch64");
+        assert_eq!(host_encoded["sshAttachEnabled"], true);
+        assert_eq!(
+            serde_json::from_value::<Capabilities>(host_encoded).expect("decode host caps"),
+            with_host
         );
     }
 

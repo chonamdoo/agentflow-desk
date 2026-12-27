@@ -105,6 +105,7 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
         allowed_origins: Vec::new(),
         instance_id: "inst-self-improvement-test".to_string(),
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
         attach_port: None,

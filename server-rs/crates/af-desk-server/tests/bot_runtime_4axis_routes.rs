@@ -113,6 +113,7 @@ async fn bot_runtime_4axis_http_routes_enforced() {
         instance_id: "4axis-inst".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -1049,6 +1050,7 @@ async fn phase2_turns_skills_and_materialize_http_end_to_end() {
         instance_id: "4axis-p2".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -1855,6 +1857,7 @@ impl ScriptRig {
             instance_id: "4axis-script".to_string(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };

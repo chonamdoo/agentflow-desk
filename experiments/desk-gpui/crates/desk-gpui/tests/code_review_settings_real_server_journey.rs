@@ -963,6 +963,7 @@ fn verify_code_review_settings_real_server_journey(
             CapabilityId::AfParallelReview.id().to_string(),
             CapabilityState::Available,
         )]),
+        ..Default::default()
     };
     pane.update(cx, |p, cx| {
         p.set_capabilities(Some(enabled_caps.clone()), cx);
