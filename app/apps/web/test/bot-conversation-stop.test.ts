@@ -130,6 +130,21 @@ describe("bot-conversation-stop shared store", () => {
     expect(store.requestStop("bot-A", "conv-A", "m1:pass1", send)).toBe(false);
   });
 
+  it("holds a stop for a first answer that has no conversation yet and stops that conversation", () => {
+    const store = useBotConversationStopStore.getState();
+    const send = vi.fn((_conversationId: string) => Promise.resolve(true));
+
+    expect(store.requestStop("bot-A", "", null, send)).toBe(false);
+    const sendToken = store.beginSend("bot-A");
+    expect(store.requestStop("bot-A", "", null, send)).toBe(true);
+    expect(entryAt("bot-A", "")?.kind).toBe("intent");
+
+    store.endSend(sendToken, makeRow({ messageId: "m1", conversationId: "conv-new" }));
+    expect(send).toHaveBeenCalledExactlyOnceWith("conv-new");
+    expect(entryAt("bot-A", "")).toBeUndefined();
+    expect(entryAt("bot-A", "conv-new")).toMatchObject({ kind: "sent", messageId: "m1" });
+  });
+
   it("keeps overlapping sends apart so one send never settles the intent of another", () => {
     const store = useBotConversationStopStore.getState();
     const stopFirst = vi.fn(() => Promise.resolve(true));

@@ -2502,22 +2502,27 @@ export function BotWorkspace({
 
   const handleStopActiveBotAnswer = useMemo<(() => void) | undefined>(() => {
     if (!activeBotIdForStop) return undefined;
-    if (stopConversationId && onStopBotConversation) {
+    if (onStopBotConversation && (stopConversationId || runBusy)) {
       return () => {
         if (useConnectionStore.getState().viewOnly) return;
         useBotConversationStopStore
           .getState()
-          .requestStop(activeBotIdForStop, stopConversationId, activeBotStopMessageId, async () => {
-            try {
-              return (await onStopBotConversation(activeBotIdForStop, stopConversationId)) === true;
-            } catch {
-              toast.error("답변을 멈추지 못했습니다.");
-              return false;
-            }
-          });
+          .requestStop(
+            activeBotIdForStop,
+            stopConversationId ?? "",
+            activeBotStopMessageId,
+            async (conversationId) => {
+              try {
+                return (await onStopBotConversation(activeBotIdForStop, conversationId)) === true;
+              } catch {
+                toast.error("답변을 멈추지 못했습니다.");
+                return false;
+              }
+            },
+          );
       };
     }
-    if ((!onStopBotConversation || (!stopConversationId && runBusy)) && onToggleBotState) {
+    if (!onStopBotConversation && onToggleBotState) {
       return () => {
         if (useConnectionStore.getState().viewOnly) return;
         onToggleBotState(activeBotIdForStop, "paused");
