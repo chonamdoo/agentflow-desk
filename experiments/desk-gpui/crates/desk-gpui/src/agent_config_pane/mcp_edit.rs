@@ -1,7 +1,5 @@
 use desk_protocol::{AgentConfigMcpResponse, AgentMcpServerItem, DeskClient, DeskError};
-use gpui::{
-    Context, Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, px, rgb,
-};
+use gpui::{Context, Div, ParentElement, StatefulInteractiveElement, Styled, px, rgb};
 use serde_json::{Value, json};
 
 use super::{AgentConfigPane, seeded_buf};
