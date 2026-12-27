@@ -10,9 +10,10 @@ pub use af_desk_db_bots::write_bots::*;
 
 use crate::bot_answer_source::{BindingWriteMode, BotAnswerChange};
 use crate::migrate::DeskDb;
-use crate::settings::{is_provider_disabled, read_disabled_providers};
-
-const DEFAULT_BINDING_HARNESS: &str = "codex";
+use crate::settings::{
+    DefaultProviderKind, default_settings_json, is_provider_disabled, read_disabled_providers,
+    read_settings_json, resolve_default_provider_for_kind,
+};
 
 pub(crate) fn ensure_open_channel_bindings_allow_disabled_providers_on_conn(
     conn: &Connection,
@@ -520,14 +521,23 @@ impl DeskDb {
         self.bots().provider_binding_bot_ids(binding_id)
     }
 
+    fn default_binding_harness(&self) -> String {
+        let settings = self
+            .data_dir()
+            .map(read_settings_json)
+            .unwrap_or_else(default_settings_json);
+        resolve_default_provider_for_kind(DefaultProviderKind::Bot, &settings)
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn upsert_provider_binding(
         &self,
         binding_id: &str,
         body: &Value,
     ) -> Result<Value, DbError> {
+        let default_harness = self.default_binding_harness();
         self.bots()
-            .upsert_provider_binding(binding_id, body, DEFAULT_BINDING_HARNESS)
+            .upsert_provider_binding(binding_id, body, &default_harness)
     }
 
     pub fn upsert_provider_binding_as(
@@ -536,13 +546,14 @@ impl DeskDb {
         body: &Value,
         write_mode_actor: Option<&str>,
     ) -> Result<Value, DbError> {
+        let default_harness = self.default_binding_harness();
         self.bots()
             .write_provider_binding(
                 binding_id,
                 body,
                 write_mode_actor,
                 BindingWriteMode::Save,
-                DEFAULT_BINDING_HARNESS,
+                &default_harness,
             )
             .map(|(binding, _)| binding)
     }
@@ -554,12 +565,13 @@ impl DeskDb {
         write_mode_actor: Option<&str>,
         mode: BindingWriteMode,
     ) -> Result<(Value, Vec<BotAnswerChange>), DbError> {
+        let default_harness = self.default_binding_harness();
         self.bots().write_provider_binding(
             binding_id,
             body,
             write_mode_actor,
             mode,
-            DEFAULT_BINDING_HARNESS,
+            &default_harness,
         )
     }
 

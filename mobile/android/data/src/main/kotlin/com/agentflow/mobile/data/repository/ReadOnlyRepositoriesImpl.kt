@@ -21,7 +21,9 @@ import com.agentflow.mobile.core.model.SessionDetailFetchException
 import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ResumeRecoveryResult
+import com.agentflow.mobile.core.model.DiffRiskBriefing
 import com.agentflow.mobile.core.model.RunDiffFile
+import com.agentflow.mobile.core.model.WorktreeConflictNotice
 import com.agentflow.mobile.core.model.RunDoneFacts
 import com.agentflow.mobile.core.model.StrictDateTimeValidator
 import com.agentflow.mobile.core.model.SubagentStopErrorKind
@@ -41,6 +43,7 @@ import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.ConfirmHomeProjectRequestDto
+import com.agentflow.mobile.core.network.api.WorktreeConflictApi
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import com.agentflow.mobile.core.network.dto.HomeProjectRequestDto
@@ -77,6 +80,7 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.JsonObject
@@ -102,6 +106,7 @@ class EvidenceRepositoryImpl @Inject constructor(
             val visualDeferred = async { runSuspendCatching { api.getQaEvidence(target.runId) }.getOrNull()?.body() }
             var files: List<RunDiffFile> = emptyList()
             var unavailable: String? = null
+            var riskBriefing: DiffRiskBriefing? = null
             if (diffDeferred == null) {
                 unavailable = "이 작업에 연결된 변경 기록이 없어 Diff를 읽을 수 없습니다."
             } else {
@@ -109,6 +114,7 @@ class EvidenceRepositoryImpl @Inject constructor(
                 val body = response.body()
                 if (response.isSuccessful && body != null) {
                     files = body.files.map { UnifiedPatchParser.parse(it.path, it.patch, it.additions, it.deletions) }
+                    riskBriefing = DiffRiskBriefing.parse(body.riskBriefing)
                 } else if (
                     response.code() == 409 &&
                     parseApiError(response.errorBody()?.string())?.code == "session_file_evidence_unavailable"
@@ -133,7 +139,7 @@ class EvidenceRepositoryImpl @Inject constructor(
                         .filter { it.mimeType.startsWith("image/") }
                         .map { VisualEvidence(record.evidenceId, it.artifactId, it.kind, it.sha256, it.capturedAt) }
                 }
-            EvidenceDetail(target, files, unavailable, visual, runDone)
+            EvidenceDetail(target, files, unavailable, visual, runDone, riskBriefing)
         }
     }
 }
@@ -754,7 +760,10 @@ class SessionRecoveryRepositoryImpl @Inject constructor(
 class ProjectSessionRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: AgentFlowApiService,
+    private val conflictApi: WorktreeConflictApi?,
 ) : ProjectSessionRepository {
+
+    constructor(hostRepository: HostConnectionRepository, api: AgentFlowApiService) : this(hostRepository, api, null)
 
     override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = runSuspendCatching {
         fetchSessionDetailWithSnapshot(hostRepository, api, sessionId)
@@ -775,6 +784,29 @@ class ProjectSessionRepositoryImpl @Inject constructor(
             emptyList()
         }
         withLinkedCardState(api, DeskMappers.mapSessionWindow(body, sessionId, queuedMessages))
+    }
+
+    override suspend fun loadWorktreeConflicts(
+        projectId: String,
+        sessionId: String,
+    ): Result<List<WorktreeConflictNotice>> = runSuspendCatching {
+        hostRepository.requireHost()
+        val response = conflictApi?.getWorktreeConflicts(projectId)
+        check(response == null || response.isSuccessful || response.code() == 404) { "worktree-conflicts HTTP ${response?.code()}" }
+        response?.body()?.takeIf { response.isSuccessful }?.conflicts.orEmpty().mapNotNull { pair ->
+            val other = when (sessionId) {
+                pair.sessionA.id -> pair.sessionB
+                pair.sessionB.id -> pair.sessionA
+                else -> return@mapNotNull null
+            }
+            WorktreeConflictNotice(
+                otherSessionId = other.id,
+                otherTitle = other.title.ifBlank { "이름 없는 대화" },
+                sameWorktree = pair.sameWorktree,
+                paths = pair.overlappingPaths.toImmutableList(),
+                totalPaths = maxOf(pair.overlappingCount, pair.overlappingPaths.size),
+            )
+        }
     }
 
     override suspend fun loadModels(sessionId: String) = runSuspendCatching {

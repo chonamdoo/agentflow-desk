@@ -2440,6 +2440,11 @@ mod cds_denied_path_tests {
                 scope
             ));
             assert!(is_cds_denied_path(
+                &Method::PATCH,
+                "/api/mcp-marketplace/installs/inst-1",
+                scope
+            ));
+            assert!(is_cds_denied_path(
                 &Method::DELETE,
                 "/api/mcp-marketplace/installs/inst-1",
                 scope

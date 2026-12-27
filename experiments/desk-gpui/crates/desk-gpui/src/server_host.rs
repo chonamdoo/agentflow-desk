@@ -51,7 +51,186 @@ const AFX_EXE_NAME: &str = "afx.exe";
 #[cfg(not(windows))]
 const AFX_EXE_NAME: &str = "afx";
 
+const AF_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const AF_PROBE_WAIT_POLL: Duration = Duration::from_millis(25);
+
 static BUNDLED_AF_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LATEST_BUNDLED_AF_REPORT: std::sync::RwLock<Option<BundledAfSyncReport>> =
+    std::sync::RwLock::new(None);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BundledAfSyncReport {
+    pub state_root: Option<PathBuf>,
+    pub current_bin_dir: Option<PathBuf>,
+    pub tools_resolve_error: Option<String>,
+}
+
+pub fn latest_bundled_af_sync_report() -> Option<BundledAfSyncReport> {
+    LATEST_BUNDLED_AF_REPORT
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn store_bundled_af_sync_report(report: Option<BundledAfSyncReport>) {
+    let mut slot = LATEST_BUNDLED_AF_REPORT
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = report;
+}
+
+fn existing_current_bin_dir(state_root: &Path) -> Option<PathBuf> {
+    let dir = state_root.join("install").join("current");
+    dir.is_dir().then_some(dir)
+}
+
+fn run_command_output_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("failed to execute {label}"))?;
+    let pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        let _ = stdout_tx.send(buf);
+    });
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        let _ = stderr_tx.send(buf);
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed while waiting for {label}"));
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            #[cfg(unix)]
+            send_signal_to_child(pid, "-KILL", true);
+            let _ = child.kill();
+            let _ = wait_for_exit(&mut child, SIGKILL_REAP_TIMEOUT);
+            bail!("{label} timed out after {}ms", timeout.as_millis());
+        }
+        thread::sleep(AF_PROBE_WAIT_POLL.min(deadline.saturating_duration_since(now)));
+    };
+    let stdout = match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(buf) => buf,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            bail!(
+                "{label} stdout read timed out after {}ms",
+                timeout.as_millis()
+            );
+        }
+    };
+    let stderr = match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(buf) => buf,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            bail!(
+                "{label} stderr read timed out after {}ms",
+                timeout.as_millis()
+            );
+        }
+    };
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn inspect_bundled_af_report(
+    bundled_bin_dir: &Path,
+    explicit_state_root: Option<&OsStr>,
+    timeout: Duration,
+) -> Option<BundledAfSyncReport> {
+    let bundled_af = bundled_bin_dir.join(AF_EXE_NAME);
+    if !is_executable_file(&bundled_af) {
+        return None;
+    }
+    let bundled_bytes = match fs::read(&bundled_af)
+        .with_context(|| format!("failed to read bundled af binary {}", bundled_af.display()))
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Some(BundledAfSyncReport {
+                state_root: None,
+                current_bin_dir: None,
+                tools_resolve_error: Some(format!("{err:#}")),
+            });
+        }
+    };
+    let sha256 = sha256_hex(&bundled_bytes);
+    let sha8 = &sha256[..8];
+    let state_root =
+        match resolve_state_root_for_af_with_timeout(&bundled_af, explicit_state_root, timeout) {
+            Ok(root) => root,
+            Err(err) => {
+                return Some(BundledAfSyncReport {
+                    state_root: None,
+                    current_bin_dir: None,
+                    tools_resolve_error: Some(format!("{err:#}")),
+                });
+            }
+        };
+    let version = probe_af_version_with_timeout(&bundled_af, timeout);
+    let version_dir_name = format!("{version}-{sha8}");
+    let target_af = state_root
+        .join("install")
+        .join(&version_dir_name)
+        .join(AF_EXE_NAME);
+    let current_bin_dir = existing_current_bin_dir(&state_root);
+    let tools_resolve_error = check_tools_lock_status(&state_root, &target_af, &sha256);
+    Some(BundledAfSyncReport {
+        state_root: Some(state_root),
+        current_bin_dir,
+        tools_resolve_error,
+    })
+}
+
+pub fn record_bundled_af_report_if_unset() {
+    if latest_bundled_af_sync_report().is_some() {
+        return;
+    }
+    let current_exe = std::env::current_exe().ok();
+    let Some(bundled_bin_dir) = bundled_af_bin_dir(current_exe.as_deref()) else {
+        return;
+    };
+    if let Some(report) = inspect_bundled_af_report(
+        &bundled_bin_dir,
+        std::env::var_os("AGENT_FLOW_STATE_ROOT").as_deref(),
+        AF_PROBE_TIMEOUT,
+    ) {
+        store_bundled_af_sync_report(Some(report));
+    }
+}
 
 /// Options controlling local AgentFlow Desk server discovery and automatic startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -598,20 +777,38 @@ fn port_candidates_for(opts: &ServerLaunchOptions) -> Vec<u16> {
 pub async fn ensure_local_desk_running(
     opts: &ServerLaunchOptions,
 ) -> Result<(DiscoveredDesk, Option<ManagedDeskServer>)> {
+    ensure_local_desk_running_with_report_hook(opts, || async {
+        let _ = tokio::task::spawn_blocking(record_bundled_af_report_if_unset).await;
+    })
+    .await
+}
+
+async fn ensure_local_desk_running_with_report_hook<F, Fut>(
+    opts: &ServerLaunchOptions,
+    record_report: F,
+) -> Result<(DiscoveredDesk, Option<ManagedDeskServer>)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     if !opts.autostart {
-        return Ok((discover_local_desk(opts.home.as_deref()).await?, None));
+        let discovered = discover_local_desk(opts.home.as_deref()).await;
+        record_report().await;
+        return Ok((discovered?, None));
     }
 
     let home_dir =
         resolve_desk_home(opts.home.as_deref()).context("failed to resolve Nara home directory")?;
     let _startup_turn = leftover::wait_for_startup_turn(&home_dir).await;
     if let Ok(discovered) = discover_local_desk(Some(&home_dir)).await {
+        record_report().await;
         let adopted = leftover::adopt(&home_dir, &discovered);
         return Ok((discovered, adopted));
     }
     match recover_orphaned_backend(&home_dir, RecoveryOptions::default()).await {
         RecoveryOutcome::Healthy { .. } => {
             if let Ok(discovered) = discover_local_desk(Some(&home_dir)).await {
+                record_report().await;
                 let adopted = leftover::adopt(&home_dir, &discovered);
                 return Ok((discovered, adopted));
             }
@@ -1350,44 +1547,81 @@ fn sync_bundled_af_if_present(
     enriched_path: &OsStr,
 ) -> Option<PathBuf> {
     let dir = bundled_bin_dir?;
-    match sync_bundled_af_with(
+    let report = sync_bundled_af_with_report(
         dir,
         std::env::var_os("AGENT_FLOW_STATE_ROOT").as_deref(),
         Some(enriched_path),
-    ) {
-        Ok(state_root) => state_root,
-        Err(err) => {
-            eprintln!("desk-gpui: failed to sync bundled af tools.lock.json: {err:#}");
-            None
+    )?;
+    let state_root = if report.tools_resolve_error.is_none() {
+        report.state_root.clone()
+    } else {
+        if let Some(err) = report.tools_resolve_error.as_deref() {
+            eprintln!("desk-gpui: failed to sync bundled af tools.lock.json: {err}");
         }
-    }
+        None
+    };
+    store_bundled_af_sync_report(Some(report));
+    state_root
 }
 
-fn sync_bundled_af_with(
+fn sync_bundled_af_with_report(
     bundled_bin_dir: &Path,
     explicit_state_root: Option<&OsStr>,
     path_env: Option<&OsStr>,
-) -> Result<Option<PathBuf>> {
+) -> Option<BundledAfSyncReport> {
     let bundled_af = bundled_bin_dir.join(AF_EXE_NAME);
     if !is_executable_file(&bundled_af) {
-        return Ok(None);
+        return None;
     }
-    let bundled_bytes = fs::read(&bundled_af)
-        .with_context(|| format!("failed to read bundled af binary {}", bundled_af.display()))?;
+    let bundled_bytes = match fs::read(&bundled_af)
+        .with_context(|| format!("failed to read bundled af binary {}", bundled_af.display()))
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Some(BundledAfSyncReport {
+                state_root: None,
+                current_bin_dir: None,
+                tools_resolve_error: Some(format!("{err:#}")),
+            });
+        }
+    };
     let sha256 = sha256_hex(&bundled_bytes);
     let sha8 = &sha256[..8];
-    let state_root = resolve_state_root_for_af(&bundled_af, explicit_state_root)?;
+    let state_root = match resolve_state_root_for_af(&bundled_af, explicit_state_root) {
+        Ok(root) => root,
+        Err(err) => {
+            return Some(BundledAfSyncReport {
+                state_root: None,
+                current_bin_dir: None,
+                tools_resolve_error: Some(format!("{err:#}")),
+            });
+        }
+    };
     let version = probe_af_version(&bundled_af);
     let version_dir_name = format!("{version}-{sha8}");
     let version_dir = state_root.join("install").join(&version_dir_name);
     let target_af = version_dir.join(AF_EXE_NAME);
 
     if is_tools_lock_current(&state_root, &target_af, &sha256) {
-        ensure_bundled_af_symlinks(&state_root, &version_dir, &version_dir_name)?;
-        return Ok(Some(state_root));
+        let symlink_err = ensure_bundled_af_symlinks(&state_root, &version_dir, &version_dir_name)
+            .err()
+            .map(|err| format!("{err:#}"));
+        let current_bin_dir = existing_current_bin_dir(&state_root);
+        return Some(BundledAfSyncReport {
+            state_root: Some(state_root),
+            current_bin_dir,
+            tools_resolve_error: symlink_err,
+        });
     }
 
-    install_bundled_af_binary(&target_af, &bundled_bytes, &sha256)?;
+    if let Err(err) = install_bundled_af_binary(&target_af, &bundled_bytes, &sha256) {
+        let current_bin_dir = existing_current_bin_dir(&state_root);
+        return Some(BundledAfSyncReport {
+            state_root: Some(state_root),
+            current_bin_dir,
+            tools_resolve_error: Some(format!("{err:#}")),
+        });
+    }
 
     let mut resolve_cmd = Command::new(&target_af);
     resolve_cmd
@@ -1398,29 +1632,67 @@ fn sync_bundled_af_with(
     if let Some(path_val) = path_env {
         resolve_cmd.env("PATH", path_val);
     }
-    let output = resolve_cmd.output().with_context(|| {
+    let output = match resolve_cmd.output().with_context(|| {
         format!(
             "failed to run {} tools resolve --af {}",
             target_af.display(),
             target_af.display()
         )
-    })?;
+    }) {
+        Ok(out) => out,
+        Err(err) => {
+            let current_bin_dir = existing_current_bin_dir(&state_root);
+            return Some(BundledAfSyncReport {
+                state_root: Some(state_root),
+                current_bin_dir,
+                tools_resolve_error: Some(format!("{err:#}")),
+            });
+        }
+    };
     if !output.status.success() && !is_tools_lock_current(&state_root, &target_af, &sha256) {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
-        bail!(
-            "tools resolve exited with {}{}",
-            output.status,
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {detail}")
-            }
-        );
+        let current_bin_dir = existing_current_bin_dir(&state_root);
+        return Some(BundledAfSyncReport {
+            state_root: Some(state_root),
+            current_bin_dir,
+            tools_resolve_error: Some(format!(
+                "tools resolve exited with {}{}",
+                output.status,
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            )),
+        });
     }
-    ensure_bundled_af_symlinks(&state_root, &version_dir, &version_dir_name)?;
-    Ok(Some(state_root))
+    let symlink_err = ensure_bundled_af_symlinks(&state_root, &version_dir, &version_dir_name)
+        .err()
+        .map(|err| format!("{err:#}"));
+    let current_bin_dir = existing_current_bin_dir(&state_root);
+    Some(BundledAfSyncReport {
+        state_root: Some(state_root),
+        current_bin_dir,
+        tools_resolve_error: symlink_err,
+    })
+}
+
+#[cfg(test)]
+fn sync_bundled_af_with(
+    bundled_bin_dir: &Path,
+    explicit_state_root: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+) -> Result<Option<PathBuf>> {
+    let Some(report) = sync_bundled_af_with_report(bundled_bin_dir, explicit_state_root, path_env)
+    else {
+        return Ok(None);
+    };
+    if let Some(err) = report.tools_resolve_error {
+        bail!("{err}");
+    }
+    Ok(report.state_root)
 }
 
 fn ensure_bundled_af_symlinks(
@@ -1490,6 +1762,14 @@ fn resolve_state_root_for_af(
     bundled_af: &Path,
     explicit_state_root: Option<&OsStr>,
 ) -> Result<PathBuf> {
+    resolve_state_root_for_af_with_timeout(bundled_af, explicit_state_root, AF_PROBE_TIMEOUT)
+}
+
+fn resolve_state_root_for_af_with_timeout(
+    bundled_af: &Path,
+    explicit_state_root: Option<&OsStr>,
+    timeout: Duration,
+) -> Result<PathBuf> {
     if let Some(raw) = explicit_state_root {
         let raw_str = raw.to_string_lossy();
         let trimmed = raw_str.trim();
@@ -1501,11 +1781,10 @@ fn resolve_state_root_for_af(
             return Ok(path);
         }
     }
-    let output = Command::new(bundled_af)
-        .arg("state-root")
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("failed to execute {} state-root", bundled_af.display()))?;
+    let mut cmd = Command::new(bundled_af);
+    cmd.arg("state-root");
+    let label = format!("{} state-root", bundled_af.display());
+    let output = run_command_output_with_timeout(&mut cmd, timeout, &label)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         bail!(
@@ -1566,11 +1845,14 @@ fn parse_state_root_json(raw: &str) -> Option<PathBuf> {
 }
 
 fn probe_af_version(bundled_af: &Path) -> String {
-    let Ok(output) = Command::new(bundled_af)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-    else {
+    probe_af_version_with_timeout(bundled_af, AF_PROBE_TIMEOUT)
+}
+
+fn probe_af_version_with_timeout(bundled_af: &Path, timeout: Duration) -> String {
+    let mut cmd = Command::new(bundled_af);
+    cmd.arg("--version");
+    let label = format!("{} --version", bundled_af.display());
+    let Ok(output) = run_command_output_with_timeout(&mut cmd, timeout, &label) else {
         return "unknown".to_string();
     };
     if !output.status.success() {
@@ -1597,52 +1879,100 @@ fn parse_af_version_output(stdout: &str) -> String {
     candidate.to_string()
 }
 
-fn is_tools_lock_current(state_root: &Path, target_af: &Path, expected_sha256: &str) -> bool {
+fn check_tools_lock_status(
+    state_root: &Path,
+    target_af: &Path,
+    expected_sha256: &str,
+) -> Option<String> {
     let lock_path = state_root.join("tools.lock.json");
-    let Ok(raw) = fs::read_to_string(&lock_path) else {
-        return false;
+    let raw = match fs::read_to_string(&lock_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Some(format!(
+                "tools.lock.json is missing ({})",
+                lock_path.display()
+            ));
+        }
+        Err(err) => {
+            return Some(format!(
+                "failed to read tools.lock.json ({}): {err}",
+                lock_path.display()
+            ));
+        }
     };
-    let Ok(doc) = serde_json::from_str::<ToolsLockDoc>(&raw) else {
-        return false;
+    let doc = match serde_json::from_str::<ToolsLockDoc>(&raw) {
+        Ok(doc) => doc,
+        Err(err) => {
+            return Some(format!(
+                "tools.lock.json is invalid JSON ({}): {err}",
+                lock_path.display()
+            ));
+        }
     };
     if doc.schema != Some(1) {
-        return false;
+        return Some(format!(
+            "tools.lock.json schema is unsupported ({:?})",
+            doc.schema
+        ));
     }
     let Some(af) = doc.af else {
-        return false;
+        return Some("tools.lock.json is missing af entry".to_string());
     };
     let Some(locked_path_str) = af.path.as_deref() else {
-        return false;
+        return Some("tools.lock.json af.path is missing".to_string());
     };
     let locked_path = Path::new(locked_path_str);
     if !locked_path.is_absolute() {
-        return false;
+        return Some(format!(
+            "tools.lock.json af.path must be absolute ({locked_path_str})"
+        ));
     }
     if locked_path.parent().and_then(Path::file_name) == Some(OsStr::new("current")) {
-        return false;
+        return Some(format!(
+            "tools.lock.json af.path must not point through current symlink ({locked_path_str})"
+        ));
     }
     let Ok(meta) = fs::symlink_metadata(locked_path) else {
-        return false;
+        return Some(format!(
+            "tools.lock.json af.path does not exist ({locked_path_str})"
+        ));
     };
     if !meta.is_file() || meta.file_type().is_symlink() {
-        return false;
+        return Some(format!(
+            "tools.lock.json af.path is not a regular file ({locked_path_str})"
+        ));
     }
     if !paths_equivalent(locked_path, target_af) {
-        return false;
+        return Some(format!(
+            "tools.lock.json af.path is outdated (expected {}, found {locked_path_str})",
+            target_af.display()
+        ));
     }
     if !af
         .sha256
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case(expected_sha256))
     {
-        return false;
+        return Some("tools.lock.json af.sha256 does not match bundled af".to_string());
     }
     if !is_executable_file(locked_path) {
-        return false;
+        return Some(format!(
+            "tools.lock.json af.path is not executable ({locked_path_str})"
+        ));
     }
-    fs::read(locked_path)
-        .ok()
-        .is_some_and(|bytes| sha256_hex(&bytes) == expected_sha256)
+    match fs::read(locked_path) {
+        Ok(bytes) if sha256_hex(&bytes) == expected_sha256 => None,
+        Ok(_) => Some(format!(
+            "installed af binary sha256 mismatch ({locked_path_str})"
+        )),
+        Err(err) => Some(format!(
+            "failed to read installed af binary ({locked_path_str}): {err}"
+        )),
+    }
+}
+
+fn is_tools_lock_current(state_root: &Path, target_af: &Path, expected_sha256: &str) -> bool {
+    check_tools_lock_status(state_root, target_af, expected_sha256).is_none()
 }
 
 fn install_bundled_af_binary(
@@ -3678,7 +4008,320 @@ exit 1
         write_executable(&broken_dir.join("af"), "#!/bin/sh\nexit 1\n");
         let broken_res = sync_bundled_af_if_present(Some(&broken_dir), OsStr::new("/usr/bin:/bin"));
         assert_eq!(broken_res, None);
+        assert!(
+            latest_bundled_af_sync_report()
+                .and_then(|r| r.tools_resolve_error)
+                .is_some_and(|err| err.contains("state-root failed"))
+        );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_bundled_af_report_captures_tools_resolve_failure_reason() {
+        let root = temp_dir("sync-bundled-af-resolve-fail");
+        let bundled_dir = root.join("Resources/bin");
+        let state_root = root.join("state");
+        fs::create_dir_all(&bundled_dir).unwrap();
+        fs::create_dir_all(&state_root).unwrap();
+
+        let bundled_af = bundled_dir.join("af");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "state-root" ]; then
+  printf '{{"resolved":"{state_root}","source":"env"}}\n'
+  exit 0
+fi
+if [ "$1" = "--version" ]; then
+  printf 'af 2.0.0-alpha.5\n'
+  exit 0
+fi
+if [ "$1" = "tools" ] && [ "$2" = "resolve" ]; then
+  printf 'missing git binary\n' >&2
+  exit 78
+fi
+exit 1
+"#,
+            state_root = state_root.display(),
+        );
+        write_executable(&bundled_af, &script);
+
+        let report = sync_bundled_af_with_report(&bundled_dir, Some(state_root.as_os_str()), None)
+            .expect("report should be returned");
+        assert_eq!(report.state_root.as_deref(), Some(state_root.as_path()));
+        let err = report
+            .tools_resolve_error
+            .expect("error should be captured");
+        assert!(err.contains("78"), "{err}");
+        assert!(err.contains("missing git binary"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_bundled_af_report_flags_missing_corrupt_and_stale_tools_lock() {
+        let root = temp_dir("inspect-bundled-af-lock");
+        let bundled_dir = root.join("Resources/bin");
+        let state_root = root.join("state");
+        fs::create_dir_all(&bundled_dir).unwrap();
+        fs::create_dir_all(state_root.join("install/current")).unwrap();
+
+        let bundled_af = bundled_dir.join("af");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"state-root\" ]; then\n  printf '{}\\n'\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then\n  printf 'af 2.0.0-alpha.5\\n'\n  exit 0\nfi\nexit 1\n",
+            state_root.display(),
+        );
+        write_executable(&bundled_af, &script);
+        let bundled_bytes = fs::read(&bundled_af).unwrap();
+        let bundled_sha = sha256_hex(&bundled_bytes);
+
+        let missing = inspect_bundled_af_report(
+            &bundled_dir,
+            Some(state_root.as_os_str()),
+            Duration::from_secs(2),
+        )
+        .expect("report");
+        assert_eq!(missing.state_root.as_deref(), Some(state_root.as_path()));
+        assert!(missing.current_bin_dir.is_some());
+        assert!(
+            missing
+                .tools_resolve_error
+                .as_deref()
+                .is_some_and(|err| err.contains("missing")),
+            "{missing:?}"
+        );
+
+        fs::write(state_root.join("tools.lock.json"), "{not-json").unwrap();
+        let corrupt = inspect_bundled_af_report(
+            &bundled_dir,
+            Some(state_root.as_os_str()),
+            Duration::from_secs(2),
+        )
+        .expect("report");
+        assert!(
+            corrupt
+                .tools_resolve_error
+                .as_deref()
+                .is_some_and(|err| err.contains("invalid JSON")),
+            "{corrupt:?}"
+        );
+
+        let old_af = state_root.join("install/2.0.0-alpha.1-00000000/af");
+        write_executable(&old_af, "#!/bin/sh\nexit 0\n");
+        fs::write(
+            state_root.join("tools.lock.json"),
+            serde_json::json!({
+                "schema": 1,
+                "af": {
+                    "path": old_af.display().to_string(),
+                    "sha256": "0".repeat(64),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let stale = inspect_bundled_af_report(
+            &bundled_dir,
+            Some(state_root.as_os_str()),
+            Duration::from_secs(2),
+        )
+        .expect("report");
+        assert!(
+            stale
+                .tools_resolve_error
+                .as_deref()
+                .is_some_and(|err| err.contains("outdated")),
+            "{stale:?}"
+        );
+
+        let target_af = state_root
+            .join("install")
+            .join(format!("2.0.0-alpha.5-{}", &bundled_sha[..8]))
+            .join("af");
+        write_executable(&target_af, &script);
+        fs::write(
+            state_root.join("tools.lock.json"),
+            serde_json::json!({
+                "schema": 1,
+                "af": {
+                    "path": target_af.display().to_string(),
+                    "sha256": bundled_sha,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ok = inspect_bundled_af_report(
+            &bundled_dir,
+            Some(state_root.as_os_str()),
+            Duration::from_secs(2),
+        )
+        .expect("report");
+        assert_eq!(ok.tools_resolve_error, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_state_root_times_out_for_hanging_af() {
+        let root = temp_dir("state-root-timeout");
+        let bundled_af = root.join("af");
+        write_executable(&bundled_af, "#!/bin/sh\nsleep 5\n");
+
+        let started = Instant::now();
+        let err =
+            resolve_state_root_for_af_with_timeout(&bundled_af, None, Duration::from_millis(150))
+                .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_output_times_out_when_descendant_keeps_stdout_open() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 2 & exit 0"]);
+
+        let started = Instant::now();
+        let err =
+            run_command_output_with_timeout(&mut cmd, Duration::from_millis(150), "pipe-hold")
+                .unwrap_err();
+        assert!(err.to_string().contains("stdout read timed out"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_local_desk_running_no_autostart_records_bundled_af_report() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct FakeServerGuard {
+            child: Option<Child>,
+            server_task: tokio::task::JoinHandle<()>,
+            root: PathBuf,
+        }
+
+        impl Drop for FakeServerGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                self.server_task.abort();
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let root = temp_dir("no-autostart-report");
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let token = "c".repeat(48);
+        fs::write(home.join("install-token"), format!("{token}\n")).unwrap();
+
+        let health_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = health_listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = health_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let body = r#"{"ok":true,"name":"agentflow","version":"0.7.8","uptimeSec":1}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let fake_server = root.join("af-desk-server");
+        let script = format!(
+            "#!/bin/sh\ncat > \"{home}/server.json.tmp\" <<EOF\n{{\"pid\":$$,\"port\":{port},\"version\":\"0.7.10\",\"startedAt\":\"{started_at}\"}}\nEOF\nmv \"{home}/server.json.tmp\" \"{home}/server.json\"\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n",
+            home = home.display(),
+            port = port,
+            started_at = current_utc_iso8601(),
+        );
+        write_executable(&fake_server, &script);
+        let child = Command::new(&fake_server)
+            .args(["--home"])
+            .arg(&home)
+            .args(["--port", &port.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _guard = FakeServerGuard {
+            child: Some(child),
+            server_task,
+            root: root.clone(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !home.join("server.json").is_file() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(home.join("server.json").is_file());
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_ref = hook_calls.clone();
+        let opts = ServerLaunchOptions {
+            home: Some(home.clone()),
+            port: None,
+            server_entry: None,
+            node_bin: None,
+            autostart: false,
+        };
+        let (_discovered, managed) = ensure_local_desk_running_with_report_hook(&opts, || {
+            let hook_calls_ref = hook_calls_ref.clone();
+            async move {
+                hook_calls_ref.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .await
+        .expect("no-autostart discovery should succeed");
+        assert!(managed.is_none());
+        assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn ensure_local_desk_running_no_autostart_failure_records_bundled_af_report() {
+        use std::sync::atomic::AtomicUsize;
+
+        let root = temp_dir("no-autostart-fail-report");
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_ref = hook_calls.clone();
+        let opts = ServerLaunchOptions {
+            home: Some(root.clone()),
+            port: None,
+            server_entry: None,
+            node_bin: None,
+            autostart: false,
+        };
+        let err = ensure_local_desk_running_with_report_hook(&opts, || {
+            let hook_calls_ref = hook_calls_ref.clone();
+            async move {
+                hook_calls_ref.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .await
+        .expect_err("missing server.json must fail");
+        assert!(
+            err.to_string().contains("no running Nara server"),
+            "{err:#}"
+        );
+        assert_eq!(hook_calls.load(Ordering::Relaxed), 1);
         let _ = fs::remove_dir_all(&root);
     }
 

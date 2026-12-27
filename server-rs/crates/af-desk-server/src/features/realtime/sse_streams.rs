@@ -1094,6 +1094,7 @@ mod tests {
             realtime: &realtime,
             computer_use: &computer_use,
             batch3: &batch3,
+            data_dir: None,
             install_token: "test",
             version: "0.7.10",
             csp_host: None,

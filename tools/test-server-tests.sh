@@ -305,6 +305,36 @@ case "$command" in
             other) printf '<testsuites name="nextest-run" tests="8" failures="0" errors="0">\n  <testsuite name="o" tests="8" disabled="0" errors="0" failures="0"/>\n</testsuites>\n' > "$target/nextest/$group/junit.xml" ;;
             nested) printf '<testsuites name="nextest-run" tests="4" failures="1" errors="0">\n  <testsuite name="n" tests="4" disabled="0" errors="0" failures="1"/>\n</testsuites>\n' > "$target/nextest/$group/junit.xml" ;;
           esac
+        elif [ -n "${FAKE_JUNIT_CASES:-}" ]; then
+          case "$group" in
+            server)
+              {
+                printf '<testsuites name="nextest-run" tests="6" failures="0" errors="0"><testsuite name="s" tests="6" errors="0" failures="0">'
+                for sec in 1.5 14.2 3.3 8.8 11.1 2.2; do
+                  printf '<testcase classname="af-desk-server::all" name="srv_%s" time="%s"/>' "$sec" "$sec"
+                done
+                printf '</testsuite></testsuites>\n'
+              } > "$target/nextest/$group/junit.xml"
+              ;;
+            other)
+              {
+                printf '<testsuites name="nextest-run" tests="6" failures="0" errors="0"><testsuite name="o" tests="6" errors="0" failures="0">'
+                for sec in 0.5 9.9 4.4 12.7 6.6 5.5; do
+                  printf '<testcase classname="af-protocol" name="oth_%s" time="%s"/>' "$sec" "$sec"
+                done
+                printf '</testsuite></testsuites>\n'
+              } > "$target/nextest/$group/junit.xml"
+              ;;
+            nested)
+              printf '<testsuites name="nextest-run" tests="1" failures="0" errors="0"><testsuite name="n" tests="1" errors="0" failures="0"><testcase classname="af-desk-tools::prebuilt_test_binaries" name="nst_7.7" time="7.7"/></testsuite></testsuites>\n' > "$target/nextest/$group/junit.xml"
+              ;;
+          esac
+        elif [ -n "${FAKE_JUNIT_ROUNDING:-}" ]; then
+          if [ "$group" = server ]; then
+            printf '<testsuites name="nextest-run" tests="2" failures="0" errors="0"><testsuite name="s" tests="2" errors="0" failures="0"><testcase classname="af-desk-server::all" name="earlier_raw" time="1.0001"/><testcase classname="af-desk-server::all" name="later_raw" time="1.0004"/></testsuite></testsuites>\n' > "$target/nextest/$group/junit.xml"
+          else
+            echo "$group" > "$target/nextest/$group/junit.xml"
+          fi
         else
           echo "$group" > "$target/nextest/$group/junit.xml"
         fi
@@ -750,9 +780,9 @@ RUNNER_ENV=(env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN
   -u AFDESK_DESK_SKILLS_BIN -u AFDESK_JOURNEY_RUNNER_BIN -u AFDESK_QA_NODE_BIN
   -u AF_SERVER_TESTS_NESTED_JOBS
   -u SERVER_TEST_THREADS_SERVER -u SERVER_TEST_THREADS_OTHER -u SERVER_TEST_THREADS_NESTED
-  -u SERVER_TESTS_STOP_SECONDS -u AFDESK_TEST_BINARIES -u AFDESK_TEST_BINARIES_TREE
+  -u SERVER_TESTS_STOP_SECONDS -u SERVER_TESTS_TARGET_SECONDS -u AFDESK_TEST_BINARIES -u AFDESK_TEST_BINARIES_TREE
   -u SERVER_TESTS_MEMORY_DISK_GB -u CARGO_BUILD_BUILD_DIR
-  -u AF_SCCACHE_OFF -u AFDESK_B_OFF -u AF_B_OFF -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER -u SCCACHE_ALLOW_INCREMENTAL -u SCCACHE_IGNORE_SERVER_IO_ERROR
+  -u AF_TEST_TIME_GUARD_OFF -u AF_SCCACHE_OFF -u AFDESK_B_OFF -u AF_B_OFF -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER -u SCCACHE_ALLOW_INCREMENTAL -u SCCACHE_IGNORE_SERVER_IO_ERROR
   -u CARGO_INCREMENTAL -u CARGO_BUILD_INCREMENTAL
   -u CARGO_PROFILE_DEV_INCREMENTAL -u CARGO_PROFILE_TEST_INCREMENTAL -u CARGO_PROFILE_DEV_CODEGEN_UNITS -u CARGO_PROFILE_TEST_CODEGEN_UNITS
   FAKE_ROOT="$TMP_DIR" FAKE_XCRUN_GIT="$DIRECT_GIT"
@@ -2505,6 +2535,7 @@ af-desk-db rooms rooms_test' ] || fail "database list differs"
   rm -rf "$FAKE_CRATE"
   mkdir -p "$FAKE_CRATE"
   cp -R "$real/Cargo.toml" "$real/tests" "$FAKE_CRATE/"
+  provider_registry_fixtures
   bash "$REPO_ROOT/tools/check-adr-ci.sh" --print-ssot > "$FAKE_DIR/ssot"
   drop_tests '^af-desk-server test '
   names="$(awk -F '|' '$1 == "TEST" && $2 == "server-rs/Cargo.toml" && $3 == "af-desk-server" {
@@ -2823,6 +2854,56 @@ RS
   has "$OUT" "프로바이더 CLI 차단:"
   live_bin_count="$(sed -n 's/.*프로바이더 CLI 차단: \([0-9][0-9]*\)개.*/\1/p' "$OUT" | head -n 1)"
   [ -n "$live_bin_count" ] && [ "$live_bin_count" -ge 3 ] || fail "expected at least 3 live blocked CLIs, got '$live_bin_count'"
+
+  CASE="timing report prints top 10 slowest tests sorted across groups"
+  reset_fixtures
+  run_ok FAKE_JUNIT_CASES=1 "${run[@]}" run
+  has "$OUT" "==> 가장 긴 시험 상위 10개:"
+  jq -e '
+    (.targetSeconds == 298)
+    and ((.slowestTests | length) == 10)
+    and (.slowestTests[0].name == "srv_14.2")
+    and (.slowestTests[1].name == "oth_12.7")
+    and (.slowestTests[2].name == "srv_11.1")
+    and (.slowestTests[9].name == "srv_3.3")
+  ' "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
+    || fail "slowestTests mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
+  lacks "$OUT" "srv_2.2"
+  lacks "$OUT" "경고: 전체 시험 시간"
+
+  CASE="exceeding target seconds warns without failing"
+  reset_fixtures
+  run_ok FAKE_JUNIT_CASES=1 FAKE_SLOW="build-server run-server" SERVER_TESTS_TARGET_SECONDS=1 "${run[@]}" run
+  has "$OUT" "경고: 전체 시험 시간"
+  has "$OUT" "목표 1초(CPU 18개 기준, 현재 CPU 18개)를 넘었습니다. 실패로 처리하지 않습니다."
+
+  CASE="target zero and B_OFF disable switches suppress warning and top 10"
+  reset_fixtures
+  run_ok FAKE_JUNIT_CASES=1 FAKE_SLOW="build-server run-server" SERVER_TESTS_TARGET_SECONDS=0 "${run[@]}" run
+  has "$OUT" "==> 가장 긴 시험 상위 10개:"
+  lacks "$OUT" "경고: 전체 시험 시간"
+  run_ok FAKE_JUNIT_CASES=1 FAKE_SLOW="build-server run-server" SERVER_TESTS_TARGET_SECONDS=1 AF_TEST_TIME_GUARD_OFF=1 "${run[@]}" run
+  lacks "$OUT" "==> 가장 긴 시험 상위 10개:"
+  lacks "$OUT" "경고: 전체 시험 시간"
+  run_ok FAKE_JUNIT_CASES=1 FAKE_SLOW="build-server run-server" SERVER_TESTS_TARGET_SECONDS=1 AFDESK_B_OFF=1 "${run[@]}" run
+  lacks "$OUT" "==> 가장 긴 시험 상위 10개:"
+  lacks "$OUT" "경고: 전체 시험 시간"
+
+  CASE="invalid SERVER_TESTS_TARGET_SECONDS fails fast before build"
+  for value in abc 1000000000; do
+    reset_fixtures
+    run_blocked "SERVER_TESTS_TARGET_SECONDS=$value" "${run[@]}" run
+    has "$OUT" "SERVER_TESTS_TARGET_SECONDS 는 0 이상의 정수여야 합니다: '$value'"
+    lacks "$CALLS" "nextest run"
+  done
+
+  CASE="slowestTests sorts by unrounded seconds before rounding"
+  reset_fixtures
+  mkdir -p "$TMP_DIR/target/nextest/server"
+  FAKE_JUNIT_ROUNDING=1 run_ok "${run[@]}" run
+  jq -e '(.slowestTests[0].name == "later_raw") and (.slowestTests[0].seconds == 1.0) and (.slowestTests[1].name == "earlier_raw") and (.slowestTests[1].seconds == 1.0)' \
+    "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
+    || fail "raw rounding sort mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
 
   echo "ok: $SHELL_BIN"
 done

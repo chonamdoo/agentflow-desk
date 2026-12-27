@@ -11,6 +11,7 @@ import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.R
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.BoardProjection
+import com.agentflow.mobile.core.model.BoardProjection.OngoingCounts
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -19,8 +20,30 @@ import javax.inject.Singleton
 class OngoingStatusNotifier @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
-    fun update(cards: List<BoardCard>): Boolean = context.postNotificationIfPermitted(NOTIFICATION_ID) {
+    private var appOnScreen = true
+
+    @Synchronized
+    fun onAppForegrounded() {
+        appOnScreen = true
+    }
+
+    @Synchronized
+    fun onAppBackgrounded() {
+        appOnScreen = false
+        clear()
+    }
+
+    @Synchronized
+    fun update(cards: List<BoardCard>): Boolean {
         val counts = BoardProjection.ongoingCounts(cards)
+        if (!appOnScreen || (counts.working == 0 && counts.needsYou == 0)) {
+            clear()
+            return false
+        }
+        return post(counts)
+    }
+
+    private fun post(counts: OngoingCounts): Boolean = context.postNotificationIfPermitted(NOTIFICATION_ID) {
         ensureChannel()
         val open = PendingIntentFactory.openApp(context)
         NotificationCompat.Builder(context, CHANNEL_ID)

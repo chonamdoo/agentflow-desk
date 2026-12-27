@@ -225,6 +225,7 @@ impl SshAttachManager {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_session_ttl(&self, ttl: Duration) {
         if let Ok(mut rt) = self.runtime.lock() {
             rt.session_ttl = ttl;

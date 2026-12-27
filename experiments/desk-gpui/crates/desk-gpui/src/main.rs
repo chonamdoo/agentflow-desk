@@ -12,6 +12,7 @@ pub(crate) mod banners;
 #[allow(dead_code)]
 pub(crate) mod bench;
 pub mod bot_avatars;
+mod first_run_af;
 pub use desk_pane_bots;
 pub use desk_pane_chat;
 pub use desk_pane_ops;
@@ -1863,6 +1864,8 @@ pub(crate) struct SessionModelMeta {
     pub(crate) model: Option<String>,
     pub(crate) effort: Option<String>,
     pub(crate) account_id: Option<String>,
+    pub(crate) autonomy: Option<String>,
+    pub(crate) effective_autonomy: Option<String>,
     pub(crate) project_id: Option<String>,
     pub(crate) cwd: String,
     pub(crate) branch: Option<String>,
@@ -2320,6 +2323,60 @@ pub(crate) fn refresh_active_loaded_thread_project(
     }
 }
 
+pub(crate) fn resolve_session_autonomy_details(
+    session_autonomy_raw: Option<&str>,
+    session_effective_raw: Option<&str>,
+    project_id: Option<&str>,
+    project_autonomies: &HashMap<String, ui_components::nara::NaraAutonomyLevel>,
+    default_autonomy: Option<ui_components::nara::NaraAutonomyLevel>,
+) -> (
+    Option<ui_components::nara::NaraAutonomyLevel>,
+    Option<ui_components::nara::NaraAutonomyLevel>,
+    Option<ui_components::nara::NaraAutonomyLevel>,
+) {
+    use ui_components::nara::NaraAutonomyLevel;
+    let requested = session_autonomy_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| NaraAutonomyLevel::from_wire(raw).unwrap_or(NaraAutonomyLevel::ReadOnly))
+        .or_else(|| resolve_session_autonomy(project_id, project_autonomies, default_autonomy));
+    let effective = session_effective_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| NaraAutonomyLevel::from_wire(raw).unwrap_or(NaraAutonomyLevel::ReadOnly));
+    let displayed = effective.or(requested);
+    (displayed, requested, effective)
+}
+
+pub(crate) fn resolve_active_thread_autonomy_details(
+    active_session_id: Option<&str>,
+    active_loaded_thread_project: Option<&(String, Option<String>)>,
+    sessions_meta: &HashMap<String, SessionModelMeta>,
+    project_autonomies: &HashMap<String, ui_components::nara::NaraAutonomyLevel>,
+    default_autonomy: Option<ui_components::nara::NaraAutonomyLevel>,
+) -> (
+    Option<ui_components::nara::NaraAutonomyLevel>,
+    Option<ui_components::nara::NaraAutonomyLevel>,
+    Option<ui_components::nara::NaraAutonomyLevel>,
+) {
+    let Some(sid) = active_session_id else {
+        return (None, None, None);
+    };
+    let meta = sessions_meta.get(sid);
+    let project_id = active_loaded_thread_project
+        .filter(|(loaded_sid, _)| loaded_sid == sid)
+        .map(|(_, pid)| pid.as_deref())
+        .unwrap_or_else(|| meta.and_then(|m| m.project_id.as_deref()));
+    resolve_session_autonomy_details(
+        meta.and_then(|m| m.autonomy.as_deref()),
+        meta.and_then(|m| m.effective_autonomy.as_deref()),
+        project_id,
+        project_autonomies,
+        default_autonomy,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_active_thread_autonomy(
     active_session_id: Option<&str>,
     active_loaded_thread_project: Option<&(String, Option<String>)>,
@@ -2327,12 +2384,14 @@ pub(crate) fn resolve_active_thread_autonomy(
     project_autonomies: &HashMap<String, ui_components::nara::NaraAutonomyLevel>,
     default_autonomy: Option<ui_components::nara::NaraAutonomyLevel>,
 ) -> Option<ui_components::nara::NaraAutonomyLevel> {
-    let sid = active_session_id?;
-    let project_id = active_loaded_thread_project
-        .filter(|(loaded_sid, _)| loaded_sid == sid)
-        .map(|(_, pid)| pid.as_deref())
-        .unwrap_or_else(|| sessions_meta.get(sid).and_then(|m| m.project_id.as_deref()));
-    resolve_session_autonomy(project_id, project_autonomies, default_autonomy)
+    resolve_active_thread_autonomy_details(
+        active_session_id,
+        active_loaded_thread_project,
+        sessions_meta,
+        project_autonomies,
+        default_autonomy,
+    )
+    .0
 }
 
 pub(crate) fn apply_turn_failure_account_auth_expiry(
@@ -2971,6 +3030,7 @@ pub struct DeskApp {
     pending_diff_loaded: Option<(usize, usize)>,
     pub(crate) active_session_id: Option<String>,
     last_session_path: Option<std::path::PathBuf>,
+    first_run_af: first_run_af::FirstRunAfState,
     pending_startup_restore_session_id: Option<String>,
     startup_restore_applied: bool,
     preserved_session_id: Option<String>,
@@ -3153,6 +3213,14 @@ impl DeskApp {
         self.connection_mode.is_remote()
             || self.remote_attach_progress.is_some()
             || self.args.is_remote_mode()
+    }
+
+    fn sync_first_run_af_notice(&mut self) {
+        if !self.is_cloud_target_selected() {
+            let report = server_host::latest_bundled_af_sync_report();
+            self.first_run_af
+                .set_notice(report.as_ref().and_then(first_run_af::notice_from_report));
+        }
     }
 
     fn current_target_pill_label(&self) -> String {
@@ -4402,8 +4470,8 @@ impl DeskApp {
             );
             let backend_for_compaction_policy = backend_for_compact.clone();
             let compaction_policy_connection = model_connection.clone();
-            pane.set_on_compact_session(Arc::new(move |sid| {
-                backend_for_compact.compact_session(sid);
+            pane.set_on_compact_session(Arc::new(move |sid, seq| {
+                backend_for_compact.compact_session(sid, seq);
             }));
             pane.set_on_update_compaction_policy(Arc::new(move |sid, request| {
                 backend_for_compaction_policy.update_session_compaction_policy(
@@ -6041,6 +6109,15 @@ impl DeskApp {
         backend.set_room_outbox_dir(room_outbox::explicit_dir(args.home.as_deref()));
 
         let last_session_path = resolve_last_session_path(args.home.as_deref());
+        let first_run_af_prefs_path = first_run_af::resolve_prefs_path(
+            std::env::var_os(DESK_STATE_DIR_ENV).as_deref(),
+            args.home.as_deref(),
+        );
+        let first_run_af_report = server_host::latest_bundled_af_sync_report();
+        let first_run_af = first_run_af::FirstRunAfState::from_startup(
+            first_run_af_prefs_path,
+            first_run_af_report.as_ref(),
+        );
         let pending_startup_restore_session_id = if args.session_id.is_some() {
             None
         } else {
@@ -6343,6 +6420,7 @@ impl DeskApp {
             pending_diff_loaded: None,
             active_session_id: args.session_id.clone(),
             last_session_path,
+            first_run_af,
             pending_startup_restore_session_id,
             startup_restore_applied,
             preserved_session_id: None,
@@ -7713,9 +7791,11 @@ impl DeskApp {
         self.backend.load_pending_tool_approvals(req);
     }
 
-    fn reload_session_queue(&mut self, sid: String) {
+    fn reload_session_queue(&mut self, sid: String, cx: &mut Context<Self>) {
         self.queue_load_seq = self.queue_load_seq.wrapping_add(1);
         let req = self.queue_load_seq;
+        self.thread_pane
+            .update(cx, |pane, _| pane.sync_queue_issued_seq(req));
         self.backend.load_session_queue(sid, req);
     }
 
@@ -9140,7 +9220,7 @@ impl DeskApp {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
         }
         self.backend.request_thread(sid.to_string(), t_gen);
-        self.reload_session_queue(sid.to_string());
+        self.reload_session_queue(sid.to_string(), cx);
         self.sync_diff_pane_guard_context(cx);
         self.sync_tool_approvals(cx);
         let pid = resolve_thread_new_task_project_id(
@@ -10042,6 +10122,7 @@ impl DeskApp {
                     desk_protocol::LiveStreamSupport::Unknown,
                     desk_protocol::LiveStreamSupport::Unknown,
                 );
+                pane.clear_all_compact_pending();
                 pane.compaction_policy_pending = false;
                 pane.compaction_threshold_draft_percent = None;
                 pane.set_session_context_usage(None, None, false, cx);
@@ -10287,6 +10368,7 @@ impl DeskApp {
                 );
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
+                self.sync_first_run_af_notice();
                 let device_id = self.host_alert_device_id();
                 self.surface_state.set_host_resources(
                     &device_id,
@@ -10420,7 +10502,7 @@ impl DeskApp {
                 self.clear_approvals_and_queue_on_disconnect(cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
-                    self.reload_session_queue(sid);
+                    self.reload_session_queue(sid, cx);
                 }
                 self.sync_inbox_connection(cx);
                 self.sync_tool_approvals(cx);
@@ -10437,6 +10519,7 @@ impl DeskApp {
             BackendMsg::ServerDiscoveryFailed(err) => {
                 self.previous_problems.reset_connection();
                 self.server_error = Some(err.clone());
+                self.sync_first_run_af_notice();
                 self.surface_state.on_transport_closed(err);
                 self.connect_wizard_modal.update(cx, |modal, cx| {
                     modal.reset_for_reconnect(modal.is_remote, cx);
@@ -10566,7 +10649,7 @@ impl DeskApp {
                         .update(cx, |control, cx| control.refresh(cx));
                     self.reload_pending_tool_approvals();
                     if let Some(sid) = self.active_session_id.clone() {
-                        self.reload_session_queue(sid);
+                        self.reload_session_queue(sid, cx);
                     }
                     self.settings_pane
                         .update(cx, |pane, cx| pane.personal_capability_changed(cx));
@@ -11005,12 +11088,19 @@ impl DeskApp {
                 }
             }
             BackendMsg::StateError(err) => {
+                let cleared_stop_guard = self
+                    .thread_pane
+                    .update(cx, |pane, _| pane.clear_queue_stop_pending_on_error());
+                if cleared_stop_guard && let Some(sid) = self.active_session_id.clone() {
+                    self.reload_session_queue(sid, cx);
+                }
                 self.task_pane.update(cx, |pane, cx| {
                     pane.error_message = Some(crate::banners::format_connection_error_ko(&err));
                     cx.notify();
                 });
             }
             BackendMsg::RealtimeResynced => {
+                self.backend.refresh_connection_snapshot(generation);
                 self.factory_stop
                     .update(cx, |control, cx| control.refresh(cx));
                 self.backend.refresh_resolved_inbox();
@@ -11020,7 +11110,7 @@ impl DeskApp {
                         .thread_pane
                         .update(cx, |pane, _| pane.reload_tool_approvals(&sid));
                     self.load_tool_approvals(load);
-                    self.reload_session_queue(sid);
+                    self.reload_session_queue(sid, cx);
                 }
                 self.bots_pane
                     .update(cx, |pane, cx| pane.reload_open_page(cx));
@@ -11422,22 +11512,36 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SessionCompacted {
-                session_id, result, ..
+                connection,
+                session_id,
+                request_seq,
+                result,
             } => {
+                if connection != self.backend.connection_generation() {
+                    return;
+                }
+                let is_active_session =
+                    self.active_session_id.as_deref() == Some(session_id.as_str());
                 match result {
                     Ok(()) => {
-                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.finish_manual_compact(&session_id, request_seq, None, false, cx);
+                        });
+                        if is_active_session {
                             let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                             self.backend.request_thread(session_id, t_gen);
                         }
                     }
                     Err(err) => {
-                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                            self.thread_pane.update(cx, |pane, cx| {
-                                pane.error_message = Some(err);
-                                cx.notify();
-                            });
-                        }
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.finish_manual_compact(
+                                &session_id,
+                                request_seq,
+                                Some(err),
+                                is_active_session,
+                                cx,
+                            );
+                        });
                     }
                 }
                 cx.notify();
@@ -12333,7 +12437,7 @@ impl DeskApp {
                 self.clear_approvals_and_queue_on_disconnect(cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
-                    self.reload_session_queue(sid);
+                    self.reload_session_queue(sid, cx);
                 }
                 self.sync_inbox_connection(cx);
                 self.sync_tool_approvals(cx);
@@ -12585,7 +12689,9 @@ impl DeskApp {
                 ) {
                     self.thread_pane.update(cx, |pane, cx| {
                         match result {
-                            Ok(msgs) => pane.apply_queue_loaded(&session_id, msgs),
+                            Ok(msgs) => {
+                                pane.apply_queue_loaded_with_seq(&session_id, msgs, request)
+                            }
                             Err(err) => pane.error_message = Some(err),
                         }
                         cx.notify();
@@ -12610,7 +12716,7 @@ impl DeskApp {
             }
             BackendMsg::SessionQueueChanged { session_id, reason } => {
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.reload_session_queue(session_id.clone());
+                    self.reload_session_queue(session_id.clone(), cx);
                     if reason.is_some() {
                         let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                         self.backend.request_thread(session_id, t_gen);
@@ -12720,11 +12826,33 @@ impl DeskApp {
                             normalize_optional_project_id(payload.project_id.as_deref());
                         self.active_loaded_thread_project =
                             Some((session_id.clone(), payload_project_id.clone()));
-                        let resolved_autonomy = resolve_session_autonomy(
-                            payload_project_id.as_deref(),
-                            &self.project_autonomies,
-                            self.default_autonomy,
-                        );
+                        if let Some(meta) = self.sessions_meta.get_mut(&session_id) {
+                            if payload.autonomy.is_some() {
+                                meta.autonomy = payload.autonomy.clone();
+                            }
+                            if payload.effective_autonomy.is_some() {
+                                meta.effective_autonomy = payload.effective_autonomy.clone();
+                            }
+                        }
+                        let meta_autonomy = self
+                            .sessions_meta
+                            .get(&session_id)
+                            .and_then(|m| m.autonomy.as_deref());
+                        let meta_effective_autonomy = self
+                            .sessions_meta
+                            .get(&session_id)
+                            .and_then(|m| m.effective_autonomy.as_deref());
+                        let (resolved_autonomy, requested_autonomy, effective_autonomy) =
+                            resolve_session_autonomy_details(
+                                payload.autonomy.as_deref().or(meta_autonomy),
+                                payload
+                                    .effective_autonomy
+                                    .as_deref()
+                                    .or(meta_effective_autonomy),
+                                payload_project_id.as_deref(),
+                                &self.project_autonomies,
+                                self.default_autonomy,
+                            );
                         let todo_support = self.live_todo_support_for(&payload_provider);
                         let subagent_support = self.live_subagent_support_for(&payload_provider);
                         let subagents = payload.subagents;
@@ -12759,7 +12887,11 @@ impl DeskApp {
                                 pane.session_id = Some(session_id.clone());
                                 pane.set_session_provider(Some(payload_provider.clone()));
                                 pane.set_live_stream_support(todo_support, subagent_support);
-                                pane.set_session_autonomy(resolved_autonomy);
+                                pane.set_session_autonomy_details(
+                                    resolved_autonomy,
+                                    requested_autonomy,
+                                    effective_autonomy,
+                                );
                                 pane.session_title = clean_title;
                                 pane.session_status = payload.status;
                                 pane.session_archived = effective_archived;
@@ -12996,7 +13128,7 @@ impl DeskApp {
                     self.active_session_usage_sync.clear();
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     self.backend.request_thread(sid.to_string(), t_gen);
-                    self.reload_session_queue(sid.to_string());
+                    self.reload_session_queue(sid.to_string(), cx);
                     let load = self
                         .thread_pane
                         .update(cx, |pane, _| pane.reload_tool_approvals(sid));
@@ -13553,6 +13685,8 @@ impl DeskApp {
                                     model: sub.model,
                                     effort: sub.effort,
                                     account_id: sub.account_id,
+                                    autonomy: None,
+                                    effective_autonomy: None,
                                     project_id: sub.project_id,
                                     cwd: String::new(),
                                     branch: None,
@@ -18128,6 +18262,8 @@ impl DeskApp {
                         model: s.model.clone(),
                         effort: s.effort.clone(),
                         account_id: s.account_id.clone(),
+                        autonomy: s.autonomy.clone(),
+                        effective_autonomy: s.effective_autonomy.clone(),
                         project_id: s.project_id.clone(),
                         cwd: s.cwd.clone(),
                         branch: s.branch.clone(),
@@ -19554,7 +19690,7 @@ impl DeskApp {
             });
             return;
         }
-        let resolved = resolve_active_thread_autonomy(
+        let (resolved, requested, effective) = resolve_active_thread_autonomy_details(
             self.active_session_id.as_deref(),
             self.active_loaded_thread_project.as_ref(),
             &self.sessions_meta,
@@ -19562,8 +19698,11 @@ impl DeskApp {
             self.default_autonomy,
         );
         self.thread_pane.update(cx, |pane, cx| {
-            if pane.session_autonomy != resolved {
-                pane.set_session_autonomy(resolved);
+            if pane.session_autonomy != resolved
+                || pane.session_requested_autonomy != requested
+                || pane.session_effective_autonomy != effective
+            {
+                pane.set_session_autonomy_details(resolved, requested, effective);
                 cx.notify();
             }
         });
@@ -26748,6 +26887,81 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(host_banner);
         }
 
+        let is_remote_target = self.is_cloud_target_selected();
+        self.first_run_af
+            .observe_window_active(window.is_window_active(), is_remote_target);
+        if let Some(af_banner) = first_run_af::render_first_run_af_banner(
+            &self.first_run_af,
+            is_remote_target,
+            self.display_lang,
+            palette,
+            first_run_af::FirstRunAfCallbacks {
+                on_copy_path: Box::new({
+                    let app = cx.weak_entity();
+                    move |line, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(line));
+                        let _ = app.update(cx, |this, cx| {
+                            this.first_run_af
+                                .mark_copied(first_run_af::FirstRunAfCopyTarget::Path);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_dismiss_path: Box::new({
+                    let app = cx.weak_entity();
+                    move |cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            if let Err(err) = this.first_run_af.dismiss_path() {
+                                let msg = match this.display_lang {
+                                    ui_components::nara::NaraDisplayLang::Ko => {
+                                        format!("PATH 안내 닫기 저장에 실패했습니다: {err}")
+                                    }
+                                    ui_components::nara::NaraDisplayLang::En => {
+                                        format!("Could not save PATH notice dismissal: {err}")
+                                    }
+                                };
+                                this.action_notice = Some((msg, true));
+                            }
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_copy_scope: Box::new({
+                    let app = cx.weak_entity();
+                    move |cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            first_run_af::SCOPE_INIT_COMMAND.to_string(),
+                        ));
+                        let _ = app.update(cx, |this, cx| {
+                            this.first_run_af
+                                .mark_copied(first_run_af::FirstRunAfCopyTarget::ScopeInit);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_recheck_scope: Box::new({
+                    let app = cx.weak_entity();
+                    move |cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            this.first_run_af.refresh_scope_status();
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_dismiss_error: Box::new({
+                    let app = cx.weak_entity();
+                    move |cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            this.first_run_af.dismiss_error();
+                            cx.notify();
+                        });
+                    }
+                }),
+            },
+        ) {
+            workspace_col = workspace_col.child(af_banner);
+        }
+
         let host_device_id = self.host_alert_device_id();
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.surface_state
@@ -29560,6 +29774,8 @@ mod tests {
                 model: None,
                 effort: None,
                 account_id: None,
+                autonomy: None,
+                effective_autonomy: None,
                 project_id: Some("p-beta".to_string()),
                 cwd: "/tmp/beta".to_string(),
                 branch: None,
@@ -29576,6 +29792,8 @@ mod tests {
                 model: None,
                 effort: None,
                 account_id: None,
+                autonomy: None,
+                effective_autonomy: None,
                 project_id: None,
                 cwd: "/tmp".to_string(),
                 branch: None,
@@ -29843,6 +30061,7 @@ mod tests {
                 effort: None,
                 account_id: None,
                 autonomy: None,
+                effective_autonomy: None,
                 status: desk_protocol::SessionStatus::Idle,
                 cwd: "/tmp".to_string(),
                 worktree_path: None,
@@ -30893,6 +31112,8 @@ mod tests {
             model: None,
             effort: Some("high".to_string()),
             account_id: None,
+            autonomy: None,
+            effective_autonomy: None,
             project_id: None,
             cwd: "/tmp".to_string(),
             branch: None,
@@ -33217,6 +33438,8 @@ mod tests {
             model: None,
             effort: None,
             account_id: None,
+            autonomy: None,
+            effective_autonomy: None,
             project_id: None,
             cwd: "/tmp".to_string(),
             branch: None,
@@ -34585,6 +34808,8 @@ mod tests {
             model: None,
             effort: None,
             account_id: None,
+            autonomy: None,
+            effective_autonomy: None,
             project_id: project_id.map(str::to_string),
             cwd: "/tmp".to_string(),
             branch: None,
@@ -34866,6 +35091,105 @@ mod tests {
         assert_eq!(
             resolve_session_slash_provider(&registry, &disabled, true, &[], "alpha"),
             None
+        );
+    }
+
+    #[test]
+    fn resolve_session_autonomy_details_prefers_effective_and_fails_closed() {
+        use ui_components::nara::NaraAutonomyLevel;
+
+        let mut project_autonomies = HashMap::new();
+        project_autonomies.insert("proj-a".to_string(), NaraAutonomyLevel::Full);
+
+        assert_eq!(
+            resolve_session_autonomy_details(
+                Some("full"),
+                Some("supervised"),
+                Some("proj-a"),
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Auto),
+            ),
+            (
+                Some(NaraAutonomyLevel::Supervised),
+                Some(NaraAutonomyLevel::Full),
+                Some(NaraAutonomyLevel::Supervised),
+            )
+        );
+        assert_eq!(
+            resolve_session_autonomy_details(
+                Some("full"),
+                Some("future-narrower-mode"),
+                Some("proj-a"),
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Full),
+            ),
+            (
+                Some(NaraAutonomyLevel::ReadOnly),
+                Some(NaraAutonomyLevel::Full),
+                Some(NaraAutonomyLevel::ReadOnly),
+            )
+        );
+        assert_eq!(
+            resolve_session_autonomy_details(
+                Some("future-unknown-requested-mode"),
+                None,
+                Some("proj-a"),
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Full),
+            ),
+            (
+                Some(NaraAutonomyLevel::ReadOnly),
+                Some(NaraAutonomyLevel::ReadOnly),
+                None,
+            )
+        );
+        assert_eq!(
+            resolve_session_autonomy_details(
+                None,
+                None,
+                Some("proj-a"),
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Auto),
+            ),
+            (
+                Some(NaraAutonomyLevel::Full),
+                Some(NaraAutonomyLevel::Full),
+                None,
+            )
+        );
+
+        let mut sessions_meta = HashMap::new();
+        sessions_meta.insert(
+            "sess-unseen".to_string(),
+            SessionModelMeta {
+                role: "worker".to_string(),
+                provider: "future-provider-z".to_string(),
+                model: None,
+                effort: None,
+                account_id: None,
+                autonomy: Some("full".to_string()),
+                effective_autonomy: Some("supervised".to_string()),
+                project_id: Some("proj-a".to_string()),
+                cwd: "/tmp".to_string(),
+                branch: None,
+                worktree_path: None,
+                status: "idle".to_string(),
+                archived: false,
+            },
+        );
+        assert_eq!(
+            resolve_active_thread_autonomy_details(
+                Some("sess-unseen"),
+                None,
+                &sessions_meta,
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Full),
+            ),
+            (
+                Some(NaraAutonomyLevel::Supervised),
+                Some(NaraAutonomyLevel::Full),
+                Some(NaraAutonomyLevel::Supervised),
+            )
         );
     }
 }

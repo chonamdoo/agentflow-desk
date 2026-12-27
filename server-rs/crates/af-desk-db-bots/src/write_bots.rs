@@ -397,7 +397,7 @@ fn ensure_not_estopped_on_conn(conn: &Connection) -> Result<(), DbError> {
     deny_when_estopped(is_estop_on_conn(conn)?)
 }
 
-fn ensure_estop_epoch_unchanged_on_conn(
+pub(crate) fn ensure_estop_epoch_unchanged_on_conn(
     conn: &Connection,
     expected_estop_epoch: i64,
 ) -> Result<(), DbError> {

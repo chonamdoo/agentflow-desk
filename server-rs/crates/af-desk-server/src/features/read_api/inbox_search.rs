@@ -21,15 +21,23 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             .get("limit")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(200);
-        let computed = match (&ctx.af_attach, status.as_deref(), &session_id) {
-            (Some(view), None | Some("open"), None) => {
-                view.computed_inbox(project_id.as_deref().filter(|_| !scope.is_restricted()))
-            }
-            _ => Vec::new(),
-        };
+        let af_view = ctx.af_attach.clone();
+        let show_computed =
+            matches!(status.as_deref(), None | Some("open")) && session_id.is_none();
         let res = run_db(ctx.db, move |db| {
             let registry = Registry::aliases(db)?;
-            let mut computed = computed;
+            let mut computed = if show_computed {
+                af_view
+                    .as_ref()
+                    .map(|view| {
+                        view.computed_inbox(
+                            project_id.as_deref().filter(|_| !scope.is_restricted()),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             if scope.is_restricted() {
                 computed.retain(|item| {
                     item.project_id.is_some()
@@ -72,13 +80,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
 
     if path == "/inbox/counts" {
         let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
-        let computed = ctx
-            .af_attach
-            .as_ref()
-            .map(|view| view.computed_inbox(None))
-            .unwrap_or_default();
+        let af_view = ctx.af_attach.clone();
         let res = run_db(ctx.db, move |db| {
-            let mut computed = computed;
+            let mut computed = af_view
+                .as_ref()
+                .map(|view| view.computed_inbox(None))
+                .unwrap_or_default();
             let mut counts = if scope.is_restricted() {
                 let registry = Registry::aliases(db)?;
                 computed.retain(|item| scope.allows(item.project_id.as_deref(), &registry));
@@ -113,24 +120,27 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let id = try_decode_uri_component(id);
         let id = id.as_str();
         if id.starts_with(AF_INBOX_ID_PREFIX) {
-            let found = ctx.af_attach.as_ref().and_then(|view| {
-                view.computed_inbox(None)
-                    .into_iter()
-                    .find(|item| item.id == id)
-            });
-            let found = match found {
-                Some(item) if scope.is_restricted() => {
-                    let item_pid = item.project_id.clone();
-                    let allowed = run_db(ctx.db, move |db| {
-                        let aliases = Registry::aliases(db)?;
-                        Ok(scope.allows(item_pid.as_deref(), &aliases))
-                    })
-                    .await
-                    .unwrap_or(false);
-                    allowed.then_some(item)
+            let af_view = ctx.af_attach.clone();
+            let target_id = id.to_string();
+            let found = run_db(ctx.db, move |db| {
+                let Some(found) = af_view.as_ref().and_then(|view| {
+                    view.computed_inbox(None)
+                        .into_iter()
+                        .find(|item| item.id == target_id)
+                }) else {
+                    return Ok(None);
+                };
+                if scope.is_restricted() {
+                    let aliases = Registry::aliases(db)?;
+                    if !scope.allows(found.project_id.as_deref(), &aliases) {
+                        return Ok(None);
+                    }
                 }
-                other => other,
-            };
+                Ok(Some(found))
+            })
+            .await
+            .ok()
+            .flatten();
             return Some(match found {
                 Some(item) => json_response_opts(StatusCode::OK, &item, ctx.csp_host, ctx.skip_csp),
                 None => json_error_opts(

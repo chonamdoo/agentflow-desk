@@ -367,6 +367,45 @@ impl ProjectionReader {
         serde_json::from_str::<Value>(&raw).ok()
     }
 
+    pub fn work_board_snapshot_json(&self) -> Option<Value> {
+        let conn = self.open_readonly()?;
+        if require_projection_tables(&conn, true).is_err() {
+            return None;
+        }
+        let projects_raw = read_projection_projects(&conn);
+        let cards_raw = read_projection_cards(&conn);
+        let runs_raw = read_projection_runs(&conn);
+        let mut projects_json = Vec::with_capacity(projects_raw.len());
+        for (id, path, _kit_json) in projects_raw {
+            let board_meta = read_meta(&conn, &format!("project_board:{id}"))
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let requests = board_meta
+                .as_ref()
+                .and_then(|m| m.get("requests"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let proj_cards: Vec<Value> = cards_raw
+                .iter()
+                .filter(|c| c.project == id)
+                .map(|c| c.to_json(board_meta.as_ref()))
+                .collect();
+            let proj_runs: Vec<Value> = runs_raw
+                .iter()
+                .filter(|(_, p, _, _, _, _)| p == &id)
+                .filter_map(|(_, _, _, _, _, rj)| serde_json::from_str(rj).ok())
+                .collect();
+            projects_json.push(json!({
+                "id": id,
+                "path": path,
+                "cards": proj_cards,
+                "runs": proj_runs,
+                "requests": requests,
+            }));
+        }
+        Some(json!({ "projects": projects_json }))
+    }
+
     pub fn build_af_state_json(&self, machine_state_root: Option<&str>) -> Value {
         let Some(conn) = self.open_readonly() else {
             return empty_af_state(machine_state_root);

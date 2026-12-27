@@ -351,6 +351,10 @@ interface QuickInstructionRepository {
 interface ProjectSessionRepository {
     suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail>
     suspend fun loadSessionAround(sessionId: String, itemId: String): Result<ProjectSessionDetail> = loadSession(sessionId)
+    suspend fun loadWorktreeConflicts(
+        projectId: String,
+        sessionId: String,
+    ): Result<List<com.agentflow.mobile.core.model.WorktreeConflictNotice>> = Result.success(emptyList())
     suspend fun loadModels(sessionId: String): Result<List<ChatModelOption>> = Result.success(emptyList())
     suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption? = null): Result<String>
     suspend fun sendMessage(

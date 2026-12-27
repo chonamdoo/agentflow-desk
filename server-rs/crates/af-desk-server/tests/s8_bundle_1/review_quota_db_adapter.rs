@@ -549,11 +549,14 @@ mod tests {
                 backup_account_ids: vec!["acc-desk-only".to_string()],
                 auto_downgrade_model_on_limit: true,
                 fallback_models: vec!["claude-sonnet-4-6".to_string()],
+                ..ProviderAccountFailoverPolicy::default()
             },
         );
 
         let desk_backup = select_next_backup_account(&BackupSelectionRequest {
             provider: "claude",
+            provider_capabilities:
+                af_desk_server::account_failover::provider_account_capabilities_for("claude"),
             settings: &desk_settings,
             accounts: &accounts,
             windows: &windows,
@@ -570,12 +573,18 @@ mod tests {
         assert!(
             !is_bot_failover_candidate_allowed(&BotFailoverGateQuery {
                 settings: &desk_settings,
+                provider_capabilities:
+                    af_desk_server::account_failover::provider_account_capabilities_for("claude"),
                 from_provider: "claude",
                 from_account_id: Some("acc-c1"),
                 effective_from_account_id: Some("acc-c1"),
                 candidate_provider: "claude",
                 candidate_account_id: Some("acc-desk-only"),
                 candidate_auth_mode: Some("subscription_cli"),
+                candidate_enabled: true,
+                candidate_verification_state: Some("verified"),
+                candidate_isolation_status: Some("isolated_verified"),
+                candidate_failure_class: None,
                 attempted_account_ids: &[],
                 attempted_subscription_providers: &[],
                 class_b_disabled: false,

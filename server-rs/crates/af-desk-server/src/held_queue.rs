@@ -89,6 +89,34 @@ pub fn clear_owner_send_now(session_id: &str, turn_id: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.remove(&(session_id.to_string(), turn_id.to_string()));
+    drop(guard);
+    clear_archived_leftover_send_now(session_id, turn_id);
+}
+
+fn approved_archived_leftover_send_now() -> &'static Mutex<HashSet<(String, String)>> {
+    static SET: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn approve_archived_leftover_send_now(session_id: &str, turn_id: &str) {
+    let mut guard = approved_archived_leftover_send_now()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert((session_id.to_string(), turn_id.to_string()));
+}
+
+fn take_archived_leftover_send_now(session_id: &str, turn_id: &str) -> bool {
+    let mut guard = approved_archived_leftover_send_now()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.remove(&(session_id.to_string(), turn_id.to_string()))
+}
+
+fn clear_archived_leftover_send_now(session_id: &str, turn_id: &str) {
+    let mut guard = approved_archived_leftover_send_now()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.remove(&(session_id.to_string(), turn_id.to_string()));
 }
 
 pub(crate) fn connected_standard_mobile_device_ids(state: &SessionRuntimeState) -> HashSet<String> {
@@ -145,6 +173,7 @@ pub(crate) async fn start_queued_turn_or_hold(
     provenance: TurnProvenance,
 ) -> PreStartStartResult {
     let allow_held = take_owner_send_now(&sid, &trid);
+    let allow_archived_leftover = take_archived_leftover_send_now(&sid, &trid) || allow_held;
     let sid_wake = sid.clone();
     let trid_wake = trid.clone();
     let sid_log = sid.clone();
@@ -168,11 +197,12 @@ pub(crate) async fn start_queued_turn_or_hold(
             last_key: &last_key,
             resolve_last: &resolve_last,
         };
-        let (outcome, changed) = d.start_queued_session_turn_checked(
+        let (outcome, changed) = d.start_queued_session_turn_checked_with_leftover(
             (&sid, &tid, &trid),
             calls,
             &connected,
             allow_held,
+            allow_archived_leftover,
             Some(&prov_move),
         )?;
         if outcome == PreStartTurnOutcome::NotQueued {

@@ -234,9 +234,10 @@ pub use factory::{
     FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,
 };
 pub use held_queue::{
-    HELD_MESSAGES_PENDING_CODE, HELD_REASON_PHONE_ACCESS_CHANGED, HELD_STATE_HELD,
-    OWNER_REQUIRED_BEHIND_HELD_MESSAGE, OWNER_REQUIRED_EDIT_MESSAGE, OWNER_REQUIRED_HELD_MESSAGE,
-    PreStartTurnOutcome, QueuedTurnPosition, VerifiedSenderDevice, held_inbox_id, is_held_inbox_id,
+    HELD_MESSAGES_PENDING_CODE, HELD_REASON_PHONE_ACCESS_CHANGED, HELD_REASON_SESSION_ARCHIVED,
+    HELD_STATE_ARCHIVED_LEFTOVER, HELD_STATE_HELD, OWNER_REQUIRED_BEHIND_HELD_MESSAGE,
+    OWNER_REQUIRED_EDIT_MESSAGE, OWNER_REQUIRED_HELD_MESSAGE, PreStartTurnOutcome,
+    QueuedTurnPosition, VerifiedSenderDevice, held_inbox_id, is_held_inbox_id,
 };
 pub use lsp_install_intents::{
     ConsumeLspInstallCasInput, LspInstallCasOutcome, StoredLspInstallIntent,
@@ -249,12 +250,18 @@ pub use multi_account::{
     AccountImpactScheduledJob, AccountImpactSummary, MAX_ACCOUNT_DISPLAY_ALIAS_CHARS,
     default_account_display_label,
 };
+pub use pm_swarm::coordination::{
+    ClaimPmCoordinationInput, DispatchPmCoordinationInput, PmCoordinationClaim,
+    PmCoordinationClaimOutcome, PmCoordinationSettleOutcome, PmCoordinationStatus, PmCoordinator,
+    SettlePmCoordinationInput,
+};
 pub use pm_swarm::work::{
     COMPOSITION_CHANGED, DeleteWork, NewPmWorkTask, NewWorkRequest, PAUSED_BY_INTERRUPT,
-    PAUSED_BY_RESTART, PAUSED_BY_USER, PmAnswerSummary, PmWorkPlanInput, PmWorkTask, START_FAILED,
-    WORK_REQUEST_PREFIX, WORK_SESSION_PURPOSE, WorkCompletion, WorkMessage, WorkOption,
-    WorkOwnerMessage, WorkRequest, WorkRequestPhase, WorkRequestType, WorkSendChannel,
-    WorkSendOutcome, WorkSessionNotes, WorkTurn,
+    PAUSED_BY_RESTART, PAUSED_BY_USER, PmAnswerSummary, PmWorkParentTarget, PmWorkPlanInput,
+    PmWorkRunFailedItem, PmWorkTask, START_FAILED, WORK_REQUEST_PREFIX, WORK_RUN_FAILED_SUFFIX,
+    WORK_SESSION_PURPOSE, WorkCompletion, WorkMessage, WorkOption, WorkOwnerMessage, WorkRequest,
+    WorkRequestPhase, WorkRequestType, WorkRunFailedTarget, WorkSendChannel, WorkSendOutcome,
+    WorkSessionNotes, WorkTurn, parse_work_run_failed_inbox_id, work_run_failed_inbox_id,
 };
 pub use pm_swarm::{
     BindingStatus, ConsumedHomeBinding, HomeTargetBinding, NewHomeTargetBinding, NewPmSwarmSlice,

@@ -233,6 +233,7 @@ pub fn compute_static_prefix_sha256(static_system_prefix: &str) -> String {
 }
 
 /// Adjusts a proposed compaction cutoff downward so no `tool_use`/`tool_result` pair is split across the boundary.
+#[cfg(test)]
 pub fn adjust_cutoff_for_tool_pair_boundary(
     messages: &[CompactionMessage],
     proposed_cutoff_seq: i64,
@@ -280,25 +281,8 @@ pub fn adjust_cutoff_for_tool_pair_boundary(
     cutoff
 }
 
-/// Plans an incremental, watermarked compaction boundary that preserves the static system prefix and tool pairs.
-pub fn plan_incremental_compaction(
-    existing_watermark_seq: i64,
-    before_seq: i64,
-    keep_recent_messages: usize,
-    static_system_prefix: &str,
-    candidate_messages: &[CompactionMessage],
-) -> CompactionBoundaryPlan {
-    plan_incremental_compaction_with_options(
-        existing_watermark_seq,
-        before_seq,
-        keep_recent_messages,
-        static_system_prefix,
-        candidate_messages,
-        CompactionOptions::default(),
-    )
-}
-
 /// Partitions candidate messages into a zero-gap `(to_compact, retained_recent)` split honoring the watermark and optional tool-pair alignment.
+#[cfg(test)]
 pub fn partition_messages_for_compaction(
     existing_watermark_seq: i64,
     before_seq: i64,
@@ -796,6 +780,7 @@ pub fn render_bot_checkpoint_handoff_prefix(
     Ok(Some(render_handoff_summary_block(&open_items, summary)))
 }
 
+#[cfg(test)]
 fn plan_incremental_compaction_with_options(
     existing_watermark_seq: i64,
     before_seq: i64,
@@ -1013,6 +998,7 @@ fn first_str<'a>(obj: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Opti
     None
 }
 
+#[cfg(test)]
 fn is_tool_result_event(ev: &CompactionToolEvent) -> bool {
     ev.kind.eq_ignore_ascii_case("tool_result")
 }

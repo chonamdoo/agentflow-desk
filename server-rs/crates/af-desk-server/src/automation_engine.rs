@@ -4263,16 +4263,36 @@ pub async fn run_automation_scheduler_tick(
                 legacy_slot_key.clone(),
                 scope_pid.clone(),
             );
+            enum SkipNextCheck {
+                Stopped,
+                AlreadyHandled,
+                Proceed(Option<String>, Option<Box<AutomationRunRecord>>),
+            }
             let state = Arc::clone(&runtime.state);
-            let Ok(Some((eff_pid, skipped))) = run_db_err(&runtime.db, move |db| {
+            let data_dir_c = runtime.data_dir.clone();
+            let check = run_db_err(&runtime.db, move |db| {
+                let _admission = lock_admission(db, &state)?;
                 let snap = db.load_automation_schedule_snapshot()?;
                 let eff = resolve_project_schedule_state(&auto_c, scope_c.as_deref(), &snap);
-                if !eff.enabled {
-                    return Ok(None);
+                let fresh_settings = af_desk_db::read_settings_json(&data_dir_c);
+                let fresh_global_paused =
+                    crate::policy_shadow::read_automations_globally_paused(&fresh_settings);
+                let project_paused = !eff.project_enabled || eff.project_schedule_paused;
+                let stopped = crate::policy_shadow::enforce_stop_policy(
+                    db,
+                    state.current_host_mode(),
+                    fresh_global_paused || eff.global_paused,
+                    project_paused,
+                )
+                .is_err();
+                if stopped {
+                    return Ok(SkipNextCheck::Stopped);
                 }
-                let _admission = lock_admission(db, &state)?;
+                if !eff.enabled {
+                    return Ok(SkipNextCheck::AlreadyHandled);
+                }
                 if db.has_automation_run_for_work_key(&auto_c.id, &sk_c)? {
-                    return Ok(None);
+                    return Ok(SkipNextCheck::AlreadyHandled);
                 }
                 if sk_c != legacy_sk_c
                     && db.has_automation_run_for_work_key_and_project(
@@ -4281,18 +4301,19 @@ pub async fn run_automation_scheduler_tick(
                         scope_c.as_deref(),
                     )?
                 {
-                    return Ok(None);
+                    return Ok(SkipNextCheck::AlreadyHandled);
                 }
                 let skipped =
                     db.consume_automation_skip_next(&auto_c, scope_c.as_deref(), &sk_c)?;
-                Ok(Some((scope_c, skipped)))
+                Ok(SkipNextCheck::Proceed(scope_c, skipped.map(Box::new)))
             })
-            .await
-            else {
-                let _ =
-                    runtime
-                        .db
-                        .load_or_advance_automation_cursor(&AdvanceAutomationCursorRequest {
+            .await;
+            let (eff_pid, skipped) = match check {
+                Ok(SkipNextCheck::Stopped) => continue,
+                Ok(SkipNextCheck::Proceed(eff_pid, skipped)) => (eff_pid, skipped.map(|r| *r)),
+                Ok(SkipNextCheck::AlreadyHandled) | Err(_) => {
+                    let _ = runtime.db.load_or_advance_automation_cursor(
+                        &AdvanceAutomationCursorRequest {
                             automation_id: &auto.id,
                             project_scope_key: scope_key,
                             schedule_version: &sched_ver,
@@ -4301,8 +4322,10 @@ pub async fn run_automation_scheduler_tick(
                             catch_up_missed: guards_cfg.catch_up_missed,
                             claim_slot_ms: Some(latest_due),
                             clear_pending: true,
-                        });
-                continue;
+                        },
+                    );
+                    continue;
+                }
             };
             if let Some(skipped) = skipped {
                 let _ =
@@ -7591,6 +7614,134 @@ mod tests {
             .expect("write automations setting");
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn mid_tick_global_pause_keeps_due_slot_and_skip_next_until_released() {
+        let (root, runtime, pid) = test_db_runtime("stop-mid-tick");
+        let gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
+        let auto_skip = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Mid-Tick Skip Stop",
+                "enabled": true,
+                "trigger": { "type": "cron", "expression": "0 * * * *", "timezone": "UTC" },
+                "action": { "type": "start_session", "prompt": "run" },
+                "guards": {
+                    "overlapPolicy": "skip-if-running",
+                    "maxConcurrent": 1,
+                    "catchUpMissed": false,
+                    "quietHours": { "start": "02:00", "end": "06:00", "timezone": "UTC" }
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create automation");
+        runtime
+            .db
+            .set_automation_schedule_flag(&auto_skip.id, &pid, None, Some(true), false)
+            .expect("set skip_next");
+        let settings_path = runtime.data_dir.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            json!({ "automations": { "enabled": true } }).to_string(),
+        )
+        .expect("write enabled setting");
+        let tripped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tripped_hook = Arc::clone(&tripped);
+        let settings_hook = settings_path.clone();
+        runtime
+            .db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    let touches_cursor = matches!(
+                        ctx.action,
+                        AuthAction::Read {
+                            table_name: "automation_schedule_cursors",
+                            ..
+                        } | AuthAction::Insert {
+                            table_name: "automation_schedule_cursors"
+                        } | AuthAction::Update {
+                            table_name: "automation_schedule_cursors",
+                            ..
+                        }
+                    );
+                    if touches_cursor
+                        && !tripped_hook.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let _ = std::fs::write(
+                            &settings_hook,
+                            json!({ "automations": { "enabled": false } }).to_string(),
+                        );
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .expect("install authorizer");
+
+        let has_skip = || {
+            let snap = runtime.db.load_automation_schedule_snapshot().unwrap();
+            resolve_project_schedule_state(&auto_skip, Some(&pid), &snap).has_skip
+        };
+        let count_runs = |filter: &str| -> i64 {
+            runtime
+                .db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        &format!("SELECT COUNT(*) FROM automation_runs WHERE {filter}"),
+                        [],
+                        |row| row.get(0),
+                    )?)
+                })
+                .expect("count runs")
+        };
+
+        let mut sched = AutomationSchedulerState::new(june_10_ms(2, 59, 0));
+        let stopped_runs =
+            run_automation_scheduler_tick(&runtime, &gate, &mut sched, june_10_ms(3, 0, 30)).await;
+        runtime
+            .db
+            .with_conn(|conn| {
+                use af_desk_db::rusqlite::hooks::Authorization;
+                conn.authorizer(
+                    None::<fn(af_desk_db::rusqlite::hooks::AuthContext<'_>) -> Authorization>,
+                )?;
+                Ok(())
+            })
+            .expect("clear authorizer");
+
+        assert!(
+            tripped.load(std::sync::atomic::Ordering::SeqCst),
+            "authorizer should have tripped global pause mid-tick"
+        );
+        assert!(stopped_runs.is_empty());
+        assert_eq!(count_runs("1 = 1"), 0);
+        assert!(has_skip());
+        let cursor_after_stop = read_cursor_snapshot(&runtime.db, &auto_skip.id, &pid)
+            .expect("cursor row exists after precheck");
+        assert_eq!(cursor_after_stop.2, None);
+
+        std::fs::write(
+            &settings_path,
+            json!({ "automations": { "enabled": true } }).to_string(),
+        )
+        .expect("re-enable automations");
+        let mut sched = AutomationSchedulerState::new(june_10_ms(3, 59, 0));
+        let active_runs =
+            run_automation_scheduler_tick(&runtime, &gate, &mut sched, june_10_ms(4, 0, 30)).await;
+        let skip_row = active_runs
+            .iter()
+            .find(|r| r.automation_id == auto_skip.id)
+            .expect("skip_next consumed after release");
+        assert_eq!(skip_row.status, "skipped");
+        assert_eq!(skip_row.skip_reason.as_deref(), Some("skip_next"));
+        assert!(!has_skip());
+        assert_eq!(count_runs("skip_reason = 'skip_next'"), 1);
+        let cursor_after_release = read_cursor_snapshot(&runtime.db, &auto_skip.id, &pid)
+            .expect("cursor row exists after release");
+        assert!(cursor_after_release.2.is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

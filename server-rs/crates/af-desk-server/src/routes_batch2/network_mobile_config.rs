@@ -3412,7 +3412,25 @@ async fn handle_mcp_marketplace(
                         Ok(v) => v,
                         Err(r) => return Some(*r),
                     };
-                    let res = run_db(ctx.db, move |db| db.update_mcp_install(&iid, &body)).await;
+                    let patch_payload =
+                        match crate::mcp_marketplace_runtime::prepare_install_patch_payload(&body) {
+                            Ok(v) => v,
+                            Err((code_num, code, msg)) => {
+                                let status = StatusCode::from_u16(code_num)
+                                    .unwrap_or(StatusCode::BAD_REQUEST);
+                                return Some(json_error_opts(
+                                    status,
+                                    code,
+                                    &msg,
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                ));
+                            }
+                        };
+                    let res = run_db(ctx.db, move |db| {
+                        db.update_mcp_install(&iid, &patch_payload)
+                    })
+                    .await;
                     Some(match res {
                         Ok(mut updated) => {
                             let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());

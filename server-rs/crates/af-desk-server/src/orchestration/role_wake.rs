@@ -195,6 +195,10 @@ pub trait RoleWakePort {
     fn provider_update(&self) -> Option<&crate::provider_update::ProviderUpdateManager> {
         None
     }
+
+    fn is_role_session_archived_error(_err: &Self::Error) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

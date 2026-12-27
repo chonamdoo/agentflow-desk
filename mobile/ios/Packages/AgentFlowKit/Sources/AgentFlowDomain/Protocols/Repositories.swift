@@ -748,6 +748,20 @@ public protocol AccountFailoverRepository: Sendable {
     ) async throws -> [ProviderId: ProviderFailoverPolicyData]
 }
 
+public protocol AccountManagementRepository: Sendable {
+    func addAccount(provider: ProviderId, alias: String?) async throws -> String
+    func startLogin(accountId: String, requestId: String) async throws -> ProviderLoginAttempt
+    func loginStatus(accountId: String, attemptId: String) async throws -> ProviderLoginAttempt
+    func cancelLogin(accountId: String, attemptId: String) async throws
+    var canRelayCallback: Bool { get }
+    func relayCallback(attemptId: String, pasted: String) async throws
+    func reorder(accountIds: [String]) async throws
+    func probe(accountId: String) async throws
+    func removalImpact(accountId: String) async throws -> AccountRemovalImpact
+    func logOut(accountId: String) async throws
+    func deleteAccount(accountId: String) async throws
+}
+
 public protocol InboxRepository: Sendable {
     func fetchPendingApprovals() async throws -> [ApprovalRequest]
     func fetchPendingApprovalsWithWarning() async throws -> (approvals: [ApprovalRequest], toolApprovalsWarning: String?)

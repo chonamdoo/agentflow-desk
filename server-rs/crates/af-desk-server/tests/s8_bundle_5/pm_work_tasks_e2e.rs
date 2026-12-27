@@ -3994,3 +3994,865 @@ async fn blocked_run_cannot_be_resumed() {
     assert_eq!(body["error"]["code"], "work_task_not_resumable", "{body}");
     assert!(fx.af_calls("resume").is_empty());
 }
+
+#[tokio::test]
+async fn archived_parent_suppresses_notices_and_manages_run_failed_inbox() {
+    let mut fx = Fx::start("archived-run-failed").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let other = fx.project("beta").await;
+    let data_dir = fx.root.join("data");
+    let db = fx
+        .server
+        .as_ref()
+        .expect("server")
+        .state()
+        .db
+        .clone()
+        .expect("db");
+
+    let provider = SupportedProvider::ALL
+        .into_iter()
+        .find(|p| read_only_supported(Some(&data_dir), *p))
+        .expect("read-only provider")
+        .id();
+    let plan_id = "plan-2800";
+    let plan_sha = "sha-2800";
+    let mk_task = |slice_id: &str, title: &str, completion: WorkCompletion, index: u32| {
+        let is_checks = completion == WorkCompletion::Checks;
+        NewPmWorkTask {
+            slice: NewPmSwarmSlice {
+                slice_id: slice_id.to_string(),
+                project_id: desk.project_id.clone(),
+                mode: SliceMode::Plan,
+                provenance: SliceProvenance::User,
+                declared_owned_paths_json: if is_checks {
+                    format!("[\"src/{slice_id}.rs\"]")
+                } else {
+                    "[]".to_string()
+                },
+                plan_id: Some(plan_id.to_string()),
+                plan_sha: Some(plan_sha.to_string()),
+                authorized_estop_epoch: 0,
+                request_id: plan_slice_request_id(plan_id, slice_id, index),
+                pinned_provider: provider.to_string(),
+                pinned_model: "default".to_string(),
+                pinned_effort: None,
+            },
+            completion,
+            kind: Some(if is_checks { "dev" } else { "design" }.to_string()),
+            title: Some(title.to_string()),
+            depends_on: Vec::new(),
+        }
+    };
+    let tasks = [
+        mk_task("s-blocked", "막힌 작업", WorkCompletion::Checks, 0),
+        mk_task("s-failed", "실패 작업", WorkCompletion::Checks, 1),
+        mk_task("s-refused", "거절 작업", WorkCompletion::Checks, 2),
+        mk_task("s-cancel", "취소 작업", WorkCompletion::Checks, 3),
+        mk_task("s-done", "완료 작업", WorkCompletion::Checks, 4),
+        mk_task("s-prefail", "이전 실패", WorkCompletion::Checks, 5),
+        mk_task("s-turnfail", "세션 실패", WorkCompletion::HumanApproval, 6),
+    ];
+    db.create_pm_work_plan(&PmWorkPlanInput {
+        parent_session_id: &desk.pm,
+        project_id: &desk.project_id,
+        plan_id,
+        plan_sha,
+        body_json: "{}",
+        tasks: &tasks,
+    })
+    .expect("create plan");
+    db.decide_pm_batch(&desk.project_id, plan_id, plan_sha, true, |_, _| Ok(()))
+        .expect("approve plan");
+    for (sid, run_id) in [
+        ("s-blocked", Some("run-blocked")),
+        ("s-failed", Some("run-failed")),
+        ("s-refused", None),
+        ("s-cancel", Some("run-cancel")),
+        ("s-done", Some("run-done")),
+        ("s-prefail", Some("run-prefail")),
+    ] {
+        db.claim_pm_work_run(sid, &[]).expect("claim");
+        if let Some(run_id) = run_id {
+            db.record_pm_swarm_slice_run(sid, run_id)
+                .expect("record run");
+        }
+    }
+    let work_sid = db
+        .start_pm_work_session("s-turnfail", &[], "세션 시작")
+        .expect("start work session")
+        .session_id
+        .expect("work sid");
+    let first_msg_key = db
+        .get_pm_work_task("s-turnfail")
+        .expect("get task")
+        .expect("some")
+        .outbox[0]
+        .key
+        .clone();
+    db.finish_pm_work_message("s-turnfail", &first_msg_key)
+        .expect("finish msg");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (id, session_id, thread_id, status, started_at, completed_at) \
+             VALUES ('turn-fail-1', ?1, 'thread-1', 'failed', '2026-12-27T01:00:00Z', '2026-12-27T01:01:00Z')",
+            [&work_sid],
+        )?;
+        Ok(())
+    })
+    .expect("insert turn-fail-1");
+
+    let apply_board = |dir: &Path, runs: Value, cards: Value, requests: Value, prs: Value| {
+        let snapshot = json!({
+            "schema": "af-board/1",
+            "state_root": dir.display().to_string(),
+            "global": { "hold": null, "roles": [] },
+            "self": { "version": "2.0.0-alpha.2" },
+            "projects": [{
+                "id": desk.project_id,
+                "path": desk.dir.display().to_string(),
+                "kit": { "version": "2.0.0-alpha.2" },
+                "board": {
+                    "schema": "af-board/1",
+                    "runs": runs,
+                    "requests": requests,
+                    "cards": cards,
+                    "prs": prs,
+                    "roles": [],
+                    "scope": null,
+                    "control": { "hold": null },
+                    "project": { "id": desk.project_id },
+                    "capacity": { "max_live_runs": 8, "counted": 1 }
+                }
+            }]
+        });
+        let applied = af_desk_db::ProjectionWriter::for_data_dir(dir)
+            .apply_snapshot_json(&snapshot.to_string())
+            .expect("apply snapshot");
+        assert!(applied.is_complete(), "{applied:?}");
+    };
+
+    let wt = fx.root.join("wt").display().to_string();
+    apply_board(
+        &data_dir,
+        json!([
+            { "run": "run-prefail", "origin": "card:s-prefail", "desired": "paused", "card_state": "FAILED", "worktree": wt, "waiting": { "kind": "none" } },
+            { "run": "run-blocked", "origin": "card:s-blocked", "desired": "live", "card_state": "WORKING", "worktree": wt, "waiting": { "kind": "none" } }
+        ]),
+        json!([
+            { "key": "card:s-prefail", "origin": "card:s-prefail", "title": "PreFail", "provider": provider, "host": "host-1", "request_id": "req-prefail", "card_state": "FAILED", "run": "run-prefail" },
+            { "key": "card:s-blocked", "origin": "card:s-blocked", "title": "Blocked", "provider": provider, "host": "host-1", "request_id": "req-blocked", "card_state": "WORKING", "run": "run-blocked" }
+        ]),
+        json!([]),
+        json!([]),
+    );
+
+    let live_inbox = fx.ok(Method::GET, "/api/inbox", None).await;
+    let run_failed_ids = |inbox: &Value| -> Vec<String> {
+        inbox
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["kind"] == "run_failed")
+            .filter_map(|item| item["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert!(
+        run_failed_ids(&live_inbox).is_empty(),
+        "live parent must not emit run_failed: {live_inbox:#}"
+    );
+
+    let fresh = fx
+        .ok(
+            Method::POST,
+            &format!(
+                "/api/orchestration/projects/{}/pm/start-fresh",
+                desk.project_id
+            ),
+            Some(json!({ "provider": provider })),
+        )
+        .await;
+    let pm_new = fresh["session"]["id"].as_str().expect("pm_new").to_string();
+    assert_ne!(pm_new, desk.pm);
+    assert_eq!(fresh["archivedSessionId"], desk.pm);
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (id, session_id, thread_id, status, started_at, completed_at) \
+             VALUES ('turn-fail-2', ?1, 'thread-1', 'failed', '2026-12-27T02:00:00Z', '2026-12-27T02:01:00Z')",
+            [&work_sid],
+        )?;
+        Ok(())
+    })
+    .expect("insert turn-fail-2");
+
+    apply_board(
+        &data_dir,
+        json!([
+            { "run": "run-prefail", "origin": "card:s-prefail", "desired": "paused", "card_state": "FAILED", "worktree": wt, "waiting": { "kind": "none" } },
+            { "run": "run-blocked", "origin": "card:s-blocked", "desired": "live", "card_state": "BLOCKED", "worktree": wt, "waiting": { "kind": "none" } },
+            { "run": "run-failed", "origin": "card:s-failed", "desired": "paused", "card_state": "FAILED", "worktree": wt, "waiting": { "kind": "none" }, "completed_at": "2026-12-27T02:02:00Z" },
+            { "run": "run-cancel", "origin": "card:s-cancel", "desired": "aborted", "card_state": "CANCELLED", "worktree": wt, "waiting": { "kind": "none" } },
+            { "run": "run-done", "origin": "card:s-done", "desired": "done", "card_state": "DONE", "worktree": wt, "waiting": { "kind": "none" } }
+        ]),
+        json!([
+            { "key": "card:s-prefail", "origin": "card:s-prefail", "title": "PreFail", "provider": provider, "host": "host-1", "request_id": "req-prefail", "card_state": "FAILED", "run": "run-prefail" },
+            { "key": "card:s-blocked", "origin": "card:s-blocked", "title": "Blocked", "provider": provider, "host": "host-1", "request_id": "req-blocked", "card_state": "BLOCKED", "run": "run-blocked" },
+            { "key": "card:s-failed", "origin": "card:s-failed", "title": "Failed", "provider": provider, "host": "host-1", "request_id": "req-failed", "card_state": "FAILED", "run": "run-failed" },
+            { "key": "card:s-cancel", "origin": "card:s-cancel", "title": "Cancel", "provider": provider, "host": "host-1", "request_id": "req-cancel", "card_state": "CANCELLED", "run": "run-cancel" },
+            { "key": "card:s-done", "origin": "card:s-done", "title": "Done", "provider": provider, "host": "host-1", "request_id": "req-done", "card_state": "DONE", "run": "run-done" }
+        ]),
+        json!([
+            { "request_id": "s-refused", "origin": "card:s-refused", "state": "queued", "refused": "capacity" }
+        ]),
+        json!([
+            { "run": "run-done", "sha": "abc", "url": "https://github.com/o/r/pull/1", "number": 1, "merged": false }
+        ]),
+    );
+
+    let inbox = fx.ok(Method::GET, "/api/inbox", None).await;
+    let mut got_ids = run_failed_ids(&inbox);
+    got_ids.sort();
+    let blocked_id = af_desk_db::work_run_failed_inbox_id(&desk.project_id, "s-blocked");
+    let failed_id = af_desk_db::work_run_failed_inbox_id(&desk.project_id, "s-failed");
+    let refused_id = af_desk_db::work_run_failed_inbox_id(&desk.project_id, "s-refused");
+    let turnfail_id = af_desk_db::work_run_failed_inbox_id(&desk.project_id, "s-turnfail");
+    let mut expected_ids = vec![
+        blocked_id.clone(),
+        failed_id.clone(),
+        refused_id.clone(),
+        turnfail_id.clone(),
+    ];
+    expected_ids.sort();
+    assert_eq!(got_ids, expected_ids, "inbox: {inbox:#}");
+
+    let item_for = |id: &str| -> &Value {
+        inbox
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|item| item["id"] == id)
+            .expect("item")
+    };
+    assert_eq!(item_for(&blocked_id)["sessionId"], desk.pm);
+    assert_eq!(item_for(&blocked_id)["notify"], "failure");
+    assert_eq!(item_for(&blocked_id)["priority"], "high");
+    assert_eq!(
+        item_for(&blocked_id)["resolution"]["af"]["reason"],
+        "run_blocked"
+    );
+    assert_eq!(
+        item_for(&failed_id)["resolution"]["af"]["reason"],
+        "run_failed"
+    );
+    assert_eq!(
+        item_for(&refused_id)["resolution"]["af"]["reason"],
+        "start_failed"
+    );
+    assert_eq!(
+        item_for(&turnfail_id)["resolution"]["af"]["reason"],
+        "turn_failed"
+    );
+
+    let counts = fx.ok(Method::GET, "/api/inbox/counts", None).await;
+    assert!(counts["open"].as_i64().unwrap_or(0) >= 4, "{counts}");
+    let snapshot = fx.ok(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(run_failed_ids(&snapshot["inbox"]).len(), 4, "{snapshot:#}");
+    let single = fx
+        .ok(Method::GET, &format!("/api/inbox/{blocked_id}"), None)
+        .await;
+    assert_eq!(single["id"], blocked_id);
+
+    let (status, resolved) = fx
+        .call(
+            Method::POST,
+            &format!("/api/inbox/{blocked_id}/resolve"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{resolved}");
+    assert_eq!(
+        resolved["error"]["code"], "af_inbox_read_only",
+        "{resolved}"
+    );
+    assert!(
+        resolved["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("dismiss"),
+        "{resolved}"
+    );
+    assert!(
+        !resolved["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unarchive"),
+        "{resolved}"
+    );
+
+    let reader = fx.phone("mobile:readonly", &desk.project_id).await;
+    let stranger = fx.phone("mobile:standard", &other.project_id).await;
+    let owner_phone = fx.phone("mobile:standard", &desk.project_id).await;
+
+    let (status, ro_denied) = fx
+        .call_as(
+            &reader,
+            Method::POST,
+            "/api/inbox/dismiss",
+            Some(json!({ "id": blocked_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{ro_denied}");
+    let (status, ro_restore) = fx
+        .call_as(
+            &reader,
+            Method::POST,
+            "/api/inbox/restore",
+            Some(json!({ "id": blocked_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{ro_restore}");
+
+    let (status, stranger_inbox) = fx.call_as(&stranger, Method::GET, "/api/inbox", None).await;
+    assert_eq!(status, StatusCode::OK, "{stranger_inbox}");
+    assert!(
+        run_failed_ids(&stranger_inbox).is_empty(),
+        "disallowed mobile saw run_failed: {stranger_inbox:#}"
+    );
+    let (status, stranger_get) = fx
+        .call_as(
+            &stranger,
+            Method::GET,
+            &format!("/api/inbox/{blocked_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{stranger_get}");
+    assert_eq!(
+        stranger_get["error"]["code"], "inbox_item_not_found",
+        "{stranger_get}"
+    );
+    let (status, stranger_dismiss) = fx
+        .call_as(
+            &stranger,
+            Method::POST,
+            "/api/inbox/dismiss",
+            Some(json!({ "id": blocked_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{stranger_dismiss}");
+    assert_eq!(stranger_dismiss["updated"], 0, "{stranger_dismiss}");
+    assert_eq!(
+        stranger_dismiss["skippedAfIds"],
+        json!([blocked_id]),
+        "{stranger_dismiss}"
+    );
+    let (status, stranger_restore) = fx
+        .call_as(
+            &stranger,
+            Method::POST,
+            "/api/inbox/restore",
+            Some(json!({ "id": blocked_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{stranger_restore}");
+    assert_eq!(stranger_restore["updated"], 0, "{stranger_restore}");
+    assert_eq!(
+        stranger_restore["skippedAfIds"],
+        json!([blocked_id]),
+        "{stranger_restore}"
+    );
+
+    let af_before =
+        fx.af_calls("abort").len() + fx.af_calls("pause").len() + fx.af_calls("resume").len();
+    let (status, dismissed) = fx
+        .call_as(
+            &owner_phone,
+            Method::POST,
+            "/api/inbox/dismiss",
+            Some(json!({ "id": blocked_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{dismissed}");
+    assert_eq!(dismissed["updated"], 1, "{dismissed}");
+    assert_eq!(dismissed["skippedAfIds"], json!([]), "{dismissed}");
+    assert_eq!(
+        fx.af_calls("abort").len() + fx.af_calls("pause").len() + fx.af_calls("resume").len(),
+        af_before
+    );
+    let (status, dismissed_again) = fx
+        .call(
+            Method::POST,
+            "/api/inbox/dismiss",
+            Some(json!({ "id": blocked_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{dismissed_again}");
+    assert_eq!(dismissed_again["updated"], 0, "{dismissed_again}");
+    assert_eq!(
+        dismissed_again["skippedAfIds"],
+        json!([blocked_id]),
+        "{dismissed_again}"
+    );
+
+    let after_dismiss = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(!run_failed_ids(&after_dismiss).contains(&blocked_id));
+
+    fx.restart().await;
+    let after_restart = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(!run_failed_ids(&after_restart).contains(&blocked_id));
+    assert!(run_failed_ids(&after_restart).contains(&failed_id));
+
+    let (status, restored) = fx
+        .call(
+            Method::POST,
+            "/api/inbox/restore",
+            Some(json!({ "id": blocked_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert_eq!(restored["updated"], 1, "{restored}");
+    assert_eq!(restored["skippedAfIds"], json!([]), "{restored}");
+    let after_restore = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(run_failed_ids(&after_restore).contains(&blocked_id));
+
+    let (status, restored_again) = fx
+        .call(
+            Method::POST,
+            "/api/inbox/restore",
+            Some(json!({ "id": blocked_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{restored_again}");
+    assert_eq!(restored_again["updated"], 0, "{restored_again}");
+    assert_eq!(
+        restored_again["skippedAfIds"],
+        json!([blocked_id]),
+        "{restored_again}"
+    );
+
+    let (status, dismiss_turn) = fx
+        .call(
+            Method::POST,
+            "/api/inbox/dismiss",
+            Some(json!({ "id": turnfail_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{dismiss_turn}");
+    assert_eq!(dismiss_turn["updated"], 1, "{dismiss_turn}");
+    let db = fx
+        .server
+        .as_ref()
+        .expect("server")
+        .state()
+        .db
+        .clone()
+        .expect("db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (id, session_id, thread_id, status, started_at, completed_at) \
+             VALUES ('turn-fail-3', ?1, 'thread-1', 'failed', '2026-12-27T03:00:00Z', '2026-12-27T03:01:00Z')",
+            [&work_sid],
+        )?;
+        Ok(())
+    })
+    .expect("insert turn-fail-3");
+    let after_new_turn_fail = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(
+        run_failed_ids(&after_new_turn_fail).contains(&turnfail_id),
+        "new turn failure must reappear: {after_new_turn_fail:#}"
+    );
+
+    let (status, pm_unarchive) = fx
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{}/unarchive", desk.pm),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{pm_unarchive}");
+    assert_eq!(
+        pm_unarchive["error"]["code"], "role_session_archived",
+        "{pm_unarchive}"
+    );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET archived_at = NULL, status = 'idle' WHERE id = ?1",
+            [&desk.pm],
+        )?;
+        Ok(())
+    })
+    .expect("simulate unarchived parent in db");
+    let after_unarchive = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(
+        run_failed_ids(&after_unarchive).is_empty(),
+        "{after_unarchive:#}"
+    );
+    db.set_session_archived(&desk.pm, true)
+        .expect("rearchive parent");
+    let after_rearchive = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(
+        run_failed_ids(&after_rearchive).is_empty(),
+        "rearchiving must not re-emit already seen failures: {after_rearchive:#}"
+    );
+
+    let pm_new_detail = fx
+        .ok(Method::GET, &format!("/api/sessions/{pm_new}"), None)
+        .await;
+    let leaked = pm_new_detail["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|rec| rec["item"]["kind"] == "user_message")
+        .filter_map(|rec| rec["item"]["input"]["text"].as_str())
+        .any(|text| text.starts_with("[Worker transition] "));
+    assert!(
+        !leaked,
+        "pm_new received transition notice: {pm_new_detail:#}"
+    );
+}
+
+#[tokio::test]
+async fn r2_run_failed_inbox_handles_resume_attempts_withdrawals_aliases_and_archive_edges() {
+    let fx = Fx::start("r2-edges").await;
+    fx.turn_on().await;
+    let desk = fx.project("alpha").await;
+    let data_dir = fx.root.join("data");
+    let db = fx
+        .server
+        .as_ref()
+        .expect("server")
+        .state()
+        .db
+        .clone()
+        .expect("db");
+    let provider = SupportedProvider::ALL
+        .into_iter()
+        .find(|p| read_only_supported(Some(&data_dir), *p))
+        .expect("read-only provider")
+        .id();
+    let plan_id = "plan-r2";
+    let plan_sha = "sha-r2";
+    let mk_task =
+        |slice_id: &str, slice_ref: &str, title: &str, completion: WorkCompletion, index: u32| {
+            let is_checks = completion == WorkCompletion::Checks;
+            NewPmWorkTask {
+                slice: NewPmSwarmSlice {
+                    slice_id: slice_id.to_string(),
+                    project_id: desk.project_id.clone(),
+                    mode: SliceMode::Plan,
+                    provenance: SliceProvenance::User,
+                    declared_owned_paths_json: if is_checks {
+                        format!("[\"src/{slice_ref}.rs\"]")
+                    } else {
+                        "[]".to_string()
+                    },
+                    plan_id: Some(plan_id.to_string()),
+                    plan_sha: Some(plan_sha.to_string()),
+                    authorized_estop_epoch: 0,
+                    request_id: plan_slice_request_id(plan_id, slice_ref, index),
+                    pinned_provider: provider.to_string(),
+                    pinned_model: "default".to_string(),
+                    pinned_effort: None,
+                },
+                completion,
+                kind: Some(if is_checks { "dev" } else { "design" }.to_string()),
+                title: Some(title.to_string()),
+                depends_on: Vec::new(),
+            }
+        };
+    let tasks = [
+        mk_task("s-retry", "retry", "재시도 작업", WorkCompletion::Checks, 0),
+        mk_task("s-dep", "dep", "후속 철회", WorkCompletion::Checks, 1),
+        mk_task(
+            "s-reqonly",
+            "reqonly",
+            "요청 번호 매칭",
+            WorkCompletion::Checks,
+            2,
+        ),
+        mk_task(
+            "s-msg",
+            "msg",
+            "메시지 실패",
+            WorkCompletion::HumanApproval,
+            0,
+        ),
+        mk_task("s-old", "old", "구시도", WorkCompletion::HumanApproval, 0),
+    ];
+    db.create_pm_work_plan(&PmWorkPlanInput {
+        parent_session_id: &desk.pm,
+        project_id: &desk.project_id,
+        plan_id,
+        plan_sha,
+        body_json: "{}",
+        tasks: &tasks,
+    })
+    .expect("create plan");
+    db.decide_pm_batch(&desk.project_id, plan_id, plan_sha, true, |_, _| Ok(()))
+        .expect("approve plan");
+    db.claim_pm_work_run("s-retry", &[]).expect("claim retry");
+    db.record_pm_swarm_slice_run("s-retry", "run-r2")
+        .expect("record run-r2");
+    db.claim_pm_work_run("s-reqonly", &[])
+        .expect("claim reqonly");
+    db.transition_pm_swarm_slice(
+        "s-reqonly",
+        af_desk_db::SliceState::Submitting,
+        af_desk_db::SliceState::Unknown,
+    )
+    .expect("reqonly unknown");
+    let reqonly_id_key = db
+        .get_pm_work_task("s-reqonly")
+        .expect("get reqonly")
+        .expect("reqonly")
+        .slice
+        .slice_id;
+    db.transition_pm_swarm_slice(
+        "s-dep",
+        af_desk_db::SliceState::Approved,
+        af_desk_db::SliceState::Withdrawn,
+    )
+    .expect("withdraw dependent slice");
+    db.start_pm_work_session("s-msg", &[], "첫 메시지")
+        .expect("start msg task");
+    db.fail_pm_work_message("s-msg").expect("fail msg task");
+    db.start_pm_work_session("s-old", &[], "구시도 메시지")
+        .expect("start old task");
+    db.fail_pm_work_message("s-old").expect("fail old task");
+    let old_v1_req = plan_slice_request_id(plan_id, "old", 1);
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO pm_swarm_slices (slice_id, project_id, mode, state, provenance, \
+             declared_owned_paths_json, plan_id, plan_sha, authorized_estop_epoch, start_attempted, \
+             request_id, pinned_provider, pinned_model, created_at, updated_at, executor, \
+             completion_kind, task_kind, title, depends_on_json, parent_session_id, failure_code) \
+             VALUES ('s-old-v1', ?1, 'plan', 'withdrawn', 'user', '[]', ?2, ?3, 0, 1, ?4, ?5, \
+             'default', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z', 'af_run', 'checks', 'dev', \
+             '구시도 v1', '[]', ?6, 'composition_changed')",
+            [
+                desk.project_id.as_str(),
+                plan_id,
+                plan_sha,
+                old_v1_req.as_str(),
+                provider,
+                desk.pm.as_str(),
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("insert newer attempt");
+
+    let wt = fx.root.join("wt").display().to_string();
+    let board_public_id = "public-alpha-alias";
+    let apply_aliased_board = |attempt_n: u64, card_state: &str| {
+        let snapshot = json!({
+            "schema": "af-board/1",
+            "state_root": data_dir.display().to_string(),
+            "global": { "hold": null, "roles": [] },
+            "self": { "version": "2.0.0-alpha.2" },
+            "projects": [{
+                "id": board_public_id,
+                "path": desk.dir.display().to_string(),
+                "kit": { "version": "2.0.0-alpha.2" },
+                "board": {
+                    "schema": "af-board/1",
+                    "runs": [
+                        {
+                            "run": "run-r2",
+                            "origin": "card:s-retry",
+                            "desired": "paused",
+                            "card_state": card_state,
+                            "worktree": wt,
+                            "waiting": { "kind": "none" },
+                            "attempt": { "task": "t1", "n": attempt_n }
+                        },
+                        {
+                            "run": "run-reqonly",
+                            "request_id": reqonly_id_key,
+                            "desired": "paused",
+                            "card_state": card_state,
+                            "worktree": wt,
+                            "waiting": { "kind": "none" },
+                            "attempt": { "task": "t1", "n": 1 }
+                        }
+                    ],
+                    "requests": [],
+                    "cards": [{
+                        "key": "card:s-retry",
+                        "origin": "card:s-retry",
+                        "title": "Retry",
+                        "provider": provider,
+                        "host": "host-1",
+                        "request_id": "req-r2",
+                        "card_state": card_state,
+                        "run": "run-r2"
+                    }],
+                    "prs": [],
+                    "roles": [],
+                    "scope": null,
+                    "control": { "hold": null },
+                    "project": { "id": board_public_id },
+                    "capacity": { "max_live_runs": 8, "counted": 1 }
+                }
+            }]
+        });
+        let applied = af_desk_db::ProjectionWriter::for_data_dir(&data_dir)
+            .apply_snapshot_json(&snapshot.to_string())
+            .expect("apply snapshot");
+        assert!(applied.is_complete(), "{applied:?}");
+    };
+
+    apply_aliased_board(1, "WORKING");
+    db.set_session_archived(&desk.pm, true)
+        .expect("archive parent");
+    apply_aliased_board(1, "FAILED");
+    db.set_session_archived(&desk.pm, true)
+        .expect("duplicate archive must not hide post-archive failure");
+
+    let run_failed_ids = |inbox: &Value| -> Vec<String> {
+        inbox
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["kind"] == "run_failed")
+            .filter_map(|item| item["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    let retry_id = af_desk_db::work_run_failed_inbox_id(board_public_id, "s-retry");
+    let reqonly_inbox_id = af_desk_db::work_run_failed_inbox_id(board_public_id, "s-reqonly");
+    let dep_id = af_desk_db::work_run_failed_inbox_id(board_public_id, "s-dep");
+    let msg_id = af_desk_db::work_run_failed_inbox_id(board_public_id, "s-msg");
+    let old_id = af_desk_db::work_run_failed_inbox_id(board_public_id, "s-old");
+
+    let inbox = fx.ok(Method::GET, "/api/inbox", None).await;
+    let ids = run_failed_ids(&inbox);
+    assert!(
+        ids.contains(&retry_id),
+        "alias run_failed missing: {inbox:#}"
+    );
+    assert!(
+        ids.contains(&reqonly_inbox_id),
+        "request_id-only run_failed missing: {inbox:#}"
+    );
+    assert!(!ids.contains(&dep_id), "withdrawn dep leaked: {inbox:#}");
+    assert!(
+        !ids.contains(&msg_id),
+        "pre-archive msg failure leaked: {inbox:#}"
+    );
+    assert!(
+        !ids.contains(&old_id),
+        "superseded attempt leaked: {inbox:#}"
+    );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE pm_swarm_slices SET failure_seen = NULL WHERE slice_id = 's-old'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("clear s-old failure_seen");
+    let (status, old_dismiss) = fx
+        .call(
+            Method::POST,
+            "/api/inbox/dismiss",
+            Some(json!({ "id": old_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{old_dismiss}");
+    assert_eq!(old_dismiss["updated"], 0, "{old_dismiss}");
+    assert_eq!(
+        old_dismiss["skippedAfIds"],
+        json!([old_id]),
+        "{old_dismiss}"
+    );
+
+    let (status, d1) = fx
+        .call(
+            Method::POST,
+            "/api/inbox/dismiss",
+            Some(json!({ "id": retry_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{d1}");
+    assert_eq!(d1["updated"], 1, "{d1}");
+
+    apply_aliased_board(2, "FAILED");
+    let after_attempt2 = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(
+        run_failed_ids(&after_attempt2).contains(&retry_id),
+        "new board attempt.n must reappear: {after_attempt2:#}"
+    );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE pm_swarm_slices SET failure_seen = NULL WHERE slice_id = 's-msg'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("expose msg failure");
+    assert!(run_failed_ids(&fx.ok(Method::GET, "/api/inbox", None).await).contains(&msg_id));
+    let (status, dm) = fx
+        .call(
+            Method::POST,
+            "/api/inbox/dismiss",
+            Some(json!({ "id": msg_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{dm}");
+    assert_eq!(dm["updated"], 1, "{dm}");
+    db.resume_pm_work_task("s-msg").expect("resume msg task");
+    let resumed_msg = db
+        .get_pm_work_task("s-msg")
+        .expect("get s-msg")
+        .expect("s-msg");
+    assert!(resumed_msg.failure_seen.is_none(), "{resumed_msg:?}");
+    db.fail_pm_work_message("s-msg").expect("fail msg again");
+    assert!(
+        run_failed_ids(&fx.ok(Method::GET, "/api/inbox", None).await).contains(&msg_id),
+        "same start_failed after resume must reappear"
+    );
+
+    db.archive_project(&desk.project_id)
+        .expect("archive project");
+    db.restore_registered_project(&desk.project_id)
+        .expect("restore project");
+    let after_restore_proj = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(
+        run_failed_ids(&after_restore_proj).is_empty(),
+        "project restore must not re-emit pre-archive failures: {after_restore_proj:#}"
+    );
+
+    apply_aliased_board(3, "FAILED");
+    let after_new_fail = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(run_failed_ids(&after_new_fail).contains(&retry_id));
+    fx.ok(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "sessions": { "pmWorkTasks": false } })),
+    )
+    .await;
+    let flag_off_inbox = fx.ok(Method::GET, "/api/inbox", None).await;
+    assert!(
+        run_failed_ids(&flag_off_inbox).is_empty(),
+        "flag off must emit 0 run_failed: {flag_off_inbox:#}"
+    );
+    let (status, flag_off_dismiss) = fx
+        .call(
+            Method::POST,
+            "/api/inbox/dismiss",
+            Some(json!({ "id": retry_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{flag_off_dismiss}");
+    assert_eq!(flag_off_dismiss["updated"], 0, "{flag_off_dismiss}");
+    assert_eq!(
+        flag_off_dismiss["skippedAfIds"],
+        json!([retry_id]),
+        "{flag_off_dismiss}"
+    );
+}

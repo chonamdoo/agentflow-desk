@@ -771,11 +771,6 @@ async fn a_failed_save_is_told_until_it_is_seen(screen: &Screen<'_>, cx: &mut As
 
 async fn every_failed_save_is_told(screen: &Screen<'_>, cx: &mut AsyncApp) {
     let gate = Gate::before(screen.client);
-    let saved = screen.seed(cron_trigger(), session_action());
-    screen.open(cx, &saved.id).await;
-    screen.retype(cx, AutoField::Name, "before", "after");
-    screen.save(cx).await;
-    screen.remove(&saved.id);
     screen.act(cx, |pane, _, cx| {
         pane.set_context(
             Some(gate.client.clone()),
@@ -784,6 +779,11 @@ async fn every_failed_save_is_told(screen: &Screen<'_>, cx: &mut AsyncApp) {
             cx,
         )
     });
+    let saved = screen.seed(cron_trigger(), session_action());
+    screen.open(cx, &saved.id).await;
+    screen.retype(cx, AutoField::Name, "before", "after");
+    screen.save(cx).await;
+    screen.remove(&saved.id);
     let same_name = [(); 2].map(|()| screen.seed(cron_trigger(), session_action()));
     screen.act(cx, |pane, _, cx| pane.reload(cx));
     screen
