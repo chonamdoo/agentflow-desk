@@ -59,6 +59,8 @@ pub use af_desk_providers::host_adopt;
 pub use af_desk_providers::host_resources;
 pub use af_desk_providers::http_primitives;
 pub use af_desk_providers::http1;
+#[path = "human_checks/ask.rs"]
+pub mod human_checks_ask;
 pub use af_desk_providers::incident_store;
 pub use af_desk_providers::inline_report_mcp;
 pub use af_desk_providers::isolated_git;

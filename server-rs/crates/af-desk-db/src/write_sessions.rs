@@ -1279,11 +1279,11 @@ fn turn_effort_patch_on_conn(
         .unwrap_or(TurnEffortPatch::Unchanged))
 }
 
-struct MutableSessionRow {
-    role: String,
+pub(crate) struct MutableSessionRow {
+    pub(crate) role: String,
     root_thread_id: Option<String>,
     title: Option<String>,
-    status: String,
+    pub(crate) status: String,
     provider: String,
     account_id: Option<String>,
     model: Option<String>,
@@ -1291,7 +1291,7 @@ struct MutableSessionRow {
     autonomy: String,
     progress: Option<String>,
     plan_mode: bool,
-    archived_at: Option<String>,
+    pub(crate) archived_at: Option<String>,
     start_meta: Option<String>,
 }
 
@@ -1299,7 +1299,7 @@ pub(crate) fn is_session_archived_state(archived_at: Option<&str>, status: &str)
     archived_at.is_some() || status.eq_ignore_ascii_case("archived")
 }
 
-fn ensure_session_mutable(
+pub(crate) fn ensure_session_mutable(
     conn: &Connection,
     session_id: &str,
 ) -> Result<MutableSessionRow, DbError> {
@@ -4304,6 +4304,11 @@ impl DeskDb {
                     };
                     return Ok((dup_resp, claimed));
                 }
+                if let Some(cmid) = client_message_id.as_deref() {
+                    crate::human_checks::ensure_list_request_waiting_for_send_on_conn(
+                        tx, &sid, cmid,
+                    )?;
+                }
 
                 if let Some(initial) = &initial_conflict {
                     conflicts::check_initial_turn(tx, &sid, initial.owner, initial.force)?;
@@ -5018,7 +5023,7 @@ impl DeskDb {
         &self,
         input: CompleteSessionTurnParams<'_>,
     ) -> Result<Value, DbError> {
-        self.complete_session_turn_inner(input, None)
+        self.complete_session_turn_inner(input, None, None)
     }
 
     pub fn complete_session_turn_with_focus_delivery(
@@ -5026,13 +5031,23 @@ impl DeskDb {
         input: CompleteSessionTurnParams<'_>,
         compact_focus_delivery: CompactFocusDelivery,
     ) -> Result<Value, DbError> {
-        self.complete_session_turn_inner(input, Some(compact_focus_delivery))
+        self.complete_session_turn_inner(input, Some(compact_focus_delivery), None)
+    }
+
+    pub fn complete_session_turn_with_human_check(
+        &self,
+        input: CompleteSessionTurnParams<'_>,
+        compact_focus_delivery: CompactFocusDelivery,
+        human_check_finalize: Option<crate::human_checks::HumanCheckTurnFinalize>,
+    ) -> Result<Value, DbError> {
+        self.complete_session_turn_inner(input, Some(compact_focus_delivery), human_check_finalize)
     }
 
     fn complete_session_turn_inner(
         &self,
         input: CompleteSessionTurnParams<'_>,
         compact_focus_delivery: Option<CompactFocusDelivery>,
+        human_check_finalize: Option<crate::human_checks::HumanCheckTurnFinalize>,
     ) -> Result<Value, DbError> {
         let sid = input.session_id.to_string();
         let tid = input.thread_id.to_string();
@@ -5172,6 +5187,16 @@ impl DeskDb {
                         clear_session_manual_compact_handoff_pending_on_tx(tx, &sid)?;
                     }
                 }
+                let human_check_status = human_check_finalize
+                    .map(|finalize| {
+                        crate::human_checks::finalize_human_check_on_turn_complete(
+                            tx,
+                            &sid,
+                            identity_matches,
+                            finalize,
+                        )
+                    })
+                    .transpose()?;
                 let updated = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
                     tx,
@@ -5211,7 +5236,7 @@ impl DeskDb {
                     "session.updated",
                     &json!({ "session": updated_val }),
                 )?;
-                Ok(json!({
+                let mut out = json!({
                     "ok": true,
                     "identityMatches": identity_matches,
                     "seq": seq,
@@ -5220,7 +5245,11 @@ impl DeskDb {
                     "turnId": trid,
                     "itemId": item_id,
                     "status": updated.status
-                }))
+                });
+                if let Some(hc_status) = human_check_status {
+                    out["humanCheckStatus"] = Value::String(hc_status.to_string());
+                }
+                Ok(out)
             })
         })
     }
@@ -6261,6 +6290,9 @@ impl DeskDb {
                             return Ok((existing, all));
                         }
                     }
+                    crate::human_checks::ensure_list_request_waiting_for_send_on_conn(
+                        tx, &sid, cmid,
+                    )?;
                 }
                 tx.execute(
                     "INSERT INTO queued_messages (id, session_id, input, sender, created_at, sender_device_id, sender_device_name) \

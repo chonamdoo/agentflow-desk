@@ -316,7 +316,7 @@ fn clip_str(raw: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-fn session_workdir(session: &SessionRecord) -> PathBuf {
+pub(crate) fn session_workdir(session: &SessionRecord) -> PathBuf {
     session
         .worktree_path
         .as_deref()

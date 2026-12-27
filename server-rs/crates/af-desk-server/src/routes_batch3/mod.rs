@@ -111,6 +111,7 @@ pub struct Batch3State {
     pub telegram_receive_notify: Arc<tokio::sync::Notify>,
     pub webhook_rate_limiter: Arc<crate::workflow_runtime::WebhookRateLimiter>,
     pub completion_checks: Arc<crate::completion_checks::CompletionCheckRuntime>,
+    pub human_checks_enabled: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     pub test_workflow_step_runner:
         Mutex<Option<Arc<dyn crate::workflow_runtime::WorkflowStepRunner>>>,
@@ -188,6 +189,7 @@ impl Batch3State {
             telegram_receive_notify: Default::default(),
             webhook_rate_limiter: Default::default(),
             completion_checks,
+            human_checks_enabled: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             test_workflow_step_runner: Default::default(),
             #[cfg(any(test, feature = "test-support"))]

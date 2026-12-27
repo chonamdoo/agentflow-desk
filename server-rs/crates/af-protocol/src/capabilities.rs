@@ -116,6 +116,7 @@ define_capability_ids!(
     SessionsCompletionChecks => "sessions.completion_checks",
     SessionsInlineReports => "sessions.inline_reports",
     SessionsResults => "sessions.results",
+    SessionsHumanChecks => "sessions.human_checks",
 );
 
 impl CapabilityId {
