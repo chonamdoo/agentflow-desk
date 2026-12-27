@@ -54,6 +54,7 @@ object AccountManagementCopy {
 data class AccountManagementBinding(
     val state: AccountManagementUiState,
     val actions: AccountManagementActions,
+    val onDenied: () -> Unit = {},
 )
 
 @Composable
@@ -80,6 +81,28 @@ internal fun ManagedAccountsSection(
             onReload()
         }
     }
+    val denials = binding?.state?.denials ?: 0L
+    var seenDenials by rememberSaveable(hostName) { mutableStateOf(denials) }
+    LaunchedEffect(denials) {
+        if (denials > seenDenials) binding?.onDenied?.invoke()
+        seenDenials = denials
+    }
+    LaunchedEffect(enabled) {
+        if (!enabled) {
+            managedId = null
+            addingProvider = null
+            binding?.actions?.cancelLogin()
+        }
+    }
+    val targetGone = managedId?.let { id ->
+        accounts.slices.none { slice -> slice.allAccounts.any { it.id == id } }
+    } ?: false
+    LaunchedEffect(targetGone) {
+        if (targetGone) {
+            binding?.actions?.cancelLogin()
+            managedId = null
+        }
+    }
     val openSheet: () -> Unit = { binding?.actions?.clearMessages() }
     AccountFailoverSectionPanel(
         stateProvider = stateProvider,
@@ -104,7 +127,7 @@ internal fun ManagedAccountsSection(
         managementBlockedReason = when {
             enabled || binding == null -> null
             !MobileScope.isMobileOwner(scope) -> AccountManagementCopy.READ_ONLY
-            !accounts.allowAccountManagement -> AccountManagementCopy.OWNER_DISABLED
+            !accounts.allowAccountManagement && accounts.errorMessage == null -> AccountManagementCopy.OWNER_DISABLED
             else -> null
         },
     )
@@ -275,7 +298,7 @@ private fun AccountMoreStep(
     go: (AccountSheetStep) -> Unit,
     actions: AccountManagementActions,
 ) {
-    val orderedIds = slice.allAccounts.sortedWith(
+    val orderedIds = slice.allAccounts.filter { it.isSubscriptionCli }.sortedWith(
         compareBy<ProviderAccountItem> { it.priority }.thenBy { it.defaultDisplayNumber ?: 0 }.thenBy { it.id },
     ).map { it.id }
     val index = orderedIds.indexOf(account.id)
@@ -299,7 +322,7 @@ private fun AccountMoreStep(
             onClick = if (idle) ({ move(-1) }) else null,
         )
     }
-    if (index in 0 until orderedIds.lastIndex) {
+    if (index >= 0 && index < orderedIds.lastIndex) {
         NaraRow(
             title = "순서 아래로 내리기",
             modifier = Modifier.testTag("account-manage-down"),

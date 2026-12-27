@@ -13,11 +13,44 @@ object CompactCommand {
     const val FAILED_NOTICE = "문맥을 압축하지 못했어요."
 
     fun focusOf(draft: String): String? {
-        val text = draft.trim()
-        val token = text.takeWhile { !it.isWhitespace() }
+        val text = draft.trim { isWireSpace(it.code) }
+        val token = text.takeWhile { !isWireSpace(it.code) }
         if (!token.equals(TOKEN, ignoreCase = true)) return null
-        return text.substring(token.length).trim()
+        return sanitizeFocus(text.substring(token.length))
     }
+
+    fun sanitizeFocus(raw: String): String {
+        val collapsed = StringBuilder(raw.length)
+        var pendingSpace = false
+        var index = 0
+        while (index < raw.length) {
+            val codePoint = Character.codePointAt(raw, index)
+            index += Character.charCount(codePoint)
+            val lineSeparator = codePoint == 0x2028 || codePoint == 0x2029
+            val space = isWireSpace(codePoint)
+            val control = Character.isISOControl(codePoint)
+            if (!lineSeparator && ((control && !space) || isInvisibleControl(codePoint))) continue
+            if (space || control) {
+                pendingSpace = collapsed.isNotEmpty()
+                continue
+            }
+            if (pendingSpace) {
+                collapsed.append(' ')
+                pendingSpace = false
+            }
+            collapsed.appendCodePoint(codePoint)
+        }
+        return collapsed.toString()
+    }
+
+    private fun isWireSpace(codePoint: Int): Boolean =
+        codePoint in 0x09..0x0D || codePoint == 0x20 || codePoint == 0x85 || codePoint == 0xA0 ||
+            codePoint == 0x1680 || codePoint in 0x2000..0x200A || codePoint == 0x2028 || codePoint == 0x2029 ||
+            codePoint == 0x202F || codePoint == 0x205F || codePoint == 0x3000
+
+    private fun isInvisibleControl(codePoint: Int): Boolean =
+        codePoint == 0x061C || codePoint in 0x200B..0x200F || codePoint in 0x2028..0x202E ||
+            codePoint == 0x2060 || codePoint in 0x2066..0x2069 || codePoint == 0xFEFF || codePoint in 0xE0000..0xE007F
 
     fun refusal(
         focus: String,

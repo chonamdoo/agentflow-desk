@@ -39,6 +39,7 @@ data class AccountManagementUiState(
     val relayBusy: Boolean = false,
     val relayNotice: String? = null,
     val relayError: String? = null,
+    val denials: Long = 0L,
 )
 
 interface AccountManagementActions {
@@ -85,17 +86,27 @@ class AccountManagementViewModel internal constructor(
     private var generation = 0L
     private var operationJob: Job? = null
     private var loginJob: Job? = null
+    private var startJob: Job? = null
+    private var loginSequence = 0L
 
     fun setAccess(nextHost: HostProfile?, hostAllows: Boolean) {
         val allowed = nextHost?.takeIf { AccountManagementAccess.allows(it.scope, hostAllows) }
         val nextBinding = allowed?.let { Binding(it.id, it.baseUrl, it.pairedAtEpochMs, it.scope) }
+        if (nextBinding == binding) {
+            host = allowed
+            return
+        }
+        cancelLogin()
         host = allowed
-        if (nextBinding == binding) return
         binding = nextBinding
         generation += 1L
         operationJob?.cancel()
-        loginJob?.cancel()
-        mutableState.value = AccountManagementUiState(enabled = allowed != null)
+        val previous = mutableState.value
+        mutableState.value = AccountManagementUiState(
+            enabled = allowed != null,
+            denials = previous.denials,
+            error = previous.error.takeIf { allowed != null && !previous.enabled && previous.denials > 0L },
+        )
     }
 
     override fun clearMessages() {
@@ -135,6 +146,7 @@ class AccountManagementViewModel internal constructor(
             val result = repository.accountImpact(target, accountId)
             rethrowCancellation(result)
             if (expected != generation || mutableState.value.impactAccountId != accountId) return@launch
+            if (revokeIfDenied(result.exceptionOrNull())) return@launch
             mutableState.update {
                 it.copy(impact = result.getOrNull(), error = result.exceptionOrNull()?.message)
             }
@@ -143,8 +155,10 @@ class AccountManagementViewModel internal constructor(
 
     override fun startLogin(accountId: String) {
         val target = host ?: return
-        val expected = generation
         loginJob?.cancel()
+        loginSequence += 1L
+        val sequence = loginSequence
+        val previous = startJob
         mutableState.update {
             it.copy(
                 loginAccountId = accountId,
@@ -157,47 +171,61 @@ class AccountManagementViewModel internal constructor(
                 relayError = null,
             )
         }
-        loginJob = viewModelScope.launch {
+        startJob = viewModelScope.launch {
+            previous?.join()
+            if (sequence != loginSequence) return@launch
             val started = repository.startLogin(target, accountId, UUID.randomUUID().toString())
             rethrowCancellation(started)
-            if (expected != generation) return@launch
-            var attempt = started.getOrNull()
+            val attempt = started.getOrNull()
+            if (sequence != loginSequence) {
+                if (attempt != null && !attempt.state.isTerminal) {
+                    rethrowCancellation(repository.cancelLogin(target, accountId, attempt.attemptId))
+                }
+                return@launch
+            }
+            if (revokeIfDenied(started.exceptionOrNull())) return@launch
             mutableState.update { it.copy(login = attempt, busy = false, error = started.exceptionOrNull()?.message) }
-            var polls = 0
-            while (attempt != null && !attempt.state.isTerminal && polls < maxPolls) {
-                delay(pollIntervalMs)
-                polls += 1
-                val status = repository.loginStatus(target, accountId, attempt.attemptId)
-                rethrowCancellation(status)
-                if (expected != generation) return@launch
-                val next = status.getOrNull()
-                if (next != null) {
-                    attempt = next
-                    mutableState.update { it.copy(login = next, error = null) }
-                } else {
-                    val failure = status.exceptionOrNull()
-                    mutableState.update { it.copy(error = failure?.message) }
-                    if (isFinalFailure(failure)) return@launch
-                }
-            }
-            val finished = attempt ?: return@launch
-            if (finished.state == LoginAttemptState.SUCCEEDED && finished.verified) {
-                mutableState.update { it.copy(notice = "로그인을 확인했어요.", revision = it.revision + 1) }
-            } else if (finished.state.isTerminal) {
-                mutableState.update {
-                    it.copy(error = finished.message ?: "로그인을 확인하지 못했어요.", revision = it.revision + 1)
-                }
+            if (attempt != null) loginJob = viewModelScope.launch { poll(target, accountId, attempt, sequence) }
+        }
+    }
+
+    private suspend fun poll(target: HostProfile, accountId: String, first: ProviderLoginAttempt, sequence: Long) {
+        var attempt = first
+        var polls = 0
+        while (!attempt.state.isTerminal && polls < maxPolls) {
+            delay(pollIntervalMs)
+            polls += 1
+            val status = repository.loginStatus(target, accountId, attempt.attemptId)
+            rethrowCancellation(status)
+            if (sequence != loginSequence) return
+            val next = status.getOrNull()
+            if (next != null) {
+                attempt = next
+                mutableState.update { it.copy(login = next, error = null) }
             } else {
-                mutableState.update { it.copy(error = "로그인 시간이 지났어요. 다시 시작해 주세요.") }
+                val failure = status.exceptionOrNull()
+                if (revokeIfDenied(failure)) return
+                mutableState.update { it.copy(error = failure?.message) }
+                if (isFinalFailure(failure)) return
             }
+        }
+        if (attempt.state == LoginAttemptState.SUCCEEDED && attempt.verified) {
+            mutableState.update { it.copy(notice = "로그인을 확인했어요.", revision = it.revision + 1) }
+        } else if (attempt.state.isTerminal) {
+            mutableState.update {
+                it.copy(error = attempt.message ?: "로그인을 확인하지 못했어요.", revision = it.revision + 1)
+            }
+        } else {
+            mutableState.update { it.copy(error = "로그인 시간이 지났어요. 다시 시작해 주세요.") }
         }
     }
 
     override fun cancelLogin() {
         val current = mutableState.value
+        val accountId = current.loginAccountId ?: return
         val attempt = current.login
-        val accountId = current.loginAccountId
         val target = host
+        loginSequence += 1L
         loginJob?.cancel()
         loginJob = null
         mutableState.update {
@@ -212,10 +240,29 @@ class AccountManagementViewModel internal constructor(
                 relayError = null,
             )
         }
-        if (target == null || accountId == null || attempt == null || attempt.state.isTerminal) return
-        viewModelScope.launch {
+        if (target == null || attempt == null || attempt.state.isTerminal) return
+        val previous = startJob
+        startJob = viewModelScope.launch {
+            previous?.join()
             rethrowCancellation(repository.cancelLogin(target, accountId, attempt.attemptId))
         }
+    }
+
+    private fun revokeIfDenied(failure: Throwable?): Boolean {
+        if ((failure as? ParityFailureException)?.httpStatus != 403) return false
+        loginSequence += 1L
+        generation += 1L
+        loginJob?.cancel()
+        loginJob = null
+        host = null
+        binding = null
+        val previous = mutableState.value
+        mutableState.value = AccountManagementUiState(
+            error = failure.message,
+            revision = previous.revision,
+            denials = previous.denials + 1L,
+        )
+        return true
     }
 
     override fun relayCallback(pasted: String) {
@@ -229,6 +276,7 @@ class AccountManagementViewModel internal constructor(
             val result = relayRepository.relay(target, attempt.attemptId, pasted)
             rethrowCancellation(result)
             if (expected != generation || mutableState.value.login?.attemptId != attempt.attemptId) return@launch
+            if (revokeIfDenied(result.exceptionOrNull())) return@launch
             mutableState.update {
                 it.copy(
                     relayBusy = false,
@@ -248,6 +296,7 @@ class AccountManagementViewModel internal constructor(
             val result = call(target)
             rethrowCancellation(result)
             if (expected != generation) return@launch
+            if (revokeIfDenied(result.exceptionOrNull())) return@launch
             mutableState.update {
                 it.copy(
                     busy = false,

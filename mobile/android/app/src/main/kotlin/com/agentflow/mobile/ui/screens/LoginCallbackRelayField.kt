@@ -8,6 +8,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,6 +31,9 @@ internal fun LoginCallbackRelayField(
 ) {
     val tokens = AgentFlowTokens.colors
     var pasted by remember(attemptId) { mutableStateOf("") }
+    LaunchedEffect(notice) {
+        if (notice != null) pasted = ""
+    }
     Column(
         modifier = Modifier.fillMaxWidth().testTag("account-login-relay"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -54,10 +58,7 @@ internal fun LoginCallbackRelayField(
         )
         SecondaryActionButton(
             label = if (busy) "전달 중…" else "컴퓨터로 전달",
-            onClick = {
-                onRelay(pasted)
-                pasted = ""
-            },
+            onClick = { onRelay(pasted) },
             enabled = !busy && pasted.isNotBlank(),
             modifier = Modifier.fillMaxWidth().testTag("account-login-relay-send"),
         )

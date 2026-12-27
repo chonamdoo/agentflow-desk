@@ -137,6 +137,8 @@ import com.agentflow.mobile.ui.screens.SessionToolApprovalsSection
 import com.agentflow.mobile.ui.screens.SwarmPlanSection
 import com.agentflow.mobile.ui.screens.lastQuestionId
 import com.agentflow.mobile.ui.screens.workActionsBlockedReason
+import com.agentflow.mobile.ui.screens.resolveProjectSessionComposerLockReason
+import com.agentflow.mobile.ui.screens.projectSessionLockNoticeText
 import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
@@ -856,6 +858,14 @@ fun AgentFlowAppShell(
                                     activeProjects,
                                     homeState.activeHost,
                                     snapshot?.providers ?: ProviderDirectory(),
+                                    compactLockNotice = resolveProjectSessionComposerLockReason(
+                                        scope = MobileScope.MOBILE_STANDARD.wire,
+                                        estopActive = snapshot?.estop?.active == true,
+                                        hostMode = effectiveHostStatus?.mode
+                                            ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                                        authExpired = homeState.authExpired,
+                                        isOffline = homeState.isHostOffline,
+                                    )?.let(::projectSessionLockNoticeText),
                                 )
                             },
                             onRetry = {
@@ -2092,7 +2102,11 @@ fun AgentFlowAppShell(
                     val reachable = (snapshot != null && homeState.errorMessage == null) ||
                         connectionState.isHostReachable(activeHostUrl)
                     val accountManagementState by accountManagementViewModel.state.collectAsStateWithLifecycle()
-                    LaunchedEffect(homeState.activeHost, accountFailoverState.allowAccountManagement) {
+                    LaunchedEffect(
+                        homeState.activeHost,
+                        accountFailoverState.allowAccountManagement,
+                        accountFailoverState.isLoading,
+                    ) {
                         accountManagementViewModel.setAccess(
                             homeState.activeHost,
                             accountFailoverState.allowAccountManagement,
@@ -2147,7 +2161,11 @@ fun AgentFlowAppShell(
                         projects = snapshot?.projects.orEmpty(),
                         afParityViewModel = afParityViewModel,
                         realtimeEvents = settingsViewModel.realtimeEvents,
-                        accountManagement = AccountManagementBinding(accountManagementState, accountManagementViewModel),
+                        accountManagement = AccountManagementBinding(
+                            state = accountManagementState,
+                            actions = accountManagementViewModel,
+                            onDenied = settingsViewModel::revokeAccountManagement,
+                        ),
                     )
                 }
                 entry<AppDestination.Reference> { key ->

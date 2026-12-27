@@ -20,12 +20,14 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -54,6 +56,7 @@ import com.agentflow.mobile.core.model.ProviderDirectory
 import com.agentflow.mobile.core.model.ProviderEntry
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.ProviderLoginAttempt
+import com.agentflow.mobile.core.model.QueuedSessionMessage
 import com.agentflow.mobile.core.model.SessionCompactReceipt
 import com.agentflow.mobile.core.model.SessionToolApproval
 import com.agentflow.mobile.core.model.TailscaleTransportKind
@@ -64,10 +67,12 @@ import com.agentflow.mobile.domain.repository.AccountManagementRepository
 import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.LoginCallbackRelayRepository
+import com.agentflow.mobile.domain.repository.ParityFailureException
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import com.agentflow.mobile.domain.repository.SessionParityRepository
 import com.agentflow.mobile.ui.screens.AccountManagementBinding
 import com.agentflow.mobile.ui.screens.BriefingScreen
+import com.agentflow.mobile.ui.screens.LoginCallbackRelayField
 import com.agentflow.mobile.ui.screens.ManagedAccountsSection
 import com.agentflow.mobile.ui.screens.NaraPendingQueueBubble
 import com.agentflow.mobile.ui.screens.NaraQueuedMessageItem
@@ -80,6 +85,8 @@ import java.io.File
 import java.io.FileOutputStream
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -137,6 +144,9 @@ private class FakeAccountRepo : AccountManagementRepository, LoginCallbackRelayR
     var interaction = LoginInteraction.HOST_BROWSER
     var authorizationUrl: String? = "https://login.example.test/authorize"
     var deviceCode: String? = null
+    var startGate: CompletableDeferred<Unit>? = null
+    var statusFailure: Throwable? = null
+    var impactFailure: Throwable? = null
 
     private fun attempt(accountId: String, state: LoginAttemptState) = ProviderLoginAttempt(
         attemptId = "attempt-1",
@@ -163,16 +173,19 @@ private class FakeAccountRepo : AccountManagementRepository, LoginCallbackRelayR
 
     override suspend fun accountImpact(host: HostProfile, accountId: String): Result<AccountImpact> {
         calls += "impact"
+        impactFailure?.let { return Result.failure(it) }
         return Result.success(AccountImpact(runningTurns = 1, disconnectSupported = true))
     }
 
     override suspend fun startLogin(host: HostProfile, accountId: String, requestId: String): Result<ProviderLoginAttempt> {
         calls += "start"
+        startGate?.await()
         return Result.success(attempt(accountId, LoginAttemptState.AWAITING_USER))
     }
 
     override suspend fun loginStatus(host: HostProfile, accountId: String, attemptId: String): Result<ProviderLoginAttempt> {
         calls += "status"
+        statusFailure?.let { return Result.failure(it) }
         return Result.success(attempt(accountId, statusState))
     }
 
@@ -199,7 +212,21 @@ private class FixedHostRepo(profile: HostProfile) : HostConnectionRepository {
     override suspend fun previewHost(baseUrl: String) = HostPreview()
 }
 
-private class CompactSessions : TestProjectSessionRepository {
+private class CompactSessions(
+    private val queued: List<QueuedSessionMessage> = emptyList(),
+) : TestProjectSessionRepository {
+    val queueCalls = mutableListOf<String>()
+
+    override suspend fun sendQueuedMessageNow(sessionId: String, messageId: String): Result<Unit> {
+        queueCalls += "send:$messageId"
+        return Result.success(Unit)
+    }
+
+    override suspend fun cancelQueuedMessage(sessionId: String, messageId: String): Result<Unit> {
+        queueCalls += "cancel:$messageId"
+        return Result.success(Unit)
+    }
+
     override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
         ProjectSessionDetail(
             session = ProjectSessionSummary(
@@ -210,6 +237,7 @@ private class CompactSessions : TestProjectSessionRepository {
                 provider = futureProvider.wire,
             ),
             messages = persistentListOf(),
+            queuedMessages = queued.toImmutableList(),
         ),
     )
 
@@ -232,9 +260,11 @@ private class IdleQuickInstructions : QuickInstructionRepository {
 
 private class CompactRecorder : SessionParityRepository {
     val focuses = mutableListOf<String?>()
+    var gate: CompletableDeferred<Unit>? = null
 
     override suspend fun compactSession(host: HostProfile, sessionId: String, focus: String?): Result<SessionCompactReceipt> {
         focuses += focus
+        gate?.await()
         return Result.success(SessionCompactReceipt(ok = true, seq = 1L, sessionId = sessionId, threadId = "th", turnId = null, itemId = null, status = "idle"))
     }
 
@@ -296,12 +326,102 @@ class MobileAccountManagementAndCompactViewModelTest {
         runCurrent()
         assertEquals(LoginAttemptState.AWAITING_USER, vm.state.value.login?.state)
 
+        val callsBeforeRevoke = repo.calls.size
         vm.setAccess(host(), false)
-        val callsAtRevoke = repo.calls.size
         advanceUntilIdle()
 
         assertNull(vm.state.value.login)
-        assertEquals(callsAtRevoke, repo.calls.size)
+        assertEquals(listOf("cancel"), repo.calls.drop(callsBeforeRevoke))
+    }
+
+    @Test
+    fun closingBeforeTheStartAnswerStillCancelsTheServerAttemptBeforeTheNextStart() = runTest(dispatcher) {
+        val repo = FakeAccountRepo()
+        val gate = CompletableDeferred<Unit>()
+        repo.startGate = gate
+        val vm = AccountManagementViewModel(repo, repo, 10L, 0)
+        vm.setAccess(host(), true)
+        vm.startLogin("a1")
+        runCurrent()
+        vm.cancelLogin()
+        vm.startLogin("a1")
+        runCurrent()
+        assertEquals(listOf("start"), repo.calls)
+
+        repo.startGate = null
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(listOf("start", "cancel", "start"), repo.calls)
+    }
+
+    @Test
+    fun aForbiddenAnswerDropsManagementAndTheLoginAddressAtOnce() = runTest(dispatcher) {
+        val repo = FakeAccountRepo()
+        repo.statusFailure = ParityFailureException("forbidden", "계정 관리가 꺼졌어요.", 403)
+        val vm = AccountManagementViewModel(repo, repo, 10L, 100)
+        vm.setAccess(host(), true)
+        vm.startLogin("a1")
+        runCurrent()
+        assertEquals(LoginAttemptState.AWAITING_USER, vm.state.value.login?.state)
+
+        advanceUntilIdle()
+
+        assertEquals(false, vm.state.value.enabled)
+        assertNull(vm.state.value.login)
+        assertNull(vm.state.value.loginAccountId)
+        assertEquals(1L, vm.state.value.denials)
+        vm.deleteAccount("a1")
+        advanceUntilIdle()
+        assertEquals(listOf("start", "status"), repo.calls)
+
+        vm.setAccess(host(), true)
+        assertTrue(vm.state.value.enabled)
+        assertEquals("계정 관리가 꺼졌어요.", vm.state.value.error)
+    }
+
+    @Test
+    fun compactFocusIsCleanedLikeTheServerBeforeTheByteLimit() {
+        val atLimit = "a".repeat(510)
+        assertEquals("$atLimit b", CompactCommand.focusOf("/compact $atLimit  b"))
+        assertEquals("focus", CompactCommand.focusOf("/compact\u00A0focus"))
+        assertEquals("ab c d", CompactCommand.focusOf("/compact a\u200Bb\u2028c\u3000\u3000d\u202E\u0007"))
+        assertEquals("", CompactCommand.focusOf("/compact \u200B\uDB40\uDC01"))
+        assertNull(CompactCommand.focusOf("/compact\u200B focus"))
+    }
+
+    @Test
+    fun heldAndBehindHeldQueueActionsStayOnThePhone() = runTest(dispatcher) {
+        val sessions = CompactSessions(
+            listOf(
+                QueuedSessionMessage("m1", "멈춘 말", held = true),
+                QueuedSessionMessage("m2", "뒤의 말"),
+            ),
+        )
+        val vm = ProjectSessionViewModel(
+            repository = sessions,
+            hostRepository = FixedHostRepo(host()),
+            maxActivePolls = 0,
+            idlePollIntervalMs = 3_600_000L,
+        )
+        try {
+            vm.openSession("s1")
+            runCurrent()
+            vm.sendQueuedNow("m1")
+            vm.toggleKeepQueuedAfterTurn("m1")
+            vm.cancelQueuedMessage("m1")
+            vm.sendQueuedNow("m2")
+            vm.toggleKeepQueuedAfterTurn("m2")
+            runCurrent()
+            assertEquals(emptyList<String>(), sessions.queueCalls)
+            assertTrue(vm.state.value.heldQueuedMessageIds.isEmpty())
+
+            vm.cancelQueuedMessage("m2")
+            runCurrent()
+            assertEquals(listOf("cancel:m2"), sessions.queueCalls)
+        } finally {
+            vm.closeSession()
+        }
     }
 
     @Test
@@ -386,10 +506,27 @@ class MobileAccountManagementAndCompactViewModelTest {
         assertEquals(CompactCommand.READ_ONLY_REFUSAL, vm.state.value.resultMessage)
         assertEquals("/compact 홈", vm.state.value.input)
 
+        vm.send("s1", emptyList(), host(), directory(), compactLockNotice = "전체 정지 중")
+        runCurrent()
+        assertEquals("전체 정지 중", vm.state.value.resultMessage)
+        assertEquals("/compact 홈", vm.state.value.input)
+        assertEquals(emptyList<String?>(), recorder.focuses)
+
         vm.send("s1", emptyList(), host(), directory())
         runCurrent()
         assertEquals(listOf<String?>("홈"), recorder.focuses)
         assertEquals("", vm.state.value.input)
+        assertTrue(vm.state.value.draftsByTarget.isEmpty())
+
+        val gate = CompletableDeferred<Unit>()
+        recorder.gate = gate
+        vm.edit("/compact 늦은 답")
+        vm.send("s1", emptyList(), host(), directory())
+        runCurrent()
+        vm.resetConnection()
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertNull(vm.state.value.resultMessage)
     }
 
     private fun compactViewModel(profile: HostProfile, recorder: CompactRecorder) = ProjectSessionViewModel(
@@ -412,7 +549,11 @@ class MobileAccountManagementUiTest {
         System.getenv("AF_SCREENSHOT_DIR")?.takeIf { it.isNotBlank() } ?: "build/reports/screenshots/m-acc-02",
     )
 
-    private fun accounts(allowManagement: Boolean): AccountFailoverUiState {
+    private fun accounts(
+        allowManagement: Boolean,
+        extra: List<ProviderAccountItem> = emptyList(),
+        removed: Set<String> = emptySet(),
+    ): AccountFailoverUiState {
         val snapshot = AccountFailoverSnapshot(
             policies = persistentMapOf(),
             accounts = persistentListOf(
@@ -420,7 +561,7 @@ class MobileAccountManagementUiTest {
                 ProviderAccountItem("p2", futureProvider, "계정 2", "subscription_cli", true, 1, defaultDisplayNumber = 2, verificationState = "needs_login", isolationStatus = "isolated_verified", providerName = "Next Provider"),
             ),
             providers = directory(),
-        )
+        ).let { base -> base.copy(accounts = (base.accounts + extra).filterNot { it.id in removed }.toImmutableList()) }
         return AccountFailoverUiState(
             slices = AccountFailoverProjection.buildSlices(snapshot),
             allowAccountManagement = allowManagement,
@@ -631,6 +772,96 @@ class MobileAccountManagementUiTest {
         compose.waitForIdle()
         compose.onNodeWithTag("compact_notice").assertIsDisplayed()
         capture("compact-home", { dark = it }) { hostView }
+    }
+
+    @Test
+    fun reorderSendsOnlySubscriptionAccounts() {
+        val repo = FakeAccountRepo()
+        val vm = AccountManagementViewModel(repo, repo, 600_000L, 1)
+        vm.setAccess(host(), true)
+        val keyAccount = ProviderAccountItem("k1", futureProvider, "k1", "api_key", true, 0, providerName = "Next Provider")
+        compose.setContent {
+            AgentFlowTheme {
+                val state by vm.state.collectAsState()
+                ManagedAccountsSection(
+                    stateProvider = { accounts(true, extra = listOf(keyAccount)) },
+                    binding = AccountManagementBinding(state, vm),
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    onReload = {},
+                    hostName = "Studio Mac",
+                    canSwitchConversationAccount = false,
+                    onSelectConversationAccount = null,
+                )
+            }
+        }
+        compose.onNodeWithTag("connected-account-manage-next_provider-p1").performClick()
+        compose.onNodeWithTag("account-manage-more").performClick()
+        compose.onNodeWithTag("account-manage-down").performScrollTo().performClick()
+        compose.waitForIdle()
+
+        assertEquals(listOf("reorder:[p2, p1]"), repo.calls)
+    }
+
+    @Test
+    fun sheetsCloseWhenTheAccountDisappearsOrThePermissionIsRefused() {
+        val repo = FakeAccountRepo()
+        val vm = AccountManagementViewModel(repo, repo, 600_000L, 1)
+        vm.setAccess(host(), true)
+        var removed by mutableStateOf(emptySet<String>())
+        var denied = 0
+        compose.setContent {
+            AgentFlowTheme {
+                val state by vm.state.collectAsState()
+                ManagedAccountsSection(
+                    stateProvider = { accounts(true, removed = removed) },
+                    binding = AccountManagementBinding(state, vm, onDenied = { denied += 1 }),
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    onReload = {},
+                    hostName = "Studio Mac",
+                    canSwitchConversationAccount = false,
+                    onSelectConversationAccount = null,
+                )
+            }
+        }
+        compose.onNodeWithTag("connected-account-manage-next_provider-p2").performClick()
+        compose.onNodeWithTag("account-manage-login").performClick()
+        compose.waitForIdle()
+        removed = setOf("p2")
+        compose.waitForIdle()
+        compose.onNodeWithTag("account-login-status").assertDoesNotExist()
+        assertTrue("cancel" in repo.calls)
+
+        repo.impactFailure = ParityFailureException("forbidden", "계정 관리가 꺼졌어요.", 403)
+        compose.onNodeWithTag("connected-account-manage-next_provider-p1").performClick()
+        compose.onNodeWithTag("account-manage-more").performClick()
+        compose.onNodeWithTag("account-manage-delete").performScrollTo().performClick()
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("account-removal-confirm").assertDoesNotExist()
+        assertEquals(1, denied)
+    }
+
+    @Test
+    fun pastedCallbackStaysUntilTheComputerAcceptsIt() {
+        var notice by mutableStateOf<String?>(null)
+        var error by mutableStateOf<String?>(null)
+        val sent = mutableListOf<String>()
+        compose.setContent {
+            AgentFlowTheme {
+                LoginCallbackRelayField("attempt-1", false, notice, error, onRelay = { sent += it })
+            }
+        }
+        val input = compose.onNodeWithTag("account-login-relay-input")
+        input.performTextInput("state=abc&code=xyz")
+        compose.onNodeWithTag("account-login-relay-send").performClick()
+        error = "전달하지 못했어요."
+        compose.waitForIdle()
+        input.assertTextContains("state=abc&code=xyz")
+
+        notice = "전달했어요."
+        compose.waitForIdle()
+        compose.onNodeWithTag("account-login-relay-send").assertIsNotEnabled()
+        assertEquals(listOf("state=abc&code=xyz"), sent)
     }
 
     private fun capture(name: String, setDark: (Boolean) -> Unit, view: () -> View?) {

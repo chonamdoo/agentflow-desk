@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.LoginAttemptState
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProviderId
+import com.agentflow.mobile.core.model.ProviderLoginAttempt
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
@@ -113,6 +114,7 @@ class MobileAccountCompactServerTest : WiringServerCase() {
             fi
             if [ "${'$'}1" = "auth" ] && [ "${'$'}2" = "login" ]; then
               port=${'$'}(cat "${'$'}root/callback.port")
+              : > "${'$'}root/login.started"
               echo "Starting local login server on http://localhost:${'$'}port"
               echo "https://claude.ai/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A${'$'}port%2Fcallback"
               i=0
@@ -291,6 +293,31 @@ class MobileAccountCompactServerTest : WiringServerCase() {
         viewModel.deleteAccount(account.id)
         awaitPolled { viewModel.state.value.completed == 2L }
         assertTrue(phone.snapshot().accounts.none { it.id == account.id })
+
+        viewModel.createAccount(claude, "닫기 계정")
+        awaitPolled { viewModel.state.value.completed == 3L }
+        val closing = phone.snapshot().accounts.single { it.displayAlias == "닫기 계정" }
+        File(root, "callback.received").delete()
+        File(root, "login.started").delete()
+        viewModel.startLogin(closing.id)
+        viewModel.cancelLogin()
+        waitForFile("login.started")
+        val other = Phone(pairedToken(MobileScope.MOBILE_STANDARD), MobileScope.MOBILE_STANDARD)
+        var tries = 0
+        var freed: ProviderLoginAttempt? = null
+        compose.waitUntil(10_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            tries += 1
+            freed = runBlocking { other.management.startLogin(other.host, closing.id, "other-$tries").getOrNull() }
+            freed != null
+        }
+        runBlocking { other.management.cancelLogin(other.host, closing.id, requireNotNull(freed).attemptId).getOrThrow() }
+
+        allowManagement(false)
+        viewModel.createAccount(claude, "거절 계정")
+        awaitPolled { !viewModel.state.value.enabled }
+        assertEquals(1L, viewModel.state.value.denials)
+        assertTrue(phone.snapshot().accounts.none { it.displayAlias == "거절 계정" })
     }
 
     @Test

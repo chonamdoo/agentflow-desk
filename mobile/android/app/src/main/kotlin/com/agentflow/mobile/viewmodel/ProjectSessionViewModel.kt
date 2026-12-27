@@ -61,6 +61,7 @@ import com.agentflow.mobile.domain.subagent.SubagentStopBeginResult
 import com.agentflow.mobile.domain.subagent.SubagentUiState
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import com.agentflow.mobile.ui.screens.ProjectSessionStarterCopy
+import com.agentflow.mobile.ui.screens.NaraHeldQueueCopy
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.io.IOException
 import java.security.MessageDigest
@@ -1988,7 +1989,21 @@ class ProjectSessionViewModel internal constructor(
         }
     }
 
+    private fun refusesHeldQueueAction(messageId: String, waitsBehindHeld: Boolean): Boolean {
+        val current = mutableState.value
+        val index = current.queuedMessages.indexOfFirst { it.messageId == messageId }
+        if (index < 0) return false
+        val notice = when {
+            current.queuedMessages[index].held -> NaraHeldQueueCopy.HELD_GUIDE
+            waitsBehindHeld && current.queuedMessages.take(index).any { it.held } -> NaraHeldQueueCopy.BEHIND_GUIDE
+            else -> return false
+        }
+        mutableState.value = current.copy(queueNoticeMessage = notice)
+        return true
+    }
+
     fun sendQueuedNow(messageId: String) {
+        if (refusesHeldQueueAction(messageId, waitsBehindHeld = true)) return
         val current = mutableState.value
         val sid = current.sessionId
         if (sid.isBlank() || messageId in current.busyQueuedMessageIds) return
@@ -2025,6 +2040,7 @@ class ProjectSessionViewModel internal constructor(
     }
 
     fun toggleKeepQueuedAfterTurn(messageId: String) {
+        if (refusesHeldQueueAction(messageId, waitsBehindHeld = true)) return
         val current = mutableState.value
         val nextHeld = if (messageId in current.heldQueuedMessageIds) {
             current.heldQueuedMessageIds - messageId
@@ -2038,6 +2054,7 @@ class ProjectSessionViewModel internal constructor(
     }
 
     fun cancelQueuedMessage(messageId: String) {
+        if (refusesHeldQueueAction(messageId, waitsBehindHeld = false)) return
         val current = mutableState.value
         val sid = current.sessionId
         val target = current.queuedMessages.firstOrNull { it.messageId == messageId } ?: return

@@ -755,12 +755,12 @@ data class SnapshotRunnerDto(
 @Serializable
 data class RunnerProviderDto(
     val id: String = "",
-    val capabilities: RunnerCapabilitiesDto = RunnerCapabilitiesDto(),
+    val capabilities: RunnerCapabilitiesDto? = null,
 )
 
 @Serializable
 data class RunnerCapabilitiesDto(
-    val compact: Boolean = false,
+    val compact: Boolean? = null,
 )
 
 @Serializable

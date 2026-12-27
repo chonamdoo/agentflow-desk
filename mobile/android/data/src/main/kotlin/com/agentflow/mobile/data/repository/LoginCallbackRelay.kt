@@ -54,16 +54,21 @@ class LoginCallbackRelayRepositoryImpl @Inject constructor(
             Unit
         }
 
-    private fun relayBody(pasted: String): JsonObject? {
-        val value = pasted.trim()
-        if (value.isEmpty()) return null
-        val key = when {
-            value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true) -> "callbackUrl"
-            value.startsWith("?") || value.startsWith("code=") -> "query"
-            else -> "code"
-        }
-        return buildJsonObject { put(key, value) }
+}
+
+internal fun relayBody(pasted: String): JsonObject? {
+    val value = pasted.trim()
+    if (value.isEmpty()) return null
+    val key = when {
+        value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true) -> "callbackUrl"
+        value.startsWith("?") ||
+            value.startsWith("code=", ignoreCase = true) ||
+            value.startsWith("state=", ignoreCase = true) ||
+            value.contains("&code=", ignoreCase = true) ||
+            value.contains("&state=", ignoreCase = true) -> "query"
+        else -> "code"
     }
+    return buildJsonObject { put(key, value) }
 }
 
 @Module
