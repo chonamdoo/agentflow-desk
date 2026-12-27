@@ -9341,7 +9341,7 @@ impl DeskApp {
                 }
                 let ready_client = self.backend.current_desk_client();
                 self.diff_pane.update(cx, |pane, cx| {
-                    pane.set_workbench_client(ready_client, cx);
+                    pane.set_workbench_client(ready_client.clone(), cx);
                 });
                 self.bench
                     .lock()
@@ -9405,6 +9405,26 @@ impl DeskApp {
                 if self.center_mode == CenterMode::Schedule {
                     self.schedule_pane.update(cx, |pane, cx| {
                         pane.reload_current_range(cx);
+                    });
+                }
+                if self.center_mode == CenterMode::FactoryIncidents {
+                    let pid = self.active_project_id.clone();
+                    let pname = self.active_project().map(|p| p.name.clone());
+                    let has_snap_proj = pid
+                        .as_deref()
+                        .is_some_and(|p| self.workflow_records.has_project(p));
+                    let mode = pid
+                        .as_deref()
+                        .and_then(|p| self.workflow_records.project_mode(p));
+                    let limits = pid
+                        .as_deref()
+                        .and_then(|p| self.workflow_records.project_factory_limits(p))
+                        .cloned();
+                    self.factory_incidents_pane.update(cx, |pane, cx| {
+                        pane.set_context(ready_client, pid, pname, mode, cx);
+                        if has_snap_proj {
+                            pane.sync_snapshot_autonomy(mode, limits, cx);
+                        }
                     });
                 }
                 self.refresh_health_studio_if_open(cx);
@@ -17203,8 +17223,16 @@ impl DeskApp {
                 .map(str::to_owned);
             let limits = snap_proj.and_then(|p| p.factory_limits.clone());
             let has_snap_proj = snap_proj.is_some();
+            let needs_client = !self.factory_incidents_pane.read(cx).has_client();
+            let live_client = needs_client
+                .then(|| self.backend.current_desk_client())
+                .flatten();
             self.factory_incidents_pane.update(cx, |pane, cx| {
-                pane.sync_project_context(pid, pname, cx);
+                if let Some(client) = live_client {
+                    pane.set_context(Some(client), pid, pname, mode.as_deref(), cx);
+                } else {
+                    pane.sync_project_context(pid, pname, cx);
+                }
                 if has_snap_proj {
                     pane.sync_snapshot_autonomy(mode.as_deref(), limits, cx);
                 }

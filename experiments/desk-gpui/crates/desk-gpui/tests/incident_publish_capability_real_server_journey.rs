@@ -4,19 +4,36 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, DeskClient, DeskConfig,
-    IncidentsStoreResponse, is_capability_available,
+    CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, ConnectionState, DeskClient,
+    DeskConfig, DeskState, HostMode, IncidentsStoreResponse, is_capability_available,
 };
-use gpui::{AppContext, Application, Bounds, WindowBounds, WindowOptions, point, px, size};
+use gpui::{AppContext, Application, Bounds, Pixels, Point, WindowBounds, WindowOptions, size};
 use serde_json::{Value, json};
 
+use crate::backend::{BackendController, BackendMsg, ConnectionMode};
+use crate::bench::BenchTracker;
+use crate::cli::Args;
 use crate::factory_incidents_pane::{FactoryIncidentsPane, INCIDENT_PUBLISH_UNSUPPORTED_NOTICE};
-use crate::ui_components::factory_stop::FactoryStopControl;
-
+use crate::icons::DeskAssets;
 use crate::scenarios::af_start_nav_real_server_journey::incident_values;
+use crate::ui_components::factory_stop::FactoryStopControl;
+use crate::{CenterMode, DeskApp, build_app_keybindings};
+
+const TEST_WINDOW_WIDTH: f32 = 1280.0;
+const TEST_WINDOW_HEIGHT: f32 = 800.0;
+
+fn test_window_bounds() -> Bounds<Pixels> {
+    Bounds::new(
+        Point::default(),
+        size(
+            Pixels::from(TEST_WINDOW_WIDTH),
+            Pixels::from(TEST_WINDOW_HEIGHT),
+        ),
+    )
+}
 
 struct ChildGuard(Option<Child>);
 
@@ -178,31 +195,127 @@ fn start_isolated_desk_server(
     (url, ChildGuard(Some(child)))
 }
 
-fn spawn_stalling_server() -> (
-    String,
-    std::sync::mpsc::Sender<()>,
-    std::thread::JoinHandle<()>,
-) {
+struct StallingServer {
+    url: String,
+    seen_rx: std::sync::mpsc::Receiver<()>,
+    release_tx: std::sync::mpsc::Sender<()>,
+    done_rx: std::sync::mpsc::Receiver<()>,
+    stop_tx: std::sync::mpsc::Sender<()>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    post_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+impl StallingServer {
+    fn shutdown(mut self) {
+        let _ = self.stop_tx.send(());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        if let Ok(mut guard) = self.post_handle.lock()
+            && let Some(post_handle) = guard.take()
+        {
+            let _ = post_handle.join();
+        }
+    }
+}
+
+fn spawn_stalling_server() -> StallingServer {
     use std::io::Write;
     use std::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling listener");
+    listener
+        .set_nonblocking(true)
+        .expect("set stalling listener nonblocking");
     let addr = listener.local_addr().expect("stalling local_addr");
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel::<()>();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let post_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let post_handle_slot = Arc::clone(&post_handle);
+    let mut stalled_once = false;
+
     let handle = std::thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
-            let body =
-                r#"{"ok":true,"id":"stale-inc","record":{"id":"stale-inc","action":"report"}}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(resp.as_bytes());
+        loop {
+            if stop_rx.try_recv().is_ok() {
+                break;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_line = String::new();
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone tcp stream"));
+                    let _ = reader.read_line(&mut req_line);
+                    let mut header = String::new();
+                    while let Ok(n) = reader.read_line(&mut header) {
+                        if n == 0 || header == "\r\n" || header == "\n" {
+                            break;
+                        }
+                        header.clear();
+                    }
+                    let trimmed = req_line.trim();
+                    if !stalled_once && trimmed.starts_with("POST /api/af/incidents/report") {
+                        stalled_once = true;
+                        let seen_tx = seen_tx.clone();
+                        let release_rx = Arc::clone(&release_rx);
+                        let done_tx = done_tx.clone();
+                        let worker = std::thread::spawn(move || {
+                            let _ = seen_tx.send(());
+                            if let Ok(rx) = release_rx.lock() {
+                                let _ = rx.recv_timeout(Duration::from_secs(5));
+                            }
+                            let body = r#"{"ok":true,"id":"stale-inc","record":{"id":"stale-inc","action":"report"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            let _ = done_tx.send(());
+                        });
+                        if let Ok(mut guard) = post_handle_slot.lock() {
+                            *guard = Some(worker);
+                        }
+                    } else if trimmed.starts_with("GET /api/af/incidents") {
+                        let body = r#"{"incidents":[],"drafts":{},"publishSupported":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    } else {
+                        let body = "{}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
         }
     });
-    (format!("http://{addr}"), release_tx, handle)
+    StallingServer {
+        url: format!("http://{addr}"),
+        seen_rx,
+        release_tx,
+        done_rx,
+        stop_tx,
+        handle: Some(handle),
+        post_handle,
+    }
 }
 
 async fn verify_connection_reset_and_server_switch(
@@ -211,9 +324,9 @@ async fn verify_connection_reset_and_server_switch(
     real_client: DeskClient,
     live_caps: Option<Capabilities>,
 ) {
-    let (stall_url, release_tx, stall_thread) = spawn_stalling_server();
+    let stall1 = spawn_stalling_server();
     let stall_client =
-        DeskClient::new(DeskConfig::new(&stall_url, "stall-token").expect("stall DeskConfig"))
+        DeskClient::new(DeskConfig::new(&stall1.url, "stall-token").expect("stall DeskConfig"))
             .expect("stall DeskClient");
     let optimistic_caps = Capabilities {
         schema: CAPABILITIES_SCHEMA,
@@ -245,6 +358,15 @@ async fn verify_connection_reset_and_server_switch(
         p.type_incident("stale in-flight report", "");
         p.submit_incident_action("report", None, cx);
         assert!(p.is_busy(), "in-flight action must set busy=true");
+    })
+    .expect("start stalled report on server 1");
+
+    stall1
+        .seen_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("server 1 must receive POST /api/af/incidents/report");
+
+    pane.update(cx, |p, _, cx| {
         p.reset_for_connection_change(cx);
         assert!(!p.has_client(), "connection reset must clear client");
         assert!(!p.is_busy(), "connection reset must release busy");
@@ -268,12 +390,27 @@ async fn verify_connection_reset_and_server_switch(
     })
     .expect("verify reset_for_connection_change");
 
-    let _ = release_tx.send(());
-    let _ = stall_thread.join();
+    let _ = stall1.release_tx.send(());
+    stall1
+        .done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("server 1 delayed report response must finish sending");
+    cx.background_executor()
+        .timer(Duration::from_millis(150))
+        .await;
+    pane.read_with(cx, |p, _| {
+        assert!(!p.is_busy(), "late reset response must not leave busy=true");
+        assert!(
+            !p.incident_entries().iter().any(|e| e.id == "stale-inc"),
+            "late reset response must be ignored"
+        );
+    })
+    .expect("verify late reset response ignored");
+    stall1.shutdown();
 
-    let (stall_url2, release_tx2, stall_thread2) = spawn_stalling_server();
+    let stall2 = spawn_stalling_server();
     let stall_client2 =
-        DeskClient::new(DeskConfig::new(&stall_url2, "stall-token-2").expect("stall DeskConfig 2"))
+        DeskClient::new(DeskConfig::new(&stall2.url, "stall-token-2").expect("stall DeskConfig 2"))
             .expect("stall DeskClient 2");
     pane.update(cx, |p, _, cx| {
         p.clear_error(cx);
@@ -300,6 +437,15 @@ async fn verify_connection_reset_and_server_switch(
             p.is_busy(),
             "in-flight action on server A must set busy=true"
         );
+    })
+    .expect("start stalled report on server 2");
+
+    stall2
+        .seen_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("server 2 must receive POST /api/af/incidents/report");
+
+    pane.update(cx, |p, _, cx| {
         p.set_context(
             Some(real_client),
             Some("proj-nav-1".into()),
@@ -327,8 +473,11 @@ async fn verify_connection_reset_and_server_switch(
     })
     .expect("verify same-project server switch releases busy");
 
-    let _ = release_tx2.send(());
-    let _ = stall_thread2.join();
+    let _ = stall2.release_tx.send(());
+    stall2
+        .done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("server 2 delayed report response must finish sending");
     cx.background_executor()
         .timer(Duration::from_millis(150))
         .await;
@@ -340,6 +489,83 @@ async fn verify_connection_reset_and_server_switch(
         );
     })
     .expect("verify stale in-flight response ignored");
+    stall2.shutdown();
+}
+
+async fn verify_desk_app_rebinds_without_resync(
+    cx: &mut gpui::AsyncApp,
+    app_entity: gpui::Entity<DeskApp>,
+    ui_tx: async_channel::Sender<BackendMsg>,
+) {
+    app_entity
+        .update(cx, |app, cx| {
+            app.center_mode = CenterMode::FactoryIncidents;
+            app.factory_incidents_pane
+                .update(cx, |pane, cx| pane.reset_for_connection_change(cx));
+            assert!(
+                !app.factory_incidents_pane.read(cx).has_client(),
+                "reset must drop client before ServerReady"
+            );
+        })
+        .expect("prepare DeskApp for ServerReady recovery");
+
+    ui_tx
+        .send(BackendMsg::ServerReady {
+            generation: 1,
+            auto_discovered: false,
+            connection_mode: ConnectionMode::Local {
+                is_standalone: true,
+                identity: None,
+            },
+            initial_host_mode: Some(HostMode::Normal),
+        })
+        .await
+        .expect("send BackendMsg::ServerReady");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rebound = app_entity
+            .read_with(cx, |app, cx| {
+                app.factory_incidents_pane.read(cx).has_client()
+            })
+            .expect("poll ServerReady client recovery");
+        if rebound {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "ServerReady without RealtimeResynced must rebind factory_incidents_pane client"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+
+    let session_slot = Arc::new(Mutex::new(None));
+    app_entity
+        .update(cx, |app, cx| {
+            app.factory_incidents_pane
+                .update(cx, |pane, cx| pane.reset_for_connection_change(cx));
+            assert!(
+                !app.factory_incidents_pane.read(cx).has_client(),
+                "reset must drop client before apply_desk_state"
+            );
+            app.apply_desk_state(
+                DeskState {
+                    connection: ConnectionState::Open,
+                    last_seq: 1,
+                    ..DeskState::default()
+                },
+                None,
+                &session_slot,
+                cx,
+            );
+            assert!(
+                app.factory_incidents_pane.read(cx).has_client(),
+                "apply_desk_state without RealtimeResynced must recover factory_incidents_pane client"
+            );
+        })
+        .expect("verify apply_desk_state client recovery");
 }
 
 pub fn run() {
@@ -409,10 +635,20 @@ pub fn run() {
         client: client.clone(),
         runtime: Arc::clone(&runtime),
     };
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx.clone()));
+    backend.connect_client(client.clone());
+    let bench = Arc::new(Mutex::new(BenchTracker::start_from(
+        Instant::now(),
+        None,
+        None,
+    )));
+    let args = <Args as clap::Parser>::parse_from(["desk-gpui"]);
     let app_server_guard = Arc::clone(&server_guard);
     let app_tmp_guard = Arc::clone(&tmp_guard);
-    Application::new().run(move |cx| {
-        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.)));
+    Application::new().with_assets(DeskAssets).run(move |cx| {
+        cx.bind_keys(build_app_keybindings());
+        let bounds = test_window_bounds();
         let pane_win = cx
             .open_window(
                 WindowOptions {
@@ -435,12 +671,55 @@ pub fn run() {
                 },
             )
             .expect("open FactoryIncidentsPane window");
+        let app_slot = Arc::new(Mutex::new(None));
+        let app_slot_init = Arc::clone(&app_slot);
+        let backend_win = Arc::clone(&backend);
+        let bench_win = Arc::clone(&bench);
+        let args_win = args.clone();
+        let ui_rx_win = ui_rx.clone();
+        let _app_win = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let entity = cx.new(|cx| {
+                        DeskApp::new(
+                            window,
+                            cx,
+                            &args_win,
+                            backend_win,
+                            bench_win,
+                            ui_rx_win,
+                            None,
+                            ConnectionMode::Local {
+                                is_standalone: true,
+                                identity: None,
+                            },
+                            Some(HostMode::Normal),
+                            None,
+                        )
+                    });
+                    *app_slot_init.lock().expect("app_slot") = Some(entity.clone());
+                    entity
+                },
+            )
+            .expect("open hidden DeskApp window");
+        let app_entity = app_slot
+            .lock()
+            .expect("app_slot")
+            .take()
+            .expect("DeskApp entity");
         cx.spawn(async move |cx| {
             verify_connection_reset_and_server_switch(cx, pane_win, client, live_caps).await;
+            verify_desk_app_rebinds_without_resync(cx, app_entity, ui_tx).await;
             incident_values::verify(cx, pane_win, &server_for_app).await;
             cleanup_guards(&app_server_guard, &app_tmp_guard);
             println!(
-                "incident_publish_capability_real_server_journey: PASSED af_incident_publish=unavailable publishSupported=false reset_and_server_switch=ok"
+                "incident_publish_capability_real_server_journey: PASSED af_incident_publish=unavailable publishSupported=false reset_and_server_switch=ok rebind_without_resync=ok"
             );
             let _ = cx.update(|cx| cx.quit());
         })
