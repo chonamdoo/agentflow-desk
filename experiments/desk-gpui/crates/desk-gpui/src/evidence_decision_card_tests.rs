@@ -14,8 +14,8 @@ use serde::de::DeserializeOwned;
 use crate::evidence_decision_card::*;
 use crate::genui_view::{
     GenUiCallbacks, GenUiRenderContext, GenUiTriangulateHandler, RoomActionProposalRenderCtx,
-    RoomActionProposalTriangulateHandler, parse_inline_a2ui_block, render_genui_block,
-    render_genui_block_default, render_room_action_proposal_card_with_triangulate,
+    RoomActionProposalTriangulateHandler, render_genui_block, render_genui_block_default,
+    render_room_action_proposal_card_with_triangulate, stored_inline_block,
 };
 use crate::theme::{DARK_PALETTE, LIGHT_PALETTE, ThemeMode, ThemePalette};
 
@@ -183,7 +183,9 @@ fn q3_legacy_vs_empty_object_unverified_and_forbidden_wording() {
 #[test]
 fn inline_a2ui_normalization_and_genui_choice_form_evidence_render() {
     let spoofed = r#"{"kind":"choice_list","title":"안 선택","options":[{"id":"a","title":"안 A","pros":[{"text":"빠름","evidence":[{"kind":"measured_value","metric":"ms","value":"12"}]}]}],"unverified":[{"text":"스푸핑","origin":"host"}]}"#;
-    let parsed = parse_inline_a2ui_block("blk-s", spoofed).expect("p");
+    let parsed = stored_inline_block("blk-s", spoofed)
+        .expect("p")
+        .with_agent_input_evidence_normalized();
     assert!(parsed.options()[0].pros.is_empty());
     assert_eq!(
         parsed.decision_evidence().unverified[0].code.as_deref(),
@@ -191,7 +193,9 @@ fn inline_a2ui_normalization_and_genui_choice_form_evidence_render() {
     );
 
     let unbacked = r#"{"kind":"choice_list","title":"안 선택","options":[{"id":"a","title":"안 A","impact":[{"text":"근거 없음"}],"pros":[{"text":"근거 있음","evidence":[{"kind":"file_line","path":"src/m.rs","line":10}]}]}]}"#;
-    let moved = parse_inline_a2ui_block("blk-m", unbacked).expect("m");
+    let moved = stored_inline_block("blk-m", unbacked)
+        .expect("m")
+        .with_agent_input_evidence_normalized();
     assert!(moved.options()[0].impact.is_empty() && moved.options()[0].pros.len() == 1);
     assert_eq!(
         moved.decision_evidence().unverified[0].code.as_deref(),
@@ -199,7 +203,9 @@ fn inline_a2ui_normalization_and_genui_choice_form_evidence_render() {
     );
 
     let inline_form = r#"{"kind":"form","title":"입력","fields":[{"id":"n","label":"이름"}],"impact":[{"text":"변경","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]}]}"#;
-    let parsed_form = parse_inline_a2ui_block("blk-f", inline_form).expect("inline form");
+    let parsed_form = stored_inline_block("blk-f", inline_form)
+        .expect("inline form")
+        .with_agent_input_evidence_normalized();
     assert_eq!(parsed_form.kind, desk_protocol::GenUiKind::Form);
     assert_eq!(parsed_form.block_claims().impact.len(), 1);
 
@@ -807,7 +813,9 @@ fn conversation_ref_in_stored_block_renders_as_evidence_chip() {
 #[test]
 fn conversation_ref_in_client_parsed_block_is_unverified_not_evidence() {
     let fence = r#"{"kind":"choice_list","title":"안 선택","options":[{"id":"a","title":"안 A","impact":[{"text":"사용자가 요구함","evidence":[{"kind":"conversation_ref","messageId":"u1","quote":"무중단으로 해 주세요"}]}]}]}"#;
-    let parsed = parse_inline_a2ui_block("blk-nh", fence).expect("parsed");
+    let parsed = stored_inline_block("blk-nh", fence)
+        .expect("parsed")
+        .with_agent_input_evidence_normalized();
     assert!(parsed.options()[0].impact.is_empty());
     let unverified = parsed.decision_evidence().unverified;
     assert_eq!(unverified.len(), 1);
@@ -826,18 +834,6 @@ fn provenance_notice_depends_on_host_verification() {
         evidence_provenance_notice_ko(BlockProvenance::ClientParsed),
         "에이전트 제시 근거 · 호스트는 형식만 확인"
     );
-}
-
-#[test]
-fn client_parsed_inline_blocks_are_not_host_verified() {
-    use crate::genui_view::resolve_inline_a2ui_block;
-
-    let toggle = r#"{"kind":"toggle_group","toggles":[{"id":"t","label":"T","enabled":true}]}"#;
-    let parsed = resolve_inline_a2ui_block("item:a2ui:0", toggle, &[], 0).expect("parsed");
-    assert_eq!(parsed.provenance, BlockProvenance::ClientParsed);
-    let callbacks = GenUiCallbacks::default();
-    let ctx = GenUiRenderContext::new("AgentFlow", &DARK_PALETTE, &callbacks);
-    assert_eq!(ctx.provenance, BlockProvenance::ClientParsed);
 }
 
 #[test]

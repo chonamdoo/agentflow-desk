@@ -22,7 +22,7 @@ use desk_protocol::{
     BotBrowserStepEvent, BotBrowserWallEvent, BotCapability, BotChannelBinding,
     BotChannelBindingMode, BotIntegrationAuthKind, BotIntegrationRecord, BotProviderBinding,
     BotProviderPreference, BotResponseStreamCleaner, BotRoutineSummary, BotSkillItem, BotToneFile,
-    BotWorkloadScope, ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, GenUiField, HostMode,
+    BotWorkloadScope, ComputerStatusDto, ExternalConnectorStatus, GenUiBlock, HostMode,
     McpPreviewServer, ProviderRegistry, QaJobState, QaPlatform, QaRequest, QaRequestState,
     QaVerdict, QuietRunAction, QuietRunWatcher, RecoveryDecision, RecoveryFailureKind,
     RecoveryPolicy, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage, RoomMode,
@@ -56,6 +56,7 @@ mod bot_pages_view;
 mod bot_workflows_view;
 #[path = "room_execution_hold.rs"]
 pub(crate) mod room_execution_hold;
+use crate::a2ui_card_view::render_unstored_card;
 use crate::bot_avatars::{
     ResolvedBotAvatar, render_composite_group_avatar, render_resolved_bot_avatar,
     resolve_bot_avatar,
@@ -78,10 +79,9 @@ use crate::features::qa::state::{
     latest_attempt_for_platform,
 };
 use crate::genui_view::{
-    GenUiCallbacks, GenUiChoiceHandler, GenUiFormSubmitHandler, GenUiLayoutProbe,
-    GenUiRenderContext, GenUiToggleHandler, RoomActionProposalClick,
-    RoomActionProposalClickHandler, RoomActionProposalRenderCtx, parse_inline_a2ui_block,
-    render_genui_block, resolve_inline_card_fallback_state,
+    GenUiCallbacks, GenUiLayoutProbe, GenUiRenderContext, RoomActionProposalClick,
+    RoomActionProposalClickHandler, RoomActionProposalRenderCtx, render_genui_block,
+    resolve_inline_card_fallback_state,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::{
@@ -353,6 +353,7 @@ pub const WRITE_SCOPE_NOTICE_WRITE_MISMATCH: &str =
 pub const WRITE_SCOPE_SESSION_NOTE: &str =
     "딥 드릴 설정을 바꿔서 이 봇의 1:1 대화 권한이 위와 다를 수 있습니다.";
 const WRITE_SCOPE_UNAVAILABLE_LABEL: &str = "사용할 수 없음";
+const STORED_CARD_NOTE: &str = "카드로 따로 보여 드려요";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectiveWriteScopeLine {
@@ -2241,62 +2242,6 @@ fn autonomy_tone(level: u8) -> StatusTone {
     BotApprovalMode::from_bot(None, level).tone()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum InlineA2UiRoute {
-    Bot,
-    Room(String),
-}
-
-#[derive(Debug)]
-struct PendingInlineA2UiSubmit {
-    block_id: String,
-    route: InlineA2UiRoute,
-}
-
-#[derive(Debug, Default)]
-struct InlineA2UiSubmissions {
-    labels: HashMap<String, String>,
-    pending: Option<PendingInlineA2UiSubmit>,
-}
-
-impl InlineA2UiSubmissions {
-    fn is_pending(&self) -> bool {
-        self.pending.is_some()
-    }
-
-    fn submit(&mut self, block_id: String, label: String, route: InlineA2UiRoute) -> bool {
-        if self.is_pending() {
-            return false;
-        }
-        self.labels.insert(block_id.clone(), label);
-        self.pending = Some(PendingInlineA2UiSubmit { block_id, route });
-        true
-    }
-
-    fn settle(&mut self, route: &InlineA2UiRoute, succeeded: bool) -> bool {
-        match self.pending.take() {
-            Some(pending) if &pending.route == route => {
-                if !succeeded {
-                    self.labels.remove(&pending.block_id);
-                }
-                true
-            }
-            unrelated => {
-                self.pending = unrelated;
-                false
-            }
-        }
-    }
-
-    fn release(&mut self) -> bool {
-        let Some(pending) = self.pending.take() else {
-            return false;
-        };
-        self.labels.remove(&pending.block_id);
-        true
-    }
-}
-
 fn format_exec_tier(exec_tier: u8) -> String {
     format!("tier-{exec_tier}")
 }
@@ -2906,30 +2851,10 @@ fn resolve_bot_retry_payload(
 }
 
 enum BotInlineA2UiAction {
-    SelectChoice {
+    SubmitStoredCard {
         bot_id: String,
         block_id: String,
-        label: String,
-    },
-    RoomSelectChoice {
-        room_id: String,
-        turn_seq: Option<i64>,
-        block_id: String,
-        label: String,
-    },
-    SubmitForm {
-        bot_id: String,
-        room_id: Option<String>,
-        room_turn_seq: Option<i64>,
-        block_id: String,
-        title: String,
-        fields: Vec<GenUiField>,
-        values: HashMap<String, String>,
-    },
-    Toggle {
-        block_id: String,
-        toggle_id: String,
-        enabled: bool,
+        values: serde_json::Value,
     },
     ToggleResultChecklist {
         bot_id: String,
@@ -3228,8 +3153,7 @@ pub struct BotsPane {
     slash_skill_active_index: usize,
     slash_skill_dismissed_start: Option<usize>,
     expanded_bot_calls: HashSet<String>,
-    inline_a2ui_submissions: InlineA2UiSubmissions,
-    inline_a2ui_toggle_overrides: HashMap<String, HashMap<String, bool>>,
+    pending_card_submit: Option<String>,
     inline_a2ui_tx: async_channel::Sender<BotInlineA2UiAction>,
     _inline_a2ui_task: gpui::Task<()>,
     callbacks: BotsPaneCallbacks,
@@ -3477,8 +3401,7 @@ impl BotsPane {
             slash_skill_active_index: 0,
             slash_skill_dismissed_start: None,
             expanded_bot_calls: HashSet::new(),
-            inline_a2ui_submissions: InlineA2UiSubmissions::default(),
-            inline_a2ui_toggle_overrides: HashMap::new(),
+            pending_card_submit: None,
             inline_a2ui_tx,
             _inline_a2ui_task: inline_a2ui_task,
             callbacks,
@@ -7147,199 +7070,41 @@ impl BotsPane {
         }
     }
 
-    pub fn settle_bot_inline_a2ui(&mut self, succeeded: bool, cx: &mut Context<Self>) {
-        if self
-            .inline_a2ui_submissions
-            .settle(&InlineA2UiRoute::Bot, succeeded)
-        {
+    pub fn settle_card_submit(&mut self, cx: &mut Context<Self>) {
+        if self.pending_card_submit.take().is_some() {
             cx.notify();
         }
     }
 
-    #[cfg(feature = "test-support")]
-    pub(crate) fn submit_bot_inline_a2ui_for_test(&mut self, block_id: &str, label: &str) -> bool {
-        self.inline_a2ui_submissions.submit(
-            block_id.to_string(),
-            label.to_string(),
-            InlineA2UiRoute::Bot,
-        )
+    fn begin_card_submit(&mut self, block_id: &str) -> bool {
+        if self.pending_card_submit.is_some() {
+            return false;
+        }
+        self.pending_card_submit = Some(block_id.to_string());
+        true
     }
 
     #[cfg(feature = "test-support")]
-    pub(crate) fn inline_a2ui_submitted_label(&self, block_id: &str) -> Option<&str> {
-        self.inline_a2ui_submissions
-            .labels
-            .get(block_id)
-            .map(String::as_str)
+    pub(crate) fn begin_card_submit_for_test(&mut self, block_id: &str) -> bool {
+        self.begin_card_submit(block_id)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn pending_card_submit(&self) -> Option<&str> {
+        self.pending_card_submit.as_deref()
     }
 
     fn handle_inline_a2ui_action(&mut self, action: BotInlineA2UiAction, cx: &mut Context<Self>) {
         match action {
-            BotInlineA2UiAction::SelectChoice {
+            BotInlineA2UiAction::SubmitStoredCard {
                 bot_id,
                 block_id,
-                label,
-            } => {
-                if self.is_input_disabled()
-                    || label.trim().is_empty()
-                    || !self.inline_a2ui_submissions.submit(
-                        block_id,
-                        label.clone(),
-                        InlineA2UiRoute::Bot,
-                    )
-                {
-                    return;
-                }
-                let now = self.now_ms();
-                self.quiet_watchers
-                    .entry(bot_id.clone())
-                    .or_default()
-                    .on_activity(now);
-                self.working_turns_by_bot.insert(
-                    bot_id.clone(),
-                    BotWorkingTurnState {
-                        started_at_ms: now,
-                        last_activity_ms: now,
-                        final_elapsed_ms: None,
-                        outcome: None,
-                        details_expanded: false,
-                        last_prompt: Some(label.clone()),
-                        attachment_only: false,
-                        streaming_message_id: None,
-                        error_detail: None,
-                        phase_label: None,
-                    },
-                );
-                if let Some(policy) = self.recovery_policies.get_mut(&bot_id) {
-                    policy.reset();
-                }
-                self.sync_liveness_poll_timer(cx);
-                self.pending_scroll_to_bottom = true;
-                self.follow_submitted_scroll_bot_id = Some(bot_id.clone());
-                self.scroll_chat_to_bottom();
-                (self.callbacks.on_run_prompt)(bot_id, label);
-                cx.notify();
-            }
-            BotInlineA2UiAction::RoomSelectChoice {
-                room_id,
-                turn_seq,
-                block_id,
-                label,
-            } => {
-                if self.is_input_disabled()
-                    || label.trim().is_empty()
-                    || !self.inline_a2ui_submissions.submit(
-                        block_id,
-                        label.clone(),
-                        InlineA2UiRoute::Room(room_id.clone()),
-                    )
-                {
-                    return;
-                }
-                self.pending_scroll_to_bottom = true;
-                self.scroll_chat_to_bottom();
-                self.dispatch_room_message(
-                    room_id,
-                    SendRoomMessageRequest {
-                        content: label,
-                        sender_bot_id: None,
-                        turn_seq,
-                        send_mode: None,
-                        resume: None,
-                        deep_drill: None,
-                        reply_target: None,
-                        attachments: Vec::new(),
-                    },
-                );
-                cx.notify();
-            }
-            BotInlineA2UiAction::SubmitForm {
-                bot_id,
-                room_id,
-                room_turn_seq,
-                block_id,
-                title,
-                fields,
                 values,
             } => {
-                if self.is_input_disabled() || self.inline_a2ui_submissions.is_pending() {
+                if self.busy || !self.begin_card_submit(&block_id) {
                     return;
                 }
-                match crate::bot_genui_skills_view::format_bot_a2ui_form_reply(
-                    &title, &fields, &values,
-                ) {
-                    Ok((summary, reply_text)) => {
-                        let route = room_id
-                            .clone()
-                            .map_or(InlineA2UiRoute::Bot, InlineA2UiRoute::Room);
-                        if !self.inline_a2ui_submissions.submit(
-                            block_id,
-                            format!("제출 완료 · {summary}"),
-                            route,
-                        ) {
-                            return;
-                        }
-                        self.pending_scroll_to_bottom = true;
-                        if let Some(rid) = room_id {
-                            self.scroll_chat_to_bottom();
-                            self.dispatch_room_message(
-                                rid,
-                                SendRoomMessageRequest {
-                                    content: reply_text,
-                                    sender_bot_id: None,
-                                    turn_seq: room_turn_seq,
-                                    send_mode: None,
-                                    resume: None,
-                                    deep_drill: None,
-                                    reply_target: None,
-                                    attachments: Vec::new(),
-                                },
-                            );
-                        } else {
-                            let now = self.now_ms();
-                            self.quiet_watchers
-                                .entry(bot_id.clone())
-                                .or_default()
-                                .on_activity(now);
-                            self.working_turns_by_bot.insert(
-                                bot_id.clone(),
-                                BotWorkingTurnState {
-                                    started_at_ms: now,
-                                    last_activity_ms: now,
-                                    final_elapsed_ms: None,
-                                    outcome: None,
-                                    details_expanded: false,
-                                    last_prompt: Some(reply_text.clone()),
-                                    attachment_only: false,
-                                    streaming_message_id: None,
-                                    error_detail: None,
-                                    phase_label: None,
-                                },
-                            );
-                            if let Some(policy) = self.recovery_policies.get_mut(&bot_id) {
-                                policy.reset();
-                            }
-                            self.sync_liveness_poll_timer(cx);
-                            self.follow_submitted_scroll_bot_id = Some(bot_id.clone());
-                            self.scroll_chat_to_bottom();
-                            (self.callbacks.on_run_prompt)(bot_id, reply_text);
-                        }
-                        cx.notify();
-                    }
-                    Err(msg) => {
-                        self.set_error(Some(msg), cx);
-                    }
-                }
-            }
-            BotInlineA2UiAction::Toggle {
-                block_id,
-                toggle_id,
-                enabled,
-            } => {
-                self.inline_a2ui_toggle_overrides
-                    .entry(block_id)
-                    .or_default()
-                    .insert(toggle_id, enabled);
+                (self.callbacks.on_submit_genui)(bot_id, block_id, values);
                 cx.notify();
             }
             BotInlineA2UiAction::ToggleResultChecklist {
@@ -7500,7 +7265,7 @@ impl BotsPane {
         self.page_viewer = None;
         self.dictation = None;
         self.read_only_send = false;
-        self.inline_a2ui_submissions.release();
+        self.pending_card_submit = None;
         self.busy = false;
         self.upgrading_template_bot_ids.clear();
         self.updating_execution_modes.clear();
@@ -7792,7 +7557,6 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         let active = self.selection.active_room_id() == Some(room_id.as_str());
-        let route = InlineA2UiRoute::Room(room_id.clone());
         let delivery = self.room_deliveries.entry(room_id).or_default();
         if let Some(prior) = delivery.session.as_ref() {
             if scope.generation < prior.generation {
@@ -7831,10 +7595,6 @@ impl BotsPane {
             }
         }
         let consumed = scope.saved;
-        if let Some(failure) = outcome.as_ref() {
-            self.inline_a2ui_submissions
-                .settle(&route, failure.is_none());
-        }
         delivery.session = Some(scope);
         delivery.sending = false;
         delivery.suspended = false;
@@ -12103,13 +11863,14 @@ impl BotsPane {
                                 if streaming_msg_id == Some(msg.message_id.as_str()) {
                                     return div().into_any_element();
                                 }
-                                let has_later_user_message =
-                                    all_msgs.get(msg_ix + 1..).is_some_and(|rest| {
-                                        rest.iter().any(|later| {
-                                            later.role.trim().eq_ignore_ascii_case("user")
+                                let has_stored_card = pane
+                                    .genui_blocks_by_bot
+                                    .get(&bot_id_for_list)
+                                    .is_some_and(|blocks| {
+                                        visible_genui_blocks(blocks).iter().any(|block| {
+                                            block.run_id.as_deref() == Some(msg.message_id.as_str())
                                         })
                                     });
-                                let can_submit_a2ui = !pane.is_input_disabled();
                                 let title = display_bot_title(active_bot);
                                 let is_last_body_slot = slot + 1 == body_count;
                                 let bubble = render_chat_message_bubble(
@@ -12117,23 +11878,18 @@ impl BotsPane {
                                     active_bot,
                                     title,
                                     msg,
-                                    has_later_user_message,
-                                    can_submit_a2ui,
+                                    has_stored_card,
                                     row_palette,
                                     &pane.registry,
                                     pane.text_selection.clone(),
                                     pane.focus_handle.clone(),
                                     &pane.mention_candidates,
                                     &pane.expanded_bot_calls,
-                                    &pane.inline_a2ui_submissions.labels,
-                                    &pane.inline_a2ui_toggle_overrides,
-                                    &pane.inline_a2ui_tx,
                                     &pane.callbacks.on_open_image_preview,
                                     &pane.callbacks.on_open_loopback_url,
                                     pane.workspace_root.as_deref(),
                                     &pane.streaming_md_cache,
                                     pane.layout_probe.as_ref(),
-                                    pane.genui_layout_probe.clone(),
                                     &pane.tool_output_blobs,
                                     pane_for_list.clone(),
                                 );
@@ -12899,32 +12655,24 @@ impl BotsPane {
         if !visible_genui.is_empty() {
             let accent_hex = palette.agents[bot_avatar_palette_index(bot, palette.agents.len())];
             let submit_enabled = !self.estop_active && !self.busy && !is_bot_paused(bot);
-            let on_submit_form = if submit_enabled {
-                let on_submit_genui = self.callbacks.on_submit_genui.clone();
+            let submit_card = {
+                let submit_tx = self.inline_a2ui_tx.clone();
                 let bot_id_owned = bot.bot_id.clone();
-                Some(
-                    Arc::new(move |block_id: String, values: HashMap<String, String>| {
-                        on_submit_genui(
-                            bot_id_owned.clone(),
-                            block_id,
-                            genui_form_values_to_json(values),
-                        );
-                    }) as crate::genui_view::GenUiFormSubmitHandler,
-                )
-            } else {
-                None
+                Arc::new(move |block_id: String, values: serde_json::Value| {
+                    let _ = submit_tx.try_send(BotInlineA2UiAction::SubmitStoredCard {
+                        bot_id: bot_id_owned.clone(),
+                        block_id,
+                        values,
+                    });
+                }) as crate::genui_view::GenUiTypedSubmitHandler
             };
-            let on_submit_typed = if submit_enabled {
-                let on_submit_genui = self.callbacks.on_submit_genui.clone();
-                let bot_id_owned = bot.bot_id.clone();
-                Some(
-                    Arc::new(move |block_id: String, values: serde_json::Value| {
-                        on_submit_genui(bot_id_owned.clone(), block_id, values);
-                    }) as crate::genui_view::GenUiTypedSubmitHandler,
-                )
-            } else {
-                None
-            };
+            let on_submit_typed = submit_enabled.then(|| Arc::clone(&submit_card));
+            let on_submit_form = submit_enabled.then(|| {
+                let submit_card = Arc::clone(&submit_card);
+                Arc::new(move |block_id: String, values: HashMap<String, String>| {
+                    submit_card(block_id, genui_form_values_to_json(values));
+                }) as crate::genui_view::GenUiFormSubmitHandler
+            });
             let checklists_available = desk_protocol::parity::is_result_checklists_available(
                 self.parity_capabilities.as_ref(),
             );
@@ -12938,12 +12686,11 @@ impl BotsPane {
                     .and_then(|v| v.get("selected"))
                     .and_then(serde_json::Value::as_str);
                 let on_select_choice = if submit_enabled && is_open_block {
-                    let on_submit_genui = self.callbacks.on_submit_genui.clone();
-                    let bot_id_owned = bot.bot_id.clone();
+                    let submit_card = Arc::clone(&submit_card);
                     let block_clone = (*block).clone();
                     Some(Arc::new(move |block_id: String, option_id: String| {
                         let values = genui_choice_submit_values(&block_clone, &option_id);
-                        on_submit_genui(bot_id_owned.clone(), block_id, values);
+                        submit_card(block_id, values);
                     })
                         as crate::genui_view::GenUiChoiceHandler)
                 } else {
@@ -13696,15 +13443,11 @@ impl BotsPane {
     fn render_room_message_card_item(
         &self,
         room: &RoomSummary,
-        messages: &[RoomMessage],
         ix: usize,
         msg: &RoomMessage,
         palette: &'static ThemePalette,
         pane_entity: Entity<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let terminal = room_is_terminal(room);
-        let gate_blocked = self.estop_active || self.host_mode != HostMode::Normal || self.busy;
-        let disabled = !self.connected || gate_blocked || terminal;
         let scoped_mentions =
             scope_mention_candidates_for_room(&self.mention_candidates, Some(room));
         let scoped_mention_names: Vec<&str> =
@@ -13978,9 +13721,6 @@ impl BotsPane {
             );
         }
 
-        let has_later_user_message = messages
-            .get(ix + 1..)
-            .is_some_and(|rest| rest.iter().any(RoomMessage::is_user_sender));
         let has_mentions = is_user
             && parse_mention_segments(&msg.content, &scoped_mention_names)
                 .iter()
@@ -14005,26 +13745,17 @@ impl BotsPane {
             let room_md_params = RoomAssistantMarkdownParams {
                 card_ix: ix,
                 section: 2,
-                room_id: Some(room.room_id.as_str()),
-                room_turn_seq: Some(room.turn_seq),
-                bot_id: msg.sender_bot_id.as_deref().unwrap_or(&room.room_id),
-                bot_title: &sender_label,
                 message_id: &msg.message_id,
                 is_streaming_msg: false,
-                has_later_user_message,
-                can_submit_a2ui: !disabled,
+                has_stored_card: false,
                 content: &msg.content,
                 palette,
                 base_color: rgb(palette.fg),
                 code_bg: rgb(palette.s2),
                 selection: self.text_selection.clone(),
                 focus_handle: self.focus_handle.clone(),
-                submitted_a2ui_labels: &self.inline_a2ui_submissions.labels,
-                toggle_overrides: &self.inline_a2ui_toggle_overrides,
-                a2ui_tx: &self.inline_a2ui_tx,
                 streaming_md_cache: &self.streaming_md_cache,
                 on_click_link: Some(room_link_handler),
-                genui_probe: self.genui_layout_probe.clone(),
             };
             render_assistant_markdown_blocks_with_params(&room_md_params).into_any_element()
         };
@@ -15562,7 +15293,6 @@ impl BotsPane {
                         {
                             let room_card = pane.render_room_message_card_item(
                                 active_room,
-                                active_msgs,
                                 msg_ix,
                                 msg,
                                 row_palette,
@@ -20234,26 +19964,17 @@ fn render_bot_avatar(
 struct RoomAssistantMarkdownParams<'a> {
     card_ix: usize,
     section: u8,
-    room_id: Option<&'a str>,
-    room_turn_seq: Option<i64>,
-    bot_id: &'a str,
-    bot_title: &'a str,
     message_id: &'a str,
     is_streaming_msg: bool,
-    has_later_user_message: bool,
-    can_submit_a2ui: bool,
+    has_stored_card: bool,
     content: &'a str,
     palette: &'static ThemePalette,
     base_color: gpui::Rgba,
     code_bg: gpui::Rgba,
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
-    submitted_a2ui_labels: &'a HashMap<String, String>,
-    toggle_overrides: &'a HashMap<String, HashMap<String, bool>>,
-    a2ui_tx: &'a async_channel::Sender<BotInlineA2UiAction>,
     streaming_md_cache: &'a Arc<Mutex<StreamingMarkdownCache>>,
     on_click_link: Option<SelectableLinkClickHandler>,
-    genui_probe: Option<GenUiLayoutProbe>,
 }
 
 struct SelectableMarkdownParams<'a> {
@@ -20311,7 +20032,10 @@ fn render_selectable_markdown_blocks(params: &SelectableMarkdownParams<'_>) -> g
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
-            MessageBlock::Prose(prose) | MessageBlock::A2UiSentinel { raw: prose, .. } => {
+            MessageBlock::A2UiSentinel { raw, .. } => {
+                container = container.child(render_unstored_card(&raw, palette));
+            }
+            MessageBlock::Prose(prose) => {
                 let (styled, links) = render_inline_markdown_with_links(
                     &prose,
                     palette,
@@ -20480,7 +20204,10 @@ fn render_assistant_markdown_blocks_with_params(
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
-            MessageBlock::Prose(prose) | MessageBlock::A2UiSentinel { raw: prose, .. } => {
+            MessageBlock::A2UiSentinel { raw, closed } => {
+                container = container.child(render_message_card_source(&raw, closed, params));
+            }
+            MessageBlock::Prose(prose) => {
                 let (styled, links) = render_inline_markdown_with_links(
                     &prose,
                     palette,
@@ -20537,137 +20264,9 @@ fn render_assistant_markdown_blocks_with_params(
                 content: code,
                 closed,
             } => {
-                let is_inline_fence = lang.as_deref().is_some_and(is_target_fence_info);
-                if is_inline_fence {
-                    let block_id = format!("{}:a2ui:{b_ix}", params.message_id);
-                    if params.is_streaming_msg && !closed {
-                        let card_state = resolve_inline_card_fallback_state(
-                            true, false, false, false, false, false,
-                        );
-                        container = container
-                            .child(render_muted_note_panel(palette).child(card_state.label_ko()));
-                        continue;
-                    }
-                    if let Some(label) = params.submitted_a2ui_labels.get(&block_id) {
-                        container = container.child(
-                            div()
-                                .w_full()
-                                .px(px(space::S3U))
-                                .py(px(space::S2U))
-                                .rounded(px(radius::LG))
-                                .bg(rgb(palette.s2))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .flex()
-                                .items_center()
-                                .gap(px(space::S2U))
-                                .text_size(px(type_scale::legacy::T12))
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(palette.done))
-                                        .child("✓"),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(rgb(palette.fg2))
-                                        .child(format!("선택 완료 · {label}")),
-                                ),
-                        );
-                        continue;
-                    }
-                    if params.has_later_user_message {
-                        container =
-                            container.child(render_muted_note_panel(palette).child("응답 완료"));
-                        continue;
-                    }
-                    if let Some(a2ui_block) = parse_inline_a2ui_block(&block_id, &code) {
-                        let callbacks = if params.can_submit_a2ui {
-                            let form_tx = params.a2ui_tx.clone();
-                            let form_bot_id = params.bot_id.to_string();
-                            let form_room_id = params.room_id.map(str::to_string);
-                            let form_room_turn_seq = params.room_turn_seq;
-                            let form_title = a2ui_block.title.clone();
-                            let form_fields = a2ui_block.fields();
-                            let on_submit_form: GenUiFormSubmitHandler =
-                                Arc::new(move |bid: String, values: HashMap<String, String>| {
-                                    let _ = form_tx.try_send(BotInlineA2UiAction::SubmitForm {
-                                        bot_id: form_bot_id.clone(),
-                                        room_id: form_room_id.clone(),
-                                        room_turn_seq: form_room_turn_seq,
-                                        block_id: bid,
-                                        title: form_title.clone(),
-                                        fields: form_fields.clone(),
-                                        values,
-                                    });
-                                });
-                            let choice_tx = params.a2ui_tx.clone();
-                            let block_for_choice = a2ui_block.clone();
-                            let bot_id_owned = params.bot_id.to_string();
-                            let room_id_owned = params.room_id.map(str::to_string);
-                            let room_turn_seq = params.room_turn_seq;
-                            let on_select_choice: GenUiChoiceHandler =
-                                Arc::new(move |bid: String, option_id: String| {
-                                    let label = block_for_choice
-                                        .options()
-                                        .into_iter()
-                                        .find(|opt| opt.id == option_id)
-                                        .map(|opt| opt.title.trim().to_string())
-                                        .filter(|t| !t.is_empty())
-                                        .unwrap_or(option_id);
-                                    if let Some(rid) = room_id_owned.clone() {
-                                        let _ = choice_tx.try_send(
-                                            BotInlineA2UiAction::RoomSelectChoice {
-                                                room_id: rid,
-                                                turn_seq: room_turn_seq,
-                                                block_id: bid,
-                                                label,
-                                            },
-                                        );
-                                    } else {
-                                        let _ =
-                                            choice_tx.try_send(BotInlineA2UiAction::SelectChoice {
-                                                bot_id: bot_id_owned.clone(),
-                                                block_id: bid,
-                                                label,
-                                            });
-                                    }
-                                });
-                            let toggle_tx = params.a2ui_tx.clone();
-                            let on_toggle: GenUiToggleHandler =
-                                Arc::new(move |bid: String, toggle_id: String, enabled: bool| {
-                                    let _ = toggle_tx.try_send(BotInlineA2UiAction::Toggle {
-                                        block_id: bid,
-                                        toggle_id,
-                                        enabled,
-                                    });
-                                });
-                            GenUiCallbacks {
-                                on_submit_form: Some(on_submit_form),
-                                on_select_choice: Some(on_select_choice),
-                                on_toggle: Some(on_toggle),
-                            }
-                        } else {
-                            GenUiCallbacks::default()
-                        };
-                        let mut ctx =
-                            GenUiRenderContext::new(params.bot_title, palette, &callbacks);
-                        ctx.scope_key = Some(params.room_id.unwrap_or(params.bot_id));
-                        ctx.banner_override =
-                            Some("봇이 제안한 선택 카드 · 누르면 대화 메시지로 전송됩니다");
-                        ctx.toggle_overrides = params.toggle_overrides.get(&block_id);
-                        ctx.layout_probe = params.genui_probe.clone();
-                        container = container.child(render_genui_block(&a2ui_block, &ctx));
-                        continue;
-                    }
-                    if params.is_streaming_msg {
-                        let card_state = resolve_inline_card_fallback_state(
-                            true, closed, false, false, false, false,
-                        );
-                        container = container
-                            .child(render_muted_note_panel(palette).child(card_state.label_ko()));
-                        continue;
-                    }
+                if lang.as_deref().is_some_and(is_target_fence_info) {
+                    container = container.child(render_message_card_source(&code, closed, params));
+                    continue;
                 }
 
                 let mut code_box = div()
@@ -20727,6 +20326,22 @@ fn render_assistant_markdown_blocks_with_params(
     }
 
     container
+}
+
+fn render_message_card_source(
+    source: &str,
+    closed: bool,
+    params: &RoomAssistantMarkdownParams<'_>,
+) -> gpui::Div {
+    let palette = params.palette;
+    if params.is_streaming_msg {
+        let state = resolve_inline_card_fallback_state(true, closed, false, false, false, false);
+        return render_muted_note_panel(palette).child(state.label_ko());
+    }
+    if params.has_stored_card {
+        return render_muted_note_panel(palette).child(STORED_CARD_NOTE);
+    }
+    render_unstored_card(source, palette)
 }
 
 fn render_bot_assistant_markdown_blocks(params: &RoomAssistantMarkdownParams<'_>) -> gpui::Div {
@@ -21994,23 +21609,18 @@ fn render_chat_message_bubble(
     bot: &BotListItemView,
     bot_title: &str,
     msg: &BotChatMessageView,
-    has_later_user_message: bool,
-    can_submit_a2ui: bool,
+    has_stored_card: bool,
     palette: &'static ThemePalette,
     registry: &ProviderRegistry,
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
     mention_candidates: &[BotMentionCandidate],
     expanded_bot_calls: &HashSet<String>,
-    submitted_inline_a2ui_labels: &HashMap<String, String>,
-    inline_a2ui_toggle_overrides: &HashMap<String, HashMap<String, bool>>,
-    inline_a2ui_tx: &async_channel::Sender<BotInlineA2UiAction>,
     on_open_image_preview: &OpenImagePreviewHandler,
     on_open_loopback_url: &OpenLoopbackUrlHandler,
     workspace_root: Option<&Path>,
     streaming_md_cache: &Arc<Mutex<StreamingMarkdownCache>>,
     layout_probe: Option<&LayoutProbe>,
-    genui_probe: Option<GenUiLayoutProbe>,
     tool_output_blobs: &HashMap<String, ToolOutputBlobViewState>,
     pane_entity: Entity<BotsPane>,
 ) -> gpui::Stateful<gpui::Div> {
@@ -22195,26 +21805,17 @@ fn render_chat_message_bubble(
                 render_bot_assistant_markdown_blocks(&RoomAssistantMarkdownParams {
                     card_ix: ix,
                     section: 1,
-                    room_id: None,
-                    room_turn_seq: None,
-                    bot_id: &bot.bot_id,
-                    bot_title,
                     message_id: &msg.message_id,
                     is_streaming_msg,
-                    has_later_user_message,
-                    can_submit_a2ui,
+                    has_stored_card,
                     content: &effective_prose,
                     palette,
                     base_color: rgb(palette.fg),
                     code_bg: rgb(palette.s2),
                     selection: selection.clone(),
                     focus_handle: focus_handle.clone(),
-                    submitted_a2ui_labels: submitted_inline_a2ui_labels,
-                    toggle_overrides: inline_a2ui_toggle_overrides,
-                    a2ui_tx: inline_a2ui_tx,
                     streaming_md_cache,
                     on_click_link: Some(link_handler),
-                    genui_probe,
                 });
             d.child(
                 div()
@@ -24241,91 +23842,6 @@ fn is_any_buffer_composing(composer: &ComposerBuffer, search_composer: &Composer
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn released_connection_reopens_unconfirmed_inline_submission_only() {
-        let mut submissions = InlineA2UiSubmissions::default();
-        submissions.submit("done".into(), "확정".into(), InlineA2UiRoute::Bot);
-        assert!(submissions.settle(&InlineA2UiRoute::Bot, true));
-        submissions.submit("form".into(), "제출 완료 · a".into(), InlineA2UiRoute::Bot);
-
-        assert!(submissions.release());
-
-        assert_eq!(
-            submissions.labels.get("done").map(String::as_str),
-            Some("확정")
-        );
-        assert!(!submissions.labels.contains_key("form"));
-        assert!(!submissions.release());
-        assert!(!submissions.settle(&InlineA2UiRoute::Bot, false));
-        assert_eq!(
-            submissions.labels.get("done").map(String::as_str),
-            Some("확정")
-        );
-    }
-
-    #[test]
-    fn replaced_connection_reply_cannot_revert_new_inline_submission() {
-        let mut submissions = InlineA2UiSubmissions::default();
-        submissions.submit("old".into(), "이전".into(), InlineA2UiRoute::Bot);
-        submissions.release();
-        submissions.submit("new".into(), "새 선택".into(), InlineA2UiRoute::Bot);
-
-        assert!(!submissions.settle(&InlineA2UiRoute::Room("room-1".into()), false));
-        assert_eq!(
-            submissions.labels.get("new").map(String::as_str),
-            Some("새 선택")
-        );
-        assert!(submissions.settle(&InlineA2UiRoute::Bot, true));
-        assert!(!submissions.settle(&InlineA2UiRoute::Bot, false));
-        assert_eq!(
-            submissions.labels.get("new").map(String::as_str),
-            Some("새 선택")
-        );
-        assert!(!submissions.labels.contains_key("old"));
-    }
-
-    #[test]
-    fn pending_inline_submission_cannot_be_replaced_until_settled() {
-        let mut submissions = InlineA2UiSubmissions::default();
-        assert!(submissions.submit("first".into(), "첫 선택".into(), InlineA2UiRoute::Bot));
-
-        assert!(!submissions.submit("second".into(), "둘째".into(), InlineA2UiRoute::Bot));
-        assert!(!submissions.submit(
-            "room-form".into(),
-            "제출 완료 · b".into(),
-            InlineA2UiRoute::Room("room-1".into()),
-        ));
-        assert!(!submissions.labels.contains_key("second"));
-        assert!(!submissions.labels.contains_key("room-form"));
-
-        assert!(submissions.settle(&InlineA2UiRoute::Bot, false));
-        assert!(!submissions.labels.contains_key("first"));
-        assert!(submissions.submit("second".into(), "둘째".into(), InlineA2UiRoute::Bot));
-        assert_eq!(
-            submissions.labels.get("second").map(String::as_str),
-            Some("둘째")
-        );
-    }
-
-    #[test]
-    fn inline_submission_settles_only_on_its_own_route() {
-        let mut submissions = InlineA2UiSubmissions::default();
-        submissions.submit(
-            "room-block".into(),
-            "방 선택".into(),
-            InlineA2UiRoute::Room("room-1".into()),
-        );
-
-        assert!(!submissions.settle(&InlineA2UiRoute::Bot, false));
-        assert!(!submissions.settle(&InlineA2UiRoute::Room("room-2".into()), false));
-        assert_eq!(
-            submissions.labels.get("room-block").map(String::as_str),
-            Some("방 선택")
-        );
-        assert!(submissions.settle(&InlineA2UiRoute::Room("room-1".into()), false));
-        assert!(!submissions.labels.contains_key("room-block"));
-    }
 
     fn sample_bot(
         bot_id: &str,
@@ -29667,6 +29183,7 @@ mod bot_tone_picker_tests {
             updated_at: Some(0),
             approval_id: None,
             submitted_values: None,
+            card: None,
         };
         let picked_a = genui_choice_submit_values(&block, "opt-a");
         assert_eq!(picked_a["selected"], "opt-a");

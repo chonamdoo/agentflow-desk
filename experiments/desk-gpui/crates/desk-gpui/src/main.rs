@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub(crate) mod a2ui_card_view;
 pub(crate) mod add_account_modal;
 pub(crate) mod add_bot_modal;
 pub(crate) mod add_project_modal;
@@ -10313,15 +10314,15 @@ impl DeskApp {
     fn apply_bots_action_result(
         &mut self,
         result: Result<(), String>,
-        settles_inline_prompt: bool,
+        settles_card_submit: bool,
         cx: &mut Context<Self>,
     ) {
         let succeeded = result.is_ok();
         let err_msg = result.err();
         self.bots_pane.update(cx, |pane, cx| {
             pane.set_busy(false, cx);
-            if settles_inline_prompt {
-                pane.settle_bot_inline_a2ui(succeeded, cx);
+            if settles_card_submit {
+                pane.settle_card_submit(cx);
             }
             pane.set_error(err_msg.clone(), cx);
         });
@@ -16819,7 +16820,7 @@ impl DeskApp {
                 });
             }
             BackendMsg::BotsActionResult(result) => {
-                self.apply_bots_action_result(result, false, cx);
+                self.apply_bots_action_result(result, true, cx);
             }
             BackendMsg::BotSendReadOnly => {
                 self.bots_pane
@@ -16835,7 +16836,7 @@ impl DeskApp {
                 self.close_mcp_install_modal_and_clear_secrets(cx);
             }
             BackendMsg::BotPromptResult(result) => {
-                self.apply_bots_action_result(result, true, cx);
+                self.apply_bots_action_result(result, false, cx);
             }
             BackendMsg::OpenMcpMarketplaceInstall { entry, existing } => {
                 let locked = self.mcp_marketplace_pane.read(cx).actions_locked();

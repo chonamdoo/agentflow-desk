@@ -27,7 +27,7 @@ use tokio::time::timeout;
 
 use crate::genui_view::{
     CoreInlineBlock, GenUiCallbacks, GenUiClickProbe, GenUiLayoutProbe, GenUiRenderContext,
-    clear_form_draft_values, get_form_draft_values, parse_inline_a2ui_block, render_genui_block,
+    clear_form_draft_values, get_form_draft_values, render_genui_block, stored_inline_block,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::thread_pane::{
@@ -35,7 +35,7 @@ use crate::thread_pane::{
     ThreadRoleKind, ThreadSelectAll,
 };
 
-const TEST_TOKEN: &str = "g57-real-server-token-0123456789abcdef0123456789abcdef012345";
+pub(super) const TEST_TOKEN: &str = "g57-real-server-token-0123456789abcdef0123456789abcdef012345";
 const POSIX_UTILITY_ALLOWLIST: &str =
     "sh cat sed sleep env mkdir rmdir rm dirname basename kill printf";
 const ALLOWED_PASSTHROUGH_ENV_KEYS: [&str; 3] = ["TMPDIR", "LANG", "LC_ALL"];
@@ -43,7 +43,7 @@ const VIEWPORT_W: f32 = 1024.0;
 const VIEWPORT_H: f32 = 700.0;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct TempDirGuard(PathBuf);
+pub(super) struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
@@ -51,10 +51,10 @@ impl Drop for TempDirGuard {
     }
 }
 
-struct ChildGuard(Option<Child>);
+pub(super) struct ChildGuard(Option<Child>);
 
 impl ChildGuard {
-    fn shutdown(&mut self) {
+    pub(super) fn shutdown(&mut self) {
         if let Some(mut child) = self.0.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -139,11 +139,11 @@ fn http_post_json(base_url: &str, token: &str, path: &str, body: &Value) -> (u16
     (status, parsed)
 }
 
-struct ThreadRoot {
-    pane: Entity<ThreadPane>,
-    width: f32,
-    height: f32,
-    render_seq: Arc<AtomicU64>,
+pub(super) struct ThreadRoot {
+    pub(super) pane: Entity<ThreadPane>,
+    pub(super) width: f32,
+    pub(super) height: f32,
+    pub(super) render_seq: Arc<AtomicU64>,
 }
 
 impl Render for ThreadRoot {
@@ -275,10 +275,11 @@ fn build_fake_claude_script(root: &Path) -> String {
          set -eu\n\
          COUNT_FILE=\"{r}/logs/count.txt\"\n\
          LOG_DIR=\"{r}/logs\"\n\
-         case \"$*\" in\n\
+         INPUT=\"$(cat)\"\n\
+         case \"$* $INPUT\" in\n\
            *triangulation_vote*)\n\
-             printf '%s\\n' \"$@\" > \"$LOG_DIR/tri-call.log\"\n\
-             CONV_REF=$(printf '%s\\n' \"$@\" | sed -n 's/.*\\(conv:verified:[^\"\\\\]*\\).*/\\1/p')\n\
+             printf '%s\\n' \"$@\" \"$INPUT\" > \"$LOG_DIR/tri-call.log\"\n\
+             CONV_REF=$(printf '%s\\n' \"$@\" \"$INPUT\" | sed -n 's/.*\\(conv:verified:[^\"\\\\]*\\).*/\\1/p')\n\
              if [ -n \"$CONV_REF\" ]; then\n\
                TRI_REF=\"\\\\\\\"$CONV_REF\\\\\\\"\"\n\
              else\n\
@@ -294,7 +295,7 @@ fn build_fake_claude_script(root: &Path) -> String {
          fi\n\
          N=$((N + 1))\n\
          printf '%s' \"$N\" > \"$COUNT_FILE\"\n\
-         printf '%s\\n' \"$@\" > \"$LOG_DIR/call-$N.log\"\n\
+         printf '%s\\n' \"$@\" \"$INPUT\" > \"$LOG_DIR/call-$N.log\"\n\
          if [ \"$N\" = \"1\" ]; then\n\
            printf '%s\\n' '{result_json}'\n\
          elif [ \"$N\" = \"2\" ] || [ \"$N\" = \"3\" ]; then\n\
@@ -309,7 +310,7 @@ fn build_fake_claude_script(root: &Path) -> String {
     )
 }
 
-fn prepare_isolated_root() -> (PathBuf, TempDirGuard) {
+pub(super) fn prepare_isolated_root() -> (PathBuf, TempDirGuard) {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -395,7 +396,7 @@ fn build_sanitized_env(root: &Path) -> BTreeMap<String, String> {
     env
 }
 
-async fn spawn_isolated_server(root: &Path, tag: &str) -> (String, ChildGuard) {
+pub(super) async fn spawn_isolated_server(root: &Path, tag: &str) -> (String, ChildGuard) {
     let (server_bin, migrations_dir) = resolve_server_and_migrations();
     let token_file = root.join("install-token");
     let stderr_path = root.join(format!("server-{tag}.stderr"));
@@ -478,7 +479,7 @@ async fn spawn_isolated_server(root: &Path, tag: &str) -> (String, ChildGuard) {
     }
 }
 
-async fn wait_for_completed_turn(
+pub(super) async fn wait_for_completed_turn(
     client: &DeskClient,
     session_id: &str,
     min_completed: usize,
@@ -510,7 +511,7 @@ async fn wait_for_completed_turn(
     }
 }
 
-fn read_call_log(root: &Path, call_index: usize) -> String {
+pub(super) fn read_call_log(root: &Path, call_index: usize) -> String {
     let path = root.join(format!("logs/call-{call_index}.log"));
     let deadline = Instant::now() + Duration::from_secs(5);
     while !path.exists() {
@@ -535,7 +536,7 @@ fn core_blocks_for(
     (!resolved.is_empty()).then(|| Arc::new(resolved))
 }
 
-fn snapshot_to_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
+pub(super) fn snapshot_to_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
     let mut views = Vec::new();
     for (idx, rec) in snap.items.iter().enumerate() {
         let id = rec
@@ -570,10 +571,10 @@ fn snapshot_to_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
     views
 }
 
-struct AsyncExitCleanup {
-    server_guard: Arc<Mutex<Option<ChildGuard>>>,
-    tmp_guard: Arc<Mutex<Option<TempDirGuard>>>,
-    passed: bool,
+pub(super) struct AsyncExitCleanup {
+    pub(super) server_guard: Arc<Mutex<Option<ChildGuard>>>,
+    pub(super) tmp_guard: Arc<Mutex<Option<TempDirGuard>>>,
+    pub(super) passed: bool,
 }
 
 impl Drop for AsyncExitCleanup {
@@ -592,13 +593,13 @@ impl Drop for AsyncExitCleanup {
     }
 }
 
-fn draw_window(any_win: AnyWindowHandle, cx: &mut App) {
+pub(super) fn draw_window(any_win: AnyWindowHandle, cx: &mut App) {
     let _ = any_win.update(cx, |_, window, cx| {
         window.draw(cx).clear();
     });
 }
 
-async fn pump_draw(any_win: AnyWindowHandle, cx: &mut gpui::AsyncApp) {
+pub(super) async fn pump_draw(any_win: AnyWindowHandle, cx: &mut gpui::AsyncApp) {
     cx.background_executor()
         .timer(Duration::from_millis(20))
         .await;
@@ -613,7 +614,7 @@ async fn pump_draw(any_win: AnyWindowHandle, cx: &mut gpui::AsyncApp) {
     });
 }
 
-fn send_text(any_win: AnyWindowHandle, text: &str, cx: &mut gpui::AsyncApp) {
+pub(super) fn send_text(any_win: AnyWindowHandle, text: &str, cx: &mut gpui::AsyncApp) {
     for ch in text.chars() {
         let s = ch.to_string();
         let ks = Keystroke {
@@ -641,7 +642,7 @@ fn send_key(any_win: AnyWindowHandle, key: &str, platform: bool, cx: &mut gpui::
     });
 }
 
-fn click_probe_key(
+pub(super) fn click_probe_key(
     any_win: AnyWindowHandle,
     layout_probe: &GenUiLayoutProbe,
     click_probe: &GenUiClickProbe,
@@ -745,7 +746,7 @@ pub fn run() {
     let rt_run = Arc::clone(&rt);
 
     Application::new().run(move |cx: &mut App| {
-        let iso_block = parse_inline_a2ui_block(
+        let iso_block = stored_inline_block(
             "b1-blk:a2ui:0",
             r#"{"kind":"form","title":"B1 체크","fields":[{"id":"repo","label":"저장소","required":true}]}"#,
         )

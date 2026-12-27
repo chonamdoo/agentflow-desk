@@ -9,8 +9,8 @@ pub use expressions::*;
 
 use crate::genui::{
     GenUiBreakdown, GenUiBreakdownItem, GenUiField, GenUiKind, GenUiOption, GenUiPreview,
-    GenUiProgressItem, GenUiTable, GenUiToggleItem, is_forbidden_submit_label, is_forbidden_title,
-    is_secret_field_hint,
+    GenUiProgressItem, GenUiTable, GenUiToggleItem, is_forbidden_action_name,
+    is_forbidden_submit_label, is_forbidden_title, is_secret_field_hint,
 };
 
 /// Finalized A2UI specification version locked by `ds-genui.html`.
@@ -171,7 +171,7 @@ pub struct A2UiComponentNode {
 }
 
 impl A2UiComponentNode {
-    fn child_ids(&self) -> Vec<&str> {
+    pub(crate) fn child_ids(&self) -> Vec<&str> {
         if !self.children.is_empty() {
             self.children.iter().map(String::as_str).collect()
         } else if let Some(child) = self.child.as_deref() {
@@ -353,7 +353,7 @@ impl A2UiValidatedBlock {
 }
 
 pub fn sanitize_a2ui_live_text(raw: &str) -> String {
-    crate::mcp::sanitize_mcp_error_message(raw)
+    crate::mcp::redact_secrets_in_text(raw)
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect::<String>()
@@ -465,21 +465,36 @@ pub fn set_json_pointer(data_model: &Value, pointer: &str, new_value: Value) -> 
             data_model.clone()
         };
     }
-    set_segments(data_model, &segments, new_value)
+    let mut updated = data_model.clone();
+    match write_segments(&mut updated, &segments, new_value) {
+        Some(()) => updated,
+        None => data_model.clone(),
+    }
 }
 
-fn set_segments(current: &Value, segments: &[String], new_value: Value) -> Value {
+fn canonical_array_index(segment: &str) -> Option<usize> {
+    let canonical = segment == "0" || !segment.starts_with('0');
+    (canonical && segment.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| segment.parse().ok())
+        .flatten()
+}
+
+fn write_segments(current: &mut Value, segments: &[String], new_value: Value) -> Option<()> {
     let Some((head, tail)) = segments.split_first() else {
-        return new_value;
+        *current = new_value;
+        return Some(());
     };
-    let mut map = current.as_object().cloned().unwrap_or_default();
-    if tail.is_empty() {
-        map.insert(head.clone(), new_value);
-    } else {
-        let next = map.get(head).cloned().unwrap_or(Value::Object(Map::new()));
-        map.insert(head.clone(), set_segments(&next, tail, new_value));
+    if current.is_null() {
+        *current = Value::Object(Map::new());
     }
-    Value::Object(map)
+    let slot = match current {
+        Value::Array(items) => items.get_mut(canonical_array_index(head)?)?,
+        Value::Object(map) => map
+            .entry(head.clone())
+            .or_insert_with(|| Value::Object(Map::new())),
+        _ => return None,
+    };
+    write_segments(slot, tail, new_value)
 }
 
 /// Resolves either a `{ "@path": "/..." }` binding or a literal JSON value against `data_model`.
@@ -658,7 +673,7 @@ pub fn reduce_a2ui_messages(messages: &[Value]) -> HashMap<String, A2UiSurface> 
         let idx_map = order_index.entry(surface_id).or_default();
 
         match kind {
-            "createSurface" => {
+            "createSurface" | "updateComponents" => {
                 if let Some(root) = payload
                     .get("root")
                     .or_else(|| payload.get("rootId"))
@@ -674,8 +689,9 @@ pub fn reduce_a2ui_messages(messages: &[Value]) -> HashMap<String, A2UiSurface> 
                 if let Some(hint) = payload.get("kind").and_then(Value::as_str) {
                     entry.kind_hint = Some(hint.to_string());
                 }
-            }
-            "updateComponents" => {
+                if let Some(model) = payload.get("dataModel").filter(|v| v.is_object()) {
+                    entry.data_model = model.clone();
+                }
                 if let Some(list) = payload.get("components").and_then(Value::as_array) {
                     for raw_node in list {
                         if let Some(node) = normalize_component_node(raw_node) {
@@ -970,7 +986,7 @@ fn try_classify_express_choice_picker(
                     submit_label = Some(lbl);
                 }
                 if let Some(act) = button_action_name(child) {
-                    if is_forbidden_submit_label(&act) {
+                    if is_forbidden_action_name(&act) {
                         mimicry_message.get_or_insert(
                             "A2UI choice action name must not mimic an approval decision",
                         );
@@ -1452,7 +1468,7 @@ fn try_classify_form(
                     submit_label = Some(lbl);
                 }
                 if let Some(act) = button_action_name(child) {
-                    if is_forbidden_submit_label(&act) {
+                    if is_forbidden_action_name(&act) {
                         return Some(Err(A2UiValidationError {
                             code: A2UiRejectionCode::AuthorityMimicry,
                             message: "A2UI action name must not mimic an approval decision"
@@ -1778,7 +1794,7 @@ fn try_classify_toggle_group(
                     .get_or_insert("A2UI toggle Button label must not mimic an approval button");
             } else if button_action_name(child)
                 .as_deref()
-                .is_some_and(is_forbidden_submit_label)
+                .is_some_and(is_forbidden_action_name)
             {
                 mimicry_message
                     .get_or_insert("A2UI toggle action name must not mimic an approval decision");
@@ -2060,6 +2076,20 @@ fn parse_breakdown_items_from_prop(
     items
 }
 
+pub(crate) fn breakdown_of(node: &A2UiComponentNode, data_model: &Value) -> GenUiBreakdown {
+    let text = |key: &str| {
+        let found = resolve_bound_string(node.props.get(key), data_model);
+        (!found.is_empty()).then_some(found)
+    };
+    GenUiBreakdown {
+        items: parse_breakdown_items_from_prop(node.props.get("items"), data_model),
+        currency: text("currency"),
+        unit: text("unit"),
+        total_label: text("totalLabel"),
+        max: resolve_bound_f64(node.props.get("max"), data_model).filter(|max| *max > 0.0),
+    }
+}
+
 fn classify_breakdown_node(
     bd_node: &A2UiComponentNode,
     heading_title: Option<String>,
@@ -2069,7 +2099,13 @@ fn classify_breakdown_node(
     data_model: &Value,
     fallback_text: &str,
 ) -> Option<Result<A2UiValidatedBlock, A2UiValidationError>> {
-    let mut items = parse_breakdown_items_from_prop(bd_node.props.get("items"), data_model);
+    let GenUiBreakdown {
+        mut items,
+        currency,
+        unit,
+        total_label,
+        max,
+    } = breakdown_of(bd_node, data_model);
     if items.is_empty() {
         for (idx, row) in resolve_children(bd_node, by_id).into_iter().enumerate() {
             if row.component != "Row" {
@@ -2132,21 +2168,6 @@ fn classify_breakdown_node(
         .filter(|s| !s.is_empty())
         .or_else(|| (!node_subtitle.is_empty()).then_some(node_subtitle));
 
-    let currency = {
-        let s = resolve_bound_string(bd_node.props.get("currency"), data_model);
-        (!s.is_empty()).then_some(s)
-    };
-    let unit = {
-        let s = resolve_bound_string(bd_node.props.get("unit"), data_model);
-        (!s.is_empty()).then_some(s)
-    };
-    let total_label = {
-        let s = resolve_bound_string(bd_node.props.get("totalLabel"), data_model);
-        (!s.is_empty()).then_some(s)
-    };
-    let max = resolve_bound_f64(bd_node.props.get("max"), data_model)
-        .filter(|v| v.is_finite() && *v > 0.0);
-
     let mut submit_label = None;
     let mut action_name = None;
     if let Some(btn) = button_node {
@@ -2162,7 +2183,7 @@ fn classify_breakdown_node(
             submit_label = Some(lbl);
         }
         if let Some(act) = button_action_name(btn) {
-            if is_forbidden_submit_label(&act) {
+            if is_forbidden_action_name(&act) {
                 return Some(Err(A2UiValidationError {
                     code: A2UiRejectionCode::AuthorityMimicry,
                     message: "A2UI action name must not mimic an approval decision".to_string(),

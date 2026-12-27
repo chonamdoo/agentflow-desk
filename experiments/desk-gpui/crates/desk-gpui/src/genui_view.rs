@@ -7,16 +7,13 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use desk_protocol::genui::{
-    GenUiBreakdown, is_privacy_rejected_genui_kind, is_secret_field_hint,
-    serialize_form_values_json,
-};
+use desk_protocol::genui::{GenUiBreakdown, is_secret_field_hint, serialize_form_values_json};
 use desk_protocol::{
-    A2UiTextItem, CHOICE_SUBMIT_ACTION, CoreChoiceSurface, GenUiBlock, GenUiField, GenUiKind,
-    GenUiOption, GenUiPreview, GenUiProgressItem, GenUiStepCall, GenUiTable, GenUiToggleItem,
-    InlineGenUiBlock, OptionClaims, RoomActionKind, RoomActionProposalOption,
-    RoomCardEvidenceState, RoomOwnerCard, RoomOwnerCardStatus, coerce_a2ui_string,
-    evaluate_a2ui_checks, is_block_left_out_of_transcript, is_forbidden_genui_kind,
+    A2UiCardView, A2UiComposedCard, A2UiTextItem, CHOICE_SUBMIT_ACTION, CoreChoiceSurface,
+    GenUiBlock, GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem, GenUiStepCall,
+    GenUiTable, GenUiToggleItem, InlineGenUiBlock, OptionClaims, RoomActionKind,
+    RoomActionProposalOption, RoomCardEvidenceState, RoomOwnerCard, RoomOwnerCardStatus,
+    coerce_a2ui_string, evaluate_a2ui_checks, is_block_left_out_of_transcript,
     is_forbidden_submit_label, is_forbidden_title, resolve_bound_value, sanitize_a2ui_live_text,
     set_json_pointer,
 };
@@ -29,6 +26,9 @@ use gpui::{
     size,
 };
 
+use crate::a2ui_card_view::{
+    ComposedCardSpec, render_composed_card, render_refusal_card, render_text_only_card,
+};
 use crate::composer::{ComposerBuffer, build_composer_text_runs};
 use crate::evidence_decision_card::{
     BlockProvenance, EvidenceChipView, EvidenceNotice, GenUiDecisionEvidenceRef,
@@ -52,9 +52,10 @@ const SUPPRESSED_EARLY_NOTICE: &str = "도구 실행 완료 후 표시됩니다"
 const REVIEW_GATE_HINT: &str = "보내면 승인 카드로 올라갑니다";
 const THREAD_FORM_HINT: &str = "보내면 대화 메시지로 전송됩니다";
 const READONLY_FORM_NOTICE: &str = "읽기 전용 폼 · 제출할 수 없습니다";
-const SUBMITTED_NOTICE: &str = "제출됨 · 승인 카드에서 확인해 주세요";
+pub(crate) const SUBMITTED_NOTICE: &str = "제출됨 · 승인 카드에서 확인해 주세요";
 const FORM_REQUIRED_FIELD_ERROR: &str = "필수 입력 항목입니다.";
 const FORM_CHECK_FALLBACK_ERROR: &str = "입력값을 확인해 주세요.";
+const COMPOSED_CARD_BANNER: &str = "모델이 제안한 카드 · 답을 보내면 대화 메시지로 전송됩니다";
 const THREAD_FORM_SUBMITTED_NOTICE: &str = "제출됨 · 대화 메시지로 전송되었습니다";
 pub const GENUI_TABLE_CELL_MIN_WIDTH_PX: f32 = dim::legacy::D108;
 pub const MAX_GENUI_TABLE_COLUMNS: usize = 16;
@@ -268,6 +269,13 @@ pub enum GenUiResolvedView {
         kind: String,
         reason: &'static str,
     },
+    Composed {
+        card: Arc<A2UiComposedCard>,
+    },
+    TextOnly {
+        text: String,
+    },
+    Refused,
 }
 
 /// Interactive state wrapper for a `breakdown` GenUI block supporting step adjustment and numeric payload export.
@@ -587,7 +595,6 @@ pub fn set_form_draft_field(scope_key: &str, block_id: &str, field_id: &str, val
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 pub fn get_form_draft_values(scope_key: &str, block_id: &str) -> HashMap<String, String> {
     form_state_store()
         .lock()
@@ -1043,10 +1050,13 @@ pub fn resolve_genui_view_with_step(
     block: &GenUiBlock,
     step: Option<&GenUiStepContext<'_>>,
 ) -> GenUiResolvedView {
-    if is_forbidden_genui_kind(block.kind.as_str())
-        || is_privacy_rejected_genui_kind(block.kind.as_str())
-        || !block.is_policy_allowed()
-    {
+    if block.is_refused() {
+        return GenUiResolvedView::Refused;
+    }
+    if let Some(A2UiCardView::TextOnly(text)) = &block.card {
+        return GenUiResolvedView::TextOnly { text: text.clone() };
+    }
+    if !block.is_policy_allowed() {
         return GenUiResolvedView::Fallback {
             kind: block.kind.as_str().to_string(),
             reason: FALLBACK_HEADING,
@@ -1061,12 +1071,20 @@ pub fn resolve_genui_view_with_step(
             reason: SUPPRESSED_EARLY_NOTICE,
         };
     }
+    if let Some(A2UiCardView::Composed(card)) = &block.card {
+        return GenUiResolvedView::Composed {
+            card: Arc::clone(card),
+        };
+    }
 
     let effective: Cow<'_, GenUiBlock> = if block.is_streaming() {
         Cow::Owned(block.settled(false))
     } else {
         Cow::Borrowed(block)
     };
+    if effective.is_refused() {
+        return GenUiResolvedView::Refused;
+    }
     if !effective.is_policy_allowed() {
         return GenUiResolvedView::Fallback {
             kind: effective.kind.as_str().to_string(),
@@ -1294,12 +1312,13 @@ pub fn render_genui_block(block: &GenUiBlock, ctx: &GenUiRenderContext<'_>) -> D
 }
 
 pub fn is_interactive_genui_view(resolved: &GenUiResolvedView) -> bool {
-    matches!(
-        resolved,
+    match resolved {
         GenUiResolvedView::Form { .. }
-            | GenUiResolvedView::ChoiceList { .. }
-            | GenUiResolvedView::ToggleGroup { .. }
-    )
+        | GenUiResolvedView::ChoiceList { .. }
+        | GenUiResolvedView::ToggleGroup { .. } => true,
+        GenUiResolvedView::Composed { card } => card.asks(),
+        _ => false,
+    }
 }
 
 /// Returns true when the resolved GenUI block already draws its own outer frame (`PreviewCard`, `Breakdown`, `Table`).
@@ -1335,6 +1354,10 @@ fn render_resolved_genui_view(
     }
     let interactive = is_interactive_genui_view(&resolved);
     let own_frame = should_collapse_outer_frame(&resolved);
+    let banner = match &resolved {
+        GenUiResolvedView::Composed { .. } => ctx.banner_override.map(|_| COMPOSED_CARD_BANNER),
+        _ => ctx.banner_override,
+    };
     let is_live = matches!(
         &resolved,
         GenUiResolvedView::PreviewCard { preview } if preview.live
@@ -1450,13 +1473,26 @@ fn render_resolved_genui_view(
             plain_text,
         } => render_fallback_body(block_id, &kind, reason, &plain_text, ctx.palette),
         GenUiResolvedView::Suppressed { .. } => return div(),
+        GenUiResolvedView::Composed { card } => render_composed_card(
+            ComposedCardSpec {
+                card: &card,
+                block_id,
+                scope_key,
+                is_open,
+                is_submitted: block.status.trim().eq_ignore_ascii_case("submitted"),
+                submitted_values: block.submitted_values.as_ref(),
+            },
+            ctx,
+        ),
+        GenUiResolvedView::TextOnly { text } => render_text_only_card(&text, ctx.palette),
+        GenUiResolvedView::Refused => render_refusal_card(ctx.palette),
     };
 
     if interactive || own_frame {
         GenUiFrame::new(ctx.bot_name, ctx.palette)
             .accent(ctx.accent_hex)
             .live(is_live)
-            .banner_override(ctx.banner_override)
+            .banner_override(banner)
             .collapse_outer_frame(own_frame)
             .render(body)
     } else {
@@ -1512,65 +1548,10 @@ pub fn inline_a2ui_block_id(item_id: &str, fence_index: usize) -> String {
     format!("{item_id}:a2ui:{fence_index}")
 }
 
-/// Inline block resolved from core `genuiBlocks` (decision blocks) or legacy fence parsing (any other kind).
+/// Inline block the core stored in `genuiBlocks`.
 pub struct ResolvedInlineA2UiBlock<'a> {
-    pub block: Cow<'a, GenUiBlock>,
+    pub block: &'a GenUiBlock,
     pub choice_surface: Option<&'a CoreChoiceSurface>,
-    pub provenance: BlockProvenance,
-}
-
-fn is_decision_fence(raw_json: &str) -> bool {
-    let Ok(serde_json::Value::Object(root)) =
-        serde_json::from_str::<serde_json::Value>(raw_json.trim())
-    else {
-        return false;
-    };
-    let kind_of = |map: &serde_json::Map<String, serde_json::Value>| {
-        ["kind", "componentType"].into_iter().find_map(|key| {
-            map.get(key)
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-    };
-    let nested = |key: &str| {
-        root.get(key)
-            .and_then(serde_json::Value::as_object)
-            .and_then(kind_of)
-    };
-    kind_of(&root)
-        .or_else(|| nested("content"))
-        .or_else(|| nested("payload"))
-        .is_some_and(|kind| {
-            kind.eq_ignore_ascii_case("choice_list") || kind.eq_ignore_ascii_case("form")
-        })
-}
-
-/// Prefers the core block whose `fenceIndex` matches; a decision fence the core did not store or could not read is never rebuilt from raw text, other kinds are parsed from the fence.
-pub fn resolve_inline_a2ui_block<'a>(
-    block_id: &str,
-    raw_json: &str,
-    core_blocks: &'a [CoreInlineBlock],
-    fence_index: usize,
-) -> Option<ResolvedInlineA2UiBlock<'a>> {
-    match core_blocks
-        .iter()
-        .find(|entry| entry.fence_index() == fence_index)
-    {
-        Some(entry) if desk_protocol::is_inline_report_entry(entry.source()) => None,
-        Some(entry) => Some(ResolvedInlineA2UiBlock {
-            block: Cow::Borrowed(entry.block.as_ref()?),
-            choice_surface: entry.choice_surface.as_ref(),
-            provenance: BlockProvenance::HostStored,
-        }),
-        None if is_decision_fence(raw_json) => None,
-        None => parse_inline_a2ui_block(block_id, raw_json).map(|block| ResolvedInlineA2UiBlock {
-            block: Cow::Owned(block),
-            choice_surface: None,
-            provenance: BlockProvenance::ClientParsed,
-        }),
-    }
 }
 
 pub fn resolve_host_inline_a2ui_block<'a>(
@@ -1584,64 +1565,26 @@ pub fn resolve_host_inline_a2ui_block<'a>(
         return None;
     }
     let block = entry.block.as_ref()?;
-    if matches!(block.kind, GenUiKind::Unsupported(_)) {
+    if matches!(block.kind, GenUiKind::Unsupported(_))
+        && block.card.is_none()
+        && !block.is_refused()
+    {
         return None;
     }
     Some(ResolvedInlineA2UiBlock {
-        block: Cow::Borrowed(block),
+        block,
         choice_surface: entry.choice_surface.as_ref(),
-        provenance: BlockProvenance::HostStored,
     })
 }
 
-pub fn parse_inline_a2ui_block(block_id: &str, raw_json: &str) -> Option<GenUiBlock> {
-    let trimmed = raw_json.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let parsed: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-    let content = match &parsed {
-        serde_json::Value::Object(map) => {
-            let has_kind = map
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.trim().is_empty());
-            let has_component_type = map
-                .get("componentType")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.trim().is_empty());
-            let has_a2ui = map.contains_key("a2ui")
-                || map
-                    .get("components")
-                    .is_some_and(serde_json::Value::is_array)
-                || map.get("messages").is_some_and(serde_json::Value::is_array);
-            if !has_kind && !has_component_type && !has_a2ui {
-                return None;
-            }
-            parsed
-        }
-        serde_json::Value::Array(items) if !items.is_empty() => {
-            serde_json::json!({ "a2ui": parsed })
-        }
-        _ => return None,
-    };
-
-    let mut wire = serde_json::Map::new();
-    wire.insert(
-        "blockId".to_string(),
-        serde_json::Value::String(block_id.to_string()),
-    );
-    wire.insert(
-        "botId".to_string(),
-        serde_json::Value::String(String::new()),
-    );
-    wire.insert(
-        "status".to_string(),
-        serde_json::Value::String("open".to_string()),
-    );
-    wire.insert("content".to_string(), content);
-    let block = serde_json::from_value::<GenUiBlock>(serde_json::Value::Object(wire)).ok()?;
-    Some(block.with_agent_input_evidence_normalized())
+#[cfg(any(test, feature = "test-support", feature = "gallery"))]
+pub fn stored_inline_block(block_id: &str, stored_json: &str) -> Option<GenUiBlock> {
+    let block: serde_json::Value = serde_json::from_str(stored_json).ok()?;
+    serde_json::from_value::<InlineGenUiBlock>(
+        serde_json::json!({ "fenceIndex": 0, "block": block }),
+    )
+    .ok()?
+    .to_genui_block(block_id)
 }
 
 /// Convenience wrapper rendering a [`GenUiBlock`] with default accent and no local overrides.
@@ -2253,6 +2196,41 @@ impl Element for GenUiFormFieldElement {
                 }
             }
         });
+    }
+}
+
+pub(crate) struct CardTextField<'a> {
+    pub scope_key: &'a str,
+    pub block_id: &'a str,
+    pub node_id: &'a str,
+    pub field_key: &'a str,
+    pub value: String,
+    pub placeholder: String,
+}
+
+pub(crate) fn render_card_text_field(
+    field: CardTextField<'_>,
+    ctx: &GenUiRenderContext<'_>,
+) -> impl IntoElement {
+    let CardTextField {
+        scope_key,
+        block_id,
+        node_id,
+        field_key,
+        value,
+        placeholder,
+    } = field;
+    GenUiFormFieldElement {
+        id: ElementId::Name(format!("genui-card-field-{scope_key}-{block_id}-{node_id}").into()),
+        scope_key: scope_key.to_string(),
+        block_id: block_id.to_string(),
+        field_id: field_key.to_string(),
+        external_value: value,
+        placeholder,
+        palette: ThemePalette::for_mode(ctx.palette.mode),
+        on_change: None,
+        layout_probe: ctx.layout_probe.clone(),
+        click_probe: ctx.click_probe.clone(),
     }
 }
 
@@ -3397,7 +3375,7 @@ fn render_table_body(
     render_genui_table_observed(block_id, title, subtitle, table, palette, None, None)
 }
 
-fn render_markdown_preview_lines(markdown: &str, palette: &ThemePalette) -> Div {
+pub(crate) fn render_markdown_preview_lines(markdown: &str, palette: &ThemePalette) -> Div {
     let mut box_el = div()
         .w_full()
         .min_w_0()
@@ -4804,7 +4782,7 @@ mod tests {
     use crate::theme::ThemeMode;
 
     #[test]
-    fn policy_gate_forces_fallback_for_all_five_forbidden_kinds() {
+    fn policy_gate_refuses_all_five_forbidden_kinds() {
         for kind in GENUI_FORBIDDEN_KINDS {
             let block: GenUiBlock = serde_json::from_value(json!({
                 "blockId": format!("gen_{kind}"),
@@ -4816,18 +4794,10 @@ mod tests {
             }))
             .unwrap();
 
-            match resolve_genui_view(&block) {
-                GenUiResolvedView::Fallback {
-                    kind: resolved_kind,
-                    reason,
-                    plain_text,
-                } => {
-                    assert_eq!(resolved_kind, kind);
-                    assert_eq!(reason, FALLBACK_HEADING);
-                    assert_eq!(plain_text, "안전 텍스트 대체");
-                }
-                other => panic!("forbidden kind {kind} must resolve to fallback, got {other:?}"),
-            }
+            assert!(
+                matches!(resolve_genui_view(&block), GenUiResolvedView::Refused),
+                "{kind}"
+            );
         }
     }
 
@@ -4876,7 +4846,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             resolve_genui_view(&secret_form),
-            GenUiResolvedView::Fallback { .. }
+            GenUiResolvedView::Refused
         ));
 
         let choice: GenUiBlock = serde_json::from_value(json!({
@@ -5110,7 +5080,7 @@ mod tests {
             .unwrap();
             assert!(matches!(
                 resolve_genui_view_with_step(&spoof, Some(&step_unresolved)),
-                GenUiResolvedView::Fallback { .. }
+                GenUiResolvedView::Refused
             ));
         }
 
@@ -5128,7 +5098,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_a2ui_v1_surfaces_and_degrades_rejected_catalog_components_to_fallback() {
+    fn resolves_a2ui_v1_surfaces_and_refuses_rejected_catalog_components() {
         let a2ui_form: GenUiBlock = serde_json::from_value(json!({
             "blockId": "gen_a2ui_form",
             "status": "open",
@@ -5140,7 +5110,7 @@ mod tests {
                     { "id": "col", "component": "Column", "children": ["t", "shop", "btn"] },
                     { "id": "t", "component": "Text", "text": { "@path": "/title" } },
                     { "id": "shop", "component": "TextField", "label": "가게 이름", "value": { "@path": "/fields/shop" }, "required": true },
-                    { "id": "btn", "component": "Button", "label": "보내기", "action": { "event": { "name": "genui.submit" } } }
+                    { "id": "btn", "component": "Button", "label": "보내기", "action": { "event": { "name": "form.submit" } } }
                 ],
                 "dataModel": { "title": "가게 정보", "fields": { "shop": "써니 베이커리" } }
             }
@@ -5177,12 +5147,10 @@ mod tests {
         }))
         .unwrap();
 
-        match resolve_genui_view(&a2ui_modal) {
-            GenUiResolvedView::Fallback { plain_text, .. } => {
-                assert_eq!(plain_text, "위조 모달 텍스트");
-            }
-            other => panic!("expected A2UI Modal to degrade to Fallback, got {other:?}"),
-        }
+        assert!(matches!(
+            resolve_genui_view(&a2ui_modal),
+            GenUiResolvedView::Refused
+        ));
 
         let palette = ThemePalette::for_mode(ThemeMode::Dark);
         let callbacks = GenUiCallbacks::default();
@@ -5375,12 +5343,10 @@ mod tests {
             }
         }))
         .unwrap();
-        match resolve_genui_view(&map_block) {
-            GenUiResolvedView::Fallback { plain_text, .. } => {
-                assert_eq!(plain_text, "지도 미지원 대체 텍스트");
-            }
-            other => panic!("expected privacy-rejected Map to fall back, got {other:?}"),
-        }
+        assert!(matches!(
+            resolve_genui_view(&map_block),
+            GenUiResolvedView::Refused
+        ));
 
         let form_block: GenUiBlock = serde_json::from_value(json!({
             "blockId": "gen_num_submit",
@@ -6108,7 +6074,7 @@ mod tests {
 
     #[test]
     fn inline_a2ui_form_parses_and_blocks_spoofed_secret_forms() {
-        let form = parse_inline_a2ui_block(
+        let form = stored_inline_block(
             "msg-form:a2ui:0",
             r#"{"kind":"form","title":"대상 입력","submitLabel":"적용 보내기","fields":[{"id":"repo","label":"저장소","placeholder":"owner/repo","required":true},{"id":"count","label":"횟수","type":"integer","value":"3"}]}"#,
         )
@@ -6123,14 +6089,14 @@ mod tests {
             } if fields.len() == 2 && fields[0].id == "repo" && fields[1].value == "3"
         ));
 
-        let secret_form = parse_inline_a2ui_block(
+        let secret_form = stored_inline_block(
             "msg-secret-form:a2ui:0",
             r#"{"kind":"form","title":"설정 입력","fields":[{"id":"api_token","label":"API Token"}]}"#,
         )
         .expect("parses wire then degrades via policy gate");
         assert!(matches!(
             resolve_genui_view(&secret_form),
-            GenUiResolvedView::Fallback { .. }
+            GenUiResolvedView::Refused
         ));
     }
 
@@ -6173,7 +6139,7 @@ mod tests {
 
     #[test]
     fn form_read_only_when_submit_handler_missing_and_stored_draft_overrides_form_values() {
-        let block = parse_inline_a2ui_block(
+        let block = stored_inline_block(
             "msg-ro:a2ui:0",
             r#"{"kind":"form","title":"배포 설정","fields":[{"id":"repo","label":"저장소","value":"orig/repo"}]}"#,
         )
@@ -6266,7 +6232,7 @@ mod tests {
                     "id": "submit_btn",
                     "component": "Button",
                     "child": "submit_txt",
-                    "action": { "name": "submit_notify" }
+                    "action": { "name": "form.submit" }
                 },
                 { "id": "submit_txt", "component": "Text", "text": "전송" }
             ],
@@ -6278,7 +6244,7 @@ mod tests {
                 }
             }
         });
-        let block = parse_inline_a2ui_block("msg-expr:a2ui:0", &raw.to_string())
+        let block = stored_inline_block("msg-expr:a2ui:0", &raw.to_string())
             .expect("a2ui v1 expression form should parse");
         assert!(block.a2ui_title_expr().is_some());
         assert!(block.a2ui_data_model().is_some());
@@ -6502,17 +6468,14 @@ mod tests {
         let form = r#"{"componentType":"Form","fields":[{"id":"x","label":"X"}]}"#;
         let nested = r#"{"content":{"kind":" CHOICE_LIST ","options":[{"id":"a","title":"A"}]}}"#;
         let toggle = r#"{"kind":"toggle_group","toggles":[{"id":"t","label":"T","enabled":true}]}"#;
-        assert!(resolve_inline_a2ui_block("item:a2ui:0", choice, &core, 0).is_some());
-        assert_eq!(
-            resolve_inline_a2ui_block("item:a2ui:0", choice, &core, 0)
-                .expect("core")
-                .provenance,
-            BlockProvenance::HostStored
-        );
-        assert!(resolve_inline_a2ui_block("item:a2ui:1", choice, &core, 1).is_none());
-        assert!(resolve_inline_a2ui_block("item:a2ui:1", form, &core, 1).is_none());
-        assert!(resolve_inline_a2ui_block("item:a2ui:1", nested, &[], 1).is_none());
-        assert!(resolve_inline_a2ui_block("item:a2ui:1", toggle, &core, 1).is_some());
+        assert!(resolve_host_inline_a2ui_block(&core, 0).is_some());
+        assert!(resolve_host_inline_a2ui_block(&core, 1).is_none());
+        for (source, word) in [(choice, "A"), (form, "X"), (nested, "A"), (toggle, "T")] {
+            let A2UiCardView::TextOnly(text) = A2UiCardView::words_from_source(source) else {
+                panic!("{source} must only keep its words");
+            };
+            assert!(text.contains(word) && !text.contains('{'), "{text}");
+        }
     }
 
     #[test]
@@ -6554,7 +6517,7 @@ mod tests {
             ],
             "dataModel": { "target": "prod-kr", "selected": "canary" }
         });
-        let block = parse_inline_a2ui_block("msg-choice-multi:0", &raw.to_string())
+        let block = stored_inline_block("msg-choice-multi:0", &raw.to_string())
             .expect("multi-text express choice should parse");
         assert_eq!(block.kind, GenUiKind::ChoiceList);
         assert_eq!(block.title, "배포 전략 선택");

@@ -77,6 +77,11 @@ enum Dc4Expect {
 
 const DC4_EVIDENCE_REPLY: &str = "근거가 있는 선택지입니다.\n\n```a2ui\n{\"kind\":\"choice_list\",\"title\":\"구현 방식 선택\",\"options\":[{\"id\":\"a\",\"title\":\"안 A\",\"pros\":[{\"text\":\"빠름\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/m.rs\",\"line\":10}]}]},{\"id\":\"b\",\"title\":\"안 B\"}]}\n```\n";
 
+const DC4_COMPOSED_REPLY: &str = "메모를 남겨 주세요.\n\n<a2ui>\n$/memo = \"좋아요\"\nroot = Card(Column([Text(\"메모 남기기\", \"h2\"), TextField(\"메모\", $/memo), Divider(), Button(Text(\"보내기\"), action=Event(\"card.reply\"))]))\n</a2ui>\n";
+
+const DC4_REFUSED_REPLY: &str =
+    "탭으로 정리했어요.\n\n<a2ui>\nroot = Card(Tabs([Text(\"첫 탭\")]))\n</a2ui>\n";
+
 const DC4_HOST_BLOCK_ID: &str = "dc4-host-blk";
 
 const DC4_CASES: &[(&str, &str, Dc4Expect)] = &[
@@ -97,6 +102,8 @@ const DC4_CASES: &[(&str, &str, Dc4Expect)] = &[
     ),
     ("R1_CLOSING", "수고하셨습니다.", Dc4Expect::NoCard),
     ("R1_REAL_CARD", DC4_CARD_REPLY, Dc4Expect::Card),
+    ("R2_COMPOSED_CARD", DC4_COMPOSED_REPLY, Dc4Expect::Card),
+    ("R2_REFUSED_CARD", DC4_REFUSED_REPLY, Dc4Expect::Card),
     (
         "R1_EVIDENCE_CARD",
         DC4_EVIDENCE_REPLY,
@@ -134,7 +141,7 @@ fn write_fake_codex_and_af(bin_dir: &Path, data_dir: &Path, prompt_log: &Path) -
     std::fs::write(
         &codex_bin,
         format!(
-            "#!/bin/sh\nset -eu\nfor arg do last=$arg; done\nprintf '%s\\n---TURN---\\n' \"$last\" >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"gpui-real-thread\"}}'\n{reply_cases}printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"GPUI 실서버 턴 완료\"}}}}'\n",
+            "#!/bin/sh\nset -eu\nlast=$(cat)\nprintf '%s\\n---TURN---\\n' \"$last\" >> \"{}\"\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"gpui-real-thread\"}}'\n{reply_cases}printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"GPUI 실서버 턴 완료\"}}}}'\n",
             prompt_log.display()
         ),
     )
@@ -579,6 +586,50 @@ pub fn run() {
             dc4_convs.push(dc4_bot_conversation(&client, marker, reply, *expect).await);
         }
 
+        let refused = dc4_convs
+            .iter()
+            .find(|conv| conv.marker == "R2_REFUSED_CARD")
+            .expect("refused conversation");
+        assert!(
+            refused.genui_blocks[0].is_refused(),
+            "{:?}",
+            refused.genui_blocks
+        );
+        let composed = dc4_convs
+            .iter()
+            .find(|conv| conv.marker == "R2_COMPOSED_CARD")
+            .expect("composed conversation");
+        let Some(desk_protocol::A2UiCardView::Composed(card)) = &composed.genui_blocks[0].card
+        else {
+            panic!("the stored card must open: {:?}", composed.genui_blocks);
+        };
+        let drafts = std::collections::HashMap::new();
+        let state = card.state(&drafts);
+        let button = card
+            .reachable()
+            .into_iter()
+            .find(|node| node.component == "Button")
+            .expect("button");
+        let reply = state.reply(button).expect("reply");
+        client
+            .submit_bot_genui(
+                &composed.bot_id,
+                &composed.genui_blocks[0].block_id,
+                json!(reply.values),
+            )
+            .await
+            .expect("submit the composed card");
+        let submitted = client
+            .list_bot_genui(&composed.bot_id)
+            .await
+            .expect("list submitted card");
+        assert_eq!(submitted[0].status, "submitted");
+        let sent = submitted[0].submitted_values.as_ref().expect("values");
+        assert_eq!(
+            state.submitted_drafts(sent).values().collect::<Vec<_>>(),
+            ["좋아요"]
+        );
+
         let host_bot = client
             .create_bot(&CreateBotRequest {
                 slug: "gpui-dc4-host-genui".to_string(),
@@ -727,11 +778,7 @@ pub fn run() {
                 .cloned()
                 .map(crate::bot_chat_msg_to_view)
                 .collect();
-            let assistant_id = views
-                .iter()
-                .find(|v| v.role == "assistant")
-                .map(|v| v.message_id.clone())
-                .expect("assistant view");
+            let stored_id = conv.genui_blocks.first().map(|b| b.block_id.clone());
             assert!(views.iter().any(|v| v.role == "user"), "{}", conv.marker);
             let keys = dc4_render_conversation(
                 any_win,
@@ -753,8 +800,6 @@ pub fn run() {
                 "{}: message body not laid out: {key_names:?}",
                 conv.marker
             );
-            let card_prefix = format!("genui-block:{assistant_id}:a2ui:");
-            let notice_prefix = format!("genui-evidence-notice:{assistant_id}:a2ui:");
             let cards: Vec<_> = keys
                 .iter()
                 .filter(|(k, _)| k.starts_with("genui-block:"))
@@ -770,16 +815,20 @@ pub fn run() {
                 }
                 Dc4Expect::Card | Dc4Expect::EvidenceCard => {
                     assert_eq!(cards.len(), 1, "{}: {key_names:?}", conv.marker);
+                    let stored_id = stored_id.expect("the server stores the card");
                     assert!(
-                        cards[0].0.starts_with(&card_prefix) && has_size(&cards[0].1),
+                        cards[0].0 == format!("genui-block:{stored_id}") && has_size(&cards[0].1),
                         "{}: {key_names:?}",
                         conv.marker
                     );
                     if conv.expect == Dc4Expect::EvidenceCard {
                         assert_eq!(notices.len(), 1, "{}: {key_names:?}", conv.marker);
                         assert!(
-                            notices[0].0.starts_with(&notice_prefix)
-                                && notices[0].0.ends_with(client_notice)
+                            notices[0].0
+                                == crate::evidence_decision_card::evidence_notice_probe_key(
+                                    &stored_id,
+                                    crate::evidence_decision_card::BlockProvenance::HostStored,
+                                )
                                 && has_size(&notices[0].1),
                             "{}: {key_names:?}",
                             conv.marker

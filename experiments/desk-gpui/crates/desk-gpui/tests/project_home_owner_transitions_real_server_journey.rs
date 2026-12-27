@@ -2050,25 +2050,25 @@ pub fn run() {
                     app.bots_pane.update(cx, |pane, _| {
                         assert_eq!(pane.selected_bot_id(), Some(bot_a_id.as_str()));
                         assert!(
-                            pane.submit_bot_inline_a2ui_for_test(inline_block, "새 선택"),
+                            pane.begin_card_submit_for_test(inline_block),
                             "same bot inline choice was not accepted before replies"
                         );
                     });
                 }).expect("submit same bot inline choice");
                 ui_tx_flow.try_send(BackendMsg::Scoped {
                     connection: gen_before_s1_return,
-                    msg: Box::new(BackendMsg::BotPromptResult(Err("이전 연결 실패".to_owned()))),
+                    msg: Box::new(BackendMsg::BotsActionResult(Err("이전 연결 실패".to_owned()))),
                 }).expect("enqueue stale inline failure");
                 drain_ui_queue(cx, &app_entity, &ui_tx_flow, "stale inline failure processed").await;
                 app_entity.update(cx, |app, cx| {
                     app.bots_pane.update(cx, |pane, _| {
                         assert_eq!(
-                            pane.inline_a2ui_submitted_label(inline_block),
-                            Some("새 선택"),
+                            pane.pending_card_submit(),
+                            Some(inline_block),
                             "old connection failure rolled back the same bot inline choice"
                         );
                         assert!(
-                            !pane.submit_bot_inline_a2ui_for_test("block-1242-blocked", "대기 중"),
+                            !pane.begin_card_submit_for_test("block-1242-blocked"),
                             "old connection failure settled the pending same bot inline choice"
                         );
                         assert_eq!(
@@ -2080,21 +2080,16 @@ pub fn run() {
                 }).expect("stale inline failure must not settle the current choice");
                 ui_tx_flow.try_send(BackendMsg::Scoped {
                     connection: current_connection,
-                    msg: Box::new(BackendMsg::BotPromptResult(Ok(()))),
+                    msg: Box::new(BackendMsg::BotsActionResult(Ok(()))),
                 }).expect("enqueue current inline reply");
                 drain_ui_queue(cx, &app_entity, &ui_tx_flow, "current inline reply processed").await;
                 app_entity.update(cx, |app, cx| {
                     app.bots_pane.update(cx, |pane, cx| {
-                        assert_eq!(
-                            pane.inline_a2ui_submitted_label(inline_block),
-                            Some("새 선택"),
-                            "current reply did not keep the confirmed same bot choice"
-                        );
                         assert!(
-                            pane.submit_bot_inline_a2ui_for_test("block-1242-next", "다음"),
+                            pane.begin_card_submit_for_test("block-1242-next"),
                             "current reply did not settle the pending same bot choice"
                         );
-                        pane.settle_bot_inline_a2ui(true, cx);
+                        pane.settle_card_submit(cx);
                         assert_eq!(pane.error_message(), None);
                     });
                 }).expect("current inline reply settles the same bot choice");

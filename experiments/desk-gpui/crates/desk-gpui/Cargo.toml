@@ -180,6 +180,11 @@ path = "tests/entrypoints/run_channels_ops_real_server_journey.rs"
 harness = false
 
 [[test]]
+name = "genui_a2ui_cards_real_server"
+path = "tests/entrypoints/run_genui_a2ui_cards_real_server.rs"
+harness = false
+
+[[test]]
 name = "genui_thread_g57_real_server"
 path = "tests/entrypoints/run_genui_thread_g57_real_server.rs"
 harness = false

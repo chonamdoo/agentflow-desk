@@ -5,7 +5,7 @@ use desk_protocol::decision_evidence::{
     MAX_EVIDENCE_PATH_CHARS, MAX_EVIDENCE_URL_CHARS, MAX_RECOMMENDATION_REASON_CHARS,
     MAX_UNVERIFIED_ITEMS, TRIANGULATION_BUTTON_LABEL,
 };
-use desk_protocol::{GenUiBlock, RoomOwnerCard};
+use desk_protocol::{A2UiCardView, GenUiBlock, RoomOwnerCard};
 use gpui::{
     AnyElement, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
     div, px,
@@ -22,13 +22,17 @@ use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
 };
 use crate::genui_view::{
-    GenUiCallbacks, GenUiRenderContext, RoomActionProposalRenderCtx, parse_inline_a2ui_block,
-    render_genui_block, render_room_action_proposal_card,
-    render_room_action_proposal_card_with_triangulate,
+    GenUiCallbacks, GenUiRenderContext, RoomActionProposalRenderCtx, render_genui_block,
+    render_room_action_proposal_card, render_room_action_proposal_card_with_triangulate,
+    stored_inline_block,
 };
 use crate::theme::{ThemePalette, space};
 
-const SOURCES: &[&str] = &["genui_view.rs", "evidence_decision_card.rs"];
+const SOURCES: &[&str] = &[
+    "genui_view.rs",
+    "a2ui_card_view.rs",
+    "evidence_decision_card.rs",
+];
 const TYPICAL_OPTS: &str = r#"[{"optionId":"opt-1","actionKind":"start_coding_new_branch","label":"구현 시작","description":"전용 결정 카드 모듈을 추가합니다.","impact":[{"text":"GPUI 결정 카드 렌더링이 신규 모듈 한 곳에 모입니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1,"lineEnd":120,"note":"신규 모듈"}]}],"pros":[{"text":"린트와 토큰 검사가 0 위반을 유지합니다.","evidence":[{"kind":"command_output","command":"sh tools/lint-diff.sh --staged","output":"0 violations\nchecked files: 4"}]},{"text":"근거 저장 크기 상한 안에서 처리됩니다.","evidence":[{"kind":"measured_value","metric":"MAX_EVIDENCE_JSON_BYTES","value":"16 KiB"}]}],"cons":[{"text":"스펙 문서를 함께 대조하며 검수해야 합니다.","evidence":[{"kind":"link","url":"https://example.com/specs/dc","title":"결정 카드 규격"}]}]},{"optionId":"opt-2","actionKind":"save_research_artifact","label":"문서 저장","impact":[{"text":"조사 문서만 저장소에 기록합니다.","evidence":[{"kind":"file_line","path":"design/SPEC/notes/evidence-decision-cards.md","line":617,"lineEnd":700}]}],"pros":[{"text":"리뷰 면적이 가장 작습니다.","evidence":[{"kind":"measured_value","metric":"changed_rust_files","value":"0"}]}],"cons":[{"text":"화면에서 근거 카드를 바로 볼 수 없습니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/genui_view.rs","line":2452}]}]}]"#;
 const TYPICAL_EV: &str = r#"{"recommendation":{"optionId":"opt-1","reason":"신규 클린 모듈 분리로 기준선과 호환성을 지키며 기능을 열 수 있습니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1}]},"unverified":[{"text":"모바일 앱 화면 반영 일정은 미정입니다.","optionId":"opt-1","field":"impact","origin":"agent"},{"text":"후속 링크 클릭 동작은 다음 단계에서 연결합니다.","optionId":"opt-2","field":"cons","origin":"host","code":"no_evidence"}]}"#;
 const BLOCKED_OPTS: &str = r#"[{"optionId":"opt-1","actionKind":"start_coding_new_branch","label":"구현"},{"optionId":"opt-2","actionKind":"save_research_artifact","label":"저장"}]"#;
@@ -42,6 +46,28 @@ const TRI_SPLIT_EV: &str = r#"{"recommendation":{"optionId":"opt-1","reason":"�
 const TRI_ABSTAIN_EV: &str = r#"{"recommendation":{"optionId":"opt-1","reason":"근거 파일이 확보되어 구현을 시작할 수 있습니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1}]},"triangulation":{"mode":"auto","independence":"same_provider","outcome":"abstain","votes":[{"source":"proposer","optionId":"opt-1","reason":"1차 제안 근거가 갖춰졌습니다.","evidenceRefs":["file:experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs:1"]}],"evidenceCheck":{"verified":["file:experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs:1"],"failed":[]}}}"#;
 const TRI_OFF_EV: &str = r#"{"recommendation":{"optionId":"opt-1","reason":"삼각검증이 꺼진 상태에서도 추천 블록은 정상 표시됩니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1}]},"triangulation":{"mode":"off","independence":"cross_provider","outcome":"split","votes":[{"source":"proposer","optionId":"opt-1","reason":"숨겨져야 하는 투표"},{"source":"provider:codex","optionId":"opt-2","reason":"숨겨져야 하는 투표"}]}}"#;
 const CHOICE_TRI_SPLIT: &str = r#"{"blockId":"blk-ct-split","kind":"choice_list","title":"모듈 배치 의견이 갈린 선택 블록","content":{"options":[{"id":"mod-clean","title":"전용 클린 모듈 분리","subtitle":"evidence_decision_card.rs 신규 작성","selected":true,"impact":[{"text":"신규 모듈과 최소 호출부만 수정합니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/crates/desk-gpui/src/evidence_decision_card.rs","line":1}]}]},{"id":"inline","title":"기존 파일 내부 작성","subtitle":"단일 파일 유지"}],"recommendation":{"optionId":"mod-clean","reason":"신규 파일이 토큰 0 위반을 보장합니다.","evidence":[{"kind":"file_line","path":"experiments/desk-gpui/design-token-baseline.json","line":26}]},"triangulation":{"mode":"auto","independence":"cross_provider","outcome":"split","votes":[{"source":"proposer","optionId":"mod-clean","reason":"토큰 기준선 증가를 막을 수 있습니다.","evidenceRefs":["file:experiments/desk-gpui/design-token-baseline.json:26"]},{"source":"provider:claude","optionId":"inline","reason":"파일 수를 늘리지 않고 호출부와 함께 볼 수 있습니다.","evidenceRefs":["file:experiments/desk-gpui/crates/desk-gpui/src/genui_view.rs:1240"]}],"evidenceCheck":{"verified":["file:experiments/desk-gpui/design-token-baseline.json:26"],"failed":[]}}}}"#;
+const A2UI_CARD: &str = r#"<a2ui>
+$/note = ""
+$/ok = true
+$/rate = 80
+$/target = "web"
+$/at = "2026-12-30"
+header = Row([Icon("star", "sm"), Text("17종 전체 조합", "h2")])
+media = Column([Image("https://example.com/cover.png", "표지"), Video("https://example.com/v.mp4", "영상"), AudioPlayer("https://example.com/a.mp3", "음성")])
+inputs = Column([TextField("메모", $/note), CheckBox("포함", $/ok), Slider($/rate, 0, 100, 10, "비중"), ChoicePicker([{ id: "web", label: "웹" }, { id: "app", label: "앱" }], $/target), DateTimeInput($/at, true, false, "일자")])
+root = Card(Column([header, Divider("horizontal"), List([ProgressBar(0.8, "진행률", 1)]), media, inputs, Button(Text("제출하기"), action=Event("form.submit", { note: $/note, ok: $/ok, rate: $/rate, target: $/target, at: $/at }))]))
+</a2ui>"#;
+const A2UI_LONG: &str = r#"<a2ui>
+$/a = "x"
+root = Card(Column([ChoicePicker([{ id: "x", label: "좁은 창에서도 글자가 찌그러지거나 옆으로 넘치지 않고 다음 줄로 이어지는지 보는 긴 문장이에요. 이 문장은 일부러 한 줄보다 길게 적었어요. 그래서 창이 넓어도 줄이 바뀌어요." }, { id: "y", label: "둘째" }], $/a), Row([Icon("search"), Text("짧은 글"), Text("좁은 창에서도 글자가 찌그러지거나 옆으로 넘치지 않고 다음 줄로 이어지는지 보는 긴 문장이에요. 이 문장은 일부러 한 줄보다 길게 적었어요. 그래서 창이 넓어도 줄이 바뀌어요.")]), Row([Column([Text("왼쪽 좁은 창에서도 글자가 찌그러지거나 옆으로 넘치지 않고 다음 줄로 이어지는지 보는 긴 문장이에요. 이 문장은 일부러 한 줄보다 길게 적었어요. 그래서 창이 넓어도 줄이 바뀌어요.")]), Column([Text("오른쪽")])]), Row([Button(Text("짧은 버튼"), action=Event("card.reply", { a: $/a })), Button(Text("좁은 창에서도 글자가 찌그러지거나 옆으로 넘치지 않고 다음 줄로 이어지는지 보는 긴 문장이에요. 이 문장은 일부러 한 줄보다 길게 적었어요. 그래서 창이 넓어도 줄이 바뀌어요."), action=Event("form.submit", { a: $/a }))])]))
+</a2ui>"#;
+const A2UI_REFUSED: &str = r#"<a2ui>
+root = Card(Tabs(Text("a")))
+</a2ui>"#;
+const A2UI_EXTENDED: &str = r###"{"blockId":"blk-ext","botId":"b","status":"open","content":{"a2ui":[{"version":"1.0","createSurface":{"surfaceId":"ext","catalogId":"agentflow.a2ui.v1","root":"root","components":[{"id":"root","component":"Column","children":["c","m","b"]},{"id":"c","component":"Code","code":"fn main() {\n    run();\n}","language":"rust"},{"id":"m","component":"Markdown","text":"## 순서\n- 먼저 빌드"},{"id":"b","component":"Breakdown","totalLabel":"모두","unit":"시간","items":[{"label":"설계","amount":2},{"label":"검토","amount":1}]}]}}]}}"###;
+const A2UI_UNKNOWN: &str = r#"<a2ui>
+root = Card(Column([Text("요약"), FancyChart("응답 시간 42ms", action=Event("chart.open"))]))
+</a2ui>"#;
 const KO_PAT: &str = "좁은 화면과 넓은 화면 모두에서 긴 한국어 문장이 찌그러지거나 가로로 넘치지 않고 줄바꿈되는지 점검하는 문장입니다. ";
 
 macro_rules! entries {
@@ -74,9 +100,14 @@ pub const CHOICE_ENTRIES: &[GalleryEntry] = entries!(DecisionCardChoice;
     "typical", Typical, |fx| genui_host_v(fx, "g-c-typ", serde_json::from_str(CHOICE_TYPICAL).expect("ct")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, SECTION_CONS_KO, UNVERIFIED_HEADING_KO]);
     "form-evidence", Dense, |fx| genui_host_v(fx, "g-f-ev", serde_json::from_str(FORM_EVIDENCE).expect("fe")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, UNVERIFIED_HEADING_KO]);
     "long-text", LongText, choice_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, "파일", "명령", "링크", UNVERIFIED_HEADING_KO]);
-    "blocked", Blocked, |fx| genui_v(fx, "g-c-blk", parse_inline_a2ui_block("blk-cb", CHOICE_BLOCKED).expect("cb")), || vec![EVIDENCE_PROVENANCE_NOTICE_KO.into(), UNVERIFIED_HEADING_KO.into(), format!("{EVIDENCE_REJECTED_TEXT} (근거 구조 오류로 전체 제외)")];
+    "blocked", Blocked, |fx| genui_v(fx, "g-c-blk", stored_inline_block("blk-cb", CHOICE_BLOCKED).expect("cb").with_agent_input_evidence_normalized()), || vec![EVIDENCE_PROVENANCE_NOTICE_KO.into(), UNVERIFIED_HEADING_KO.into(), format!("{EVIDENCE_REJECTED_TEXT} (근거 구조 오류로 전체 제외)")];
     "conversation-quote", Dense, conversation_quote_choice, || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, SECTION_IMPACT_KO, "대화", UNVERIFIED_HEADING_KO, "대화에 없는 주장 (대화에 없음)"]);
     "tri-split-choice", Typical, |fx| genui_host_v(fx, "g-c-tri-sp", serde_json::from_str(CHOICE_TRI_SPLIT).expect("cts")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, "갈림", "다른 프로바이더 교차 확인", TRIANGULATION_SPLIT_BADGE_KO, TRIANGULATION_SOURCE_PROPOSER_KO, "claude 확인", TRIANGULATION_DIFF_CHIP_KO]);
+    "a2ui-card", Dense, |fx| a2ui_v(fx, "g-c-a2ui", A2UI_CARD), || sv(&["17종 전체 조합", "그림 1개, 영상 1개, 음성 1개와 설명 보기", "메모", "비중", "1/2"]);
+    "a2ui-long", LongText, |fx| a2ui_v(fx, "g-c-a2ui-long", A2UI_LONG), || sv(&["짧은 글", "오른쪽", "짧은 버튼"]);
+    "a2ui-extended", Dense, |fx| genui_host_v(fx, "g-c-a2ui-ext", serde_json::from_str(A2UI_EXTENDED).expect("ext")), || sv(&["rust", "순서", "설계", "2 시간", "모두"]);
+    "a2ui-refused", Blocked, |fx| a2ui_v(fx, "g-c-a2ui-no", A2UI_REFUSED), || sv(&[desk_protocol::A2UI_REFUSAL_LINE]);
+    "a2ui-text-only", Blocked, |fx| a2ui_v(fx, "g-c-a2ui-txt", A2UI_UNKNOWN), || sv(&["응답 시간 42ms"]);
     "tri-manual-btn", Busy, |fx| genui_tri_v(fx, "g-c-tri-btn", serde_json::from_str(CHOICE_TYPICAL).expect("ctb")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, TRIANGULATION_BUTTON_LABEL]);
 );
 
@@ -139,6 +170,24 @@ fn genui_host_v(fx: &mut FixtureCx, id: &'static str, block: GenUiBlock) -> Gall
         let cb = GenUiCallbacks::default();
         let mut ctx = GenUiRenderContext::new("설계 봇", palette, &cb);
         ctx.provenance = BlockProvenance::HostStored;
+        wrap(id, render_genui_block(&block, &ctx))
+    })
+}
+
+fn a2ui_v(fx: &mut FixtureCx, id: &'static str, source: &str) -> GalleryView {
+    let palette = ThemePalette::for_mode(fx.theme);
+    let block = GenUiBlock {
+        block_id: id.to_string(),
+        status: "open".to_string(),
+        card: Some(A2UiCardView::from_source(source)),
+        ..GenUiBlock::default()
+    };
+    Box::new(move || {
+        let cb = GenUiCallbacks {
+            on_select_choice: Some(Arc::new(|_, _| {})),
+            ..GenUiCallbacks::default()
+        };
+        let ctx = GenUiRenderContext::new("Nara", palette, &cb);
         wrap(id, render_genui_block(&block, &ctx))
     })
 }
