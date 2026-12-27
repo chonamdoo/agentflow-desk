@@ -932,27 +932,22 @@ struct LiveGpuiWindow {
 }
 
 impl LiveGpuiWindow {
-    fn open(
+    fn open_with_args(
         cx: &mut App,
         runtime: &Arc<tokio::runtime::Runtime>,
-        client: DeskClient,
-        client_home: &Path,
+        client: Option<DeskClient>,
+        args: Args,
         width: f32,
         height: f32,
     ) -> Result<Self, String> {
         let (ui_tx, ui_rx) = async_channel::unbounded();
-        let args = Args::parse_from([
-            std::ffi::OsStr::new("desk-gpui"),
-            std::ffi::OsStr::new("--home"),
-            client_home.as_os_str(),
-            std::ffi::OsStr::new("--port"),
-            std::ffi::OsStr::new("0"),
-        ]);
         let backend = Arc::new(
             BackendController::new(Arc::clone(runtime), ui_tx)
                 .with_room_outbox_dir(crate::room_outbox::explicit_dir(args.home.as_deref())),
         );
-        backend.connect_client(client);
+        if let Some(client) = client {
+            backend.connect_client(client);
+        }
         let bench = Arc::new(Mutex::new(BenchTracker::start_from(
             Instant::now(),
             None,
@@ -1004,6 +999,24 @@ impl LiveGpuiWindow {
             app,
             backend,
         })
+    }
+
+    fn open(
+        cx: &mut App,
+        runtime: &Arc<tokio::runtime::Runtime>,
+        client: DeskClient,
+        client_home: &Path,
+        width: f32,
+        height: f32,
+    ) -> Result<Self, String> {
+        let args = Args::parse_from([
+            std::ffi::OsStr::new("desk-gpui"),
+            std::ffi::OsStr::new("--home"),
+            client_home.as_os_str(),
+            std::ffi::OsStr::new("--port"),
+            std::ffi::OsStr::new("0"),
+        ]);
+        Self::open_with_args(cx, runtime, Some(client), args, width, height)
     }
 
     fn draw_and_capture_accessibility(
@@ -2466,6 +2479,7 @@ impl RealJourneyHarness {
 
 async fn run_cloud_host_registry_journey(
     cx: &mut AsyncApp,
+    runtime: &Arc<tokio::runtime::Runtime>,
     primary_win: &LiveGpuiWindow,
     client_home: &Path,
 ) -> Result<(), String> {
@@ -2502,7 +2516,8 @@ async fn run_cloud_host_registry_journey(
     fs::write(&reg_path, valid_json).map_err(|e| format!("write valid cloud-hosts.json: {e}"))?;
 
     let app = primary_win.app.clone();
-    let result = primary_win
+    let corrupt = "{ broken";
+    let primary_result = primary_win
         .handle
         .update(cx, |_, _, cx| {
             app.update(cx, |this, cx| {
@@ -2612,110 +2627,6 @@ async fn run_cloud_host_registry_journey(
                             .to_owned(),
                     );
                 }
-
-                let original_args = this.args.clone();
-                let original_pending = this.pending_startup_target_resolution;
-                let original_server_error = this.server_error.clone();
-                let original_notice = this.action_notice.clone();
-                let original_progress = this.remote_attach_progress.clone();
-                let original_registry = this.cloud_hosts_registry.clone();
-
-                let step_result: Result<(), String> = (|| {
-                    this.args = Args::parse_from(["desk-gpui"]);
-                    this.pending_startup_target_resolution = true;
-                    this.server_error = None;
-                    this.retry_from_server_error(cx);
-                    if !this.pending_startup_target_resolution {
-                        return Err(
-                            "retry_from_server_error cleared pending flag while registry corrupt"
-                                .to_owned(),
-                        );
-                    }
-                    match &this.server_error {
-                        Some(msg)
-                            if msg.contains("호스트 목록을 읽지 못했습니다")
-                                && msg.contains("cloud-hosts.json") => {}
-                        other => {
-                            return Err(format!(
-                                "expected retry_from_server_error to keep registry error, got {other:?}"
-                            ));
-                        }
-                    }
-
-                    let repaired_remote = r#"{
-                        "activeTarget": "home-linux",
-                        "hosts": [{
-                            "id": "home-linux",
-                            "label": "집 리눅스",
-                            "destination": "ops@100.64.10.2",
-                            "provider": "linux-host"
-                        }]
-                    }"#;
-                    fs::write(&reg_path, repaired_remote)
-                        .map_err(|e| format!("write repaired remote registry: {e}"))?;
-                    this.reload_cloud_hosts_registry();
-                    if !this.pending_startup_target_resolution {
-                        return Err(
-                            "reload_cloud_hosts_registry must not clear pending_startup_target_resolution"
-                                .to_owned(),
-                        );
-                    }
-                    this.retry_from_server_error(cx);
-                    if this.pending_startup_target_resolution {
-                        return Err(
-                            "retry_from_server_error should clear pending flag after applying remote target"
-                                .to_owned(),
-                        );
-                    }
-                    if this.args.remote_ssh.as_deref() != Some("ops@100.64.10.2") {
-                        return Err(format!(
-                            "expected remote target ops@100.64.10.2, got {:?}",
-                            this.args.remote_ssh
-                        ));
-                    }
-                    if this.server_error.is_some() {
-                        return Err(format!(
-                            "expected server_error cleared after applying remote target, got {:?}",
-                            this.server_error
-                        ));
-                    }
-
-                    this.remote_attach_attempt_gen
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    this.remote_attach_progress = None;
-                    fs::write(&reg_path, corrupt)
-                        .map_err(|e| format!("rewrite corrupt json for explicit home check: {e}"))?;
-                    this.args = original_args.clone();
-                    this.pending_startup_target_resolution = false;
-                    this.cloud_hosts_load_error = Some("corrupt".to_owned());
-                    this.server_error = Some("previous error".to_owned());
-                    this.retry_from_server_error(cx);
-                    if this.server_error.is_some() {
-                        return Err(format!(
-                            "explicit --home retry should not be blocked by corrupt registry, got {:?}",
-                            this.server_error
-                        ));
-                    }
-                    if this.cloud_hosts_load_error.is_none() {
-                        return Err(
-                            "explicit --home retry should preserve cloud_hosts_load_error".to_owned(),
-                        );
-                    }
-                    Ok(())
-                })();
-
-                this.remote_attach_attempt_gen
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                this.args = original_args;
-                this.pending_startup_target_resolution = original_pending;
-                this.server_error = original_server_error;
-                this.action_notice = original_notice;
-                this.remote_attach_progress = original_progress;
-                this.cloud_hosts_registry = original_registry;
-
-                if let Err(err) = step_result {
-                    return Err(err);
-                }
                 Ok(())
             })
         })
@@ -2734,7 +2645,143 @@ async fn run_cloud_host_registry_journey(
             this.reload_cloud_hosts_registry();
         })
     });
-    result
+    primary_result?;
+
+    let isolated_home = client_home.join("registry-retry-isolated");
+    fs::create_dir_all(&isolated_home).map_err(|e| format!("mkdir isolated_home: {e}"))?;
+    let isolated_reg_path = isolated_home.join("cloud-hosts.json");
+    fs::write(&isolated_reg_path, corrupt)
+        .map_err(|e| format!("write isolated corrupt json: {e}"))?;
+
+    let isolated_args = Args::parse_from([
+        std::ffi::OsStr::new("desk-gpui"),
+        std::ffi::OsStr::new("--home"),
+        isolated_home.as_os_str(),
+        std::ffi::OsStr::new("--port"),
+        std::ffi::OsStr::new("0"),
+        std::ffi::OsStr::new("--no-autostart"),
+        std::ffi::OsStr::new("--ssh-bin"),
+        std::ffi::OsStr::new("/usr/bin/false"),
+    ]);
+    let rt_isolated = Arc::clone(runtime);
+    let isolated_win = cx
+        .update(|cx| {
+            LiveGpuiWindow::open_with_args(
+                cx,
+                &rt_isolated,
+                None,
+                isolated_args.clone(),
+                960.0,
+                640.0,
+            )
+        })
+        .map_err(|e| format!("open isolated registry retry window: {e}"))??;
+    let isolated_app = isolated_win.app.clone();
+    let retry_result = isolated_win
+        .handle
+        .update(cx, |_, _, cx| {
+            isolated_app.update(cx, |this, cx| {
+                this.args = Args::parse_from([
+                    "desk-gpui",
+                    "--no-autostart",
+                    "--ssh-bin",
+                    "/usr/bin/false",
+                ]);
+                this.pending_startup_target_resolution = true;
+                this.server_error = None;
+                this.retry_from_server_error(cx);
+                if !this.pending_startup_target_resolution {
+                    return Err(
+                        "retry_from_server_error cleared pending flag while registry corrupt"
+                            .to_owned(),
+                    );
+                }
+                match &this.server_error {
+                    Some(msg)
+                        if msg.contains("호스트 목록을 읽지 못했습니다")
+                            && msg.contains("cloud-hosts.json") => {}
+                    other => {
+                        return Err(format!(
+                            "expected retry_from_server_error to keep registry error, got {other:?}"
+                        ));
+                    }
+                }
+
+                let repaired_remote = r#"{
+                    "activeTarget": "home-linux",
+                    "hosts": [{
+                        "id": "home-linux",
+                        "label": "집 리눅스",
+                        "destination": "ops@100.64.10.2",
+                        "provider": "linux-host"
+                    }]
+                }"#;
+                fs::write(&isolated_reg_path, repaired_remote)
+                    .map_err(|e| format!("write repaired remote registry: {e}"))?;
+                this.reload_cloud_hosts_registry();
+                if !this.pending_startup_target_resolution {
+                    return Err(
+                        "reload_cloud_hosts_registry must not clear pending_startup_target_resolution"
+                            .to_owned(),
+                    );
+                }
+                this.retry_from_server_error(cx);
+                if this.pending_startup_target_resolution {
+                    return Err(
+                        "retry_from_server_error should clear pending flag after applying remote target"
+                            .to_owned(),
+                    );
+                }
+                if this.args.remote_ssh.as_deref() != Some("ops@100.64.10.2") {
+                    return Err(format!(
+                        "expected remote target ops@100.64.10.2, got {:?}",
+                        this.args.remote_ssh
+                    ));
+                }
+                if this.args.ssh_bin != PathBuf::from("/usr/bin/false") {
+                    return Err(format!(
+                        "expected fake ssh_bin /usr/bin/false, got {:?}",
+                        this.args.ssh_bin
+                    ));
+                }
+                if this.server_error.is_some() {
+                    return Err(format!(
+                        "expected server_error cleared after applying remote target, got {:?}",
+                        this.server_error
+                    ));
+                }
+
+                this.remote_attach_attempt_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                this.remote_attach_progress = None;
+                fs::write(&isolated_reg_path, corrupt)
+                    .map_err(|e| format!("rewrite corrupt json for explicit home check: {e}"))?;
+                this.args = isolated_args;
+                this.pending_startup_target_resolution = false;
+                this.cloud_hosts_load_error = Some("corrupt".to_owned());
+                this.server_error = Some("previous error".to_owned());
+                this.retry_from_server_error(cx);
+                if this.server_error.is_some() {
+                    return Err(format!(
+                        "explicit --home retry should not be blocked by corrupt registry, got {:?}",
+                        this.server_error
+                    ));
+                }
+                if this.cloud_hosts_load_error.is_none() {
+                    return Err(
+                        "explicit --home retry should preserve cloud_hosts_load_error".to_owned(),
+                    );
+                }
+                this.remote_attach_attempt_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(())
+            })
+        })
+        .map_err(|e| format!("isolated registry retry journey update: {e}"))?;
+
+    isolated_win.shutdown(cx);
+    let _ = fs::remove_dir_all(&isolated_home);
+    retry_result
 }
 
 async fn run_all_journeys(
@@ -2785,7 +2832,7 @@ async fn run_all_journeys(
         .update(|cx| LiveGpuiWindow::open(cx, &rt_init, owner_client, &client_home, 1440.0, 900.0))
         .map_err(|e| format!("open primary window: {e}"))??;
     hydrate_window_bots(cx, &primary_win, initial_bots, None).await?;
-    run_cloud_host_registry_journey(cx, &primary_win, &client_home).await?;
+    run_cloud_host_registry_journey(cx, &runtime, &primary_win, &client_home).await?;
 
     let mut harness = RealJourneyHarness {
         server,

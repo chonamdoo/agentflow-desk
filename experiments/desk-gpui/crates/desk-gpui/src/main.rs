@@ -2900,6 +2900,14 @@ enum RemoteAttachAttemptEvent {
     Failed(RemoteAttachFailure),
 }
 
+struct StartupWindowState {
+    initial_server_error: Option<String>,
+    initial_connection_mode: ConnectionMode,
+    initial_host_mode: Option<HostMode>,
+    initial_remote_attach_progress: Option<RemoteAttachProgress>,
+    startup_target_resolution_pending: Option<bool>,
+}
+
 impl DeskApp {
     pub fn has_project(&self, id: &str) -> bool {
         self.projects.iter().any(|p| p.id == id)
@@ -3737,6 +3745,39 @@ impl DeskApp {
         initial_host_mode: Option<HostMode>,
         initial_remote_attach_progress: Option<RemoteAttachProgress>,
     ) -> Self {
+        Self::new_with_startup_state(
+            window,
+            cx,
+            args,
+            backend,
+            bench,
+            ui_rx,
+            StartupWindowState {
+                initial_server_error,
+                initial_connection_mode,
+                initial_host_mode,
+                initial_remote_attach_progress,
+                startup_target_resolution_pending: None,
+            },
+        )
+    }
+
+    fn new_with_startup_state(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        args: &Args,
+        backend: Arc<BackendController>,
+        bench: Arc<Mutex<BenchTracker>>,
+        ui_rx: async_channel::Receiver<BackendMsg>,
+        startup: StartupWindowState,
+    ) -> Self {
+        let StartupWindowState {
+            initial_server_error,
+            initial_connection_mode,
+            initial_host_mode,
+            initial_remote_attach_progress,
+            startup_target_resolution_pending,
+        } = startup;
         backend.adopt_initial_connection_mode(&initial_connection_mode);
         let client_slot = backend.shared_client_slot();
         let initial_is_standalone = matches!(
@@ -5903,8 +5944,8 @@ impl DeskApp {
                     )),
                 ),
             };
-        let pending_startup_target_resolution =
-            uses_saved_startup_target(args) && cloud_hosts_load_error.is_some();
+        let pending_startup_target_resolution = startup_target_resolution_pending
+            .unwrap_or_else(|| uses_saved_startup_target(args) && cloud_hosts_load_error.is_some());
         let mut app = Self {
             args: args.clone(),
             task_pane,
@@ -27126,6 +27167,7 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
     let mut startup_registry_error: Option<String> = None;
+    let mut startup_target_resolution_pending = false;
     if uses_saved_startup_target(&args)
         && let Some(reg_path) = resolve_registry_path(args.home.as_deref())
     {
@@ -27137,6 +27179,7 @@ pub fn run() -> Result<()> {
             }
             RegistryLoadOutcome::NotFound => {}
             RegistryLoadOutcome::Failed { path, reason } => {
+                startup_target_resolution_pending = true;
                 startup_registry_error = Some(format!(
                     "호스트 목록을 읽지 못했습니다 ({}): {reason}",
                     path.display()
@@ -27330,17 +27373,22 @@ pub fn run() -> Result<()> {
                         bench_for_frame.lock().expect("bench").mark_window_open();
                     });
                     cx.new(|cx| {
-                        DeskApp::new(
+                        DeskApp::new_with_startup_state(
                             window,
                             cx,
                             &args_clone,
                             backend_win,
                             bench_win,
                             ui_rx,
-                            initial_server_error,
-                            initial_connection_mode,
-                            initial_host_mode,
-                            initial_remote_attach_progress,
+                            StartupWindowState {
+                                initial_server_error,
+                                initial_connection_mode,
+                                initial_host_mode,
+                                initial_remote_attach_progress,
+                                startup_target_resolution_pending: Some(
+                                    startup_target_resolution_pending,
+                                ),
+                            },
                         )
                     })
                 },
