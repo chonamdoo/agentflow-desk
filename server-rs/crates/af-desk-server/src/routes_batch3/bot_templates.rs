@@ -590,6 +590,18 @@ fn parse_json_recipe(raw: &str, fallback: &str, dropped: &mut Vec<String>) -> Op
                 forced_pause = true;
             }
             let mut normalized = robj.clone();
+            let precheck_keys: Vec<String> = normalized
+                .keys()
+                .filter(|k| k.starts_with("precheck"))
+                .cloned()
+                .collect();
+            for key in precheck_keys {
+                normalized.remove(&key);
+                let marker = format!("routines[].{key}");
+                if !dropped.contains(&marker) {
+                    dropped.push(marker);
+                }
+            }
             normalized.insert("paused".to_string(), json!(true));
             routines.push(Value::Object(normalized));
         }

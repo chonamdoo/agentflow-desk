@@ -23,11 +23,11 @@ use image::{Frame, ImageFormat, ImageReader, Limits};
 use tokio::runtime::Runtime;
 
 use super::state::{
-    BindingChainLink, BindingLinkStatus, OverallQaVerdict, QaBindingSummary, QaSessionCapability,
-    REAL_DEVICE_MANUAL_NOTICE, REAL_DEVICE_MANUAL_ROWS, artifacts_for_attempt, attempt_reason_code,
-    blocked_reason_info, build_binding_chain_links, can_approve_qa_request, can_discard_qa,
-    cancel_status_label, compute_qa_overall_verdict, effective_qa_node_online, job_state_label,
-    latest_attempt_for_platform,
+    BindingChainLink, BindingLinkStatus, OverallQaVerdict, QaBindingSummary, QaNodeStatus,
+    QaSessionCapability, REAL_DEVICE_MANUAL_NOTICE, REAL_DEVICE_MANUAL_ROWS, artifacts_for_attempt,
+    attempt_reason_code, blocked_reason_info, build_binding_chain_links, can_approve_qa_request,
+    can_discard_qa, cancel_status_label_for_status, compute_qa_overall_verdict,
+    effective_qa_node_status, job_state_label, latest_attempt_for_platform,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::media_preview::{
@@ -40,11 +40,11 @@ use crate::theme::{
 use crate::ui_components::truncate_utf8_chars;
 
 const LOCAL_QA_SECTION_TITLE: &str = "로컬 바로 점검";
-const LOCAL_QA_SECTION_BADGE: &str = "PR 없이 즉시 실행";
+const LOCAL_QA_SECTION_BADGE: &str = "점검 패널 열기";
 const LOCAL_QA_PRIMARY_ACTION: &str = "브라우저 · 로컬 기기 점검 열기";
-const LOCAL_QA_SUMMARY: &str = "PR을 만들기 전에도 로컬 웹 브라우저와 연결된 Android·iOS 시뮬레이터에서 바로 화면을 점검할 수 있습니다.";
+const LOCAL_QA_SUMMARY: &str = "PR을 만들기 전에도 점검 패널을 열어 로컬 웹 브라우저와 연결된 Android·iOS 시뮬레이터 화면을 확인할 수 있습니다. 로컬 점검 결과는 저장되지 않습니다.";
 const LOCAL_QA_BOT_TITLE: &str = "대화에서 QA 검증 봇에게 맡기기";
-const LOCAL_QA_BOT_GUIDE: &str = "작업 대화나 봇 대화에서 @app-qa-verifier에게 기기 상태 확인, 부팅, 화면 캡처, QA 결과 요약을 맡길 수 있습니다. iOS 시뮬레이터는 부팅·앱 실행·화면 캡처만 지원하며 터치 자동 입력은 지원되지 않습니다.";
+const LOCAL_QA_BOT_GUIDE: &str = "작업 대화나 봇 대화에서 @app-qa-verifier에게 기기 상태 확인, 부팅, 화면 캡처, QA 결과 요약을 맡길 수 있습니다. iOS 시뮬레이터는 macOS에 입력 도구가 준비된 경우 좌표 터치와 텍스트 입력도 지원합니다. 입력 도구가 없으면 부팅·앱 실행·화면 캡처만 지원합니다.";
 const REMOTE_PR_SECTION_TITLE: &str = "원격 PR 검증";
 const REMOTE_PR_SECTION_BADGE: &str = "PR 커밋 기준 검증";
 const REMOTE_PR_SECTION_SUMMARY: &str = "원격 QA 노드가 PR 커밋을 받아 빌드·설치·실행하고 승인·빌드·설치·실행 일치 여부를 순서대로 확인해 증거를 남깁니다.";
@@ -61,7 +61,7 @@ pub(crate) fn remote_pr_hint(available_pr_sha: Option<&str>) -> String {
         Some(sha) => format!(
             "이 작업의 PR 커밋({sha})을 자동으로 사용합니다. 커밋 해시는 직접 입력하지 않습니다."
         ),
-        None => "아직 PR이 없어 원격 PR 검증 요청은 만들 수 없습니다. 원격 노드가 가져올 커밋이 저장소에 올라간 뒤에 열리며, PR 전 점검은 위의 로컬 바로 점검에서 지금 바로 시작할 수 있습니다.".to_string(),
+        None => "아직 PR이 없어 원격 PR 검증 요청은 만들 수 없습니다. 원격 노드가 가져올 커밋이 저장소에 올라간 뒤에 열리며, PR 전에는 위의 로컬 바로 점검에서 점검 패널을 열 수 있습니다.".to_string(),
     }
 }
 
@@ -199,7 +199,8 @@ pub struct QaPane {
     pub available_pr_sha: Option<String>,
     pub capability: QaSessionCapability,
     pub connected: bool,
-    pub node_online: bool,
+    pub node_status: QaNodeStatus,
+    pub has_qa_verifier_bot: bool,
     pub nodes: Vec<QaNodeRecord>,
     pub requests: Vec<QaRequest>,
     pub selected_request_id: Option<String>,
@@ -229,7 +230,8 @@ impl QaPane {
             available_pr_sha: None,
             capability: QaSessionCapability::Owner,
             connected: true,
-            node_online: true,
+            node_status: QaNodeStatus::Unknown,
+            has_qa_verifier_bot: false,
             nodes: Vec::new(),
             requests: Vec::new(),
             selected_request_id: None,
@@ -426,9 +428,27 @@ impl QaPane {
     }
 
     pub fn set_nodes(&mut self, resp: QaNodesResponse, cx: &mut Context<Self>) {
-        self.node_online = resp.any_online || resp.nodes.iter().any(|n| n.online);
+        let online = resp.any_online || resp.nodes.iter().any(|n| n.online);
+        self.node_status = if online {
+            QaNodeStatus::Online
+        } else {
+            QaNodeStatus::Offline
+        };
         self.nodes = resp.nodes;
         cx.notify();
+    }
+
+    pub fn set_nodes_error(&mut self, cx: &mut Context<Self>) {
+        self.node_status = QaNodeStatus::Unknown;
+        self.nodes.clear();
+        cx.notify();
+    }
+
+    pub fn set_has_qa_verifier_bot(&mut self, present: bool, cx: &mut Context<Self>) {
+        if self.has_qa_verifier_bot != present {
+            self.has_qa_verifier_bot = present;
+            cx.notify();
+        }
     }
 
     pub fn apply_requests_update(&mut self, requests: Vec<QaRequest>) {
@@ -636,32 +656,34 @@ impl QaPane {
                     .text_color(rgb(palette.fg2))
                     .child(LOCAL_QA_SUMMARY),
             )
-            .child(
-                div()
-                    .w_full()
-                    .px(px(space::S3U))
-                    .py(px(space::legacy::PX9))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.sunk))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::legacy::PX3))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg2))
-                            .child(LOCAL_QA_BOT_TITLE),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg3))
-                            .child(LOCAL_QA_BOT_GUIDE),
-                    ),
-            )
+            .when(self.has_qa_verifier_bot, |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .px(px(space::S3U))
+                        .py(px(space::legacy::PX9))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.sunk))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::legacy::PX3))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child(LOCAL_QA_BOT_TITLE),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(LOCAL_QA_BOT_GUIDE),
+                        ),
+                )
+            })
     }
 
     fn render_remote_pr_track_header(
@@ -958,9 +980,9 @@ impl QaPane {
             card = card.child(picker);
         }
 
-        let effective_online = effective_qa_node_online(self.node_online, Some(req));
+        let effective_status = effective_qa_node_status(self.node_status, Some(req));
         if let Some(att) = active_attempt {
-            if let Some(cancel_label) = cancel_status_label(att, effective_online) {
+            if let Some(cancel_label) = cancel_status_label_for_status(att, effective_status) {
                 let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
                 card = card.child(
                     div()
@@ -1251,30 +1273,44 @@ impl Render for QaPane {
         let pid_refresh = self.project_id.clone();
         let run_refresh = self.active_af_run.clone();
         let active_req = self.active_request().cloned();
-        let effective_online = effective_qa_node_online(self.node_online, active_req.as_ref());
+        let effective_status = effective_qa_node_status(self.node_status, active_req.as_ref());
 
-        let (node_fg, node_bg, node_border, node_glyph, node_title, node_sub) = if effective_online
-        {
-            let (fg, bg, border) = palette.badge_colors(StatusTone::Done);
-            (
-                fg,
-                bg,
-                border,
-                "✓",
-                "QA 노드 연결됨",
-                "Android · iOS 후보 빌드를 당겨와 실행합니다",
-            )
-        } else {
-            let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
-            (
-                fg,
-                bg,
-                border,
-                "○",
-                "QA 노드 오프라인",
-                "요청은 접수됩니다. 노드가 돌아올 때까지 실행하지 않습니다",
-            )
-        };
+        let (node_fg, node_bg, node_border, node_glyph, node_title, node_sub) =
+            match effective_status {
+                QaNodeStatus::Online => {
+                    let (fg, bg, border) = palette.badge_colors(StatusTone::Done);
+                    (
+                        fg,
+                        bg,
+                        border,
+                        "✓",
+                        "QA 노드 연결됨",
+                        "Android · iOS 후보 빌드를 당겨와 실행합니다",
+                    )
+                }
+                QaNodeStatus::Offline => {
+                    let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
+                    (
+                        fg,
+                        bg,
+                        border,
+                        "○",
+                        "QA 노드 오프라인",
+                        "요청은 접수됩니다. 노드가 돌아올 때까지 실행하지 않습니다",
+                    )
+                }
+                QaNodeStatus::Unknown => {
+                    let (fg, bg, border) = palette.badge_colors(StatusTone::Idle);
+                    (
+                        fg,
+                        bg,
+                        border,
+                        "?",
+                        "QA 노드 상태 알 수 없음",
+                        "노드 상태를 확인하지 못했습니다. 새로고침해 다시 확인해 주세요",
+                    )
+                }
+            };
 
         let mut node_strip_card = div()
             .relative()
@@ -1419,10 +1455,12 @@ impl Render for QaPane {
                 .is_some_and(is_valid_qa_commit_sha)
             {
                 "PR 커밋 준비됨"
-            } else if effective_qa_node_online(self.node_online, active_req.as_ref()) {
-                "PR 생성 후 자동 활성화"
             } else {
-                "PR 없음 · 원격 노드 대기"
+                match effective_qa_node_status(self.node_status, active_req.as_ref()) {
+                    QaNodeStatus::Online => "PR 생성 후 자동 활성화",
+                    QaNodeStatus::Offline => "PR 없음 · 원격 노드 대기",
+                    QaNodeStatus::Unknown => "PR 없음 · 노드 상태 알 수 없음",
+                }
             };
             content = content.child(
                 div()
@@ -2313,12 +2351,16 @@ mod tests {
     #[test]
     fn qa_pane_two_track_copy_explains_local_qa_without_pr_and_evidence_boundary() {
         assert_eq!(LOCAL_QA_SECTION_TITLE, "로컬 바로 점검");
-        assert_eq!(LOCAL_QA_SECTION_BADGE, "PR 없이 즉시 실행");
+        assert_eq!(LOCAL_QA_SECTION_BADGE, "점검 패널 열기");
+        assert!(!LOCAL_QA_SECTION_BADGE.contains("즉시 실행"));
         assert_eq!(LOCAL_QA_PRIMARY_ACTION, "브라우저 · 로컬 기기 점검 열기");
         assert!(LOCAL_QA_SUMMARY.contains("Android"));
         assert!(LOCAL_QA_SUMMARY.contains("iOS"));
+        assert!(LOCAL_QA_SUMMARY.contains("저장되지 않습니다"));
         assert!(LOCAL_QA_BOT_GUIDE.contains("@app-qa-verifier"));
-        assert!(LOCAL_QA_BOT_GUIDE.contains("부팅·앱 실행·화면 캡처만 지원"));
+        assert!(LOCAL_QA_BOT_GUIDE.contains("좌표 터치와 텍스트 입력도 지원"));
+        assert!(LOCAL_QA_BOT_GUIDE.contains("입력 도구가 없으면"));
+        assert!(!LOCAL_QA_BOT_GUIDE.contains("터치 자동 입력은 지원되지 않습니다"));
         assert_eq!(REMOTE_PR_SECTION_BADGE, "PR 커밋 기준 검증");
         assert!(!REMOTE_PR_SECTION_BADGE.contains("결속"));
         assert!(!REMOTE_PR_SECTION_SUMMARY.contains("해시 대조"));
@@ -2326,6 +2368,8 @@ mod tests {
         let no_pr = remote_pr_hint(None);
         assert!(no_pr.contains("아직 PR이 없어 원격 PR 검증 요청은 만들 수 없습니다"));
         assert!(no_pr.contains("로컬 바로 점검"));
+        assert!(no_pr.contains("점검 패널을 열 수 있습니다"));
+        assert!(!no_pr.contains("지금 바로 시작"));
         assert!(!no_pr.contains("run에는"));
 
         let with_pr = remote_pr_hint(Some("7c1e4d9a"));
@@ -2594,5 +2638,12 @@ mod tests {
         assert!(pane.artifact_preview.is_none());
         assert!(pane.artifact_preview_summary().is_none());
         assert!(pane.artifact_fetch_gen > gen_before_req);
+    }
+
+    #[test]
+    fn qa_pane_defaults_node_status_unknown_and_hides_bot_guide_until_present() {
+        let pane = QaPane::new(noop_callbacks());
+        assert_eq!(pane.node_status, QaNodeStatus::Unknown);
+        assert!(!pane.has_qa_verifier_bot);
     }
 }

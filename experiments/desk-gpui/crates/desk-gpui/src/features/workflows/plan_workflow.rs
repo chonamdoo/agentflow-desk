@@ -1,5 +1,7 @@
 use desk_protocol::orchestration::swarm_batches::PlannedWorkflow;
 
+use crate::ui_components::nara::NaraDisplayLang;
+
 const SHORT_SHA_LEN: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,29 +25,47 @@ impl PlanWorkflowText {
     }
 }
 
-pub fn explain_plan_refusal_ko(code: &str, raw: &str) -> Option<String> {
-    let text = match code {
-        "composition_changed" => {
-            "계획을 만든 뒤 작업 흐름이 바뀌었거나 지워져 시작하지 않았어요. PM에게 새 계획을 요청해 주세요."
-        }
-        "composition_not_shown" => {
-            "이 앱이 계획에 든 작업 흐름을 보여 주지 못해 승인하지 않았어요. 앱을 업데이트한 뒤 다시 승인해 주세요."
-        }
-        "composition_not_found" => {
-            "계획에 적힌 작업 흐름을 찾지 못했어요. PM에게 새 계획을 요청해 주세요."
-        }
-        "composition_invalid" => {
-            "계획에 적힌 작업 흐름을 지금은 쓸 수 없어요. 자세한 까닭을 확인한 뒤 PM에게 새 계획을 요청해 주세요."
-        }
-        "composition_needs_managed" => {
-            "이 작업 흐름은 관리 모드로만 시작할 수 있어요. PM에게 다른 흐름으로 새 계획을 요청해 주세요."
-        }
+pub fn explain_plan_refusal(
+    code: &str,
+    raw: &str,
+    after_approval: bool,
+    lang: NaraDisplayLang,
+) -> Option<String> {
+    let text = match (code, after_approval) {
+        ("composition_changed", true) => lang.text(
+            "승인한 작업 흐름이 바뀌었거나 지워져 시작하지 않았어요. 흐름 파일을 되돌리고 다시 시도해 주세요. 바뀐 흐름을 쓰려면 변경이 하나일 때는 PM에게 다시 요청해 start_session으로 시작하고, 둘 이상일 때는 PM에게 새 계획을 받아 승인해 주세요.",
+            "The workflow for this approved change was changed or removed, so it was not started. Restore the file and try again. To use the changed workflow, ask the PM again to start a single change with start_session, or ask the PM for a new plan to approve for two or more changes.",
+        ),
+        ("composition_changed", false) => lang.text(
+            "계획을 만든 뒤 작업 흐름이 바뀌었거나 지워져 시작하지 않았어요. 흐름 파일을 되돌리고 다시 승인하거나, PM에게 새 계획을 요청해 주세요.",
+            "The workflow was changed or removed after this plan was made, so nothing was started. Restore the workflow file and approve again, or ask the PM for a new plan.",
+        ),
+        ("composition_not_shown", _) => lang.text(
+            "이 앱이 계획에 든 작업 흐름을 보여 주지 못해 승인하지 않았어요. 앱을 업데이트한 뒤 다시 승인해 주세요.",
+            "This app did not show the workflow in this plan, so it was not approved. Update the app, then approve again.",
+        ),
+        ("composition_not_found", _) => lang.text(
+            "계획에 적힌 작업 흐름을 찾지 못했어요. 흐름 파일을 되돌리거나 복원한 뒤 다시 시도하거나, PM에게 새 계획을 요청해 주세요.",
+            "The workflow in this plan could not be found. Restore the workflow file and try again, or ask the PM for a new plan.",
+        ),
+        ("composition_invalid", _) => lang.text(
+            "계획에 적힌 작업 흐름을 지금은 쓸 수 없어요. 흐름 파일을 원래대로 되돌린 뒤 다시 시도하거나, PM에게 새 계획을 요청해 주세요.",
+            "The workflow in this plan cannot be used right now. Restore the workflow file and try again, or ask the PM for a new plan.",
+        ),
+        ("composition_needs_managed", _) => lang.text(
+            "이 작업 흐름은 관리 모드로만 시작할 수 있어요. PM에게 다른 흐름으로 새 계획을 요청해 주세요.",
+            "This workflow can only start as a managed run. Ask the PM for a new plan with another workflow.",
+        ),
         _ => return None,
     };
-    if raw.trim().is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Some(text.to_string());
     }
-    Some(format!("{text} 자세히: {}", raw.trim()))
+    Some(format!(
+        "{text} {}: {trimmed}",
+        lang.text("자세히", "Details")
+    ))
 }
 
 #[cfg(test)]
@@ -117,25 +137,65 @@ mod tests {
 
     #[test]
     fn explains_a_refused_workflow_and_keeps_the_original_reason() {
-        for (status, code, expected) in [
-            (409, "composition_changed", "바뀌었거나 지워져"),
-            (409, "composition_not_shown", "보여 주지 못해"),
-            (400, "composition_not_found", "찾지 못했어요"),
-            (400, "composition_invalid", "지금은 쓸 수 없어요"),
-            (409, "composition_needs_managed", "관리 모드로만"),
+        for (status, code, expected_ko, expected_en) in [
+            (
+                409,
+                "composition_changed",
+                "되돌리고 다시 승인하거나",
+                "Restore the workflow file and approve again",
+            ),
+            (
+                409,
+                "composition_not_shown",
+                "보여 주지 못해",
+                "Update the app, then approve again",
+            ),
+            (
+                400,
+                "composition_not_found",
+                "되돌리거나 복원한 뒤 다시 시도하거나",
+                "Restore the workflow file and try again",
+            ),
+            (
+                400,
+                "composition_invalid",
+                "원래대로 되돌린 뒤 다시 시도하거나",
+                "Restore the workflow file and try again",
+            ),
+            (
+                409,
+                "composition_needs_managed",
+                "관리 모드로만",
+                "only start as a managed run",
+            ),
         ] {
-            let text = format_swarm_error_ko(&DeskError::HttpStatus {
+            let ko = format_swarm_error_ko(&DeskError::HttpStatus {
                 status,
                 message: json!({"error": {"code": code, "message": "raw server reason"}})
                     .to_string(),
             });
-            assert!(text.contains(expected), "{code}: {text}");
-            assert!(
-                text.ends_with("자세히: raw server reason"),
-                "{code}: {text}"
-            );
+            assert!(ko.contains(expected_ko), "{code}: {ko}");
+            assert!(ko.ends_with("자세히: raw server reason"), "{code}: {ko}");
+
+            let en = explain_plan_refusal(code, "raw server reason", false, NaraDisplayLang::En)
+                .expect("english refusal");
+            assert!(en.contains(expected_en), "{code}: {en}");
+            assert!(en.ends_with("Details: raw server reason"), "{code}: {en}");
+            assert!(!en.contains("자세히:"), "{code}: {en}");
         }
-        assert_eq!(explain_plan_refusal_ko("af_start_failed", "raw"), None);
+        assert_eq!(
+            explain_plan_refusal("composition_changed", "   ", false, NaraDisplayLang::En)
+                .expect("empty raw"),
+            "The workflow was changed or removed after this plan was made, so nothing was started. Restore the workflow file and approve again, or ask the PM for a new plan."
+        );
+        assert_eq!(
+            explain_plan_refusal("af_start_failed", "raw", false, NaraDisplayLang::Ko),
+            None
+        );
+        assert_eq!(
+            explain_plan_refusal("af_start_failed", "raw", true, NaraDisplayLang::En),
+            None
+        );
     }
 
     #[test]
@@ -223,8 +283,86 @@ mod tests {
 
         assert!(after_approval.contains("시작됨 1건"), "{after_approval}");
         for text in [after_approval, after_retry] {
-            assert!(text.contains("바뀌었거나 지워져"), "{text}");
+            assert!(text.contains("되돌리고 다시 시도"), "{text}");
+            assert!(text.contains("start_session"), "{text}");
+            assert!(text.contains("둘 이상일 때는 PM에게 새 계획"), "{text}");
             assert!(text.contains("자세히: raw server reason"), "{text}");
         }
+    }
+
+    #[test]
+    fn switches_phase_and_language_for_workflow_refusal_notices() {
+        let mut state = SwarmBatchesState::default();
+        let (project, generation, _) = state
+            .select_project(Some("proj-1".to_string()))
+            .expect("select project");
+
+        let pre_approval_err = DeskError::HttpStatus {
+            status: 409,
+            message: json!({"error": {"code": "composition_changed", "message": "changed before"}})
+                .to_string(),
+        };
+        let _ = state.finish_decision(
+            &project,
+            "plan-1",
+            SwarmBatchDecisionAction::Approve,
+            generation,
+            Err(pre_approval_err),
+        );
+        let pre_ko = state.action_notice().expect("pre ko").message.clone();
+        assert!(pre_ko.contains("되돌리고 다시 승인"), "{pre_ko}");
+        assert!(!pre_ko.contains("start_session"), "{pre_ko}");
+        assert!(pre_ko.ends_with("자세히: changed before"), "{pre_ko}");
+
+        assert!(state.set_display_lang(NaraDisplayLang::En));
+        assert!(!state.set_display_lang(NaraDisplayLang::En));
+        let pre_en = state.action_notice().expect("pre en").message.clone();
+        assert!(
+            pre_en.contains("Restore the workflow file and approve again"),
+            "{pre_en}"
+        );
+        assert!(!pre_en.contains("start_session"), "{pre_en}");
+        assert!(pre_en.ends_with("Details: changed before"), "{pre_en}");
+
+        let retry_err = DeskError::HttpStatus {
+            status: 409,
+            message: json!({"code": "composition_changed", "message": "changed on retry"})
+                .to_string(),
+        };
+        let _ = state.finish_retry(&project, "plan-1", generation, Err(retry_err));
+        let retry_en = state.action_notice().expect("retry en").message.clone();
+        assert!(
+            retry_en.contains("Restore the file and try again"),
+            "{retry_en}"
+        );
+        assert!(retry_en.contains("start_session"), "{retry_en}");
+        assert!(retry_en.contains("two or more changes"), "{retry_en}");
+        assert!(
+            retry_en.ends_with("Details: changed on retry"),
+            "{retry_en}"
+        );
+
+        assert!(state.set_display_lang(NaraDisplayLang::Ko));
+        let retry_ko = state.action_notice().expect("retry ko").message.clone();
+        assert!(retry_ko.contains("되돌리고 다시 시도"), "{retry_ko}");
+        assert!(retry_ko.contains("start_session"), "{retry_ko}");
+        assert!(retry_ko.ends_with("자세히: changed on retry"), "{retry_ko}");
+
+        let _ = state.finish_decision(
+            &project,
+            "plan-1",
+            SwarmBatchDecisionAction::Approve,
+            generation,
+            Err(DeskError::HttpStatus {
+                status: 403,
+                message: "forbidden".to_string(),
+            }),
+        );
+        let non_refusal = state.action_notice().expect("non refusal").message.clone();
+        assert!(state.set_display_lang(NaraDisplayLang::En));
+        assert_eq!(
+            state.action_notice().expect("still non refusal").message,
+            non_refusal
+        );
     }
 }

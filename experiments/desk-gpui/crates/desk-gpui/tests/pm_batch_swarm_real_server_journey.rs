@@ -344,6 +344,21 @@ elif "afdesk_pm" in servers and scenario == "propose_workflow_slices":
     ]
     slices[0]["composition"] = "figure-out"
     pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
+elif "afdesk_pm" in servers and scenario == "propose_custom_workflow_slices":
+    slices = [
+        {
+            "ref": ref,
+            "task": task,
+            "ownedPaths": ["src/flow_%s/**" % ref],
+            "acceptanceCommand": "cargo test %s" % ref,
+            "provider": "claude",
+            "model": "claude-sonnet-4-5",
+            "effort": "medium",
+        }
+        for ref, task in [("r1", "결제 오류 원인 조사"), ("r2", "환불 안내 추가")]
+    ]
+    slices[0]["composition"] = ".agent-flow/compositions/demo-flow.yaml"
+    pm.append(["plan", pm_tool("plan_slices", {"baseOid": ctx["head"], "slices": slices})])
 elif "afdesk_pm" in servers and scenario == "read_fleet_status":
     pm.append(["fleet", pm_tool("get_project_status", {"filter": "fleet"})])
 
@@ -449,6 +464,10 @@ cmd="${1:-}"
 case "$cmd" in
   host)
     printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+    exit 0
+    ;;
+  decl)
+    printf '%s\n' '{"ok":true,"expanded":{"nodes":[{"name":"work","kind":"agent_step"},{"name":"done","kind":"done","params":{"disposition":"pr"}}],"edges":[]},"errors":[]}'
     exit 0
     ;;
   state-root)
@@ -5907,6 +5926,223 @@ async fn approve_a_plan_with_a_workflow(
     assert_eq!(started.len(), 2, "{started:?}");
     assert!(arguments_for("결제 오류 원인 조사").contains(" --composition figure-out "));
     assert!(!arguments_for("환불 안내 추가").contains("--composition"));
+    refuse_and_restore_changed_workflow(cx, ctx).await;
+}
+
+fn seed_custom_workflow_in_repo(repo_dir: &Path, rel_path: &str) -> (PathBuf, String) {
+    let initial_yaml = [
+        "id: demo-flow",
+        "version: 1",
+        "kind: graph",
+        "description: initial workflow for desk-gpui refusal journey",
+        "entry: spec",
+        "nodes:",
+        "  spec:       {kind: spec, phase: spec_pending}",
+        "  plan:       {kind: plan, phase: planned, max_tasks: 1, collector: true, rounds_max: policy.max_plan_revs}",
+        "  work:       {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: policy.review_rounds_max}",
+        "  verify:     {kind: verify, phase: verifying, scope: run}",
+        "  review:     {kind: review, phase: verifying, scope: run, min_approvals: 2}",
+        "  spec_check: {kind: spec_check, phase: verifying}",
+        "  done:       {kind: done, disposition: pr}",
+        "routes:",
+        "  spec:       {baselined: plan}",
+        "  plan:       {validated: work}",
+        "  work:       {exited: verify}",
+        "  verify:     {green: review, fail: work, error: '@blocked'}",
+        "  review:     {approve: spec_check, request-changes: work}",
+        "  spec_check: {met: done, unmet: plan}",
+        "",
+    ]
+    .join("\n");
+    let workflow_path = repo_dir.join(rel_path);
+    std::fs::create_dir_all(workflow_path.parent().expect("workflow parent"))
+        .expect("create compositions dir");
+    std::fs::write(&workflow_path, &initial_yaml).expect("write custom workflow yaml");
+    for name in ["r1", "r2"] {
+        let dir = repo_dir.join(format!("src/flow_{name}"));
+        std::fs::create_dir_all(&dir).expect("create custom workflow plan dir");
+        std::fs::write(dir.join("mod.rs"), "pub fn flow() {}\n")
+            .expect("write custom workflow plan file");
+    }
+    for args in [
+        vec!["add", rel_path, "src/flow_r1", "src/flow_r2"],
+        vec!["commit", "-m", "add demo-flow"],
+    ] {
+        let out = Command::new("git")
+            .current_dir(repo_dir)
+            .args(&args)
+            .output()
+            .expect("commit custom workflow yaml");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let kit_dir = repo_dir.join(".git/agent-flow/kit");
+    std::fs::create_dir_all(&kit_dir).expect("create kit dir");
+    std::fs::write(
+        kit_dir.join("kit.json"),
+        json!({ "kit": { "version": "0.2.0", "capabilities": ["run", "afdesk/5"] } }).to_string(),
+    )
+    .expect("write kit.json");
+    (workflow_path, initial_yaml)
+}
+
+async fn refuse_and_restore_changed_workflow(
+    cx: &mut gpui::AsyncApp,
+    ctx: &SwarmQuestionJourneyContext,
+) {
+    let rel_path = ".agent-flow/compositions/demo-flow.yaml";
+    let (workflow_path, initial_yaml) = seed_custom_workflow_in_repo(&ctx.repo_a, rel_path);
+    let started_before = read_log_lines(&ctx.start_log).len();
+    finish_live_runs(&ctx.board_file, &ctx.board_seq_file);
+    let runtime = Arc::clone(&ctx.runtime);
+    let config = DeskConfig::new(ctx.base_url.clone(), ctx.token.clone())
+        .expect("custom workflow plan client config");
+    let logs_dir = ctx.logs_dir.clone();
+    let pm_session_id = ctx.pm_session_id.clone();
+    let (batch_id, plan_sha) = cx
+        .background_executor()
+        .spawn(async move {
+            let client = DeskClient::new(config).expect("custom workflow plan client");
+            wait_until_server_counts_no_live_run(&runtime, &client, &logs_dir, &pm_session_id);
+            propose_plan_for_scenario(
+                &runtime,
+                &client,
+                &logs_dir,
+                &pm_session_id,
+                "propose_custom_workflow_slices",
+                "propose a batch with a custom workflow",
+                2,
+            )
+        })
+        .await;
+
+    ctx.app_entity
+        .update(cx, |app, cx| {
+            let (project_id, generation, epoch) = app
+                .swarm_batches_state
+                .begin_refresh_active()
+                .expect("begin refresh for custom workflow plan");
+            app.backend
+                .load_swarm_batches(project_id, generation, epoch);
+            cx.notify();
+        })
+        .expect("refresh custom workflow plan in DeskApp");
+    wait_for_ui(cx, "DeskApp shows the custom workflow plan", |cx| {
+        ctx.app_entity
+            .read_with(cx, |app, _| {
+                !app.swarm_batches_state.is_loading()
+                    && app
+                        .swarm_batches_state
+                        .visible_batches()
+                        .iter()
+                        .any(|batch| {
+                            batch.batch_id == batch_id && batch.state == SwarmBatchState::Proposed
+                        })
+            })
+            .unwrap_or(false)
+    })
+    .await;
+
+    let changed_yaml = initial_yaml.replace(
+        "initial workflow for desk-gpui refusal journey",
+        "modified workflow before approval",
+    );
+    std::fs::write(&workflow_path, changed_yaml).expect("mutate workflow file before approval");
+
+    ctx.app_entity
+        .update(cx, |app, cx| {
+            app.swarm_batches_state.select_batch(&batch_id);
+            app.decide_swarm_plan(&batch_id, &plan_sha, SwarmBatchDecisionAction::Approve, cx);
+        })
+        .expect("attempt approval after workflow change");
+    wait_for_ui(cx, "DeskApp receives workflow change refusal", |cx| {
+        ctx.app_entity
+            .read_with(cx, |app, _| {
+                !app.swarm_batches_state.has_in_flight() && !app.swarm_batches_state.is_loading()
+            })
+            .unwrap_or(false)
+    })
+    .await;
+
+    ctx.app_entity
+        .update(cx, |app, _| {
+            let ko_notice = app
+                .swarm_batches_state
+                .action_notice()
+                .expect("refusal notice in Korean");
+            assert!(ko_notice.is_error, "{ko_notice:?}");
+            assert!(
+                ko_notice.message.contains("되돌리고 다시 승인"),
+                "{}",
+                ko_notice.message
+            );
+            assert!(
+                !ko_notice.message.contains("start_session"),
+                "{}",
+                ko_notice.message
+            );
+
+            assert!(
+                app.swarm_batches_state
+                    .set_display_lang(crate::ui_components::nara::NaraDisplayLang::En)
+            );
+            let en_notice = app
+                .swarm_batches_state
+                .action_notice()
+                .expect("refusal notice in English");
+            assert!(
+                en_notice
+                    .message
+                    .contains("Restore the workflow file and approve again"),
+                "{}",
+                en_notice.message
+            );
+            assert!(
+                !en_notice.message.contains("start_session"),
+                "{}",
+                en_notice.message
+            );
+
+            assert!(
+                app.swarm_batches_state
+                    .set_display_lang(crate::ui_components::nara::NaraDisplayLang::Ko)
+            );
+        })
+        .expect("verify Ko/En refusal notices on real server response");
+
+    assert_eq!(read_log_lines(&ctx.start_log).len(), started_before);
+
+    std::fs::write(&workflow_path, &initial_yaml).expect("restore workflow yaml");
+    ctx.app_entity
+        .update(cx, |app, cx| {
+            app.decide_swarm_plan(&batch_id, &plan_sha, SwarmBatchDecisionAction::Approve, cx);
+        })
+        .expect("approve after restoring workflow file");
+    wait_for_ui(cx, "DeskApp approves restored workflow plan", |cx| {
+        ctx.app_entity
+            .read_with(cx, |app, _| !app.swarm_batches_state.has_in_flight())
+            .unwrap_or(false)
+    })
+    .await;
+
+    ctx.app_entity
+        .read_with(cx, |app, _| {
+            let notice = app.swarm_batches_state.action_notice();
+            assert!(
+                notice.is_some_and(|n| !n.is_error),
+                "approving restored workflow plan failed: {:?}",
+                notice.map(|n| &n.message)
+            );
+        })
+        .expect("verify restored workflow approval succeeded");
+
+    let started = read_log_lines(&ctx.start_log).split_off(started_before);
+    assert_eq!(started.len(), 2, "{started:?}");
+    assert!(started.iter().any(|line| line.contains(rel_path)));
 }
 
 pub fn run() {
