@@ -44,10 +44,23 @@ pub const KNOWN_PLAINTEXT_SECRET_PREFIXES: &[&str] = &[
     "AIza",
 ];
 
+fn has_prefix_at_boundary(text: &str, prefix: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(prefix) {
+        let idx = offset + rel;
+        if idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric() {
+            return true;
+        }
+        offset = idx + prefix.len().max(1);
+    }
+    false
+}
+
 pub fn contains_known_plaintext_secret_prefix(text: &str) -> bool {
     KNOWN_PLAINTEXT_SECRET_PREFIXES
         .iter()
-        .any(|prefix| text.contains(prefix))
+        .any(|prefix| has_prefix_at_boundary(text, prefix))
 }
 
 pub fn is_slack_user_token(token: &str) -> bool {
