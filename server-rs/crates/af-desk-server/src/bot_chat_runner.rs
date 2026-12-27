@@ -6184,30 +6184,36 @@ fn format_bounded_tool_error_json(raw_error: &str, max_bytes: usize) -> String {
         return encoded;
     }
     const TRUNCATED_SUFFIX: &str = "...[truncated]";
-    let shell_len = json!({ "isError": true, "error": "" }).to_string().len();
-    let max_msg_bytes = max_bytes.saturating_sub(shell_len + TRUNCATED_SUFFIX.len());
-    let mut end = max_msg_bytes.min(raw_error.len());
-    while end > 0 && !raw_error.is_char_boundary(end) {
-        end -= 1;
-    }
-    loop {
+    let boundaries: Vec<usize> = raw_error
+        .char_indices()
+        .map(|(idx, _)| idx)
+        .chain(std::iter::once(raw_error.len()))
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = boundaries.len().saturating_sub(1);
+    let mut best: Option<String> = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let end = boundaries[mid];
         let candidate = json!({
             "isError": true,
             "error": format!("{}{TRUNCATED_SUFFIX}", &raw_error[..end]),
         })
         .to_string();
-        if candidate.len() <= max_bytes || end == 0 {
-            return if candidate.len() <= max_bytes {
-                candidate
-            } else {
-                r#"{"isError":true}"#.to_string()
-            };
-        }
-        end -= 1;
-        while end > 0 && !raw_error.is_char_boundary(end) {
-            end -= 1;
+        if candidate.len() <= max_bytes {
+            best = Some(candidate);
+            if mid == boundaries.len() - 1 {
+                break;
+            }
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
         }
     }
+    best.unwrap_or_else(|| r#"{"isError":true}"#.to_string())
 }
 
 struct PreparedDirectApiMcpTool {
@@ -7102,11 +7108,17 @@ async fn run_direct_api_turn(
                 {
                     TurnWaitOutcome::Completed(Ok(outcome)) => {
                         context_tainted = true;
+                        let safe = scrub_direct_api_text(&outcome.output, &extra_secrets);
                         if outcome.is_error {
-                            let safe = scrub_direct_api_text(&outcome.output, &extra_secrets);
                             format_bounded_tool_error_json(&safe, DIRECT_API_MAX_TOOL_OUTPUT_BYTES)
+                        } else if safe.len() > DIRECT_API_MAX_TOOL_OUTPUT_BYTES {
+                            let mut end = DIRECT_API_MAX_TOOL_OUTPUT_BYTES.saturating_sub(12);
+                            while end > 0 && !safe.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            format!("{}\n[truncated]", &safe[..end])
                         } else {
-                            outcome.output
+                            safe
                         }
                     }
                     TurnWaitOutcome::Completed(Err(err)) => {
@@ -7130,33 +7142,34 @@ async fn run_direct_api_turn(
                 }
             } else {
                 let bot_id = turn.bot_id().to_owned();
+                let bot_secrets = extra_secrets.clone();
                 run_db(&runtime.db, move |db| {
                     let bot = db.get_bot(&bot_id)?;
+                    let bot_id_s = bot["botId"]
+                        .as_str()
+                        .map(|s| scrub_direct_api_text(s, &bot_secrets));
+                    let display_name_s = bot["displayName"]
+                        .as_str()
+                        .map(|s| scrub_direct_api_text(s, &bot_secrets));
+                    let state_s = bot["state"]
+                        .as_str()
+                        .map(|s| scrub_direct_api_text(s, &bot_secrets));
                     Ok(json!({
-                        "botId": bot["botId"],
-                        "displayName": bot["displayName"],
-                        "state": bot["state"],
+                        "botId": bot_id_s,
+                        "displayName": display_name_s,
+                        "state": state_s,
                     })
                     .to_string())
                 })
                 .await
                 .map_err(bot_db_error)?
             };
-            let mut redacted_output = scrub_direct_api_text(&raw_output, &extra_secrets);
-            if maybe_mcp.is_some() && redacted_output.len() > DIRECT_API_MAX_TOOL_OUTPUT_BYTES {
-                let mut end = DIRECT_API_MAX_TOOL_OUTPUT_BYTES.saturating_sub(12);
-                while end > 0 && !redacted_output.is_char_boundary(end) {
-                    end -= 1;
-                }
-                redacted_output.truncate(end);
-                redacted_output.push_str("\n[truncated]");
-            }
             push_activity_event(tool_events, "tool", &tc.name, call_id);
             results.push(DirectApiToolResult {
                 call_id: call_id.to_string(),
                 wire_id: tc.wire_id.clone(),
                 name: tc.name.clone(),
-                content: redacted_output,
+                content: raw_output,
             });
         }
         messages.push(DirectApiMessage::ToolResults(results));

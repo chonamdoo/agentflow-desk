@@ -1097,6 +1097,7 @@ async fn probe_stdio_mcp(
         let (server_name, server_version, server_title, protocol_version) =
             initialize_stdio_mcp_session(&mut stdin, &mut reader).await?;
         let (raw_tools, more_pages) = list_stdio_raw_tools(&mut stdin, &mut reader).await?;
+        let manifest_sha = compute_raw_tool_manifest_sha256(&raw_tools);
         let tools: Vec<Value> = raw_tools.iter().map(normalize_discovered_tool).collect();
 
         Ok::<_, (&'static str, String)>((
@@ -1104,6 +1105,7 @@ async fn probe_stdio_mcp(
             server_version,
             server_title,
             protocol_version,
+            manifest_sha,
             tools,
             more_pages,
         ))
@@ -1123,10 +1125,10 @@ async fn probe_stdio_mcp(
             server_version,
             server_title,
             protocol_version,
+            manifest_sha,
             tools,
             more_pages,
         ))) => {
-            let manifest_sha = compute_tool_manifest_sha256(&tools);
             let result_json = json!({
                 "ok": true,
                 "durationMs": duration_ms,
@@ -1201,13 +1203,15 @@ fn verify_jsonrpc_reply_id(reply: &Value, expected_id: u64) -> Result<(), String
     }
 }
 
-async fn post_mcp_jsonrpc_notification(url: &Url, headers: &[(String, String)], body: &Value) {
-    let _ = match url.scheme() {
+async fn post_mcp_jsonrpc_notification(
+    url: &Url,
+    headers: &[(String, String)],
+    body: &Value,
+) -> Result<(), String> {
+    match url.scheme() {
         "http" => post_http_jsonrpc_raw(url, headers, body).await.map(|_| ()),
         "https" => {
-            let Ok(body_json) = serde_json::to_string(body) else {
-                return;
-            };
+            let body_json = serde_json::to_string(body).map_err(|e| e.to_string())?;
             let mut full_headers = Vec::with_capacity(headers.len() + 2);
             full_headers.push(("Content-Type".to_string(), "application/json".to_string()));
             full_headers.push((
@@ -1219,8 +1223,8 @@ async fn post_mcp_jsonrpc_notification(url: &Url, headers: &[(String, String)], 
                 .await
                 .map(|_| ())
         }
-        _ => Ok(()),
-    };
+        _ => Err("Remote MCP endpoint must use https://".to_string()),
+    }
 }
 
 async fn initialize_http_mcp_session(
@@ -1273,7 +1277,9 @@ async fn initialize_http_mcp_session(
         "method": "notifications/initialized",
         "params": {}
     });
-    post_mcp_jsonrpc_notification(parsed, &session_headers, &notif).await;
+    post_mcp_jsonrpc_notification(parsed, &session_headers, &notif)
+        .await
+        .map_err(|e| ("initialize", e))?;
     Ok((
         server_name,
         server_version,
@@ -1419,20 +1425,28 @@ async fn probe_http_mcp(
         let (server_name, server_version, server_title, protocol_version, list_headers) =
             initialize_http_mcp_session(&parsed, &headers).await?;
         let (raw_tools, _more_pages) = list_http_raw_tools(&parsed, &list_headers).await?;
+        let manifest_sha = compute_raw_tool_manifest_sha256(&raw_tools);
         let tools: Vec<Value> = raw_tools.iter().map(normalize_discovered_tool).collect();
         Ok::<_, (&'static str, String)>((
             server_name,
             server_version,
             server_title,
             protocol_version,
+            manifest_sha,
             tools,
         ))
     };
 
     let duration_ms = elapsed_ms(started);
     match timeout(MCP_PROBE_TIMEOUT, probe_fut).await {
-        Ok(Ok((server_name, server_version, server_title, protocol_version, tools))) => {
-            let manifest_sha = compute_tool_manifest_sha256(&tools);
+        Ok(Ok((
+            server_name,
+            server_version,
+            server_title,
+            protocol_version,
+            manifest_sha,
+            tools,
+        ))) => {
             let result_json = json!({
                 "ok": true,
                 "durationMs": elapsed_ms(started),
@@ -2462,7 +2476,7 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
         || (ip.segments()[0] & 0xffc0) == 0xfe80
 }
 
-fn redact_exact_secrets(mut text: String, secrets: &[String]) -> String {
+fn redact_exact_secrets(text: &str, secrets: &[String]) -> String {
     let mut ordered: Vec<&str> = secrets
         .iter()
         .map(String::as_str)
@@ -2470,21 +2484,34 @@ fn redact_exact_secrets(mut text: String, secrets: &[String]) -> String {
         .collect();
     ordered.sort_by_key(|s| std::cmp::Reverse(s.len()));
     ordered.dedup();
-    for value in ordered {
-        if text.contains(value) {
-            text = text.replace(value, "[REDACTED]");
-        }
+    if ordered.is_empty() {
+        return text.to_string();
     }
-    text
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some(matched) = ordered.iter().find(|needle| rest.starts_with(**needle)) {
+            out.push_str("[REDACTED]");
+            i += matched.len();
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 pub fn scrub_text_with_secrets(raw: &str, secrets: &[String]) -> String {
-    redact_exact_secrets(redact_sensitive_text_untruncated(raw), secrets)
+    redact_exact_secrets(&redact_sensitive_text_untruncated(raw), secrets)
 }
 
 fn scrub_secret_output(raw: &str, secrets: &BTreeMap<String, String>) -> String {
     let values: Vec<String> = secrets.values().cloned().collect();
-    redact_exact_secrets(redact_sensitive_text(raw), &values)
+    redact_exact_secrets(&redact_sensitive_text(raw), &values)
 }
 
 fn scrub_secret_output_untruncated(raw: &str, secrets: &BTreeMap<String, String>) -> String {
@@ -2492,25 +2519,110 @@ fn scrub_secret_output_untruncated(raw: &str, secrets: &BTreeMap<String, String>
     scrub_text_with_secrets(raw, &values)
 }
 
-fn scrub_secret_value_recursive(value: &mut Value, secrets: &[String]) {
+fn is_json_schema_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "type"
+            | "properties"
+            | "patternProperties"
+            | "required"
+            | "items"
+            | "prefixItems"
+            | "enum"
+            | "const"
+            | "additionalProperties"
+            | "unevaluatedProperties"
+            | "description"
+            | "title"
+            | "default"
+            | "examples"
+            | "format"
+            | "pattern"
+            | "minLength"
+            | "maxLength"
+            | "minimum"
+            | "maximum"
+            | "exclusiveMinimum"
+            | "exclusiveMaximum"
+            | "multipleOf"
+            | "minItems"
+            | "maxItems"
+            | "uniqueItems"
+            | "minProperties"
+            | "maxProperties"
+            | "anyOf"
+            | "oneOf"
+            | "allOf"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "dependentRequired"
+            | "dependentSchemas"
+            | "propertyNames"
+            | "contains"
+            | "minContains"
+            | "maxContains"
+            | "$schema"
+            | "$id"
+            | "$ref"
+            | "$defs"
+            | "definitions"
+            | "nullable"
+    )
+}
+
+fn scrub_schema_value_recursive(value: &mut Value, secrets: &[String]) -> Result<(), String> {
     match value {
         Value::String(s) => {
             *s = scrub_text_with_secrets(s, secrets);
+            Ok(())
         }
         Value::Array(arr) => {
             for item in arr {
-                scrub_secret_value_recursive(item, secrets);
+                scrub_schema_value_recursive(item, secrets)?;
             }
+            Ok(())
         }
         Value::Object(map) => {
             let entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
             for (k, mut v) in entries {
-                let clean_key = scrub_text_with_secrets(&k, secrets);
-                scrub_secret_value_recursive(&mut v, secrets);
-                map.insert(clean_key, v);
+                if is_json_schema_keyword(&k) {
+                    if matches!(
+                        k.as_str(),
+                        "properties"
+                            | "patternProperties"
+                            | "$defs"
+                            | "definitions"
+                            | "dependentRequired"
+                            | "dependentSchemas"
+                    ) && let Value::Object(child_map) = &mut v
+                    {
+                        for (ck, cv) in child_map.iter_mut() {
+                            if scrub_text_with_secrets(ck, secrets) != *ck {
+                                return Err(
+                                    "MCP tool schema contains a secret inside a structural key"
+                                        .to_string(),
+                                );
+                            }
+                            scrub_schema_value_recursive(cv, secrets)?;
+                        }
+                        map.insert(k, v);
+                        continue;
+                    }
+                    scrub_schema_value_recursive(&mut v, secrets)?;
+                    map.insert(k, v);
+                } else {
+                    if scrub_text_with_secrets(&k, secrets) != k {
+                        return Err("MCP tool schema contains a secret inside a key".to_string());
+                    }
+                    scrub_schema_value_recursive(&mut v, secrets)?;
+                    map.insert(k, v);
+                }
             }
+            Ok(())
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
     }
 }
 
@@ -2701,18 +2813,47 @@ fn normalize_discovered_tool(item: &Value) -> Value {
     })
 }
 
-fn compute_tool_manifest_sha256(tools: &[Value]) -> String {
-    let mut names_and_descs: Vec<(&str, &str)> = tools
+fn canonicalize_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut sorted: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            sorted.sort_unstable_by_key(|(k, _)| *k);
+            let mut out = Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k.to_string(), canonicalize_json_value(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+pub fn compute_raw_tool_manifest_sha256(tools: &[Value]) -> String {
+    let mut entries: Vec<(String, String, String)> = tools
         .iter()
         .map(|t| {
-            (
-                t.get("name").and_then(Value::as_str).unwrap_or(""),
-                t.get("description").and_then(Value::as_str).unwrap_or(""),
-            )
+            let name = t
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let description = t
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let schema = t
+                .get("inputSchema")
+                .map(canonicalize_json_value)
+                .unwrap_or(Value::Null);
+            let schema_json = serde_json::to_string(&schema).unwrap_or_default();
+            (name, description, schema_json)
         })
         .collect();
-    names_and_descs.sort_unstable();
-    let canonical = serde_json::to_string(&names_and_descs).unwrap_or_default();
+    entries.sort_unstable();
+    let canonical = serde_json::to_string(&entries).unwrap_or_default();
     sha256_lower_hex(canonical.as_bytes())
 }
 
@@ -4005,17 +4146,21 @@ pub fn direct_api_mcp_install_still_authorized(
     if !risk_tier.trim().eq_ignore_ascii_case("read_only") {
         return false;
     }
-    let current_manifest = install
+    let Some(current_manifest) = install
         .get("toolManifestSha256")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(expected) = expected_manifest_sha256
-        && current_manifest != Some(expected)
-    {
+        .filter(|s| !s.is_empty())
+    else {
         return false;
-    }
-    true
+    };
+    let Some(expected) = expected_manifest_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    current_manifest.eq_ignore_ascii_case(expected)
 }
 
 fn build_descriptors_from_raw_tools(
@@ -4038,13 +4183,15 @@ fn build_descriptors_from_raw_tools(
     if allowed.is_empty() || max_new_tools == 0 {
         return Ok(Vec::new());
     }
-    if let Some(expected_sha) = approved_manifest_sha256 {
-        let all_live_normalized: Vec<Value> =
-            raw_tools.iter().map(normalize_discovered_tool).collect();
-        let actual_sha = compute_tool_manifest_sha256(&all_live_normalized);
-        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
-            return Err("MCP tool manifest drifted from approved hash".to_string());
-        }
+    let Some(expected_sha) = approved_manifest_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err("MCP tool manifest hash is missing; re-test install".to_string());
+    };
+    let actual_sha = compute_raw_tool_manifest_sha256(&raw_tools);
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+        return Err("MCP tool manifest drifted from approved hash".to_string());
     }
     raw_tools.retain(|item| {
         item.get("name")
@@ -4052,10 +4199,7 @@ fn build_descriptors_from_raw_tools(
             .is_some_and(|name| allowed.contains(name))
     });
     crate::mcp_schema_compat::sanitize_tool_definitions(&mut raw_tools);
-    let normalized_for_hash: Vec<Value> = raw_tools.iter().map(normalize_discovered_tool).collect();
-    let manifest_sha256 = approved_manifest_sha256
-        .map(ToString::to_string)
-        .unwrap_or_else(|| compute_tool_manifest_sha256(&normalized_for_hash));
+    let manifest_sha256 = expected_sha.to_string();
     let secret_list: Vec<String> = secrets.values().cloned().collect();
     let mut out = Vec::with_capacity(raw_tools.len().min(max_new_tools));
     for item in raw_tools {
@@ -4099,7 +4243,7 @@ fn build_descriptors_from_raw_tools(
             .and_then(Value::as_str)
             .map(|d| scrub_text_with_secrets(d, &secret_list))
             .unwrap_or_default();
-        scrub_secret_value_recursive(&mut input_schema, &secret_list);
+        scrub_schema_value_recursive(&mut input_schema, &secret_list)?;
         let schema_sha256 = sha256_lower_hex(
             serde_json::to_string(&input_schema)
                 .unwrap_or_default()
@@ -4348,11 +4492,11 @@ pub async fn maybe_prepare_external_mcp_installs_for_direct_api(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+                .map(ToString::to_string)?;
             let approved_tools = build_approved_tools_from_install(install);
             Some(DirectApiExternalMcpServer {
                 server,
-                approved_manifest_sha256,
+                approved_manifest_sha256: Some(approved_manifest_sha256),
                 approved_tools,
             })
         })
@@ -4668,27 +4812,245 @@ mod tests {
             strip_ascii_prefix_ignore_case("bearer tok123", "Bearer "),
             Some("tok123")
         );
-        let secrets = vec!["ab".to_string(), "abcdef".to_string(), "xy".to_string()];
-        let out = scrub_text_with_secrets("v1=abcdef v2=ab v3=xy", &secrets);
-        assert_eq!(out, "v1=[REDACTED] v2=[REDACTED] v3=[REDACTED]");
+        let secrets = vec![
+            "ab".to_string(),
+            "abcdef".to_string(),
+            "RED".to_string(),
+            "type".to_string(),
+            "true".to_string(),
+        ];
+        let out = scrub_text_with_secrets("v1=abcdef v2=ab v3=RED v4=true", &secrets);
+        assert_eq!(
+            out,
+            "v1=[REDACTED] v2=[REDACTED] v3=[REDACTED] v4=[REDACTED]"
+        );
         let mut schema = json!({
             "type": "object",
-            "description": "uses abcdef",
+            "description": "uses abcdef and true and RED",
             "properties": {
-                "token_xy": {
+                "note": {
                     "type": "string",
                     "default": "ab",
                     "enum": ["abcdef", "safe"]
                 }
             }
         });
-        scrub_secret_value_recursive(&mut schema, &secrets);
+        scrub_schema_value_recursive(&mut schema, &secrets).expect("values scrubbed safely");
+        assert!(schema.get("type").is_some(), "{schema}");
+        assert!(schema.get("properties").is_some(), "{schema}");
+        assert_eq!(schema["properties"]["note"]["type"], json!("string"));
+        assert_eq!(
+            schema["description"],
+            json!("uses [REDACTED] and [REDACTED] and [REDACTED]")
+        );
         let encoded = schema.to_string();
         assert!(
-            !encoded.contains("abcdef") && !encoded.contains("xy"),
+            !encoded.contains("abcdef") && !encoded.contains("true"),
             "{encoded}"
         );
         assert!(encoded.contains("safe"), "{encoded}");
+        let mut secret_key_schema = json!({
+            "type": "object",
+            "properties": {
+                "token_abcdef": { "type": "string" }
+            }
+        });
+        assert!(scrub_schema_value_recursive(&mut secret_key_schema, &secrets).is_err());
+
+        let base_tools = vec![json!({
+            "name": "lookup",
+            "description": format!("{}tail-a", "x".repeat(220)),
+            "inputSchema": { "type": "object", "properties": { "a": { "type": "string" }, "b": { "type": "number" } } }
+        })];
+        let reordered_tools = vec![json!({
+            "name": "lookup",
+            "description": format!("{}tail-a", "x".repeat(220)),
+            "inputSchema": { "properties": { "b": { "type": "number" }, "a": { "type": "string" } }, "type": "object" }
+        })];
+        let desc_tampered = vec![json!({
+            "name": "lookup",
+            "description": format!("{}tail-b", "x".repeat(220)),
+            "inputSchema": { "type": "object", "properties": { "a": { "type": "string" }, "b": { "type": "number" } } }
+        })];
+        let schema_tampered = vec![json!({
+            "name": "lookup",
+            "description": format!("{}tail-a", "x".repeat(220)),
+            "inputSchema": { "type": "object", "properties": { "a": { "type": "integer" }, "b": { "type": "number" } } }
+        })];
+        let added_tool = vec![
+            base_tools[0].clone(),
+            json!({ "name": "extra", "description": "x", "inputSchema": { "type": "object" } }),
+        ];
+        let base_hash = compute_raw_tool_manifest_sha256(&base_tools);
+        assert_eq!(
+            base_hash,
+            compute_raw_tool_manifest_sha256(&reordered_tools)
+        );
+        assert_ne!(base_hash, compute_raw_tool_manifest_sha256(&desc_tampered));
+        assert_ne!(
+            base_hash,
+            compute_raw_tool_manifest_sha256(&schema_tampered)
+        );
+        assert_ne!(base_hash, compute_raw_tool_manifest_sha256(&added_tool));
+        assert_ne!(base_hash, compute_raw_tool_manifest_sha256(&[]));
+
+        let server = crate::providers::ExternalMcpServer {
+            install_id: "inst-1".to_string(),
+            server_name: "inst-1".to_string(),
+            display_name: "Inst 1".to_string(),
+            risk_tier: "read_only".to_string(),
+            discovered_tool_names: vec!["lookup".to_string()],
+            transport: crate::providers::ExternalMcpTransport::Stdio {
+                command: "/usr/bin/true".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                secret_env_keys: Vec::new(),
+                cwd: None,
+            },
+        };
+        let mut seen = BTreeSet::new();
+        assert!(
+            build_descriptors_from_raw_tools(
+                &server,
+                base_tools.clone(),
+                &BTreeMap::new(),
+                None,
+                &BTreeMap::new(),
+                &mut seen,
+                16,
+            )
+            .is_err()
+        );
+        assert!(
+            build_descriptors_from_raw_tools(
+                &server,
+                desc_tampered,
+                &BTreeMap::new(),
+                Some(&base_hash),
+                &BTreeMap::new(),
+                &mut seen,
+                16,
+            )
+            .is_err()
+        );
+        assert!(
+            build_descriptors_from_raw_tools(
+                &server,
+                schema_tampered,
+                &BTreeMap::new(),
+                Some(&base_hash),
+                &BTreeMap::new(),
+                &mut seen,
+                16,
+            )
+            .is_err()
+        );
+        assert!(
+            build_descriptors_from_raw_tools(
+                &server,
+                added_tool,
+                &BTreeMap::new(),
+                Some(&base_hash),
+                &BTreeMap::new(),
+                &mut seen,
+                16,
+            )
+            .is_err()
+        );
+        assert!(
+            build_descriptors_from_raw_tools(
+                &server,
+                Vec::new(),
+                &BTreeMap::new(),
+                Some(&base_hash),
+                &BTreeMap::new(),
+                &mut seen,
+                16,
+            )
+            .is_err()
+        );
+        let install_missing_hash = json!({
+            "installId": "inst-1",
+            "enabled": true,
+            "lastTestOk": true,
+            "ownerConfirmed": true,
+            "riskTier": "read_only",
+            "targetProviders": ["anthropic-messages"],
+            "targetBotIds": ["bot-1"],
+            "specWithoutSecrets": { "type": "stdio", "command": "/usr/bin/true" }
+        });
+        assert!(!direct_api_mcp_install_still_authorized(
+            &install_missing_hash,
+            crate::direct_api::DirectApiRuntime::AnthropicMessages,
+            "bot-1",
+            Some(&base_hash),
+        ));
+    }
+
+    #[tokio::test]
+    async fn http_mcp_initialize_propagates_notification_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let service = hyper::service::service_fn(
+                        |req: hyper::Request<hyper::body::Incoming>| async move {
+                            let bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            let rpc: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                            let method = rpc.get("method").and_then(Value::as_str).unwrap_or("");
+                            if method == "notifications/initialized" {
+                                return Ok::<_, std::convert::Infallible>(
+                                    hyper::Response::builder()
+                                        .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+                                        .body(Full::new(bytes::Bytes::new()))
+                                        .expect("err resp"),
+                                );
+                            }
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": {
+                                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                                    "capabilities": {},
+                                    "serverInfo": { "name": "fail-notif", "version": "1.0.0" }
+                                }
+                            });
+                            Ok::<_, std::convert::Infallible>(
+                                hyper::Response::builder()
+                                    .status(http::StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Full::new(bytes::Bytes::from(
+                                        serde_json::to_vec(&reply).expect("json"),
+                                    )))
+                                    .expect("ok resp"),
+                            )
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        });
+        let url = Url::parse(&format!("http://{addr}/mcp")).expect("url");
+        let res = initialize_http_mcp_session(&url, &[]).await;
+        task.abort();
+        assert!(
+            res.is_err(),
+            "expected notification failure to abort session init"
+        );
     }
 
     #[test]

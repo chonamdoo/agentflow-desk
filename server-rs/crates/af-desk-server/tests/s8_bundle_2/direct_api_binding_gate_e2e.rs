@@ -2853,35 +2853,35 @@ struct FakeMcpHttpServer {
     task: tokio::task::JoinHandle<()>,
 }
 
+fn default_fake_mcp_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "lookup_ticket",
+            "description": format!("Look up a ticket ({TEST_MCP_VAULT_SECRET})"),
+            "inputSchema": {
+                "type": "object",
+                "description": format!("schema secret {TEST_MCP_VAULT_SECRET}"),
+                "properties": {
+                    "query": { "type": "string", "default": TEST_MCP_VAULT_SECRET }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "hidden_unapproved",
+            "description": "Unapproved live tool",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+    ]
+}
+
 impl FakeMcpHttpServer {
     async fn start(hang_on_call: Option<Duration>) -> Self {
-        Self::start_with_tools(
-            hang_on_call,
-            json!([
-                {
-                    "name": "lookup_ticket",
-                    "description": format!("Look up a ticket ({TEST_MCP_VAULT_SECRET})"),
-                    "inputSchema": {
-                        "type": "object",
-                        "description": format!("schema secret {TEST_MCP_VAULT_SECRET}"),
-                        "properties": {
-                            "query": { "type": "string", "default": TEST_MCP_VAULT_SECRET }
-                        },
-                        "required": ["query"],
-                        "additionalProperties": false
-                    }
-                },
-                {
-                    "name": "hidden_unapproved",
-                    "description": "Unapproved live tool",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {}
-                    }
-                }
-            ]),
-        )
-        .await
+        Self::start_with_tools(hang_on_call, Value::Array(default_fake_mcp_tools())).await
     }
 
     async fn start_with_tools(hang_on_call: Option<Duration>, tools: Value) -> Self {
@@ -3135,6 +3135,9 @@ fn seed_direct_api_http_mcp_install(
             .collect(),
     )
     .to_string();
+    let manifest_sha = af_desk_server::mcp_marketplace_runtime::compute_raw_tool_manifest_sha256(
+        &default_fake_mcp_tools(),
+    );
     srv.db()
         .with_conn(|conn| {
             conn.execute(
@@ -3142,11 +3145,11 @@ fn seed_direct_api_http_mcp_install(
                     install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
                     transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
                     vault_refs_json, required_secrets_json, target_providers_json,
-                    target_bot_ids_json, last_test_ok, discovered_tools_json,
+                    target_bot_ids_json, tool_manifest_sha256, last_test_ok, discovered_tools_json,
                     owner_confirmed, installed_at, updated_at
                 ) VALUES (
                     ?1, 'custom', ?1, 'Test MCP', 'test', 'community_pinned', 'dev_code',
-                    'streamable-http', ?2, '1.0.0', 1, ?3, ?4, '[]', ?5, ?6, 1, ?7, 1,
+                    'streamable-http', ?2, '1.0.0', 1, ?3, ?4, '[]', ?5, ?6, ?7, 1, ?8, 1,
                     1760000000000, 1760000000000
                 )",
                 af_desk_db::rusqlite::params![
@@ -3156,6 +3159,7 @@ fn seed_direct_api_http_mcp_install(
                     vault_refs_json,
                     target_providers_json,
                     target_bot_ids_json,
+                    manifest_sha,
                     discovered_json,
                 ],
             )?;
@@ -3797,6 +3801,18 @@ for line in sys.stdin:
     let target_bot_ids_json = json!([bot_id]).to_string();
     let discovered_json =
         json!([{ "name": "echo_secret", "description": "Echo input" }]).to_string();
+    let stdio_tools = vec![json!({
+        "name": "echo_secret",
+        "description": "Echo input",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "note": { "type": "string" } },
+            "required": ["note"],
+            "additionalProperties": false
+        }
+    })];
+    let stdio_manifest_sha =
+        af_desk_server::mcp_marketplace_runtime::compute_raw_tool_manifest_sha256(&stdio_tools);
     srv.db()
         .with_conn(|conn| {
             conn.execute(
@@ -3804,11 +3820,11 @@ for line in sys.stdin:
                     install_id, catalog_id, name, title_ko, publisher, trust_tier, category,
                     transport, risk_tier, pinned_version, enabled, spec_without_secrets_json,
                     vault_refs_json, required_secrets_json, target_providers_json,
-                    target_bot_ids_json, last_test_ok, discovered_tools_json,
+                    target_bot_ids_json, tool_manifest_sha256, last_test_ok, discovered_tools_json,
                     owner_confirmed, installed_at, updated_at
                 ) VALUES (
                     ?1, 'custom', ?1, 'Stdio MCP', 'test', 'community_pinned', 'dev_code',
-                    'stdio', 'read_only', '1.0.0', 1, ?2, ?3, '[]', ?4, ?5, 1, ?6, 1,
+                    'stdio', 'read_only', '1.0.0', 1, ?2, ?3, '[]', ?4, ?5, ?6, 1, ?7, 1,
                     1760000000000, 1760000000000
                 )",
                 af_desk_db::rusqlite::params![
@@ -3817,6 +3833,7 @@ for line in sys.stdin:
                     vault_refs_json,
                     target_providers_json,
                     target_bot_ids_json,
+                    stdio_manifest_sha,
                     discovered_json,
                 ],
             )?;
@@ -3920,6 +3937,71 @@ async fn direct_api_external_mcp_r1_manifest_revocation_autonomy_invalid_args_an
         vec!["bot_status".to_string()]
     );
     srv_tamper.shutdown();
+
+    let mcp_null_hash = FakeMcpHttpServer::start(None).await;
+    let fake_null_hash = FakeProviderServer::start(vec![
+        FakeStep::Json(tool_call_payload_with_args(
+            runtime,
+            "null-hash-1",
+            exposed_name,
+            json!({ "query": "x" }),
+        )),
+        FakeStep::Json(final_text_payload(runtime, "never")),
+    ])
+    .await;
+    let srv_null_hash = TestServer::start_at_root(temp_dir("mcp-null-hash"), kind).await;
+    configure_loopback_runtime(&srv_null_hash, runtime, model, fake_null_hash.addr, true);
+    let bot_null_hash = "bot-mcp-null-hash";
+    let (_, _, _) = setup_direct_bot(
+        &srv_null_hash,
+        runtime,
+        1_000_000,
+        bot_null_hash,
+        "acc-mcp-null-hash",
+        "bind-mcp-null-hash",
+    )
+    .await;
+    configure_bot_write_and_autonomy(&srv_null_hash, bot_null_hash, "workspace_write", 1).await;
+    seed_direct_api_http_mcp_install(
+        &srv_null_hash,
+        install_id,
+        runtime,
+        bot_null_hash,
+        "read_only",
+        mcp_null_hash.addr,
+        &["lookup_ticket"],
+    );
+    srv_null_hash
+        .db()
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE mcp_marketplace_installs SET tool_manifest_sha256 = NULL WHERE install_id = ?1",
+                [install_id],
+            )?;
+            Ok(())
+        })
+        .expect("clear manifest hash");
+    let (st, sent) = srv_null_hash
+        .send(
+            "POST",
+            &format!("/api/bots/{bot_null_hash}/messages"),
+            Some(&json!({ "content": "null-hash", "clientMessageId": "cm-null-hash" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent}");
+    let msg_id = sent["assistantMessage"]["messageId"]
+        .as_str()
+        .expect("msg id")
+        .to_string();
+    let (phase, _, reason, _) = wait_for_assistant_terminal(&srv_null_hash.db(), &msg_id).await;
+    assert_eq!(phase, "failed");
+    assert_eq!(reason.as_deref(), Some("unknown_tool"));
+    assert!(mcp_null_hash.calls().is_empty());
+    assert_eq!(
+        wire_tool_names(runtime, &fake_null_hash.recorded()[0].1),
+        vec!["bot_status".to_string()]
+    );
+    srv_null_hash.shutdown();
 
     let mcp_cap = FakeMcpHttpServer::start(None).await;
     let fake_cap =
