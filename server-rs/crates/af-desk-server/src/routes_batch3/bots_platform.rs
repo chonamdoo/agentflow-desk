@@ -8049,6 +8049,17 @@ async fn handle_bot_subroute(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            if af_desk_db::write_bots::routine_body_has_precheck_keys(&body)
+                && !crate::http_primitives::is_owner_approval_actor(ctx.actor)
+            {
+                return Some(crate::http_primitives::with_no_store(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "owner_required",
+                    "Only the owner can configure routine precheck commands.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )));
+            }
             let bid = bot_id.clone();
             let direct_api = Arc::clone(&ctx.state.bot.direct_api);
             let data_dir = ctx.data_dir.to_path_buf();
@@ -8181,6 +8192,17 @@ async fn handle_bot_subroute(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                if af_desk_db::write_bots::routine_body_has_precheck_keys(&body)
+                    && !crate::http_primitives::is_owner_approval_actor(ctx.actor)
+                {
+                    return Some(crate::http_primitives::with_no_store(json_error_opts(
+                        StatusCode::FORBIDDEN,
+                        "owner_required",
+                        "Only the owner can configure routine precheck commands.",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )));
+                }
                 let bid = bot_id.clone();
                 let rid_for_resp = rid.clone();
                 let res = run_db(ctx.db, move |db| db.patch_bot_routine(&bid, &rid, &body)).await;

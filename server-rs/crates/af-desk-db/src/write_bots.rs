@@ -722,15 +722,25 @@ impl DeskDb {
         self.bots().mark_bot_run_precheck(run_id)
     }
 
+    pub fn mark_bot_run_running_after_precheck(&self, run_id: &str) -> Result<bool, DbError> {
+        self.bots().mark_bot_run_running_after_precheck(run_id)
+    }
+
     pub fn record_routine_precheck_quiet_skip(
         &self,
         bot_id: &str,
         routine_id: &str,
         run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
         sha256: &str,
     ) -> Result<Value, DbError> {
-        self.bots()
-            .record_routine_precheck_quiet_skip(bot_id, routine_id, run_id, sha256)
+        self.bots().record_routine_precheck_quiet_skip(
+            bot_id,
+            routine_id,
+            run_id,
+            expected_config,
+            sha256,
+        )
     }
 
     pub fn record_routine_precheck_changed(
@@ -738,10 +748,16 @@ impl DeskDb {
         bot_id: &str,
         routine_id: &str,
         run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
         sha256: &str,
     ) -> Result<bool, DbError> {
-        self.bots()
-            .record_routine_precheck_changed(bot_id, routine_id, run_id, sha256)
+        self.bots().record_routine_precheck_changed(
+            bot_id,
+            routine_id,
+            run_id,
+            expected_config,
+            sha256,
+        )
     }
 
     pub fn record_routine_precheck_failure(
@@ -749,10 +765,16 @@ impl DeskDb {
         bot_id: &str,
         routine_id: &str,
         run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
         error_summary: &str,
     ) -> Result<Value, DbError> {
-        self.bots()
-            .record_routine_precheck_failure(bot_id, routine_id, run_id, error_summary)
+        self.bots().record_routine_precheck_failure(
+            bot_id,
+            routine_id,
+            run_id,
+            expected_config,
+            error_summary,
+        )
     }
 
     pub fn try_promote_queued_bot_run(

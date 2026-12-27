@@ -2656,3 +2656,65 @@ async fn duplicate_explicit_bot_id_returns_409_conflict_without_sqlite_leak() {
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn bot_template_import_strips_precheck_keys_and_reports_dropped() {
+    let h = Harness::start("precheck-strip").await;
+    let p = h.port();
+    let recipe = json!({
+        "schema": "agentflow.bot-recipe/2",
+        "name": "Precheck Strip Bot",
+        "role": "Test bot",
+        "category": "ops",
+        "soulTemplate": "Test",
+        "routines": [{
+            "routineId": "rt-strip",
+            "title": "Strip Test",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "UTC",
+            "paused": false,
+            "promptMd": "check",
+            "precheckCommand": "/bin/sh",
+            "precheckArgs": ["-c", "echo hi"],
+            "precheckTimeoutSecs": 15
+        }]
+    });
+    let files = json!([{
+        "relPath": "strip.recipe.json",
+        "contentUtf8": recipe.to_string(),
+    }]);
+    let (st, prev) = req_json(
+        p,
+        "POST",
+        "/api/bots/packs/preview",
+        Some(json!({ "format": "native_recipe_v2", "files": files })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prev}");
+    assert_eq!(prev["preview"]["forced"]["scriptsInert"], true);
+    let rt_obj = prev["preview"]["pack"]["routines"][0]
+        .as_object()
+        .expect("routine object");
+    assert!(!rt_obj.contains_key("precheckCommand"), "{rt_obj:?}");
+    assert!(!rt_obj.contains_key("precheckArgs"), "{rt_obj:?}");
+    assert!(!rt_obj.contains_key("precheckTimeoutSecs"), "{rt_obj:?}");
+    let dropped = prev["lossReport"]["droppedKeys"]
+        .as_array()
+        .expect("droppedKeys");
+    assert!(
+        dropped.iter().any(|v| v == "routines[].precheckCommand"),
+        "{dropped:?}"
+    );
+    assert!(
+        dropped.iter().any(|v| v == "routines[].precheckArgs"),
+        "{dropped:?}"
+    );
+    assert!(
+        dropped
+            .iter()
+            .any(|v| v == "routines[].precheckTimeoutSecs"),
+        "{dropped:?}"
+    );
+    h.shutdown().await;
+}

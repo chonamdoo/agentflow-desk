@@ -3958,7 +3958,16 @@ fn precheck_stderr_preview(stderr: &[u8]) -> String {
     trimmed.chars().take(200).collect()
 }
 
-async fn run_routine_precheck(config: &RoutinePrecheckConfig) -> Result<String, String> {
+enum PrecheckExecOutcome {
+    Ok(String),
+    Failed(String),
+    Cancelled(&'static str, String),
+}
+
+async fn run_routine_precheck(
+    config: &RoutinePrecheckConfig,
+    estop_rx: &mut watch::Receiver<u64>,
+) -> PrecheckExecOutcome {
     use std::process::Stdio;
     let mut cmd = tokio::process::Command::new(&config.command);
     cmd.args(&config.args)
@@ -3976,9 +3985,10 @@ async fn run_routine_precheck(config: &RoutinePrecheckConfig) -> Result<String, 
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("precheck_spawn_failed: {err}"))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return PrecheckExecOutcome::Failed(format!("precheck_spawn_failed: {err}")),
+    };
     let pgid = child.id().unwrap_or(0);
     let mut pg_guard = crate::process_group::ProcessGroupGuard::new(
         (pgid > 0).then_some(pgid),
@@ -3987,12 +3997,12 @@ async fn run_routine_precheck(config: &RoutinePrecheckConfig) -> Result<String, 
     let Some(stdout) = child.stdout.take() else {
         crate::process_group::reap_held_process_group(&mut child, pgid, PRECHECK_REAP_GRACE).await;
         pg_guard.disarm();
-        return Err("precheck_missing_stdout".to_string());
+        return PrecheckExecOutcome::Failed("precheck_missing_stdout".to_string());
     };
     let Some(stderr) = child.stderr.take() else {
         crate::process_group::reap_held_process_group(&mut child, pgid, PRECHECK_REAP_GRACE).await;
         pg_guard.disarm();
-        return Err("precheck_missing_stderr".to_string());
+        return PrecheckExecOutcome::Failed("precheck_missing_stderr".to_string());
     };
 
     enum WaitErr {
@@ -4002,57 +4012,55 @@ async fn run_routine_precheck(config: &RoutinePrecheckConfig) -> Result<String, 
     }
 
     let timeout = Duration::from_secs(config.timeout_secs);
-    let wait_res = tokio::time::timeout(timeout, async {
-        tokio::try_join!(
-            async { child.wait().await.map_err(WaitErr::Io) },
-            async {
-                read_precheck_stream_capped(stdout, MAX_PRECHECK_STDOUT_BYTES)
-                    .await
-                    .map_err(|err| match err {
-                        PrecheckReadErr::Overflow => WaitErr::StdoutOverflow,
-                        PrecheckReadErr::Io(e) => WaitErr::Io(e),
-                    })
-            },
-            async {
-                read_precheck_stream_capped(stderr, MAX_PRECHECK_STDERR_BYTES)
-                    .await
-                    .map_err(|err| match err {
-                        PrecheckReadErr::Overflow => WaitErr::StderrOverflow,
-                        PrecheckReadErr::Io(e) => WaitErr::Io(e),
-                    })
-            },
-        )
-    })
-    .await;
+    let wait_res = tokio::select! {
+        res = tokio::time::timeout(timeout, async {
+            tokio::try_join!(
+                async { child.wait().await.map_err(WaitErr::Io) },
+                async {
+                    read_precheck_stream_capped(stdout, MAX_PRECHECK_STDOUT_BYTES)
+                        .await
+                        .map_err(|err| match err {
+                            PrecheckReadErr::Overflow => WaitErr::StdoutOverflow,
+                            PrecheckReadErr::Io(e) => WaitErr::Io(e),
+                        })
+                },
+                async {
+                    read_precheck_stream_capped(stderr, MAX_PRECHECK_STDERR_BYTES)
+                        .await
+                        .map_err(|err| match err {
+                            PrecheckReadErr::Overflow => WaitErr::StderrOverflow,
+                            PrecheckReadErr::Io(e) => WaitErr::Io(e),
+                        })
+                },
+            )
+        }) => res,
+        _ = estop_rx.changed() => {
+            crate::process_group::reap_held_process_group(&mut child, pgid, PRECHECK_REAP_GRACE)
+                .await;
+            pg_guard.disarm();
+            return PrecheckExecOutcome::Cancelled("ESTOPPED", "estop_active".to_string());
+        }
+    };
+
+    crate::process_group::reap_held_process_group(&mut child, pgid, PRECHECK_REAP_GRACE).await;
+    pg_guard.disarm();
 
     let (status, stdout_bytes, stderr_bytes) = match wait_res {
-        Ok(Ok(triple)) => {
-            pg_guard.disarm();
-            triple
-        }
+        Ok(Ok(triple)) => triple,
         Ok(Err(WaitErr::StdoutOverflow)) => {
-            crate::process_group::reap_held_process_group(&mut child, pgid, PRECHECK_REAP_GRACE)
-                .await;
-            pg_guard.disarm();
-            return Err("precheck_stdout_overflow".to_string());
+            return PrecheckExecOutcome::Failed("precheck_stdout_overflow".to_string());
         }
         Ok(Err(WaitErr::StderrOverflow)) => {
-            crate::process_group::reap_held_process_group(&mut child, pgid, PRECHECK_REAP_GRACE)
-                .await;
-            pg_guard.disarm();
-            return Err("precheck_stderr_overflow".to_string());
+            return PrecheckExecOutcome::Failed("precheck_stderr_overflow".to_string());
         }
         Ok(Err(WaitErr::Io(err))) => {
-            crate::process_group::reap_held_process_group(&mut child, pgid, PRECHECK_REAP_GRACE)
-                .await;
-            pg_guard.disarm();
-            return Err(format!("precheck_io_failed: {err}"));
+            return PrecheckExecOutcome::Failed(format!("precheck_io_failed: {err}"));
         }
         Err(_) => {
-            crate::process_group::reap_held_process_group(&mut child, pgid, PRECHECK_REAP_GRACE)
-                .await;
-            pg_guard.disarm();
-            return Err(format!("precheck_timeout: {}s", config.timeout_secs));
+            return PrecheckExecOutcome::Failed(format!(
+                "precheck_timeout: {}s",
+                config.timeout_secs
+            ));
         }
     };
 
@@ -4063,12 +4071,12 @@ async fn run_routine_precheck(config: &RoutinePrecheckConfig) -> Result<String, 
             None => "precheck_terminated_by_signal".to_string(),
         };
         if preview.is_empty() {
-            return Err(code_label);
+            return PrecheckExecOutcome::Failed(code_label);
         }
-        return Err(format!("{code_label}: {preview}"));
+        return PrecheckExecOutcome::Failed(format!("{code_label}: {preview}"));
     }
 
-    Ok(sha256_lower_hex(&stdout_bytes))
+    PrecheckExecOutcome::Ok(sha256_lower_hex(&stdout_bytes))
 }
 
 fn check_routine_run_preflight(
@@ -4191,6 +4199,7 @@ async fn execute_dispatched_routine_run(
         .await;
         return;
     }
+    let mut estop_rx = runtime.state.subscribe_estop_sweep();
     let pre_bot_id = bot_id.clone();
     let pre_routine_id = routine_id.clone();
     let pre_run_id = run_id.clone();
@@ -4217,9 +4226,14 @@ async fn execute_dispatched_routine_run(
             return;
         }
     };
-    let mut precheck_changed_sha: Option<String> = None;
+    let mut pending_precheck_commit: Option<(RoutinePrecheckConfig, String)> = None;
     if let Some((precheck_cfg, last_sha)) = precheck_info {
-        let precheck_outcome = run_routine_precheck(&precheck_cfg).await;
+        let precheck_outcome = run_routine_precheck(&precheck_cfg, &mut estop_rx).await;
+        if let PrecheckExecOutcome::Cancelled(terminal, reason) = precheck_outcome {
+            drop(gate);
+            finish_routine_run(&runtime, &run_id, terminal, Some(reason)).await;
+            return;
+        }
         if let Some(ref g) = gate
             && let Err(reason) = g.revalidate().await
         {
@@ -4251,41 +4265,68 @@ async fn execute_dispatched_routine_run(
             return;
         }
         match precheck_outcome {
-            Err(err_msg) => {
+            PrecheckExecOutcome::Failed(err_msg) => {
                 let bid = bot_id.clone();
                 let rid = routine_id.clone();
                 let run_id_f = run_id.clone();
-                let _ = run_db(&runtime.db, move |db| {
-                    db.record_routine_precheck_failure(&bid, &rid, &run_id_f, &err_msg)
+                let cfg_f = precheck_cfg.clone();
+                let rec_res = run_db(&runtime.db, move |db| {
+                    db.record_routine_precheck_failure(&bid, &rid, &run_id_f, &cfg_f, &err_msg)
                 })
                 .await;
                 drop(gate);
+                if let Err(err) = rec_res {
+                    finish_routine_run(
+                        &runtime,
+                        &run_id,
+                        "FAILED",
+                        Some(format!("precheck_record_failed: {err}")),
+                    )
+                    .await;
+                    return;
+                }
                 sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                 routine_queue_notify().notify_waiters();
                 return;
             }
-            Ok(sha) if last_sha.as_deref() == Some(sha.as_str()) => {
+            PrecheckExecOutcome::Ok(sha) if last_sha.as_deref() == Some(sha.as_str()) => {
                 let bid = bot_id.clone();
                 let rid = routine_id.clone();
                 let run_id_s = run_id.clone();
-                let _ = run_db(&runtime.db, move |db| {
-                    db.record_routine_precheck_quiet_skip(&bid, &rid, &run_id_s, &sha)
+                let cfg_s = precheck_cfg.clone();
+                let rec_res = run_db(&runtime.db, move |db| {
+                    db.record_routine_precheck_quiet_skip(&bid, &rid, &run_id_s, &cfg_s, &sha)
                 })
                 .await;
                 drop(gate);
+                if let Err(err) = rec_res {
+                    finish_routine_run(
+                        &runtime,
+                        &run_id,
+                        "FAILED",
+                        Some(format!("precheck_record_failed: {err}")),
+                    )
+                    .await;
+                    return;
+                }
                 sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                 routine_queue_notify().notify_waiters();
                 return;
             }
-            Ok(sha) => {
-                precheck_changed_sha = Some(sha);
+            PrecheckExecOutcome::Ok(sha) => {
+                pending_precheck_commit = Some((precheck_cfg, sha));
+            }
+            PrecheckExecOutcome::Cancelled(terminal, reason) => {
+                drop(gate);
+                finish_routine_run(&runtime, &run_id, terminal, Some(reason)).await;
+                return;
             }
         }
     }
     let prep_bot_id = bot_id.clone();
-    let prep_routine_id = routine_id.clone();
     let prep_run_id = run_id.clone();
     let prep_host_mode = runtime.state.current_host_mode();
+    let mark_running_after_precheck = pending_precheck_commit.is_some();
     let prep_body = json!({
         "content": prompt,
         "clientMessageId": format!("routine:{routine_id}:{run_id}"),
@@ -4293,7 +4334,6 @@ async fn execute_dispatched_routine_run(
         "workflowId": workflow_id,
         "workflowRunId": workflow_run_id,
     });
-    let sha_to_commit = precheck_changed_sha.take();
     let prepared = run_db(&runtime.db, move |db| {
         check_routine_run_preflight(
             db,
@@ -4303,15 +4343,8 @@ async fn execute_dispatched_routine_run(
             authorized_estop_epoch,
         )?;
         let out = prepare_bot_chat_turn(db, &prep_bot_id, &prep_body, BotChatOrigin::Routine)?;
-        if out.1.is_some()
-            && let Some(ref sha) = sha_to_commit
-        {
-            let _ = db.record_routine_precheck_changed(
-                &prep_bot_id,
-                &prep_routine_id,
-                &prep_run_id,
-                sha,
-            )?;
+        if out.1.is_some() && mark_running_after_precheck {
+            let _ = db.mark_bot_run_running_after_precheck(&prep_run_id)?;
         }
         Ok(out)
     })
@@ -4353,7 +4386,25 @@ async fn execute_dispatched_routine_run(
     drop(_manual_awake_guard);
     drop(gate);
     let (terminal_state, error_summary) = match outcome {
-        Ok(BotTurnOutcome::Completed(_)) => ("DONE", None),
+        Ok(BotTurnOutcome::Completed(_)) => {
+            if let Some((cfg, sha)) = pending_precheck_commit.take() {
+                let bid = bot_id.clone();
+                let rid = routine_id.clone();
+                let run_id_c = run_id.clone();
+                if let Err(err) = run_db(&runtime.db, move |db| {
+                    let _ =
+                        db.record_routine_precheck_changed(&bid, &rid, &run_id_c, &cfg, &sha)?;
+                    Ok(())
+                })
+                .await
+                {
+                    eprintln!(
+                        "[schedule] failed to commit precheck sha for routine {bot_id}:{routine_id} ({run_id}): {err}"
+                    );
+                }
+            }
+            ("DONE", None)
+        }
         Ok(BotTurnOutcome::Deferred { reason }) => {
             ("CANCELLED", Some(format!("power_gate_deferred:{reason}")))
         }

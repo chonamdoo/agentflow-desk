@@ -2193,7 +2193,7 @@ impl BotsDb<'_> {
                  WHERE r.routine_id IS NOT NULL \
                    AND b.state != 'archived' \
                    AND r.finished_at IS NULL \
-                   AND r.state IN ('RUNNING', 'WAITING_APPROVAL') \
+                   AND r.state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL') \
                    AND {} \
                  ORDER BY r.created_at ASC \
                  LIMIT 200",
@@ -2231,7 +2231,7 @@ impl BotsDb<'_> {
                     "SELECT 1 FROM bot_runs \
                      WHERE bot_id = ?1 AND routine_id = ?2 \
                        AND finished_at IS NULL \
-                       AND state IN ('RUNNING', 'WAITING_APPROVAL') \
+                       AND state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL') \
                      LIMIT 1",
                     params![bot_id, routine_id],
                     |r| r.get(0),

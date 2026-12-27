@@ -42,10 +42,16 @@ pub fn notify_on_conn(
         .unwrap_or((i64::MIN, i64::MIN));
     let streak: Option<(String, i64)> = conn
         .query_row(
-            "SELECT run_id, COUNT(*) OVER () FROM bot_runs \
-             WHERE bot_id = ?1 AND routine_id = ?2 AND state = 'FAILED' \
-               AND finished_at IS NOT NULL AND rowid > ?3 AND (finished_at, rowid) > (?4, ?5) \
-             ORDER BY finished_at, rowid LIMIT 1",
+            "SELECT r.run_id, COUNT(*) OVER () FROM bot_runs r \
+             WHERE r.bot_id = ?1 AND r.routine_id = ?2 AND r.state = 'FAILED' \
+               AND r.finished_at IS NOT NULL AND r.rowid > ?3 AND (r.finished_at, r.rowid) > (?4, ?5) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM bot_run_events e \
+                   WHERE e.run_id = r.run_id \
+                     AND e.type = 'bot.run.failed' \
+                     AND json_extract(e.payload_json, '$.precheckFailed') = 1 \
+               ) \
+             ORDER BY r.finished_at, r.rowid LIMIT 1",
             params![bot_id, routine_id, forgotten, succeeded_at, succeeded_row],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )

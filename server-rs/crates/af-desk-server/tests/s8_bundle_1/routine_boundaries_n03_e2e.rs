@@ -77,8 +77,9 @@ async fn spawn_test_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningSer
     server
 }
 
-async fn send_request(
+async fn send_request_with_token(
     port: u16,
+    token: &str,
     method: &str,
     path: &str,
     json_body: Option<&Value>,
@@ -97,7 +98,7 @@ async fn send_request(
         .method(method)
         .uri(path)
         .header("host", format!("127.0.0.1:{port}"))
-        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+        .header("authorization", format!("Bearer {token}"));
     let body_bytes = match json_body {
         Some(v) => {
             builder = builder.header("content-type", "application/json");
@@ -113,6 +114,15 @@ async fn send_request(
     let collected = resp.into_body().collect().await.expect("read body");
     let val = serde_json::from_slice(&collected.to_bytes()).unwrap_or(Value::Null);
     (status, val)
+}
+
+async fn send_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    json_body: Option<&Value>,
+) -> (StatusCode, Value) {
+    send_request_with_token(port, TEST_TOKEN, method, path, json_body).await
 }
 
 #[test]
@@ -1210,6 +1220,18 @@ async fn routine_precheck_quiet_skip_and_changed_sha_work_across_providers() {
             })
             .expect("query ticks");
         assert_eq!(quiet_ticks, 1);
+        let skip_step_state: String = db
+            .with_conn(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT state FROM bot_run_steps WHERE run_id = ?1 LIMIT 1",
+                        [&run2_id],
+                        |r| r.get(0),
+                    )
+                    .expect("quiet skip step state"))
+            })
+            .expect("query step state");
+        assert_eq!(skip_step_state, "skipped");
 
         fs::write(&state_file, "beta").expect("write changed state");
         let (st3, r3) = send_request(port, "POST", &run_path, Some(&json!({}))).await;
@@ -1383,17 +1405,39 @@ async fn routine_precheck_three_failures_enter_needs_you_and_notify_once_and_suc
             );
         }
 
+        let (sib_st, sib_body) = send_request(
+            port,
+            "POST",
+            &format!("/api/bots/{bot_id}/routines"),
+            Some(&json!({
+                "routineId": "control-enabled",
+                "title": "대조 루틴",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "UTC",
+                "paused": false,
+                "promptMd": "대조"
+            })),
+        )
+        .await;
+        assert!(sib_st.is_success(), "{sib_body}");
+
         let db = DeskDb::open(
             &root.join("data").join("agentflow.db"),
             Some(&af_desk_db::test_support::migrations_dir()),
         )
         .expect("open db");
         let mut sched = RoutineSchedulerState::default();
-        let due = collect_due_routine_slots(&db, &mut sched, 1_767_225_600_000)
+        let due = collect_due_routine_slots(&db, &mut sched, 1_767_258_000_000)
             .expect("collect due slots");
         assert!(
-            due.is_empty(),
-            "needs_you routine must not be scheduled: {due:?}"
+            due.iter()
+                .any(|s| s.routine_id.ends_with(":control-enabled")),
+            "control enabled routine must be due at 09:00 UTC: {due:?}"
+        );
+        assert!(
+            !due.iter().any(|s| s.routine_id.ends_with(":pc-fail")),
+            "needs_you routine must not be scheduled at 09:00 UTC: {due:?}"
         );
 
         fs::remove_file(&fail_flag).expect("remove fail flag");
@@ -1568,6 +1612,354 @@ async fn routine_precheck_timeout_overflow_and_no_precheck_behavior() {
             .lines()
             .count(),
         1
+    );
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routine_precheck_mobile_owner_gate_overlap_orphan_patch_race_estop_and_notice_separation()
+{
+    let root = temp_dir("precheck-r2-guards");
+    let pid_file = root.join("precheck.pid");
+    let fake_cli = root.join("fake-provider.sh");
+    write_fake_cli(&fake_cli, "#!/bin/sh\necho 'provider failed' >&2\nexit 7\n");
+    let slow_precheck = root.join("slow-pc.sh");
+    write_fake_cli(
+        &slow_precheck,
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nsleep 30\necho done\n",
+            pid_file.display()
+        ),
+    );
+    let fail_precheck = root.join("fail-pc.sh");
+    write_fake_cli(&fail_precheck, "#!/bin/sh\necho 'pc fail' >&2\nexit 3\n");
+    let ok_precheck = root.join("ok-pc.sh");
+    write_fake_cli(&ok_precheck, "#!/bin/sh\nprintf 'changed-v1'\n");
+
+    let server = spawn_test_server(&root, Some(fake_cli)).await;
+    let port = server.port();
+
+    let mut selected_bot = None;
+    for provider in SupportedProvider::ALL {
+        let bid =
+            create_bot_for_precheck(port, &format!("r2-guard-{}", provider.id()), provider).await;
+        let (st, body) = send_request(
+            port,
+            "POST",
+            &format!("/api/bots/{bid}/routines"),
+            Some(&json!({
+                "routineId": "slow-rt",
+                "title": "느린 사전확인",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "UTC",
+                "paused": false,
+                "overlapPolicy": "skip",
+                "precheckCommand": slow_precheck.to_str().unwrap(),
+                "precheckTimeoutSecs": 60,
+                "promptMd": "점검"
+            })),
+        )
+        .await;
+        if st == StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(body["error"]["code"], "capability_unavailable", "{body}");
+            continue;
+        }
+        assert!(st.is_success(), "{body}");
+        selected_bot = Some(bid);
+        break;
+    }
+    let bot_id = selected_bot.expect("available provider");
+
+    let (pair_st, pair_code) = send_request(
+        port,
+        "POST",
+        "/api/network/mobile-pair",
+        Some(&json!({ "scope": "mobile:standard", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(pair_st, StatusCode::OK, "{pair_code}");
+    let code = pair_code["code"].as_str().expect("pair code");
+    let (ex_st, ex_body) = send_request(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        Some(&json!({ "code": code, "deviceName": "r2-phone", "scope": "mobile:standard" })),
+    )
+    .await;
+    assert_eq!(ex_st, StatusCode::OK, "{ex_body}");
+    let mobile_token = ex_body["sessionToken"].as_str().expect("sessionToken");
+
+    let (mob_post_st, mob_post_body) = send_request_with_token(
+        port,
+        mobile_token,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(&json!({
+            "routineId": "mob-pc",
+            "title": "모바일 사전확인",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "UTC",
+            "precheckCommand": ok_precheck.to_str().unwrap(),
+            "promptMd": "점검"
+        })),
+    )
+    .await;
+    assert_eq!(mob_post_st, StatusCode::FORBIDDEN, "{mob_post_body}");
+    assert_eq!(mob_post_body["error"]["code"], "owner_required");
+
+    let (mob_patch_st, mob_patch_body) = send_request_with_token(
+        port,
+        mobile_token,
+        "PATCH",
+        &format!("/api/bots/{bot_id}/routines/slow-rt"),
+        Some(&json!({ "precheckCommand": Value::Null })),
+    )
+    .await;
+    assert_eq!(mob_patch_st, StatusCode::FORBIDDEN, "{mob_patch_body}");
+    assert_eq!(mob_patch_body["error"]["code"], "owner_required");
+
+    let (mob_ok_st, mob_ok_body) = send_request_with_token(
+        port,
+        mobile_token,
+        "PATCH",
+        &format!("/api/bots/{bot_id}/routines/slow-rt"),
+        Some(&json!({ "title": "모바일 제목 변경" })),
+    )
+    .await;
+    assert_eq!(mob_ok_st, StatusCode::OK, "{mob_ok_body}");
+
+    let (run_st, run_body) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines/slow-rt/run"),
+        Some(&json!({})),
+    )
+    .await;
+    assert!(run_st.is_success(), "{run_body}");
+    let slow_run_id = run_body["runId"].as_str().expect("slow runId").to_string();
+
+    let db_path = root.join("data").join("agentflow.db");
+    let db =
+        DeskDb::open(&db_path, Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if db.get_bot_run_state(&slow_run_id).ok().flatten().as_deref() == Some("PRECHECK")
+            && pid_file.exists()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "did not enter PRECHECK"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert!(
+        db.has_active_bot_routine_run(&bot_id, &format!("{bot_id}:slow-rt"))
+            .expect("has active"),
+        "PRECHECK must count as active routine run"
+    );
+    let (dup_st, dup_body) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines/slow-rt/run"),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(dup_st, StatusCode::CONFLICT, "{dup_body}");
+    assert_eq!(dup_body["error"]["code"], "routine_run_active");
+
+    let start_estop = tokio::time::Instant::now();
+    let (es_st, es_body) = send_request(
+        port,
+        "POST",
+        "/api/bots/estop",
+        Some(&json!({ "active": true })),
+    )
+    .await;
+    assert!(es_st.is_success(), "{es_body}");
+    let runs_after_estop =
+        wait_for_runs_count(port, &bot_id, 1, |r| r["finishedAt"].is_number()).await;
+    assert_eq!(
+        runs_after_estop[0]["state"], "ESTOPPED",
+        "{runs_after_estop:?}"
+    );
+    assert!(
+        start_estop.elapsed() < Duration::from_secs(10),
+        "E-Stop must cancel in-flight precheck promptly"
+    );
+    let (rel_st, rel_body) = send_request(
+        port,
+        "POST",
+        "/api/bots/estop",
+        Some(&json!({ "active": false })),
+    )
+    .await;
+    assert!(rel_st.is_success(), "{rel_body}");
+
+    let (mixed_st, mixed_rt) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/routines"),
+        Some(&json!({
+            "routineId": "mixed-rt",
+            "title": "혼합 실패 점검",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "UTC",
+            "paused": false,
+            "precheckCommand": fail_precheck.to_str().unwrap(),
+            "precheckTimeoutSecs": 10,
+            "promptMd": "점검"
+        })),
+    )
+    .await;
+    assert!(mixed_st.is_success(), "{mixed_rt}");
+    let mixed_path = format!("/api/bots/{bot_id}/routines/mixed-rt/run");
+    for expected_total in [2usize, 3] {
+        let (st, r) = send_request(port, "POST", &mixed_path, Some(&json!({}))).await;
+        assert!(st.is_success(), "{r}");
+        wait_for_runs_count(port, &bot_id, expected_total, |row| {
+            row["finishedAt"].is_number()
+        })
+        .await;
+    }
+    let (sw_st, sw_body) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/bots/{bot_id}/routines/mixed-rt"),
+        Some(&json!({ "precheckCommand": ok_precheck.to_str().unwrap() })),
+    )
+    .await;
+    assert_eq!(sw_st, StatusCode::OK, "{sw_body}");
+    let (llm_st, llm_run) = send_request(port, "POST", &mixed_path, Some(&json!({}))).await;
+    assert!(llm_st.is_success(), "{llm_run}");
+    let llm_run_id = llm_run["runId"].as_str().expect("llm runId").to_string();
+    let runs_mixed =
+        wait_for_runs_count(port, &bot_id, 4, |row| row["finishedAt"].is_number()).await;
+    assert_eq!(
+        runs_mixed
+            .iter()
+            .find(|r| r["runId"] == llm_run_id)
+            .unwrap()["state"],
+        "FAILED"
+    );
+    let rt_mixed = find_routine(port, &bot_id, "mixed-rt").await;
+    assert!(
+        rt_mixed["lastPrecheckSha256"].is_null(),
+        "failed LLM turn must not commit lastPrecheckSha256: {rt_mixed}"
+    );
+    let (_, inbox_mixed) = send_request(port, "GET", "/api/inbox", None).await;
+    let items_mixed = inbox_mixed
+        .get("items")
+        .unwrap_or(&inbox_mixed)
+        .as_array()
+        .expect("items");
+    let general_notices = items_mixed
+        .iter()
+        .filter(|it| it["kind"] == "run_failed")
+        .count();
+    assert_eq!(
+        general_notices, 0,
+        "2 precheck failures + 1 LLM failure must not emit run_failed notice: {inbox_mixed}"
+    );
+
+    let stale_cfg = af_desk_db::write_bots::RoutinePrecheckConfig {
+        command: fail_precheck.to_str().unwrap().to_string(),
+        args: Vec::new(),
+        timeout_secs: 10,
+    };
+    let race_run = db
+        .create_bot_run(
+            &bot_id,
+            &json!({ "domain": "custom", "routineId": format!("{bot_id}:mixed-rt"), "state": "PRECHECK" }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create race run");
+    let race_run_id = race_run["runId"].as_str().expect("race runId");
+    let stale_applied = db
+        .record_routine_precheck_changed(
+            &bot_id,
+            &format!("{bot_id}:mixed-rt"),
+            race_run_id,
+            &stale_cfg,
+            &sha256_hex(b"stale"),
+        )
+        .expect("stale changed");
+    assert!(
+        !stale_applied,
+        "stale config must not overwrite trigger_routine_state"
+    );
+    let _ = db
+        .record_routine_precheck_failure(
+            &bot_id,
+            &format!("{bot_id}:mixed-rt"),
+            race_run_id,
+            &stale_cfg,
+            "stale failure",
+        )
+        .expect("stale failure");
+    let rt_after_stale = find_routine(port, &bot_id, "mixed-rt").await;
+    assert_eq!(
+        rt_after_stale["consecutivePrecheckFailures"], 0,
+        "{rt_after_stale}"
+    );
+    assert!(
+        rt_after_stale["lastPrecheckSha256"].is_null(),
+        "{rt_after_stale}"
+    );
+
+    let ny_run = db
+        .create_bot_run(
+            &bot_id,
+            &json!({ "domain": "custom", "routineId": format!("{bot_id}:mixed-rt"), "state": "QUEUED" }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create queued run");
+    let ny_run_id = ny_run["runId"].as_str().expect("ny runId");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE trigger_routine_state SET state = 'needs_you' WHERE routine_id = ?1",
+            [format!("{bot_id}:mixed-rt")],
+        )
+        .expect("set needs_you");
+        Ok(())
+    })
+    .expect("update state");
+    assert!(
+        !db.try_promote_queued_bot_run(&bot_id, &format!("{bot_id}:mixed-rt"), ny_run_id)
+            .expect("try promote"),
+        "needs_you routine must block queued promotion"
+    );
+    let promoted = db
+        .promote_ready_queued_routine_runs()
+        .expect("promote ready");
+    assert!(
+        !promoted.iter().any(|r| r["runId"] == ny_run_id),
+        "needs_you routine must be excluded from batch promotion"
+    );
+
+    let orphan_run = db
+        .create_bot_run(
+            &bot_id,
+            &json!({ "domain": "custom", "routineId": format!("{bot_id}:mixed-rt"), "state": "PRECHECK" }),
+            af_desk_db::UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create orphan PRECHECK run");
+    let orphan_id = orphan_run["runId"].as_str().expect("orphan id");
+    let reconciled = db
+        .reconcile_orphaned_bot_routine_runs_on_boot()
+        .expect("reconcile");
+    assert!(reconciled >= 1, "orphan PRECHECK run must be reconciled");
+    assert_eq!(
+        db.get_bot_run_state(orphan_id).expect("state").as_deref(),
+        Some("FAILED")
     );
 
     server.shutdown().await;

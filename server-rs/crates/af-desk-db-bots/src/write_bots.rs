@@ -3654,7 +3654,7 @@ impl BotsDb<'_> {
                             "SELECT run_id FROM bot_runs \
                              WHERE bot_id = ?1 AND routine_id = ?2 \
                                AND finished_at IS NULL \
-                               AND state IN ('RUNNING', 'WAITING_APPROVAL') \
+                               AND state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL') \
                              LIMIT 1",
                             params![bid, canonical_rid],
                             |r| r.get(0),
@@ -7836,18 +7836,33 @@ impl BotsDb<'_> {
         })
     }
 
+    pub fn mark_bot_run_running_after_precheck(&self, run_id: &str) -> Result<bool, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE bot_runs SET state = 'RUNNING', consecutive_failures = 0, updated_at = ?2 \
+                     WHERE run_id = ?1 AND finished_at IS NULL AND state IN ('PRECHECK', 'RUNNING')",
+                    params![run_id, now],
+                )?;
+                Ok(changed > 0)
+            })
+        })
+    }
+
     pub fn record_routine_precheck_quiet_skip(
         &self,
         bot_id: &str,
         routine_id: &str,
         run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
         sha256: &str,
     ) -> Result<Value, DbError> {
         let now = now_millis();
         let tick_id = new_uuid();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let Some((canonical_rid, _, watch_disabled, _)) =
+                let Some((canonical_rid, wm, watch_disabled, _)) =
                     load_routine_cursor_meta_on_conn(tx, bot_id, routine_id)?
                 else {
                     return Err(DbError::NotFound {
@@ -7855,6 +7870,7 @@ impl BotsDb<'_> {
                         message: format!("Routine {routine_id} not found"),
                     });
                 };
+                let config_matches = routine_meta_matches_precheck_config(&wm, expected_config);
                 let changed = tx.execute(
                     "UPDATE bot_runs SET state = 'QUIET_SKIP', tokens_used = 0, \
                      consecutive_failures = 0, updated_at = ?2, finished_at = ?2 \
@@ -7865,24 +7881,26 @@ impl BotsDb<'_> {
                     return Ok(json!({ "runId": run_id, "skipped": false }));
                 }
                 tx.execute(
-                    "UPDATE bot_run_steps SET state = 'succeeded', ended_at = COALESCE(ended_at, ?2) \
+                    "UPDATE bot_run_steps SET state = 'skipped', ended_at = COALESCE(ended_at, ?2) \
                      WHERE run_id = ?1 AND ended_at IS NULL",
                     params![run_id, now],
                 )?;
-                let fallback_state = if watch_disabled { "paused" } else { "enabled" };
-                tx.execute(
-                    "INSERT INTO trigger_routine_state \
-                     (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
-                     VALUES (?1, ?2, ?3, 0, ?4) \
-                     ON CONFLICT(routine_id) DO UPDATE SET \
-                         bot_id = excluded.bot_id, \
-                         last_precheck_sha256 = excluded.last_precheck_sha256, \
-                         consecutive_precheck_failures = 0, \
-                         state = CASE WHEN trigger_routine_state.state = 'needs_you' \
-                                      THEN excluded.state \
-                                      ELSE trigger_routine_state.state END",
-                    params![canonical_rid, bot_id, sha256, fallback_state],
-                )?;
+                if config_matches {
+                    let fallback_state = if watch_disabled { "paused" } else { "enabled" };
+                    tx.execute(
+                        "INSERT INTO trigger_routine_state \
+                         (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
+                         VALUES (?1, ?2, ?3, 0, ?4) \
+                         ON CONFLICT(routine_id) DO UPDATE SET \
+                             bot_id = excluded.bot_id, \
+                             last_precheck_sha256 = excluded.last_precheck_sha256, \
+                             consecutive_precheck_failures = 0, \
+                             state = CASE WHEN trigger_routine_state.state = 'needs_you' \
+                                          THEN excluded.state \
+                                          ELSE trigger_routine_state.state END",
+                        params![canonical_rid, bot_id, sha256, fallback_state],
+                    )?;
+                }
                 tx.execute(
                     "INSERT INTO bot_occurrence_ticks (tick_id, bot_id, routine_id, occurrence_id, result, at) \
                      VALUES (?1, ?2, ?3, NULL, 'quiet_skip', ?4)",
@@ -7901,6 +7919,7 @@ impl BotsDb<'_> {
                     "state": "QUIET_SKIP",
                     "tokensUsed": 0,
                     "precheckSha256": sha256,
+                    "configMatches": config_matches,
                     "finishedAt": now,
                 });
                 append_bot_run_event_on_conn(
@@ -7932,17 +7951,21 @@ impl BotsDb<'_> {
         bot_id: &str,
         routine_id: &str,
         run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
         sha256: &str,
     ) -> Result<bool, DbError> {
         let now = now_millis();
         let tick_id = new_uuid();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let Some((canonical_rid, _, watch_disabled, _)) =
+                let Some((canonical_rid, wm, watch_disabled, _)) =
                     load_routine_cursor_meta_on_conn(tx, bot_id, routine_id)?
                 else {
                     return Ok(false);
                 };
+                if !routine_meta_matches_precheck_config(&wm, expected_config) {
+                    return Ok(false);
+                }
                 let changed = tx.execute(
                     "UPDATE bot_runs SET state = 'RUNNING', consecutive_failures = 0, updated_at = ?2 \
                      WHERE run_id = ?1 AND finished_at IS NULL AND state IN ('PRECHECK', 'RUNNING')",
@@ -7985,6 +8008,7 @@ impl BotsDb<'_> {
         bot_id: &str,
         routine_id: &str,
         run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
         error_summary: &str,
     ) -> Result<Value, DbError> {
         let sanitized_error = sanitize_bot_run_error(Some(error_summary));
@@ -7992,7 +8016,7 @@ impl BotsDb<'_> {
         let tick_id = new_uuid();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let Some((canonical_rid, _, watch_disabled, _)) =
+                let Some((canonical_rid, wm, watch_disabled, _)) =
                     load_routine_cursor_meta_on_conn(tx, bot_id, routine_id)?
                 else {
                     return Err(DbError::NotFound {
@@ -8011,45 +8035,53 @@ impl BotsDb<'_> {
                 if unfinished.is_none() {
                     return Ok(json!({ "runId": run_id, "alreadyTerminal": true }));
                 }
-                let prev_failures: i64 = tx
-                    .query_row(
-                        "SELECT consecutive_precheck_failures FROM trigger_routine_state \
-                         WHERE routine_id = ?1 AND (bot_id = ?2 OR bot_id IS NULL) LIMIT 1",
-                        params![canonical_rid, bot_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .unwrap_or(0);
-                let next_failures = prev_failures.saturating_add(1);
-                let reach_needs_you = next_failures >= PRECHECK_FAILURES_BEFORE_NEEDS_YOU;
-                let fallback_state = if reach_needs_you {
-                    "needs_you"
-                } else if watch_disabled {
-                    "paused"
+                let config_matches = routine_meta_matches_precheck_config(&wm, expected_config);
+                let next_failures = if config_matches {
+                    let prev_failures: i64 = tx
+                        .query_row(
+                            "SELECT consecutive_precheck_failures FROM trigger_routine_state \
+                             WHERE routine_id = ?1 AND (bot_id = ?2 OR bot_id IS NULL) LIMIT 1",
+                            params![canonical_rid, bot_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or(0);
+                    prev_failures.saturating_add(1)
                 } else {
-                    "enabled"
+                    0
                 };
-                if reach_needs_you {
-                    tx.execute(
-                        "INSERT INTO trigger_routine_state \
-                         (routine_id, bot_id, consecutive_precheck_failures, state) \
-                         VALUES (?1, ?2, ?3, 'needs_you') \
-                         ON CONFLICT(routine_id) DO UPDATE SET \
-                             bot_id = excluded.bot_id, \
-                             consecutive_precheck_failures = excluded.consecutive_precheck_failures, \
-                             state = 'needs_you'",
-                        params![canonical_rid, bot_id, next_failures],
-                    )?;
-                } else {
-                    tx.execute(
-                        "INSERT INTO trigger_routine_state \
-                         (routine_id, bot_id, consecutive_precheck_failures, state) \
-                         VALUES (?1, ?2, ?3, ?4) \
-                         ON CONFLICT(routine_id) DO UPDATE SET \
-                             bot_id = excluded.bot_id, \
-                             consecutive_precheck_failures = excluded.consecutive_precheck_failures",
-                        params![canonical_rid, bot_id, next_failures, fallback_state],
-                    )?;
+                let reach_needs_you =
+                    config_matches && next_failures >= PRECHECK_FAILURES_BEFORE_NEEDS_YOU;
+                if config_matches {
+                    let fallback_state = if reach_needs_you {
+                        "needs_you"
+                    } else if watch_disabled {
+                        "paused"
+                    } else {
+                        "enabled"
+                    };
+                    if reach_needs_you {
+                        tx.execute(
+                            "INSERT INTO trigger_routine_state \
+                             (routine_id, bot_id, consecutive_precheck_failures, state) \
+                             VALUES (?1, ?2, ?3, 'needs_you') \
+                             ON CONFLICT(routine_id) DO UPDATE SET \
+                                 bot_id = excluded.bot_id, \
+                                 consecutive_precheck_failures = excluded.consecutive_precheck_failures, \
+                                 state = 'needs_you'",
+                            params![canonical_rid, bot_id, next_failures],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT INTO trigger_routine_state \
+                             (routine_id, bot_id, consecutive_precheck_failures, state) \
+                             VALUES (?1, ?2, ?3, ?4) \
+                             ON CONFLICT(routine_id) DO UPDATE SET \
+                                 bot_id = excluded.bot_id, \
+                                 consecutive_precheck_failures = excluded.consecutive_precheck_failures",
+                            params![canonical_rid, bot_id, next_failures, fallback_state],
+                        )?;
+                    }
                 }
                 tx.execute(
                     "INSERT INTO bot_occurrence_ticks (tick_id, bot_id, routine_id, occurrence_id, result, at) \
@@ -8072,6 +8104,7 @@ impl BotsDb<'_> {
                          WHERE run_id = ?1 AND finished_at IS NULL",
                         params![run_id, next_failures, now],
                     )?;
+                    finalize_linked_workflow_runs_on_conn(tx, bot_id, run_id, "NEEDS_YOU", now)?;
                     ("NEEDS_YOU", "bot.run.updated")
                 } else {
                     tx.execute(
@@ -8088,6 +8121,8 @@ impl BotsDb<'_> {
                     "botId": bot_id,
                     "routineId": canonical_rid,
                     "state": run_state,
+                    "precheckFailed": true,
+                    "configMatches": config_matches,
                     "consecutivePrecheckFailures": next_failures,
                     "error": sanitized_error,
                     "updatedAt": now,
@@ -8111,7 +8146,7 @@ impl BotsDb<'_> {
                         estop: None,
                     },
                 )?;
-                if next_failures == PRECHECK_FAILURES_BEFORE_NEEDS_YOU {
+                if config_matches && next_failures == PRECHECK_FAILURES_BEFORE_NEEDS_YOU {
                     crate::routine_failure_notice::notify_precheck_needs_you_on_conn(
                         tx,
                         bot_id,
@@ -8254,7 +8289,7 @@ impl BotsDb<'_> {
                 let mut stmt = tx.prepare(
                     "SELECT run_id, bot_id, routine_id FROM bot_runs \
                      WHERE routine_id IS NOT NULL AND finished_at IS NULL \
-                       AND state IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_HUMAN_WALL')",
+                       AND state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_HUMAN_WALL')",
                 )?;
                 let orphaned: Vec<(String, String, String)> = stmt
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -8358,7 +8393,7 @@ impl BotsDb<'_> {
                         "SELECT run_id FROM bot_runs \
                          WHERE bot_id = ?1 AND routine_id = ?2 \
                            AND finished_at IS NULL \
-                           AND state IN ('RUNNING', 'WAITING_APPROVAL') \
+                           AND state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL') \
                          LIMIT 1",
                         params![bot_id, canonical_rid],
                         |r| r.get(0),
@@ -8405,7 +8440,7 @@ impl BotsDb<'_> {
                            SELECT 1 FROM bot_runs a \
                            WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \
                              AND a.finished_at IS NULL \
-                             AND a.state IN ('RUNNING', 'WAITING_APPROVAL') \
+                             AND a.state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL') \
                        ) \
                      ORDER BY r.created_at ASC, r.rowid ASC",
                 )?;
@@ -8473,7 +8508,7 @@ impl BotsDb<'_> {
                        SELECT 1 FROM bot_runs a \
                        WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \
                          AND a.finished_at IS NULL \
-                         AND a.state IN ('RUNNING', 'WAITING_APPROVAL') \
+                         AND a.state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL') \
                    ) \
                  ORDER BY r.created_at ASC, r.rowid ASC",
             )?;
@@ -10964,6 +10999,18 @@ pub struct RoutinePrecheckConfig {
     pub timeout_secs: u64,
 }
 
+pub fn routine_body_has_precheck_keys(body: &Value) -> bool {
+    body.as_object()
+        .is_some_and(|obj| obj.keys().any(|k| k.starts_with("precheck")))
+}
+
+fn routine_meta_matches_precheck_config(wm: &Value, expected: &RoutinePrecheckConfig) -> bool {
+    let Some(meta) = wm.get("routineMeta").and_then(Value::as_object) else {
+        return false;
+    };
+    matches!(validate_routine_precheck_meta(meta), Ok(Some(ref current)) if current == expected)
+}
+
 fn validate_routine_precheck_meta(
     meta: &serde_json::Map<String, Value>,
 ) -> Result<Option<RoutinePrecheckConfig>, DbError> {
@@ -11336,6 +11383,7 @@ fn finalize_linked_workflow_runs_on_conn(
     };
     let (wf_status, wf_event) = match target_state {
         "DONE" => ("SUCCEEDED", "workflow.run.completed"),
+        "NEEDS_YOU" => ("NEEDS_YOU", "workflow.run.needs_you"),
         "CANCELLED" | "ESTOPPED" => ("CANCELLED", "workflow.run.cancelled"),
         _ => ("FAILED", "workflow.run.failed"),
     };
@@ -11394,7 +11442,7 @@ fn is_trigger_routine_paused_on_conn(
         .optional()?;
     Ok(state
         .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("paused")))
+        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "paused" | "needs_you")))
 }
 
 fn promote_queued_run_on_conn(
