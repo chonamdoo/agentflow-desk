@@ -1313,8 +1313,9 @@ fn verify_idle_compaction_real_server_journey(cx: &mut App) -> Result<(), String
     let use_invalid_client = Arc::new(AtomicBool::new(false));
     let use_invalid_cb = Arc::clone(&use_invalid_client);
 
-    let dispatched: Arc<Mutex<Vec<(Value, Result<desk_protocol::SettingsDocument, DeskError>)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    type DispatchedSettingsPatches =
+        Arc<Mutex<Vec<(Value, Result<desk_protocol::SettingsDocument, DeskError>)>>>;
+    let dispatched: DispatchedSettingsPatches = Arc::new(Mutex::new(Vec::new()));
     let dispatched_cb = Arc::clone(&dispatched);
     let client_cb = client.clone();
     let rt_cb = Arc::clone(&rt);
@@ -1487,8 +1488,9 @@ fn verify_live_language_real_server_journey(cx: &mut App) -> Result<(), String> 
 
     let use_invalid_client = Arc::new(AtomicBool::new(false));
     let use_invalid_cb = Arc::clone(&use_invalid_client);
-    let dispatched: Arc<Mutex<Vec<(Value, Result<desk_protocol::SettingsDocument, DeskError>)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    type DispatchedSettingsPatches =
+        Arc<Mutex<Vec<(Value, Result<desk_protocol::SettingsDocument, DeskError>)>>>;
+    let dispatched: DispatchedSettingsPatches = Arc::new(Mutex::new(Vec::new()));
     let dispatched_cb = Arc::clone(&dispatched);
     let client_cb = client.clone();
     let rt_cb = Arc::clone(&rt);
@@ -1552,9 +1554,7 @@ fn verify_live_language_real_server_journey(cx: &mut App) -> Result<(), String> 
         ));
     }
     let restart_stop = cx.new(|_| FactoryStopControl::new(|_| false));
-    let restarted_dispatched: Arc<
-        Mutex<Vec<(Value, Result<desk_protocol::SettingsDocument, DeskError>)>>,
-    > = Arc::new(Mutex::new(Vec::new()));
+    let restarted_dispatched: DispatchedSettingsPatches = Arc::new(Mutex::new(Vec::new()));
     let restarted_dispatched_cb = Arc::clone(&restarted_dispatched);
     let restarted_client_cb = client.clone();
     let restarted_rt_cb = Arc::clone(&rt);

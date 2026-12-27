@@ -319,7 +319,7 @@ fn claude_isolation_args_separate_session_bot_and_af_worker() {
             "--no-session-persistence",
         ]
     );
-    for pair in CLAUDE_BOT_ISOLATION_ARGS.chunks_exact(2) {
+    for pair in CLAUDE_BOT_ISOLATION_ARGS.as_chunks::<2>().0 {
         assert!(
             bot_args.windows(2).any(|w| w == pair),
             "Bot missing {:?}: {bot_args:?}",

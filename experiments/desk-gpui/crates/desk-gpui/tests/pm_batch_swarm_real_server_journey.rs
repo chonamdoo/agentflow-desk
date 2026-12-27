@@ -844,13 +844,12 @@ esac
 fn write_synthetic_af_cli(
     bin_dir: &Path,
     data_dir: &Path,
-    board_file: &Path,
-    board_seq_file: &Path,
-    projects_map_file: &Path,
+    state_files: (&Path, &Path, &Path),
     af_worktrees_dir: &Path,
-    start_log: &Path,
-    act_log: &Path,
+    logs: (&Path, &Path),
 ) -> PathBuf {
+    let (board_file, board_seq_file, projects_map_file) = state_files;
+    let (start_log, act_log) = logs;
     std::fs::create_dir_all(bin_dir).expect("create bin dir");
     std::fs::create_dir_all(data_dir).expect("create data dir");
     std::fs::create_dir_all(af_worktrees_dir).expect("create af worktrees dir");
@@ -1193,7 +1192,7 @@ fn pair_mobile_client(base_url: &str, owner_token: &str, request: &Value) -> Des
         .as_str()
         .expect("mobile sessionToken")
         .to_string();
-    let cfg = DeskConfig::new(base_url.to_string(), session_token).expect("mobile config");
+    let cfg = DeskConfig::new(base_url, session_token).expect("mobile config");
     DeskClient::new(cfg).expect("mobile client")
 }
 
@@ -1663,8 +1662,7 @@ fn next_board_seq(board_seq_file: &Path) -> u64 {
 }
 
 fn write_board_state(
-    board_file: &Path,
-    board_seq_file: &Path,
+    board_files: (&Path, &Path),
     data_dir: &Path,
     project_id: &str,
     repo_dir: &Path,
@@ -1672,6 +1670,7 @@ fn write_board_state(
     cards: Value,
     runs: Value,
 ) {
+    let (board_file, board_seq_file) = board_files;
     let mut fixtures = Vec::with_capacity(1 + extra_projects.len());
     fixtures.push(BoardProjectFixture {
         id: project_id,
@@ -5965,12 +5964,9 @@ pub fn run() {
     let af_bin = write_synthetic_af_cli(
         &bin_dir,
         &data_dir,
-        &board_file,
-        &board_seq_file,
-        &projects_map_file,
+        (&board_file, &board_seq_file, &projects_map_file),
         &af_worktrees_dir,
-        &start_log,
-        &act_log,
+        (&start_log, &act_log),
     );
     let (base_url, server_data_dir, server_guard) =
         start_isolated_desk_server(&root, &bin_dir, &af_bin, &token, 0);
@@ -6314,8 +6310,7 @@ pub fn run() {
     let run_s3_wt = ensure_af_run_worktree(&repo_a, &af_worktrees_dir, &run_s3);
 
     write_board_state(
-        &board_file,
-        &board_seq_file,
+        (&board_file, &board_seq_file),
         &server_data_dir,
         &proj_a,
         &repo_a,
@@ -6717,8 +6712,7 @@ pub fn run() {
     assert_eq!(act_records[0]["if_unanswered"], true);
 
     write_board_state(
-        &board_file,
-        &board_seq_file,
+        (&board_file, &board_seq_file),
         &server_data_dir,
         &proj_a,
         &repo_a,
@@ -6842,8 +6836,7 @@ pub fn run() {
     let s2_card_key = format!("card:{s2_retried_slice_id}");
     let retried_run_wt = ensure_af_run_worktree(&repo_a, &af_worktrees_dir, &retried_run_id);
     write_board_state(
-        &board_file,
-        &board_seq_file,
+        (&board_file, &board_seq_file),
         &server_data_dir,
         &proj_a,
         &repo_a,

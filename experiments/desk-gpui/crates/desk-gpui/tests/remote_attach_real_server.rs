@@ -394,11 +394,10 @@ async fn check_host_note(
     win: AnyWindowHandle,
     cx: &mut gpui::AsyncApp,
     url: &str,
-    resume_ready: &Path,
-    resume_held: &Path,
-    resume_log: &Path,
+    resume_paths: (&Path, &Path, &Path),
     allow_connecting: impl Fn(),
 ) {
+    let (resume_ready, resume_held, resume_log) = resume_paths;
     let wait = Duration::from_secs(5);
     let runtime = app_entity
         .read_with(cx, |app, _| app.backend.runtime.handle().clone())
@@ -1044,9 +1043,7 @@ pub fn run() {
                     win_handle,
                     cx,
                     &attach_url_test,
-                    &resume_ready,
-                    &resume_held,
-                    &resume_log,
+                    (&resume_ready, &resume_held, &resume_log),
                     allow_connecting,
                 )
                 .await;

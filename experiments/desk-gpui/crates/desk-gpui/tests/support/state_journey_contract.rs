@@ -350,9 +350,7 @@ impl fmt::Debug for GpuiJourneySigningKey {
 
 impl Drop for GpuiJourneySigningKey {
     fn drop(&mut self) {
-        for byte in &mut self.secret {
-            *byte = 0;
-        }
+        self.secret.fill(0);
         compiler_fence(Ordering::SeqCst);
     }
 }
@@ -1222,7 +1220,7 @@ fn decode_hex(raw: &str) -> Option<Vec<u8>> {
     }
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(pair[0])?;
         let lo = hex_nibble(pair[1])?;
         out.push((hi << 4) | lo);

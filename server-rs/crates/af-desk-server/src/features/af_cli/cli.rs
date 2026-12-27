@@ -4887,10 +4887,10 @@ mod tests {
 
     #[test]
     fn is_uuidv7_requires_the_rfc_variant_nibble() {
-        for variant in [b'8', b'9', b'a', b'b'] {
+        for variant in *b"89ab" {
             assert!(super::is_uuidv7(&with_byte(RUN, 19, variant)));
         }
-        for variant in [b'0', b'7', b'c', b'f', b'A'] {
+        for variant in *b"07cfA" {
             let run = with_byte(RUN, 19, variant);
             assert!(!super::is_uuidv7(&run), "{run}");
             let err = build_af_op_argv("abort-run", &json!({"project": "p1", "run": run}))

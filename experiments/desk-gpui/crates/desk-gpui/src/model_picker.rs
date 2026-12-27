@@ -55,7 +55,6 @@ pub enum ModelSelectionSource {
     RoleDefault,
     ProviderDefault,
     WorkflowDefault,
-    WorkflowStepOverride,
     RunManualOverride,
 }
 
@@ -68,7 +67,6 @@ impl ModelSelectionSource {
             Self::RoleDefault => "역할 기본값",
             Self::ProviderDefault => "프로바이더 기본값",
             Self::WorkflowDefault => "흐름 기본값",
-            Self::WorkflowStepOverride => "단계 예외",
             Self::RunManualOverride => "이번 실행에서 변경",
         }
     }
@@ -81,8 +79,6 @@ pub enum ModelApplyScope {
     HomeRoleDefault,
     RoleDefault(&'static str),
     ThisRun,
-    WorkflowDefault,
-    WorkflowStep,
 }
 
 impl ModelApplyScope {
@@ -95,8 +91,6 @@ impl ModelApplyScope {
             Self::RoleDefault("agent") => "코딩 에이전트 역할",
             Self::RoleDefault(_) => "홈 기본 역할",
             Self::ThisRun => "이번 실행",
-            Self::WorkflowDefault => "흐름 기본값",
-            Self::WorkflowStep => "단계 예외",
         }
     }
 }

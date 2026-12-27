@@ -1710,10 +1710,11 @@ async fn verify_browser_wall_real_server_journey(
         let _ = window.update(cx, |_, win, cx| {
             win.draw(cx).clear();
         });
-        let map = probe.lock().unwrap();
-        let has_collapsed = map.contains_key("bots-browser-wall-collapsed-card")
-            && !map.contains_key("bots-browser-wall-card");
-        drop(map);
+        let has_collapsed = {
+            let map = probe.lock().unwrap();
+            map.contains_key("bots-browser-wall-collapsed-card")
+                && !map.contains_key("bots-browser-wall-card")
+        };
         if has_collapsed && observe_node_center(cx, window, "bots-browser-wall-reopen").is_some() {
             collapsed_ok = true;
             break;

@@ -2025,7 +2025,7 @@ fn decode_artifact_preview(
                 let mut pixels = decoded.into_rgba8();
                 let (width, height) = pixels.dimensions();
                 if width > 0 && height > 0 {
-                    for pixel in pixels.chunks_exact_mut(4) {
+                    for pixel in pixels.as_chunks_mut::<4>().0 {
                         pixel.swap(0, 2);
                     }
                     let render_image = Arc::new(RenderImage::new([Frame::new(pixels)]));

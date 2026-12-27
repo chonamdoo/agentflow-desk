@@ -354,12 +354,10 @@ pub fn evaluate_budget_progress(
     if !entry.budget.enabled {
         let spent = entry.spent_usd.unwrap_or(0.0).max(0.0);
         let limit = entry.budget.limit_usd;
-        let percent = entry.percent.unwrap_or_else(|| {
-            if limit > 0.0 {
-                (spent / limit) * 100.0
-            } else {
-                0.0
-            }
+        let percent = entry.percent.unwrap_or(if limit > 0.0 {
+            (spent / limit) * 100.0
+        } else {
+            0.0
         });
         return (spent, percent, "비활성", StatusTone::Idle);
     }
@@ -368,12 +366,10 @@ pub fn evaluate_budget_progress(
     }
     let spent = entry.spent_usd.unwrap_or(0.0).max(0.0);
     let limit = entry.budget.limit_usd;
-    let percent = entry.percent.unwrap_or_else(|| {
-        if limit > 0.0 {
-            (spent / limit) * 100.0
-        } else {
-            0.0
-        }
+    let percent = entry.percent.unwrap_or(if limit > 0.0 {
+        (spent / limit) * 100.0
+    } else {
+        0.0
     });
     let state = entry.state.as_deref().unwrap_or(if percent >= 100.0 {
         "exceeded"
