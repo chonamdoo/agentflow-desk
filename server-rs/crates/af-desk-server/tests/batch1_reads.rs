@@ -2367,3 +2367,346 @@ async fn check_project_review_outcomes(port: u16, data: &std::path::Path, root: 
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
+
+async fn send_get_with_bearer(
+    port: u16,
+    path_and_query: &str,
+    bearer: &str,
+) -> (StatusCode, Vec<(String, String)>, Vec<u8>) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(path_and_query)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {bearer}"))
+        .body(Empty::<bytes::Bytes>::new())
+        .expect("build req");
+    let resp = sender.send_request(req).await.expect("send req");
+    let status = resp.status();
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes()
+        .to_vec();
+    (status, headers, body)
+}
+
+#[tokio::test]
+async fn cd_g6_turn_timing_and_readonly_harness_diagnostics_enforce_scope_and_kill_switch() {
+    use af_desk_server::routes_batch2::{
+        PairExchangeInput, SCOPE_MOBILE_READONLY, SCOPE_MOBILE_STANDARD,
+    };
+
+    let root = temp_dir("cd-g6");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let proj_dir = root.join("proj");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj");
+
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-cd-g6".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        instance_id: "inst-cd-g6".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir.clone(),
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+
+    let server = af_desk_server::server::spawn_server_with_isolated_discovery(
+        cfg,
+        root.join("home"),
+        root.join("bin"),
+        true,
+    )
+    .await
+    .expect("spawn test server");
+    let port = server.port();
+    let state = server.state();
+    let db = state.db.as_ref().expect("db handle");
+    let proj_str = proj_dir.display().to_string();
+    let started_at = chrono::Utc::now().to_rfc3339();
+    let provider_id = af_desk_server::providers::SupportedProvider::ALL[0].id();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES ('p1', 'local', 'Demo', 'demo', ?1, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+            [&proj_str],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+             VALUES ('s1', 'p1', 'agent', '{\"kind\":\"human\"}', 'TimingCheck', 'wk1', '{\"kind\":\"repo\"}', ?2, 'assisted', 'running', ?1, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+            af_desk_db::rusqlite::params![&proj_str, provider_id],
+        )?;
+        conn.execute(
+            "INSERT INTO threads (session_id, id, created_at) VALUES ('s1', 'th1', '2026-12-27T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES ('s1', 'tu1', 'th1', 'running', ?1)",
+            [&started_at],
+        )?;
+        Ok(())
+    })
+    .expect("seed active turn");
+
+    let counts_before: (i64, i64, i64) = db
+        .with_conn(|conn| {
+            Ok((
+                conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?,
+            ))
+        })
+        .expect("counts before");
+
+    let (st_unauth, _, _) = send_get(port, "/api/diagnostics/harness", false).await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let host_authority = format!("127.0.0.1:{port}");
+    for scope in [SCOPE_MOBILE_READONLY, SCOPE_MOBILE_STANDARD] {
+        let code = state.batch2_state.issue_pair_code(
+            host_authority.clone(),
+            "env-test".to_string(),
+            scope.to_string(),
+        );
+        let exchanged = state
+            .batch2_state
+            .exchange_pair_code(PairExchangeInput {
+                code: code.code,
+                device_name: "Phone".to_string(),
+                platform: Some("ios".to_string()),
+                requested_scope: Some(scope.to_string()),
+                env: Some("env-test".to_string()),
+                host: Some(host_authority.clone()),
+                biometric_public_key: None,
+                node_id: None,
+                requested_project_ids: None,
+                requested_platforms: None,
+            })
+            .expect("exchange pair code");
+        let (st_mobile, _, body_mobile) =
+            send_get_with_bearer(port, "/api/diagnostics/harness", &exchanged.session_token).await;
+        assert_eq!(
+            st_mobile,
+            StatusCode::FORBIDDEN,
+            "scope={scope} body={}",
+            String::from_utf8_lossy(&body_mobile)
+        );
+    }
+
+    let (st_diag, diag_headers, diag_body) = send_get(port, "/api/diagnostics/harness", true).await;
+    assert_eq!(
+        st_diag,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&diag_body)
+    );
+    assert!(
+        diag_headers
+            .iter()
+            .any(|(k, v)| k == "cache-control" && v.contains("no-store"))
+    );
+    let diag_text = String::from_utf8_lossy(&diag_body);
+    assert!(!diag_text.contains(TEST_TOKEN));
+    assert!(!diag_text.contains(&data_dir.display().to_string()));
+    let diag: Value = serde_json::from_slice(&diag_body).expect("diag json");
+    assert_eq!(diag["schema"], "afdesk.harness-diagnostics.v1");
+    assert_eq!(diag["readOnly"], true);
+    assert_eq!(diag["isRunDoneTruth"], false);
+    assert_eq!(diag["classBDisabled"], false);
+    assert_eq!(diag["turnBudget"]["turnTimingEnabled"], true);
+    assert_eq!(diag["turnBudget"]["activeTurnCount"], 1);
+    assert_eq!(diag["turnBudget"]["activeTurns"][0]["turnId"], "tu1");
+    assert_eq!(
+        diag["turnBudget"]["activeTurns"][0]["timing"]["isRunDoneTruth"],
+        false
+    );
+    let expected_providers: Vec<&str> = af_desk_server::providers::SupportedProvider::ALL
+        .into_iter()
+        .map(|p| p.descriptor().id)
+        .collect();
+    let actual_providers: Vec<&str> = diag["providers"]
+        .as_array()
+        .expect("providers array")
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(actual_providers, expected_providers);
+
+    for session_route in ["/api/sessions/s1", "/api/sessions/s1/snapshot"] {
+        let (st, headers, body) = send_get(port, session_route, true).await;
+        assert_eq!(st, StatusCode::OK, "{session_route}");
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "cache-control" && v.contains("no-store")),
+            "{session_route}"
+        );
+        let payload: Value = serde_json::from_slice(&body).expect("session payload");
+        let timing = &payload["turnTiming"];
+        assert_eq!(timing["turnId"], "tu1", "{session_route}");
+        assert_eq!(timing["isRunDoneTruth"], false, "{session_route}");
+        assert!(
+            timing["budgetMs"].as_u64().unwrap_or(0) > 0,
+            "{session_route}"
+        );
+        assert!(
+            timing["remainingMs"].as_u64().unwrap_or(u64::MAX)
+                <= timing["budgetMs"].as_u64().unwrap_or(0),
+            "{session_route}"
+        );
+    }
+
+    let counts_after: (i64, i64, i64) = db
+        .with_conn(|conn| {
+            Ok((
+                conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?,
+            ))
+        })
+        .expect("counts after");
+    assert_eq!(counts_before, counts_after);
+
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cd_g6_class_b_off_subprocess_omits_turn_timing_and_reports_disabled() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let root = temp_dir("cd-g6-off");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = root.join("home");
+    let proj_dir = root.join("proj");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj");
+    let token_path = root.join("token.txt");
+    fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    cmd.env("HOME", &home_dir)
+        .env("AFDESK_B_OFF", "1")
+        .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .env_remove("AF_BIN")
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().expect("token path"),
+            "--lock-home",
+            lock_dir.to_str().expect("lock path"),
+            "--data-dir",
+            data_dir.to_str().expect("data path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().expect("spawn server");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut line = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut line)
+        .expect("read ready");
+    let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+    let port = ready["port"].as_u64().expect("port") as u16;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+            drop(stream);
+            if send_get(port, "/api/health", false).await.0 == StatusCode::OK {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "server unhealthy");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let db_path = data_dir.join("agentflow.db");
+    let conn = af_desk_db::rusqlite::Connection::open(&db_path).expect("open db");
+    let proj_str = proj_dir.display().to_string();
+    let started_at = chrono::Utc::now().to_rfc3339();
+    let provider_id = af_desk_server::providers::SupportedProvider::ALL[0].id();
+    conn.execute(
+        "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+         VALUES ('p1', 'local', 'Demo', 'demo', ?1, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+        [&proj_str],
+    )
+    .expect("seed project");
+    conn.execute(
+        "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+         VALUES ('s1', 'p1', 'agent', '{\"kind\":\"human\"}', 'OffCheck', 'wk1', '{\"kind\":\"repo\"}', ?2, 'assisted', 'running', ?1, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+        af_desk_db::rusqlite::params![&proj_str, provider_id],
+    )
+    .expect("seed session");
+    conn.execute(
+        "INSERT INTO threads (session_id, id, created_at) VALUES ('s1', 'th1', '2026-12-27T00:00:00Z')",
+        [],
+    )
+    .expect("seed thread");
+    conn.execute(
+        "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES ('s1', 'tu1', 'th1', 'running', ?1)",
+        [&started_at],
+    )
+    .expect("seed turn");
+    drop(conn);
+
+    let (st_diag, _, body_diag) = send_get(port, "/api/diagnostics/harness", true).await;
+    assert_eq!(st_diag, StatusCode::OK);
+    let diag: Value = serde_json::from_slice(&body_diag).expect("diag json");
+    assert_eq!(diag["classBDisabled"], true);
+    assert_eq!(diag["turnBudget"]["turnTimingEnabled"], false);
+    assert_eq!(diag["turnBudget"]["activeTurnCount"], 0);
+    assert_eq!(diag["turnBudget"]["activeTurns"], serde_json::json!([]));
+
+    for session_route in ["/api/sessions/s1", "/api/sessions/s1/snapshot"] {
+        let (st, _, body) = send_get(port, session_route, true).await;
+        assert_eq!(st, StatusCode::OK, "{session_route}");
+        let payload: Value = serde_json::from_slice(&body).expect("session json");
+        assert!(payload.get("turnTiming").is_none(), "{session_route}");
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&root);
+}

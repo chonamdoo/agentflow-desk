@@ -1303,6 +1303,7 @@ pub fn is_cds_denied_path_with_flags(
         || matches_path_prefix(path, "/api/bots/backups")
         || matches_path_prefix(path, "/api/studios/backup")
         || matches_path_prefix(path, "/api/lsp")
+        || matches_path_prefix(path, "/api/diagnostics/harness")
         || matches_path_prefix(path, "/api/updates/deployment")
         || is_provider_update_path(path)
     {

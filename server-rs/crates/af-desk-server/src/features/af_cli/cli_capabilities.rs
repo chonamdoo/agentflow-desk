@@ -380,6 +380,10 @@ impl AfCliCapabilityProbe {
         Some(entry.caps.clone())
     }
 
+    pub fn cached_version(&self) -> Option<String> {
+        self.cached_capabilities().map(|caps| caps.version)
+    }
+
     pub fn cached_summary(self: &Arc<Self>) -> Option<AfCliCapabilitySummary> {
         let summary = self.cached_capabilities().map(|caps| caps.summary());
         if summary.is_none() {

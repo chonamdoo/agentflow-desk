@@ -251,6 +251,11 @@ pub const MOBILE_READ_ROUTE_POLICIES: &[MobileReadRoutePolicy] = &[
         MobileReadScopePolicy::DeniedForMobile,
     ),
     route_policy(
+        "/api/diagnostics/harness",
+        "/api/diagnostics/harness",
+        MobileReadScopePolicy::DeniedForMobile,
+    ),
+    route_policy(
         "/api/providers/*/update",
         "/api/providers/codex/update",
         MobileReadScopePolicy::DeniedForMobile,

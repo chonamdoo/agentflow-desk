@@ -227,10 +227,16 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     &detail.queued_messages,
                     is_owner,
                 );
+                let turn_timing =
+                    crate::turn_budget_diagnostics::compute_active_turn_timing_now(&detail.turns);
+                let has_turn_timing = turn_timing.is_some();
                 let mut detail = serde_json::to_value(&detail)?;
                 detail["session"] = session;
                 detail["queuedMessages"] = Value::Array(queued_messages);
-                Ok((detail, attached_control))
+                if let Some(timing) = turn_timing {
+                    detail["turnTiming"] = serde_json::to_value(timing)?;
+                }
+                Ok((detail, attached_control || has_turn_timing))
             })
             .await;
             Some(match res {
@@ -359,9 +365,15 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 );
                 aliases.session(&mut snapshot.session);
                 let session = with_limit_resume(db, &data_dir, &snapshot.session)?;
+                let turn_timing =
+                    crate::turn_budget_diagnostics::compute_active_turn_timing_now(&snapshot.turns);
+                let has_turn_timing = turn_timing.is_some();
                 let mut detail = serde_json::to_value(&snapshot)?;
                 detail["session"] = session;
-                Ok((detail, attached_control))
+                if let Some(timing) = turn_timing {
+                    detail["turnTiming"] = serde_json::to_value(timing)?;
+                }
+                Ok((detail, attached_control || has_turn_timing))
             })
             .await;
             Some(match res {
