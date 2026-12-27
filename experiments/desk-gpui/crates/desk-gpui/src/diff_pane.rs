@@ -7446,121 +7446,34 @@ mod tests {
     }
 
     #[test]
-    fn theo_4_10wh_tree_cache_hit_and_viewer_lines_benchmark() {
-        let mut entries = Vec::with_capacity(5000);
-        let mut expanded = HashSet::from(["crates".to_string()]);
-        let mut changed = Vec::with_capacity(200);
-        for module in 0..20usize {
-            let mod_dir = format!("crates/mod-{module:02}");
-            expanded.insert(mod_dir.clone());
-            for sub in 0..10usize {
-                let sub_dir = format!("{mod_dir}/sub-{sub:02}");
-                expanded.insert(sub_dir.clone());
-                for file in 0..25usize {
-                    let path = format!("{sub_dir}/file_{file:02}.rs");
-                    entries.push(SessionFileEntry {
-                        path: path.clone(),
-                        kind: "file".to_string(),
-                        size_bytes: Some(1024 + file as u64),
-                    });
-                    if file == 0 {
-                        changed.push(ChangedFileSummary {
-                            path,
-                            change: DiffChange::Modify,
-                            additions: 4,
-                            deletions: 2,
-                            stats_measured: true,
-                        });
-                    }
-                }
-            }
-        }
-        assert_eq!(entries.len(), 5000);
-        assert_eq!(changed.len(), 200);
-
-        let warmup = build_tree_rows(&entries, &changed, &expanded, "", false);
-        assert_eq!(warmup.len(), 5221);
-        let uncached_iters = 5u32;
-        let uncached_start = std::time::Instant::now();
-        for _ in 0..uncached_iters {
-            let rows = std::hint::black_box(build_tree_rows(
-                std::hint::black_box(&entries),
-                std::hint::black_box(&changed),
-                std::hint::black_box(&expanded),
-                "",
-                false,
-            ));
-            assert_eq!(rows.len(), warmup.len());
-        }
-        let uncached_us =
-            uncached_start.elapsed().as_secs_f64() * 1_000_000.0 / uncached_iters as f64;
+    fn cache_hits_return_same_arc_for_tree_and_viewer_lines() {
+        let entries = sample_entries();
+        let changed = vec![ChangedFileSummary {
+            path: "src/ui/panel.rs".to_string(),
+            change: DiffChange::Modify,
+            additions: 4,
+            deletions: 2,
+            stats_measured: true,
+        }];
+        let expanded = HashSet::from(["src".to_string(), "src/ui".to_string()]);
+        let expected = build_tree_rows(&entries, &changed, &expanded, "", false);
 
         let mut tree_cache: Option<TreeCache> = None;
-        let cached_first =
+        let first =
             cached_tree_rows_with(&mut tree_cache, 1, &entries, &changed, &expanded, "", false);
-        assert_eq!(cached_first.as_slice(), warmup.as_slice());
+        let hit =
+            cached_tree_rows_with(&mut tree_cache, 1, &entries, &changed, &expanded, "", false);
+        assert_eq!(first.as_slice(), expected.as_slice());
+        assert!(Arc::ptr_eq(&first, &hit));
 
-        let hit_iters = 200u32;
-        let hit_start = std::time::Instant::now();
-        for _ in 0..hit_iters {
-            let hit = std::hint::black_box(cached_tree_rows_with(
-                &mut tree_cache,
-                1,
-                std::hint::black_box(&entries),
-                std::hint::black_box(&changed),
-                std::hint::black_box(&expanded),
-                "",
-                false,
-            ));
-            assert!(Arc::ptr_eq(&cached_first, &hit));
-        }
-        let cached_hit_us = hit_start.elapsed().as_secs_f64() * 1_000_000.0 / hit_iters as f64;
-        let tree_speedup = uncached_us / cached_hit_us.max(f64::EPSILON);
-        println!(
-            "theo_4_10wh tree_rows(5000): uncached={uncached_us:.1}us cached_hit={cached_hit_us:.2}us speedup={tree_speedup:.1}x rows={}",
-            cached_first.len()
-        );
-        assert!(cached_hit_us < uncached_us);
-
-        let mut big_content = String::with_capacity(1024 * 1024 + 64);
-        let sample_line = "pub fn handle_frame(state: &mut PaneState, idx: usize) -> bool { state.rows.len() > idx }\n";
-        while big_content.len() < 1024 * 1024 {
-            big_content.push_str(sample_line);
-        }
-
-        let viewer_uncached_iters = 10u32;
-        let viewer_uncached_start = std::time::Instant::now();
-        let mut viewer_line_count = 0usize;
-        for _ in 0..viewer_uncached_iters {
-            let lines: Vec<String> = std::hint::black_box(&big_content)
-                .lines()
-                .map(str::to_string)
-                .collect();
-            viewer_line_count = std::hint::black_box(lines.len());
-        }
-        let viewer_uncached_us = viewer_uncached_start.elapsed().as_secs_f64() * 1_000_000.0
-            / viewer_uncached_iters as f64;
-
+        let content = "alpha\nbeta\ngamma\n";
         let mut viewer_cache: Option<ViewerLinesCache> = None;
-        let viewer_first = cached_viewer_lines_with(&mut viewer_cache, 1, &big_content);
-        assert_eq!(viewer_first.len(), viewer_line_count);
-
-        let viewer_hit_iters = 500u32;
-        let viewer_hit_start = std::time::Instant::now();
-        for _ in 0..viewer_hit_iters {
-            let hit = std::hint::black_box(cached_viewer_lines_with(
-                &mut viewer_cache,
-                1,
-                std::hint::black_box(&big_content),
-            ));
-            assert!(Arc::ptr_eq(&viewer_first, &hit));
-        }
-        let viewer_cached_hit_us =
-            viewer_hit_start.elapsed().as_secs_f64() * 1_000_000.0 / viewer_hit_iters as f64;
-        let viewer_speedup = viewer_uncached_us / viewer_cached_hit_us.max(f64::EPSILON);
-        println!(
-            "theo_4_10wh viewer_lines(1MiB, {viewer_line_count} lines): uncached={viewer_uncached_us:.1}us cached_hit={viewer_cached_hit_us:.3}us speedup={viewer_speedup:.1}x"
+        let v_first = cached_viewer_lines_with(&mut viewer_cache, 1, content);
+        let v_hit = cached_viewer_lines_with(&mut viewer_cache, 1, content);
+        assert_eq!(
+            v_first.iter().map(SharedString::as_ref).collect::<Vec<_>>(),
+            content.lines().collect::<Vec<_>>()
         );
-        assert!(viewer_cached_hit_us < viewer_uncached_us);
+        assert!(Arc::ptr_eq(&v_first, &v_hit));
     }
 }

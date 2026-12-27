@@ -1,6 +1,12 @@
 use super::*;
-use crate::diff_pane::{DiffPaneCallbacks, DiffScopeChoice};
-use desk_protocol::{DeskConfig, StartSessionOutcome, StartSessionRequest};
+use crate::diff_pane::{DiffPaneCallbacks, DiffScopeChoice, build_tree_rows};
+use desk_protocol::types::{
+    SessionFileListResponse, SessionGitStatusFile, SessionGitStatusResponse,
+};
+use desk_protocol::{
+    DeskConfig, DiffChange, DiffFile, DiffResult, DiffScope, StartSessionOutcome,
+    StartSessionRequest,
+};
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, AsyncApp, Entity, EntityInputHandler,
     WindowOptions,
@@ -224,7 +230,7 @@ fn host() -> (Fixture, DeskClient, String) {
         .arg(crate::test_server_bin::migrations_dir())
         .stdout(Stdio::piped())
         .spawn()
-        .unwrap();
+        .expect("spawn af-desk-server");
     fixture.server = Some(child);
     let mut line = String::new();
     BufReader::new(fixture.server.as_mut().unwrap().stdout.take().unwrap())
@@ -380,6 +386,20 @@ pub fn run() {
         .block_on(client.get_snapshot())
         .unwrap()
         .capabilities;
+    let file_fresh = file.clone();
+    let probe_path = fixture.root.join("repo").join("cache_probe.rs");
+    fs::write(&probe_path, "line-one\nline-two\n").unwrap();
+    let probe_list = runtime
+        .block_on(client.list_session_files(&session_id))
+        .unwrap();
+    let probe_v1 = runtime
+        .block_on(client.read_session_file(&session_id, "cache_probe.rs"))
+        .unwrap();
+    fs::write(&probe_path, "alpha\nbeta\ngamma\n").unwrap();
+    let probe_v2 = runtime
+        .block_on(client.read_session_file(&session_id, "cache_probe.rs"))
+        .unwrap();
+    fs::remove_file(&probe_path).unwrap();
     let probe = crate::bots_pane::LayoutProbe::default();
     Application::new().run(move |cx: &mut App| {
         let pane = cx.new(|cx| {
@@ -443,12 +463,21 @@ pub fn run() {
             check_drafts_and_navigation(cx, &pane).await;
             check_editing_without_server(cx, &pane, window).await;
             check_connection(cx, &pane, window, &probe, capabilities, &client);
+            check_tree_and_viewer_caches(
+                cx,
+                &pane,
+                &session_id,
+                probe_list,
+                probe_v1,
+                probe_v2,
+                file_fresh,
+            );
             for (path, source) in FILES {
                 assert_eq!(fixture.source(path), source);
             }
             drop(fixture);
             println!(
-                "lsp_real_server_journey: PASSED (hidden GPUI, real server, external LSP fixture, UTF-8/16, server-confirmed versions, abort before request, lost reply after didChange, hidden draft input guard, late reply, shortened line click, unsynced draft navigation guard, unproven target guard, server-confirmed cross-file navigation, cancelled navigation, newer server text kept after stale navigation, external target change guard, revert, edit+move, line break guard, drafts across files, source unchanged, no-server editing, project and connection guard)"
+                "lsp_real_server_journey: PASSED (hidden GPUI, real af-desk-server, external LSP fixture, UTF-8/16, server-confirmed versions, abort before request, lost reply after didChange, hidden draft input guard, late reply, shortened line click, unsynced draft navigation guard, unproven target guard, server-confirmed cross-file navigation, cancelled navigation, newer server text kept after stale navigation, external target change guard, revert, edit+move, line break guard, drafts across files, source unchanged, no-server editing, project and connection guard, tree and viewer cache invalidation)"
             );
             std::process::exit(0);
         })
@@ -977,6 +1006,158 @@ fn check_connection(
         assert!(!view.analysis_enabled());
         view.close_file(cx);
         assert!(view.selected_file_path.is_none());
+    })
+    .unwrap();
+}
+
+fn check_tree_and_viewer_caches(
+    cx: &mut AsyncApp,
+    pane: &Entity<DiffPane>,
+    session_id: &str,
+    probe_list: SessionFileListResponse,
+    probe_v1: SessionFileContentResponse,
+    probe_v2: SessionFileContentResponse,
+    file_fresh: SessionFileContentResponse,
+) {
+    pane.update(cx, |view, cx| {
+        let assert_tree_matches = |view: &mut DiffPane| {
+            let changed = view.changed_files();
+            let entries = view
+                .file_list
+                .as_ref()
+                .map(|list| list.entries.as_slice())
+                .unwrap_or(&[]);
+            let expected = build_tree_rows(
+                entries,
+                &changed,
+                &view.expanded_dirs,
+                view.active_filter_composer().text(),
+                view.only_changed,
+            );
+            let actual = view.cached_tree_rows(&changed);
+            assert_eq!(actual.as_slice(), expected.as_slice());
+            actual
+        };
+        fn viewer_text(lines: &[gpui::SharedString]) -> Vec<&str> {
+            lines.iter().map(gpui::SharedString::as_ref).collect()
+        }
+
+        let t0 = assert_tree_matches(view);
+        assert!(t0.iter().any(|r| r.path == FILE));
+        assert!(!t0.iter().any(|r| r.path == "cache_probe.rs"));
+        let t1 = view.cached_tree_rows(&view.changed_files());
+        assert!(Arc::ptr_eq(&t0, &t1));
+
+        view.apply_file_list(probe_list.clone());
+        let t2 = assert_tree_matches(view);
+        assert!(!Arc::ptr_eq(&t1, &t2));
+        assert!(t2.iter().any(|r| r.path == "cache_probe.rs"));
+        assert!(Arc::ptr_eq(
+            &t2,
+            &view.cached_tree_rows(&view.changed_files())
+        ));
+
+        view.apply_git_status(SessionGitStatusResponse {
+            branch: Some("main".to_string()),
+            base_branch: None,
+            ahead: 0,
+            behind: 0,
+            files: vec![SessionGitStatusFile {
+                path: "cache_probe.rs".to_string(),
+                status: "??".to_string(),
+            }],
+        });
+        let t3 = assert_tree_matches(view);
+        assert!(!Arc::ptr_eq(&t2, &t3));
+        assert!(t3.iter().any(|r| r.path == "cache_probe.rs" && r.dirty));
+
+        view.apply_result(
+            session_id.to_string(),
+            DiffResult {
+                scope: DiffScope::Uncommitted,
+                files: vec![DiffFile {
+                    path: LINKED_FILE.to_string(),
+                    previous_path: None,
+                    change: DiffChange::Modify,
+                    additions: 1,
+                    deletions: 0,
+                    binary: false,
+                    patch: String::new(),
+                }],
+                turns: Vec::new(),
+                against: None,
+            },
+        );
+        let t4 = assert_tree_matches(view);
+        assert!(!Arc::ptr_eq(&t3, &t4));
+        assert!(
+            t4.iter()
+                .any(|r| r.path == LINKED_FILE && r.dirty && r.change == Some(DiffChange::Modify))
+        );
+
+        view.open_file("cache_probe.rs".to_string(), cx);
+        let v_empty = view.cached_viewer_lines();
+        assert!(v_empty.is_empty());
+
+        view.apply_file_content("cache_probe.rs", probe_v1.clone());
+        let v0 = view.cached_viewer_lines();
+        assert!(!Arc::ptr_eq(&v_empty, &v0));
+        assert_eq!(viewer_text(&v0), vec!["line-one", "line-two"]);
+        assert!(Arc::ptr_eq(&v0, &view.cached_viewer_lines()));
+
+        view.apply_file_content("cache_probe.rs", probe_v1);
+        assert!(Arc::ptr_eq(&v0, &view.cached_viewer_lines()));
+
+        view.apply_file_content("cache_probe.rs", probe_v2);
+        let v1 = view.cached_viewer_lines();
+        assert!(!Arc::ptr_eq(&v0, &v1));
+        assert_eq!(viewer_text(&v1), vec!["alpha", "beta", "gamma"]);
+
+        view.open_file(FILE.to_string(), cx);
+        let v2 = view.cached_viewer_lines();
+        assert!(!Arc::ptr_eq(&v1, &v2));
+        assert!(v2.is_empty());
+
+        view.apply_file_content(FILE, file_fresh.clone());
+        let v3 = view.cached_viewer_lines();
+        assert!(!Arc::ptr_eq(&v2, &v3));
+        assert_eq!(viewer_text(&v3), SOURCE.lines().collect::<Vec<_>>());
+
+        view.close_file(cx);
+        let v4 = view.cached_viewer_lines();
+        assert!(!Arc::ptr_eq(&v3, &v4));
+        assert!(v4.is_empty());
+
+        view.open_file(FILE.to_string(), cx);
+        view.apply_file_content(FILE, file_fresh.clone());
+        let t_pre_switch = assert_tree_matches(view);
+        let v_pre_switch = view.cached_viewer_lines();
+        assert!(!t_pre_switch.is_empty());
+        assert!(!v_pre_switch.is_empty());
+
+        view.begin_session_load("other-session-cache-check");
+        let t_after_switch = assert_tree_matches(view);
+        let v_after_switch = view.cached_viewer_lines();
+        assert!(!Arc::ptr_eq(&t_pre_switch, &t_after_switch));
+        assert!(t_after_switch.is_empty());
+        assert!(!Arc::ptr_eq(&v_pre_switch, &v_after_switch));
+        assert!(v_after_switch.is_empty());
+
+        view.apply_file_list(probe_list);
+        view.open_file(FILE.to_string(), cx);
+        view.apply_file_content(FILE, file_fresh);
+        let t_pre_clear = assert_tree_matches(view);
+        let v_pre_clear = view.cached_viewer_lines();
+        assert!(!t_pre_clear.is_empty());
+        assert!(!v_pre_clear.is_empty());
+
+        view.clear_session();
+        let t_after_clear = assert_tree_matches(view);
+        let v_after_clear = view.cached_viewer_lines();
+        assert!(!Arc::ptr_eq(&t_pre_clear, &t_after_clear));
+        assert!(t_after_clear.is_empty());
+        assert!(!Arc::ptr_eq(&v_pre_clear, &v_after_clear));
+        assert!(v_after_clear.is_empty());
     })
     .unwrap();
 }
