@@ -6074,28 +6074,10 @@ async fn complete_turn_and_notify(
     realtime: &Arc<Batch4State>,
     turn: &SessionTurn<'_>,
     text: String,
-    resume_token: Option<String>,
-    file_evidence: Option<Value>,
-    genui: crate::session_genui::SessionGenuiBlocks,
-) -> (bool, bool) {
-    complete_turn_and_notify_with_focus_gen(
-        db,
-        realtime,
-        turn,
-        text,
-        (resume_token, None),
-        file_evidence,
-        genui,
-    )
-    .await
-}
-
-async fn complete_turn_and_notify_with_focus_gen(
-    db: &Arc<DeskDb>,
-    realtime: &Arc<Batch4State>,
-    turn: &SessionTurn<'_>,
-    text: String,
-    (resume_token, expected_manual_compact_focus_gen): (Option<String>, Option<u64>),
+    (resume_token, compact_focus_delivery): (
+        Option<String>,
+        af_desk_db::write_sessions::CompactFocusDelivery,
+    ),
     file_evidence: Option<Value>,
     genui: crate::session_genui::SessionGenuiBlocks,
 ) -> (bool, bool) {
@@ -6112,7 +6094,7 @@ async fn complete_turn_and_notify_with_focus_gen(
     let expected_provider = turn.session.provider.clone();
     let expected_account_id = turn.session.account_id.clone();
     let val = match run_db(db, move |d| {
-        d.complete_session_turn_with_focus_gen(
+        d.complete_session_turn_with_focus_delivery(
             af_desk_db::write_sessions::CompleteSessionTurnParams {
                 session_id: &sid,
                 thread_id: &tid,
@@ -6124,7 +6106,7 @@ async fn complete_turn_and_notify_with_focus_gen(
                 expected_provider: Some(expected_provider.as_str()),
                 expected_account_id: Some(expected_account_id.as_deref()),
             },
-            expected_manual_compact_focus_gen,
+            compact_focus_delivery,
         )
     })
     .await
@@ -6452,7 +6434,10 @@ async fn route_session_bot_mention(
                 &runtime.realtime,
                 turn,
                 text,
-                None,
+                (
+                    None,
+                    af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
+                ),
                 files,
                 handoff_blocks,
             )
@@ -11173,12 +11158,17 @@ pub fn spawn_session_turn_with_provenance(
                         let exp_provider = session.provider.clone();
                         let exp_account = session.account_id.clone();
                         let resolved_acct = resolved_account_id.clone();
+                        let focus_delivery = observed_compact_focus_gen.map_or(
+                            af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
+                            af_desk_db::write_sessions::CompactFocusDelivery::Delivered,
+                        );
                         let _ = run_db(&db, move |d| {
-                            d.set_session_resume_token_if_identity_matches(
+                            d.set_session_resume_token_if_identity_matches_with_focus_delivery(
                                 &sid_tok,
                                 &tok_owned,
                                 &exp_provider,
                                 exp_account.as_deref(),
+                                focus_delivery,
                             )?;
                             if d.get_session(&sid_tok)?.resume_token.as_deref()
                                 == Some(tok_owned.as_str())
@@ -11269,17 +11259,20 @@ pub fn spawn_session_turn_with_provenance(
                         .await;
                     } else {
                         let reply_preview: String = final_text.chars().take(512).collect();
-                        let (committed, identity_matches) =
-                            complete_turn_and_notify_with_focus_gen(
-                                &db,
-                                &realtime,
-                                &turn,
-                                final_text,
-                                (persisted_resume_token, observed_compact_focus_gen),
-                                files,
-                                final_genui_blocks,
-                            )
-                            .await;
+                        let focus_delivery = observed_compact_focus_gen.map_or(
+                            af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
+                            af_desk_db::write_sessions::CompactFocusDelivery::Delivered,
+                        );
+                        let (committed, identity_matches) = complete_turn_and_notify(
+                            &db,
+                            &realtime,
+                            &turn,
+                            final_text,
+                            (persisted_resume_token, focus_delivery),
+                            files,
+                            final_genui_blocks,
+                        )
+                        .await;
                         if committed && identity_matches {
                             let utility_settings = read_settings_json(&data_dir);
                             crate::utility_model::spawn_post_turn_utility_jobs(
@@ -19086,7 +19079,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             &realtime,
             &stale_turn,
             "done".to_string(),
-            Some("tok-c1".to_string()),
+            (
+                Some("tok-c1".to_string()),
+                af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
+            ),
             None,
             crate::session_genui::SessionGenuiBlocks::default(),
         )
@@ -19121,7 +19117,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             &realtime,
             &skipped_turn,
             "late".to_string(),
-            Some("tok-c2".to_string()),
+            (
+                Some("tok-c2".to_string()),
+                af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
+            ),
             None,
             crate::session_genui::SessionGenuiBlocks::default(),
         )

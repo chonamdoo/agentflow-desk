@@ -602,6 +602,29 @@ fn stamp_genui_block_ids(mut entry: Value, item_id: &str) -> Value {
 
 pub type QueuedSessionTurnWithAttachments = (String, String, String, Vec<Value>);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactFocusDelivery {
+    NotDelivered,
+    Delivered(u64),
+}
+
+fn is_manual_compact_resume_blocked_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    delivery: CompactFocusDelivery,
+) -> Result<bool, DbError> {
+    let counts = read_session_compaction_counts_on_conn(conn, session_id)?;
+    if !counts.manual_handoff_pending {
+        return Ok(false);
+    }
+    Ok(match delivery {
+        CompactFocusDelivery::NotDelivered => true,
+        CompactFocusDelivery::Delivered(expected_gen) => {
+            counts.manual_compact_focus_gen != expected_gen
+        }
+    })
+}
+
 pub struct CompleteSessionTurnParams<'a> {
     pub session_id: &'a str,
     pub thread_id: &'a str,
@@ -4616,13 +4639,21 @@ impl DeskDb {
         &self,
         input: CompleteSessionTurnParams<'_>,
     ) -> Result<Value, DbError> {
-        self.complete_session_turn_with_focus_gen(input, None)
+        self.complete_session_turn_inner(input, None)
     }
 
-    pub fn complete_session_turn_with_focus_gen(
+    pub fn complete_session_turn_with_focus_delivery(
         &self,
         input: CompleteSessionTurnParams<'_>,
-        expected_manual_compact_focus_gen: Option<u64>,
+        compact_focus_delivery: CompactFocusDelivery,
+    ) -> Result<Value, DbError> {
+        self.complete_session_turn_inner(input, Some(compact_focus_delivery))
+    }
+
+    fn complete_session_turn_inner(
+        &self,
+        input: CompleteSessionTurnParams<'_>,
+        compact_focus_delivery: Option<CompactFocusDelivery>,
     ) -> Result<Value, DbError> {
         let sid = input.session_id.to_string();
         let tid = input.thread_id.to_string();
@@ -4687,16 +4718,13 @@ impl DeskDb {
                     && exp_account
                         .as_ref()
                         .is_none_or(|a| *a == current_norm_account);
-                let compact_gen_stale = match (identity_matches, expected_manual_compact_focus_gen)
-                {
-                    (true, Some(expected_gen)) => {
-                        let counts = read_session_compaction_counts_on_conn(tx, &sid)?;
-                        counts.manual_handoff_pending
-                            && counts.manual_compact_focus_gen != expected_gen
+                let compact_focus_blocked = match (identity_matches, compact_focus_delivery) {
+                    (true, Some(delivery)) => {
+                        is_manual_compact_resume_blocked_on_conn(tx, &sid, delivery)?
                     }
                     _ => false,
                 };
-                let effective_resume = if identity_matches && !compact_gen_stale {
+                let effective_resume = if identity_matches && !compact_focus_blocked {
                     resume.clone()
                 } else {
                     None
@@ -4759,7 +4787,7 @@ impl DeskDb {
                 if identity_matches {
                     let reseed_key = format!("session_account_reseed:{sid}");
                     tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&reseed_key])?;
-                    if !compact_gen_stale {
+                    if !compact_focus_blocked {
                         clear_session_manual_compact_handoff_pending_on_tx(tx, &sid)?;
                     }
                 }
@@ -5984,6 +6012,40 @@ impl DeskDb {
         expected_provider: &str,
         expected_account_id: Option<&str>,
     ) -> Result<(), DbError> {
+        self.set_session_resume_token_inner(
+            session_id,
+            resume_token,
+            expected_provider,
+            expected_account_id,
+            None,
+        )
+    }
+
+    pub fn set_session_resume_token_if_identity_matches_with_focus_delivery(
+        &self,
+        session_id: &str,
+        resume_token: &str,
+        expected_provider: &str,
+        expected_account_id: Option<&str>,
+        compact_focus_delivery: CompactFocusDelivery,
+    ) -> Result<(), DbError> {
+        self.set_session_resume_token_inner(
+            session_id,
+            resume_token,
+            expected_provider,
+            expected_account_id,
+            Some(compact_focus_delivery),
+        )
+    }
+
+    fn set_session_resume_token_inner(
+        &self,
+        session_id: &str,
+        resume_token: &str,
+        expected_provider: &str,
+        expected_account_id: Option<&str>,
+        compact_focus_delivery: Option<CompactFocusDelivery>,
+    ) -> Result<(), DbError> {
         let trimmed = resume_token.trim();
         if trimmed.is_empty() {
             return Ok(());
@@ -5995,8 +6057,13 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let current = get_session_on_conn(tx, &sid)?;
+                let compact_blocked = match compact_focus_delivery {
+                    Some(delivery) => is_manual_compact_resume_blocked_on_conn(tx, &sid, delivery)?,
+                    None => false,
+                };
                 if current.provider == exp_provider
                     && current.account_id.as_deref() == exp_account.as_deref()
+                    && !compact_blocked
                 {
                     tx.execute(
                         "UPDATE sessions SET resume_token = ?2, updated_at = ?3 WHERE id = ?1",
@@ -8179,7 +8246,7 @@ mod tests {
             db.get_session_manual_compact_focus(&a_to_b.id).unwrap(),
             Some("B".to_string())
         );
-        db.complete_session_turn_with_focus_gen(
+        db.complete_session_turn_with_focus_delivery(
             CompleteSessionTurnParams {
                 session_id: &a_to_b.id,
                 thread_id: t1["threadId"].as_str().unwrap(),
@@ -8191,7 +8258,7 @@ mod tests {
                 expected_provider: None,
                 expected_account_id: None,
             },
-            gen_a,
+            super::CompactFocusDelivery::Delivered(gen_a.expect("gen_a")),
         )
         .expect("complete stale t1");
         assert!(
@@ -8215,7 +8282,7 @@ mod tests {
                 TurnOrigin::Host,
             )
             .expect("t2");
-        db.complete_session_turn_with_focus_gen(
+        db.complete_session_turn_with_focus_delivery(
             CompleteSessionTurnParams {
                 session_id: &a_to_b.id,
                 thread_id: t2["threadId"].as_str().unwrap(),
@@ -8227,7 +8294,7 @@ mod tests {
                 expected_provider: None,
                 expected_account_id: None,
             },
-            gen_b,
+            super::CompactFocusDelivery::Delivered(gen_b.expect("gen_b")),
         )
         .expect("complete fresh t2");
         assert!(
@@ -8268,6 +8335,158 @@ mod tests {
         assert!(
             db.has_session_manual_compact_handoff_pending(&a_to_bare.id)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn not_delivered_handoff_and_stale_empty_fallback_preserve_pending_compact_focus() {
+        use super::{CompactFocusDelivery, CompleteSessionTurnParams};
+
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+
+        let (bot_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create bot_sess");
+        db.append_session_turn_message(
+            &bot_sess.id,
+            "compact",
+            &json!({ "focus": "A" }),
+            TurnOrigin::Host,
+        )
+        .expect("compact A");
+        let t_bot_1 = db
+            .append_session_turn_message(
+                &bot_sess.id,
+                "messages",
+                &json!({ "text": "@bot check" }),
+                TurnOrigin::Host,
+            )
+            .expect("bot turn 1");
+        db.complete_session_turn_with_focus_delivery(
+            CompleteSessionTurnParams {
+                session_id: &bot_sess.id,
+                thread_id: t_bot_1["threadId"].as_str().unwrap(),
+                turn_id: t_bot_1["turnId"].as_str().unwrap(),
+                assistant_text: "bot reply 1",
+                resume_token: None,
+                file_evidence: None,
+                genui_blocks: Vec::new(),
+                expected_provider: None,
+                expected_account_id: None,
+            },
+            CompactFocusDelivery::NotDelivered,
+        )
+        .expect("complete bot turn 1");
+        assert!(
+            db.has_session_manual_compact_handoff_pending(&bot_sess.id)
+                .unwrap()
+        );
+        assert_eq!(
+            db.get_session_manual_compact_focus(&bot_sess.id).unwrap(),
+            Some("A".to_string())
+        );
+
+        let t_bot_2 = db
+            .append_session_turn_message(
+                &bot_sess.id,
+                "messages",
+                &json!({ "text": "@bot check again" }),
+                TurnOrigin::Host,
+            )
+            .expect("bot turn 2");
+        db.append_session_turn_message(
+            &bot_sess.id,
+            "compact",
+            &json!({ "focus": "B" }),
+            TurnOrigin::Host,
+        )
+        .expect("compact B during bot turn");
+        db.complete_session_turn_with_focus_delivery(
+            CompleteSessionTurnParams {
+                session_id: &bot_sess.id,
+                thread_id: t_bot_2["threadId"].as_str().unwrap(),
+                turn_id: t_bot_2["turnId"].as_str().unwrap(),
+                assistant_text: "bot reply 2",
+                resume_token: Some("tok-bot-ignored"),
+                file_evidence: None,
+                genui_blocks: Vec::new(),
+                expected_provider: None,
+                expected_account_id: None,
+            },
+            CompactFocusDelivery::NotDelivered,
+        )
+        .expect("complete bot turn 2");
+        assert!(
+            db.has_session_manual_compact_handoff_pending(&bot_sess.id)
+                .unwrap()
+        );
+        assert_eq!(
+            db.get_session_manual_compact_focus(&bot_sess.id).unwrap(),
+            Some("B".to_string())
+        );
+        assert_eq!(db.get_session(&bot_sess.id).unwrap().resume_token, None);
+
+        let (empty_sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create empty_sess");
+        db.append_session_turn_message(
+            &empty_sess.id,
+            "compact",
+            &json!({ "focus": "A" }),
+            TurnOrigin::Host,
+        )
+        .expect("compact A empty");
+        let (_, gen_a) = db
+            .get_session_manual_compact_focus_state(&empty_sess.id)
+            .unwrap();
+        db.append_session_turn_message(
+            &empty_sess.id,
+            "compact",
+            &json!({ "focus": "B" }),
+            TurnOrigin::Host,
+        )
+        .expect("compact B during turn");
+        db.set_session_resume_token_if_identity_matches_with_focus_delivery(
+            &empty_sess.id,
+            "tok-stale-empty",
+            "claude",
+            None,
+            CompactFocusDelivery::Delivered(gen_a.expect("gen_a")),
+        )
+        .expect("stale empty resume write");
+        assert_eq!(db.get_session(&empty_sess.id).unwrap().resume_token, None);
+        assert!(
+            db.has_session_manual_compact_handoff_pending(&empty_sess.id)
+                .unwrap()
+        );
+        assert_eq!(
+            db.get_session_manual_compact_focus(&empty_sess.id).unwrap(),
+            Some("B".to_string())
+        );
+        let (_, gen_b) = db
+            .get_session_manual_compact_focus_state(&empty_sess.id)
+            .unwrap();
+        db.set_session_resume_token_if_identity_matches_with_focus_delivery(
+            &empty_sess.id,
+            "tok-current-empty",
+            "claude",
+            None,
+            CompactFocusDelivery::Delivered(gen_b.expect("gen_b")),
+        )
+        .expect("current empty resume write");
+        assert_eq!(
+            db.get_session(&empty_sess.id)
+                .unwrap()
+                .resume_token
+                .as_deref(),
+            Some("tok-current-empty")
         );
     }
 
