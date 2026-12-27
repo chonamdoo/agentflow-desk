@@ -2614,7 +2614,7 @@ struct BotUsageFetch {
 
 pub type QuestionRespondQueues = Arc<Mutex<HashMap<(String, String), VecDeque<u64>>>>;
 
-struct DeskApp {
+pub struct DeskApp {
     args: Args,
     pub(crate) task_pane: Entity<TaskListPane>,
     pub(crate) thread_pane: Entity<ThreadPane>,

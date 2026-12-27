@@ -7774,7 +7774,7 @@ pub fn run() {
                     drop(guard.take());
                 }
                 println!(
-                    "pm_batch_real_server_journey: PASSED reject_zero_starts=true approve_once=true producer_question=true selective_retry=true stale_project_discard=true desk_app_pm_panel=true swarm_question_keep=true swarm_question_change=true swarm_question_custom=true swarm_question_multi=true unlinked_controls_preserved=true af_run_forgery_rejected=true batch_completed=true plan_workflow_approved=true"
+                    "pm_batch_swarm_real_server_journey: PASSED reject_zero_starts=true approve_once=true producer_question=true selective_retry=true stale_project_discard=true desk_app_pm_panel=true swarm_question_keep=true swarm_question_change=true swarm_question_custom=true swarm_question_multi=true unlinked_controls_preserved=true af_run_forgery_rejected=true batch_completed=true plan_workflow_approved=true"
                 );
                 cx.update(|cx| cx.quit()).ok();
                 std::process::exit(0);

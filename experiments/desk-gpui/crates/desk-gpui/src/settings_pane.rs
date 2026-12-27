@@ -125,9 +125,9 @@ struct SettingsInputSpec {
     masked: bool,
 }
 
-/// Callbacks bridging `SettingsPane` user actions to `BackendController`.
 pub type PatchSettingsWithLangSeqCallback = Arc<dyn Fn(Value, Option<u64>) -> bool + Send + Sync>;
 
+/// Callbacks bridging `SettingsPane` user actions to `BackendController`.
 #[derive(Clone)]
 pub struct SettingsPaneCallbacks {
     pub on_toggle_theme: Arc<dyn Fn() + Send + Sync>,
@@ -7934,7 +7934,7 @@ mod tests {
         assert!(validate_network_password("long-enough-pw").is_ok());
 
         let prod_src = include_str!("settings_pane.rs")
-            .split("#[cfg(test)]")
+            .split("\n#[cfg(test)]\nmod tests")
             .next()
             .unwrap_or("");
         let forbidden_noun = concat!("공급", "자");

@@ -844,6 +844,7 @@ impl DiffPane {
         self.sync_workbench_git(cx);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply_browser_update(
         &mut self,
         id: u64,
