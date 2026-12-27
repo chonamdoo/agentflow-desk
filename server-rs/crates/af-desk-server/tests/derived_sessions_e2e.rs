@@ -3212,35 +3212,35 @@ async fn c04_session_branch_persists_across_restart_for_git_detached_non_git_and
     }
     for prov in runner_providers {
         let id = prov["id"].as_str().expect("provider id");
+        let desc = SupportedProvider::from_id(id)
+            .expect("supported provider")
+            .descriptor();
+        let caps = desc.capabilities;
         assert_eq!(
             prov["capabilities"]["fork"],
-            json!(true),
-            "descriptor-driven fork capability must be true for handoff providers: {prov}"
+            json!(caps.fork_handoff),
+            "descriptor-driven fork capability mismatch: {prov}"
         );
-        match id {
-            "claude" => {
-                assert_eq!(prov["capabilities"]["userQuestions"], json!(true));
-                assert_eq!(prov["capabilities"]["subagents"], json!(true));
-                assert_eq!(prov["capabilities"]["images"], json!(true));
-                assert_eq!(prov["capabilities"]["planMode"], json!(true));
-            }
-            "codex" => {
-                assert_eq!(prov["capabilities"]["userQuestions"], json!(false));
-                assert_eq!(prov["capabilities"]["subagents"], json!(true));
-                assert_eq!(prov["capabilities"]["images"], json!(true));
-                assert_eq!(prov["capabilities"]["planMode"], json!(true));
-            }
-            "agy" => {
-                assert_eq!(prov["capabilities"]["userQuestions"], json!(false));
-                assert_eq!(prov["capabilities"]["subagents"], json!(false));
-                assert_eq!(prov["capabilities"]["images"], json!(true));
-                assert_eq!(
-                    prov["capabilities"]["planMode"],
-                    prov["capabilities"]["readOnly"]
-                );
-            }
-            _ => {}
-        }
+        assert_eq!(
+            prov["capabilities"]["userQuestions"],
+            json!(caps.interactive_question),
+            "descriptor-driven userQuestions capability mismatch: {prov}"
+        );
+        assert_eq!(
+            prov["capabilities"]["subagents"],
+            json!(caps.subagents),
+            "descriptor-driven subagents capability mismatch: {prov}"
+        );
+        assert_eq!(
+            prov["capabilities"]["images"],
+            json!(caps.images),
+            "descriptor-driven images capability mismatch: {prov}"
+        );
+        assert_eq!(
+            prov["capabilities"]["planMode"],
+            json!(caps.plan_mode && prov["capabilities"]["readOnly"] == json!(true)),
+            "descriptor-driven planMode capability mismatch: {prov}"
+        );
     }
     let sessions = snap["sessions"].as_array().expect("sessions array");
     let find_sess = |id: &str| {
@@ -4527,6 +4527,155 @@ async fn fork_creates_dedicated_worktree_with_snapshot_checkpoint_guards_and_cle
     assert_eq!(dirs_after, dirs_before);
     let branches_after = run_git_sync(&repo, &["branch", "--list", "codeden/fork/*"]);
     assert_eq!(branches_after, branches_before);
+
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER fail_fork_insert;")?;
+        Ok(())
+    })
+    .expect("drop trigger");
+
+    fs::create_dir_all(repo.join("dir_to_file")).expect("create dir_to_file");
+    fs::write(repo.join("dir_to_file/x.txt"), "old-nested\n").expect("write nested");
+    run_git_sync(&repo, &["add", "dir_to_file/x.txt"]);
+    run_git_sync(&repo, &["commit", "-m", "add-dir-to-file"]);
+    fs::remove_dir_all(repo.join("dir_to_file")).expect("remove dir_to_file");
+    fs::write(repo.join("dir_to_file"), "now-a-file\n").expect("write file replacement");
+
+    let (st_d2f, d2f_fork) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{src_id}/fork"),
+            Some(json!({ "title": "Dir To File Fork" })),
+        )
+        .await;
+    assert_eq!(st_d2f, StatusCode::CREATED, "{d2f_fork}");
+    let d2f_path = PathBuf::from(
+        d2f_fork["session"]["worktreePath"]
+            .as_str()
+            .expect("d2f wt"),
+    );
+    assert_eq!(
+        fs::read_to_string(d2f_path.join("dir_to_file")).expect("read replaced file"),
+        "now-a-file\n"
+    );
+    fs::remove_file(repo.join("dir_to_file")).expect("cleanup file replacement");
+    run_git_sync(&repo, &["checkout", "--", "dir_to_file"]);
+
+    let (st_eff_src, eff_src) = harness
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "role": "agent",
+                "provider": "claude",
+                "effort": "high",
+                "cwd": repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st_eff_src, StatusCode::CREATED, "{eff_src}");
+    let eff_src_id = eff_src["sessionId"].as_str().expect("eff_src_id");
+    let (st_eff_fork, eff_fork) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{eff_src_id}/fork"),
+            Some(json!({ "title": "Inherited Effort Fork" })),
+        )
+        .await;
+    assert_eq!(st_eff_fork, StatusCode::CREATED, "{eff_fork}");
+    assert_eq!(eff_fork["session"]["effort"], json!("high"));
+
+    let branches_before_chain = run_git_sync(&repo, &["branch", "--list", "codeden/fork/*"]);
+    let dirs_before_chain = fs::read_dir(&derived_dir)
+        .expect("read derived dir")
+        .count();
+    std::os::unix::fs::symlink(".", repo.join("chain_b")).expect("create chain_b");
+    std::os::unix::fs::symlink("chain_b/..", repo.join("chain_l")).expect("create chain_l");
+    let (st_chain, chain_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{src_id}/fork"),
+            Some(json!({ "title": "Should Reject Chained Symlink" })),
+        )
+        .await;
+    assert_eq!(st_chain, StatusCode::CONFLICT, "{chain_err}");
+    assert_eq!(chain_err["error"]["code"], "worktree_setup_failed");
+    assert_eq!(
+        fs::read_dir(&derived_dir)
+            .expect("read derived dir after chain")
+            .count(),
+        dirs_before_chain
+    );
+    assert_eq!(
+        run_git_sync(&repo, &["branch", "--list", "codeden/fork/*"]),
+        branches_before_chain
+    );
+    fs::remove_file(repo.join("chain_l")).expect("remove chain_l");
+    fs::remove_file(repo.join("chain_b")).expect("remove chain_b");
+
+    let cp_escape_turn = "turn-with-escape-cp";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at)
+             VALUES (?1, ?2, ?3, 'completed', '2026-12-27T00:02:00.000Z', '2026-12-27T00:02:01.000Z')",
+            af_desk_db::rusqlite::params![src_id, cp_escape_turn, src_rec.root_thread_id],
+        )?;
+        Ok(())
+    })
+    .expect("insert cp escape turn");
+    std::os::unix::fs::symlink("../outside.txt", repo.join("cp_escape_link"))
+        .expect("create cp escape link");
+    run_git_sync(&repo, &["add", "cp_escape_link"]);
+    run_git_sync(&repo, &["commit", "-m", "checkpoint-with-escape-symlink"]);
+    let escape_cp_sha = run_git_sync(&repo, &["rev-parse", "HEAD"]);
+    let escape_cp_ref = af_desk_server::routes_batch3::derived_sessions::checkpoint_ref(&src_id, 1);
+    run_git_sync(&repo, &["update-ref", &escape_cp_ref, &escape_cp_sha]);
+    db.insert_session_checkpoint(
+        &src_id,
+        1,
+        &escape_cp_ref,
+        &escape_cp_sha,
+        Some(cp_escape_turn),
+        "2026-12-27T00:02:01.000Z",
+    )
+    .expect("insert escape cp");
+    run_git_sync(&repo, &["reset", "--hard", "HEAD~1"]);
+
+    let (st_cp_esc, cp_esc_err) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{src_id}/fork"),
+            Some(json!({ "turnId": cp_escape_turn })),
+        )
+        .await;
+    assert_eq!(st_cp_esc, StatusCode::CONFLICT, "{cp_esc_err}");
+    assert_eq!(cp_esc_err["error"]["code"], "worktree_setup_failed");
+    assert_eq!(
+        fs::read_dir(&derived_dir)
+            .expect("read derived dir after cp escape")
+            .count(),
+        dirs_before_chain
+    );
+    assert_eq!(
+        run_git_sync(&repo, &["branch", "--list", "codeden/fork/*"]),
+        branches_before_chain
+    );
+
+    let (st_cutoff_fork, cutoff_fork) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{src_id}/fork"),
+            Some(json!({ "title": "Cutoff Recorded Fork" })),
+        )
+        .await;
+    assert_eq!(st_cutoff_fork, StatusCode::CREATED, "{cutoff_fork}");
+    let cutoff_fork_id = cutoff_fork["sessionId"].as_str().expect("cutoff fork id");
+    let recorded_cutoff = db
+        .get_session_fork_cutoff(cutoff_fork_id)
+        .expect("read cutoff")
+        .expect("cutoff recorded when turnId omitted");
+    assert_eq!(recorded_cutoff.source_session_id, src_id);
 
     harness.shutdown().await;
 }

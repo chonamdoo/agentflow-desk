@@ -4971,6 +4971,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 변경 기록
 
+### 2026-12-27 · #2667 대화 갈라내기 전용 워크트리·인계 및 설명자 기반 능력 표기 (`G-011`)
+
+소유자 승인 옵션 A(2026-12-27, `#2667`)에 따라 `§7.4`에 `POST /api/sessions/:id/fork` 전용 `desk_created` 워크트리 생성·체크포인트/작업 트리 스냅샷·실패 정리·`side_chat` 동일 상한 인계·`capabilities.fork` 규칙을 추가하고, `§49.2`의 독립 생성 증명 문구를 갱신했다. `§33`에는 `G-011` 소유자 지시에 맞춰 `model_discovery.rs`가 고정값 `false`로 내보내던 `planMode`·`images`·`userQuestions`·`subagents`를 프로바이더 설명자의 실제 값으로 전환하는 내용을 반영했다. 닿는 패키지는 `af-desk-db-sessions`, `af-desk-db`, `af-desk-server`이며 `Cargo.lock`과 앱·모바일·GPUI 코드는 바꾸지 않는다.
+
 ### 2026-12-27 · #3360 에이전트의 끝냄 보고 `doneReport`
 
 세션 할 일에 선택 칸 `doneReport`를 더했다. 까닭: 에이전트가 일을 마쳐도 할 일 목록에는 `진행 중`으로만 남아 사람이 알기 어려웠다(`#3360`). 끝냄은 계속 사람만 정한다. 이관 `20261227040000_session_work_item_done_report`가 `session_work_items`에 열 2개(`done_report_evidence`, `done_report_at`)를 더한다. 닿는 패키지는 `af-desk-db-core`, `af-desk-db-sessions`, `af-desk-db`, `af-desk-server`이며 `app/packages/contracts`와 앱 화면은 후속 PR에서 맞춘다.

@@ -5331,15 +5331,16 @@ async fn resolve_handoff_context_for_session_with_gen(
     if session.resume_token.is_some() && !official.descriptor().instructions.handoff_on_resume {
         return Ok((None, 0, None));
     }
-    let (context, floor, focus_gen) = load_session_handoff_context_with_floor_and_runtime(
-        db,
-        Some((state, data_dir)),
-        &session.id,
-        turn_id,
-        structured_reseed,
-        true,
-    )
-    .await?;
+    let (summary_block, context, floor, focus_gen) =
+        load_session_handoff_parts_with_floor_and_runtime(
+            db,
+            Some((state, data_dir)),
+            &session.id,
+            turn_id,
+            structured_reseed,
+            true,
+        )
+        .await?;
     if session.resume_token.is_none()
         && let Some(forked) = session.forked_from.as_ref()
         && let Some(kind) = forked.get("kind").and_then(Value::as_str)
@@ -5350,9 +5351,15 @@ async fn resolve_handoff_context_for_session_with_gen(
             .and_then(Value::as_str)
             .map(ToString::to_string);
         if kind == "side_chat" {
-            let parent_ctx =
-                load_side_chat_parent_handoff_context(db, parent_id, up_to_turn.as_deref()).await?;
-            let combined = match (parent_ctx, context) {
+            let parent_ctx = load_side_chat_parent_handoff_context(
+                db,
+                parent_id,
+                session.project_id.as_deref(),
+                up_to_turn.as_deref(),
+            )
+            .await?;
+            let child_ctx = join_summary_and_recent(summary_block, context);
+            let combined = match (parent_ctx, child_ctx) {
                 (Some(parent), Some(child)) => Some(format!("{parent}\n\n{child}")),
                 (Some(parent), None) => Some(parent),
                 (None, child) => child,
@@ -5360,45 +5367,92 @@ async fn resolve_handoff_context_for_session_with_gen(
             return Ok((combined, floor, focus_gen));
         }
         if kind == "fork" {
-            let combined = load_fork_handoff_context(
+            let fork_recent = load_fork_handoff_context(
                 db,
                 parent_id,
+                session.project_id.as_deref(),
                 up_to_turn.as_deref(),
                 &session.id,
                 turn_id,
             )
             .await?;
+            let combined = join_summary_and_recent(summary_block, fork_recent);
             return Ok((combined, floor, focus_gen));
         }
     }
-    Ok((context, floor, focus_gen))
+    Ok((
+        join_summary_and_recent(summary_block, context),
+        floor,
+        focus_gen,
+    ))
 }
 
 type TurnsAndItems = (Vec<Value>, Vec<Value>);
 
+fn normalized_project_id(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn join_summary_and_recent(
+    summary_block: Option<String>,
+    recent: Option<String>,
+) -> Option<String> {
+    match (summary_block, recent) {
+        (Some(summary), Some(recent)) => Some(format!("{summary}\n\n{recent}")),
+        (Some(summary), None) => Some(summary),
+        (None, recent) => recent,
+    }
+}
+
 fn load_turns_and_items_up_to_on_db(
     d: &af_desk_db::DeskDb,
     session_id: &str,
+    expected_project_id: Option<&str>,
+    enforce_project_match: bool,
     up_to_turn_id: Option<&str>,
+    fork_cutoff: Option<&af_desk_db::write_sessions::ForkSourceCutoff>,
 ) -> Result<Option<TurnsAndItems>, DbError> {
-    if let Err(DbError::NotFound { .. }) = d.get_session(session_id) {
+    let session = match d.get_session(session_id) {
+        Ok(session) => session,
+        Err(DbError::NotFound { .. }) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if enforce_project_match
+        && normalized_project_id(session.project_id.as_deref())
+            != normalized_project_id(expected_project_id)
+    {
         return Ok(None);
     }
     let mut turns_raw = d.list_turns(session_id)?;
-    if let Some(cutoff) = up_to_turn_id {
+    let filter_items_by_turn = if let Some(cutoff) = up_to_turn_id {
         let Some(idx) = turns_raw.iter().position(|t| t.id == cutoff) else {
             return Ok(None);
         };
         turns_raw.truncate(idx + 1);
-    }
+        true
+    } else if let Some(cutoff) = fork_cutoff {
+        if cutoff.source_session_id != session_id {
+            return Ok(None);
+        }
+        let allowed: HashSet<&str> = cutoff.turn_ids.iter().map(String::as_str).collect();
+        turns_raw.retain(|t| allowed.contains(t.id.as_str()));
+        true
+    } else {
+        false
+    };
     let allowed_turn_ids: HashSet<String> = turns_raw.iter().map(|t| t.id.clone()).collect();
     let turns: Vec<_> = turns_raw
         .into_iter()
         .map(|turn| json!({ "id": turn.id, "status": turn.status, "error": turn.error }))
         .collect();
     let mut items_raw = d.list_items(session_id)?;
-    if up_to_turn_id.is_some() {
+    if filter_items_by_turn {
         items_raw.retain(|rec| allowed_turn_ids.contains(&rec.turn_id));
+    }
+    if up_to_turn_id.is_none()
+        && let Some(cutoff) = fork_cutoff
+    {
+        items_raw.retain(|rec| rec.position <= cutoff.max_item_position);
     }
     let all_items: Vec<_> = items_raw
         .into_iter()
@@ -5412,13 +5466,21 @@ fn load_turns_and_items_up_to_on_db(
 async fn load_side_chat_parent_handoff_context(
     db: &Arc<DeskDb>,
     parent_session_id: &str,
+    child_project_id: Option<&str>,
     up_to_turn_id: Option<&str>,
 ) -> Result<Option<String>, DbError> {
     let parent_id = parent_session_id.to_string();
+    let expected_project = child_project_id.map(ToString::to_string);
     let cutoff_turn = up_to_turn_id.map(ToString::to_string);
     run_db(db, move |d| {
-        let Some((turns, all_items)) =
-            load_turns_and_items_up_to_on_db(d, &parent_id, cutoff_turn.as_deref())?
+        let Some((turns, all_items)) = load_turns_and_items_up_to_on_db(
+            d,
+            &parent_id,
+            expected_project.as_deref(),
+            true,
+            cutoff_turn.as_deref(),
+            None,
+        )?
         else {
             return Ok(None);
         };
@@ -5432,17 +5494,31 @@ async fn load_side_chat_parent_handoff_context(
 async fn load_fork_handoff_context(
     db: &Arc<DeskDb>,
     parent_session_id: &str,
+    child_project_id: Option<&str>,
     up_to_turn_id: Option<&str>,
     child_session_id: &str,
     exclude_turn_id: &str,
 ) -> Result<Option<String>, DbError> {
     let parent_id = parent_session_id.to_string();
+    let expected_project = child_project_id.map(ToString::to_string);
     let cutoff_turn = up_to_turn_id.map(ToString::to_string);
     let child_id = child_session_id.to_string();
     let exclude_id = exclude_turn_id.to_string();
     run_db(db, move |d| {
-        let parent_data = load_turns_and_items_up_to_on_db(d, &parent_id, cutoff_turn.as_deref())?;
-        let child_data = load_turns_and_items_up_to_on_db(d, &child_id, None)?;
+        let fork_cutoff = if cutoff_turn.is_none() {
+            d.get_session_fork_cutoff(&child_id)?
+        } else {
+            None
+        };
+        let parent_data = load_turns_and_items_up_to_on_db(
+            d,
+            &parent_id,
+            expected_project.as_deref(),
+            true,
+            cutoff_turn.as_deref(),
+            fork_cutoff.as_ref(),
+        )?;
+        let child_data = load_turns_and_items_up_to_on_db(d, &child_id, None, false, None, None)?;
         let (parent_turns, parent_items) = parent_data.unwrap_or_default();
         let (child_turns, child_items) = child_data.unwrap_or_default();
         let mut parent_messages =
@@ -5492,6 +5568,33 @@ async fn load_session_handoff_context_with_floor_and_runtime(
     structured_reseed: bool,
     include_attachment_paths: bool,
 ) -> Result<(Option<String>, i64, Option<u64>), DbError> {
+    let (summary_block, recent, floor, focus_gen) =
+        load_session_handoff_parts_with_floor_and_runtime(
+            db,
+            runtime,
+            session_id,
+            turn_id,
+            structured_reseed,
+            include_attachment_paths,
+        )
+        .await?;
+    Ok((
+        join_summary_and_recent(summary_block, recent),
+        floor,
+        focus_gen,
+    ))
+}
+
+type HandoffParts = (Option<String>, Option<String>, i64, Option<u64>);
+
+async fn load_session_handoff_parts_with_floor_and_runtime(
+    db: &Arc<DeskDb>,
+    runtime: Option<(&Arc<SessionRuntimeState>, &Path)>,
+    session_id: &str,
+    turn_id: &str,
+    structured_reseed: bool,
+    include_attachment_paths: bool,
+) -> Result<HandoffParts, DbError> {
     let session_id_owned = session_id.to_string();
     let exclude_turn_id = turn_id.to_string();
     let (reseed_parts, plain_context, covered_floor, manual_compact_focus, focus_gen) =
@@ -5541,11 +5644,12 @@ async fn load_session_handoff_context_with_floor_and_runtime(
                     "",
                     Some(focus),
                 )),
+                plain_context,
                 covered_floor,
                 focus_gen,
             ));
         }
-        return Ok((plain_context, covered_floor, focus_gen));
+        return Ok((None, plain_context, covered_floor, focus_gen));
     };
     let summary_block = if parts.rendered_summary.trim().is_empty() && sanitized_focus.is_none() {
         None
@@ -5583,12 +5687,12 @@ async fn load_session_handoff_context_with_floor_and_runtime(
             sanitized_focus.as_deref(),
         ))
     };
-    let context = match (summary_block, parts.recent_handoff) {
-        (Some(summary), Some(recent)) => Some(format!("{summary}\n\n{recent}")),
-        (Some(summary), None) => Some(summary),
-        (None, recent) => recent,
-    };
-    Ok((context, covered_floor, focus_gen))
+    Ok((
+        summary_block,
+        parts.recent_handoff,
+        covered_floor,
+        focus_gen,
+    ))
 }
 
 async fn load_resumed_session_unseen_activity(
@@ -22061,7 +22165,7 @@ sys.stdout.flush()
         })
         .expect("finish source turn");
 
-        let before = super::load_side_chat_parent_handoff_context(&db, &plain.id, None)
+        let before = super::load_side_chat_parent_handoff_context(&db, &plain.id, None, None)
             .await
             .expect("context before");
         assert!(before.is_some_and(|context| context.contains("SOURCE-ONLY")));
@@ -22095,7 +22199,7 @@ sys.stdout.flush()
             resolve_parent_cap_by_id(&db, &settings, Some("s-never")),
             AutonomyLevel::ReadOnly
         );
-        let after = super::load_side_chat_parent_handoff_context(&db, &plain.id, None)
+        let after = super::load_side_chat_parent_handoff_context(&db, &plain.id, None, None)
             .await
             .expect("context after");
         assert_eq!(after, None);
@@ -22161,21 +22265,32 @@ sys.stdout.flush()
             .to_string();
 
         assert_eq!(
-            super::load_side_chat_parent_handoff_context(&db, &parent.id, Some("missing-turn"))
-                .await
-                .expect("missing cutoff"),
+            super::load_side_chat_parent_handoff_context(
+                &db,
+                &parent.id,
+                None,
+                Some("missing-turn")
+            )
+            .await
+            .expect("missing cutoff"),
             None
         );
         assert_eq!(
-            super::load_side_chat_parent_handoff_context(&db, &parent.id, Some(&other_turn_id))
-                .await
-                .expect("cross-session cutoff"),
+            super::load_side_chat_parent_handoff_context(
+                &db,
+                &parent.id,
+                None,
+                Some(&other_turn_id)
+            )
+            .await
+            .expect("cross-session cutoff"),
             None
         );
-        let valid = super::load_side_chat_parent_handoff_context(&db, &parent.id, Some(&t1_id))
-            .await
-            .expect("valid cutoff")
-            .expect("valid context");
+        let valid =
+            super::load_side_chat_parent_handoff_context(&db, &parent.id, None, Some(&t1_id))
+                .await
+                .expect("valid cutoff")
+                .expect("valid context");
         assert!(valid.contains("PARENT-TURN-ONE"), "{valid}");
         assert!(!valid.contains("PARENT-TURN-TWO"), "{valid}");
         assert!(!valid.contains("OTHER-SECRET"), "{valid}");
@@ -22265,6 +22380,7 @@ sys.stdout.flush()
         let missing = super::load_fork_handoff_context(
             &db,
             &parent.id,
+            None,
             Some("nonexistent-turn"),
             &child.id,
             "",
@@ -22276,6 +22392,7 @@ sys.stdout.flush()
         let first_turn_ctx = super::load_fork_handoff_context(
             &db,
             &parent.id,
+            None,
             Some(&parent_turn_ids[11]),
             &child.id,
             "current-turn",
@@ -22340,6 +22457,7 @@ sys.stdout.flush()
         let combined_ctx = super::load_fork_handoff_context(
             &db,
             &parent.id,
+            None,
             Some(&parent_turn_ids[11]),
             &child.id,
             "child-turn-2",
@@ -22356,6 +22474,206 @@ sys.stdout.flush()
             "combined len={}",
             combined_ctx.chars().count()
         );
+    }
+
+    #[tokio::test]
+    async fn fork_and_side_chat_block_cross_project_handoff_and_preserve_cutoff_and_focus() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let tmp = std::env::temp_dir().join(format!(
+            "af-fork-r1-handoff-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let proj_a_dir = tmp.join("a");
+        let proj_b_dir = tmp.join("b");
+        std::fs::create_dir_all(&proj_a_dir).expect("proj_a_dir");
+        std::fs::create_dir_all(&proj_b_dir).expect("proj_b_dir");
+        let (proj_a, _) = db
+            .create_project(&json!({ "name": "A", "path": proj_a_dir.display().to_string() }))
+            .expect("proj A");
+        let (proj_b, _) = db
+            .create_project(&json!({ "name": "B", "path": proj_b_dir.display().to_string() }))
+            .expect("proj B");
+        let make_in = |pid: &str, cwd: &std::path::Path, forked_from: Option<serde_json::Value>| {
+            let mut body = json!({
+                "projectId": pid,
+                "provider": "claude",
+                "role": "agent",
+                "cwd": cwd.display().to_string(),
+                "autonomy": "supervised",
+            });
+            if let Some(ff) = forked_from {
+                body["forkedFrom"] = ff;
+            }
+            db.create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
+                .expect("create session")
+                .0
+        };
+        let parent_a = make_in(&proj_a.id, &proj_a_dir, None);
+        let t1 = db
+            .append_session_turn_message(
+                &parent_a.id,
+                "messages",
+                &json!({ "text": "PROJECT-A-BEFORE-FORK" }),
+                TurnOrigin::Host,
+            )
+            .expect("t1");
+        let t1_id = t1["turnId"].as_str().expect("t1 id").to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed' WHERE id = ?1",
+                af_desk_db::rusqlite::params![t1_id],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET status = 'idle' WHERE id = ?1",
+                af_desk_db::rusqlite::params![parent_a.id],
+            )?;
+            Ok(())
+        })
+        .expect("complete t1");
+
+        let crafted_b = make_in(
+            &proj_b.id,
+            &proj_b_dir,
+            Some(json!({ "sessionId": parent_a.id, "kind": "fork" })),
+        );
+        assert_eq!(
+            super::load_side_chat_parent_handoff_context(&db, &parent_a.id, Some(&proj_b.id), None)
+                .await
+                .expect("cross-project side_chat"),
+            None
+        );
+        assert_eq!(
+            super::load_fork_handoff_context(
+                &db,
+                &parent_a.id,
+                Some(&proj_b.id),
+                None,
+                &crafted_b.id,
+                "cur",
+            )
+            .await
+            .expect("cross-project fork"),
+            None
+        );
+
+        let same_a = make_in(
+            &proj_a.id,
+            &proj_a_dir,
+            Some(json!({ "sessionId": parent_a.id, "kind": "fork" })),
+        );
+        db.with_conn(|conn| {
+            let max_pos: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(position), 0) FROM items WHERE session_id = ?1",
+                af_desk_db::rusqlite::params![parent_a.id],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, '2026-12-27T00:00:00.000Z')",
+                af_desk_db::rusqlite::params![
+                    format!("session_fork_cutoff:{}", same_a.id),
+                    json!({
+                        "sourceSessionId": parent_a.id,
+                        "maxItemPosition": max_pos,
+                        "turnIds": [t1_id],
+                    })
+                    .to_string(),
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("record cutoff");
+
+        let t2 = db
+            .append_session_turn_message(
+                &parent_a.id,
+                "messages",
+                &json!({ "text": "PROJECT-A-AFTER-FORK-SECRET" }),
+                TurnOrigin::Host,
+            )
+            .expect("t2");
+        let t2_id = t2["turnId"].as_str().expect("t2 id").to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET status = 'completed' WHERE id = ?1",
+                af_desk_db::rusqlite::params![t2_id],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET status = 'idle' WHERE id = ?1",
+                af_desk_db::rusqlite::params![parent_a.id],
+            )?;
+            Ok(())
+        })
+        .expect("complete t2");
+
+        let cutoff_ctx = super::load_fork_handoff_context(
+            &db,
+            &parent_a.id,
+            Some(&proj_a.id),
+            None,
+            &same_a.id,
+            "child-cur",
+        )
+        .await
+        .expect("cutoff ctx")
+        .expect("some cutoff ctx");
+        assert!(cutoff_ctx.contains("PROJECT-A-BEFORE-FORK"), "{cutoff_ctx}");
+        assert!(
+            !cutoff_ctx.contains("PROJECT-A-AFTER-FORK-SECRET"),
+            "{cutoff_ctx}"
+        );
+
+        let focus_text = "Keep investigating retry timing";
+        let expected_focus_gen = Some(7u64);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, '2026-12-27T00:00:00.000Z')",
+                af_desk_db::rusqlite::params![
+                    format!("session_compact_counts:{}", same_a.id),
+                    json!({
+                        "manualHandoffPending": true,
+                        "manualCompactFocus": focus_text,
+                        "manualCompactFocusGen": 7,
+                    })
+                    .to_string(),
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("set compact focus");
+        let runtime_state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        let (combined_with_focus, _, returned_focus_gen) =
+            super::resolve_handoff_context_for_session_with_gen(
+                &db,
+                &runtime_state,
+                &tmp,
+                &same_a,
+                "child-cur",
+                true,
+            )
+            .await
+            .expect("resolve with focus");
+        let combined_with_focus = combined_with_focus.expect("combined with focus");
+        assert_eq!(returned_focus_gen, expected_focus_gen);
+        assert!(
+            combined_with_focus.contains(focus_text),
+            "{combined_with_focus}"
+        );
+        assert!(
+            combined_with_focus.contains("PROJECT-A-BEFORE-FORK"),
+            "{combined_with_focus}"
+        );
+        assert!(
+            !combined_with_focus.contains("PROJECT-A-AFTER-FORK-SECRET"),
+            "{combined_with_focus}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     struct BehaviorQaTestFixture {

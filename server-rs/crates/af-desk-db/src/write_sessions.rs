@@ -2829,6 +2829,25 @@ fn create_session_on_conn_with_git_refs(
     Ok((created, seq))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkSourceCutoff {
+    pub source_session_id: String,
+    pub max_item_position: i64,
+    #[serde(default)]
+    pub turn_ids: Vec<String>,
+}
+
+pub struct ForkWorktreeCreateRequest<'a> {
+    pub input: &'a Value,
+    pub source_session_id: &'a str,
+    pub record_source_cutoff: bool,
+    pub branch: Option<&'a str>,
+    pub base_branch: Option<&'a str>,
+    pub initiator: UsageInitiatorKind,
+    pub created: &'a CreatedWorktree,
+}
+
 pub(crate) const COMPAT_STALE_WORKTREES_SQL: &str = "SELECT s.id, s.project_id, s.worktree_path, s.updated_at, s.pr \
      FROM sessions AS s \
      WHERE s.worktree_origin = 'desk_created' \
@@ -3043,6 +3062,78 @@ impl DeskDb {
                     Some(created),
                 )
             })
+        })
+    }
+
+    pub fn create_fork_session_with_worktree(
+        &self,
+        req: &ForkWorktreeCreateRequest<'_>,
+    ) -> Result<(SessionRecord, i64), DbError> {
+        let data_dir = self.data_dir().map(Path::to_path_buf);
+        let git_refs = SessionGitRefs {
+            branch: req.branch,
+            base_branch: req.base_branch,
+        };
+        let src_id = req.source_session_id.to_string();
+        let record_cutoff = req.record_source_cutoff;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let (session, seq) = create_session_on_conn_with_git_refs(
+                    tx,
+                    req.input,
+                    data_dir.as_deref(),
+                    &git_refs,
+                    req.initiator,
+                    Some(req.created),
+                )?;
+                if record_cutoff {
+                    let max_pos: i64 = tx.query_row(
+                        "SELECT COALESCE(MAX(position), 0) FROM items WHERE session_id = ?1",
+                        [src_id.as_str()],
+                        |row| row.get(0),
+                    )?;
+                    let mut stmt =
+                        tx.prepare("SELECT id FROM turns WHERE session_id = ?1 ORDER BY rowid")?;
+                    let turn_ids: Vec<String> = stmt
+                        .query_map([src_id.as_str()], |row| row.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let key = format!("session_fork_cutoff:{}", session.id);
+                    let value = json!({
+                        "sourceSessionId": src_id,
+                        "maxItemPosition": max_pos,
+                        "turnIds": turn_ids,
+                    })
+                    .to_string();
+                    let now = now_iso();
+                    tx.execute(
+                        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                        params![key, value, now],
+                    )?;
+                }
+                Ok((session, seq))
+            })
+        })
+    }
+
+    pub fn get_session_fork_cutoff(
+        &self,
+        child_session_id: &str,
+    ) -> Result<Option<ForkSourceCutoff>, DbError> {
+        let key = format!("session_fork_cutoff:{child_session_id}");
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM desk_flags WHERE key = ?1",
+                    [key.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            let parsed = serde_json::from_str::<ForkSourceCutoff>(&raw)?;
+            Ok(Some(parsed))
         })
     }
 

@@ -712,10 +712,19 @@ fn is_session_archived(session: &SessionRecord) -> bool {
 
 const FORK_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const FORK_GIT_REAP_GRACE: std::time::Duration = std::time::Duration::from_millis(600);
+const MAX_SYMLINK_HOPS: usize = 40;
 
-pub(super) struct PreparedForkWorktree {
+pub(super) struct ForkWorktreeCleanup {
     pub repo_top: PathBuf,
     pub worktree_path: PathBuf,
+    pub branch: String,
+    pub created_worktree: bool,
+    pub created_branch: bool,
+    pub expected_dir_id: Option<crate::worktree_identity::DirectoryId>,
+    pub expected_fingerprint: Option<String>,
+}
+
+pub(super) struct PreparedForkWorktree {
     pub worktree_str: String,
     pub branch: String,
     pub base_branch: String,
@@ -807,28 +816,215 @@ async fn run_fork_git_env(
     }
 }
 
-pub(super) async fn cleanup_fork_worktree(repo_top: &Path, wt_path: &Path, branch: &str) {
-    let wt_s = wt_path.to_string_lossy().into_owned();
-    let _ = run_fork_git_env(
-        repo_top,
-        &["worktree", "remove", "--force", &wt_s],
+async fn run_fork_git_top_level(workdir: &Path) -> Result<PathBuf, String> {
+    let out = run_fork_git_env(workdir, &["rev-parse", "--show-toplevel"], &[], None).await?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return Err("Not a git repository".to_string());
+    }
+    Ok(PathBuf::from(raw))
+}
+
+async fn run_fork_git_resolve_commit(workdir: &Path, rev: &str) -> Option<String> {
+    let target = format!("{rev}^{{commit}}");
+    let out = run_fork_git_env(
+        workdir,
+        &["rev-parse", "--verify", "--quiet", &target],
         &[],
         None,
     )
-    .await;
-    if fs::symlink_metadata(wt_path).is_ok() {
-        let _ = fs::remove_dir_all(wt_path);
+    .await
+    .ok()?;
+    if !out.status.success() {
+        return None;
     }
-    let _ = run_fork_git_env(repo_top, &["worktree", "prune"], &[], None).await;
-    if !branch.is_empty() && is_safe_git_ref(branch) {
-        let _ = run_fork_git_env(repo_top, &["branch", "-D", branch], &[], None).await;
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
+}
+
+async fn run_fork_git_current_branch_or_head(workdir: &Path) -> Option<String> {
+    let out = run_fork_git_env(workdir, &["rev-parse", "--abbrev-ref", "HEAD"], &[], None)
+        .await
+        .ok()?;
+    if out.status.success() {
+        let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !branch.is_empty() && branch != "HEAD" {
+            return Some(branch);
+        }
+    }
+    run_fork_git_resolve_commit(workdir, "HEAD").await
+}
+
+async fn fork_snapshot_tree(top: &Path, session_id: &str) -> Result<String, String> {
+    let tmp = TempIndexDir::create(session_id)?;
+    let idx = tmp.index_file();
+    let idx_s = idx.to_string_lossy().into_owned();
+    let tmp_s = tmp.0.to_string_lossy().into_owned();
+    let envs = [
+        ("GIT_INDEX_FILE", idx_s.as_str()),
+        ("TMPDIR", tmp_s.as_str()),
+    ];
+    let add = run_fork_git_env(top, &["add", "-A", "--", "."], &envs, None).await?;
+    if !add.status.success() {
+        return Err(format!(
+            "git add failed: {}",
+            String::from_utf8_lossy(&add.stderr).trim()
+        ));
+    }
+    let write = run_fork_git_env(top, &["write-tree"], &envs, None).await?;
+    if !write.status.success() {
+        return Err(format!(
+            "git write-tree failed: {}",
+            String::from_utf8_lossy(&write.stderr).trim()
+        ));
+    }
+    let tree = String::from_utf8_lossy(&write.stdout).trim().to_string();
+    if tree.is_empty() {
+        return Err("git write-tree returned empty tree sha".to_string());
+    }
+    Ok(tree)
+}
+
+async fn fork_branch_exists(repo_top: &Path, branch: &str) -> Result<bool, String> {
+    let ref_name = format!("refs/heads/{branch}");
+    let out = run_fork_git_env(
+        repo_top,
+        &["show-ref", "--verify", "--quiet", &ref_name],
+        &[],
+        None,
+    )
+    .await?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "git show-ref failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
     }
 }
 
+async fn worktree_is_registered_for_branch(repo_top: &Path, wt_path: &Path, branch: &str) -> bool {
+    let Ok(out) = run_fork_git_env(repo_top, &["worktree", "list", "--porcelain"], &[], None).await
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let target_canon = fs::canonicalize(wt_path).ok();
+    let expected_branch = format!("refs/heads/{branch}");
+    let mut current_wt: Option<PathBuf> = None;
+    let mut current_branch: Option<String> = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if line.is_empty() {
+            if let Some(ref cur) = current_wt {
+                let path_matches = cur == wt_path
+                    || target_canon
+                        .as_ref()
+                        .is_some_and(|tc| fs::canonicalize(cur).ok().as_ref() == Some(tc));
+                if path_matches && current_branch.as_deref() == Some(expected_branch.as_str()) {
+                    return true;
+                }
+            }
+            current_wt = None;
+            current_branch = None;
+        } else if let Some(rest) = line.strip_prefix("worktree ") {
+            current_wt = Some(PathBuf::from(rest.trim()));
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            current_branch = Some(rest.trim().to_string());
+        }
+    }
+    if let Some(ref cur) = current_wt {
+        let path_matches = cur == wt_path
+            || target_canon
+                .as_ref()
+                .is_some_and(|tc| fs::canonicalize(cur).ok().as_ref() == Some(tc));
+        if path_matches && current_branch.as_deref() == Some(expected_branch.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) async fn cleanup_owned_fork_worktree(cleanup: &ForkWorktreeCleanup) {
+    if cleanup.created_worktree {
+        let identity_matches = match WorktreeIdentity::capture(&cleanup.worktree_path) {
+            WorktreeProbe::Present(identity) => {
+                let dir_ok = cleanup
+                    .expected_dir_id
+                    .is_none_or(|expected| identity.id() == expected);
+                let fp_ok = cleanup
+                    .expected_fingerprint
+                    .as_deref()
+                    .is_none_or(|expected| identity.fingerprint().as_deref() == Some(expected));
+                dir_ok && fp_ok
+            }
+            WorktreeProbe::Missing => true,
+            WorktreeProbe::Inaccessible(_) => false,
+        };
+        if identity_matches {
+            let wt_s = cleanup.worktree_path.to_string_lossy().into_owned();
+            let _ = run_fork_git_env(
+                &cleanup.repo_top,
+                &["worktree", "remove", "--force", &wt_s],
+                &[],
+                None,
+            )
+            .await;
+            if let Ok(WorktreeProbe::Present(still_there)) =
+                std::panic::catch_unwind(|| WorktreeIdentity::capture(&cleanup.worktree_path))
+            {
+                let dir_ok = cleanup
+                    .expected_dir_id
+                    .is_some_and(|expected| still_there.id() == expected);
+                if dir_ok {
+                    let _ = fs::remove_dir_all(&cleanup.worktree_path);
+                }
+            }
+        }
+    }
+    if cleanup.created_branch && !cleanup.branch.is_empty() && is_safe_git_ref(&cleanup.branch) {
+        let _ = run_fork_git_env(
+            &cleanup.repo_top,
+            &["branch", "-D", &cleanup.branch],
+            &[],
+            None,
+        )
+        .await;
+    }
+}
+
+fn is_ignorable_git_alias_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+fn is_dot_git_alias(raw: &str) -> bool {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !is_ignorable_git_alias_char(*ch))
+        .collect();
+    cleaned.eq_ignore_ascii_case(".git")
+}
+
 fn path_contains_dot_git(rel: &str) -> bool {
-    Path::new(rel)
-        .components()
-        .any(|c| matches!(c, Component::Normal(name) if name == ".git"))
+    Path::new(rel).components().any(|c| match c {
+        Component::Normal(name) => is_dot_git_alias(&name.to_string_lossy()),
+        _ => false,
+    })
 }
 
 fn is_under_any_prefix(rel: &str, prefixes: &[String]) -> bool {
@@ -864,7 +1060,7 @@ fn symlink_target_stays_within_root(rel_path: &Path, target: &Path) -> bool {
                 }
             }
             Component::Normal(name) => {
-                if name == ".git" {
+                if is_dot_git_alias(&name.to_string_lossy()) {
                     return false;
                 }
                 depth += 1;
@@ -873,6 +1069,273 @@ fn symlink_target_stays_within_root(rel_path: &Path, target: &Path) -> bool {
         }
     }
     true
+}
+
+fn push_metadata_id(ids: &mut Vec<(u64, u64)>, path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let id = (meta.dev(), meta.ino());
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if let Ok(canon) = fs::canonicalize(path)
+        && let Ok(meta) = fs::metadata(&canon)
+    {
+        let id = (meta.dev(), meta.ino());
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+}
+
+async fn collect_protected_git_ids(wt_root: &Path, src_top: &Path) -> Vec<(u64, u64)> {
+    let mut ids = Vec::new();
+    push_metadata_id(&mut ids, &wt_root.join(".git"));
+    push_metadata_id(&mut ids, &src_top.join(".git"));
+    for root in [wt_root, src_top] {
+        for flag in ["--git-dir", "--git-common-dir"] {
+            if let Ok(out) = run_fork_git_env(root, &["rev-parse", flag], &[], None).await
+                && out.status.success()
+            {
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !raw.is_empty() {
+                    let p = PathBuf::from(&raw);
+                    let abs = if p.is_absolute() { p } else { root.join(p) };
+                    push_metadata_id(&mut ids, &abs);
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn resolve_symlink_within_root(
+    wt_root: &Path,
+    canon_wt: &Path,
+    rel_symlink: &Path,
+    protected_git_ids: &[(u64, u64)],
+) -> Result<(), String> {
+    let mut hops = 0usize;
+    let mut base_parts: Vec<std::ffi::OsString> = rel_symlink
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter_map(|c| match c {
+                    Component::Normal(n) => Some(n.to_os_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let initial_target = fs::read_link(wt_root.join(rel_symlink))
+        .map_err(|e| format!("Failed to read symlink '{}': {e}", rel_symlink.display()))?;
+    if initial_target.is_absolute() {
+        return Err(format!(
+            "Unsafe absolute symlink target in worktree: '{}'",
+            rel_symlink.display()
+        ));
+    }
+    let mut pending: std::collections::VecDeque<std::ffi::OsString> = initial_target
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut expanded = HashSet::new();
+    expanded.insert(rel_symlink.to_path_buf());
+    while let Some(raw_comp) = pending.pop_front() {
+        let comp_path = Path::new(&raw_comp);
+        if comp_path.is_absolute() || raw_comp == "/" {
+            return Err(format!(
+                "Symlink escapes worktree root via absolute component: '{}'",
+                rel_symlink.display()
+            ));
+        }
+        if raw_comp == "." {
+            continue;
+        }
+        if raw_comp == ".." {
+            if base_parts.pop().is_none() {
+                return Err(format!(
+                    "Symlink escapes worktree root: '{}'",
+                    rel_symlink.display()
+                ));
+            }
+            continue;
+        }
+        if is_dot_git_alias(&raw_comp.to_string_lossy()) {
+            return Err(format!(
+                "Symlink targets protected .git path: '{}'",
+                rel_symlink.display()
+            ));
+        }
+        base_parts.push(raw_comp);
+        let mut cur_rel = PathBuf::new();
+        for part in &base_parts {
+            cur_rel.push(part);
+        }
+        let cur_abs = wt_root.join(&cur_rel);
+        match fs::symlink_metadata(&cur_abs) {
+            Ok(meta) => {
+                if protected_git_ids.contains(&(meta.dev(), meta.ino())) {
+                    return Err(format!(
+                        "Symlink resolves to protected .git entry: '{}'",
+                        rel_symlink.display()
+                    ));
+                }
+                if meta.file_type().is_symlink() {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS || !expanded.insert(cur_rel.clone()) {
+                        return Err(format!(
+                            "Symlink loop or excessive nesting in worktree: '{}'",
+                            rel_symlink.display()
+                        ));
+                    }
+                    let next_target = fs::read_link(&cur_abs).map_err(|e| {
+                        format!(
+                            "Failed to read chained symlink '{}': {e}",
+                            cur_rel.display()
+                        )
+                    })?;
+                    if next_target.is_absolute() {
+                        return Err(format!(
+                            "Chained symlink escapes worktree root: '{}'",
+                            rel_symlink.display()
+                        ));
+                    }
+                    base_parts.pop();
+                    let next_comps: Vec<std::ffi::OsString> = next_target
+                        .components()
+                        .map(|c| c.as_os_str().to_os_string())
+                        .collect();
+                    for comp in next_comps.into_iter().rev() {
+                        pending.push_front(comp);
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "Failed to inspect symlink target '{}': {err}",
+                    cur_abs.display()
+                ));
+            }
+        }
+    }
+    let mut final_abs = wt_root.to_path_buf();
+    for part in &base_parts {
+        final_abs.push(part);
+    }
+    if let Ok(canon_final) = fs::canonicalize(&final_abs) {
+        if !canon_final.starts_with(canon_wt) {
+            return Err(format!(
+                "Resolved symlink escapes worktree root: '{}'",
+                rel_symlink.display()
+            ));
+        }
+        if let Ok(meta) = fs::metadata(&canon_final)
+            && protected_git_ids.contains(&(meta.dev(), meta.ino()))
+        {
+            return Err(format!(
+                "Resolved symlink targets protected .git entry: '{}'",
+                rel_symlink.display()
+            ));
+        }
+        if let Ok(rel_canon) = canon_final.strip_prefix(canon_wt)
+            && rel_canon.components().any(|c| match c {
+                Component::Normal(name) => is_dot_git_alias(&name.to_string_lossy()),
+                _ => false,
+            })
+        {
+            return Err(format!(
+                "Resolved symlink touches protected .git path: '{}'",
+                rel_symlink.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_worktree_tree_safety(
+    wt_root: &Path,
+    protected_git_ids: &[(u64, u64)],
+) -> Result<(), String> {
+    let canon_wt =
+        fs::canonicalize(wt_root).map_err(|e| format!("Invalid worktree root for check: {e}"))?;
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel_dir) = stack.pop() {
+        let abs_dir = if rel_dir.as_os_str().is_empty() {
+            wt_root.to_path_buf()
+        } else {
+            wt_root.join(&rel_dir)
+        };
+        let entries = fs::read_dir(&abs_dir)
+            .map_err(|e| format!("Failed to scan worktree '{}': {e}", abs_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Failed to read worktree entry: {e}"))?;
+            let name = entry.file_name();
+            let name_lossy = name.to_string_lossy();
+            let rel_path = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                rel_dir.join(&name)
+            };
+            let abs_path = entry.path();
+            let meta = fs::symlink_metadata(&abs_path).map_err(|e| {
+                format!(
+                    "Failed to stat worktree entry '{}': {e}",
+                    rel_path.display()
+                )
+            })?;
+            if rel_dir.as_os_str().is_empty() && name_lossy == ".git" {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err("Worktree top-level .git entry must be a regular file".to_string());
+                }
+                continue;
+            }
+            if is_dot_git_alias(&name_lossy) {
+                return Err(format!(
+                    "Unsafe .git alias path in worktree: '{}'",
+                    rel_path.display()
+                ));
+            }
+            if protected_git_ids.contains(&(meta.dev(), meta.ino())) {
+                return Err(format!(
+                    "Worktree entry aliases protected .git metadata: '{}'",
+                    rel_path.display()
+                ));
+            }
+            if meta.file_type().is_symlink() {
+                resolve_symlink_within_root(wt_root, &canon_wt, &rel_path, protected_git_ids)?;
+            } else if meta.file_type().is_dir() {
+                stack.push(rel_path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_empty_parent_dirs(root: &Path, canon_root: &Path, start: Option<&Path>) {
+    let mut cur = start.map(Path::to_path_buf);
+    while let Some(dir) = cur {
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            break;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            break;
+        }
+        let Ok(canon_dir) = fs::canonicalize(&dir) else {
+            break;
+        };
+        if canon_dir == canon_root || !canon_dir.starts_with(canon_root) {
+            break;
+        }
+        if fs::remove_dir(&dir).is_err() {
+            break;
+        }
+        cur = dir.parent().map(Path::to_path_buf);
+    }
 }
 
 fn walk_no_symlink_components(
@@ -886,7 +1349,7 @@ fn walk_no_symlink_components(
         let Component::Normal(seg) = comp else {
             return Err("unsafe path component".to_string());
         };
-        if seg == ".git" {
+        if is_dot_git_alias(&seg.to_string_lossy()) {
             return Ok(false);
         }
         cur.push(seg);
@@ -947,6 +1410,40 @@ async fn collect_submodule_paths(src_top: &Path) -> Result<Vec<String>, String> 
     Ok(out_paths)
 }
 
+async fn filter_gitignored_paths(
+    src_top: &Path,
+    paths: &[String],
+) -> Result<HashSet<String>, String> {
+    if paths.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut stdin_buf = Vec::new();
+    for p in paths {
+        stdin_buf.extend_from_slice(p.as_bytes());
+        stdin_buf.push(0);
+    }
+    let out = run_fork_git_env(
+        src_top,
+        &["check-ignore", "--no-index", "-z", "--stdin"],
+        &[],
+        Some(&stdin_buf),
+    )
+    .await?;
+    match out.status.code() {
+        Some(0) => Ok(out
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|raw| !raw.is_empty())
+            .map(|raw| String::from_utf8_lossy(raw).into_owned())
+            .collect()),
+        Some(1) => Ok(HashSet::new()),
+        _ => Err(format!(
+            "git check-ignore failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
 fn remove_existing_non_dir(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.file_type().is_dir() => fs::remove_file(path)
@@ -993,6 +1490,111 @@ fn copy_regular_file_nofollow(src_file: &Path, dst_file: &Path, mode: u32) -> Re
     let _ = writer.flush();
     fs::set_permissions(dst_file, fs::Permissions::from_mode(mode & 0o777))
         .map_err(|e| format!("Failed to set permissions on '{}': {e}", dst_file.display()))?;
+    Ok(())
+}
+
+async fn restore_commit_into_workdir_for_fork(
+    top: &Path,
+    session_id: &str,
+    commit: &str,
+) -> Result<(), String> {
+    let current = fork_snapshot_tree(top, session_id).await?;
+    let diff_out = run_fork_git_env(
+        top,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            current.as_str(),
+            commit,
+        ],
+        &[("GIT_LITERAL_PATHSPECS", "1")],
+        None,
+    )
+    .await?;
+    if !diff_out.status.success() {
+        return Err(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        ));
+    }
+    let (restored, deleted) = parse_z_name_status(&diff_out.stdout);
+    let canon_top = fs::canonicalize(top).map_err(|e| format!("Invalid repo root: {e}"))?;
+    for rel in &deleted {
+        if !is_safe_repo_rel_path(rel) || path_contains_dot_git(rel) {
+            continue;
+        }
+        let candidate = top.join(rel);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if !meta.file_type().is_dir() => {
+                if let Some(parent) = candidate.parent()
+                    && fs::canonicalize(parent).is_ok_and(|cp| cp.starts_with(&canon_top))
+                {
+                    match fs::remove_file(&candidate) {
+                        Ok(()) => prune_empty_parent_dirs(top, &canon_top, Some(parent)),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(format!(
+                                "Failed to remove deleted path '{}': {err}",
+                                candidate.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "Failed to inspect deleted path '{}': {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    if !restored.is_empty() {
+        let tmp = TempIndexDir::create(session_id)?;
+        let idx = tmp.index_file();
+        let idx_s = idx.to_string_lossy().into_owned();
+        let tmp_s = tmp.0.to_string_lossy().into_owned();
+        let envs = [
+            ("GIT_INDEX_FILE", idx_s.as_str()),
+            ("TMPDIR", tmp_s.as_str()),
+        ];
+        let read_out = run_fork_git_env(top, &["read-tree", commit], &envs, None).await?;
+        if !read_out.status.success() {
+            return Err(format!(
+                "git read-tree failed: {}",
+                String::from_utf8_lossy(&read_out.stderr).trim()
+            ));
+        }
+        let mut stdin_buf = Vec::new();
+        for p in &restored {
+            if !is_safe_repo_rel_path(p) || path_contains_dot_git(p) {
+                continue;
+            }
+            stdin_buf.extend_from_slice(p.as_bytes());
+            stdin_buf.push(0);
+        }
+        if !stdin_buf.is_empty() {
+            let co_out = run_fork_git_env(
+                top,
+                &["checkout-index", "-f", "-z", "--stdin"],
+                &envs,
+                Some(&stdin_buf),
+            )
+            .await?;
+            if !co_out.status.success() {
+                return Err(format!(
+                    "git checkout-index failed: {}",
+                    String::from_utf8_lossy(&co_out.stderr).trim()
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1058,6 +1660,7 @@ pub(super) async fn copy_working_tree_into_worktree(
         }
         copy_paths.push(rel);
     }
+    let ignored_paths = filter_gitignored_paths(src_top, &copy_paths).await?;
 
     for rel in delete_paths {
         if !is_safe_repo_rel_path(&rel)
@@ -1074,10 +1677,25 @@ pub(super) async fn copy_working_tree_into_worktree(
             continue;
         }
         let candidate = dst_top.join(rel_path);
-        if let Ok(meta) = fs::symlink_metadata(&candidate)
-            && !meta.file_type().is_dir()
-        {
-            let _ = fs::remove_file(&candidate);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if !meta.file_type().is_dir() => match fs::remove_file(&candidate) {
+                Ok(()) => prune_empty_parent_dirs(dst_top, &canon_dst, candidate.parent()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(format!(
+                        "Failed to remove deleted path '{}': {err}",
+                        candidate.display()
+                    ));
+                }
+            },
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "Failed to inspect deleted path '{}': {err}",
+                    candidate.display()
+                ));
+            }
         }
     }
 
@@ -1089,6 +1707,7 @@ pub(super) async fn copy_working_tree_into_worktree(
         if !is_safe_repo_rel_path(&rel)
             || path_contains_dot_git(&rel)
             || is_under_any_prefix(&rel, &submodules)
+            || ignored_paths.contains(&rel)
         {
             continue;
         }
@@ -1146,50 +1765,78 @@ pub(super) async fn copy_working_tree_into_worktree(
     Ok(())
 }
 
-pub(super) async fn prepare_fork_worktree(
-    ctx: &Batch3Context<'_>,
-    source: &SessionRecord,
-    project_default_branch: Option<&str>,
-    new_session_id: &str,
-    checkpoint_commit: Option<&str>,
-) -> Result<PreparedForkWorktree, Box<Response<Full<Bytes>>>> {
+pub(super) struct PrepareForkWorktreeParams<'a> {
+    pub data_dir: &'a Path,
+    pub shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    pub lease_timeout: std::time::Duration,
+    pub source: &'a SessionRecord,
+    pub project_default_branch: Option<&'a str>,
+    pub new_session_id: &'a str,
+    pub checkpoint_commit: Option<&'a str>,
+    pub cleanup_slot: &'a Arc<tokio::sync::Mutex<Option<ForkWorktreeCleanup>>>,
+}
+
+pub(super) async fn prepare_fork_worktree_detached(
+    params: PrepareForkWorktreeParams<'_>,
+) -> Result<PreparedForkWorktree, (StatusCode, &'static str, String)> {
+    let PrepareForkWorktreeParams {
+        data_dir,
+        shutdown_rx,
+        lease_timeout,
+        source,
+        project_default_branch,
+        new_session_id,
+        checkpoint_commit,
+        cleanup_slot,
+    } = params;
     let source_workdir = session_workdir(source);
-    let repo_top = git_top_level(&source_workdir).await.map_err(|_| {
-        Box::new(ctx.err(
+    let repo_top = run_fork_git_top_level(&source_workdir).await.map_err(|_| {
+        (
             StatusCode::BAD_REQUEST,
             "fork_unsupported",
-            "Only sessions on a git repository support fork",
-        ))
+            "Only sessions on a git repository support fork".to_string(),
+        )
     })?;
-    let source_branch = git_current_branch_or_head(&repo_top).await.ok_or_else(|| {
-        Box::new(ctx.err(
-            StatusCode::BAD_REQUEST,
-            "fork_unsupported",
-            "Source repository has no commits or branch yet",
-        ))
-    })?;
+    let source_branch = run_fork_git_current_branch_or_head(&repo_top)
+        .await
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "fork_unsupported",
+                "Source repository has no commits or branch yet".to_string(),
+            )
+        })?;
     if !is_safe_git_ref(&source_branch) {
-        return Err(Box::new(ctx.err(
+        return Err((
             StatusCode::BAD_REQUEST,
             "invalid_git_ref",
-            "Source branch name is invalid",
-        )));
+            "Source branch name is invalid".to_string(),
+        ));
     }
-    let base_commit = git_resolve_commit(&repo_top, "HEAD").await.ok_or_else(|| {
-        Box::new(ctx.err(
-            StatusCode::BAD_REQUEST,
-            "fork_unsupported",
-            "Source repository has no commits yet",
-        ))
-    })?;
+    let base_commit = run_fork_git_resolve_commit(&repo_top, "HEAD")
+        .await
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "fork_unsupported",
+                "Source repository has no commits yet".to_string(),
+            )
+        })?;
     let base_branch = source
         .base_branch
         .clone()
         .or_else(|| project_default_branch.map(ToString::to_string))
         .or_else(|| source.branch.clone())
         .unwrap_or_else(|| source_branch.clone());
-    let wt_path = ensure_derived_worktree_parent(ctx.data_dir)
-        .map_err(|e| Box::new(e.into_response(ctx)))?
+    let wt_path = ensure_derived_worktree_parent(data_dir)
+        .map_err(|err| match err {
+            RouteErr::Json(status, code, msg) => (status, code, msg),
+            RouteErr::Raw(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "worktree_setup_failed",
+                "Failed to create derived worktree root".to_string(),
+            ),
+        })?
         .join(new_session_id);
     let new_branch = format!(
         "codeden/fork/{}-{}",
@@ -1199,110 +1846,200 @@ pub(super) async fn prepare_fork_worktree(
             .collect::<String>(),
         new_session_id.chars().take(8).collect::<String>(),
     );
-    let wt_task = wt_path.clone();
-    let br_task = new_branch.clone();
-    let src_top_for_copy = repo_top.clone();
-    let lease_sid = source.id.clone();
-    let cp_commit = checkpoint_commit.map(ToString::to_string);
-    let (created_wt, created_identity, created_fingerprint) = run_with_workspace_write_lease(
-        ctx,
+    if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "Nara server is shutting down".to_string(),
+        ));
+    }
+    let (mut cancel_rx, _bridge_guard) = match shutdown_rx {
+        Some(mut rx) => {
+            let (tx, rx_oneshot) = tokio::sync::oneshot::channel::<()>();
+            let handle = tokio::spawn(async move {
+                let _ = rx.wait_for(|stopping| *stopping).await;
+                let _ = tx.send(());
+            });
+            (Some(rx_oneshot), Some(handle))
+        }
+        None => (None, None),
+    };
+    let lease = match crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
         &repo_top,
-        "worktree_setup_failed",
-        move |leased_top| async move {
-            match fs::symlink_metadata(&wt_task) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Ok(_) => {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        "worktree_setup_failed",
-                        "Fork worktree destination already exists".to_string(),
-                    ));
-                }
-                Err(err) => {
-                    return Err((
-                        StatusCode::CONFLICT,
-                        "worktree_setup_failed",
-                        format!("Cannot inspect fork worktree destination: {err}"),
-                    ));
-                }
-            }
-            let wt_s = wt_task.to_string_lossy().into_owned();
-            let add = run_fork_git_env(
-                &leased_top,
-                &["worktree", "add", "-b", &br_task, &wt_s, &base_commit],
-                &[],
-                None,
-            )
-            .await;
-            let add = match add {
-                Ok(out) => out,
-                Err(m) => {
-                    cleanup_fork_worktree(&leased_top, &wt_task, &br_task).await;
-                    return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
-                }
-            };
-            if !add.status.success() {
-                cleanup_fork_worktree(&leased_top, &wt_task, &br_task).await;
-                return Err((
-                    StatusCode::CONFLICT,
-                    "worktree_setup_failed",
-                    String::from_utf8_lossy(&add.stderr).trim().to_string(),
-                ));
-            }
-            let identity = match WorktreeIdentity::capture(&wt_task) {
-                WorktreeProbe::Present(identity) => identity,
-                WorktreeProbe::Missing => {
-                    cleanup_fork_worktree(&leased_top, &wt_task, &br_task).await;
-                    return Err((
-                        StatusCode::CONFLICT,
-                        "worktree_setup_failed",
-                        "Created worktree could not be found after creation".to_string(),
-                    ));
-                }
-                WorktreeProbe::Inaccessible(reason) => {
-                    cleanup_fork_worktree(&leased_top, &wt_task, &br_task).await;
-                    return Err((
-                        StatusCode::CONFLICT,
-                        "worktree_setup_failed",
-                        format!("Created worktree could not be verified: {reason}"),
-                    ));
-                }
-            };
-            let Some(fingerprint) = identity
-                .fingerprint()
-                .filter(|fp| is_registered_fingerprint(fp))
-            else {
-                cleanup_fork_worktree(&leased_top, &wt_task, &br_task).await;
-                return Err((
-                    StatusCode::CONFLICT,
-                    "worktree_setup_failed",
-                    "Created worktree registration fingerprint could not be verified".to_string(),
-                ));
-            };
-            let transfer_res = match cp_commit.as_deref() {
-                Some(commit) => restore_commit_into_workdir(&wt_task, &lease_sid, commit, &[])
-                    .await
-                    .map(|_| ()),
-                None => copy_working_tree_into_worktree(&src_top_for_copy, &wt_task).await,
-            };
-            if let Err(m) = transfer_res {
-                cleanup_fork_worktree(&leased_top, &wt_task, &br_task).await;
-                return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
-            }
-            Ok((identity.path().to_path_buf(), identity, fingerprint))
-        },
+        cancel_rx.as_mut(),
+        lease_timeout,
+        || {},
     )
-    .await?
-    .map_err(|(s, c, m)| Box::new(ctx.err(s, c, &m)))?;
-    let wt_str = created_wt.to_string_lossy().into_owned();
+    .await
+    {
+        crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => lease,
+        crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
+            if let Some(handle) = _bridge_guard {
+                handle.abort();
+            }
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shutting_down",
+                "Nara server is shutting down".to_string(),
+            ));
+        }
+        crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
+            if let Some(handle) = _bridge_guard {
+                handle.abort();
+            }
+            return Err((
+                StatusCode::CONFLICT,
+                "workspace_lease_timeout",
+                "작업 폴더 사용 대기 시간이 초과되었습니다.".to_string(),
+            ));
+        }
+    };
+    if let Some(handle) = _bridge_guard {
+        handle.abort();
+    }
+    let _lease = lease;
+    let workdir_str = repo_top.to_string_lossy().into_owned();
+    if let Err(err) = af_desk_db::worktree_claims::ensure_paths_not_retiring(&[&workdir_str]) {
+        return Err((StatusCode::CONFLICT, "worktree_retiring", err.to_string()));
+    }
+    match fs::symlink_metadata(&wt_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "worktree_setup_failed",
+                "Fork worktree destination already exists".to_string(),
+            ));
+        }
+        Err(err) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "worktree_setup_failed",
+                format!("Cannot inspect fork worktree destination: {err}"),
+            ));
+        }
+    }
+    if fork_branch_exists(&repo_top, &new_branch)
+        .await
+        .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "worktree_setup_failed",
+            "Fork branch destination already exists".to_string(),
+        ));
+    }
+    {
+        let mut slot = cleanup_slot.lock().await;
+        *slot = Some(ForkWorktreeCleanup {
+            repo_top: repo_top.clone(),
+            worktree_path: wt_path.clone(),
+            branch: new_branch.clone(),
+            created_worktree: false,
+            created_branch: false,
+            expected_dir_id: None,
+            expected_fingerprint: None,
+        });
+    }
+    let wt_s = wt_path.to_string_lossy().into_owned();
+    let add = run_fork_git_env(
+        &repo_top,
+        &["worktree", "add", "-b", &new_branch, &wt_s, &base_commit],
+        &[],
+        None,
+    )
+    .await;
+    let add = match add {
+        Ok(out) => out,
+        Err(m) => {
+            let wt_created =
+                worktree_is_registered_for_branch(&repo_top, &wt_path, &new_branch).await;
+            let br_created = fork_branch_exists(&repo_top, &new_branch)
+                .await
+                .unwrap_or(false);
+            let mut slot = cleanup_slot.lock().await;
+            if let Some(c) = slot.as_mut() {
+                c.created_worktree = wt_created;
+                c.created_branch = br_created;
+            }
+            return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
+        }
+    };
+    if !add.status.success() {
+        let wt_created = worktree_is_registered_for_branch(&repo_top, &wt_path, &new_branch).await;
+        let br_created = fork_branch_exists(&repo_top, &new_branch)
+            .await
+            .unwrap_or(false);
+        let mut slot = cleanup_slot.lock().await;
+        if let Some(c) = slot.as_mut() {
+            c.created_worktree = wt_created;
+            c.created_branch = br_created;
+        }
+        return Err((
+            StatusCode::CONFLICT,
+            "worktree_setup_failed",
+            String::from_utf8_lossy(&add.stderr).trim().to_string(),
+        ));
+    }
+    {
+        let mut slot = cleanup_slot.lock().await;
+        if let Some(c) = slot.as_mut() {
+            c.created_worktree = true;
+            c.created_branch = true;
+        }
+    }
+    let identity = match WorktreeIdentity::capture(&wt_path) {
+        WorktreeProbe::Present(identity) => identity,
+        WorktreeProbe::Missing => {
+            return Err((
+                StatusCode::CONFLICT,
+                "worktree_setup_failed",
+                "Created worktree could not be found after creation".to_string(),
+            ));
+        }
+        WorktreeProbe::Inaccessible(reason) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "worktree_setup_failed",
+                format!("Created worktree could not be verified: {reason}"),
+            ));
+        }
+    };
+    {
+        let mut slot = cleanup_slot.lock().await;
+        if let Some(c) = slot.as_mut() {
+            c.expected_dir_id = Some(identity.id());
+            c.expected_fingerprint = identity.fingerprint();
+        }
+    }
+    let Some(fingerprint) = identity
+        .fingerprint()
+        .filter(|fp| is_registered_fingerprint(fp))
+    else {
+        return Err((
+            StatusCode::CONFLICT,
+            "worktree_setup_failed",
+            "Created worktree registration fingerprint could not be verified".to_string(),
+        ));
+    };
+    let transfer_res = match checkpoint_commit {
+        Some(commit) => restore_commit_into_workdir_for_fork(&wt_path, &source.id, commit).await,
+        None => copy_working_tree_into_worktree(&repo_top, &wt_path).await,
+    };
+    if let Err(m) = transfer_res {
+        return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
+    }
+    let protected_git_ids = collect_protected_git_ids(&wt_path, &repo_top).await;
+    if let Err(m) = validate_worktree_tree_safety(&wt_path, &protected_git_ids) {
+        return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
+    }
+    let wt_str = identity.path().to_string_lossy().into_owned();
     Ok(PreparedForkWorktree {
-        repo_top,
-        worktree_path: created_wt,
         worktree_str: wt_str,
         branch: new_branch,
         base_branch,
-        identity: created_identity,
-        fingerprint: created_fingerprint,
+        identity,
+        fingerprint,
     })
 }
 
@@ -3029,4 +3766,83 @@ pub(crate) async fn handle(
         Ok(resp) => resp,
         Err(err) => err.into_response(ctx),
     })
+}
+
+#[cfg(test)]
+mod fork_safety_tests {
+    use super::*;
+
+    #[test]
+    fn dot_git_alias_detects_case_and_invisible_unicode_variants() {
+        assert!(is_dot_git_alias(".git"));
+        assert!(is_dot_git_alias(".GIT"));
+        assert!(is_dot_git_alias(".Git"));
+        assert!(is_dot_git_alias(".\u{200B}git"));
+        assert!(is_dot_git_alias(".\u{FEFF}GIT"));
+        assert!(!is_dot_git_alias(".github"));
+        assert!(!is_dot_git_alias("notes.git"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_owned_fork_worktree_never_deletes_preexisting_branch_or_unowned_dir() {
+        let base = std::env::temp_dir().join(format!("af-fork-cleanup-{}", new_uuid()));
+        let repo = base.join("repo");
+        let existing_dir = base.join("existing-wt");
+        fs::create_dir_all(&repo).expect("repo dir");
+        fs::create_dir_all(&existing_dir).expect("existing dir");
+        fs::write(existing_dir.join("keep.txt"), "precious").expect("keep file");
+
+        let envs = [
+            ("GIT_AUTHOR_NAME", "Test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "Test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ];
+        assert!(
+            run_fork_git_env(&repo, &["init", "-b", "main"], &envs, None)
+                .await
+                .expect("init")
+                .status
+                .success()
+        );
+        assert!(
+            run_fork_git_env(
+                &repo,
+                &["commit", "--allow-empty", "-m", "init"],
+                &envs,
+                None
+            )
+            .await
+            .expect("commit")
+            .status
+            .success()
+        );
+        let pre_branch = "codeden/fork/preexisting-keep";
+        assert!(
+            run_fork_git_env(&repo, &["branch", pre_branch], &envs, None)
+                .await
+                .expect("branch")
+                .status
+                .success()
+        );
+
+        cleanup_owned_fork_worktree(&ForkWorktreeCleanup {
+            repo_top: repo.clone(),
+            worktree_path: existing_dir.clone(),
+            branch: pre_branch.to_string(),
+            created_worktree: false,
+            created_branch: false,
+            expected_dir_id: None,
+            expected_fingerprint: None,
+        })
+        .await;
+
+        assert!(fork_branch_exists(&repo, pre_branch).await.expect("check"));
+        assert_eq!(
+            fs::read_to_string(existing_dir.join("keep.txt")).expect("keep intact"),
+            "precious"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
