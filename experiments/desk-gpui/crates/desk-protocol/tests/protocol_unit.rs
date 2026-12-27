@@ -1198,6 +1198,27 @@ fn project_deserializes_factory_limits_and_handles_missing_or_null() {
     }))
     .expect("project with null factoryLimits");
     assert_eq!(null_limits.factory_limits, None);
+
+    let non_string_github_host: Project = serde_json::from_value(json!({
+        "id": "proj-gh-num",
+        "name": "GH Numeric Host",
+        "path": "/tmp/gh-num",
+        "kind": "github",
+        "github": {
+            "owner": "acme",
+            "repo": "desk",
+            "remoteUrl": "https://github.com/acme/desk.git",
+            "defaultBranch": "main",
+            "host": 123,
+            "url": null,
+            "htmlUrl": null
+        }
+    }))
+    .expect("project with non-string github.host");
+    let gh = non_string_github_host.github.expect("github metadata");
+    assert_eq!(gh.host, Some(json!(123)));
+    assert_eq!(gh.url, None);
+    assert_eq!(gh.html_url, None);
 }
 
 #[test]

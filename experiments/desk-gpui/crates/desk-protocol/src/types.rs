@@ -433,11 +433,11 @@ pub struct GitHubRepo {
     pub remote_url: String,
     pub default_branch: String,
     #[serde(default)]
-    pub host: Option<String>,
+    pub host: Option<serde_json::Value>,
     #[serde(default)]
-    pub url: Option<String>,
+    pub url: Option<serde_json::Value>,
     #[serde(default)]
-    pub html_url: Option<String>,
+    pub html_url: Option<serde_json::Value>,
 }
 
 /// Project entry in `Snapshot.projects`.

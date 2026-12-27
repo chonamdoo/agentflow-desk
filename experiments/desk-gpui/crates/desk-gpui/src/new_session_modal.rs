@@ -352,14 +352,17 @@ pub(crate) fn resolve_project_github_host(
     github: &desk_protocol::GitHubRepo,
 ) -> Option<ProjectGitHubHost> {
     let mut saw_explicit_web_host = false;
-    for raw in [
-        github.host.as_deref(),
-        github.url.as_deref(),
-        github.html_url.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
+    for raw_val in [&github.host, &github.url, &github.html_url]
+        .into_iter()
+        .flatten()
     {
+        if raw_val.is_null() {
+            continue;
+        }
+        let Some(raw) = raw_val.as_str() else {
+            saw_explicit_web_host = true;
+            continue;
+        };
         if !has_disallowed_issue_ws_or_ctrl(raw) && raw.trim().is_empty() {
             continue;
         }
@@ -5186,7 +5189,7 @@ mod tests {
             default_branch: "main".to_string(),
             host: None,
             url: None,
-            html_url: Some("https://ghe.web.example/acme/desk".to_string()),
+            html_url: Some(serde_json::json!("https://ghe.web.example/acme/desk")),
         };
         let web_host = resolve_project_github_host(&web_host_repo);
         assert_eq!(
@@ -5239,13 +5242,59 @@ mod tests {
             repo: "desk".to_string(),
             remote_url: "https://github.com/acme/desk.git".to_string(),
             default_branch: "main".to_string(),
-            host: Some("localhost".to_string()),
+            host: Some(serde_json::json!("localhost")),
             url: None,
             html_url: None,
         };
         assert_eq!(
             resolve_project_github_host(&forbidden_explicit_host),
             Some(ProjectGitHubHost::Invalid)
+        );
+        let non_string_host_repo: desk_protocol::GitHubRepo =
+            serde_json::from_value(serde_json::json!({
+                "owner": "acme",
+                "repo": "desk",
+                "remoteUrl": "https://github.com/acme/desk.git",
+                "defaultBranch": "main",
+                "host": 123
+            }))
+            .expect("deserialize non-string github.host");
+        assert_eq!(
+            resolve_project_github_host(&non_string_host_repo),
+            Some(ProjectGitHubHost::Invalid)
+        );
+        assert_eq!(
+            starter_issue_url_with_host(
+                "acme/desk",
+                42,
+                resolve_project_github_host(&non_string_host_repo).as_ref(),
+            ),
+            None
+        );
+        let null_host_repo: desk_protocol::GitHubRepo = serde_json::from_value(serde_json::json!({
+            "owner": "acme",
+            "repo": "desk",
+            "remoteUrl": "",
+            "defaultBranch": "main",
+            "host": null,
+            "url": null,
+            "htmlUrl": null
+        }))
+        .expect("deserialize null github host fields");
+        assert_eq!(resolve_project_github_host(&null_host_repo), None);
+        let non_string_host_with_valid_url: desk_protocol::GitHubRepo =
+            serde_json::from_value(serde_json::json!({
+                "owner": "acme",
+                "repo": "desk",
+                "remoteUrl": "ssh://git@git-ssh.example:2222/acme/desk.git",
+                "defaultBranch": "main",
+                "host": 123,
+                "url": "https://ghe.web.example/acme/desk"
+            }))
+            .expect("deserialize non-string host with valid url");
+        assert_eq!(
+            resolve_project_github_host(&non_string_host_with_valid_url),
+            Some(ProjectGitHubHost::Verified("ghe.web.example".to_string()))
         );
         assert_eq!(
             starter_issue_url("https://ghe.corp.example:443/acme/desk", 7).as_deref(),
