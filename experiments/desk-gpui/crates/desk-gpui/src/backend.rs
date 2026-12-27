@@ -11744,7 +11744,6 @@ impl BackendController {
                 &tx,
                 project_id,
                 af_run,
-                None,
                 required_platforms,
             )
             .await;
@@ -12797,9 +12796,10 @@ async fn ensure_preset_bot(
 
 fn format_qa_request_error(err: &DeskError) -> String {
     match err.api_error_code().as_deref() {
-        Some("commit_sha_unavailable") => err.refusal_message().unwrap_or_else(|| {
-            "서버가 프로젝트의 커밋 SHA를 확인할 수 없어 QA 요청을 만들지 못했습니다.".to_string()
-        }),
+        Some("commit_sha_unavailable") => match err.refusal_message() {
+            Some(detail) => format!("서버가 QA 대상 커밋을 확인하지 못했습니다: {detail}"),
+            None => "서버가 QA 대상 커밋을 확인하지 못했습니다.".to_string(),
+        },
         Some("commit_sha_timeout") => {
             "서버가 프로젝트의 Git HEAD 커밋을 찾는 중 시간이 초과되어 QA 요청을 만들지 못했습니다."
                 .to_string()
@@ -12820,7 +12820,9 @@ fn format_qa_request_error(err: &DeskError) -> String {
         Some("commit_sha_mismatch") => {
             "PR 커밋 SHA가 일치하지 않아 QA 요청을 만들지 못했습니다.".to_string()
         }
-        _ => err.refusal_message().unwrap_or_else(|| err.to_string()),
+        _ => err
+            .refusal_message()
+            .unwrap_or_else(|| "QA 요청을 만들지 못했습니다. 잠시 후 다시 시도하세요.".to_string()),
     }
 }
 
@@ -12830,7 +12832,6 @@ async fn submit_qa_request(
     tx: &async_channel::Sender<BackendMsg>,
     project_id: String,
     af_run: String,
-    commit_sha: Option<String>,
     required_platforms: Vec<QaPlatform>,
 ) {
     let req_id = format!(
@@ -12844,7 +12845,7 @@ async fn submit_qa_request(
         request_id: req_id,
         project_id: project_id.clone(),
         af_run: af_run.clone(),
-        commit_sha,
+        commit_sha: None,
         suite_id: "af-mobile-smoke".to_string(),
         required_platforms,
     };
@@ -20928,7 +20929,8 @@ Idle: 2
         match unborn_msg {
             BackendMsg::QaActionResult(Err(err)) => {
                 assert!(
-                    err.contains("no commits") || err.contains("commitSha"),
+                    err.starts_with("서버가 QA 대상 커밋을 확인하지 못했습니다: ")
+                        && err.contains("no commits"),
                     "unexpected error message: {err}"
                 );
             }
@@ -20980,21 +20982,6 @@ Idle: 2
             }
             _ => panic!("expected QaActionResult(Err) for missing project"),
         }
-
-        rt.block_on(submit_qa_request(
-            &client,
-            &backend.active_qa_scope,
-            &backend.ui_tx,
-            pid_real,
-            "run-zero".to_string(),
-            Some("0000000".to_string()),
-            vec![QaPlatform::Android],
-        ));
-        let zero_msg = rt
-            .block_on(async { tokio::time::timeout(Duration::from_secs(5), rx.recv()).await })
-            .expect("zero timeout")
-            .expect("zero msg");
-        assert!(matches!(zero_msg, BackendMsg::QaActionResult(Err(_))));
     }
 
     #[test]
@@ -21124,7 +21111,14 @@ Idle: 2
                 status: 409,
                 message: r#"{"error":{"code":"commit_sha_unavailable","message":"Project directory does not exist on server; cannot resolve commitSha"}}"#.to_string(),
             }),
-            "Project directory does not exist on server; cannot resolve commitSha"
+            "서버가 QA 대상 커밋을 확인하지 못했습니다: Project directory does not exist on server; cannot resolve commitSha"
+        );
+        assert_eq!(
+            format_qa_request_error(&DeskError::HttpStatus {
+                status: 409,
+                message: r#"{"error":{"code":"commit_sha_unavailable"}}"#.to_string(),
+            }),
+            "서버가 QA 대상 커밋을 확인하지 못했습니다."
         );
         assert_eq!(
             format_qa_request_error(&DeskError::HttpStatus {
@@ -21170,14 +21164,26 @@ Idle: 2
             }),
             "PR 커밋 SHA가 일치하지 않아 QA 요청을 만들지 못했습니다."
         );
-        assert!(
-            format_qa_request_error(&DeskError::HttpStatus {
-                status: 500,
-                message: r#"{"error":{"code":"internal","message":"projection corrupt"}}"#
+        let internal_err = format_qa_request_error(&DeskError::HttpStatus {
+            status: 500,
+            message:
+                r#"{"error":{"code":"internal","message":"projection corrupt secret-token-value"}}"#
                     .to_string(),
-            })
-            .contains("projection corrupt")
+        });
+        assert_eq!(
+            internal_err,
+            "QA 요청을 만들지 못했습니다. 잠시 후 다시 시도하세요."
         );
+        assert!(!internal_err.contains("projection corrupt"));
+        assert!(!internal_err.contains("secret-token-value"));
+        let transport_err = format_qa_request_error(&DeskError::Transport(
+            "http://127.0.0.1:9999?token=secret-token-value".to_string(),
+        ));
+        assert_eq!(
+            transport_err,
+            "QA 요청을 만들지 못했습니다. 잠시 후 다시 시도하세요."
+        );
+        assert!(!transport_err.contains("secret-token-value"));
     }
 
     fn old_result<T>() -> Result<T, String> {
