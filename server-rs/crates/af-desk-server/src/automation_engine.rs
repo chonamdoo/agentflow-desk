@@ -4602,12 +4602,25 @@ fn record_uninitialized_live_event_seq(
     }
 }
 
+const MAX_PENDING_NON_PERSISTED: usize = 256;
+
+fn enqueue_pending_non_persisted(
+    queue: &mut VecDeque<(crate::event_hub::RealtimeEvent, HashSet<String>)>,
+    ev: crate::event_hub::RealtimeEvent,
+    completed: HashSet<String>,
+) {
+    while queue.len() >= MAX_PENDING_NON_PERSISTED {
+        queue.pop_front();
+    }
+    queue.push_back((ev, completed));
+}
+
 fn drain_pending_uninitialized_events(
     event_rx: &mut broadcast::Receiver<crate::event_hub::RealtimeEvent>,
     events_open: &mut bool,
     last_event_seq: &Option<i64>,
     earliest_live_seq_seen: &mut Option<i64>,
-    pending_non_persisted: &mut VecDeque<crate::event_hub::RealtimeEvent>,
+    pending_non_persisted: &mut VecDeque<(crate::event_hub::RealtimeEvent, HashSet<String>)>,
 ) {
     if last_event_seq.is_some() || !*events_open {
         return;
@@ -4622,7 +4635,7 @@ fn drain_pending_uninitialized_events(
                         ev.seq,
                     );
                 } else {
-                    pending_non_persisted.push_back(ev);
+                    enqueue_pending_non_persisted(pending_non_persisted, ev, HashSet::new());
                 }
             }
             Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
@@ -4635,23 +4648,23 @@ fn drain_pending_uninitialized_events(
     }
 }
 
-async fn dispatch_live_automation_event(
+async fn dispatch_live_automation_event_with_completed(
     runtime: &AutomationRuntime,
     ev: crate::event_hub::RealtimeEvent,
     last_event_seq: &mut i64,
     completed_by_seq: &mut HashMap<i64, HashSet<String>>,
+    non_persisted_completed: &mut HashSet<String>,
 ) -> bool {
     if ev.seq > 0 && ev.seq <= *last_event_seq {
         return false;
     }
     if ev.seq <= 0 {
-        let mut ephemeral_completed = HashSet::new();
         let (_, ev_deferred) = handle_automation_event(
             runtime,
             ev.session_id,
             &ev.event_type,
             &ev.payload,
-            &mut ephemeral_completed,
+            non_persisted_completed,
         )
         .await;
         return ev_deferred;
@@ -4671,10 +4684,28 @@ async fn dispatch_live_automation_event(
     }
 }
 
+#[cfg(test)]
+async fn dispatch_live_automation_event(
+    runtime: &AutomationRuntime,
+    ev: crate::event_hub::RealtimeEvent,
+    last_event_seq: &mut i64,
+    completed_by_seq: &mut HashMap<i64, HashSet<String>>,
+) -> bool {
+    let mut ephemeral = HashSet::new();
+    dispatch_live_automation_event_with_completed(
+        runtime,
+        ev,
+        last_event_seq,
+        completed_by_seq,
+        &mut ephemeral,
+    )
+    .await
+}
+
 struct AutomationRecoveryState {
     last_event_seq: Option<i64>,
     earliest_live_seq_seen: Option<i64>,
-    pending_non_persisted: VecDeque<crate::event_hub::RealtimeEvent>,
+    pending_non_persisted: VecDeque<(crate::event_hub::RealtimeEvent, HashSet<String>)>,
     completed_by_seq: HashMap<i64, HashSet<String>>,
     needs_replay: bool,
 }
@@ -4697,21 +4728,23 @@ async fn recover_automation_cursor_after_drain(
     events_open: &mut bool,
     recovery: &mut AutomationRecoveryState,
 ) -> bool {
-    drain_pending_uninitialized_events(
-        event_rx,
-        events_open,
-        &recovery.last_event_seq,
-        &mut recovery.earliest_live_seq_seen,
-        &mut recovery.pending_non_persisted,
-    );
-    if !ensure_automation_cursor_initialized(
-        runtime,
-        &mut recovery.last_event_seq,
-        &mut recovery.earliest_live_seq_seen,
-    )
-    .await
-    {
-        return false;
+    if recovery.last_event_seq.is_none() {
+        let head_seq = match run_db_err(&runtime.db, |db| db.head_seq()).await {
+            Ok(seq) => seq,
+            Err(_) => return false,
+        };
+        drain_pending_uninitialized_events(
+            event_rx,
+            events_open,
+            &recovery.last_event_seq,
+            &mut recovery.earliest_live_seq_seen,
+            &mut recovery.pending_non_persisted,
+        );
+        let init_seq = match recovery.earliest_live_seq_seen.take() {
+            Some(earliest) if earliest > 0 => head_seq.min(earliest.saturating_sub(1)),
+            _ => head_seq,
+        };
+        recovery.last_event_seq = Some(init_seq);
     }
     if recovery.needs_replay
         && let Some(seq) = recovery.last_event_seq.as_mut()
@@ -4727,17 +4760,43 @@ async fn recover_automation_cursor_after_drain(
         }
     }
     if let Some(seq) = recovery.last_event_seq.as_mut() {
-        while let Some(ev) = recovery.pending_non_persisted.pop_front() {
-            if dispatch_live_automation_event(runtime, ev, seq, &mut recovery.completed_by_seq)
-                .await
-            {
+        let pending_count = recovery.pending_non_persisted.len();
+        for _ in 0..pending_count {
+            let Some((ev, mut completed)) = recovery.pending_non_persisted.pop_front() else {
+                break;
+            };
+            let deferred = dispatch_live_automation_event_with_completed(
+                runtime,
+                ev.clone(),
+                seq,
+                &mut recovery.completed_by_seq,
+                &mut completed,
+            )
+            .await;
+            if deferred {
+                recovery.pending_non_persisted.push_front((ev, completed));
                 recovery.needs_replay = true;
+                return false;
             }
         }
     }
     true
 }
 
+async fn run_automation_timer_tick(
+    runtime: &AutomationRuntime,
+    power_gate: &Arc<PowerGate>,
+    sched_state: &mut AutomationSchedulerState,
+    event_rx: &mut broadcast::Receiver<crate::event_hub::RealtimeEvent>,
+    events_open: &mut bool,
+    recovery: &mut AutomationRecoveryState,
+    now_ms: i64,
+) {
+    let _ = recover_automation_cursor_after_drain(runtime, event_rx, events_open, recovery).await;
+    let _ = run_automation_scheduler_tick(runtime, power_gate, sched_state, now_ms).await;
+}
+
+#[cfg(test)]
 async fn ensure_automation_cursor_initialized(
     runtime: &AutomationRuntime,
     last_event_seq: &mut Option<i64>,
@@ -4802,22 +4861,36 @@ pub fn spawn_automation_scheduler(
             tokio::select! {
                 _ = ticker.tick() => {
                     if *shutdown_rx.borrow() { break; }
-                    if !recover_automation_cursor_after_drain(
+                    run_automation_timer_tick(
                         &runtime,
+                        &power_gate,
+                        &mut sched_state,
                         &mut event_rx,
                         &mut events_open,
                         &mut recovery,
+                        now_millis(),
                     )
-                    .await
-                    {
-                        continue;
-                    }
-                    let _ = run_automation_scheduler_tick(&runtime, &power_gate, &mut sched_state, now_millis()).await;
+                    .await;
                 }
                 ev_res = event_rx.recv(), if events_open => {
                     if *shutdown_rx.borrow() { break; }
                     match ev_res {
                         Ok(ev) => {
+                            if recovery.last_event_seq.is_none() && ev.seq <= 0 {
+                                enqueue_pending_non_persisted(
+                                    &mut recovery.pending_non_persisted,
+                                    ev,
+                                    HashSet::new(),
+                                );
+                                let _ = recover_automation_cursor_after_drain(
+                                    &runtime,
+                                    &mut event_rx,
+                                    &mut events_open,
+                                    &mut recovery,
+                                )
+                                .await;
+                                continue;
+                            }
                             record_uninitialized_live_event_seq(
                                 &recovery.last_event_seq,
                                 &mut recovery.earliest_live_seq_seen,
@@ -4831,22 +4904,28 @@ pub fn spawn_automation_scheduler(
                             )
                             .await
                             {
-                                if ev.seq <= 0 {
-                                    recovery.pending_non_persisted.push_back(ev);
-                                }
                                 continue;
                             }
                             let Some(seq) = recovery.last_event_seq.as_mut() else {
                                 continue;
                             };
-                            if dispatch_live_automation_event(
+                            let mut completed = HashSet::new();
+                            let deferred = dispatch_live_automation_event_with_completed(
                                 &runtime,
-                                ev,
+                                ev.clone(),
                                 seq,
                                 &mut recovery.completed_by_seq,
+                                &mut completed,
                             )
-                            .await
-                            {
+                            .await;
+                            if deferred {
+                                if ev.seq <= 0 {
+                                    enqueue_pending_non_persisted(
+                                        &mut recovery.pending_non_persisted,
+                                        ev,
+                                        completed,
+                                    );
+                                }
                                 recovery.needs_replay = true;
                             }
                         }
@@ -9472,6 +9551,320 @@ mod tests {
         assert!(!completed_by_seq.contains_key(&5));
         assert!(completed_by_seq.is_empty());
         assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn deferred_event_replay_does_not_block_timer_scheduled_automation_for_other_project() {
+        let (root, runtime, pid_a) = test_db_runtime("3508b-r3-m2-timer");
+        let repo_b = root.join("repo-b");
+        std::fs::create_dir_all(repo_b.join(".git")).expect("mkdir git b");
+        let (proj_b, _) = runtime
+            .db
+            .create_project(&json!({
+                "name": "ProjB",
+                "path": repo_b.display().to_string()
+            }))
+            .expect("create project b");
+
+        let auto_a = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Deferred Event A",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.finished" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "defer me",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "project", "projectId": pid_a }
+            }))
+            .expect("create auto a");
+        let auto_b = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Scheduled B",
+                "enabled": true,
+                "trigger": { "type": "cron", "expression": "* * * * *", "timezone": "UTC" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "must still run",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "project", "projectId": proj_b.id }
+            }))
+            .expect("create auto b");
+
+        runtime
+            .db
+            .with_conn(|conn| {
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER defer_auto_a \
+                     BEFORE INSERT ON automation_runs \
+                     WHEN NEW.automation_id = '{}' \
+                     BEGIN SELECT RAISE(ABORT, 'forced_defer_a'); END;",
+                    auto_a.id
+                ))
+                .map_err(Into::into)
+            })
+            .expect("install defer trigger");
+
+        let mut recovery = AutomationRecoveryState::new(Some(runtime.db.head_seq().expect("head")));
+        runtime
+            .db
+            .with_conn(|conn| {
+                let _ = af_desk_db::write::append_event_on_conn(
+                    conn,
+                    None,
+                    "session.finished",
+                    &json!({ "projectId": pid_a }),
+                )?;
+                Ok(())
+            })
+            .expect("seed deferred event for A");
+
+        let mut event_rx = runtime.realtime.subscribe();
+        let mut events_open = true;
+        let power_gate = Arc::new(PowerGate::from_provider(FakePowerStateProvider::new(
+            false, true, 1,
+        )));
+        let t0 = Utc
+            .with_ymd_and_hms(2026, 12, 7, 10, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        let mut sched_state = AutomationSchedulerState::new(t0 - 10_000);
+        run_automation_timer_tick(
+            &runtime,
+            &power_gate,
+            &mut sched_state,
+            &mut event_rx,
+            &mut events_open,
+            &mut recovery,
+            t0 + 5_000,
+        )
+        .await;
+
+        assert!(recovery.needs_replay);
+        assert_eq!(stored_run_statuses(&runtime, &auto_a.id).len(), 0);
+        assert_eq!(stored_run_statuses(&runtime, &auto_b.id).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pending_non_persisted_caps_fifo_and_preserves_partial_deferral_state() {
+        let (root, runtime, pid) = test_db_runtime("3508b-r3-m3-pending");
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Pending Non-Persisted Auto",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.finished" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "non-persisted",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create auto");
+        let auto_second = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Pending Non-Persisted Auto 2",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.finished" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "non-persisted 2",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create auto 2");
+
+        let mut queue = VecDeque::new();
+        for i in 0..(MAX_PENDING_NON_PERSISTED + 10) {
+            enqueue_pending_non_persisted(
+                &mut queue,
+                crate::event_hub::RealtimeEvent {
+                    seq: 0,
+                    event_type: "session.finished".to_string(),
+                    bot_id: None,
+                    session_id: None,
+                    payload: json!({ "idx": i }),
+                },
+                HashSet::new(),
+            );
+        }
+        assert_eq!(queue.len(), MAX_PENDING_NON_PERSISTED);
+        assert_eq!(
+            queue
+                .front()
+                .and_then(|(ev, _)| ev.payload.get("idx"))
+                .and_then(Value::as_u64),
+            Some(10)
+        );
+        assert_eq!(
+            queue
+                .back()
+                .and_then(|(ev, _)| ev.payload.get("idx"))
+                .and_then(Value::as_u64),
+            Some((MAX_PENDING_NON_PERSISTED + 9) as u64)
+        );
+
+        let mut event_rx = runtime.realtime.subscribe();
+        let mut events_open = true;
+        let mut recovery = AutomationRecoveryState::new(Some(runtime.db.head_seq().expect("head")));
+        let mut partial_completed = HashSet::new();
+        partial_completed.insert(auto.id.clone());
+        enqueue_pending_non_persisted(
+            &mut recovery.pending_non_persisted,
+            crate::event_hub::RealtimeEvent {
+                seq: 0,
+                event_type: "session.finished".to_string(),
+                bot_id: None,
+                session_id: None,
+                payload: json!({ "projectId": pid }),
+            },
+            partial_completed,
+        );
+        runtime
+            .db
+            .with_conn(|conn| {
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER defer_auto_second \
+                     BEFORE INSERT ON automation_runs \
+                     WHEN NEW.automation_id = '{}' \
+                     BEGIN SELECT RAISE(ABORT, 'defer_second'); END;",
+                    auto_second.id
+                ))
+                .map_err(Into::into)
+            })
+            .expect("install defer trigger");
+
+        recovery.needs_replay = false;
+        assert!(
+            !recover_automation_cursor_after_drain(
+                &runtime,
+                &mut event_rx,
+                &mut events_open,
+                &mut recovery,
+            )
+            .await
+        );
+        assert_eq!(recovery.pending_non_persisted.len(), 1);
+        assert!(
+            recovery
+                .pending_non_persisted
+                .front()
+                .expect("still queued")
+                .1
+                .contains(&auto.id)
+        );
+        assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 0);
+        assert_eq!(stored_run_statuses(&runtime, &auto_second.id).len(), 0);
+
+        runtime
+            .db
+            .with_conn(|conn| {
+                conn.execute_batch("DROP TRIGGER defer_auto_second;")
+                    .map_err(Into::into)
+            })
+            .expect("drop defer trigger");
+        recovery.needs_replay = false;
+        assert!(
+            recover_automation_cursor_after_drain(
+                &runtime,
+                &mut event_rx,
+                &mut events_open,
+                &mut recovery,
+            )
+            .await
+        );
+        assert!(recovery.pending_non_persisted.is_empty());
+        assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 0);
+        assert_eq!(stored_run_statuses(&runtime, &auto_second.id).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn uninitialized_recovery_head_seq_before_drain_and_lagged_boundary_never_drop_events() {
+        let (root, runtime, pid) = test_db_runtime("3508b-r3-m1-lag");
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Lag Boundary Auto",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.finished" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "process lagged live events",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create auto");
+
+        let mut event_rx = runtime.realtime.subscribe();
+        let mut events_open = true;
+        let mut recovery = AutomationRecoveryState::new(None);
+
+        let baseline = runtime.db.head_seq().expect("baseline");
+        let mut seeded_seqs = Vec::new();
+        for i in 0..3 {
+            runtime
+                .db
+                .with_conn(|conn| {
+                    let _ = af_desk_db::write::append_event_on_conn(
+                        conn,
+                        None,
+                        "session.finished",
+                        &json!({ "projectId": pid, "n": i }),
+                    )?;
+                    Ok(())
+                })
+                .expect("seed live event");
+            let seq = runtime.db.head_seq().expect("seq");
+            seeded_seqs.push(seq);
+            runtime.realtime.publish_event(
+                seq,
+                "session.finished",
+                None,
+                None,
+                json!({ "projectId": pid, "n": i }),
+            );
+        }
+        assert!(seeded_seqs[0] > baseline);
+        record_uninitialized_live_event_seq(
+            &recovery.last_event_seq,
+            &mut recovery.earliest_live_seq_seen,
+            seeded_seqs[0],
+        );
+        for pad in 0..1024 {
+            runtime.realtime.publish_event(
+                seeded_seqs[2] + 1 + pad,
+                "noop.lag",
+                None,
+                None,
+                json!({}),
+            );
+        }
+
+        assert!(
+            recover_automation_cursor_after_drain(
+                &runtime,
+                &mut event_rx,
+                &mut events_open,
+                &mut recovery,
+            )
+            .await
+        );
+        assert_eq!(recovery.last_event_seq, Some(seeded_seqs[2]));
+        assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 3);
 
         let _ = std::fs::remove_dir_all(&root);
     }

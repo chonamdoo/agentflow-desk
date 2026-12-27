@@ -3473,6 +3473,26 @@ impl BotsDb<'_> {
         input: &Value,
         initiator_kind: af_desk_db_core::UsageInitiatorKind,
     ) -> Result<Value, DbError> {
+        self.create_bot_run_inner(bot_id, input, initiator_kind, None)
+    }
+
+    pub fn create_bot_run_with_cursor_advance(
+        &self,
+        bot_id: &str,
+        input: &Value,
+        initiator_kind: af_desk_db_core::UsageInitiatorKind,
+        cursor_advance: Option<crate::workflow_routine_webhook::RoutineCursorAdvance>,
+    ) -> Result<Value, DbError> {
+        self.create_bot_run_inner(bot_id, input, initiator_kind, cursor_advance)
+    }
+
+    fn create_bot_run_inner(
+        &self,
+        bot_id: &str,
+        input: &Value,
+        initiator_kind: af_desk_db_core::UsageInitiatorKind,
+        cursor_advance: Option<crate::workflow_routine_webhook::RoutineCursorAdvance>,
+    ) -> Result<Value, DbError> {
         let bot = self.get_bot(bot_id)?;
         let bid = bot
             .get("botId")
@@ -3565,11 +3585,6 @@ impl BotsDb<'_> {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         let explicit_deep_drill = input.get("deepDrill").and_then(Value::as_bool);
-        let cursor_advance = input.get("cursorAdvance").and_then(|v| {
-            let sched_ver = v.get("scheduleVersion").and_then(Value::as_i64)?;
-            let eval_ms = v.get("evaluatedThroughMs").and_then(Value::as_i64)?;
-            (sched_ver >= 1 && eval_ms >= 0).then_some((sched_ver, eval_ms))
-        });
         let now = now_millis();
         let step_id = new_uuid();
         self.with_conn(|conn| {
@@ -3809,16 +3824,15 @@ impl BotsDb<'_> {
                         },
                     )?;
                 }
-                if let (Some(canonical_rid), Some((sched_ver, eval_ms))) =
+                if let (Some(canonical_rid), Some(advance)) =
                     (resolved_routine_id.as_deref(), cursor_advance)
                 {
                     let updated =
-                        crate::workflow_routine_webhook::advance_routine_cursor_evaluated_through_on_tx(
+                        crate::workflow_routine_webhook::advance_routine_cursor_evaluated_through_cas_on_tx(
                             tx,
                             &bid,
                             canonical_rid,
-                            sched_ver,
-                            eval_ms,
+                            advance,
                         )?;
                     if updated == 0 {
                         return Err(DbError::Conflict {

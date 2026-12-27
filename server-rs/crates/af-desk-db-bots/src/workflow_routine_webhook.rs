@@ -302,6 +302,13 @@ pub enum RoutineWakeClaimOutcome {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutineCursorAdvance {
+    pub schedule_version: i64,
+    pub expected_evaluated_through_ms: i64,
+    pub evaluated_through_ms: i64,
+}
+
 pub trait RoutineWakeCursorStore {
     fn load_or_init_routine_wake_cursor(
         &self,
@@ -332,7 +339,7 @@ pub trait RoutineWakeCursorStore {
         routine_id: &str,
         schedule_version: i64,
         evaluated_through_ms: i64,
-    ) -> Result<(), DbError>;
+    ) -> Result<bool, DbError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1839,7 +1846,7 @@ impl RoutineWakeCursorStore for BotsDb<'_> {
         routine_id: &str,
         schedule_version: i64,
         evaluated_through_ms: i64,
-    ) -> Result<(), DbError> {
+    ) -> Result<bool, DbError> {
         let bot_id = require_non_empty(bot_id, "invalid_routine_cursor", "bot_id")?;
         let routine_id = require_non_empty(routine_id, "invalid_routine_cursor", "routine_id")?;
         if schedule_version < 1 || evaluated_through_ms < 0 {
@@ -1850,14 +1857,14 @@ impl RoutineWakeCursorStore for BotsDb<'_> {
         }
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let _ = advance_routine_cursor_evaluated_through_on_tx(
+                let updated = advance_routine_cursor_evaluated_through_on_tx(
                     tx,
                     bot_id,
                     routine_id,
                     schedule_version,
                     evaluated_through_ms,
                 )?;
-                Ok(())
+                Ok(updated > 0)
             })
         })
     }
@@ -1973,6 +1980,30 @@ pub fn routine_schedule_version(meta: &Value) -> i64 {
     let prefix = &hex[..16];
     let raw = u64::from_str_radix(prefix, 16).unwrap_or(1) & 0x7fff_ffff_ffff_ffff;
     (raw as i64).max(1)
+}
+
+pub(crate) fn advance_routine_cursor_evaluated_through_cas_on_tx(
+    tx: &Connection,
+    bot_id: &str,
+    routine_id: &str,
+    advance: RoutineCursorAdvance,
+) -> Result<usize, DbError> {
+    let updated = tx.execute(
+        "UPDATE routine_wake_cursors \
+         SET evaluated_through_ms = ?5, \
+             updated_at = MAX(updated_at, ?5) \
+         WHERE bot_id = ?1 AND routine_id = ?2 AND schedule_version = ?3 \
+           AND status = 'idle' AND evaluated_through_ms = ?4 \
+           AND evaluated_through_ms <= ?5",
+        params![
+            bot_id,
+            routine_id,
+            advance.schedule_version,
+            advance.expected_evaluated_through_ms,
+            advance.evaluated_through_ms
+        ],
+    )?;
+    Ok(updated)
 }
 
 pub(crate) fn advance_routine_cursor_evaluated_through_on_tx(

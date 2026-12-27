@@ -134,7 +134,7 @@ impl RoutineWakeCursorStore for DeskDb {
         routine_id: &str,
         schedule_version: i64,
         evaluated_through_ms: i64,
-    ) -> Result<(), DbError> {
+    ) -> Result<bool, DbError> {
         self.bots().advance_routine_cursor_evaluated_through(
             bot_id,
             routine_id,
