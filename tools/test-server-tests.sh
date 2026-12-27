@@ -254,6 +254,7 @@ case "$command" in
         [ -s "$metadata" ] && [ -s "$binaries" ] || exit 96
         echo "nextest run $group $args" >> "$FAKE_DIR/calls"
         echo "pathfirst $group ${PATH%%:*}" >> "$FAKE_DIR/calls"
+        echo "livedisc $group ${AFDESK_DISABLE_LIVE_MODEL_DISCOVERY:-}" >> "$FAKE_DIR/calls"
         env | awk '/^(AFDESK_TEST_DISCOVERY_BIN_|AFDESK_TEST_PROVIDER_BIN=|AFDESK_ISOLATED_BIN_DIR=)/ { print }' | LC_ALL=C sort | sed "s/^/bypassenv $group /" >> "$FAKE_DIR/calls"
         if [ "${FAKE_INVOKE_GROUP:-}" = "$group" ] && [ -n "${FAKE_INVOKE_CLI:-}" ]; then
           if [ -n "${FAKE_INVOKE_CWD:-}" ]; then
@@ -2642,13 +2643,16 @@ SH
     *) fail "shim dir not absolute and first in PATH: '$pathfirst_line'" ;;
   esac
   lacks "$CALLS" "bypassenv server "
+  has "$CALLS" "livedisc server 1"
   run_ok env \
+    AFDESK_DISABLE_LIVE_MODEL_DISCOVERY="0" \
     AFDESK_TEST_PROVIDER_BIN="/host/bypass/cli" \
     AFDESK_ISOLATED_BIN_DIR="/host/isolated bin" \
     AFDESK_TEST_DISCOVERY_BIN_ALPHA="/host/discovery/alpha bin" \
     AFDESK_TEST_DISCOVERY_BIN_BETA-LOCAL="/host/discovery/beta local" \
     "${RUNNER_ENV[@]}" "${run[@]}" run
   lacks "$CALLS" "bypassenv server "
+  has "$CALLS" "livedisc server 1"
 
   CASE="adapter file with multiple binary_name entries blocks all non-test binaries"
   reset_fixtures
@@ -2664,6 +2668,13 @@ const ALT_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     id: "alpha-alt",
     binary_name: "alpha-alt-cli",
 };
+#[cfg(not(test))]
+mod prod_extra {
+    const EXTRA: ProviderDescriptor = ProviderDescriptor {
+        id: "alpha-prod",
+        binary_name: "alpha-prod-cli",
+    };
+}
 #[cfg(test)]
 mod tests {
     const DUMMY: ProviderDescriptor = ProviderDescriptor {
@@ -2672,14 +2683,58 @@ mod tests {
     };
 }
 RS
-  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=alpha-alt-cli \
-    FAKE_INVOKE_TEST="alpha::calls_alt_cli" \
+  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=alpha-prod-cli \
+    FAKE_INVOKE_TEST="alpha::calls_prod_cli" \
     "${run[@]}" run
   has "$OUT" "alpha-cli"
   has "$OUT" "alpha-alt-cli"
+  has "$OUT" "alpha-prod-cli"
   lacks "$OUT" "alpha-test-dummy"
-  has "$OUT" "binary=alpha-alt-cli"
-  has "$OUT" "test=alpha::calls_alt_cli"
+  has "$OUT" "binary=alpha-prod-cli"
+  has "$OUT" "test=alpha::calls_prod_cli"
+
+  CASE="adapter defined directly in mod.rs blocks its binary_name"
+  reset_fixtures
+  prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  pol_dir="$FAKE_REPO/server-rs/crates/af-policy/src"
+  cat > "$prov_dir/mod.rs" <<'RS'
+use self::alpha::AlphaAdapter;
+use self::beta::BetaAdapter;
+
+supported_providers! {
+    Alpha => AlphaAdapter,
+    Beta => BetaAdapter,
+    Inline => InlineAdapter,
+}
+
+impl ProviderAdapter for InlineAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "inline",
+        binary_name: "inline-cli",
+    };
+}
+#[cfg(test)]
+mod tests {
+    const DUMMY: ProviderDescriptor = ProviderDescriptor {
+        id: "inline-dummy",
+        binary_name: "inline-test-dummy",
+    };
+}
+RS
+  cat > "$pol_dir/providers.rs" <<'RS'
+provider_registry! {
+    Alpha => ProviderRegistration { id: "alpha", },
+    Beta => ProviderRegistration { id: "beta-local", },
+    Inline => ProviderRegistration { id: "inline", },
+}
+RS
+  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=inline-cli \
+    FAKE_INVOKE_TEST="inline::calls_inline_cli" \
+    "${run[@]}" run
+  has "$OUT" "inline-cli"
+  lacks "$OUT" "inline-test-dummy"
+  has "$OUT" "binary=inline-cli"
+  has "$OUT" "test=inline::calls_inline_cli"
 
   CASE="relative TMPDIR normalizes WORK_DIR to absolute path and blocks from another cwd"
   reset_fixtures
@@ -2698,6 +2753,11 @@ RS
   case "$rel_pathfirst" in
     /*/rel\ tmp\ base/af-server-tests.*/provider-block-bin) ;;
     *) fail "relative TMPDIR did not normalize to absolute path: '$rel_pathfirst'" ;;
+  esac
+  rel_tmpdir_seen="$(sed -n 's/^server TMPDIR=\(.*\) DB=.*/\1/p' "$FAKE_DIR/env" | head -n 1)"
+  case "$rel_tmpdir_seen" in
+    /*/rel\ tmp\ base) ;;
+    *) fail "relative TMPDIR was not re-exported as absolute path: '$rel_tmpdir_seen'" ;;
   esac
   has "$OUT" "binary=alpha-cli"
   has "$OUT" "test=alpha::from_other_cwd"

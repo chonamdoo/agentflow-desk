@@ -56,6 +56,7 @@ case "$TMPDIR_BASE" in
     TMPDIR_BASE="$(CDPATH= cd -P -- "$TMPDIR_BASE" && pwd -P)"
     ;;
 esac
+export TMPDIR="$TMPDIR_BASE"
 
 cd "$REPO_ROOT"
 
@@ -352,7 +353,7 @@ def brace_block(src: str, open_idx: int) -> str:
 def strip_cfg_test_mods(src: str) -> str:
     out = []
     pos = 0
-    pattern = re.compile(r"#\[cfg\([^]]*\btest\b[^]]*\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{")
+    pattern = re.compile(r"#\[cfg\(\s*test\s*\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{")
     while True:
         m = pattern.search(src, pos)
         if not m:
@@ -453,11 +454,10 @@ for variant, adapter in supported:
     for candidate in extract_binary_names(impl_body):
         if candidate not in bin_names:
             bin_names.append(candidate)
-    if adapter_file != mod_path:
-        non_test_src = strip_cfg_test_mods(adapter_src)
-        for candidate in extract_binary_names(non_test_src):
-            if candidate not in bin_names:
-                bin_names.append(candidate)
+    non_test_src = strip_cfg_test_mods(adapter_src)
+    for candidate in extract_binary_names(non_test_src):
+        if candidate not in bin_names:
+            bin_names.append(candidate)
     for binary_name in bin_names:
         if not NAME_RE.match(binary_name):
             sys.exit(f"invalid binary_name '{binary_name}' for {adapter}")
@@ -564,15 +564,12 @@ setup_provider_block() {
   done <<< "$rows"
   [ "${#BLOCKED_PROVIDER_BINS[@]}" -gt 0 ] || die "차단할 프로바이더 CLI가 0개입니다."
   prepend_path_dir "$PROVIDER_BLOCK_BIN"
+  export AFDESK_DISABLE_LIVE_MODEL_DISCOVERY=1
   echo "==> [+${SECONDS}s] 프로바이더 CLI 차단: ${#BLOCKED_PROVIDER_BINS[@]}개 (${BLOCKED_PROVIDER_BINS[*]})"
 }
 
 run_with_sanitized_env() {
-  if [ "${#UNSET_BYPASS_ENV_ARGS[@]}" -gt 0 ]; then
-    env "${UNSET_BYPASS_ENV_ARGS[@]}" "$@"
-  else
-    "$@"
-  fi
+  env ${UNSET_BYPASS_ENV_ARGS[@]+"${UNSET_BYPASS_ENV_ARGS[@]}"} AFDESK_DISABLE_LIVE_MODEL_DISCOVERY=1 "$@"
 }
 
 check_provider_block_hits() {
@@ -1264,14 +1261,14 @@ warm_group() {
   if ! jq -ej '[."rust-binaries"[]? | ."binary-path" | select(type == "string")] | unique | map(. + "\u0000") | add' \
       "$built" > "$paths" \
     || [ ! -s "$paths" ] \
-    || ! xargs -0 -n 1 -P "$WARM_JOBS" sh -c 'exec "$1" --list --format terse < /dev/null' _ < "$paths" > /dev/null; then
+    || ! run_with_sanitized_env xargs -0 -n 1 -P "$WARM_JOBS" sh -c 'exec "$1" --list --format terse < /dev/null' _ < "$paths" > /dev/null; then
     echo "FAIL: nextest 묶음 $group 의 시험 실행 파일을 미리 실행하지 못했습니다." >&2
     return 1
   fi
 }
 
 run_once() {
-  "$1" --help > /dev/null 2>&1 < /dev/null || true
+  run_with_sanitized_env "$1" --help > /dev/null 2>&1 < /dev/null || true
 }
 
 test_group() {
@@ -1335,7 +1332,7 @@ job_feature_build() {
   while [ "$index" -lt "${#FEATURE_PKGS[@]}" ]; do
     read -r -a args <<< "${FEATURE_FLAGS[$index]}"
     CARGO_TARGET_DIR="$NESTED_TARGET_DIR" CARGO_BUILD_BUILD_DIR="$TARGET_DIR" \
-      cargo test --locked --manifest-path "$MANIFEST" \
+      run_with_sanitized_env cargo test --locked --manifest-path "$MANIFEST" \
       -p "${FEATURE_PKGS[$index]}" "${args[@]}" -- --list > /dev/null
     index=$((index + 1))
   done
