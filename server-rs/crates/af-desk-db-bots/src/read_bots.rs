@@ -2091,7 +2091,9 @@ impl BotsDb<'_> {
                  COALESCE(b.role, ''), c.routine_id, c.watermark_json, c.watch_disabled, \
                  c.updated_at, COALESCE(s.state, CASE WHEN c.watch_disabled = 1 THEN 'paused' ELSE 'enabled' END), \
                  (SELECT value FROM desk_flags WHERE key = 'bot_exec_mode:' || c.bot_id), \
-                 COALESCE(b.state, 'active') \
+                 COALESCE(b.state, 'active'), \
+                 s.last_precheck_sha256, \
+                 COALESCE(s.consecutive_precheck_failures, 0) \
                  FROM bot_watch_cursors c \
                  INNER JOIN bots b ON b.bot_id = c.bot_id \
                  LEFT JOIN trigger_routine_state s ON s.routine_id = c.routine_id \
@@ -2107,6 +2109,8 @@ impl BotsDb<'_> {
                     let state: String = r.get(9)?;
                     let bot_exec_mode = bot_execution_mode(r.get::<_, Option<String>>(10)?.as_deref());
                     let bot_state: String = r.get(11)?;
+                    let last_precheck_sha256: Option<String> = r.get(12)?;
+                    let consecutive_precheck_failures: i64 = r.get(13)?;
                     let deep_drill = resolve_effective_routine_deep_drill(&meta, bot_exec_mode);
                     Ok(json!({
                         "watchId": r.get::<_, String>(0)?,
@@ -2121,6 +2125,8 @@ impl BotsDb<'_> {
                         "watchDisabled": disabled,
                         "botExecutionMode": bot_exec_mode,
                         "deepDrill": deep_drill,
+                        "lastPrecheckSha256": last_precheck_sha256,
+                        "consecutivePrecheckFailures": consecutive_precheck_failures,
                         "meta": meta,
                         "updatedAt": r.get::<_, i64>(8)?
                     }))
@@ -2187,7 +2193,7 @@ impl BotsDb<'_> {
                  WHERE r.routine_id IS NOT NULL \
                    AND b.state != 'archived' \
                    AND r.finished_at IS NULL \
-                   AND r.state IN ('RUNNING', 'WAITING_APPROVAL') \
+                   AND r.state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL') \
                    AND {} \
                  ORDER BY r.created_at ASC \
                  LIMIT 200",
@@ -2225,7 +2231,7 @@ impl BotsDb<'_> {
                     "SELECT 1 FROM bot_runs \
                      WHERE bot_id = ?1 AND routine_id = ?2 \
                        AND finished_at IS NULL \
-                       AND state IN ('RUNNING', 'WAITING_APPROVAL') \
+                       AND state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL') \
                      LIMIT 1",
                     params![bot_id, routine_id],
                     |r| r.get(0),
@@ -3196,7 +3202,8 @@ fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Valu
         bot_execution_mode(bot_flag_on_conn(conn, "bot_exec_mode", bot_id)?.as_deref());
     let mut stmt = conn.prepare(
         "SELECT c.watch_id, c.bot_id, c.routine_id, c.watermark_json, c.watch_disabled, \
-         c.updated_at, COALESCE(s.state, CASE WHEN c.watch_disabled = 1 THEN 'paused' ELSE 'enabled' END) \
+         c.updated_at, COALESCE(s.state, CASE WHEN c.watch_disabled = 1 THEN 'paused' ELSE 'enabled' END), \
+         s.last_precheck_sha256, COALESCE(s.consecutive_precheck_failures, 0) \
          FROM bot_watch_cursors c \
          LEFT JOIN trigger_routine_state s ON s.routine_id = c.routine_id \
          WHERE c.bot_id = ?1 ORDER BY c.updated_at DESC, c.routine_id ASC",
@@ -3208,6 +3215,8 @@ fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Valu
             let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
             let disabled = r.get::<_, i64>(4)? != 0;
             let state: String = r.get(6)?;
+            let last_precheck_sha256: Option<String> = r.get(7)?;
+            let consecutive_precheck_failures: i64 = r.get(8)?;
             let mut obj = serde_json::Map::new();
             obj.insert("watchId".to_string(), json!(r.get::<_, String>(0)?));
             obj.insert("botId".to_string(), json!(r.get::<_, String>(1)?));
@@ -3215,6 +3224,14 @@ fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Valu
             obj.insert("state".to_string(), json!(state));
             obj.insert("paused".to_string(), json!(disabled || state == "paused"));
             obj.insert("watchDisabled".to_string(), json!(disabled));
+            obj.insert(
+                "lastPrecheckSha256".to_string(),
+                json!(last_precheck_sha256),
+            );
+            obj.insert(
+                "consecutivePrecheckFailures".to_string(),
+                json!(consecutive_precheck_failures),
+            );
             obj.insert("meta".to_string(), meta.clone());
             obj.insert("updatedAt".to_string(), json!(r.get::<_, i64>(5)?));
             if let Some(meta_obj) = meta.as_object() {
@@ -3239,6 +3256,9 @@ fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Valu
                     "triggerKind",
                     "deepDrill",
                     "executionMode",
+                    "precheckCommand",
+                    "precheckArgs",
+                    "precheckTimeoutSecs",
                 ] {
                     if let Some(val) = meta_obj.get(key) {
                         obj.insert(key.to_string(), val.clone());

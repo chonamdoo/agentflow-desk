@@ -141,7 +141,7 @@
 ### 4.1 이벤트 우선 파이프라인 & 트랜잭션 Outbox (`M-09`, `F-17`, `W3`)
 - Webhook(HMAC `timingSafeEqual`, 256 KiB, 10/min, in-flight 3), MCP Event, `ChannelGateway`, Croner 스케줄을 `TriggerEnvelope`으로 정규화한다. 외부 본문은 난수 경계 토큰으로 감싼 untrusted 데이터 블록으로만 주입하며 `taint = 1`, `authority_ceiling <= 1`을 강제한다.
 - **`M-09` 트랜잭션 Outbox:** `trigger-pipeline.ts`는 `onRunQueued()` 저장 성공을 확인한 뒤에만 dedup 키, `lastPrecheckSha256`, `routine_ticks(result='run')`을 커밋해 큐 적재 실패 시 이벤트 영구 유실을 막는다.
-- **`PrecheckRunner` (`W3`) + `PowerGate`:** 전체 stdout SHA-256 일치 시 `QUIET_SKIP`(LLM 0회), 비정상 종료·타임아웃·강제 드레인(`closed === false`)은 fail-closed(연속 3회 시 `NEEDS_YOU`). **아직 없음(#2673, 2026-12-23):** 사전 확인과 `QUIET_SKIP`은 만들지 않았고 예약 실행은 매번 모델을 부른다. 지금 있는 것은 반복 작업 실행이 `DONE` 없이 3번 `FAILED`로 끝나면 확인함에 `run_failed`를 한 번 만드는 것이다.
+- **`PrecheckRunner` (`W3`) + `PowerGate`:** 전체 stdout SHA-256 일치 시 `QUIET_SKIP`(LLM 0회, `tokens_used = 0`, `bot_occurrence_ticks`·`trigger_ticks` `quiet_skip`), 비정상 종료·타임아웃·출력 초과·실행 실패는 fail-closed(연속 3회 시 루틴·실행을 `NEEDS_YOU`로 전환하고 확인함에 `run_failed`를 1회 생성, 이후 성공 시 연속 실패 수를 `0`으로 되돌리고 `enabled`로 복구). 사전 확인이 없는 반복 작업은 기존처럼 바로 모델을 부르며, 사전 확인이 아닌 반복 작업 실행이 `DONE` 없이 3번 `FAILED`로 끝나면 확인함에 `run_failed`를 1회 만드는 동작도 유지한다.
 
 ### 4.2 비용·Churn 거버넌스 & 24/7 메모리 예산 (`F-20`, `F-21`, `M-10`)
 - `usage-breakdown.ts`의 `(bot_id, routine_id, bot_run_id, chain_id, provider, model)` 귀속으로 Spike/Churn/Polling-Smell/No-Precheck/Runaway 카드를 생성하고 `5m → 15m → 1h → 6h → 24h` 사다리를 제공한다. 대용량 출력(>16 KiB)·CSV(>200행/32 KiB)·PDF(>5쪽)는 프롬프트 밖 blob/SQLite/FTS5로 격리한다.

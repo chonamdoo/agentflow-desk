@@ -63,6 +63,20 @@ pub const KNOWN_FACTORY_LIMIT_KEYS: [&str; 16] = [
     "postMergeWatch",
 ];
 
+pub const KNOWN_FACTORY_TUNING_KEYS: [&str; 2] = ["spotCheckPercent", "learnFromReviews"];
+
+pub fn filter_known_factory_tuning_keys(raw: &serde_json::Value) -> serde_json::Value {
+    let Some(map) = raw.as_object() else {
+        return raw.clone();
+    };
+    serde_json::Value::Object(
+        map.iter()
+            .filter(|(key, _)| KNOWN_FACTORY_TUNING_KEYS.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
 pub fn filter_known_factory_limit_keys(raw: &serde_json::Value) -> serde_json::Value {
     let Some(map) = raw.as_object() else {
         return raw.clone();
@@ -370,6 +384,26 @@ mod tests {
         );
         for non_object in [json!(null), json!("bad"), json!([1, 2])] {
             assert_eq!(filter_known_factory_limit_keys(&non_object), non_object);
+        }
+    }
+
+    #[test]
+    fn filter_known_factory_tuning_keys_keeps_only_known_keys() {
+        let filtered = filter_known_factory_tuning_keys(&json!({
+            "spotCheckPercent": 25,
+            "learnFromReviews": false,
+            "watchTimeoutMin": 45,
+            "maxOpenPrs": 3
+        }));
+        assert_eq!(
+            filtered,
+            json!({
+                "spotCheckPercent": 25,
+                "learnFromReviews": false
+            })
+        );
+        for non_object in [json!(null), json!("bad"), json!([1, 2])] {
+            assert_eq!(filter_known_factory_tuning_keys(&non_object), non_object);
         }
     }
 }

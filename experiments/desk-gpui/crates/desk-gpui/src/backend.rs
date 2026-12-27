@@ -11513,9 +11513,11 @@ impl BackendController {
                 client.list_qa_requests(project_id.as_deref(), af_run.as_deref()),
                 client.list_qa_nodes()
             );
-            if let Ok(nodes) = nodes_res {
-                let _ = tx.send(BackendMsg::QaNodesLoaded(Ok(nodes))).await;
-            }
+            let _ = tx
+                .send(BackendMsg::QaNodesLoaded(
+                    nodes_res.map_err(|e| e.to_string()),
+                ))
+                .await;
             let _ = tx
                 .send(BackendMsg::QaRequestsLoaded {
                     project_id,

@@ -1274,9 +1274,13 @@ async fn factory_settings_reject_unknown_keys_and_auto_merge_across_routes() {
         json!({ "mode": "software_factory", "limits": { "dailyBudgetUsd": 10.0, "watchTimeoutMin": 45 } }),
         json!({ "mode": "software_factory", "limits": "bad" }),
         json!({ "mode": "software_factory", "tuning": { "watchTimeoutMin": 45 } }),
+        json!({ "mode": "software_factory", "tuning": { "maxOpenPrs": 3 } }),
         json!({ "mode": "software_factory", "tuning": { "spotCheckPercent": 101 } }),
         json!({ "mode": "software_factory", "tuning": { "spotCheckPercent": -1 } }),
         json!({ "mode": "software_factory", "tuning": { "spotCheckPercent": "25" } }),
+        json!({ "mode": "software_factory", "tuning": { "learnFromReviews": "true" } }),
+        json!({ "mode": "software_factory", "tuning": { "learnFromReviews": 1 } }),
+        json!({ "mode": "software_factory", "tuning": { "learnFromReviews": {} } }),
         json!({ "mode": "manual", "extra": true }),
     ] {
         let (st, err) = http_req(
@@ -1318,6 +1322,7 @@ async fn factory_settings_reject_unknown_keys_and_auto_merge_across_routes() {
         json!({ "factoryLimits": { "dailyBudgetUsd": 25 }, "unknown": true }),
         json!({ "factoryLimits": { "dailyBudgetUsd": 10.0, "maxConcurrent": 1 } }),
         json!({ "tuning": { "spotCheckPercent": 10 } }),
+        json!({ "tuning": { "learnFromReviews": false } }),
         json!({ "limits": { "dailyBudgetUsd": 10.0 } }),
     ] {
         let (st, err) = http_req(
@@ -1414,6 +1419,87 @@ async fn factory_settings_reject_unknown_keys_and_auto_merge_across_routes() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{patch_err}");
     assert_eq!(patch_err["error"]["code"], "auto_merge_unavailable");
+
+    let (st, learn_off) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({
+            "mode": "software_factory",
+            "tuning": { "learnFromReviews": false }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{learn_off}");
+    assert_eq!(learn_off["loop"]["tuning"]["learnFromReviews"], false);
+    assert_eq!(learn_off["loop"]["tuning"]["spotCheckPercent"], 25);
+
+    let (st, state_learn_off) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{state_learn_off}");
+    assert_eq!(
+        state_learn_off["loop"]["loop"]["tuning"]["learnFromReviews"],
+        false
+    );
+    assert_eq!(
+        state_learn_off["loop"]["loop"]["tuning"]["spotCheckPercent"],
+        25
+    );
+
+    let (st, spot_only) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({
+            "mode": "software_factory",
+            "tuning": { "spotCheckPercent": 40 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{spot_only}");
+    assert_eq!(spot_only["loop"]["tuning"]["spotCheckPercent"], 40);
+    assert_eq!(spot_only["loop"]["tuning"]["learnFromReviews"], false);
+
+    let (st, learn_null) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({
+            "mode": "software_factory",
+            "tuning": { "learnFromReviews": null }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{learn_null}");
+    assert!(
+        learn_null["loop"]["tuning"]
+            .get("learnFromReviews")
+            .is_none()
+    );
+    assert_eq!(learn_null["loop"]["tuning"]["spotCheckPercent"], 40);
+
+    let (st, learn_on) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({
+            "mode": "software_factory",
+            "tuning": { "learnFromReviews": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{learn_on}");
+    assert_eq!(learn_on["loop"]["tuning"]["learnFromReviews"], true);
 
     let (st, clear_tuning_null) = http_req(
         port,

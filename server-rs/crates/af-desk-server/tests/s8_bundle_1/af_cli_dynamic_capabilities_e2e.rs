@@ -1170,13 +1170,20 @@ async fn af_cli_probe_concurrent_snapshot() {
     let caps = r#"{"schema":1,"version":"2.5.0","capabilities":{"effort_max":{"supported":true,"syntax":"role_prefixed"}}}"#;
     let h = DynHarness::start("concurrent", &script_with_caps("2.5.0", caps)).await;
     let port = h.server.port();
-    for _ in 0..40 {
-        if h.capability_probe_count() >= 1 {
+    let warm_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (st, snap) = http_req(port, Method::GET, "/api/snapshot", None).await;
+        if st == StatusCode::OK
+            && snap["capabilities"]["items"]["af.effort_max"] == json!({"state": "available"})
+        {
             break;
         }
+        assert!(
+            tokio::time::Instant::now() < warm_deadline,
+            "boot capability probe did not complete: status={st} snap={snap}"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let fresh_script = script_with_caps("2.5.1", caps);
     h.replace_af(&fresh_script);
     h.clear_log();
