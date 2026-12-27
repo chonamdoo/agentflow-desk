@@ -106,6 +106,7 @@ async fn http_post_json(port: u16, path: &str, bearer: &str, payload: &Value) ->
 fn dynamic_ssh_script(issue_json_file: &Path, attach_port: u16, pid_file: &Path) -> String {
     format!(
         r#"#!/bin/sh
+printf '%s\n' "$*" >> "{issue_file}.argv"
 is_forward=0
 local_port=""
 for arg in "$@"; do
@@ -535,6 +536,107 @@ async fn check_host_note(
             .timer(Duration::from_millis(50))
             .await;
     }
+}
+
+async fn assert_saved_hosts_switch_by_ssh_port(
+    app_entity: &Entity<DeskApp>,
+    win: AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+    issue_file: &Path,
+    allow_connecting: impl Fn(),
+) {
+    use crate::cloud_targets::{CloudHostsRegistry, RegistryLoadOutcome, load_registry_checked};
+    use crate::host_onboarding_modal::{HostDraft, HostOnboardingEvent};
+    const ADDRESS: &str = "afdesk@vm-real-e2e.tailnet.ts.net";
+    const DRAFT: &str = "다른 컴퓨터로 가져갈 글";
+
+    let registry_path = issue_file.with_file_name("cloud-hosts.json");
+    let argv_log = issue_file.with_extension("json.argv");
+    let attach_port = app_entity
+        .update(cx, |app, _| {
+            app.cloud_registry_path = Some(registry_path.clone());
+            app.cloud_hosts_registry = CloudHostsRegistry::default();
+            app.args.remote_attach_port.to_string()
+        })
+        .expect("isolate saved hosts");
+    let save = |address: &str, label: &str, registry: &CloudHostsRegistry| {
+        HostDraft::parse(address, label, "", &attach_port)
+            .expect("host draft")
+            .save(&registry_path, registry)
+            .expect("save host")
+    };
+    let (registry, plain) = save(ADDRESS, "기본 포트", &CloudHostsRegistry::default());
+    let (both, other) = save(&format!("{ADDRESS}:2222"), "다른 포트", &registry);
+    assert_eq!((plain.ssh_port, other.ssh_port), (Some(22), Some(2222)));
+    assert_eq!(both.hosts.len(), 2);
+    let saved =
+        |profile: &crate::cloud_targets::CloudHostProfile, switch| HostOnboardingEvent::Saved {
+            registry: both.clone(),
+            profile: Box::new(profile.clone()),
+            switch,
+        };
+    let onboarding = app_entity
+        .read_with(cx, |app, _| app.remote_access.onboarding.clone())
+        .expect("onboarding modal");
+    let in_use = |app: &DeskApp| app.active_host_profile().map(|host| host.id.clone());
+
+    onboarding
+        .update(cx, |_, cx| cx.emit(saved(&other, false)))
+        .expect("save only");
+    app_entity
+        .read_with(cx, |app, _| {
+            assert_eq!(in_use(app).as_deref(), Some(plain.id.as_str()));
+        })
+        .expect("saving another port must not move the marker");
+
+    fs::write(&argv_log, "").expect("start a fresh ssh log");
+    allow_connecting();
+    let before = app_entity
+        .update(cx, |app, cx| {
+            app.open_composer_host_picker(cx);
+            app.thread_pane.update(cx, |pane, _| {
+                pane.composer.clear();
+                pane.composer.replace_text_in_range(None, DRAFT);
+            });
+            app.backend.connection_generation()
+        })
+        .expect("choose another computer from the composer");
+    onboarding
+        .update(cx, |_, cx| cx.emit(saved(&other, true)))
+        .expect("save and switch");
+    wait_for_progress_predicate(
+        app_entity,
+        win,
+        cx,
+        Duration::from_secs(15),
+        "the host on another ssh port",
+        |app| {
+            app.backend.connection_generation() > before
+                && app.is_connected_health()
+                && app.remote_attach_progress().is_none()
+                && in_use(app).as_deref() == Some(other.id.as_str())
+                && app
+                    .action_notice
+                    .as_ref()
+                    .is_some_and(|(text, _)| text == crate::remote_access::DRAFT_CARRIED_NOTICE)
+        },
+    )
+    .await;
+    app_entity
+        .read_with(cx, |app, cx| {
+            assert_eq!(app.thread_pane.read(cx).composer.text(), DRAFT);
+        })
+        .expect("read carried draft");
+    let RegistryLoadOutcome::Loaded(stored) = load_registry_checked(&registry_path) else {
+        panic!("saved hosts are unreadable");
+    };
+    assert_eq!(stored.active_target.as_deref(), Some(other.id.as_str()));
+    let argv = fs::read_to_string(&argv_log).expect("ssh arguments");
+    assert!(
+        !argv.trim().is_empty() && argv.lines().all(|line| line.contains("-p 2222")),
+        "every ssh call must use the saved port: {argv}"
+    );
+    println!("SAVED_HOST_SWITCH port=2222 active={}", other.id);
 }
 
 pub fn run() {
@@ -1099,6 +1201,24 @@ pub fn run() {
                             && app.surface_state.host_mode.mode == HostMode::Normal
                             && !app.surface_state.host_mode.restarting
                             && app.action_notice.is_none()
+                    },
+                )
+                .await;
+
+                assert_saved_hosts_switch_by_ssh_port(
+                    &app_entity,
+                    win_handle,
+                    cx,
+                    &issue_file_test,
+                    || {
+                        let (status, body) = runtime_test.block_on(http_post_json(
+                            restarted_port,
+                            "/api/auth/device/issue",
+                            TOKEN,
+                            &json!({ "deviceLabel": "gpui-real-e2e" }),
+                        ));
+                        assert_eq!(status, 200, "device issue failed: {body}");
+                        fs::write(&issue_file_test, body.to_string()).expect("write issue json");
                     },
                 )
                 .await;

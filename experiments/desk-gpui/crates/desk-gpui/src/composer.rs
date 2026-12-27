@@ -143,6 +143,13 @@ impl ComposerBuffer {
         &self.text
     }
 
+    pub fn wipe(&mut self) {
+        desk_protocol::secret_requests::wipe_string(&mut self.text);
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+    }
+
     pub fn selected_range(&self) -> Range<usize> {
         self.selected_range.clone()
     }
@@ -2892,6 +2899,14 @@ mod tests {
         buf.move_end();
         buf.replace_text_in_range(None, "!");
         assert_eq!(buf.text(), "> 한\n글!");
+    }
+
+    #[test]
+    fn wiping_leaves_no_text_selection_or_composition() {
+        let mut buf = ComposerBuffer::with_max_bytes(64);
+        buf.replace_and_mark_text_in_range(None, "http://127.0.0.1/?code=한", None);
+        buf.wipe();
+        assert_eq!(buf, ComposerBuffer::with_max_bytes(64));
     }
 
     #[test]

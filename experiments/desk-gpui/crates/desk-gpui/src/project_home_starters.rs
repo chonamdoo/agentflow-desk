@@ -1061,14 +1061,24 @@ fn render_starter_trailing(action: StarterAction, palette: &'static ThemePalette
     .with_transformation(Transformation::rotate(glyph.rotation))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StarterDensity {
+    Roomy,
+    Condensed,
+    Tight,
+}
+
 fn render_starter_cards_grid(
-    condensed: bool,
+    density: StarterDensity,
     cards: &'static [StarterCardSpec; 3],
     layout: StarterGridLayout,
     palette: &'static ThemePalette,
     on_select: StarterSelectAction,
     layout_probe: Option<&crate::bots_pane::LayoutProbe>,
 ) -> Div {
+    if density == StarterDensity::Tight {
+        return render_starter_label_row(cards, palette, on_select, layout_probe);
+    }
     let mut grid = match layout {
         StarterGridLayout::ThreeColumn => div().w_full().flex().flex_row().gap(px(space::S3U)),
         StarterGridLayout::SingleColumn => div().w_full().flex().flex_col().gap(px(space::S2U)),
@@ -1098,7 +1108,7 @@ fn render_starter_cards_grid(
                 .id(starter.id)
                 .flex_1()
                 .min_w_0()
-                .min_h(px(crate::theme::project_home_layout::STARTER_HEIGHT)),
+                .min_h(px(project_home_layout::STARTER_HEIGHT)),
             StarterGridLayout::SingleColumn => div()
                 .when_some(probe, |el, probe| {
                     el.on_children_prepainted(record_children(
@@ -1118,7 +1128,7 @@ fn render_starter_cards_grid(
         .px(px(space::S4U))
         .py(px(match layout {
             StarterGridLayout::ThreeColumn => space::S4U,
-            StarterGridLayout::SingleColumn if condensed => space::S1_5U,
+            StarterGridLayout::SingleColumn if density != StarterDensity::Roomy => space::S1_5U,
             StarterGridLayout::SingleColumn => space::S3U,
         }))
         .rounded(px(radius::XL))
@@ -1188,6 +1198,59 @@ fn render_starter_cards_grid(
     }
 
     grid
+}
+
+fn render_starter_label_row(
+    cards: &'static [StarterCardSpec; 3],
+    palette: &'static ThemePalette,
+    on_select: StarterSelectAction,
+    layout_probe: Option<&crate::bots_pane::LayoutProbe>,
+) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .gap(px(space::S2U))
+        .tab_group()
+        .when_some(layout_probe, |row, probe| {
+            row.on_children_prepainted(record_children(
+                probe,
+                &[
+                    "project-starter-card",
+                    "project-starter-second",
+                    "project-starter-last",
+                ],
+            ))
+        })
+        .children(cards.iter().enumerate().map(|(index, starter)| {
+            let on_select = on_select.clone();
+            div()
+                .id(starter.id)
+                .tab_index(index as isize)
+                .focus(|s| s.border_color(rgb(palette.ring)))
+                .flex_1()
+                .min_w_0()
+                .h(px(component_size::CONTROL_MD))
+                .px(px(space::S2U))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.s1))
+                .hover(|s| s.bg(rgb(palette.s2)))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| on_select(starter, window, cx))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(starter.title),
+                )
+        }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1325,60 +1388,129 @@ fn render_undo_banner(
 }
 
 fn stacked_home_height(width: f32, resume: bool, undo: bool) -> f32 {
-    let metrics = &*crate::theme::SHELL_METRICS;
+    let brand = crate::theme::SHELL_METRICS.home_logo_size(width) + space::S1_5U;
+    stacked_starter_height(width, brand, resume, undo)
+}
+
+fn stacked_project_height(width: f32, problem: bool, undo: bool) -> f32 {
+    let tile = if width < project_home_layout::DESKTOP_RAIL_MIN {
+        0.
+    } else {
+        project_home_layout::HERO_TILE + space::S1_5U
+    };
+    stacked_starter_height(width, tile, problem, undo)
+}
+
+fn stacked_starter_height(width: f32, emblem: f32, resume: bool, undo: bool) -> f32 {
     let narrow = width < project_home_layout::DESKTOP_RAIL_MIN;
     let gap = if narrow { space::S2U } else { space::S3_5U };
     let padding = space::S2U + if narrow { space::S2U } else { space::S4U };
     let mut height = padding
-        + metrics.home_logo_size(width)
-        + space::S1_5U
+        + emblem
         + type_scale::LH_HERO
         + gap
-        + type_scale::LH_XS2
-        + gap;
+        + starter_cards_height(width, space::S3U)
+        + gap
+        + type_scale::LH_XS2;
     if !narrow {
         height += space::S1_5U + type_scale::LH_BODY;
     }
-    height += match resolve_starter_grid_layout(width) {
-        StarterGridLayout::ThreeColumn => project_home_layout::STARTER_HEIGHT,
-        StarterGridLayout::SingleColumn => {
-            let count = home_starter_cards().len() as f32;
-            count * (component_size::AVATAR_MD + 2. * (space::S3U + border::HAIRLINE))
-                + (count - 1.) * space::S2U
-        }
-    };
     if resume {
-        height += type_scale::LH_XS2
-            + space::S1_5U
-            + type_scale::LH_UI
-            + space::S0_5U
-            + type_scale::LH_XS2
-            + 2. * (space::S2_5U + border::HAIRLINE)
-            + gap;
+        height += RESUME_BLOCK_HEIGHT + gap;
     }
     if undo {
-        height += component_size::CONTROL_MD + 2. * (space::S2U + border::HAIRLINE) + gap;
+        height += UNDO_BLOCK_HEIGHT + gap;
     }
     height
 }
 
+const RESUME_BLOCK_HEIGHT: f32 = type_scale::LH_XS2
+    + space::S1_5U
+    + type_scale::LH_UI
+    + space::S0_5U
+    + type_scale::LH_XS2
+    + 2. * (space::S2_5U + border::HAIRLINE);
+const UNDO_BLOCK_HEIGHT: f32 = component_size::CONTROL_MD + 2. * (space::S2U + border::HAIRLINE);
+
+fn starter_cards_height(width: f32, row_padding: f32) -> f32 {
+    match resolve_starter_grid_layout(width) {
+        StarterGridLayout::ThreeColumn => project_home_layout::STARTER_HEIGHT,
+        StarterGridLayout::SingleColumn => {
+            let count = home_starter_cards().len() as f32;
+            count * (component_size::AVATAR_MD + 2. * (row_padding + border::HAIRLINE))
+                + (count - 1.) * space::S2U
+        }
+    }
+}
+
+fn condensed_starter_height(width: f32, resume: bool, undo: bool) -> f32 {
+    let surroundings = if undo {
+        UNDO_BLOCK_HEIGHT
+    } else {
+        type_scale::LH_HERO + space::S1U + type_scale::LH_XS2
+    };
+    let mut height = space::S1U
+        + surroundings
+        + space::S1U
+        + starter_cards_height(width, space::S1_5U)
+        + space::S2U;
+    if resume {
+        height += RESUME_BLOCK_HEIGHT + space::S1U;
+    }
+    height
+}
+
+impl StarterDensity {
+    fn shows_title(self, resume: bool, undo: bool) -> bool {
+        match self {
+            Self::Roomy => true,
+            Self::Condensed => !undo,
+            Self::Tight => !undo && !resume,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StarterSpace {
+    pub width: f32,
+    pub height: f32,
+    pub login_banner: bool,
+}
+
+impl StarterSpace {
+    fn density(self, roomy_height: f32, resume: bool, undo: bool) -> StarterDensity {
+        if self.height <= 0. || self.height >= roomy_height {
+            StarterDensity::Roomy
+        } else if self.login_banner
+            && self.height < condensed_starter_height(self.width, resume, undo)
+        {
+            StarterDensity::Tight
+        } else {
+            StarterDensity::Condensed
+        }
+    }
+}
+
 pub(crate) fn render_home_starter_surface(
-    workspace_width: f32,
-    available_height: f32,
+    space: StarterSpace,
     resume_hint: Option<&ResumeSessionHint>,
     undo_snapshot: Option<&DraftUndoSnapshot>,
     active_target: &DraftTargetKey,
     palette: &'static ThemePalette,
     callbacks: StarterSurfaceCallbacks,
 ) -> Div {
+    let workspace_width = space.width;
     let layout = resolve_starter_grid_layout(workspace_width);
     let undo = home_surface_undo_snapshot(undo_snapshot, active_target);
     let resume = resume_hint.zip(callbacks.on_resume_session);
-    let condensed = available_height > 0.
-        && available_height
-            < stacked_home_height(workspace_width, resume.is_some(), undo.is_some());
+    let density = space.density(
+        stacked_home_height(workspace_width, resume.is_some(), undo.is_some()),
+        resume.is_some(),
+        undo.is_some(),
+    );
+    let condensed = density != StarterDensity::Roomy;
     let compact_vertical = condensed || workspace_width < project_home_layout::DESKTOP_RAIL_MIN;
-    let restoring = condensed && undo.is_some();
+    let shows_title = density.shows_title(resume.is_some(), undo.is_some());
     let vertical_gap = if condensed {
         space::S1U
     } else if compact_vertical {
@@ -1400,7 +1532,7 @@ pub(crate) fn render_home_starter_surface(
         .flex_col()
         .items_center()
         .gap(px(vertical_gap))
-        .when(!restoring, |d| {
+        .when(shows_title, |d| {
             d.child(
                 div()
                     .w_full()
@@ -1462,14 +1594,14 @@ pub(crate) fn render_home_starter_surface(
 
     inner = inner
         .child(render_starter_cards_grid(
-            condensed,
+            density,
             home_starter_cards(),
             layout,
             palette,
             callbacks.on_select_starter,
             None,
         ))
-        .when(!restoring, |d| {
+        .when(shows_title && density != StarterDensity::Tight, |d| {
             d.child(
                 div()
                     .text_size(px(type_scale::XS2))
@@ -1527,24 +1659,38 @@ pub(crate) fn render_project_starter_surface(
     target: &DraftTargetKey,
     project_name: &str,
     layout_probe: Option<&crate::bots_pane::LayoutProbe>,
-    workspace_width: f32,
+    space: StarterSpace,
     hints: (Option<&ResumeSessionHint>, Option<&DraftUndoSnapshot>),
     palette: &'static ThemePalette,
     callbacks: StarterSurfaceCallbacks,
 ) -> Div {
     let (resume_hint, undo_snapshot) = hints;
+    let workspace_width = space.width;
     let layout = resolve_starter_grid_layout(workspace_width);
-    let compact_vertical = workspace_width < project_home_layout::DESKTOP_RAIL_MIN;
-    let vertical_gap = if compact_vertical {
+    let undo = project_surface_undo_snapshot(undo_snapshot, target);
+    let problem = resume_hint.zip(callbacks.on_resume_session);
+    let density = space.density(
+        stacked_project_height(workspace_width, problem.is_some(), undo.is_some()),
+        problem.is_some(),
+        undo.is_some(),
+    );
+    let condensed = density != StarterDensity::Roomy;
+    let compact_vertical = condensed || workspace_width < project_home_layout::DESKTOP_RAIL_MIN;
+    let vertical_gap = if condensed {
+        space::S1U
+    } else if compact_vertical {
         space::S2U
     } else {
         space::S3_5U
     };
-    let top_pad = if compact_vertical {
+    let top_pad = if condensed {
+        space::S1U
+    } else if compact_vertical {
         space::S2U
     } else {
         space::S4U
     };
+    let shows_title = density.shows_title(problem.is_some(), undo.is_some());
     let mut inner = div()
         .w_full()
         .max_w(px(project_home_layout::CONTENT_MAX))
@@ -1552,56 +1698,58 @@ pub(crate) fn render_project_starter_surface(
         .flex_col()
         .items_center()
         .gap(px(vertical_gap))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(space::S1_5U))
-                .when(!compact_vertical, |row| {
-                    row.child(
+        .when(shows_title, |d| {
+            d.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .when(!compact_vertical, |row| {
+                        row.child(
+                            div()
+                                .size(px(project_home_layout::HERO_TILE))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s1))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .shadow(palette.lift_1())
+                                .child(icon_svg(
+                                    IconName::Folder,
+                                    space::S5U,
+                                    Hsla::from(rgb(palette.fg2)),
+                                )),
+                        )
+                    })
+                    .child(
                         div()
-                            .size(px(project_home_layout::HERO_TILE))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(radius::LG))
-                            .bg(rgb(palette.s1))
-                            .border_1()
-                            .border_color(rgba(palette.line2))
-                            .shadow(palette.lift_1())
-                            .child(icon_svg(
-                                IconName::Folder,
-                                space::S5U,
-                                Hsla::from(rgb(palette.fg2)),
-                            )),
+                            .text_size(px(if compact_vertical {
+                                type_scale::DISPLAY
+                            } else {
+                                project_home_layout::HEADLINE
+                            }))
+                            .line_height(px(type_scale::LH_HERO))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(SharedString::from(project_name.to_string())),
                     )
-                })
-                .child(
-                    div()
-                        .text_size(px(if compact_vertical {
-                            type_scale::DISPLAY
-                        } else {
-                            project_home_layout::HEADLINE
-                        }))
-                        .line_height(px(type_scale::LH_HERO))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(SharedString::from(project_name.to_string())),
-                )
-                .when(!compact_vertical, |row| {
-                    row.child(
-                        div()
-                            .text_size(px(type_scale::BODY))
-                            .line_height(px(type_scale::LH_BODY))
-                            .text_color(rgb(palette.fg3))
-                            .child(PROJECT_NEUTRAL_SUBTITLE),
-                    )
-                }),
-        );
+                    .when(!compact_vertical, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(type_scale::BODY))
+                                .line_height(px(type_scale::LH_BODY))
+                                .text_color(rgb(palette.fg3))
+                                .child(PROJECT_NEUTRAL_SUBTITLE),
+                        )
+                    }),
+            )
+        });
 
-    if let (Some(hint), Some(on_resume)) = (resume_hint, callbacks.on_resume_session) {
+    if let Some((hint, on_resume)) = problem {
         inner = inner.child(
             div()
                 .w_full()
@@ -1637,22 +1785,24 @@ pub(crate) fn render_project_starter_surface(
 
     inner = inner
         .child(render_starter_cards_grid(
-            false,
+            density,
             project_neutral_starter_cards(),
             layout,
             palette,
             callbacks.on_select_starter,
             layout_probe,
         ))
-        .child(
-            div()
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(rgb(palette.fg3))
-                .child(STARTER_EDIT_HINT),
-        );
+        .when(shows_title && density != StarterDensity::Tight, |d| {
+            d.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(STARTER_EDIT_HINT),
+            )
+        });
 
-    if let Some(snapshot) = project_surface_undo_snapshot(undo_snapshot, target) {
+    if let Some(snapshot) = undo {
         inner = inner.child(render_undo_banner(
             snapshot,
             palette,
@@ -1904,6 +2054,24 @@ mod tests {
         assert!(stacked_home_height(900., true, false) > 313.);
         assert!(stacked_home_height(900., true, false) < narrow);
         assert!(stacked_home_height(1280., true, false) <= 473.);
+        for width in [640., 900., 1280.] {
+            let roomy = stacked_project_height(width, true, false);
+            let condensed = condensed_starter_height(width, true, false);
+            let density = |height, login_banner| {
+                StarterSpace {
+                    width,
+                    height,
+                    login_banner,
+                }
+                .density(roomy, true, false)
+            };
+            assert!(condensed < roomy);
+            assert_eq!(density(0., true), StarterDensity::Roomy);
+            assert_eq!(density(roomy, true), StarterDensity::Roomy);
+            assert_eq!(density(roomy - 1., true), StarterDensity::Condensed);
+            assert_eq!(density(condensed - 1., true), StarterDensity::Tight);
+            assert_eq!(density(condensed - 1., false), StarterDensity::Condensed);
+        }
     }
 
     #[test]

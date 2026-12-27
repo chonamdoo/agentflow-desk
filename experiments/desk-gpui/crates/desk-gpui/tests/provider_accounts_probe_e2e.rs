@@ -7,8 +7,12 @@ use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use desk_gpui::remote_login_modal::{
+    HostAccounts, LoginAccount, LoginFlow, LoginRun, LoginRunSpec, LoginUpdate, LoginView,
+    StartReadiness, login_account_for, login_session_available, start_readiness,
+};
 use desk_protocol::{
     AccountAuthState, CreateProviderAccountRequest, DeskClient, DeskConfig, DeskError,
     ProviderAccountAuthMode, StartSideChatRequest, UpdateProviderAccountRequest,
@@ -714,6 +718,217 @@ async fn real_server_slash_commands_provider_override_and_multi_account_lifecycl
         auto_body.contains("account_auto_switch_forbidden"),
         "unexpected switch-account error body: {auto_body}"
     );
+
+    server.shutdown();
+}
+
+fn write_login_cli(bin_dir: &Path, callback_port: u16, received: &Path) {
+    write_executable(
+        &bin_dir.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+profile="${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
+case "$*" in
+  *"auth login"*)
+    echo 'https://claude.ai/oauth/authorize?client_id=test&state=flow-state&redirect_uri=http%3A%2F%2F127.0.0.1%3A{callback_port}%2Fauth%2Fcallback'
+    tries=0
+    while [ "$tries" -lt 200 ]; do
+      if [ -f "{received}" ]; then
+        /bin/mkdir -p "$profile"
+        echo 1 > "$profile/authenticated"
+        exit 0
+      fi
+      /bin/sleep 0.1
+      tries=$((tries + 1))
+    done
+    exit 1
+    ;;
+  *"auth status"*)
+    if [ -f "$profile/authenticated" ]; then
+      echo '{{"loggedIn":true,"email":"flow@example.com"}}'
+      exit 0
+    fi
+    echo '{{"loggedIn":false}}'
+    exit 1
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#,
+            received = received.display()
+        ),
+    );
+}
+
+async fn next_view(
+    flow: &mut LoginFlow,
+    updates: &async_channel::Receiver<LoginUpdate>,
+    wanted: LoginView,
+) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while flow.view() != wanted {
+            flow.apply(updates.recv().await.expect("login update"));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {wanted:?}, stayed at {:?}", flow.view()));
+}
+
+async fn composer_readiness(client: &DeskClient) -> StartReadiness {
+    let list = client.list_provider_accounts().await.expect("accounts");
+    let setup = client.get_setup_status(true).await.expect("setup");
+    start_readiness(
+        &HostAccounts {
+            accounts: &list.accounts,
+            capabilities: &list.account_capabilities_by_provider,
+            checks: Some(&setup.checks),
+            live_without_login: false,
+        },
+        str::to_string,
+    )
+}
+
+fn serve_one_callback(port: u16, received: PathBuf) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let receiver = loop {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(receiver) => break receiver,
+                Err(err) => assert!(
+                    Instant::now() < deadline,
+                    "callback port stayed busy: {err}"
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let (mut stream, _) = receiver.accept().expect("relayed callback");
+        let mut request = [0_u8; 4096];
+        let read = stream.read(&mut request).expect("read callback");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .expect("answer callback");
+        fs::write(received, "1").expect("mark callback");
+        String::from_utf8_lossy(&request[..read])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_login_unlocks_a_new_conversation_without_pasting() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("af-remote-login-{}-{nanos}", std::process::id()));
+    let data_dir = root.join("data");
+    let bin_dir = root.join("bin");
+    let fake_home = root.join("home");
+    for dir in [&data_dir, &bin_dir, &fake_home] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    let _guard = TempDirGuard(root.clone());
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").expect("callback port");
+    let port = busy.local_addr().expect("addr").port();
+    let received = root.join("received");
+    write_login_cli(&bin_dir, port, &received);
+
+    let (base_url, mut server) = spawn_isolated_server(&root, &data_dir, &bin_dir, &fake_home);
+    let client =
+        DeskClient::new(DeskConfig::new(&base_url, TOKEN).expect("config")).expect("client");
+    let list = client.list_provider_accounts().await.expect("accounts");
+    assert!(login_session_available(list.login_session_supported, true));
+    assert_eq!(composer_readiness(&client).await, StartReadiness::Missing);
+
+    let capabilities = list.account_capabilities_by_provider["claude"];
+    assert!(capabilities.official_login);
+    let account = login_account_for("claude", capabilities, &list.accounts, str::to_string);
+    let begin = |account: LoginAccount| {
+        let (tx, rx) = async_channel::unbounded();
+        let spec = LoginRunSpec {
+            client: client.clone(),
+            account,
+            is_remote: true,
+            previous: None,
+        };
+        (
+            LoginRun::start(&tokio::runtime::Handle::current(), spec, tx),
+            rx,
+        )
+    };
+
+    let (run, updates) = begin(account);
+    let mut flow = LoginFlow::default();
+    next_view(&mut flow, &updates, LoginView::Authorize).await;
+    assert!(flow.paste_open());
+    run.stop().expect("login task").await.expect("stopped");
+    drop(busy);
+
+    let accounts = client.list_provider_accounts().await.expect("accounts");
+    let account = login_account_for("claude", capabilities, &accounts.accounts, str::to_string);
+    let LoginAccount::Existing(account_id) = &account else {
+        panic!("the first attempt must leave one account to reuse");
+    };
+    let (abandoned, updates) = begin(account.clone());
+    let attempt_id = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let LoginUpdate::Session(session) = updates.recv().await.expect("login update") {
+                break session.attempt_id;
+            }
+        }
+    })
+    .await
+    .expect("login attempt");
+    drop(updates);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let state = client
+                .get_provider_login_session_status(account_id, &attempt_id)
+                .await
+                .expect("attempt status")
+                .state;
+            if state == desk_protocol::ProviderLoginAttemptState::Cancelled {
+                break;
+            }
+            assert!(!state.is_terminal(), "attempt ended as {state:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("a login nobody watches must be cancelled on the server");
+    drop(abandoned);
+    assert_eq!(composer_readiness(&client).await, StartReadiness::Missing);
+    let (run, updates) = begin(account);
+    let mut flow = LoginFlow::default();
+    next_view(&mut flow, &updates, LoginView::Authorize).await;
+    assert!(!flow.paste_open());
+    let relayed = serve_one_callback(port, received);
+    let answer = tokio::task::spawn_blocking(move || {
+        let mut browser = TcpStream::connect(("127.0.0.1", port)).expect("browser callback");
+        write!(
+            browser,
+            "GET /auth/callback?code=flow-code&state=flow-state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .expect("send callback");
+        let mut answer = String::new();
+        browser.read_to_string(&mut answer).expect("callback page");
+        answer
+    })
+    .await
+    .expect("browser");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    next_view(&mut flow, &updates, LoginView::Connected).await;
+    let request = tokio::task::spawn_blocking(|| relayed.join())
+        .await
+        .expect("join")
+        .expect("receiver");
+    assert!(request.starts_with("GET /auth/callback?code=flow-code&state=flow-state "));
+    assert_eq!(composer_readiness(&client).await, StartReadiness::Ready);
+    drop(run);
+    std::net::TcpListener::bind(("127.0.0.1", port)).expect("no listener left behind");
 
     server.shutdown();
 }

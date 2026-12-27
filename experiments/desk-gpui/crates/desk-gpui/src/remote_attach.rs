@@ -1048,7 +1048,7 @@ fn spawn_ssh_exit_watcher(
     });
 }
 
-fn default_device_label() -> String {
+pub(crate) fn default_device_label() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("USER").map(|u| format!("{u}-gpui")))
         .unwrap_or_else(|_| "desk-gpui".to_string())
