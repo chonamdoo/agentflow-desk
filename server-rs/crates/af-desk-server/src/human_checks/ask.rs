@@ -186,36 +186,6 @@ pub async fn find_waiting_request_for_turn(
     .await
 }
 
-pub async fn save_list_and_notify(
-    db: &Arc<DeskDb>,
-    realtime: &Arc<Batch4State>,
-    session_id: &str,
-    request_row_id: &str,
-    items: &[ParsedHumanCheckItem],
-) -> Result<bool, DbError> {
-    let db_items: Vec<af_desk_db::human_checks::NewHumanCheckItem> = items
-        .iter()
-        .map(|i| af_desk_db::human_checks::NewHumanCheckItem {
-            question: i.question.clone(),
-            how: i.how.clone(),
-            device: i.device.clone(),
-        })
-        .collect();
-    let (sid, rid) = (session_id.to_string(), request_row_id.to_string());
-    let outcome = run_db(db, move |db| {
-        db.store_human_check_list(&sid, &rid, &db_items)
-    })
-    .await?;
-    let stored = matches!(
-        outcome,
-        af_desk_db::human_checks::StoreHumanCheckListOutcome::Stored { .. }
-    );
-    if stored {
-        sync_db_events_and_notify(db, realtime).await;
-    }
-    Ok(stored)
-}
-
 pub async fn fail_request_and_notify(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
@@ -290,37 +260,35 @@ impl AskTurn {
         }))
     }
 
-    pub async fn complete(&mut self, reply_text: &str) -> Result<bool, DbError> {
+    pub fn build_finalize(
+        &self,
+        reply_text: &str,
+    ) -> Option<af_desk_db::human_checks::HumanCheckTurnFinalize> {
         if self.done || is_class_b_off() {
-            self.done = true;
-            return Ok(false);
+            return None;
         }
-        let outcome = match parse_human_check_block(reply_text) {
-            Ok(items) => {
-                save_list_and_notify(
-                    &self.db,
-                    &self.realtime,
-                    &self.session_id,
-                    &self.request_row_id,
-                    &items,
-                )
-                .await
-            }
-            Err(reason) => {
-                fail_request_and_notify(
-                    &self.db,
-                    &self.realtime,
-                    &self.session_id,
-                    &self.request_row_id,
-                    &reason,
-                )
-                .await
-            }
-        };
-        if outcome.is_ok() {
-            self.done = true;
-        }
-        outcome
+        Some(match parse_human_check_block(reply_text) {
+            Ok(items) => af_desk_db::human_checks::HumanCheckTurnFinalize::Ready {
+                request_row_id: self.request_row_id.clone(),
+                items: items
+                    .into_iter()
+                    .map(|i| af_desk_db::human_checks::NewHumanCheckItem {
+                        question: i.question,
+                        how: i.how,
+                        device: i.device,
+                    })
+                    .collect(),
+                mismatch_reason: DEFAULT_FAILURE_REASON.to_string(),
+            },
+            Err(reason) => af_desk_db::human_checks::HumanCheckTurnFinalize::Fail {
+                request_row_id: self.request_row_id.clone(),
+                reason,
+            },
+        })
+    }
+
+    pub fn disarm(&mut self) {
+        self.done = true;
     }
 }
 
@@ -385,7 +353,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ask_turn_complete_keeps_done_false_on_db_error() {
+    async fn ask_turn_build_finalize_and_disarm() {
         let db = Arc::new(
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
                 .expect("open db"),
@@ -398,11 +366,20 @@ mod tests {
             request_row_id: "missing-req".to_string(),
             done: false,
         };
-        let res = ask_turn
-            .complete("```human-check\n{\"items\":[{\"question\":\"확인\"}]}\n```")
-            .await;
-        assert!(res.is_err());
+        let ready =
+            ask_turn.build_finalize("```human-check\n{\"items\":[{\"question\":\"확인\"}]}\n```");
+        assert!(matches!(
+            ready,
+            Some(af_desk_db::human_checks::HumanCheckTurnFinalize::Ready { .. })
+        ));
+        let fail = ask_turn.build_finalize("블록 없음");
+        assert!(matches!(
+            fail,
+            Some(af_desk_db::human_checks::HumanCheckTurnFinalize::Fail { .. })
+        ));
         assert!(!ask_turn.done);
-        ask_turn.done = true;
+        ask_turn.disarm();
+        assert!(ask_turn.done);
+        assert!(ask_turn.build_finalize("블록 없음").is_none());
     }
 }

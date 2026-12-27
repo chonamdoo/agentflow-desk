@@ -6215,9 +6215,10 @@ async fn complete_turn_and_notify(
     realtime: &Arc<Batch4State>,
     turn: &SessionTurn<'_>,
     text: String,
-    (resume_token, compact_focus_delivery): (
+    (resume_token, compact_focus_delivery, human_check_finalize): (
         Option<String>,
         af_desk_db::write_sessions::CompactFocusDelivery,
+        Option<af_desk_db::human_checks::HumanCheckTurnFinalize>,
     ),
     file_evidence: Option<Value>,
     genui: crate::session_genui::SessionGenuiBlocks,
@@ -6235,7 +6236,7 @@ async fn complete_turn_and_notify(
     let expected_provider = turn.session.provider.clone();
     let expected_account_id = turn.session.account_id.clone();
     let val = match run_db(db, move |d| {
-        d.complete_session_turn_with_focus_delivery(
+        d.complete_session_turn_with_human_check(
             af_desk_db::write_sessions::CompleteSessionTurnParams {
                 session_id: &sid,
                 thread_id: &tid,
@@ -6248,6 +6249,7 @@ async fn complete_turn_and_notify(
                 expected_account_id: Some(expected_account_id.as_deref()),
             },
             compact_focus_delivery,
+            human_check_finalize,
         )
     })
     .await
@@ -6578,6 +6580,7 @@ async fn route_session_bot_mention(
                 (
                     None,
                     af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
+                    None,
                 ),
                 files,
                 handoff_blocks,
@@ -11510,24 +11513,22 @@ pub fn spawn_session_turn_with_provenance(
                             af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
                             af_desk_db::write_sessions::CompactFocusDelivery::Delivered,
                         );
-                        if let Some(ref mut ask_turn) = human_check_turn
-                            && let Err(err) = ask_turn.complete(&final_text).await
-                        {
-                            eprintln!(
-                                "human_checks finalize failed for {}/{}: {err}",
-                                session.id, turn_id
-                            );
-                        }
+                        let human_check_finalize = human_check_turn
+                            .as_ref()
+                            .and_then(|ask_turn| ask_turn.build_finalize(&final_text));
                         let (committed, identity_matches) = complete_turn_and_notify(
                             &db,
                             &realtime,
                             &turn,
                             final_text,
-                            (persisted_resume_token, focus_delivery),
+                            (persisted_resume_token, focus_delivery, human_check_finalize),
                             files,
                             final_genui_blocks,
                         )
                         .await;
+                        if committed && let Some(ref mut ask_turn) = human_check_turn {
+                            ask_turn.disarm();
+                        }
                         if committed && identity_matches {
                             let utility_settings = read_settings_json(&data_dir);
                             crate::utility_model::spawn_post_turn_utility_jobs(
@@ -19352,6 +19353,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             (
                 Some("tok-c1".to_string()),
                 af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
+                None,
             ),
             None,
             crate::session_genui::SessionGenuiBlocks::default(),
@@ -19390,6 +19392,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             (
                 Some("tok-c2".to_string()),
                 af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
+                None,
             ),
             None,
             crate::session_genui::SessionGenuiBlocks::default(),

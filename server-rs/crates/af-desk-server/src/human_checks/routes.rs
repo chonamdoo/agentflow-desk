@@ -303,7 +303,7 @@ async fn finish_send(
     recall_scope: RecallProjectScope,
     session_id: &str,
     send_body: Value,
-) -> Result<Value, Reply> {
+) -> Result<Value, Box<Reply>> {
     dispatch_session_turn_action(
         ctx,
         recall_scope,
@@ -313,7 +313,7 @@ async fn finish_send(
         TurnOrigin::Owner,
     )
     .await
-    .map_err(|err| session_turn_error_response(ctx, err, &ctx.as_batch1()))
+    .map_err(|err| Box::new(session_turn_error_response(ctx, err, &ctx.as_batch1())))
 }
 
 fn parse_human_checks_subpath(rest: &str) -> Option<Vec<&str>> {
@@ -440,6 +440,17 @@ async fn handle_create_list(session_id: &str, ctx: &Batch3Context<'_>) -> Reply 
     let turn_val = match finish_send(ctx, recall_scope, &session.id, send_body).await {
         Ok(val) => val,
         Err(resp) => {
+            if resp.status() == StatusCode::CONFLICT {
+                let (sid_chk, rid_chk) = (session.id.clone(), req.id.clone());
+                if let Ok(latest) = run_db(ctx.db, move |db| {
+                    db.get_human_check_request_by_id(&sid_chk, &rid_chk)
+                })
+                .await
+                    && latest.status != HumanCheckRequestStatus::Waiting
+                {
+                    return reply_duplicate(ctx, &latest);
+                }
+            }
             if !existing
                 && (resp.status().is_client_error()
                     || resp.status() == StatusCode::SERVICE_UNAVAILABLE)
@@ -457,7 +468,7 @@ async fn handle_create_list(session_id: &str, ctx: &Batch3Context<'_>) -> Reply 
                     session.id, req.id
                 );
             }
-            return resp;
+            return *resp;
         }
     };
     reply_dispatched(ctx, &req, turn_val, existing)
@@ -694,7 +705,7 @@ async fn handle_ask_fix(session_id: &str, check_id: &str, ctx: &Batch3Context<'_
     let send_body = json!({ "input": input, "clientMessageId": req.client_message_id() });
     let turn_val = match finish_send(ctx, recall_scope, &session.id, send_body).await {
         Ok(val) => val,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let (sid_d, row_d) = (session.id.clone(), req.id.clone());
     let updated = match run_db(ctx.db, move |db| {

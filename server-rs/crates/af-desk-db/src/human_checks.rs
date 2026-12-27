@@ -28,6 +28,7 @@ const ERR_ITEMS: &str = "invalid_human_check_items";
 const ERR_RESULT: &str = "invalid_human_check_result";
 const ERR_REASON: &str = "invalid_human_check_reason";
 const ERR_CONFLICT: &str = "human_check_request_conflict";
+const ERR_NOT_WAITING: &str = "human_check_request_not_waiting";
 const REQUEST_COLS: &str = "seq, id, session_id, kind, request_id, check_id, result_seq, list_id, status, reason, created_at, updated_at, completed_at";
 const ITEM_COLS: &str = "seq, id, session_id, list_id, list_seq, request_row_id, position, question, how, device, created_at";
 const RESULT_COLS: &str = "r.seq, r.id, r.session_id, r.check_id, r.result, r.note, r.attachment_ids_json, r.commit_sha, r.code_state, r.approved_by, r.approved_by_kind, r.created_at";
@@ -183,6 +184,19 @@ pub struct HumanCheckRequestUpdate {
 pub enum ReserveHumanCheckListOutcome {
     Reserved(HumanCheckRequestRecord),
     Existing(HumanCheckRequestRecord),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HumanCheckTurnFinalize {
+    Ready {
+        request_row_id: String,
+        items: Vec<NewHumanCheckItem>,
+        mismatch_reason: String,
+    },
+    Fail {
+        request_row_id: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -643,6 +657,175 @@ fn has_queued_message(conn: &Connection, session_id: &str, cmid: &str) -> Result
     )?)
 }
 
+pub(crate) fn ensure_list_request_waiting_for_send_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    client_message_id: &str,
+) -> Result<(), DbError> {
+    let Some(request_row_id) = client_message_id.strip_prefix(LIST_CMID_PREFIX) else {
+        return Ok(());
+    };
+    let req = require_request(conn, session_id, request_row_id)?;
+    if req.kind != HumanCheckRequestKind::List || req.status != HumanCheckRequestStatus::Waiting {
+        return Err(conflict(
+            ERR_NOT_WAITING,
+            "직접 확인 요청이 대기 상태가 아니어서 보낼 수 없어요",
+        ));
+    }
+    Ok(())
+}
+
+fn store_human_check_list_on_conn(
+    tx: &Connection,
+    session_id: &str,
+    request_row_id: &str,
+    items: &[NewHumanCheckItem],
+) -> Result<StoreHumanCheckListOutcome, DbError> {
+    let existing = require_request(tx, session_id, request_row_id)?;
+    if existing.kind != HumanCheckRequestKind::List {
+        return Err(conflict(ERR_CONFLICT, "목록 만들기 요청이 아니에요"));
+    }
+    match existing.status {
+        HumanCheckRequestStatus::Ready => {
+            let lid = existing.list_id.as_deref().ok_or_else(|| {
+                not_found(
+                    "human_check_list_not_found",
+                    "직접 확인 목록을 찾을 수 없어요",
+                )
+            })?;
+            return Ok(StoreHumanCheckListOutcome::AlreadyReady {
+                list: Box::new(require_list(tx, session_id, lid)?),
+                request: existing,
+            });
+        }
+        HumanCheckRequestStatus::Failed => {
+            return Ok(StoreHumanCheckListOutcome::AlreadyFailed { request: existing });
+        }
+        HumanCheckRequestStatus::Waiting => {}
+    }
+    let validated = validate_items(items)?;
+    let next_seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(list_seq), 0) + 1 FROM session_human_checks WHERE session_id = ?1",
+        [session_id],
+        |r| r.get(0),
+    )?;
+    let (list_id, now) = (new_uuid(), now_iso());
+    for (pos, (q, how, dev)) in validated.into_iter().enumerate() {
+        let pos_i64 = i64::try_from(pos)
+            .map_err(|_| invalid(ERR_ITEMS, "확인 항목 개수가 올바르지 않아요"))?;
+        tx.execute(
+            "INSERT INTO session_human_checks (id, session_id, list_id, list_seq, request_row_id, position, question, how, device, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![new_uuid(), session_id, list_id, next_seq, request_row_id, pos_i64, q, how, dev, now],
+        )?;
+    }
+    let updated = tx.execute(
+        "UPDATE session_human_check_requests SET status = 'ready', list_id = ?3, reason = NULL, updated_at = ?4, completed_at = ?4 WHERE session_id = ?1 AND id = ?2 AND status = 'waiting'",
+        params![session_id, request_row_id, list_id, now],
+    )?;
+    if updated == 0 {
+        return Err(conflict(
+            ERR_NOT_WAITING,
+            "직접 확인 요청이 대기 상태가 아니어서 목록을 저장할 수 없어요",
+        ));
+    }
+    let request = require_request(tx, session_id, request_row_id)?;
+    let list = Box::new(require_list(tx, session_id, &list_id)?);
+    Ok(StoreHumanCheckListOutcome::Stored {
+        request,
+        list,
+        event_seq: 0,
+    })
+}
+
+fn fail_human_check_request_on_conn(
+    tx: &Connection,
+    session_id: &str,
+    request_row_id: &str,
+    reason: &str,
+    require_unsent: bool,
+) -> Result<(HumanCheckRequestRecord, bool), DbError> {
+    let trimmed = req_text(
+        reason,
+        0,
+        ERR_REASON,
+        "실패 이유가 비어 있거나 올바르지 않아요",
+    )?;
+    let reason_text = truncate_utf8_chars(&trimmed, 500);
+    let existing = require_request(tx, session_id, request_row_id)?;
+    if existing.status != HumanCheckRequestStatus::Waiting {
+        return Ok((existing, false));
+    }
+    if require_unsent && existing.kind == HumanCheckRequestKind::List {
+        let cmid = existing.client_message_id();
+        if lookup_item_turn_state(tx, session_id, &cmid)?.is_some()
+            || has_queued_message(tx, session_id, &cmid)?
+        {
+            return Ok((existing, false));
+        }
+    }
+    let changed = mark_request_failed(tx, session_id, request_row_id, reason_text, &now_iso())? > 0;
+    let request = require_request(tx, session_id, request_row_id)?;
+    Ok((request, changed))
+}
+
+pub(crate) fn finalize_human_check_on_turn_complete(
+    tx: &Connection,
+    session_id: &str,
+    identity_matches: bool,
+    finalize: HumanCheckTurnFinalize,
+) -> Result<&'static str, DbError> {
+    match finalize {
+        HumanCheckTurnFinalize::Ready {
+            request_row_id,
+            items,
+            mismatch_reason,
+        } => {
+            if !identity_matches {
+                let (_, changed) = fail_human_check_request_on_conn(
+                    tx,
+                    session_id,
+                    &request_row_id,
+                    &mismatch_reason,
+                    false,
+                )?;
+                return Ok(if changed { "failed" } else { "already_settled" });
+            }
+            if let Err(err) = ensure_session_writable_on_conn(tx, session_id) {
+                if matches!(
+                    err,
+                    DbError::Conflict {
+                        code: "session_archived" | "project_archived",
+                        ..
+                    }
+                ) {
+                    let (_, changed) = fail_human_check_request_on_conn(
+                        tx,
+                        session_id,
+                        &request_row_id,
+                        &mismatch_reason,
+                        false,
+                    )?;
+                    return Ok(if changed { "failed" } else { "already_settled" });
+                }
+                return Err(err);
+            }
+            match store_human_check_list_on_conn(tx, session_id, &request_row_id, &items)? {
+                StoreHumanCheckListOutcome::Stored { .. } => Ok("ready"),
+                StoreHumanCheckListOutcome::AlreadyReady { .. } => Ok("already_ready"),
+                StoreHumanCheckListOutcome::AlreadyFailed { .. } => Ok("already_failed"),
+            }
+        }
+        HumanCheckTurnFinalize::Fail {
+            request_row_id,
+            reason,
+        } => {
+            let (_, changed) =
+                fail_human_check_request_on_conn(tx, session_id, &request_row_id, &reason, false)?;
+            Ok(if changed { "failed" } else { "already_settled" })
+        }
+    }
+}
+
 impl DeskDb {
     pub fn ensure_session_writable(&self, session_id: &str) -> Result<(), DbError> {
         self.with_conn(|conn| ensure_session_writable_on_conn(conn, session_id))
@@ -672,6 +855,17 @@ impl DeskDb {
         })
     }
 
+    pub fn get_human_check_request_by_id(
+        &self,
+        session_id: &str,
+        request_row_id: &str,
+    ) -> Result<HumanCheckRequestRecord, DbError> {
+        self.with_conn(|conn| {
+            get_session_on_conn(conn, session_id)?;
+            require_request(conn, session_id, request_row_id)
+        })
+    }
+
     pub fn store_human_check_list(
         &self,
         session_id: &str,
@@ -680,54 +874,16 @@ impl DeskDb {
     ) -> Result<StoreHumanCheckListOutcome, DbError> {
         self.with_write_tx(|tx| {
             ensure_session_writable_on_conn(tx, session_id)?;
-            let existing = require_request(tx, session_id, request_row_id)?;
-            if existing.kind != HumanCheckRequestKind::List {
-                return Err(conflict(ERR_CONFLICT, "목록 만들기 요청이 아니에요"));
-            }
-            match existing.status {
-                HumanCheckRequestStatus::Ready => {
-                    let lid = existing.list_id.as_deref().ok_or_else(|| {
-                        not_found(
-                            "human_check_list_not_found",
-                            "직접 확인 목록을 찾을 수 없어요",
-                        )
-                    })?;
-                    return Ok(StoreHumanCheckListOutcome::AlreadyReady {
-                        list: Box::new(require_list(tx, session_id, lid)?),
-                        request: existing,
-                    });
+            match store_human_check_list_on_conn(tx, session_id, request_row_id, items)? {
+                StoreHumanCheckListOutcome::Stored { request, list, .. } => {
+                    Ok(StoreHumanCheckListOutcome::Stored {
+                        request,
+                        list,
+                        event_seq: emit_session_updated(tx, session_id)?,
+                    })
                 }
-                HumanCheckRequestStatus::Failed => {
-                    return Ok(StoreHumanCheckListOutcome::AlreadyFailed { request: existing });
-                }
-                HumanCheckRequestStatus::Waiting => {}
+                other => Ok(other),
             }
-            let validated = validate_items(items)?;
-            let next_seq: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(list_seq), 0) + 1 FROM session_human_checks WHERE session_id = ?1",
-                [session_id],
-                |r| r.get(0),
-            )?;
-            let (list_id, now) = (new_uuid(), now_iso());
-            for (pos, (q, how, dev)) in validated.into_iter().enumerate() {
-                let pos_i64 = i64::try_from(pos)
-                    .map_err(|_| invalid(ERR_ITEMS, "확인 항목 개수가 올바르지 않아요"))?;
-                tx.execute(
-                    "INSERT INTO session_human_checks (id, session_id, list_id, list_seq, request_row_id, position, question, how, device, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    params![new_uuid(), session_id, list_id, next_seq, request_row_id, pos_i64, q, how, dev, now],
-                )?;
-            }
-            tx.execute(
-                "UPDATE session_human_check_requests SET status = 'ready', list_id = ?3, reason = NULL, updated_at = ?4, completed_at = ?4 WHERE session_id = ?1 AND id = ?2 AND status = 'waiting'",
-                params![session_id, request_row_id, list_id, now],
-            )?;
-            let request = require_request(tx, session_id, request_row_id)?;
-            let list = Box::new(require_list(tx, session_id, &list_id)?);
-            Ok(StoreHumanCheckListOutcome::Stored {
-                request,
-                list,
-                event_seq: emit_session_updated(tx, session_id)?,
-            })
         })
     }
 
@@ -756,43 +912,21 @@ impl DeskDb {
         reason: &str,
         require_unsent: bool,
     ) -> Result<HumanCheckRequestUpdate, DbError> {
-        let trimmed = req_text(
-            reason,
-            0,
-            ERR_REASON,
-            "실패 이유가 비어 있거나 올바르지 않아요",
-        )?;
-        let reason_text = truncate_utf8_chars(&trimmed, 500);
         self.with_write_tx(|tx| {
             get_session_on_conn(tx, session_id)?;
-            let existing = require_request(tx, session_id, request_row_id)?;
-            if existing.status != HumanCheckRequestStatus::Waiting {
-                return Ok(HumanCheckRequestUpdate {
-                    request: existing,
-                    changed: false,
-                    event_seq: None,
-                });
-            }
-            if require_unsent && existing.kind == HumanCheckRequestKind::List {
-                let cmid = existing.client_message_id();
-                if lookup_item_turn_state(tx, session_id, &cmid)?.is_some()
-                    || has_queued_message(tx, session_id, &cmid)?
-                {
-                    return Ok(HumanCheckRequestUpdate {
-                        request: existing,
-                        changed: false,
-                        event_seq: None,
-                    });
-                }
-            }
-            mark_request_failed(tx, session_id, request_row_id, reason_text, &now_iso())?;
-            let request = require_request(tx, session_id, request_row_id)?;
-            let event_seq = (request.kind == HumanCheckRequestKind::List)
+            let (request, changed) = fail_human_check_request_on_conn(
+                tx,
+                session_id,
+                request_row_id,
+                reason,
+                require_unsent,
+            )?;
+            let event_seq = (changed && request.kind == HumanCheckRequestKind::List)
                 .then(|| emit_session_updated(tx, session_id))
                 .transpose()?;
             Ok(HumanCheckRequestUpdate {
                 request,
-                changed: true,
+                changed,
                 event_seq,
             })
         })
@@ -1712,5 +1846,379 @@ mod tests {
             })
             .expect("events");
         assert_eq!(events, 1);
+    }
+
+    #[test]
+    fn atomic_turn_complete_and_checklist_publish_guards_mismatch_skip_and_db_error() {
+        use crate::write_sessions::{CompactFocusDelivery, CompleteSessionTurnParams, TurnOrigin};
+
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO sessions (id, role, started_by, purpose, work_key, scope, provider, account_id, autonomy, status, cwd, created_at, updated_at) VALUES ('s-b1', 'worker', 'user', 'p', 'k-b1', 'write', 'claude', 'acc-1', 'standard', 'idle', '/tmp', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed b1 session");
+        let reserve = |rid: &str| match db
+            .reserve_human_check_list_request("s-b1", rid)
+            .expect("reserve")
+        {
+            ReserveHumanCheckListOutcome::Reserved(r) => r,
+            other => panic!("expected reserved, got {other:?}"),
+        };
+        let item = || {
+            vec![NewHumanCheckItem {
+                question: "원자성 확인".into(),
+                how: None,
+                device: None,
+            }]
+        };
+        let ready = |rid: &str| HumanCheckTurnFinalize::Ready {
+            request_row_id: rid.to_string(),
+            items: item(),
+            mismatch_reason: "계정이 바뀌어 확인 목록을 만들지 못했어요.".to_string(),
+        };
+
+        let r_mismatch = reserve("b1-mismatch");
+        let t1 = db
+            .append_session_turn_message(
+                "s-b1",
+                "messages",
+                &json!({ "text": "check", "clientMessageId": r_mismatch.client_message_id() }),
+                TurnOrigin::Owner,
+            )
+            .expect("start t1");
+        let tid = t1["threadId"].as_str().expect("tid").to_string();
+        let t1_id = t1["turnId"].as_str().expect("t1_id").to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET account_id = 'acc-2' WHERE id = 's-b1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("switch account");
+        let mismatch_out = db
+            .complete_session_turn_with_human_check(
+                CompleteSessionTurnParams {
+                    session_id: "s-b1",
+                    thread_id: &tid,
+                    turn_id: &t1_id,
+                    assistant_text: "reply",
+                    resume_token: None,
+                    file_evidence: None,
+                    genui_blocks: Vec::new(),
+                    expected_provider: Some("claude"),
+                    expected_account_id: Some(Some("acc-1")),
+                },
+                CompactFocusDelivery::NotDelivered,
+                Some(ready(&r_mismatch.id)),
+            )
+            .expect("complete mismatch");
+        assert_eq!(mismatch_out["ok"], json!(true));
+        assert_eq!(mismatch_out["identityMatches"], json!(false));
+        assert_eq!(mismatch_out["humanCheckStatus"], json!("failed"));
+        assert_eq!(
+            db.get_human_check_request_by_id("s-b1", &r_mismatch.id)
+                .expect("req")
+                .status,
+            HumanCheckRequestStatus::Failed
+        );
+        assert_eq!(count_rows(&db, "session_human_checks", "s-b1"), 0);
+
+        let r_skip = reserve("b1-skip");
+        let t2 = db
+            .append_session_turn_message(
+                "s-b1",
+                "messages",
+                &json!({ "text": "check2", "clientMessageId": r_skip.client_message_id() }),
+                TurnOrigin::Owner,
+            )
+            .expect("start t2");
+        let t2_id = t2["turnId"].as_str().expect("t2_id").to_string();
+        db.append_session_turn_message("s-b1", "interrupt", &json!({}), TurnOrigin::Owner)
+            .expect("interrupt t2");
+        let skip_out = db
+            .complete_session_turn_with_human_check(
+                CompleteSessionTurnParams {
+                    session_id: "s-b1",
+                    thread_id: &tid,
+                    turn_id: &t2_id,
+                    assistant_text: "late",
+                    resume_token: None,
+                    file_evidence: None,
+                    genui_blocks: Vec::new(),
+                    expected_provider: Some("claude"),
+                    expected_account_id: Some(Some("acc-2")),
+                },
+                CompactFocusDelivery::NotDelivered,
+                Some(ready(&r_skip.id)),
+            )
+            .expect("complete skipped");
+        assert_eq!(skip_out["ok"], json!(false));
+        assert_eq!(skip_out["skipped"], json!(true));
+        assert_eq!(
+            db.get_human_check_request_by_id("s-b1", &r_skip.id)
+                .expect("req")
+                .status,
+            HumanCheckRequestStatus::Waiting
+        );
+        assert_eq!(count_rows(&db, "session_human_checks", "s-b1"), 0);
+
+        let r_err = reserve("b1-err");
+        let t3 = db
+            .append_session_turn_message(
+                "s-b1",
+                "messages",
+                &json!({ "text": "check3", "clientMessageId": r_err.client_message_id() }),
+                TurnOrigin::Owner,
+            )
+            .expect("start t3");
+        let t3_id = t3["turnId"].as_str().expect("t3_id").to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "CREATE TRIGGER trig_hc_abort BEFORE INSERT ON session_human_checks BEGIN SELECT RAISE(ABORT, 'forced_hc_error'); END",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("create trigger");
+        assert!(
+            db.complete_session_turn_with_human_check(
+                CompleteSessionTurnParams {
+                    session_id: "s-b1",
+                    thread_id: &tid,
+                    turn_id: &t3_id,
+                    assistant_text: "should-rollback",
+                    resume_token: None,
+                    file_evidence: None,
+                    genui_blocks: Vec::new(),
+                    expected_provider: Some("claude"),
+                    expected_account_id: Some(Some("acc-2")),
+                },
+                CompactFocusDelivery::NotDelivered,
+                Some(ready(&r_err.id)),
+            )
+            .is_err()
+        );
+        let (t3_status, assistant_count): (String, i64) = db
+            .with_conn(|conn| {
+                let st: String = conn.query_row(
+                    "SELECT status FROM turns WHERE session_id = 's-b1' AND id = ?1",
+                    [&t3_id],
+                    |r| r.get(0),
+                )?;
+                let cnt: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM items WHERE session_id = 's-b1' AND turn_id = ?1 AND kind = 'assistant_message'",
+                    [&t3_id],
+                    |r| r.get(0),
+                )?;
+                Ok((st, cnt))
+            })
+            .expect("inspect t3");
+        assert_eq!(t3_status, "running");
+        assert_eq!(assistant_count, 0);
+        assert_eq!(
+            db.get_human_check_request_by_id("s-b1", &r_err.id)
+                .expect("req")
+                .status,
+            HumanCheckRequestStatus::Waiting
+        );
+        assert_eq!(count_rows(&db, "session_human_checks", "s-b1"), 0);
+
+        db.with_conn(|conn| {
+            conn.execute("DROP TRIGGER trig_hc_abort", [])?;
+            Ok(())
+        })
+        .expect("drop trigger");
+        let ok_out = db
+            .complete_session_turn_with_human_check(
+                CompleteSessionTurnParams {
+                    session_id: "s-b1",
+                    thread_id: &tid,
+                    turn_id: &t3_id,
+                    assistant_text: "committed",
+                    resume_token: None,
+                    file_evidence: None,
+                    genui_blocks: Vec::new(),
+                    expected_provider: Some("claude"),
+                    expected_account_id: Some(Some("acc-2")),
+                },
+                CompactFocusDelivery::NotDelivered,
+                Some(ready(&r_err.id)),
+            )
+            .expect("complete ok");
+        assert_eq!(ok_out["ok"], json!(true));
+        assert_eq!(ok_out["identityMatches"], json!(true));
+        assert_eq!(ok_out["humanCheckStatus"], json!("ready"));
+        assert_eq!(
+            db.get_human_check_request_by_id("s-b1", &r_err.id)
+                .expect("req")
+                .status,
+            HumanCheckRequestStatus::Ready
+        );
+        assert_eq!(count_rows(&db, "session_human_checks", "s-b1"), 1);
+    }
+
+    #[test]
+    fn atomic_waiting_check_prevents_retry_vs_fail_race() {
+        use crate::write_sessions::TurnOrigin;
+        use std::sync::{Arc, Barrier};
+
+        let dir = TempDir(std::env::temp_dir().join(format!("af-hc-m1-{}", new_uuid())));
+        let (db_path, mig) = (dir.0.join("agentflow.db"), migrations_dir());
+        let db = Arc::new(DeskDb::open(&db_path, Some(&mig)).expect("open db"));
+        seed_session(&db, "s-m1");
+
+        let ReserveHumanCheckListOutcome::Reserved(r_fail_first) = db
+            .reserve_human_check_list_request("s-m1", "fail-first")
+            .expect("reserve fail-first")
+        else {
+            panic!("expected reserved");
+        };
+        let fail_out = db
+            .fail_unsent_human_check_request("s-m1", &r_fail_first.id, "send failed")
+            .expect("fail unsent");
+        assert!(fail_out.changed);
+        assert_eq!(fail_out.request.status, HumanCheckRequestStatus::Failed);
+        assert!(matches!(
+            db.append_session_turn_message(
+                "s-m1",
+                "messages",
+                &json!({ "text": "retry", "clientMessageId": r_fail_first.client_message_id() }),
+                TurnOrigin::Owner,
+            ),
+            Err(DbError::Conflict {
+                code: ERR_NOT_WAITING,
+                ..
+            })
+        ));
+        assert!(matches!(
+            db.enqueue_session_message_with_sender(
+                "s-m1",
+                &json!({ "text": "retry", "clientMessageId": r_fail_first.client_message_id() }),
+                None,
+                &[],
+                None,
+                None,
+            ),
+            Err(DbError::Conflict {
+                code: ERR_NOT_WAITING,
+                ..
+            })
+        ));
+        let sent_count: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM items WHERE session_id = 's-m1' AND kind = 'user_message' AND json_extract(data, '$.clientMessageId') = ?1",
+                    [r_fail_first.client_message_id()],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("count sent");
+        assert_eq!(sent_count, 0);
+
+        let ReserveHumanCheckListOutcome::Reserved(r_claim_first) = db
+            .reserve_human_check_list_request("s-m1", "claim-first")
+            .expect("reserve claim-first")
+        else {
+            panic!("expected reserved");
+        };
+        let first_send = db
+            .append_session_turn_message(
+                "s-m1",
+                "messages",
+                &json!({ "text": "send", "clientMessageId": r_claim_first.client_message_id() }),
+                TurnOrigin::Owner,
+            )
+            .expect("claim send");
+        assert_eq!(first_send["ok"], json!(true));
+        let replay = db
+            .append_session_turn_message(
+                "s-m1",
+                "messages",
+                &json!({ "text": "send", "clientMessageId": r_claim_first.client_message_id() }),
+                TurnOrigin::Owner,
+            )
+            .expect("duplicate replay");
+        assert_eq!(replay["duplicate"], json!(true));
+        let fail_after_claim = db
+            .fail_unsent_human_check_request("s-m1", &r_claim_first.id, "too late")
+            .expect("fail after claim");
+        assert!(!fail_after_claim.changed);
+        assert_eq!(
+            fail_after_claim.request.status,
+            HumanCheckRequestStatus::Waiting
+        );
+
+        for i in 0..20 {
+            let sid = format!("s-m1-race-{i}");
+            seed_session(&db, &sid);
+            let ReserveHumanCheckListOutcome::Reserved(req) = db
+                .reserve_human_check_list_request(&sid, "race-req")
+                .expect("reserve race")
+            else {
+                panic!("expected reserved");
+            };
+            let barrier = Arc::new(Barrier::new(2));
+            let (db_a, sid_a, rid_a, b_a) = (
+                Arc::clone(&db),
+                sid.clone(),
+                req.id.clone(),
+                Arc::clone(&barrier),
+            );
+            let (db_b, sid_b, cmid_b, b_b) = (
+                Arc::clone(&db),
+                sid.clone(),
+                req.client_message_id(),
+                Arc::clone(&barrier),
+            );
+            let t_fail = std::thread::spawn(move || {
+                b_a.wait();
+                db_a.fail_unsent_human_check_request(&sid_a, &rid_a, "attempt A failed")
+            });
+            let t_send = std::thread::spawn(move || {
+                b_b.wait();
+                db_b.append_session_turn_message(
+                    &sid_b,
+                    "messages",
+                    &json!({ "text": "retry B", "clientMessageId": cmid_b }),
+                    TurnOrigin::Owner,
+                )
+            });
+            let fail_res = t_fail.join().expect("join fail").expect("fail result");
+            let send_res = t_send.join().expect("join send");
+            let status = db
+                .get_human_check_request_by_id(&sid, &req.id)
+                .expect("status")
+                .status;
+            let turns: i64 = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                        [&sid],
+                        |r| r.get(0),
+                    )?)
+                })
+                .expect("turns count");
+            match send_res {
+                Ok(_) => {
+                    assert!(!fail_res.changed, "iter {i}: fail succeeded alongside send");
+                    assert_eq!(status, HumanCheckRequestStatus::Waiting, "iter {i}");
+                    assert_eq!(turns, 1, "iter {i}");
+                }
+                Err(DbError::Conflict {
+                    code: ERR_NOT_WAITING,
+                    ..
+                }) => {
+                    assert!(fail_res.changed, "iter {i}: send rejected without fail");
+                    assert_eq!(status, HumanCheckRequestStatus::Failed, "iter {i}");
+                    assert_eq!(turns, 0, "iter {i}");
+                }
+                Err(other) => panic!("iter {i}: unexpected send error: {other:?}"),
+            }
+        }
     }
 }
