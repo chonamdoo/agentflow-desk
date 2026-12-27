@@ -134,16 +134,7 @@ pub fn nara_msg(msg: NaraMessage, palette: &ThemePalette) -> Div {
                     palette,
                 )),
         };
-        wrap = wrap.child(actions).child(
-            div()
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(rgb(palette.fg4))
-                .child(lang.text(
-                    "지금 보내면 하던 답을 멈춰요",
-                    "Sending now stops the current reply",
-                )),
-        );
+        wrap = wrap.child(actions);
     }
     wrap
 }
