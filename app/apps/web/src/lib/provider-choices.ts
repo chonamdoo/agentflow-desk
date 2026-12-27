@@ -1,4 +1,4 @@
-import { AgentConfigProvider, type SnapshotProviderDescriptor } from "@codeden/contracts";
+import { agentConfigFeatures, type SnapshotProviderDescriptor } from "@codeden/contracts";
 import { useOptionalSnapshotData } from "./queries";
 
 export function providerDisplayName(
@@ -14,6 +14,6 @@ export function useProviderChoices(names: Readonly<Record<string, string>>) {
   const providers = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
   const label = (id: string) => providerDisplayName(providers, id, names);
   const ids: readonly string[] =
-    providers.length > 0 ? providers.map((p) => p.id) : AgentConfigProvider.options;
+    providers.length > 0 ? providers.map((p) => p.id) : Object.keys(agentConfigFeatures);
   return { ids, first: ids[0] ?? "", label };
 }

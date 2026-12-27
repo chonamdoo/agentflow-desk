@@ -2,7 +2,7 @@ import {
   type AgentConfigFile,
   type AgentConfigKind,
   type AgentConfigListResponse,
-  AgentConfigProvider,
+  agentConfigFeatures,
   isUnifiedInstructionsFile,
 } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -128,7 +128,7 @@ export function ConfigFilesView({
   const providers = useSnapshotData((s) => s.providers, undefined) ?? [];
   const providerIds = [
     ...new Set([
-      ...(providers.length > 0 ? providers.map((p) => p.id) : AgentConfigProvider.options),
+      ...(providers.length > 0 ? providers.map((p) => p.id) : Object.keys(agentConfigFeatures)),
       ...list.filter((f) => !unifiedKeys.has(fileKey(f))).map((f) => f.provider),
     ]),
   ];

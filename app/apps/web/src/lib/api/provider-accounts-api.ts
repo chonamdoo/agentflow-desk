@@ -1122,7 +1122,7 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
       const hit = items.find((entry) => entry.account.id === id);
       return {
         accountId: id,
-        provider: hit?.account.providerKind ?? "claude",
+        provider: hit?.account.providerKind ?? "unknown",
         affectedProjects: [],
         affectedScheduledJobs: [],
         affectedAutomations: [],

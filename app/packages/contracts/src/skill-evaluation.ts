@@ -1,10 +1,10 @@
 import { z } from "zod";
+import { ProviderId } from "./common";
 
-const provider = z.enum(["claude", "codex", "agy"]);
+const provider = ProviderId;
 const providers = z
   .array(provider)
   .min(1)
-  .max(3)
   .refine((ids) => new Set(ids).size === ids.length);
 const count = z.int().nonnegative();
 
@@ -128,7 +128,7 @@ function validImportRows(rows: ReadonlyArray<z.infer<typeof row>>) {
   return true;
 }
 
-const importRows = z.array(row).min(1).max(12).refine(validImportRows);
+const importRows = z.array(row).min(1).max(128).refine(validImportRows);
 
 export const SkillEvaluationImport = z.strictObject({
   planId: z.string().min(1),

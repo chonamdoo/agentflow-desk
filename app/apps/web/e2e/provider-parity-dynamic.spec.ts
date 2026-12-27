@@ -40,6 +40,18 @@ test("diagnostics and prices dialog populate providers dynamically from the real
       )
       .toEqual(contractsBody.knownProviderIds);
 
+    await page.getByTestId("add-provider-account-btn").click();
+    const addDialog = page.getByTestId("add-account-dialog");
+    await expect(addDialog).toBeVisible();
+    const accountProviderSelect = addDialog.getByLabel("서비스");
+    await expect(accountProviderSelect).toHaveValue(snapshotProviderIds[0] ?? "");
+    await expect(
+      accountProviderSelect
+        .locator("option")
+        .evaluateAll((els) => els.map((el) => el.getAttribute("value"))),
+    ).resolves.toEqual(snapshotProviderIds);
+    await addDialog.getByRole("button", { name: "취소" }).click();
+
     await page.goto(`${server.url}/reports`);
     await page.getByRole("button", { name: "Prices" }).click();
     const providerInput = page.getByLabel("Provider");

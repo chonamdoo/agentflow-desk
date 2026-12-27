@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ProviderId } from "./common";
 import { isSafeRelativeEvidencePath } from "./evidence-bundle";
 
 export const HARNESS_PROGRESS_SCHEMA_VERSION = "harness-progress/1" as const;
@@ -85,15 +86,7 @@ export const SafeIsoUtcTimestamp = z.string().refine(isValidIsoUtcTimestamp, {
   message: "Must be a valid ISO-8601 UTC timestamp ending in Z",
 });
 
-export const HarnessProviderKind = z.enum([
-  "codex",
-  "claude",
-  "opencode",
-  "acp",
-  "omp",
-  "pi",
-  "agy",
-]);
+export const HarnessProviderKind = ProviderId;
 export type HarnessProviderKind = z.infer<typeof HarnessProviderKind>;
 
 export const HarnessTransportAdapterKind = z.enum([

@@ -858,7 +858,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     prFeedbackFix: mockPrFeedbackFixApi(),
     turnTiming: mockTurnTimingApi(),
     worktreeConflicts: mockWorktreeConflictsApi(),
-    diagnostics: mockDiagnosticsApi(),
+    diagnostics: mockDiagnosticsApi(() => world.snapshot.runner.providers.map((p) => p.id)),
     botBackups: mockBotBackupsApi(),
     selfImprovement: mockSelfImprovementApi(),
     ...workbenchApi(world),

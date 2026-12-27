@@ -27,9 +27,6 @@ import { useI18n } from "@/lib/i18n";
 import { formatProviderAccountMutationError } from "./provider-accounts";
 
 const FALLBACK_PROVIDER_OPTIONS: Array<{ readonly value: ProviderKind; readonly label: string }> = [
-  { value: "codex", label: "Codex" },
-  { value: "claude", label: "Claude" },
-  { value: "agy", label: "Antigravity" },
   { value: "opencode", label: "OpenCode" },
   { value: "gemini", label: "Gemini CLI" },
   { value: "ollama", label: "Ollama (로컬)" },
@@ -58,7 +55,12 @@ export function AddAccountDialog({
 }) {
   const client = useClient();
   const { t } = useI18n();
-  const [providerKind, setProviderKind] = useState<ProviderKind>(initialProvider ?? "codex");
+  const providerOptions: Array<{ readonly value: ProviderKind; readonly label: string }> =
+    providers && providers.length > 0
+      ? providers.map((p) => ({ value: p.id, label: p.displayName }))
+      : FALLBACK_PROVIDER_OPTIONS;
+  const [pickedProvider, setPickedProvider] = useState<ProviderKind | null>(null);
+  const providerKind = pickedProvider ?? initialProvider ?? providerOptions[0]?.value ?? "";
   const [aliasInput, setAliasInput] = useState("");
   const [aliasError, setAliasError] = useState<string | null>(null);
   const [chosenAuthMode, setChosenAuthMode] = useState<AccountAuthMode | null>(null);
@@ -90,10 +92,6 @@ export function AddAccountDialog({
   const isLocalHttp = effectiveProvider === "ollama" || effectiveProvider === "lmstudio";
   const needsEndpoint = isLocalHttp || effectiveProvider === "openai_compat";
   const defaultPlaceholder = `계정 ${sameProviderAccounts.length + 1}`;
-  const providerOptions: Array<{ readonly value: ProviderKind; readonly label: string }> =
-    providers && providers.length > 0
-      ? providers.map((p) => ({ value: p.id, label: p.displayName }))
-      : FALLBACK_PROVIDER_OPTIONS;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -165,7 +163,7 @@ export function AddAccountDialog({
                 value={providerKind}
                 onChange={(e) => {
                   const next = e.target.value as ProviderKind;
-                  setProviderKind(next);
+                  setPickedProvider(next);
                   setAliasError(null);
                   if (next === "ollama" || next === "lmstudio") {
                     setChosenAuthMode("local_none");
@@ -272,7 +270,9 @@ export function AddAccountDialog({
             <Button
               type="submit"
               disabled={
-                busy || (authMode === "subscription_cli" && !isLocalHttp && !multiProfileSupported)
+                busy ||
+                !effectiveProvider ||
+                (authMode === "subscription_cli" && !isLocalHttp && !multiProfileSupported)
               }
             >
               {busy ? "추가 중…" : "추가"}
