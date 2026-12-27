@@ -233,6 +233,7 @@ struct AttachInner {
     no_scope_runs: BTreeMap<String, String>,
     self_refusals: BTreeMap<String, String>,
     run_self_refusals: BTreeMap<String, String>,
+    needs_interactive_since_ms: BTreeMap<String, u64>,
     run_skips: BTreeMap<String, AttachSkipReason>,
     decisions_settled: bool,
     run_states: BTreeMap<String, RunAttachRecord>,
@@ -676,6 +677,7 @@ impl AttachRetryCleared {
 
 pub const ATTACH_FAILED_KIND: &str = "attach_failed";
 pub const ATTACH_STALLED_KIND: &str = "attach_stalled";
+pub const ATTACH_NEEDS_INTERACTIVE_KIND: &str = "attach_needs_interactive";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachBlockedCard {
@@ -699,6 +701,8 @@ impl AttachBlockedCard {
             Some(ATTACH_FAILED_KIND)
         } else if self.code == AttachSkipReason::Stalled.as_str() {
             Some(ATTACH_STALLED_KIND)
+        } else if self.code == AttachSkipReason::NeedsInteractiveSession.as_str() {
+            Some(ATTACH_NEEDS_INTERACTIVE_KIND)
         } else {
             None
         }
@@ -765,6 +769,12 @@ fn blocked_cards(guard: &AttachInner, status: &AttachStatus) -> Vec<AttachBlocke
                 rec.and_then(|r| r.stalled_at_ms),
                 rec.and_then(|r| r.stalled_fingerprint.clone()),
             ),
+            RunAttachState::Failed
+                if code == AttachSkipReason::NeedsInteractiveSession.as_str() =>
+            {
+                let since_ms = guard.needs_interactive_since_ms.get(run_id).copied();
+                (None, None, since_ms, since_ms, None)
+            }
             _ => (None, None, None, None, None),
         };
         out.push(AttachBlockedCard {
@@ -1651,6 +1661,12 @@ impl AfAttachSupervisor {
                             .self_refusals
                             .insert(key.clone(), reason.as_str().to_string());
                         if let Some(run_id) = run {
+                            if reason == AttachSkipReason::NeedsInteractiveSession {
+                                guard
+                                    .needs_interactive_since_ms
+                                    .entry(run_id.clone())
+                                    .or_insert(now_ms);
+                            }
                             guard
                                 .run_self_refusals
                                 .insert(run_id, reason.as_str().to_string());
@@ -1674,7 +1690,17 @@ impl AfAttachSupervisor {
         }
 
         if !cut_short && let Ok(mut guard) = self.inner.lock() {
-            guard.decisions_settled = true;
+            let needs_interactive = AttachSkipReason::NeedsInteractiveSession.as_str();
+            let AttachInner {
+                run_self_refusals,
+                needs_interactive_since_ms,
+                decisions_settled,
+                ..
+            } = &mut *guard;
+            needs_interactive_since_ms.retain(|run_id, _| {
+                run_self_refusals.get(run_id).map(String::as_str) == Some(needs_interactive)
+            });
+            *decisions_settled = true;
         }
 
         report

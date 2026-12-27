@@ -49,7 +49,7 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::compositions::find_project;
 use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
-use crate::features::af_cli::worker_autonomy::capped_worker_preset;
+use crate::features::af_cli::worker_autonomy::{capped_worker_preset, preset_to_autonomy_level};
 use crate::http_primitives::run_db;
 use crate::providers::{PmSwarmMcpAttachment, SupportedProvider};
 use crate::readonly_brief_mcp::BoxBackendFuture;
@@ -2706,12 +2706,8 @@ impl DeskPmBackend {
         let argv = with_host_arg(argv, &host_id);
         let autonomy =
             resolve_project_autonomy_for_af_start(&self.db, &slice.project_id, &cwd).await;
-        let preset = capped_worker_preset(
-            &self.data_dir,
-            WorkerAutonomyPreset::from_project_autonomy(autonomy.as_deref()),
-            false,
-        )
-        .await;
+        let requested_preset = WorkerAutonomyPreset::from_project_autonomy(autonomy.as_deref());
+        let preset = capped_worker_preset(&self.data_dir, requested_preset, false).await;
         let provider = start_provider_from_argv(&argv);
         let argv = with_exec_args(argv, preset.exec_args(provider));
         let pin = worker_pin_from_start_body(&body, &argv);
@@ -2725,6 +2721,10 @@ impl DeskPmBackend {
             crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                 .map(ToString::to_string);
         let pm_explicit_model = worker_model.clone();
+        let pm_autonomy = crate::policy_shadow::AfStartAutonomy {
+            requested: preset_to_autonomy_level(requested_preset),
+            attended: false,
+        };
         run_db(&self.db, move |db| {
             if let Err(reason) = crate::policy_shadow::enforce_af_start_policy(
                 crate::policy_shadow::AfStartPolicyParams {
@@ -2736,6 +2736,7 @@ impl DeskPmBackend {
                     explicit_provider: pm_explicit_provider.as_deref(),
                     explicit_model: pm_explicit_model.as_deref(),
                     write_target: Some(&pm_cwd),
+                    autonomy: pm_autonomy,
                 },
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));

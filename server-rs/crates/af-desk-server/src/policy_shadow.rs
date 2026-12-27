@@ -2501,8 +2501,8 @@ pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<
             protected_paths,
             autonomy: AutonomyInput {
                 requested: AutonomyLevel::WorkspaceAuto,
-                owner_cap: AutonomyLevel::Full,
-                unattended_cap: AutonomyLevel::Full,
+                owner_cap: read_owner_cap_level(&settings),
+                unattended_cap: read_unattended_cap_level(&settings),
                 shape_cap: AutonomyLevel::Full,
                 parent_cap: AutonomyLevel::Full,
                 grant: ElevationGrant::Owner,
@@ -3104,6 +3104,21 @@ pub fn enforce_provider_policy_for_parent(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AfStartAutonomy {
+    pub requested: AutonomyLevel,
+    pub attended: bool,
+}
+
+impl Default for AfStartAutonomy {
+    fn default() -> Self {
+        Self {
+            requested: AutonomyLevel::WorkspaceAuto,
+            attended: true,
+        }
+    }
+}
+
 pub struct AfStartPolicyParams<'a> {
     pub db: &'a DeskDb,
     pub data_dir: &'a Path,
@@ -3113,16 +3128,20 @@ pub struct AfStartPolicyParams<'a> {
     pub explicit_provider: Option<&'a str>,
     pub explicit_model: Option<&'a str>,
     pub write_target: Option<&'a Path>,
+    pub autonomy: AfStartAutonomy,
 }
 
-pub fn enforce_af_start_policy_with_stop(
+pub fn enforce_af_start_policy_with_autonomy(
     stop: StopInput,
     data_dir: &Path,
     explicit_provider: Option<&str>,
     explicit_model: Option<&str>,
     write_target: Option<&Path>,
+    autonomy: AfStartAutonomy,
 ) -> Result<Option<ResolvedModel>, PolicyDenyReason> {
     let settings = read_settings_json(data_dir);
+    let owner_cap = read_owner_cap_level(&settings);
+    let unattended_cap = read_unattended_cap_level(&settings);
     let disabled = read_disabled_providers(data_dir);
     let norm_provider = non_empty_trimmed(explicit_provider)
         .map(normalize_provider_key)
@@ -3150,28 +3169,51 @@ pub fn enforce_af_start_policy_with_stop(
         },
         protected_paths,
         autonomy: AutonomyInput {
-            requested: AutonomyLevel::WorkspaceAuto,
-            owner_cap: AutonomyLevel::Full,
-            unattended_cap: AutonomyLevel::Full,
+            requested: autonomy.requested,
+            owner_cap,
+            unattended_cap,
             shape_cap: AutonomyLevel::Full,
             parent_cap: AutonomyLevel::Full,
             grant: ElevationGrant::Owner,
-            attended: true,
+            attended: autonomy.attended,
             is_blackbox: false,
         },
         provider_contract: Default::default(),
     };
     match effective_policy(&input) {
-        PolicyDecision::Allow { resolved_model, .. } => Ok(resolved_model),
+        PolicyDecision::Allow { resolved_model, .. } => {
+            if owner_cap == AutonomyLevel::ReadOnly {
+                Err(PolicyDenyReason::OwnerAutonomyCapReadOnly)
+            } else {
+                Ok(resolved_model)
+            }
+        }
         PolicyDecision::Deny(reason) => Err(reason),
     }
+}
+
+pub fn enforce_af_start_policy_with_stop(
+    stop: StopInput,
+    data_dir: &Path,
+    explicit_provider: Option<&str>,
+    explicit_model: Option<&str>,
+    write_target: Option<&Path>,
+) -> Result<Option<ResolvedModel>, PolicyDenyReason> {
+    enforce_af_start_policy_with_autonomy(
+        stop,
+        data_dir,
+        explicit_provider,
+        explicit_model,
+        write_target,
+        AfStartAutonomy::default(),
+    )
 }
 
 pub fn enforce_af_start_policy(
     params: AfStartPolicyParams<'_>,
 ) -> Result<Option<ResolvedModel>, PolicyDenyReason> {
     seed_provider_policy_logged(params.db, params.data_dir, "af_start_policy");
-    enforce_af_start_policy_with_stop(
+    enforce_af_start_policy_with_autonomy(
         StopInput {
             host_mode: params.host_mode,
             estop: read_estop_fail_closed(params.db),
@@ -3182,6 +3224,7 @@ pub fn enforce_af_start_policy(
         params.explicit_provider,
         params.explicit_model,
         params.write_target,
+        params.autonomy,
     )
 }
 
@@ -4004,6 +4047,7 @@ mod tests {
             explicit_provider: None,
             explicit_model: None,
             write_target: Some(&repo.join("a/../.git")),
+            autonomy: AfStartAutonomy::default(),
         })
         .expect_err("af start into a/../.git must be denied");
         assert_eq!(af_err, PolicyDenyReason::ProtectedPath);
@@ -4023,8 +4067,8 @@ mod tests {
             write_targets: WriteTargetsInput::from_paths(vec![repo.join(".GIT")]),
             autonomy: AutonomyInput {
                 requested: AutonomyLevel::WorkspaceAuto,
-                owner_cap: AutonomyLevel::Full,
-                unattended_cap: AutonomyLevel::Full,
+                owner_cap: read_owner_cap_level(&settings),
+                unattended_cap: read_unattended_cap_level(&settings),
                 shape_cap: AutonomyLevel::Full,
                 parent_cap: AutonomyLevel::Full,
                 grant: ElevationGrant::Owner,
@@ -4076,6 +4120,7 @@ mod tests {
             explicit_provider: None,
             explicit_model: None,
             write_target: Some(&dir_link),
+            autonomy: AfStartAutonomy::default(),
         })
         .expect_err("af start into symlinked .git must be denied");
         assert_eq!(err, PolicyDenyReason::ProtectedPath);

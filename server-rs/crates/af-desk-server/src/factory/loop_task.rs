@@ -3962,6 +3962,10 @@ impl FactorySupervisor {
                         explicit_provider: Some(&stop_provider),
                         explicit_model: None,
                         write_target: Some(&stop_repo_path),
+                        autonomy: crate::policy_shadow::AfStartAutonomy {
+                            requested: af_protocol::policy::AutonomyLevel::WorkspaceAuto,
+                            attended: false,
+                        },
                     },
                 )
                 .map(|_| ()))

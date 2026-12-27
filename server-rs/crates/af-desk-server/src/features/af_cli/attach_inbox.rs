@@ -8,8 +8,8 @@ use tokio::sync::watch;
 
 use crate::event_hub::Batch4State;
 use crate::features::af_cli::attach::{
-    ATTACH_FAILED_KIND, ATTACH_STALLED_KIND, AfAttachSupervisor, AttachBlockedCard,
-    attach_contract_json, epoch_ms_to_rfc3339,
+    ATTACH_FAILED_KIND, ATTACH_NEEDS_INTERACTIVE_KIND, ATTACH_STALLED_KIND, AfAttachSupervisor,
+    AttachBlockedCard, attach_contract_json, epoch_ms_to_rfc3339,
 };
 use crate::features::af_cli::conflict_inbox::CONFLICT_KIND;
 use crate::features::af_cli::wait_overdue_inbox::{WAIT_OVERDUE_KIND, overdue_wait_items};
@@ -69,6 +69,11 @@ pub fn af_inbox_read_only_message(id: &str) -> String {
             "Inbox item {id} is computed from how long the run has waited and is read-only; it clears when the wait ends, or when its af.progress deadline is raised or set to 0."
         );
     }
+    if id.ends_with(&format!(":{ATTACH_NEEDS_INTERACTIVE_KIND}")) {
+        return format!(
+            "Inbox item {id} is computed by the attach loop and is read-only; raise settings.autonomy.ownerCap or continue this run interactively on desktop."
+        );
+    }
     let attach_suffixes = [ATTACH_FAILED_KIND, ATTACH_STALLED_KIND];
     if attach_suffixes
         .iter()
@@ -114,6 +119,19 @@ fn computed_item(card: &AttachBlockedCard) -> Option<InboxItemRecord> {
                 "exitCode": card.exit_code,
                 "stderrTail": card.stderr_tail,
                 "backoffUntil": until,
+            }),
+        )
+    } else if kind == ATTACH_NEEDS_INTERACTIVE_KIND {
+        (
+            "needs_you",
+            format!("워커 붙이기 대기 (대화형 필요): {}", card.card),
+            "소유자 권한 상한(settings.autonomy.ownerCap) 또는 비대화형 권한 설정이 없어 자동 붙이기를 멈췄습니다. 소유자 권한 상한을 높이거나 데스크톱 터미널에서 대화형으로 이어서 진행하세요.".to_string(),
+            json!({
+                "project": card.project,
+                "cardKey": card.card,
+                "run": card.run,
+                "reason": card.code,
+                "nextActions": ["raise_owner_cap", "continue_interactively_on_desktop"],
             }),
         )
     } else {

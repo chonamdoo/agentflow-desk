@@ -27,7 +27,7 @@ use super::start_model::{
     StartModelArgs, codex_managed_start_refusal, is_valid_managed_worker_model_name,
     requested_start_model, select_start_model,
 };
-use super::worker_autonomy::capped_worker_preset;
+use super::worker_autonomy::{capped_worker_preset, preset_to_autonomy_level};
 #[cfg(test)]
 use crate::af_exec::append_af_call_audit_with_limit;
 pub use crate::af_exec::resolve_af_launch_for_probe;
@@ -521,6 +521,10 @@ pub async fn handle(
                 }
             }
         }
+        let mut start_autonomy = crate::policy_shadow::AfStartAutonomy {
+            attended: TurnProvenance::for_actor(ctx.actor).attended,
+            ..Default::default()
+        };
         if op == "start" {
             let Some(host_id) = desk_host_id(ctx.data_dir, &cwd, publish_cred).await else {
                 return Some(json_error_opts(
@@ -535,12 +539,11 @@ pub async fn handle(
             let project_arg = body.get("project").and_then(Value::as_str).unwrap_or("");
             let project_autonomy =
                 resolve_project_autonomy_for_af_start(ctx.db, project_arg, &cwd).await;
-            let preset = capped_worker_preset(
-                ctx.data_dir,
-                WorkerAutonomyPreset::from_project_autonomy(project_autonomy.as_deref()),
-                TurnProvenance::for_actor(ctx.actor).attended,
-            )
-            .await;
+            let requested_preset =
+                WorkerAutonomyPreset::from_project_autonomy(project_autonomy.as_deref());
+            start_autonomy.requested = preset_to_autonomy_level(requested_preset);
+            let preset =
+                capped_worker_preset(ctx.data_dir, requested_preset, start_autonomy.attended).await;
             let provider = start_provider_from_argv(&argv);
             argv = with_exec_args(argv, preset.exec_args(provider));
             let pin = worker_pin_from_start_body(&body, &argv);
@@ -606,6 +609,7 @@ pub async fn handle(
                         explicit_provider: start_explicit_provider.as_deref(),
                         explicit_model: start_explicit_model.as_deref(),
                         write_target: Some(&start_cwd),
+                        autonomy: start_autonomy,
                     },
                 )
                 .map(|_| ());
@@ -621,6 +625,7 @@ pub async fn handle(
                                 explicit_provider: Some(stage_provider.as_str()),
                                 explicit_model: Some(stage_model.as_str()),
                                 write_target: Some(&start_cwd),
+                                autonomy: start_autonomy,
                             },
                         )
                         .map(|_| ());
@@ -2930,7 +2935,7 @@ pub(crate) async fn apply_factory_stage_overrides(
         ));
     }
     for entry in overrides.values() {
-        crate::policy_shadow::enforce_af_start_policy_with_stop(
+        crate::policy_shadow::enforce_af_start_policy_with_autonomy(
             af_policy::StopInput {
                 host_mode: crate::config::HostMode::Normal,
                 estop: false,
@@ -2941,8 +2946,17 @@ pub(crate) async fn apply_factory_stage_overrides(
             Some(entry.provider.id()),
             Some(entry.model.as_str()),
             Some(params.repo_path),
+            crate::policy_shadow::AfStartAutonomy {
+                requested: af_protocol::policy::AutonomyLevel::WorkspaceAuto,
+                attended: false,
+            },
         )
-        .map_err(|reason| ("policy_denied", format!("{reason:?}")))?;
+        .map_err(|reason| {
+            (
+                reason.as_str(),
+                crate::policy_shadow::stop_deny_message(reason).to_string(),
+            )
+        })?;
     }
     Ok(apply_stage_model_overrides(argv, &overrides, syntax))
 }
