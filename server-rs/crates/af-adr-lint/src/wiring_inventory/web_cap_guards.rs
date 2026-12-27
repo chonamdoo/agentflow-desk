@@ -123,8 +123,16 @@ pub(super) fn analyze_extracted_web_sources(
                 .insert(method.into());
         }
     }
-    for (rel, pf) in parsed {
-        analyze_web_file(pf, &files[&rel], &rel, &all_paths, &exports, web_fns)?;
+    let pending: Vec<(String, WebFileCalls)> = parsed.into_iter().collect();
+    let per_file = super::map_parallel_bounded(&pending, &|(rel, pf)| {
+        let mut local_fns = BTreeMap::new();
+        analyze_web_file(pf, &files[rel], rel, &all_paths, &exports, &mut local_fns)?;
+        Ok::<_, String>(local_fns)
+    })?;
+    for local_fns in per_file {
+        for (key, sites) in local_fns {
+            web_fns.entry(key).or_default().extend(sites);
+        }
     }
     Ok(())
 }
@@ -454,7 +462,7 @@ fn take_method_calls(
 }
 
 fn analyze_web_file(
-    pf: ParsedWebFile,
+    pf: &ParsedWebFile,
     src: &str,
     rel_path: &str,
     all_paths: &BTreeSet<String>,
@@ -465,7 +473,8 @@ fn analyze_web_file(
     let (imports, ns_imports) = parse_ts_imports(&pf.toks, rel_path, all_paths, exports);
     let keyed_calls = pf
         .calls
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|(c, off)| {
             let line = c.line;
             (c, (line, off))

@@ -13,7 +13,7 @@ use syn::{
 
 use crate::Violation;
 use crate::diff::{DiffSource, FileDiff, FileStatus, HunkLine, validate_git_ref_arg};
-use crate::lexer::{Language, lex_source};
+use crate::lexer::{Language, lex_code_scan};
 use crate::w7b1_ratchets::is_desk_db_src_path;
 
 pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-adr-lint/src/dead_write.rs, its CLI flags in af-adr-lint, tools/dead-write-baseline.json, and its check-adr-ci.sh hook once settings keys are generated from a single schema so unread keys fail at compile time (ADR-0035 §6.6).";
@@ -599,7 +599,6 @@ struct RustFileSummary {
     gpui_settings_writes: BTreeMap<String, WrittenSettingCandidate>,
     external_strings: Option<BTreeSet<String>>,
     external_field_accesses: BTreeSet<String>,
-    external_fn_refs: BTreeSet<String>,
 }
 
 fn summarize_rust_file(rel: &str, path: &Path) -> Result<RustFileSummary, String> {
@@ -631,7 +630,6 @@ fn summarize_rust_file(rel: &str, path: &Path) -> Result<RustFileSummary, String
     let mut gpui_settings_writes = BTreeMap::new();
     let mut external_strings = None;
     let mut external_field_accesses = BTreeSet::new();
-    let mut external_fn_refs = BTreeSet::new();
 
     if !is_test_file {
         if matches!(
@@ -665,7 +663,6 @@ fn summarize_rust_file(rel: &str, path: &Path) -> Result<RustFileSummary, String
                     .collect(),
             );
             external_field_accesses = part.prod.field_accesses;
-            external_fn_refs = part.prod.refs.clone();
         }
     }
 
@@ -685,7 +682,6 @@ fn summarize_rust_file(rel: &str, path: &Path) -> Result<RustFileSummary, String
         gpui_settings_writes,
         external_strings,
         external_field_accesses,
-        external_fn_refs,
     })
 }
 
@@ -1001,19 +997,19 @@ fn impl_item_attrs(item: &ImplItem) -> &[Attribute] {
 }
 
 fn collect_test_only_pub_fns(files: &[RustFileSummary], findings: &mut Vec<DeadWriteFinding>) {
-    let mut all_decls = Vec::new();
-    let mut prod_refs = BTreeSet::new();
-    let mut test_refs = BTreeSet::new();
+    let mut all_decls: Vec<&PubFnDecl> = Vec::new();
+    let mut prod_refs: BTreeSet<&str> = BTreeSet::new();
+    let mut test_refs: BTreeSet<&str> = BTreeSet::new();
 
     for file in files {
-        all_decls.extend(file.decls.iter().cloned());
-        prod_refs.extend(file.prod_refs.iter().cloned());
-        test_refs.extend(file.test_refs.iter().cloned());
+        all_decls.extend(file.decls.iter());
+        prod_refs.extend(file.prod_refs.iter().map(String::as_str));
+        test_refs.extend(file.test_refs.iter().map(String::as_str));
     }
 
     for decl in all_decls {
-        if !prod_refs.contains(&decl.name) {
-            let reason = if test_refs.contains(&decl.name) {
+        if !prod_refs.contains(decl.name.as_str()) {
+            let reason = if test_refs.contains(decl.name.as_str()) {
                 "test_only_caller"
             } else {
                 "zero_callers"
@@ -1021,12 +1017,25 @@ fn collect_test_only_pub_fns(files: &[RustFileSummary], findings: &mut Vec<DeadW
             findings.push(DeadWriteFinding {
                 key: format!("test_only_pub_fn:{}::{}", decl.rel, decl.name),
                 category: DeadWriteCategory::TestOnlyPubFn,
-                path: decl.rel,
+                path: decl.rel.clone(),
                 line: decl.line,
                 reason: reason.to_string(),
             });
         }
     }
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let bytes = haystack.as_bytes();
+    if bytes.len() < needle.len() {
+        return false;
+    }
+    bytes
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn collect_dead_db_columns(
@@ -1068,12 +1077,18 @@ fn collect_dead_db_columns(
     };
 
     for (rel, line, raw_sql) in prod_sql_literals {
+        if !(contains_ascii_ci(raw_sql, b"INSERT")
+            || contains_ascii_ci(raw_sql, b"UPDATE")
+            || contains_ascii_ci(raw_sql, b"SELECT")
+            || contains_ascii_ci(raw_sql, b"DELETE"))
+        {
+            continue;
+        }
         let clean = strip_sql_comments(raw_sql);
-        let upper = clean.to_ascii_uppercase();
-        let has_insert = upper.contains("INSERT");
-        let has_update = upper.contains("UPDATE");
-        let has_select = upper.contains("SELECT");
-        let has_delete = upper.contains("DELETE");
+        let has_insert = contains_ascii_ci(&clean, b"INSERT");
+        let has_update = contains_ascii_ci(&clean, b"UPDATE");
+        let has_select = contains_ascii_ci(&clean, b"SELECT");
+        let has_delete = contains_ascii_ci(&clean, b"DELETE");
         if !(has_insert || has_update || has_select || has_delete) {
             continue;
         }
@@ -1734,8 +1749,8 @@ fn collect_dead_setting_keys(
     let mut settings_fn_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     let mut external_strings_by_file: Vec<&BTreeSet<String>> = Vec::new();
-    let mut external_field_accesses: BTreeSet<String> = BTreeSet::new();
-    let mut external_fn_refs: BTreeSet<String> = BTreeSet::new();
+    let mut external_field_accesses: BTreeSet<&str> = BTreeSet::new();
+    let mut external_fn_refs: BTreeSet<&str> = BTreeSet::new();
 
     for file in files {
         if let Some(summary) = &file.settings_rs {
@@ -1777,8 +1792,8 @@ fn collect_dead_setting_keys(
         }
         if let Some(file_strings) = &file.external_strings {
             external_strings_by_file.push(file_strings);
-            external_field_accesses.extend(file.external_field_accesses.iter().cloned());
-            external_fn_refs.extend(file.external_fn_refs.iter().cloned());
+            external_field_accesses.extend(file.external_field_accesses.iter().map(String::as_str));
+            external_fn_refs.extend(file.prod_refs.iter().map(String::as_str));
         }
     }
 
@@ -1787,7 +1802,7 @@ fn collect_dead_setting_keys(
     let mut reachable_settings_readers = BTreeSet::new();
     let mut worklist: Vec<String> = settings_fn_edges
         .keys()
-        .filter(|fn_name| external_fn_refs.contains(*fn_name))
+        .filter(|fn_name| external_fn_refs.contains(fn_name.as_str()))
         .cloned()
         .collect();
     while let Some(cur) = worklist.pop() {
@@ -1861,7 +1876,7 @@ fn literals_read_key(key: &str, literals: &BTreeSet<String>) -> bool {
     literals.contains(key) || key.split('.').all(|part| literals.contains(part))
 }
 
-fn is_leaf_field_accessed_externally(key: &str, field_accesses: &BTreeSet<String>) -> bool {
+fn is_leaf_field_accessed_externally(key: &str, field_accesses: &BTreeSet<&str>) -> bool {
     let leaf = key.rsplit('.').next().unwrap_or(key);
     let snake = camel_to_snake(leaf);
     if snake.len() < 4
@@ -1872,7 +1887,7 @@ fn is_leaf_field_accessed_externally(key: &str, field_accesses: &BTreeSet<String
     {
         return false;
     }
-    field_accesses.contains(&snake)
+    field_accesses.contains(snake.as_str())
 }
 
 fn camel_to_snake(raw: &str) -> String {
@@ -2170,25 +2185,33 @@ fn collect_web_settings_writes(
         web_files.push(settings_route);
     }
 
-    for path in web_files {
-        let rel = to_rel_posix(&path, repo_root);
-        if rel.contains(".test.") || rel.contains(".spec.") {
-            continue;
-        }
-        let raw =
-            fs::read_to_string(&path).map_err(|err| format!("failed to read {rel}: {err}"))?;
-        let lang = Language::from_path(&rel).unwrap_or(Language::TsJs { is_jsx: true });
-        let lexed = lex_source(lang, &raw);
+    let entries: Vec<(String, PathBuf)> = web_files
+        .into_iter()
+        .map(|path| (to_rel_posix(&path, repo_root), path))
+        .filter(|(rel, _)| !rel.contains(".test.") && !rel.contains(".spec."))
+        .collect();
+
+    let per_file = crate::wiring_inventory::map_parallel_bounded(&entries, &|(rel, path)| {
+        let raw = fs::read_to_string(path).map_err(|err| format!("failed to read {rel}: {err}"))?;
+        let lang = Language::from_path(rel).unwrap_or(Language::TsJs { is_jsx: true });
+        let lexed = lex_code_scan(lang, &raw);
         let code = &lexed.code_only;
+        let mut found = Vec::new();
         for (key, offset) in extract_ts_update_keys(code) {
             if is_plausible_setting_key(&key) {
-                let line = lexed.line_of_offset(offset);
-                candidates.entry(key).or_insert(WrittenSettingCandidate {
-                    path: rel.clone(),
-                    line,
-                    mapped_field: None,
-                });
+                found.push((key, lexed.line_of_offset(offset)));
             }
+        }
+        Ok::<_, String>((rel.clone(), found))
+    })?;
+
+    for (rel, found) in per_file {
+        for (key, line) in found {
+            candidates.entry(key).or_insert(WrittenSettingCandidate {
+                path: rel.clone(),
+                line,
+                mapped_field: None,
+            });
         }
     }
     Ok(())
