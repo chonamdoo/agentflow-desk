@@ -15236,19 +15236,33 @@ pub fn extract_error_resets_at(
         .session
         .root_thread_id
         .as_deref()
-        .filter(|id| !id.is_empty());
-    let latest_turn = snap
-        .turns
-        .iter()
-        .filter(|turn| {
-            turn.session_id == snap.session.id && root.is_none_or(|id| turn.thread_id == id)
-        })
-        .max_by_key(|turn| {
-            (
-                turn.row_id,
-                chrono::DateTime::parse_from_rfc3339(&turn.started_at).ok(),
-            )
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            let mut roots = snap.threads.iter().filter(|t| {
+                t.session_id == snap.session.id
+                    && t.parent_thread_id
+                        .as_deref()
+                        .is_none_or(|p| p.trim().is_empty())
+            });
+            let first = roots.next()?;
+            if roots.next().is_some() {
+                return None;
+            }
+            let id = first.id.trim();
+            (!id.is_empty()).then_some(id)
         });
+    let latest_turn = root.and_then(|root_id| {
+        snap.turns
+            .iter()
+            .filter(|turn| turn.session_id == snap.session.id && turn.thread_id == root_id)
+            .max_by_key(|turn| {
+                (
+                    turn.row_id,
+                    chrono::DateTime::parse_from_rfc3339(&turn.started_at).ok(),
+                )
+            })
+    });
     let latest_turn_id = latest_turn.map(|t| t.id.clone());
     let latest_limit_resets_at = latest_turn.and_then(|turn| {
         if turn.status != TurnStatus::Failed {
@@ -24486,5 +24500,103 @@ Idle: 2
         assert_eq!(item_map.get("err-2"), None);
         assert_eq!(latest_turn_id.as_deref(), Some("t-2"));
         assert_eq!(latest_reset.as_deref(), Some("2099-01-01T02:00:00Z"));
+    }
+
+    #[test]
+    fn extract_error_resets_at_fails_closed_when_root_thread_is_unknown_or_ambiguous() {
+        let missing_root: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "seq": 21,
+            "session": {
+                "id": "sess-no-root",
+                "provider": "claude",
+                "status": "failed"
+            },
+            "threads": [
+                { "id": "th-child", "sessionId": "sess-no-root", "parentThreadId": "th-parent" }
+            ],
+            "turns": [
+                {
+                    "id": "t-child",
+                    "threadId": "th-child",
+                    "sessionId": "sess-no-root",
+                    "status": "failed",
+                    "startedAt": "2026-12-27T09:00:00Z",
+                    "rowId": 1,
+                    "error": {
+                        "code": "usage_limit_reached",
+                        "message": "limit",
+                        "resetsAt": "2099-01-01T02:00:00Z"
+                    }
+                }
+            ]
+        }))
+        .expect("decode missing root");
+        let (_, latest_id, latest_reset) = extract_error_resets_at(&missing_root);
+        assert_eq!(latest_id, None);
+        assert_eq!(latest_reset, None);
+
+        let inferred_root: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "seq": 22,
+            "session": {
+                "id": "sess-inferred",
+                "provider": "claude",
+                "status": "failed"
+            },
+            "threads": [
+                { "id": "th-root", "sessionId": "sess-inferred", "parentThreadId": null },
+                { "id": "th-sub", "sessionId": "sess-inferred", "parentThreadId": "th-root" }
+            ],
+            "turns": [
+                {
+                    "id": "t-root",
+                    "threadId": "th-root",
+                    "sessionId": "sess-inferred",
+                    "status": "failed",
+                    "startedAt": "2026-12-27T09:00:00Z",
+                    "rowId": 1,
+                    "error": {
+                        "code": "usage_limit_reached",
+                        "message": "limit",
+                        "resetsAt": "2099-01-01T02:00:00Z"
+                    }
+                }
+            ]
+        }))
+        .expect("decode inferred root");
+        let (_, inferred_id, inferred_reset) = extract_error_resets_at(&inferred_root);
+        assert_eq!(inferred_id.as_deref(), Some("t-root"));
+        assert_eq!(inferred_reset.as_deref(), Some("2099-01-01T02:00:00Z"));
+
+        let ambiguous_roots: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "seq": 23,
+            "session": {
+                "id": "sess-ambig",
+                "provider": "claude",
+                "status": "failed"
+            },
+            "threads": [
+                { "id": "th-a", "sessionId": "sess-ambig" },
+                { "id": "th-b", "sessionId": "sess-ambig" }
+            ],
+            "turns": [
+                {
+                    "id": "t-a",
+                    "threadId": "th-a",
+                    "sessionId": "sess-ambig",
+                    "status": "failed",
+                    "startedAt": "2026-12-27T09:00:00Z",
+                    "rowId": 1,
+                    "error": {
+                        "code": "usage_limit_reached",
+                        "message": "limit",
+                        "resetsAt": "2099-01-01T02:00:00Z"
+                    }
+                }
+            ]
+        }))
+        .expect("decode ambiguous roots");
+        let (_, ambig_id, ambig_reset) = extract_error_resets_at(&ambiguous_roots);
+        assert_eq!(ambig_id, None);
+        assert_eq!(ambig_reset, None);
     }
 }

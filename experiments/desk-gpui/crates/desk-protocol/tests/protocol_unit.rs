@@ -2557,3 +2557,31 @@ fn session_limit_resume_and_turn_error_resets_at_round_trip_and_domain_updates()
     );
     assert_eq!(desk_snap.sessions[0].limit_resume, None);
 }
+
+#[test]
+fn server_error_resets_at_ignores_non_string_json_values() {
+    use desk_protocol::ServerErrorInfo;
+
+    for raw in [
+        json!(12345),
+        json!(true),
+        json!({"at": "2099-01-01T00:00:00Z"}),
+        json!(["x"]),
+    ] {
+        let info: ServerErrorInfo = serde_json::from_value(json!({
+            "code": "usage_limit_reached",
+            "message": "limit reached",
+            "resetsAt": raw
+        }))
+        .expect("non-string resetsAt must not fail deserialization");
+        assert_eq!(info.resets_at, None);
+    }
+
+    let valid: ServerErrorInfo = serde_json::from_value(json!({
+        "code": "usage_limit_reached",
+        "message": "limit reached",
+        "resetsAt": "2099-01-01T00:00:00Z"
+    }))
+    .expect("string resetsAt");
+    assert_eq!(valid.resets_at.as_deref(), Some("2099-01-01T00:00:00Z"));
+}

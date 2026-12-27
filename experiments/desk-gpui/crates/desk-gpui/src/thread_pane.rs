@@ -10456,12 +10456,13 @@ impl Render for ThreadPane {
                                         pane.unread_message_id.as_deref() == Some(item.id.as_str())
                                     });
                                 let error_reset_note = item.as_ref().and_then(|it| {
-                                    if it.role_kind != ThreadRoleKind::Error {
-                                        return None;
-                                    }
-                                    let raw = pane.item_error_resets_at.get(&it.id)?;
-                                    format_resets_at_note(
-                                        raw,
+                                    format_error_row_reset_note(
+                                        &it.id,
+                                        &it.role_kind,
+                                        &pane.item_error_resets_at,
+                                        pane.session_limit_resume.as_ref(),
+                                        pane.session_archived,
+                                        pane.is_turn_active(),
                                         chrono::Utc::now().timestamp(),
                                         pane.display_lang,
                                     )
@@ -13735,6 +13736,7 @@ fn is_composer_send_enabled(
     lookup || (can_send && has_draft && !sending && (!turn_active || running))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LimitResumeBannerView {
     pub scheduled: bool,
     pub badge: &'static str,
@@ -13821,6 +13823,26 @@ pub(crate) fn format_resets_at_note(
     }
 }
 
+pub(crate) fn format_error_row_reset_note(
+    item_id: &str,
+    item_role: &ThreadRoleKind,
+    item_error_resets_at: &HashMap<String, String>,
+    session_limit_resume: Option<&desk_protocol::LimitResume>,
+    session_archived: bool,
+    turn_active: bool,
+    now_secs: i64,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> Option<String> {
+    if *item_role != ThreadRoleKind::Error || session_archived || turn_active {
+        return None;
+    }
+    if session_limit_resume.is_some_and(|resume| resume.reason_code() == Some("account_changed")) {
+        return None;
+    }
+    let raw = item_error_resets_at.get(item_id)?;
+    format_resets_at_note(raw, now_secs, lang)
+}
+
 pub(crate) fn format_limit_resume_banner(
     resume: Option<&desk_protocol::LimitResume>,
     latest_turn_id: Option<&str>,
@@ -13885,7 +13907,7 @@ pub(crate) fn format_limit_resume_banner(
         String::new()
     };
     let badge = match lang {
-        crate::ui_components::nara::NaraDisplayLang::Ko => "자동 이어 하기 꺼짐",
+        crate::ui_components::nara::NaraDisplayLang::Ko => "자동 이어 하기 예약 안 됨",
         crate::ui_components::nara::NaraDisplayLang::En => "Auto-continue not scheduled",
     };
     Some(LimitResumeBannerView {
@@ -21613,7 +21635,63 @@ mod tests {
         .expect("account_changed banner");
         assert!(!ac_banner.scheduled);
         assert!(!ac_banner.message.contains("다시 쓸 수 있어요"));
-        assert!(ac_banner.message.contains("계정이나 로그인 상태가 바뀌어"));
+        assert!(ac_banner.message.contains("계정이나 로그인, 모델이 바뀌어"));
+        assert_eq!(ac_banner.badge, "자동 이어 하기 예약 안 됨");
+
+        let mut error_resets = HashMap::new();
+        error_resets.insert("err-1".to_string(), "2026-12-27T12:00:00Z".to_string());
+        assert!(
+            format_error_row_reset_note(
+                "err-1",
+                &ThreadRoleKind::Error,
+                &error_resets,
+                Some(&scheduled),
+                false,
+                false,
+                now,
+                NaraDisplayLang::Ko,
+            )
+            .is_some()
+        );
+        assert_eq!(
+            format_error_row_reset_note(
+                "err-1",
+                &ThreadRoleKind::Error,
+                &error_resets,
+                Some(&account_changed),
+                false,
+                false,
+                now,
+                NaraDisplayLang::Ko,
+            ),
+            None
+        );
+        assert_eq!(
+            format_error_row_reset_note(
+                "err-1",
+                &ThreadRoleKind::Error,
+                &error_resets,
+                Some(&scheduled),
+                true,
+                false,
+                now,
+                NaraDisplayLang::Ko,
+            ),
+            None
+        );
+        assert_eq!(
+            format_error_row_reset_note(
+                "err-1",
+                &ThreadRoleKind::Error,
+                &error_resets,
+                Some(&scheduled),
+                false,
+                true,
+                now,
+                NaraDisplayLang::Ko,
+            ),
+            None
+        );
 
         let setting_off = LimitResume {
             state: LimitResumeState::NotScheduled,

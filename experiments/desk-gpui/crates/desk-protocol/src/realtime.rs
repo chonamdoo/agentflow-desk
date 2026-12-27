@@ -706,10 +706,6 @@ impl RealtimeLoop {
                                 .snapshot
                                 .as_ref()
                                 .map(|snapshot| factory_stop_marker(&snapshot.settings));
-                            let prev_auto_retry = state
-                                .snapshot
-                                .as_ref()
-                                .map(|snapshot| sessions_auto_retry_marker(&snapshot.settings));
                             if let Some(snapshot) = state.snapshot.as_mut() {
                                 apply_domain_event(snapshot, raw);
                             }
@@ -717,16 +713,10 @@ impl RealtimeLoop {
                                 .snapshot
                                 .as_ref()
                                 .map(|snapshot| factory_stop_marker(&snapshot.settings));
-                            let next_auto_retry = state
-                                .snapshot
-                                .as_ref()
-                                .map(|snapshot| sessions_auto_retry_marker(&snapshot.settings));
                             if state.snapshot.is_none() || prev_stop != next_stop {
                                 factory_stop_changed = true;
                             }
-                            if state.snapshot.is_none() || prev_auto_retry != next_auto_retry {
-                                auto_retry_changed = true;
-                            }
+                            auto_retry_changed = true;
                         } else if let Some(snapshot) = state.snapshot.as_mut() {
                             apply_domain_event(snapshot, raw);
                         }
@@ -992,12 +982,6 @@ fn factory_stop_marker(settings: &Value) -> (Option<bool>, Option<u64>) {
             .pointer("/factory/killSwitchRevision")
             .and_then(Value::as_u64),
     )
-}
-
-fn sessions_auto_retry_marker(settings: &Value) -> Option<bool> {
-    settings
-        .pointer("/sessions/autoRetry")
-        .and_then(Value::as_bool)
 }
 
 fn transcript_session_id(raw: &RawEventEnvelope) -> Option<&str> {

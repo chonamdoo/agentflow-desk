@@ -760,7 +760,6 @@ impl CompletionCheckItem {
     }
 }
 
-/// Agent session entry in `Snapshot.sessions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LimitResumeState {
@@ -826,6 +825,7 @@ where
     Ok(serde_json::from_value::<LimitResume>(value).ok())
 }
 
+/// Agent session entry in `Snapshot.sessions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
@@ -1371,6 +1371,17 @@ pub enum ResyncReason {
     Unknown,
 }
 
+fn deserialize_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| match v {
+        Value::String(s) => Some(s),
+        _ => None,
+    }))
+}
+
 /// Structured error payload inside `/ws` `error` frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1380,7 +1391,11 @@ pub struct ServerErrorInfo {
     pub message: String,
     #[serde(default)]
     pub retryable: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub resets_at: Option<String>,
 }
 

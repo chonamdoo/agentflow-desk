@@ -326,22 +326,22 @@ impl NaraLimitResumeReason {
                 "Auto-continue is off. Send your message again yourself."
             }
             (Self::ResetUnknown, NaraDisplayLang::Ko) => {
-                "언제 다시 쓸 수 있는지 알 수 없어요. 나중에 직접 다시 보내 주세요."
+                "언제 풀리는지 몰라서 이어 하지 않아요. 직접 다시 보내 주세요."
             }
             (Self::ResetUnknown, NaraDisplayLang::En) => {
-                "The reset time is unknown. Send your message again later."
+                "Reset time is unknown, so it won't auto-continue. Send again yourself."
             }
             (Self::AttemptsExhausted, NaraDisplayLang::Ko) => {
-                "연속으로 이어 해 보았지만 계속 한도에 닿아 멈췄어요. 직접 다시 보내 주세요."
+                "연속으로 한도에 닿아 이어 하지 않아요. 직접 다시 보내 주세요."
             }
             (Self::AttemptsExhausted, NaraDisplayLang::En) => {
-                "Auto-continue reached its retry limit. Send your message again yourself."
+                "Stopped auto-continuing after repeated limits. Send again yourself."
             }
             (Self::Stopped, NaraDisplayLang::Ko) => {
-                "중단되어 저절로 이어 하지 않아요. 직접 다시 보내 주세요."
+                "대화가 멈추거나 보관돼서 이어 하지 않아요. 직접 다시 보내 주세요."
             }
             (Self::Stopped, NaraDisplayLang::En) => {
-                "Stopped, so auto-continue is cancelled. Send your message again yourself."
+                "Stopped or archived, so it won't auto-continue. Send again yourself."
             }
             (Self::Expired, NaraDisplayLang::Ko) => {
                 "보낼 시각이 너무 지나 이어 하지 않아요. 직접 다시 보내 주세요."
@@ -350,16 +350,16 @@ impl NaraLimitResumeReason {
                 "The resume time passed too long ago. Send again yourself."
             }
             (Self::AccountChanged, NaraDisplayLang::Ko) => {
-                "계정이나 로그인 상태가 바뀌어 이어 하지 않아요. 직접 다시 보내 주세요."
+                "계정이나 로그인, 모델이 바뀌어 이어 하지 않아요. 직접 다시 보내 주세요."
             }
             (Self::AccountChanged, NaraDisplayLang::En) => {
-                "The account or sign-in changed, so auto-continue was cancelled. Send again yourself."
+                "The account, sign-in, or model changed. Send again yourself."
             }
             (Self::PolicyDenied, NaraDisplayLang::Ko) => {
-                "지금 설정으로는 저절로 이어 하지 않아요. 직접 다시 보내 주세요."
+                "현재 권한이나 설정으로 이어 할 수 없어요. 직접 다시 보내 주세요."
             }
             (Self::PolicyDenied, NaraDisplayLang::En) => {
-                "Current policy does not allow auto-continue. Send again yourself."
+                "Current policy or settings block auto-continue. Send again yourself."
             }
             (Self::Unknown, NaraDisplayLang::Ko) => {
                 "저절로 이어 하지 않아요. 직접 다시 보내 주세요."
