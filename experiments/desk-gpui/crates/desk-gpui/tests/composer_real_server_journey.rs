@@ -2576,6 +2576,290 @@ fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
     });
 }
 
+fn verify_issue_3382_compact_and_effective_autonomy_real_server(
+    server: RecoveryServerTarget<'_>,
+    any_win: AnyWindowHandle,
+    pane: &Entity<ThreadPane>,
+    probe: &LayoutProbe,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    use crate::ui_components::nara::{NaraAutonomyLevel, NaraDisplayLang};
+
+    let repo_dir = server.repo_root.join("issue-3382-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create issue 3382 repo");
+    let project_resp = http_post_json(
+        server.base_url,
+        server.token,
+        "/api/projects",
+        &serde_json::json!({
+            "name": "Issue3382Proj",
+            "path": repo_dir.display().to_string(),
+            "autonomy": "full",
+        }),
+    );
+    let project_id = project_resp["project"]["id"]
+        .as_str()
+        .expect("issue 3382 project id")
+        .to_string();
+    let session_resp = http_post_json(
+        server.base_url,
+        server.token,
+        "/api/sessions",
+        &serde_json::json!({
+            "projectId": project_id,
+            "role": "agent",
+            "title": "Issue 3382 Session",
+            "provider": "claude",
+            "autonomy": "full",
+        }),
+    );
+    let session_id = session_resp["sessionId"]
+        .as_str()
+        .expect("issue 3382 session id")
+        .to_string();
+
+    let client = DeskClient::new(
+        DeskConfig::new(server.base_url.to_string(), server.token.to_string())
+            .expect("issue 3382 DeskConfig"),
+    )
+    .expect("issue 3382 DeskClient");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("issue 3382 runtime");
+
+    let original_cap = "full".to_string();
+    let patched = rt.block_on(client.patch_settings_document(&serde_json::json!({
+        "autonomy": { "ownerCap": "supervised" }
+    })));
+    if let Err(err) = patched {
+        failures.push(format!("issue3382: PATCH settings ownerCap failed: {err}"));
+        return;
+    }
+
+    let snap_session = rt
+        .block_on(client.get_snapshot())
+        .ok()
+        .and_then(|s| s.sessions.into_iter().find(|item| item.id == session_id));
+    let detail_session = rt
+        .block_on(client.get_session_snapshot(&session_id, None))
+        .ok()
+        .map(|d| d.session);
+
+    let (Some(snap_session), Some(detail_session)) = (snap_session, detail_session) else {
+        failures.push("issue3382: missing session in snapshot or detail".to_string());
+        let _ = rt.block_on(client.patch_settings_document(&serde_json::json!({
+            "autonomy": { "ownerCap": original_cap }
+        })));
+        return;
+    };
+    if snap_session.autonomy.as_deref() != Some("full")
+        || snap_session.effective_autonomy.as_deref() != Some("supervised")
+    {
+        failures.push(format!(
+            "issue3382: snapshot expected full/supervised, got {:?}/{:?}",
+            snap_session.autonomy, snap_session.effective_autonomy
+        ));
+    }
+    if detail_session.autonomy.as_deref() != Some("full")
+        || detail_session.effective_autonomy.as_deref() != Some("supervised")
+    {
+        failures.push(format!(
+            "issue3382: detail expected full/supervised, got {:?}/{:?}",
+            detail_session.autonomy, detail_session.effective_autonomy
+        ));
+    }
+
+    let empty_projects = std::collections::HashMap::new();
+    let (displayed, requested, effective) = crate::resolve_session_autonomy_details(
+        detail_session.autonomy.as_deref(),
+        detail_session.effective_autonomy.as_deref(),
+        detail_session.project_id.as_deref(),
+        &empty_projects,
+        None,
+    );
+    if (displayed, requested, effective)
+        != (
+            Some(NaraAutonomyLevel::Supervised),
+            Some(NaraAutonomyLevel::Full),
+            Some(NaraAutonomyLevel::Supervised),
+        )
+    {
+        failures.push(format!(
+            "issue3382: unexpected resolved autonomy tuple {:?}",
+            (displayed, requested, effective)
+        ));
+    }
+
+    let compact_calls: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let compact_calls_cb = Arc::clone(&compact_calls);
+    pane.update(cx, |p, cx| {
+        p.set_send_connection(1, Arc::from("real-server"));
+        p.begin_session_load(&session_id);
+        p.displayed_session_id = Some(session_id.clone());
+        p.session_status = "idle".to_string();
+        p.set_display_lang(NaraDisplayLang::Ko, cx);
+        p.set_session_autonomy_details(displayed, requested, effective);
+        p.set_on_compact_session(Arc::new(move |sid, seq| {
+            compact_calls_cb
+                .lock()
+                .expect("compact calls")
+                .push((sid, seq));
+        }));
+        cx.notify();
+    });
+    let _ = draw_focused_thread(any_win, pane, probe, cx);
+    let (ko_badge, ko_note) = crate::thread_pane::format_thread_autonomy_notice(
+        NaraAutonomyLevel::Supervised,
+        requested,
+        effective,
+        NaraDisplayLang::Ko,
+    );
+    if ko_badge != "승인 후 실행" || ko_note.as_deref() != Some("요청: 전체 허용 · 제한 적용")
+    {
+        failures.push(format!(
+            "issue3382: bad Ko notice ({ko_badge}, {ko_note:?})"
+        ));
+    }
+
+    pane.update(cx, |p, cx| {
+        p.set_display_lang(NaraDisplayLang::En, cx);
+        p.trigger_manual_compact(cx);
+        p.trigger_manual_compact(cx);
+    });
+    let first_calls = compact_calls.lock().expect("compact calls").clone();
+    if first_calls.len() != 1 || first_calls[0].0 != session_id {
+        failures.push(format!(
+            "issue3382: expected exactly 1 compact invocation, got {first_calls:?}"
+        ));
+    }
+    let first_seq = first_calls.first().map(|(_, seq)| *seq).unwrap_or(0);
+    let (pending_after_trigger, can_send_while_pending, blocked_reason, slash_blocked) = pane
+        .read_with(cx, |p, _| {
+            let blocked = p.queue_blocked_reason();
+            let slash_reason =
+                crate::thread_pane::slash_commands::compact_pending_reason(p.display_lang);
+            (
+                p.compact_pending,
+                p.can_send(),
+                blocked,
+                p.compact_pending_reason() == Some(slash_reason),
+            )
+        });
+    if !pending_after_trigger
+        || can_send_while_pending
+        || blocked_reason != Some(crate::thread_pane::slash_commands::COMPACT_PENDING_REASON_EN)
+        || !slash_blocked
+    {
+        failures.push(format!(
+            "issue3382: compact lock failed pending={pending_after_trigger} can_send={can_send_while_pending} blocked={blocked_reason:?} slash_blocked={slash_blocked}"
+        ));
+    }
+
+    pane.update(cx, |p, cx| {
+        p.set_composer_prefill("/compact", cx);
+        p.trigger_send(cx);
+    });
+    let after_slash = pane.read_with(cx, |p, _| p.composer.text().to_string());
+    if after_slash != "/compact" || compact_calls.lock().expect("compact calls").len() != 1 {
+        failures.push(format!(
+            "issue3382: /compact submit bypassed lock draft={after_slash:?}"
+        ));
+    }
+    let _ = draw_focused_thread(any_win, pane, probe, cx);
+
+    if let Err(err) = rt.block_on(client.compact_session(&session_id)) {
+        failures.push(format!("issue3382: first real POST /compact failed: {err}"));
+    }
+    if let Err(err) = rt.block_on(client.compact_session(&session_id)) {
+        failures.push(format!("issue3382: idempotent POST /compact failed: {err}"));
+    }
+
+    pane.update(cx, |p, cx| {
+        p.finish_manual_compact("other-session", first_seq, None, true, cx);
+        p.finish_manual_compact(
+            &session_id,
+            first_seq + 99,
+            Some("stale".to_string()),
+            true,
+            cx,
+        );
+    });
+    let still_locked = pane.read_with(cx, |p, _| {
+        p.compact_pending && p.error_message.as_deref() != Some("stale")
+    });
+    if !still_locked {
+        failures.push("issue3382: stale completion cleared compact_pending".to_string());
+    }
+
+    pane.update(cx, |p, cx| {
+        p.finish_manual_compact(&session_id, first_seq, None, true, cx);
+    });
+    let (unlocked_ok, can_send_after_ok) =
+        pane.read_with(cx, |p, _| (!p.compact_pending, p.can_send()));
+    if !unlocked_ok || !can_send_after_ok {
+        failures.push(format!(
+            "issue3382: compact completion did not unlock ok={unlocked_ok} can_send={can_send_after_ok}"
+        ));
+    }
+
+    pane.update(cx, |p, cx| {
+        p.trigger_manual_compact(cx);
+    });
+    let second_seq = compact_calls
+        .lock()
+        .expect("compact calls")
+        .last()
+        .map(|(_, seq)| *seq)
+        .unwrap_or(0);
+    pane.update(cx, |p, cx| {
+        p.finish_manual_compact(
+            &session_id,
+            second_seq,
+            Some("compact failed".to_string()),
+            true,
+            cx,
+        );
+    });
+    let (unlocked_err, err_msg) =
+        pane.read_with(cx, |p, _| (!p.compact_pending, p.error_message.clone()));
+    if !unlocked_err || err_msg.as_deref() != Some("compact failed") {
+        failures.push(format!(
+            "issue3382: compact error did not unlock/surface unlocked={unlocked_err} err={err_msg:?}"
+        ));
+    }
+
+    pane.update(cx, |p, cx| {
+        p.trigger_manual_compact(cx);
+        p.begin_session_load("other-session-after-compact");
+    });
+    let unlocked_on_switch = pane.read_with(cx, |p, _| !p.compact_pending);
+    if !unlocked_on_switch {
+        failures.push("issue3382: session switch did not clear compact_pending".to_string());
+    }
+
+    pane.update(cx, |p, _| {
+        p.begin_new_task_draft(None);
+    });
+    let cleared_autonomy = pane.read_with(cx, |p, _| {
+        p.session_autonomy.is_none()
+            && p.session_requested_autonomy.is_none()
+            && p.session_effective_autonomy.is_none()
+    });
+    if !cleared_autonomy {
+        failures.push("issue3382: new task draft did not clear autonomy fields".to_string());
+    }
+
+    let _ = rt.block_on(client.patch_settings_document(&serde_json::json!({
+        "autonomy": { "ownerCap": original_cap }
+    })));
+    println!(
+        "ISSUE_3382_JOURNEY|session={session_id}|snapshot_eff={:?}|detail_eff={:?}|compact_lock=ok|idempotent_compact=ok",
+        snap_session.effective_autonomy, detail_session.effective_autonomy
+    );
+}
+
 fn verify_thread_followup_suggestions_real_server(
     server: RecoveryServerTarget<'_>,
     data_dir: &Path,
@@ -3088,6 +3372,18 @@ pub fn run() {
                     repo_root: &root_for_recovery,
                 },
                 &data_dir_for_followups,
+                any_win,
+                &thread_pane,
+                &thread_probe,
+                cx,
+                &mut failures,
+            );
+            verify_issue_3382_compact_and_effective_autonomy_real_server(
+                RecoveryServerTarget {
+                    base_url: &base_url_for_recovery,
+                    token: &token_for_recovery,
+                    repo_root: &root_for_recovery,
+                },
                 any_win,
                 &thread_pane,
                 &thread_probe,

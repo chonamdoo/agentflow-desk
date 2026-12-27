@@ -111,10 +111,10 @@ use crate::working_card::{
     default_stopped_note_with_reason, format_done_summary, render_working_card,
 };
 use slash_commands::{
-    COMPACT_RUNNING_REASON_KO, SIDE_CHAT_NEEDS_REPLY_REASON_KO, SIDE_CHAT_NESTED_REASON_KO,
-    SideChatVerb, SlashSuggestion, apply_slash_command, build_slash_suggestions,
-    extract_slash_command_query, is_compact_draft, parse_side_chat_draft,
-    render_slash_command_popup,
+    SIDE_CHAT_NEEDS_REPLY_REASON_KO, SIDE_CHAT_NESTED_REASON_KO, SideChatVerb, SlashSuggestion,
+    apply_slash_command, build_slash_suggestions, compact_pending_chip_label,
+    compact_pending_reason, compact_running_reason, extract_slash_command_query, is_compact_draft,
+    parse_side_chat_draft, render_slash_command_popup,
 };
 
 pub use crate::theme::thread_layout::READING_MAX_WIDTH_PX as THREAD_READING_MAX_WIDTH_PX;
@@ -2095,7 +2095,7 @@ pub type QueueMessageHandler = Arc<dyn Fn(String, String) + Send + Sync>;
 pub type QueueEditHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
 
 /// Callback invoked when the user triggers `/compact` from the thread composer.
-pub type CompactSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
+pub type CompactSessionHandler = Arc<dyn Fn(String, u64) + Send + Sync>;
 
 pub type UpdateSessionCompactionHandler = Arc<dyn Fn(String, UpdateSessionRequest) + Send + Sync>;
 
@@ -2507,6 +2507,8 @@ pub struct ThreadPane {
     pub session_id: Option<String>,
     pub session_provider: Option<String>,
     pub session_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    pub session_requested_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    pub session_effective_autonomy: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     pub displayed_session_id: Option<String>,
     pub session_title: String,
     pub session_status: String,
@@ -2645,6 +2647,9 @@ pub struct ThreadPane {
     session_usage_stale: bool,
     pub context_panel_expanded: bool,
     context_toggle_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pub compact_pending: bool,
+    compact_pending_session_id: Option<String>,
+    compact_pending_seq: u64,
     pub compaction_policy_pending: bool,
     pub compaction_threshold_draft_percent: Option<u8>,
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
@@ -2768,6 +2773,8 @@ impl ThreadPane {
             session_id: None,
             session_provider: None,
             session_autonomy: None,
+            session_requested_autonomy: None,
+            session_effective_autonomy: None,
             displayed_session_id: None,
             session_title: "홈".to_string(),
             session_status: "idle".to_string(),
@@ -2914,6 +2921,9 @@ impl ThreadPane {
             session_usage_stale: false,
             context_panel_expanded: false,
             context_toggle_bounds: Arc::new(Mutex::new(None)),
+            compact_pending: false,
+            compact_pending_session_id: None,
+            compact_pending_seq: 0,
             compaction_policy_pending: false,
             compaction_threshold_draft_percent: None,
             compact_suggestion_dismissed_sessions: std::collections::VecDeque::new(),
@@ -4525,7 +4535,7 @@ impl ThreadPane {
     }
 
     pub fn apply_session_compaction_custom_percent(&mut self, pct: u8, cx: &mut Context<Self>) {
-        if self.compaction_policy_pending || self.is_session_archived() {
+        if self.compaction_policy_pending || self.compact_pending || self.is_session_archived() {
             return;
         }
         if !(1..=100).contains(&pct) {
@@ -4555,7 +4565,7 @@ impl ThreadPane {
     }
 
     pub fn delegate_session_compaction_to_provider(&mut self, cx: &mut Context<Self>) {
-        if self.compaction_policy_pending || self.is_session_archived() {
+        if self.compaction_policy_pending || self.compact_pending || self.is_session_archived() {
             return;
         }
         let Some(session_id) = self.session_id.clone() else {
@@ -4577,7 +4587,7 @@ impl ThreadPane {
     }
 
     pub fn release_session_compaction_override(&mut self, cx: &mut Context<Self>) {
-        if self.compaction_policy_pending || self.is_session_archived() {
+        if self.compaction_policy_pending || self.compact_pending || self.is_session_archived() {
             return;
         }
         let Some(session_id) = self.session_id.clone() else {
@@ -4598,23 +4608,67 @@ impl ThreadPane {
         );
     }
 
+    pub fn compact_pending_reason(&self) -> Option<&'static str> {
+        self.compact_pending
+            .then_some(compact_pending_reason(self.display_lang))
+    }
+
     pub fn trigger_manual_compact(&mut self, cx: &mut Context<Self>) {
+        let _ = self.start_manual_compact(cx);
+    }
+
+    fn start_manual_compact(&mut self, cx: &mut Context<Self>) -> bool {
         if self.is_session_archived() {
-            return;
+            return false;
         }
-        if self.sending() || can_interrupt_session(&self.session_status) {
-            self.error_message = Some(COMPACT_RUNNING_REASON_KO.to_string());
+        if self.compact_pending {
+            self.error_message = Some(compact_pending_reason(self.display_lang).to_string());
             cx.notify();
-            return;
+            return false;
+        }
+        if self.is_turn_active() {
+            self.error_message = Some(compact_running_reason(self.display_lang).to_string());
+            cx.notify();
+            return false;
         }
         let Some(session_id) = self.session_id.clone() else {
-            return;
+            return false;
         };
-        if let Some(handler) = self.on_compact_session.clone() {
-            self.error_message = None;
-            cx.notify();
-            handler(session_id);
+        let Some(handler) = self.on_compact_session.clone() else {
+            return false;
+        };
+        self.compact_pending_seq = self.compact_pending_seq.wrapping_add(1);
+        let request_seq = self.compact_pending_seq;
+        self.compact_pending = true;
+        self.compact_pending_session_id = Some(session_id.clone());
+        self.error_message = None;
+        cx.notify();
+        handler(session_id, request_seq);
+        true
+    }
+
+    pub fn finish_manual_compact(
+        &mut self,
+        session_id: &str,
+        request_seq: u64,
+        error: Option<String>,
+        show_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.compact_pending_session_id.as_deref() == Some(session_id)
+            && self.compact_pending_seq == request_seq
+        {
+            self.compact_pending = false;
+            self.compact_pending_session_id = None;
         }
+        if show_error
+            && self.session_id.as_deref() == Some(session_id)
+            && self.compact_pending_seq == request_seq
+            && let Some(err) = error
+        {
+            self.error_message = Some(err);
+        }
+        cx.notify();
     }
 
     fn context_popup(
@@ -4629,7 +4683,8 @@ impl ThreadPane {
         let usage = self.session_context_usage.as_ref()?;
         let display = build_session_context_display(usage).with_freshness(self.session_usage_stale);
         let is_archived = self.is_session_archived();
-        let is_pending = self.compaction_policy_pending;
+        let is_compact_pending = self.compact_pending;
+        let is_pending = self.compaction_policy_pending || is_compact_pending;
         let draft_pct = self
             .compaction_threshold_draft_percent
             .or(usage.compaction.threshold_percent)
@@ -4722,7 +4777,12 @@ impl ThreadPane {
                             }))
                         }),
                 );
-            if is_pending {
+            if is_compact_pending {
+                actions_row = actions_row.child(render_mono_tag_chip(
+                    compact_pending_chip_label(self.display_lang),
+                    palette,
+                ));
+            } else if is_pending {
                 actions_row = actions_row.child(render_mono_tag_chip("저장 중…", palette));
             }
             card = card.child(preset_row).child(actions_row);
@@ -5548,8 +5608,13 @@ impl ThreadPane {
         if self.slash_dismissed_start == Some(range.start) {
             return None;
         }
-        let compact_disabled =
-            (self.is_turn_active() || self.sending()).then_some(COMPACT_RUNNING_REASON_KO);
+        let compact_disabled = if self.compact_pending {
+            Some(compact_pending_reason(self.display_lang))
+        } else if self.is_turn_active() || self.sending() {
+            Some(compact_running_reason(self.display_lang))
+        } else {
+            None
+        };
         let items = build_slash_suggestions(
             &self.slash_commands,
             &query,
@@ -6056,6 +6121,19 @@ impl ThreadPane {
         level: Option<crate::ui_components::nara::NaraAutonomyLevel>,
     ) {
         self.session_autonomy = level;
+        self.session_requested_autonomy = level;
+        self.session_effective_autonomy = None;
+    }
+
+    pub fn set_session_autonomy_details(
+        &mut self,
+        displayed: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+        requested: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+        effective: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    ) {
+        self.session_autonomy = displayed;
+        self.session_requested_autonomy = requested;
+        self.session_effective_autonomy = effective;
     }
 
     pub fn relogin_provider_id(&self) -> Option<String> {
@@ -6083,10 +6161,14 @@ impl ThreadPane {
         self.live_todo_support = desk_protocol::LiveStreamSupport::Unknown;
         self.live_subagent_support = desk_protocol::LiveStreamSupport::Unknown;
         self.session_autonomy = None;
+        self.session_requested_autonomy = None;
+        self.session_effective_autonomy = None;
         self.session_context_usage = None;
         self.session_completion_check_usage = None;
         self.close_composer_tools();
         self.context_panel_expanded = false;
+        self.compact_pending = false;
+        self.compact_pending_session_id = None;
         self.compaction_policy_pending = false;
         self.compaction_threshold_draft_percent = None;
         self.archive_project_id = None;
@@ -6655,6 +6737,8 @@ impl ThreadPane {
             self.live_todo_support = desk_protocol::LiveStreamSupport::Unknown;
             self.live_subagent_support = desk_protocol::LiveStreamSupport::Unknown;
             self.session_autonomy = None;
+            self.session_requested_autonomy = None;
+            self.session_effective_autonomy = None;
             self.displayed_session_id = None;
             self.session_archived = false;
             self.own_archive = false;
@@ -6675,6 +6759,8 @@ impl ThreadPane {
             self.session_context_usage = None;
             self.session_completion_check_usage = None;
             self.context_panel_expanded = false;
+            self.compact_pending = false;
+            self.compact_pending_session_id = None;
             self.compaction_policy_pending = false;
             self.compaction_threshold_draft_percent = None;
             if let Ok(mut cache) = self.streaming_md_cache.lock() {
@@ -6706,7 +6792,8 @@ impl ThreadPane {
     }
 
     pub fn can_send(&self) -> bool {
-        self.send_connection().is_some()
+        !self.compact_pending
+            && self.send_connection().is_some()
             && (self.controls_ready() || self.new_task_draft)
             && self.model_picker.selection_available()
     }
@@ -6715,7 +6802,10 @@ impl ThreadPane {
         !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty()
     }
 
-    fn queue_blocked_reason(&self) -> Option<&'static str> {
+    pub(crate) fn queue_blocked_reason(&self) -> Option<&'static str> {
+        if self.compact_pending {
+            return Some(compact_pending_reason(self.display_lang));
+        }
         resolve_queue_blocked_reason(
             self.is_session_archived(),
             self.archive_notice(),
@@ -7543,6 +7633,12 @@ impl ThreadPane {
             }
             Some(ComposerSpecialRoute::SideChat(parsed)) => {
                 if let Some(handler) = self.on_side_chat.clone() {
+                    if self.compact_pending {
+                        self.error_message =
+                            Some(compact_pending_reason(self.display_lang).to_string());
+                        cx.notify();
+                        return;
+                    }
                     if let Some(reason) = self.side_chat_disabled_reason() {
                         self.error_message = Some(reason.to_string());
                         cx.notify();
@@ -7588,20 +7684,13 @@ impl ThreadPane {
                 }
             }
             Some(ComposerSpecialRoute::Compact) => {
-                if let (Some(sid), Some(handler)) =
-                    (self.session_id.clone(), self.on_compact_session.clone())
-                {
-                    if self.is_turn_active() || self.sending() {
-                        self.error_message = Some(COMPACT_RUNNING_REASON_KO.to_string());
+                if self.session_id.is_some() && self.on_compact_session.is_some() {
+                    if self.start_manual_compact(cx) {
+                        self.composer.clear();
+                        self.composer_scroll_y = px(0.0);
+                        self.reset_slash_nav();
                         cx.notify();
-                        return;
                     }
-                    self.composer.clear();
-                    self.composer_scroll_y = px(0.0);
-                    self.reset_slash_nav();
-                    self.error_message = None;
-                    handler(sid);
-                    cx.notify();
                     return;
                 }
             }
@@ -10887,7 +10976,9 @@ impl Render for ThreadPane {
         let unavailable = !self.model_picker.selection_available();
         let unsupported = self.model_picker.show_read_only_unsupported_badge();
         let autonomy_level = self.session_autonomy;
-        if unavailable || unsupported || autonomy_level.is_some() {
+        let compact_pending_note = self.compact_pending_reason();
+        if unavailable || unsupported || autonomy_level.is_some() || compact_pending_note.is_some()
+        {
             let notices = layout
                 .extras(true)
                 .px(px(crate::theme::composer_layout::INSET))
@@ -10895,6 +10986,12 @@ impl Render for ThreadPane {
                 .text_color(rgb(palette.fg2))
                 .when_some(autonomy_level, |d, level| {
                     let lang = self.display_lang;
+                    let (badge_label, capped_note) = format_thread_autonomy_notice(
+                        level,
+                        self.session_requested_autonomy,
+                        self.session_effective_autonomy,
+                        lang,
+                    );
                     d.child(
                         div()
                             .id("thread-autonomy-badge")
@@ -10908,8 +11005,19 @@ impl Render for ThreadPane {
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_XS2))
                             .text_color(rgb(palette.fg2))
-                            .child(level.label(lang)),
+                            .child(badge_label),
                     )
+                    .when_some(capped_note, |d, note| {
+                        d.child(
+                            div()
+                                .id("thread-autonomy-capped-notice")
+                                .flex_shrink_0()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(note),
+                        )
+                    })
                 })
                 .when(unavailable, |d| {
                     d.child(crate::model_picker::RESELECT_MODEL_KO)
@@ -10927,6 +11035,23 @@ impl Render for ThreadPane {
                                     tone: StatusTone::Needs,
                                 },
                             )),
+                    )
+                })
+                .when_some(compact_pending_note, |d, note| {
+                    d.child(
+                        div()
+                            .id("thread-compact-pending-notice")
+                            .flex_shrink_0()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.s2))
+                            .border(px(crate::theme::border::HAIRLINE))
+                            .border_color(rgba(palette.line))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg2))
+                            .child(note),
                     )
                 });
             composer_card = composer_card.child(notices);
@@ -13514,6 +13639,27 @@ fn is_composer_send_enabled(
     sending: bool,
 ) -> bool {
     lookup || (can_send && has_draft && !sending && (!turn_active || running))
+}
+
+pub fn format_thread_autonomy_notice(
+    displayed: crate::ui_components::nara::NaraAutonomyLevel,
+    requested: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    effective: Option<crate::ui_components::nara::NaraAutonomyLevel>,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> (&'static str, Option<String>) {
+    let label = effective.unwrap_or(displayed).label(lang);
+    let capped_note = match (requested, effective) {
+        (Some(req), Some(eff)) if req != eff => Some(match lang {
+            crate::ui_components::nara::NaraDisplayLang::Ko => {
+                format!("요청: {} · 제한 적용", req.label(lang))
+            }
+            crate::ui_components::nara::NaraDisplayLang::En => {
+                format!("Requested: {} · Capped", req.label(lang))
+            }
+        }),
+        _ => None,
+    };
+    (label, capped_note)
 }
 
 fn composer_turn_hint(
@@ -20934,6 +21080,71 @@ mod tests {
         assert_eq!(
             live_stream_unsupported_label_ko(Unsupported, Unsupported),
             Some("실시간 할 일·하위 작업 미지원")
+        );
+    }
+
+    #[test]
+    fn thread_autonomy_notice_and_compact_reasons_localize_ko_and_en() {
+        use crate::ui_components::nara::{NaraAutonomyLevel, NaraDisplayLang};
+
+        assert_eq!(
+            format_thread_autonomy_notice(
+                NaraAutonomyLevel::Full,
+                Some(NaraAutonomyLevel::Full),
+                Some(NaraAutonomyLevel::Full),
+                NaraDisplayLang::Ko,
+            ),
+            ("전체 허용", None)
+        );
+        assert_eq!(
+            format_thread_autonomy_notice(
+                NaraAutonomyLevel::Supervised,
+                Some(NaraAutonomyLevel::Full),
+                Some(NaraAutonomyLevel::Supervised),
+                NaraDisplayLang::Ko,
+            ),
+            (
+                "승인 후 실행",
+                Some("요청: 전체 허용 · 제한 적용".to_string())
+            )
+        );
+        assert_eq!(
+            format_thread_autonomy_notice(
+                NaraAutonomyLevel::Supervised,
+                Some(NaraAutonomyLevel::Full),
+                Some(NaraAutonomyLevel::Supervised),
+                NaraDisplayLang::En,
+            ),
+            (
+                "Ask first",
+                Some("Requested: Full access · Capped".to_string())
+            )
+        );
+        assert_eq!(
+            format_thread_autonomy_notice(
+                NaraAutonomyLevel::ReadOnly,
+                Some(NaraAutonomyLevel::Full),
+                None,
+                NaraDisplayLang::En,
+            ),
+            ("Read only", None)
+        );
+
+        assert_eq!(
+            slash_commands::compact_running_reason(NaraDisplayLang::Ko),
+            slash_commands::COMPACT_RUNNING_REASON_KO
+        );
+        assert_eq!(
+            slash_commands::compact_running_reason(NaraDisplayLang::En),
+            slash_commands::COMPACT_RUNNING_REASON_EN
+        );
+        assert_eq!(
+            slash_commands::compact_pending_reason(NaraDisplayLang::Ko),
+            slash_commands::COMPACT_PENDING_REASON_KO
+        );
+        assert_eq!(
+            slash_commands::compact_pending_reason(NaraDisplayLang::En),
+            slash_commands::COMPACT_PENDING_REASON_EN
         );
     }
 }
