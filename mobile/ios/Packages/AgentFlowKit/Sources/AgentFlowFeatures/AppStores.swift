@@ -1963,15 +1963,19 @@ public final class AppStores {
         case .personalAction:
             realtimeSignals.snapshot.personalActionRevision &+= 1
         case .toolApproval:
+            invalidateRealtimeStateCacheOnly()
             inbox.send(.load)
             board.send(.load)
         case .sessionLifecycle, .projectUpdated:
+            invalidateRealtimeStateCacheOnly()
             projects.send(.load)
         case .settingsUpdated:
+            invalidateRealtimeStateCacheOnly()
             realtimeSignals.snapshot.settingsRevision &+= 1
             projects.send(.load)
             accountFailover.send(.load)
         case .providersUpdated:
+            invalidateRealtimeStateCacheOnly()
             realtimeSignals.snapshot.providersRevision &+= 1
             projects.send(.load)
         case .estopUpdated:

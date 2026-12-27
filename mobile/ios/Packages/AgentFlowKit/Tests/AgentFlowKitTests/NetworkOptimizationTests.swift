@@ -29,12 +29,20 @@ private final class NetOptMockSocket: DeskWebSocketConnection, @unchecked Sendab
     private var waiters: [CheckedContinuation<URLSessionWebSocketTask.Message, Error>] = []
     private var closed = false
     private let respondToPing: Bool
+    private let mockCloseCodeRawValue: Int
     private(set) var cancelCodes: [URLSessionWebSocketTask.CloseCode] = []
     private(set) var pingCount = 0
 
-    init(initialMessages: [String] = [], respondToPing: Bool = true) {
+    var closeCodeRawValue: Int { mockCloseCodeRawValue }
+
+    init(
+        initialMessages: [String] = [],
+        respondToPing: Bool = true,
+        closeCodeRawValue: Int = URLSessionWebSocketTask.CloseCode.invalid.rawValue
+    ) {
         self.queue = initialMessages.map { .string($0) }
         self.respondToPing = respondToPing
+        self.mockCloseCodeRawValue = closeCodeRawValue
     }
 
     func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
@@ -203,19 +211,20 @@ private final class NetOptURLProtocol: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        let capturedRequest = request
         let (index, currentHandler) = Self.state.lock.withLock { () -> (Int, (@Sendable (URLRequest, Int) -> Reply)?) in
             Self.state.requestCount += 1
-            Self.state.seenIfNoneMatch.append(request.value(forHTTPHeaderField: "If-None-Match"))
+            Self.state.seenIfNoneMatch.append(capturedRequest.value(forHTTPHeaderField: "If-None-Match"))
             return (Self.state.requestCount, Self.state.handler)
         }
-        guard let url = request.url, let currentHandler else {
+        guard let url = capturedRequest.url, let currentHandler else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }
-        let reply = currentHandler(request, index)
-        Task {
+        DispatchQueue.global().async {
+            let reply = currentHandler(capturedRequest, index)
             if reply.delayNanoseconds > 0 {
-                try? await Task.sleep(nanoseconds: reply.delayNanoseconds)
+                Thread.sleep(forTimeInterval: Double(reply.delayNanoseconds) / 1_000_000_000.0)
             }
             guard let response = HTTPURLResponse(
                 url: url,
@@ -672,6 +681,10 @@ final class NetworkOptimizationTests: XCTestCase {
         }
         let startedStale = await waitUntil { NetOptURLProtocol.snapshotState().count == 1 }
         XCTAssertTrue(startedStale)
+        let staleCancelTask = Task {
+            try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok") as TestSnapshot
+        }
+        try? await Task.sleep(for: .milliseconds(20))
 
         let _: TestSnapshot = try await api.post(
             baseURL: baseURL,
@@ -681,6 +694,12 @@ final class NetworkOptimizationTests: XCTestCase {
         )
         let fresh: TestSnapshot = try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok")
         XCTAssertEqual(fresh, TestSnapshot(rev: 2, label: "fresh"))
+        staleCancelTask.cancel()
+        do {
+            _ = try await staleCancelTask.value
+            XCTFail("Expected CancellationError for cancelled stale waiter")
+        } catch is CancellationError {
+        }
         gate.signal()
         let stale = try await staleTask.value
         XCTAssertEqual(stale, TestSnapshot(rev: 1, label: "stale"))
@@ -721,16 +740,22 @@ final class NetworkOptimizationTests: XCTestCase {
         let first: TestSnapshot = try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok")
         XCTAssertEqual(first, TestSnapshot(rev: 1, label: "v1"))
 
-        let secondTask = Task {
+        let secondTaskA = Task {
+            try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok") as TestSnapshot
+        }
+        let secondTaskB = Task {
             try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok") as TestSnapshot
         }
         let sentConditional = await waitUntil { NetOptURLProtocol.snapshotState().count == 2 }
         XCTAssertTrue(sentConditional)
+        try? await Task.sleep(for: .milliseconds(20))
         api.clearSnapshotCache(for: baseURL)
         gate.signal()
 
-        let recovered = try await secondTask.value
-        XCTAssertEqual(recovered, TestSnapshot(rev: 2, label: "v2"))
+        let recoveredA = try await secondTaskA.value
+        let recoveredB = try await secondTaskB.value
+        XCTAssertEqual(recoveredA, TestSnapshot(rev: 2, label: "v2"))
+        XCTAssertEqual(recoveredB, TestSnapshot(rev: 2, label: "v2"))
         let state = NetOptURLProtocol.snapshotState()
         XCTAssertEqual(state.count, 3)
         XCTAssertEqual(state.ifNoneMatchHeaders, [nil, "\"v1\"", nil])
@@ -972,5 +997,49 @@ final class NetworkOptimizationTests: XCTestCase {
         )
         XCTAssertEqual(probe.sleeps.count, 2)
         XCTAssertEqual(probe.refreshes, 1)
+    }
+
+    func testR3ProbeOrReconnectWakesStalledHandshakeAndUnauthorizedEmitsDisconnectedBeforeFinished() async throws {
+        let (profileStore, _) = try await makeProfileStore(host: "https://probe-stalled.tail.ts.net")
+        let socketBox = NetOptSocketBox()
+        let probeClient = LiveDeskRoomRealtimeClient(
+            profileStore: profileStore,
+            webSocketFactory: { _ in
+                let socket = NetOptMockSocket(initialMessages: [])
+                socketBox.append(socket)
+                return socket
+            },
+            retrySleep: { _ in
+                try? await Task.sleep(for: .seconds(10))
+            },
+            handshakeTimeoutSeconds: 10.0
+        )
+        let probeTask = Task {
+            for await _ in probeClient.streamWorkspaceEvents() {
+                if Task.isCancelled { break }
+            }
+        }
+        let openedFirst = await waitUntil { probeClient.hub.openedSocketCount == 1 }
+        XCTAssertTrue(openedFirst)
+        probeClient.probeOrReconnect()
+        let reopened = await waitUntil(timeoutSeconds: 2.0) { probeClient.hub.openedSocketCount >= 2 }
+        probeTask.cancel()
+        XCTAssertTrue(reopened)
+        XCTAssertEqual(socketBox.first?.cancelCodes.contains(.goingAway), true)
+
+        let unauthClient = LiveDeskRoomRealtimeClient(
+            profileStore: profileStore,
+            webSocketFactory: { _ in
+                let socket = NetOptMockSocket(closeCodeRawValue: LiveDeskRoomRealtimeClient.unauthorizedCloseCode)
+                socket.fail(URLError(.networkConnectionLost))
+                return socket
+            },
+            retrySleep: { _ in }
+        )
+        var events: [DeskSessionEvent] = []
+        for await event in unauthClient.streamSessionEvents(sessionId: "sess-unauth") {
+            events.append(event)
+        }
+        XCTAssertEqual(events, [.disconnected(sessionId: "sess-unauth")])
     }
 }

@@ -94,6 +94,7 @@ struct HostLinkTracking: ViewModifier {
             .onChange(of: stores.networkReachability.isOnline, initial: true) { wasOnline, isOnline in
                 stores.hostLink.networkChanged(isOnline: isOnline)
                 if isOnline, !wasOnline, stores.shouldPoll {
+                    stores.probeRealtimeConnection()
                     stores.projects.send(.load)
                 }
             }

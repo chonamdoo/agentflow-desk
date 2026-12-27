@@ -179,6 +179,7 @@ private final class SnapshotRequestCoordinator: @unchecked Sendable {
 
     private struct InFlightEntry {
         let id: UUID
+        let key: Key
         let epoch: UInt64
         let task: Task<Void, Never>
         var waiters: [UUID: CheckedContinuation<RawResult, Error>]
@@ -187,7 +188,8 @@ private final class SnapshotRequestCoordinator: @unchecked Sendable {
     private let lock = NSLock()
     private let decodeLock = NSLock()
     private var entries: [Key: CacheEntry] = [:]
-    private var inFlight: [Key: InFlightEntry] = [:]
+    private var inFlightById: [UUID: InFlightEntry] = [:]
+    private var activeCoalesceId: [Key: UUID] = [:]
     private var epochByOrigin: [String: UInt64] = [:]
     private var nextVersion: UInt64 = 1
     private var networkRequests = 0
@@ -210,21 +212,39 @@ private final class SnapshotRequestCoordinator: @unchecked Sendable {
         try Task.checkCancellation()
         let waiterId = UUID()
         let slot = WaiterSlot()
-        let result = try await withTaskCancellationHandler {
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let shouldCancelImmediately = lock.withLock { () -> Bool in
-                    let alreadyCancelled = slot.lock.withLock { slot.cancelled }
-                    if alreadyCancelled || Task.isCancelled {
-                        return true
-                    }
                     evictMismatchedAuthLocked(for: key)
                     let currentEpoch = epochByOrigin[key.origin, default: 0]
-                    if var existing = inFlight[key], existing.epoch == currentEpoch {
+                    if let existingId = activeCoalesceId[key],
+                       var existing = inFlightById[existingId],
+                       existing.epoch == currentEpoch {
+                        let attached = slot.lock.withLock { () -> Bool in
+                            if slot.cancelled || Task.isCancelled {
+                                return false
+                            }
+                            slot.entryId = existingId
+                            return true
+                        }
+                        guard attached else {
+                            return true
+                        }
                         coalescedHits += 1
                         existing.waiters[waiterId] = continuation
-                        inFlight[key] = existing
-                        slot.lock.withLock { slot.entryId = existing.id }
+                        inFlightById[existingId] = existing
                         return false
+                    }
+                    let token = UUID()
+                    let attached = slot.lock.withLock { () -> Bool in
+                        if slot.cancelled || Task.isCancelled {
+                            return false
+                        }
+                        slot.entryId = token
+                        return true
+                    }
+                    guard attached else {
+                        return true
                     }
                     let cachedEtag = entries[key]?.etag
                     var conditionalRequest = request
@@ -232,22 +252,36 @@ private final class SnapshotRequestCoordinator: @unchecked Sendable {
                         conditionalRequest.setValue(cachedEtag, forHTTPHeaderField: "If-None-Match")
                     }
                     networkRequests += 1
-                    let token = UUID()
-                    slot.lock.withLock { slot.entryId = token }
                     let task = Task<Void, Never> { [weak self] in
+                        guard let self else { return }
                         do {
                             let raw = try await perform(conditionalRequest)
-                            self?.finishInFlightSuccess(key: key, entryId: token, requestEpoch: currentEpoch, result: raw)
+                            let stored = self.storeResult(key: key, requestEpoch: currentEpoch, result: raw)
+                            if stored.missingCacheFor304 {
+                                var retryRequest = request
+                                retryRequest.setValue(nil, forHTTPHeaderField: "If-None-Match")
+                                let retryEpoch = self.lock.withLock { () -> UInt64 in
+                                    self.networkRequests += 1
+                                    return self.epochByOrigin[key.origin, default: 0]
+                                }
+                                let retriedRaw = try await perform(retryRequest)
+                                let retriedStored = self.storeResult(key: key, requestEpoch: retryEpoch, result: retriedRaw)
+                                self.finishInFlightSuccess(key: key, entryId: token, rawResult: retriedStored)
+                            } else {
+                                self.finishInFlightSuccess(key: key, entryId: token, rawResult: stored)
+                            }
                         } catch {
-                            self?.finishInFlightFailure(key: key, entryId: token, error: error)
+                            self.finishInFlightFailure(key: key, entryId: token, error: error)
                         }
                     }
-                    inFlight[key] = InFlightEntry(
+                    inFlightById[token] = InFlightEntry(
                         id: token,
+                        key: key,
                         epoch: currentEpoch,
                         task: task,
                         waiters: [waiterId: continuation]
                     )
+                    activeCoalesceId[key] = token
                     return false
                 }
                 if shouldCancelImmediately {
@@ -260,34 +294,23 @@ private final class SnapshotRequestCoordinator: @unchecked Sendable {
                 return slot.entryId
             }
             if let entryId {
-                self.cancelWaiter(key: key, entryId: entryId, waiterId: waiterId)
+                self.cancelWaiter(entryId: entryId, waiterId: waiterId)
             }
         }
-        if result.missingCacheFor304 {
-            var retryRequest = request
-            retryRequest.setValue(nil, forHTTPHeaderField: "If-None-Match")
-            let retryEpoch = lock.withLock { () -> UInt64 in
-                networkRequests += 1
-                return epochByOrigin[key.origin, default: 0]
-            }
-            let raw = try await perform(retryRequest)
-            return storeResult(key: key, requestEpoch: retryEpoch, result: raw)
-        }
-        return result
     }
 
     private func finishInFlightSuccess(
         key: Key,
         entryId: UUID,
-        requestEpoch: UInt64,
-        result: (data: Data, response: HTTPURLResponse)
+        rawResult: RawResult
     ) {
-        let rawResult = storeResult(key: key, requestEpoch: requestEpoch, result: result)
         let continuations: [CheckedContinuation<RawResult, Error>] = lock.withLock {
-            guard let existing = inFlight[key], existing.id == entryId else {
+            if activeCoalesceId[key] == entryId {
+                activeCoalesceId.removeValue(forKey: key)
+            }
+            guard let existing = inFlightById.removeValue(forKey: entryId) else {
                 return []
             }
-            inFlight.removeValue(forKey: key)
             return Array(existing.waiters.values)
         }
         for continuation in continuations {
@@ -301,10 +324,12 @@ private final class SnapshotRequestCoordinator: @unchecked Sendable {
         error: Error
     ) {
         let continuations: [CheckedContinuation<RawResult, Error>] = lock.withLock {
-            guard let existing = inFlight[key], existing.id == entryId else {
+            if activeCoalesceId[key] == entryId {
+                activeCoalesceId.removeValue(forKey: key)
+            }
+            guard let existing = inFlightById.removeValue(forKey: entryId) else {
                 return []
             }
-            inFlight.removeValue(forKey: key)
             return Array(existing.waiters.values)
         }
         for continuation in continuations {
@@ -312,17 +337,20 @@ private final class SnapshotRequestCoordinator: @unchecked Sendable {
         }
     }
 
-    private func cancelWaiter(key: Key, entryId: UUID, waiterId: UUID) {
+    private func cancelWaiter(entryId: UUID, waiterId: UUID) {
         let (waiterContinuation, taskToCancel): (CheckedContinuation<RawResult, Error>?, Task<Void, Never>?) = lock.withLock {
-            guard var existing = inFlight[key], existing.id == entryId else {
+            guard var existing = inFlightById[entryId] else {
                 return (nil, nil)
             }
             let cont = existing.waiters.removeValue(forKey: waiterId)
             if existing.waiters.isEmpty {
-                inFlight.removeValue(forKey: key)
+                inFlightById.removeValue(forKey: entryId)
+                if activeCoalesceId[existing.key] == entryId {
+                    activeCoalesceId.removeValue(forKey: existing.key)
+                }
                 return (cont, existing.task)
             }
-            inFlight[key] = existing
+            inFlightById[entryId] = existing
             return (cont, nil)
         }
         waiterContinuation?.resume(throwing: CancellationError())
@@ -365,14 +393,17 @@ private final class SnapshotRequestCoordinator: @unchecked Sendable {
             if let origin {
                 epochByOrigin[origin, default: 0] &+= 1
                 entries = entries.filter { $0.key.origin != origin }
+                activeCoalesceId = activeCoalesceId.filter { $0.key.origin != origin }
             } else {
                 let allOrigins = Set(entries.keys.map(\.origin))
-                    .union(inFlight.keys.map(\.origin))
+                    .union(activeCoalesceId.keys.map(\.origin))
+                    .union(inFlightById.values.map(\.key.origin))
                     .union(epochByOrigin.keys)
                 for item in allOrigins {
                     epochByOrigin[item, default: 0] &+= 1
                 }
                 entries.removeAll()
+                activeCoalesceId.removeAll()
             }
         }
     }
@@ -381,6 +412,7 @@ private final class SnapshotRequestCoordinator: @unchecked Sendable {
         lock.withLock {
             epochByOrigin[origin, default: 0] &+= 1
             entries = entries.filter { $0.key.origin != origin }
+            activeCoalesceId = activeCoalesceId.filter { $0.key.origin != origin }
         }
     }
 
