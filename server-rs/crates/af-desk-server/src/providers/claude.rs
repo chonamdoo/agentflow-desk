@@ -1452,8 +1452,15 @@ impl ProviderAdapter for ClaudeAdapter {
         account_id: &str,
         env: &std::collections::BTreeMap<String, String>,
     ) -> bool {
-        !env.contains_key("ANTHROPIC_API_KEY")
+        self.allows_subscription_turn_auth(env)
             && super::claude_auth::should_run_live_claude_preflight(data_dir, account_id)
+    }
+
+    fn allows_subscription_turn_auth(
+        &self,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        !env.contains_key("ANTHROPIC_API_KEY")
     }
 
     fn default_host_account_value(&self) -> Option<Value> {
@@ -1465,11 +1472,36 @@ impl ProviderAdapter for ClaudeAdapter {
         account: &Value,
         data_dir: &Path,
         probe_env: &SetupProbeEnv,
-    ) -> Result<Option<u64>, (&'static str, String)> {
+    ) -> Result<Option<u64>, super::SubscriptionTurnPreflightError> {
         super::claude_auth::preflight_claude_subscription_turn(account, data_dir, probe_env)
             .await
             .map(|preflight| Some(preflight.auth_generation))
-            .map_err(|pre_err| (pre_err.code, pre_err.message))
+            .map_err(|pre_err| super::SubscriptionTurnPreflightError {
+                clears_existing_login: pre_err.code == "account_login_required"
+                    || pre_err.failure_class.clears_existing_login(),
+                code: pre_err.code,
+                message: pre_err.message,
+            })
+    }
+
+    fn reconcile_subscription_turn_failure(
+        &self,
+        data_dir: &Path,
+        account_id: &str,
+        started_gen: u64,
+        code: &'static str,
+        message: &str,
+    ) -> bool {
+        let failure_class = super::claude_auth::classify_claude_turn_error(code, message, None);
+        let disposition = super::claude_auth::record_claude_turn_auth_failure(
+            data_dir,
+            account_id,
+            started_gen,
+            failure_class,
+        );
+        failure_class.clears_existing_login()
+            && disposition
+                != super::claude_auth::ClaudeStaleErrorDisposition::IgnoredStaleGeneration
     }
 
     async fn logout_account_for_route(

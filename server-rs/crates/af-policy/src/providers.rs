@@ -137,7 +137,6 @@ pub struct ProviderRegistration {
     pub unsplit_cache_writes_are_5m: bool,
     pub in_default_review_pool: bool,
     pub requires_review_opt_in: bool,
-    pub default_mcp_provider: bool,
 }
 
 impl ProviderRegistration {
@@ -227,7 +226,6 @@ provider_registry! {
         unsplit_cache_writes_are_5m: true,
         in_default_review_pool: true,
         requires_review_opt_in: false,
-        default_mcp_provider: true,
     },
     Codex => ProviderRegistration {
         id: "codex",
@@ -251,7 +249,6 @@ provider_registry! {
         unsplit_cache_writes_are_5m: false,
         in_default_review_pool: true,
         requires_review_opt_in: false,
-        default_mcp_provider: false,
     },
     Agy => ProviderRegistration {
         id: "agy",
@@ -275,7 +272,6 @@ provider_registry! {
         unsplit_cache_writes_are_5m: false,
         in_default_review_pool: false,
         requires_review_opt_in: true,
-        default_mcp_provider: false,
     },
     #[cfg(feature = "synthetic-provider")]
     Synthetic => ProviderRegistration {
@@ -300,7 +296,6 @@ provider_registry! {
         unsplit_cache_writes_are_5m: false,
         in_default_review_pool: false,
         requires_review_opt_in: false,
-        default_mcp_provider: false,
     },
     #[cfg(feature = "synthetic-provider")]
     SyntheticLocal => ProviderRegistration {
@@ -325,7 +320,6 @@ provider_registry! {
         unsplit_cache_writes_are_5m: false,
         in_default_review_pool: false,
         requires_review_opt_in: false,
-        default_mcp_provider: false,
     },
 }
 

@@ -598,15 +598,9 @@ pub async fn handle(
             .and_then(|a| a.get("id").and_then(Value::as_str))
             .map(ToString::to_string);
         let home_dir = resolve_user_home_dir(ctx.data_dir);
-        let env_agy_home = std::env::var("AGY_HOME").ok();
-        if let Some(resolved) = resolved_provider.and_then(|p| {
-            p.resolve_manual_home_env(
-                ctx.data_dir,
-                &home_dir,
-                env_agy_home.as_deref(),
-                matched.as_ref(),
-            )
-        }) {
+        if let Some(resolved) = resolved_provider
+            .and_then(|p| p.resolve_manual_home_env(ctx.data_dir, &home_dir, matched.as_ref()))
+        {
             return Some(json_response_opts(
                 StatusCode::OK,
                 &json!({

@@ -810,13 +810,9 @@ pub(super) async fn resolve_pty_ready_payload(
     if let Some(target_prov) = manual_target_provider {
         let effective_data_dir = data_dir.cloned().unwrap_or_else(std::env::temp_dir);
         let home_dir = resolve_user_home_dir(&effective_data_dir);
-        let env_agy_home = std::env::var("AGY_HOME").ok();
-        if let Some(resolved) = target_prov.resolve_manual_home_env(
-            &effective_data_dir,
-            &home_dir,
-            env_agy_home.as_deref(),
-            matched_account,
-        ) {
+        if let Some(resolved) =
+            target_prov.resolve_manual_home_env(&effective_data_dir, &home_dir, matched_account)
+        {
             ready.insert("env".to_string(), json!(resolved.env));
         }
     }

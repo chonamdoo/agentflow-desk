@@ -181,12 +181,11 @@ macro_rules! supported_providers {
                 self,
                 data_dir: &Path,
                 home_dir: &Path,
-                env_home_override: Option<&str>,
                 account: Option<&Value>,
             ) -> Option<ManualHomeEnv> {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => {
-                        $adapter.resolve_manual_home_env(data_dir, home_dir, env_home_override, account)
+                        $adapter.resolve_manual_home_env(data_dir, home_dir, account)
                     }),+
                 }
             }
@@ -265,6 +264,17 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub fn allows_subscription_turn_auth(
+                self,
+                env: &BTreeMap<String, String>,
+            ) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.allows_subscription_turn_auth(env)
+                    }),+
+                }
+            }
+
             pub fn default_host_account_value(self) -> Option<Value> {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => $adapter.default_host_account_value()),+
@@ -276,10 +286,31 @@ macro_rules! supported_providers {
                 account: &Value,
                 data_dir: &Path,
                 probe_env: &SetupProbeEnv,
-            ) -> Result<Option<u64>, (&'static str, String)> {
+            ) -> Result<Option<u64>, SubscriptionTurnPreflightError> {
                 match self {
                     $($(#[$meta])* SupportedProvider::$variant => {
                         $adapter.preflight_subscription_turn(account, data_dir, probe_env).await
+                    }),+
+                }
+            }
+
+            pub fn reconcile_subscription_turn_failure(
+                self,
+                data_dir: &Path,
+                account_id: &str,
+                started_gen: u64,
+                code: &'static str,
+                message: &str,
+            ) -> bool {
+                match self {
+                    $($(#[$meta])* SupportedProvider::$variant => {
+                        $adapter.reconcile_subscription_turn_failure(
+                            data_dir,
+                            account_id,
+                            started_gen,
+                            code,
+                            message,
+                        )
                     }),+
                 }
             }
@@ -2079,6 +2110,12 @@ pub struct RouteSubscriptionProbeInput<'a> {
     pub refresh_token: bool,
 }
 
+pub struct SubscriptionTurnPreflightError {
+    pub code: &'static str,
+    pub message: String,
+    pub clears_existing_login: bool,
+}
+
 pub struct RouteSubscriptionProbeOutcome {
     pub snapshot: crate::provider_secrets_store::AccountProbeSnapshot,
     pub should_persist: bool,
@@ -2121,7 +2158,6 @@ pub trait ProviderAdapter:
         &self,
         _data_dir: &Path,
         _home_dir: &Path,
-        _env_home_override: Option<&str>,
         _account: Option<&Value>,
     ) -> Option<ManualHomeEnv> {
         None
@@ -2209,6 +2245,10 @@ pub trait ProviderAdapter:
         false
     }
 
+    fn allows_subscription_turn_auth(&self, _env: &BTreeMap<String, String>) -> bool {
+        false
+    }
+
     fn default_host_account_value(&self) -> Option<Value> {
         None
     }
@@ -2218,8 +2258,19 @@ pub trait ProviderAdapter:
         _account: &Value,
         _data_dir: &Path,
         _probe_env: &SetupProbeEnv,
-    ) -> impl Future<Output = Result<Option<u64>, (&'static str, String)>> + Send {
+    ) -> impl Future<Output = Result<Option<u64>, SubscriptionTurnPreflightError>> + Send {
         async { Ok(None) }
+    }
+
+    fn reconcile_subscription_turn_failure(
+        &self,
+        _data_dir: &Path,
+        _account_id: &str,
+        _started_gen: u64,
+        _code: &'static str,
+        _message: &str,
+    ) -> bool {
+        false
     }
 
     fn resolve_model_orchestration(
@@ -5166,18 +5217,34 @@ pub(crate) mod tests {
         );
         assert!(
             SupportedProvider::Claude
-                .resolve_manual_home_env(Path::new("/tmp"), Path::new("/tmp"), None, None)
+                .resolve_manual_home_env(Path::new("/tmp"), Path::new("/tmp"), None)
                 .is_none()
         );
         assert!(
             SupportedProvider::Codex
-                .resolve_manual_home_env(Path::new("/tmp"), Path::new("/tmp"), None, None)
+                .resolve_manual_home_env(Path::new("/tmp"), Path::new("/tmp"), None)
                 .is_none()
         );
         assert!(
             SupportedProvider::Agy
-                .resolve_manual_home_env(Path::new("/tmp"), Path::new("/tmp"), None, None)
+                .resolve_manual_home_env(Path::new("/tmp"), Path::new("/tmp"), None)
                 .is_some()
         );
+        assert!(
+            !SupportedProvider::Codex.reconcile_subscription_turn_failure(
+                Path::new("/tmp"),
+                "acc-1",
+                1,
+                "auth_required",
+                "expired",
+            )
+        );
+        assert!(!SupportedProvider::Agy.reconcile_subscription_turn_failure(
+            Path::new("/tmp"),
+            "acc-1",
+            1,
+            "auth_required",
+            "expired",
+        ));
     }
 }

@@ -327,10 +327,11 @@ impl ProviderAdapter for AgyAdapter {
         &self,
         data_dir: &Path,
         home_dir: &Path,
-        env_home_override: Option<&str>,
         account: Option<&Value>,
     ) -> Option<super::ManualHomeEnv> {
-        let resolved = resolve_agy_account_env(data_dir, home_dir, env_home_override, account);
+        let env_agy_home = std::env::var("AGY_HOME").ok();
+        let resolved =
+            resolve_agy_account_env(data_dir, home_dir, env_agy_home.as_deref(), account);
         Some(super::ManualHomeEnv {
             home_dir: resolved.agy_home,
             env: resolved.env,
