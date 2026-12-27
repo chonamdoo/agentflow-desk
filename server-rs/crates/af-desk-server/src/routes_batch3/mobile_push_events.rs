@@ -1,24 +1,30 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use af_desk_db::mobile_push::MobilePushTokenRecord;
 use af_desk_db::{DbError, DeskDb, InboxItemRecord, SessionRecord, read_settings_json};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{mpsc, watch};
 
 use super::mobile_parity::{MobileParityState, PushMessage, clean_push_name};
 use crate::af_inbox_id::is_af_inbox_id;
 use crate::approved_recall::RecallProjectScope;
 use crate::batch2_state::Batch2State;
 use crate::event_hub::{Batch4State, RealtimeEvent};
+use crate::features::af_cli::attach_inbox::af_action_key;
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{is_valid_mobile_scope, run_db};
 
 const MAX_PARALLEL_NOTICES: usize = 4;
+const MAX_PENDING_NOTICES: usize = 64;
 const DELIVERY_ID_MAX_CHARS: usize = 200;
 const MAX_SEEN_AF_KEYS: usize = 4096;
+const MAX_AF_RETRY_ATTEMPTS: u8 = 3;
+const AF_RETRY_DELAY: Duration = Duration::from_secs(2);
+const SEEN_AF_KEYS_FLAG: &str = "mobile_push_seen_af_keys";
 
 struct Notice {
     category: Option<String>,
@@ -28,47 +34,368 @@ struct Notice {
     delivery_id: String,
 }
 
+enum DispatchJob {
+    Event(RealtimeEvent),
+    ComputedAf {
+        key_hash: String,
+        item: Box<InboxItemRecord>,
+    },
+}
+
+struct AfDispatcher {
+    seen_af: Arc<Mutex<SeenAfKeys>>,
+    retry_state: Arc<Mutex<AfRetryState>>,
+    retry_tx: mpsc::Sender<String>,
+    job_tx: mpsc::Sender<DispatchJob>,
+    retry_delay: Duration,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl AfDispatcher {
+    fn dispatch(&self, key_hash: String, item: InboxItemRecord) {
+        let claimed = self
+            .seen_af
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .claim(key_hash.clone());
+        if !claimed {
+            return;
+        }
+        if self
+            .job_tx
+            .try_send(DispatchJob::ComputedAf {
+                key_hash: key_hash.clone(),
+                item: Box::new(item),
+            })
+            .is_err()
+        {
+            self.seen_af
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release(&key_hash);
+            self.retry_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .schedule_retry(
+                    &key_hash,
+                    &self.retry_tx,
+                    self.retry_delay,
+                    &self.shutdown_rx,
+                );
+        }
+    }
+}
+
 #[derive(Default)]
 struct SeenAfKeys {
     order: VecDeque<String>,
     keys: HashSet<String>,
+    active: HashSet<String>,
+    in_flight: HashSet<String>,
+    generation: u64,
+    persisted_generation: u64,
 }
 
 impl SeenAfKeys {
-    fn claim(&mut self, key: String) -> bool {
-        if !self.keys.insert(key.clone()) {
-            return false;
-        }
-        self.order.push_back(key);
-        while self.order.len() > MAX_SEEN_AF_KEYS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.keys.remove(&oldest);
+    fn from_loaded(loaded: Vec<String>) -> Self {
+        let mut seen = Self::default();
+        for hash in loaded.into_iter().take(MAX_SEEN_AF_KEYS) {
+            if seen.keys.insert(hash.clone()) {
+                seen.order.push_back(hash);
             }
         }
+        seen
+    }
+
+    fn update_active(&mut self, active_hashes: HashSet<String>) {
+        for hash in &active_hashes {
+            if self.keys.contains(hash) {
+                self.touch(hash);
+            }
+        }
+        self.active = active_hashes;
+        self.evict_overflow();
+    }
+
+    fn claim(&mut self, hash: String) -> bool {
+        if !self.keys.insert(hash.clone()) {
+            return false;
+        }
+        self.in_flight.insert(hash.clone());
+        self.order.push_back(hash);
+        self.evict_overflow();
         true
     }
 
-    fn release(&mut self, key: &str) {
-        if self.keys.remove(key)
-            && let Some(pos) = self.order.iter().position(|entry| entry == key)
+    fn finish_success(&mut self, hash: &str) -> bool {
+        let removed = self.in_flight.remove(hash);
+        if removed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        removed && self.keys.contains(hash)
+    }
+
+    fn release(&mut self, hash: &str) {
+        self.in_flight.remove(hash);
+        if self.keys.remove(hash)
+            && let Some(pos) = self.order.iter().position(|entry| entry == hash)
         {
             self.order.remove(pos);
         }
     }
+
+    fn touch(&mut self, hash: &str) {
+        if let Some(pos) = self.order.iter().position(|entry| entry == hash)
+            && pos + 1 < self.order.len()
+            && let Some(moved) = self.order.remove(pos)
+        {
+            self.order.push_back(moved);
+        }
+    }
+
+    fn evict_overflow(&mut self) {
+        if self.order.len() <= MAX_SEEN_AF_KEYS {
+            return;
+        }
+        let len = self.order.len();
+        let mut scanned = 0usize;
+        while self.order.len() > MAX_SEEN_AF_KEYS && scanned < len {
+            scanned += 1;
+            let Some(candidate) = self.order.pop_front() else {
+                break;
+            };
+            if self.active.contains(&candidate) || self.in_flight.contains(&candidate) {
+                self.order.push_back(candidate);
+            } else {
+                self.keys.remove(&candidate);
+            }
+        }
+    }
+
+    fn snapshot_for_persist(&mut self) -> Option<(u64, Vec<String>)> {
+        if self.generation == self.persisted_generation {
+            return None;
+        }
+        let list: Vec<String> = self
+            .order
+            .iter()
+            .rev()
+            .filter(|hash| !self.in_flight.contains(*hash))
+            .take(MAX_SEEN_AF_KEYS)
+            .cloned()
+            .collect();
+        let mut ordered = list;
+        ordered.reverse();
+        Some((self.generation, ordered))
+    }
+
+    fn mark_persisted(&mut self, generation: u64) {
+        if generation > self.persisted_generation {
+            self.persisted_generation = generation;
+        }
+    }
 }
 
-pub(super) fn spawn(
+fn load_seen_af_keys(db: &DeskDb) -> Vec<String> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare("SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1")?;
+        let raw: Option<String> = stmt.query_row([SEEN_AF_KEYS_FLAG], |row| row.get(0)).ok();
+        let Some(raw) = raw else {
+            return Ok(Vec::new());
+        };
+        let parsed: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(parsed
+            .into_iter()
+            .filter(|entry| {
+                !entry.is_empty()
+                    && entry.len() <= 64
+                    && entry.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .collect())
+    })
+    .unwrap_or_default()
+}
+
+async fn persist_seen_af_keys(
+    db: &Arc<DeskDb>,
+    seen_af: &Mutex<SeenAfKeys>,
+    persist_lock: &tokio::sync::Mutex<()>,
+) {
+    let _guard = persist_lock.lock().await;
+    let Some((generation, keys)) = seen_af
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .snapshot_for_persist()
+    else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_string(&keys) else {
+        return;
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if run_db(db, move |conn_db| {
+        conn_db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                af_desk_db::rusqlite::params![SEEN_AF_KEYS_FLAG, payload, now_ms],
+            )?;
+            Ok(())
+        })
+    })
+    .await
+    .is_ok()
+    {
+        seen_af
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mark_persisted(generation);
+    }
+}
+
+struct AfRetryState {
+    latest: HashMap<String, InboxItemRecord>,
+    attempts: HashMap<String, u8>,
+}
+
+impl AfRetryState {
+    fn new() -> Self {
+        Self {
+            latest: HashMap::new(),
+            attempts: HashMap::new(),
+        }
+    }
+
+    fn replace_latest(&mut self, items: Vec<(String, InboxItemRecord)>) -> HashSet<String> {
+        let mut next = HashMap::with_capacity(items.len());
+        let mut active = HashSet::with_capacity(items.len());
+        for (hash, item) in items {
+            active.insert(hash.clone());
+            next.insert(hash, item);
+        }
+        self.latest = next;
+        self.attempts.retain(|hash, _| active.contains(hash));
+        active
+    }
+
+    fn clear_attempt(&mut self, hash: &str) {
+        self.attempts.remove(hash);
+    }
+
+    fn schedule_retry(
+        &mut self,
+        hash: &str,
+        retry_tx: &mpsc::Sender<String>,
+        retry_delay: Duration,
+        shutdown_rx: &watch::Receiver<bool>,
+    ) {
+        if !self.latest.contains_key(hash) {
+            return;
+        }
+        let count = self.attempts.entry(hash.to_string()).or_insert(0);
+        if *count >= MAX_AF_RETRY_ATTEMPTS {
+            return;
+        }
+        *count += 1;
+        let retry_hash = hash.to_string();
+        let tx = retry_tx.clone();
+        let mut stop = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let should_send = tokio::select! {
+                _ = tokio::time::sleep(retry_delay) => true,
+                _ = stop.wait_for(|v| *v) => false,
+            };
+            if should_send {
+                let _ = tx.send(retry_hash).await;
+            }
+        });
+    }
+}
+
+fn spawn_with_retry_delay(
     db: Arc<DeskDb>,
     b2: Arc<Batch2State>,
     realtime: &Batch4State,
     parity: Arc<MobileParityState>,
     mut shutdown_rx: watch::Receiver<bool>,
+    retry_delay: Duration,
 ) {
     let mut events = realtime.subscribe();
     let mut af_inbox = realtime.subscribe_computed_af_inbox();
     let seen_before_start = db.head_seq().unwrap_or_default();
-    let slots = Arc::new(Semaphore::new(MAX_PARALLEL_NOTICES));
-    let seen_af = Arc::new(Mutex::new(SeenAfKeys::default()));
+    let loaded = load_seen_af_keys(&db);
+    let seen_af = Arc::new(Mutex::new(SeenAfKeys::from_loaded(loaded)));
+    let persist_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let retry_state = Arc::new(Mutex::new(AfRetryState::new()));
+    let (retry_tx, mut retry_rx) = mpsc::channel::<String>(MAX_PENDING_NOTICES);
+    let (job_tx, job_rx) = mpsc::channel::<DispatchJob>(MAX_PENDING_NOTICES);
+    let shared_rx = Arc::new(tokio::sync::Mutex::new(job_rx));
+
+    for _ in 0..MAX_PARALLEL_NOTICES {
+        let rx = Arc::clone(&shared_rx);
+        let db = Arc::clone(&db);
+        let b2 = Arc::clone(&b2);
+        let parity = Arc::clone(&parity);
+        let seen_af = Arc::clone(&seen_af);
+        let persist_lock = Arc::clone(&persist_lock);
+        let retry_state = Arc::clone(&retry_state);
+        let retry_tx = retry_tx.clone();
+        let stop = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                let job = {
+                    let mut guard = rx.lock().await;
+                    guard.recv().await
+                };
+                let Some(job) = job else {
+                    break;
+                };
+                match job {
+                    DispatchJob::Event(event) => notify(&db, &b2, &parity, event).await,
+                    DispatchJob::ComputedAf { key_hash, item } => {
+                        let outcome = notify_computed_af(
+                            &db,
+                            &b2,
+                            &parity,
+                            &seen_af,
+                            &persist_lock,
+                            &key_hash,
+                            *item,
+                        )
+                        .await;
+                        match outcome {
+                            AfNotifyOutcome::Done => {
+                                retry_state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .clear_attempt(&key_hash);
+                            }
+                            AfNotifyOutcome::RetryableError => {
+                                seen_af
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .release(&key_hash);
+                                retry_state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .schedule_retry(&key_hash, &retry_tx, retry_delay, &stop);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let af_dispatcher = AfDispatcher {
+        seen_af: Arc::clone(&seen_af),
+        retry_state: Arc::clone(&retry_state),
+        retry_tx,
+        job_tx: job_tx.clone(),
+        retry_delay,
+        shutdown_rx: shutdown_rx.clone(),
+    };
+
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -90,17 +417,7 @@ pub(super) fn spawn(
                     {
                         continue;
                     }
-                    let (db, b2, parity, slots) = (
-                        Arc::clone(&db),
-                        Arc::clone(&b2),
-                        Arc::clone(&parity),
-                        Arc::clone(&slots),
-                    );
-                    tokio::spawn(async move {
-                        if let Ok(_slot) = slots.acquire_owned().await {
-                            notify(&db, &b2, &parity, event).await;
-                        }
-                    });
+                    let _ = job_tx.try_send(DispatchJob::Event(event));
                 }
                 received = af_inbox.recv() => {
                     let items = match received {
@@ -108,44 +425,57 @@ pub(super) fn spawn(
                         Err(RecvError::Lagged(_)) => continue,
                         Err(RecvError::Closed) => break,
                     };
+                    let open_items: Vec<(String, InboxItemRecord)> = items
+                        .into_iter()
+                        .filter(|item| is_af_inbox_id(&item.id) && item.status == "open")
+                        .map(|item| {
+                            let hash = af_key_hash(&af_dedup_key(&item));
+                            (hash, item)
+                        })
+                        .collect();
+                    let active_hashes = retry_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .replace_latest(open_items.clone());
+                    seen_af
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .update_active(active_hashes);
                     if !parity.push_config().is_any_configured() {
                         continue;
                     }
-                    for item in items {
-                        if !is_af_inbox_id(&item.id) || item.status != "open" {
-                            continue;
-                        }
-                        let dedup_key = af_dedup_key(&item);
-                        let claimed = seen_af
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .claim(dedup_key.clone());
-                        if !claimed {
-                            continue;
-                        }
-                        let (db, b2, parity, slots, seen_af) = (
-                            Arc::clone(&db),
-                            Arc::clone(&b2),
-                            Arc::clone(&parity),
-                            Arc::clone(&slots),
-                            Arc::clone(&seen_af),
-                        );
-                        tokio::spawn(async move {
-                            if let Ok(_slot) = slots.acquire_owned().await {
-                                notify_computed_af(&db, &b2, &parity, &seen_af, dedup_key, item)
-                                    .await;
-                            } else {
-                                seen_af
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .release(&dedup_key);
-                            }
-                        });
+                    for (key_hash, item) in open_items {
+                        af_dispatcher.dispatch(key_hash, item);
                     }
+                }
+                Some(retry_hash) = retry_rx.recv() => {
+                    if !parity.push_config().is_any_configured() {
+                        continue;
+                    }
+                    let maybe_item = retry_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .latest
+                        .get(&retry_hash)
+                        .cloned();
+                    let Some(item) = maybe_item else {
+                        continue;
+                    };
+                    af_dispatcher.dispatch(retry_hash, item);
                 }
             }
         }
     });
+}
+
+pub(super) fn spawn(
+    db: Arc<DeskDb>,
+    b2: Arc<Batch2State>,
+    realtime: &Batch4State,
+    parity: Arc<MobileParityState>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    spawn_with_retry_delay(db, b2, realtime, parity, shutdown_rx, AF_RETRY_DELAY);
 }
 
 fn may_notify(event_type: &str) -> bool {
@@ -192,17 +522,30 @@ async fn notify(
     }
 }
 
+enum AfNotifyOutcome {
+    Done,
+    RetryableError,
+}
+
 async fn notify_computed_af(
     db: &Arc<DeskDb>,
     b2: &Batch2State,
     parity: &MobileParityState,
     seen_af: &Mutex<SeenAfKeys>,
-    dedup_key: String,
+    persist_lock: &tokio::sync::Mutex<()>,
+    key_hash: &str,
     item: InboxItemRecord,
-) {
+) -> AfNotifyOutcome {
     let phones = live_phones(b2);
     if phones.is_empty() {
-        return;
+        let should_persist = seen_af
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish_success(key_hash);
+        if should_persist {
+            persist_seen_af_keys(db, seen_af, persist_lock).await;
+        }
+        return AfNotifyOutcome::Done;
     }
     match run_db(db, move |conn_db| {
         let Some(notice) = notice_for_computed_af(&item) else {
@@ -217,14 +560,28 @@ async fn notify_computed_af(
                 .dispatcher
                 .deliver(db, &parity.push_config(), targets, &message)
                 .await;
-        }
-        Ok(None) => {}
-        Err(err) => {
-            seen_af
+            let should_persist = seen_af
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .release(&dedup_key);
+                .finish_success(key_hash);
+            if should_persist {
+                persist_seen_af_keys(db, seen_af, persist_lock).await;
+            }
+            AfNotifyOutcome::Done
+        }
+        Ok(None) => {
+            let should_persist = seen_af
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .finish_success(key_hash);
+            if should_persist {
+                persist_seen_af_keys(db, seen_af, persist_lock).await;
+            }
+            AfNotifyOutcome::Done
+        }
+        Err(err) => {
             eprintln!("Phone af inbox notice skipped: {err}");
+            AfNotifyOutcome::RetryableError
         }
     }
 }
@@ -373,39 +730,85 @@ fn inbox_notice(seq: i64, item: &Value) -> Option<Notice> {
     })
 }
 
+fn canonical_af_id<'a>(id: &'a str, kind: &str) -> &'a str {
+    if !matches!(kind, "approval" | "question" | "spec_approval") {
+        return id;
+    }
+    let Some((prefix, tail)) = id.rsplit_once(':') else {
+        return id;
+    };
+    if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && prefix.ends_with(kind) {
+        prefix
+    } else {
+        id
+    }
+}
+
 fn af_dedup_key(item: &InboxItemRecord) -> String {
+    let base_id = canonical_af_id(&item.id, &item.kind);
     let af = item.resolution.as_ref().and_then(|res| res.get("af"));
     let run = af
         .and_then(|value| value.get("run"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty());
-    let action_token = af.and_then(|value| value.get("action")).and_then(|action| {
-        text_field(action, "approval_id")
-            .or_else(|| text_field(action, "token"))
-            .or_else(|| {
-                action
-                    .get("rev")
-                    .and_then(Value::as_i64)
-                    .map(|rev| rev.to_string())
-            })
-            .or_else(|| {
-                action
-                    .get("rev")
-                    .and_then(Value::as_u64)
-                    .map(|rev| rev.to_string())
-            })
-            .or_else(|| text_field(action, "decision"))
+    let action_part = af.and_then(|value| value.get("action")).and_then(|action| {
+        let key = af_action_key(action);
+        let question = text_field(action, "question");
+        let delta = text_field(action, "delta");
+        let argv = action.get("argv").filter(|v| !v.is_null());
+        if key.is_none() && question.is_none() && delta.is_none() && argv.is_none() {
+            return serde_json::to_string(action).ok();
+        }
+        serde_json::to_string(&json!([
+            key,
+            text_field(action, "approval_id"),
+            text_field(action, "token"),
+            action.get("rev"),
+            text_field(action, "decision"),
+            question,
+            delta,
+            argv,
+        ]))
+        .ok()
     });
-    match (run, action_token) {
-        (Some(run), Some(token)) => format!("{}|run:{run}|act:{token}", item.id),
-        (Some(run), None) => format!("{}|run:{run}", item.id),
-        (None, Some(token)) => format!("{}|act:{token}", item.id),
-        (None, None) => item.id.clone(),
+    let extra = match item.kind.as_str() {
+        "wait_overdue" => af
+            .and_then(|value| value.get("waitingSince"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|since| format!("since:{since}")),
+        "attach_stalled" => {
+            let created = item.created_at.trim();
+            (!created.is_empty()).then(|| format!("stalled:{created}"))
+        }
+        _ => None,
+    };
+    let mut parts = vec![base_id.to_string()];
+    if let Some(run) = run {
+        parts.push(format!("run:{run}"));
     }
+    if let Some(action_part) = action_part {
+        parts.push(format!("act:{action_part}"));
+    }
+    if let Some(extra) = extra {
+        parts.push(extra);
+    }
+    parts.join("|")
 }
 
-fn af_delivery_id(kind: &str, dedup_key: &str) -> String {
+fn af_key_hash(dedup_key: &str) -> String {
+    let digest = Sha256::digest(dedup_key.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn af_delivery_id(kind: &str, key_hash: &str) -> String {
     let clean_kind: String = kind
         .chars()
         .map(|ch| {
@@ -417,13 +820,7 @@ fn af_delivery_id(kind: &str, dedup_key: &str) -> String {
         })
         .take(40)
         .collect();
-    let digest = Sha256::digest(dedup_key.as_bytes());
-    let mut hex = String::with_capacity(24);
-    for byte in &digest[..12] {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    format!("af:{clean_kind}:{hex}")
+    format!("af:{clean_kind}:{key_hash}")
 }
 
 fn notice_for_computed_af(item: &InboxItemRecord) -> Option<Notice> {
@@ -451,13 +848,13 @@ fn notice_for_computed_af(item: &InboxItemRecord) -> Option<Notice> {
         .as_ref()
         .is_some_and(|res| res["factoryInboxKind"]["reason"] == "item_budget");
     let (always, text) = inbox_notice_label(&item.kind, notify, over_budget);
-    let dedup_key = af_dedup_key(item);
+    let key_hash = af_key_hash(&af_dedup_key(item));
     Some(Notice {
         category: (!always).then(|| notify.to_string()),
         text,
         project_id,
         session_id,
-        delivery_id: af_delivery_id(&item.kind, &dedup_key),
+        delivery_id: af_delivery_id(&item.kind, &key_hash),
     })
 }
 
@@ -1737,9 +2134,418 @@ mod tests {
         assert!(!seen.claim("k0".to_string()));
         seen.release("k0");
         assert!(seen.claim("k0".to_string()));
+        assert!(seen.finish_success("k0"));
         for i in 1..=MAX_SEEN_AF_KEYS {
-            assert!(seen.claim(format!("k{i}")));
+            let key = format!("k{i}");
+            assert!(seen.claim(key.clone()));
+            assert!(seen.finish_success(&key));
         }
         assert!(seen.claim("k0".to_string()));
+    }
+
+    #[test]
+    fn seen_af_keys_protects_active_items_past_capacity() {
+        let mut seen = SeenAfKeys::default();
+        let active: HashSet<String> = (0..=MAX_SEEN_AF_KEYS).map(|i| format!("a{i}")).collect();
+        seen.update_active(active.clone());
+        for hash in &active {
+            assert!(seen.claim(hash.clone()));
+            assert!(seen.finish_success(hash));
+        }
+        for hash in &active {
+            assert!(!seen.claim(hash.clone()), "active key {hash} evicted");
+        }
+        seen.update_active(HashSet::new());
+        assert!(seen.order.len() <= MAX_SEEN_AF_KEYS);
+    }
+
+    #[test]
+    fn real_board_approve_argv_tokens_index_shift_and_timestamps_dedup_accurately() {
+        let approve_tok_1 = sample_af_item(
+            "af:proj-a:card-1:approval:0",
+            "approval",
+            "needs_you",
+            Some("proj-a"),
+            "Approve 1",
+            "body",
+            Some(json!({
+                "af": {
+                    "project": "proj-a",
+                    "cardKey": "card-1",
+                    "run": "run-1",
+                    "action": {
+                        "op": "approve",
+                        "label": "Approve",
+                        "argv": ["continue", "--run", "run-1", "--approve", "tok-secret-1"],
+                    }
+                }
+            })),
+        );
+        let approve_tok_2 = sample_af_item(
+            "af:proj-a:card-1:approval:0",
+            "approval",
+            "needs_you",
+            Some("proj-a"),
+            "Approve 2",
+            "body",
+            Some(json!({
+                "af": {
+                    "project": "proj-a",
+                    "cardKey": "card-1",
+                    "run": "run-1",
+                    "action": {
+                        "op": "approve",
+                        "label": "Approve",
+                        "argv": ["continue", "--run", "run-1", "--approve", "tok-secret-2"],
+                    }
+                }
+            })),
+        );
+        let hash_1 = af_key_hash(&af_dedup_key(&approve_tok_1));
+        let hash_2 = af_key_hash(&af_dedup_key(&approve_tok_2));
+        assert_ne!(hash_1, hash_2);
+        let delivery_1 = af_delivery_id("approval", &hash_1);
+        assert!(!delivery_1.contains("tok-secret-1"));
+        assert!(!delivery_1.contains("card-1"));
+
+        let q_idx_1 = sample_af_item(
+            "af:proj-a:card-1:question:1",
+            "question",
+            "needs_you",
+            Some("proj-a"),
+            "Question",
+            "body",
+            Some(json!({
+                "af": {
+                    "project": "proj-a",
+                    "cardKey": "card-1",
+                    "run": "run-1",
+                    "action": {
+                        "op": "decide",
+                        "decision": "d-1",
+                        "question": "Pick one",
+                    }
+                }
+            })),
+        );
+        let mut q_idx_0 = q_idx_1.clone();
+        q_idx_0.id = "af:proj-a:card-1:question:0".to_string();
+        assert_eq!(af_dedup_key(&q_idx_1), af_dedup_key(&q_idx_0));
+
+        let wait_1 = sample_af_item(
+            "af:proj-a:card-1:wait_overdue",
+            "wait_overdue",
+            "needs_you",
+            Some("proj-a"),
+            "Wait overdue",
+            "body",
+            Some(json!({
+                "af": {
+                    "project": "proj-a",
+                    "cardKey": "card-1",
+                    "run": "run-1",
+                    "waitingSince": "2026-12-27T00:00:00Z",
+                }
+            })),
+        );
+        let mut wait_2 = wait_1.clone();
+        wait_2.resolution = Some(json!({
+            "af": {
+                "project": "proj-a",
+                "cardKey": "card-1",
+                "run": "run-1",
+                "waitingSince": "2026-12-27T01:00:00Z",
+            }
+        }));
+        assert_ne!(af_dedup_key(&wait_1), af_dedup_key(&wait_2));
+
+        let stalled_1 = sample_af_item(
+            "af:proj-a:card-1:attach_stalled",
+            "attach_stalled",
+            "needs_you",
+            Some("proj-a"),
+            "Stalled",
+            "body",
+            Some(json!({
+                "af": {
+                    "project": "proj-a",
+                    "cardKey": "card-1",
+                    "run": "run-1",
+                }
+            })),
+        );
+        let mut stalled_2 = stalled_1.clone();
+        stalled_2.created_at = "2026-12-27T02:00:00Z".to_string();
+        assert_ne!(af_dedup_key(&stalled_1), af_dedup_key(&stalled_2));
+    }
+
+    #[tokio::test]
+    async fn real_board_approve_argv_and_restart_persistence_and_broadcaster() {
+        let dir = std::env::temp_dir().join(format!("af-push-r2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = Arc::new(
+            DeskDb::open(
+                &dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        let b2 = Arc::new(Batch2State::default());
+        let pair = b2.issue_pair_code(
+            "127.0.0.1".to_string(),
+            "env-r2".to_string(),
+            "mobile:standard".to_string(),
+        );
+        let phone = b2
+            .exchange_pair_code(PairExchangeInput {
+                code: pair.code,
+                device_name: "phone-r2".to_string(),
+                platform: Some("ios".to_string()),
+                requested_scope: None,
+                env: Some(pair.environment_id),
+                host: Some(pair.bound_host),
+                biometric_public_key: None,
+                node_id: None,
+                requested_project_ids: None,
+                requested_platforms: None,
+            })
+            .expect("pair")
+            .session_id;
+        db.upsert_mobile_push_token(&phone, "apns", "tok-r2")
+            .expect("push token");
+        db.create_project(&json!({
+            "id": "proj-r2",
+            "name": "R2",
+            "path": "/tmp/proj-r2",
+        }))
+        .expect("project");
+        let key = dir.join("apns.pem");
+        let made = std::process::Command::new("openssl")
+            .args([
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-noout",
+                "-out",
+            ])
+            .arg(&key)
+            .output()
+            .expect("openssl");
+        assert!(made.status.success());
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut parity = MobileParityState::default();
+        parity.dispatcher = Arc::new(PushDispatcher::new(Arc::new(CapturePush(Arc::clone(
+            &captured,
+        )))));
+        parity.set_push_config_override(Some(PushConfig {
+            apns: Some(ApnsConfig {
+                key_path: key.display().to_string(),
+                key_id: "KEY".to_string(),
+                team_id: "TEAM".to_string(),
+                topic: "ai.agentflow.ios".to_string(),
+                sandbox: false,
+                base_url_override: None,
+            }),
+            fcm: None,
+        }));
+        let parity = Arc::new(parity);
+        let realtime = Arc::new(Batch4State::default());
+
+        let (stop_1, stopped_1) = watch::channel(false);
+        spawn_with_retry_delay(
+            Arc::clone(&db),
+            Arc::clone(&b2),
+            &realtime,
+            Arc::clone(&parity),
+            stopped_1.clone(),
+            Duration::from_millis(30),
+        );
+        let (pr_tx, pr_rx) = watch::channel(Vec::new());
+        let supervisor = crate::features::af_cli::attach::AfAttachSupervisor::new(
+            dir.clone(),
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal)
+                .mode_handle(),
+            None,
+            stopped_1,
+            crate::features::af_cli::attach::AfAttachConfig::default(),
+        );
+        crate::features::af_cli::attach_inbox::spawn_af_inbox_broadcaster(
+            &supervisor,
+            dir.clone(),
+            Arc::clone(&db),
+            Arc::clone(&realtime),
+            pr_rx,
+            stop_1.subscribe(),
+        );
+
+        let approve_1 = sample_af_item(
+            "af:proj-r2:card-secret:approval:0",
+            "approval",
+            "needs_you",
+            Some("proj-r2"),
+            "Approve",
+            "body",
+            Some(json!({
+                "af": {
+                    "project": "proj-r2",
+                    "cardKey": "card-secret",
+                    "run": "run-r2",
+                    "action": {
+                        "op": "approve",
+                        "label": "Approve",
+                        "argv": ["continue", "--run", "run-r2", "--approve", "argv-tok-1"],
+                    }
+                }
+            })),
+        );
+        let mut approve_2 = approve_1.clone();
+        approve_2.resolution = Some(json!({
+            "af": {
+                "project": "proj-r2",
+                "cardKey": "card-secret",
+                "run": "run-r2",
+                "action": {
+                    "op": "approve",
+                    "label": "Approve",
+                    "argv": ["continue", "--run", "run-r2", "--approve", "argv-tok-2"],
+                }
+            }
+        }));
+        let wait_for_len = |want: usize| {
+            let captured = Arc::clone(&captured);
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let len = captured
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .len();
+                    if len >= want {
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "timed out waiting for {want} pushes (got {len})"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        pr_tx.send(vec![approve_1.clone()]).expect("send 1");
+        wait_for_len(1).await;
+        pr_tx.send(vec![approve_2]).expect("send 2");
+        wait_for_len(2).await;
+        let (p1, p2) = {
+            let guard = captured
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard[0].1.clone(), guard[1].1.clone())
+        };
+        assert!(!p1.to_string().contains("argv-tok-1"));
+        assert_ne!(p1["deliveryId"], p2["deliveryId"]);
+        assert!(!p2.to_string().contains("argv-tok-2"));
+
+        let saved_raw: String = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let found = db
+                    .with_conn(|conn| {
+                        let mut stmt =
+                            conn.prepare("SELECT value FROM desk_flags WHERE key = ?1")?;
+                        Ok(stmt
+                            .query_row([SEEN_AF_KEYS_FLAG], |row| row.get::<_, String>(0))
+                            .ok())
+                    })
+                    .expect("query desk_flags");
+                if let Some(raw) = found
+                    && let Ok(list) = serde_json::from_str::<Vec<String>>(&raw)
+                    && list.len() >= 2
+                {
+                    break raw;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "flag not persisted");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        assert!(!saved_raw.contains("card-secret"));
+        assert!(!saved_raw.contains("argv-tok-1"));
+        assert!(!saved_raw.contains("argv-tok-2"));
+
+        let _ = stop_1.send(true);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let (stop_2, stopped_2) = watch::channel(false);
+        spawn_with_retry_delay(
+            Arc::clone(&db),
+            Arc::clone(&b2),
+            &realtime,
+            Arc::clone(&parity),
+            stopped_2,
+            Duration::from_millis(30),
+        );
+        realtime.publish_computed_af_inbox(vec![approve_1]);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            captured
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            2,
+            "persisted hash must suppress push after restart"
+        );
+        let _ = stop_2.send(true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn transient_db_error_retries_latest_active_af_item_after_recovery() {
+        let mut rig = Rig::new();
+        rig.db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "ALTER TABLE mobile_push_tokens RENAME TO mobile_push_tokens_temp_hidden;",
+                )?;
+                Ok(())
+            })
+            .expect("hide push tokens table");
+        let (stop, stopped) = watch::channel(false);
+        spawn_with_retry_delay(
+            Arc::clone(&rig.db),
+            Arc::clone(&rig.b2),
+            &rig.realtime,
+            Arc::clone(&rig.parity),
+            stopped,
+            Duration::from_millis(40),
+        );
+        let item = sample_af_item(
+            "af:proj-retry:card-1:attach_failed",
+            "attach_failed",
+            "failure",
+            Some("proj-retry"),
+            "fail",
+            "stderr",
+            Some(json!({ "af": { "project": "proj-retry", "run": "run-retry" } })),
+        );
+        rig.realtime.publish_computed_af_inbox(vec![item]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), rig.pushes.recv())
+                .await
+                .is_err()
+        );
+        rig.db
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "ALTER TABLE mobile_push_tokens_temp_hidden RENAME TO mobile_push_tokens;",
+                )?;
+                Ok(())
+            })
+            .expect("restore push tokens table");
+        let push = tokio::time::timeout(Duration::from_secs(5), rig.pushes.recv())
+            .await
+            .expect("retry delivers push after db recovery")
+            .expect("payload");
+        assert_eq!(push["aps"]["alert"]["body"], "실패한 일이 있어요");
+        let _ = stop.send(true);
     }
 }
