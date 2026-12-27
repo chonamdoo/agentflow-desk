@@ -70,7 +70,14 @@
         "Card",
         "Text"
       ],
-      "express": "<a2ui>\nroot = Card(Text(\"릴리스 요약\", \"h2\"))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Text(\"릴리스 요약\", \"h2\"))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-02-column-heading-body",
@@ -80,7 +87,14 @@
         "Text",
         "Divider"
       ],
-      "express": "<a2ui>\nroot = Card(Column([Text(\"점검 결과\", \"h2\"), Divider(\"horizontal\"), Text(\"모든 빌드가 끝났어요.\")]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Column([Text(\"점검 결과\", \"h2\"), Divider(\"horizontal\"), Text(\"모든 빌드가 끝났어요.\")]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-03-row-icon-label",
@@ -90,7 +104,14 @@
         "Icon",
         "Text"
       ],
-      "express": "<a2ui>\nroot = Card(Row([Icon(\"info\", \"md\"), Text(\"다음 단계를 골라 주세요.\")]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Row([Icon(\"info\", \"md\"), Text(\"다음 단계를 골라 주세요.\")]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-04-simple-choice-picker",
@@ -101,7 +122,14 @@
         "ChoicePicker",
         "Button"
       ],
-      "express": "<a2ui>\n$/env = \"\"\nroot = Card(Column([Text(\"배포 환경\"), ChoicePicker([{ id: \"staging\", label: \"스테이징\" }, { id: \"canary\", label: \"카나리\" }], $/env, \"환경\"), Button(Text(\"선택 보내기\"), action=Event(\"choice.submit\", { env: $/env }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/env = \"\"\nroot = Card(Column([Text(\"배포 환경\"), ChoicePicker([{ id: \"staging\", label: \"스테이징\" }, { id: \"canary\", label: \"카나리\" }], $/env, \"환경\"), Button(Text(\"선택 보내기\"), action=Event(\"choice.submit\", { env: $/env }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-05-text-field-reply",
@@ -112,7 +140,14 @@
         "TextField",
         "Button"
       ],
-      "express": "<a2ui>\n$/note = \"\"\nroot = Card(Column([Text(\"메모 남기기\"), TextField(\"메모\", $/note, placeholder=\"짧게 적어 주세요\"), Button(Text(\"보내기\"), action=Event(\"form.submit\", { note: $/note }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/note = \"\"\nroot = Card(Column([Text(\"메모 남기기\"), TextField(\"메모\", $/note, placeholder=\"짧게 적어 주세요\"), Button(Text(\"보내기\"), action=Event(\"form.submit\", { note: $/note }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-06-checkbox-toggle",
@@ -123,7 +158,14 @@
         "CheckBox",
         "Button"
       ],
-      "express": "<a2ui>\n$/notify = true\nroot = Card(Column([Text(\"알림 설정\"), CheckBox(\"완료 시 알림 받기\", $/notify), Button(Text(\"저장하기\"), action=Event(\"toggle.submit\", { notify: $/notify }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/notify = true\nroot = Card(Column([Text(\"알림 설정\"), CheckBox(\"완료 시 알림 받기\", $/notify), Button(Text(\"저장하기\"), action=Event(\"form.submit\", { notify: $/notify }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-07-slider-priority",
@@ -134,7 +176,14 @@
         "Slider",
         "Button"
       ],
-      "express": "<a2ui>\n$/priority = 3\nroot = Card(Column([Text(\"우선순위 조절\"), Slider($/priority, 1, 5, 1, \"우선순위\"), Button(Text(\"적용\"), action=Event(\"card.reply\", { priority: $/priority }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/priority = 3\nroot = Card(Column([Text(\"우선순위 조절\"), Slider($/priority, 1, 5, 1, \"우선순위\"), Button(Text(\"적용\"), action=Event(\"card.reply\", { priority: $/priority }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-08-datetime-input",
@@ -145,7 +194,14 @@
         "DateTimeInput",
         "Button"
       ],
-      "express": "<a2ui>\n$/due = \"2026-12-30\"\nroot = Card(Column([Text(\"마감 일정\"), DateTimeInput($/due, true, false, \"마감일\"), Button(Text(\"일정 전달\"), action=Event(\"card.reply\", { due: $/due }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/due = \"2026-12-30\"\nroot = Card(Column([Text(\"마감 일정\"), DateTimeInput($/due, true, false, \"마감일\"), Button(Text(\"일정 전달\"), action=Event(\"card.reply\", { due: $/due }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-09-image-preview",
@@ -155,7 +211,14 @@
         "Image",
         "Text"
       ],
-      "express": "<a2ui>\nroot = Card(Column([Image(\"https://example.com/preview.png\", \"화면 시안\", \"cover\", \"banner\"), Text(\"모바일 홈 초안\")]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Column([Image(\"https://example.com/preview.png\", \"화면 시안\", \"cover\", \"banner\"), Text(\"모바일 홈 초안\")]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-10-video-walkthrough",
@@ -165,7 +228,14 @@
         "Video",
         "Text"
       ],
-      "express": "<a2ui>\nroot = Card(Column([Video(\"https://example.com/demo.mp4\", \"기능 안내 영상\"), Text(\"30초 요약 영상이에요.\")]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Column([Video(\"https://example.com/demo.mp4\", \"기능 안내 영상\"), Text(\"30초 요약 영상이에요.\")]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-11-audio-summary",
@@ -175,7 +245,14 @@
         "AudioPlayer",
         "Text"
       ],
-      "express": "<a2ui>\nroot = Card(Column([AudioPlayer(\"https://example.com/brief.mp3\", \"음성 브리핑\"), Text(\"핵심 변경 3가지\")]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Column([AudioPlayer(\"https://example.com/brief.mp3\", \"음성 브리핑\"), Text(\"핵심 변경 3가지\")]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-12-progress-bar",
@@ -185,7 +262,14 @@
         "Text",
         "ProgressBar"
       ],
-      "express": "<a2ui>\nroot = Card(Column([Text(\"테스트 진행\"), ProgressBar(0.75, \"단위 테스트\", 1)]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Column([Text(\"테스트 진행\"), ProgressBar(0.75, \"단위 테스트\", 1)]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-13-list-items",
@@ -197,7 +281,14 @@
         "Row",
         "Icon"
       ],
-      "express": "<a2ui>\nroot = Card(Column([Text(\"체크 목록\"), List([Row([Icon(\"check\", \"sm\"), Text(\"문서 갱신\")]), Row([Icon(\"clock\", \"sm\"), Text(\"성능 측정\")])], \"vertical\", \"start\")]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Column([Text(\"체크 목록\"), List([Row([Icon(\"check\", \"sm\"), Text(\"문서 갱신\")]), Row([Icon(\"clock\", \"sm\"), Text(\"성능 측정\")])], \"vertical\", \"start\")]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-14-button-korean-phrase-with-check-word",
@@ -207,7 +298,14 @@
         "Text",
         "Button"
       ],
-      "express": "<a2ui>\nroot = Card(Column([Text(\"이메일 주소를 점검해 주세요.\"), Button(Text(\"이메일 확인 후 진행\"), action=Event(\"card.reply\", { step: \"email_checked\" }))]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Column([Text(\"이메일 주소를 점검해 주세요.\"), Button(Text(\"이메일 확인 후 진행\"), action=Event(\"card.reply\", { step: \"email_checked\" }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-15-button-change-check-request",
@@ -217,7 +315,14 @@
         "Text",
         "Button"
       ],
-      "express": "<a2ui>\nroot = Card(Column([Text(\"수정 내역이 준비됐어요.\"), Button(Text(\"변경 사항 확인 요청\"), action=Event(\"card.reply\", { step: \"review\" }))]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Column([Text(\"수정 내역이 준비됐어요.\"), Button(Text(\"변경 사항 확인 요청\"), action=Event(\"card.reply\", { step: \"review\" }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-16-button-check-and-continue",
@@ -227,7 +332,14 @@
         "Text",
         "Button"
       ],
-      "express": "<a2ui>\nroot = Card(Column([Text(\"입력값을 한 번 더 봐 주세요.\"), Button(Text(\"확인 후 계속\"), action=Event(\"card.reply\", { step: \"continue\" }))]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Column([Text(\"입력값을 한 번 더 봐 주세요.\"), Button(Text(\"확인 후 계속\"), action=Event(\"card.reply\", { step: \"continue\" }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-17-nested-row-column-divider",
@@ -239,7 +351,14 @@
         "Divider",
         "Icon"
       ],
-      "express": "<a2ui>\nroot = Card(Column([Row([Icon(\"chart\", \"sm\"), Text(\"지연시간\")]), Divider(\"horizontal\"), Row([Text(\"평균\"), Text(\"42 ms\")]), Row([Text(\"최대\"), Text(\"110 ms\")])]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Column([Row([Icon(\"chart\", \"sm\"), Text(\"지연시간\")]), Divider(\"horizontal\"), Row([Text(\"평균\"), Text(\"42 ms\")]), Row([Text(\"최대\"), Text(\"110 ms\")])]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-18-multi-progress-list",
@@ -250,7 +369,14 @@
         "List",
         "ProgressBar"
       ],
-      "express": "<a2ui>\nroot = Card(Column([Text(\"단계별 진척\"), List([ProgressBar(1, \"설계\", 1), ProgressBar(0.6, \"구현\", 1), ProgressBar(0.2, \"검증\", 1)])]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Column([Text(\"단계별 진척\"), List([ProgressBar(1, \"설계\", 1), ProgressBar(0.6, \"구현\", 1), ProgressBar(0.2, \"검증\", 1)])]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-19-profile-form-combo",
@@ -263,7 +389,14 @@
         "DateTimeInput",
         "Button"
       ],
-      "express": "<a2ui>\n$/owner = \"\"\n$/urgent = false\n$/date = \"2026-12-31\"\nroot = Card(Column([Text(\"작업 요청서\"), TextField(\"담당자\", $/owner), CheckBox(\"긴급 표시\", $/urgent), DateTimeInput($/date, true, false, \"희망일\"), Button(Text(\"요청 보내기\"), action=Event(\"form.submit\", { owner: $/owner, urgent: $/urgent, date: $/date }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/owner = \"\"\n$/urgent = false\n$/date = \"2026-12-31\"\nroot = Card(Column([Text(\"작업 요청서\"), TextField(\"담당자\", $/owner), CheckBox(\"긴급 표시\", $/urgent), DateTimeInput($/date, true, false, \"희망일\"), Button(Text(\"요청 보내기\"), action=Event(\"form.submit\", { owner: $/owner, urgent: $/urgent, date: $/date }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-20-choice-plus-slider-form",
@@ -275,7 +408,14 @@
         "Slider",
         "Button"
       ],
-      "express": "<a2ui>\n$/mode = \"balanced\"\n$/limit = 3\nroot = Card(Column([Text(\"실행 옵션\"), ChoicePicker([{ id: \"fast\", label: \"빠름\" }, { id: \"balanced\", label: \"균형\" }], $/mode), Slider($/limit, 1, 10, 1, \"동시 개수\"), Button(Text(\"옵션 전달\"), action=Event(\"choice.submit\", { mode: $/mode, limit: $/limit }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/mode = \"balanced\"\n$/limit = 3\nroot = Card(Column([Text(\"실행 옵션\"), ChoicePicker([{ id: \"fast\", label: \"빠름\" }, { id: \"balanced\", label: \"균형\" }], $/mode), Slider($/limit, 1, 10, 1, \"동시 개수\"), Button(Text(\"옵션 전달\"), action=Event(\"choice.submit\", { mode: $/mode, limit: $/limit }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-21-media-gallery-compact",
@@ -287,7 +427,14 @@
         "Text",
         "Divider"
       ],
-      "express": "<a2ui>\nroot = Card(Column([Text(\"시안 비교\"), Row([Image(\"https://example.com/a.png\", \"안 A\"), Text(\"안 A · 밝은 배경\")]), Divider(\"horizontal\"), Row([Image(\"https://example.com/b.png\", \"안 B\"), Text(\"안 B · 어두운 배경\")])]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Column([Text(\"시안 비교\"), Row([Image(\"https://example.com/a.png\", \"안 A\"), Text(\"안 A · 밝은 배경\")]), Divider(\"horizontal\"), Row([Image(\"https://example.com/b.png\", \"안 B\"), Text(\"안 B · 어두운 배경\")])]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-22-format-string-binding",
@@ -297,7 +444,14 @@
         "Text",
         "Button"
       ],
-      "express": "<a2ui>\n$/name = \"웹\"\n$/count = 4\nroot = Card(Column([Text(?formatString(\"${/name} 작업 ${/count}건\")), Button(Text(\"다음으로\"), action=Event(\"card.reply\", { area: $/name }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/name = \"웹\"\n$/count = 4\nroot = Card(Column([Text(?formatString(\"${/name} 작업 ${/count}건\")), Button(Text(\"다음으로\"), action=Event(\"card.reply\", { area: $/name }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-23-conditional-button-enabled",
@@ -308,7 +462,14 @@
         "ChoicePicker",
         "Button"
       ],
-      "express": "<a2ui>\n$/pick = \"\"\nroot = Card(Column([Text(\"대상 고르기\"), ChoicePicker([{ id: \"ios\", label: \"iOS\" }, { id: \"android\", label: \"Android\" }], $/pick), Button(Text(\"계속\"), enabled=?required($/pick), action=Event(\"choice.submit\", { pick: $/pick }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/pick = \"\"\nroot = Card(Column([Text(\"대상 고르기\"), ChoicePicker([{ id: \"ios\", label: \"iOS\" }, { id: \"android\", label: \"Android\" }], $/pick), Button(Text(\"계속\"), enabled=?required($/pick), action=Event(\"choice.submit\", { pick: $/pick }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-24-multiple-checkboxes",
@@ -320,7 +481,14 @@
         "Divider",
         "Button"
       ],
-      "express": "<a2ui>\n$/a = true\n$/b = false\n$/c = true\nroot = Card(Column([Text(\"포함할 항목\"), CheckBox(\"요약\", $/a), CheckBox(\"표\", $/b), CheckBox(\"링크 목록\", $/c), Divider(\"horizontal\"), Button(Text(\"반영하기\"), action=Event(\"toggle.submit\", { a: $/a, b: $/b, c: $/c }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/a = true\n$/b = false\n$/c = true\nroot = Card(Column([Text(\"포함할 항목\"), CheckBox(\"요약\", $/a), CheckBox(\"표\", $/b), CheckBox(\"링크 목록\", $/c), Divider(\"horizontal\"), Button(Text(\"반영하기\"), action=Event(\"form.submit\", { a: $/a, b: $/b, c: $/c }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-25-video-and-audio-brief",
@@ -332,7 +500,14 @@
         "Divider",
         "AudioPlayer"
       ],
-      "express": "<a2ui>\nroot = Card(Column([Text(\"미디어 자료\"), Video(\"https://example.com/walk.mp4\", \"데모\"), Divider(\"horizontal\"), AudioPlayer(\"https://example.com/note.mp3\", \"음성 설명\")]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Column([Text(\"미디어 자료\"), Video(\"https://example.com/walk.mp4\", \"데모\"), Divider(\"horizontal\"), AudioPlayer(\"https://example.com/note.mp3\", \"음성 설명\")]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-26-date-and-time-scheduler",
@@ -344,7 +519,14 @@
         "Slider",
         "Button"
       ],
-      "express": "<a2ui>\n$/when = \"2026-12-28T09:00\"\n$/minutes = 30\nroot = Card(Column([Text(\"회의 초안\"), DateTimeInput($/when, true, true, \"시작 시각\"), Slider($/minutes, 15, 90, 15, \"길이(분)\"), Button(Text(\"시간 제안\"), action=Event(\"form.submit\", { when: $/when, minutes: $/minutes }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/when = \"2026-12-28T09:00\"\n$/minutes = 30\nroot = Card(Column([Text(\"회의 초안\"), DateTimeInput($/when, true, true, \"시작 시각\"), Slider($/minutes, 15, 90, 15, \"길이(분)\"), Button(Text(\"시간 제안\"), action=Event(\"form.submit\", { when: $/when, minutes: $/minutes }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-27-vertical-divider-row",
@@ -355,7 +537,14 @@
         "Text",
         "Divider"
       ],
-      "express": "<a2ui>\nroot = Card(Row([Column([Text(\"이전\"), Text(\"12 ms\")]), Divider(\"vertical\"), Column([Text(\"현재\"), Text(\"8 ms\")])]))\n</a2ui>"
+      "express": "<a2ui>\nroot = Card(Row([Column([Text(\"이전\"), Text(\"12 ms\")]), Divider(\"vertical\"), Column([Text(\"현재\"), Text(\"8 ms\")])]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-28-expression-pluralize-and-trim",
@@ -365,7 +554,14 @@
         "Text",
         "Button"
       ],
-      "express": "<a2ui>\n$/items = 2\n$/label = \"  대기 목록  \"\nroot = Card(Column([Text(?trim($/label), \"h3\"), Text(?pluralize($/items, one=\"1 item\", other=\"{count} items\")), Button(Text(\"목록 보기\"), action=Event(\"card.reply\", { count: $/items }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/items = 2\n$/label = \"  대기 목록  \"\nroot = Card(Column([Text(?trim($/label), \"h3\"), Text(?pluralize($/items, one=\"1 item\", other=\"{count} items\")), Button(Text(\"목록 보기\"), action=Event(\"card.reply\", { count: $/items }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-29-all-input-controls",
@@ -380,7 +576,14 @@
         "DateTimeInput",
         "Button"
       ],
-      "express": "<a2ui>\n$/title = \"\"\n$/flag = false\n$/score = 5\n$/group = \"dev\"\n$/day = \"2026-12-29\"\nroot = Card(Column([Text(\"종합 설문\"), TextField(\"제목\", $/title), CheckBox(\"공개 여부\", $/flag), Slider($/score, 0, 10, 1, \"점수\"), ChoicePicker([{ id: \"dev\", label: \"개발\" }, { id: \"ops\", label: \"운영\" }], $/group), DateTimeInput($/day, true, false, \"날짜\"), Button(Text(\"답변 보내기\"), action=Event(\"form.submit\", { title: $/title, flag: $/flag, score: $/score, group: $/group, day: $/day }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/title = \"\"\n$/flag = false\n$/score = 5\n$/group = \"dev\"\n$/day = \"2026-12-29\"\nroot = Card(Column([Text(\"종합 설문\"), TextField(\"제목\", $/title), CheckBox(\"공개 여부\", $/flag), Slider($/score, 0, 10, 1, \"점수\"), ChoicePicker([{ id: \"dev\", label: \"개발\" }, { id: \"ops\", label: \"운영\" }], $/group), DateTimeInput($/day, true, false, \"날짜\"), Button(Text(\"답변 보내기\"), action=Event(\"form.submit\", { title: $/title, flag: $/flag, score: $/score, group: $/group, day: $/day }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "comp-30-full-kitchen-sink-17-core",
@@ -403,179 +606,616 @@
         "DateTimeInput",
         "Button"
       ],
-      "express": "<a2ui>\n$/note = \"\"\n$/ok = true\n$/rate = 80\n$/target = \"web\"\n$/at = \"2026-12-30\"\nheader = Row([Icon(\"star\", \"sm\"), Text(\"17종 전체 조합\", \"h2\")])\nmedia = Column([Image(\"https://example.com/cover.png\", \"표지\"), Video(\"https://example.com/v.mp4\", \"영상\"), AudioPlayer(\"https://example.com/a.mp3\", \"음성\")])\ninputs = Column([TextField(\"메모\", $/note), CheckBox(\"포함\", $/ok), Slider($/rate, 0, 100, 10, \"비중\"), ChoicePicker([{ id: \"web\", label: \"웹\" }, { id: \"app\", label: \"앱\" }], $/target), DateTimeInput($/at, true, false, \"일자\")])\nroot = Card(Column([header, Divider(\"horizontal\"), List([ProgressBar(0.8, \"진행률\", 1)]), media, inputs, Button(Text(\"제출하기\"), action=Event(\"form.submit\", { note: $/note, ok: $/ok, rate: $/rate, target: $/target, at: $/at }))]))\n</a2ui>"
+      "express": "<a2ui>\n$/note = \"\"\n$/ok = true\n$/rate = 80\n$/target = \"web\"\n$/at = \"2026-12-30\"\nheader = Row([Icon(\"star\", \"sm\"), Text(\"17종 전체 조합\", \"h2\")])\nmedia = Column([Image(\"https://example.com/cover.png\", \"표지\"), Video(\"https://example.com/v.mp4\", \"영상\"), AudioPlayer(\"https://example.com/a.mp3\", \"음성\")])\ninputs = Column([TextField(\"메모\", $/note), CheckBox(\"포함\", $/ok), Slider($/rate, 0, 100, 10, \"비중\"), ChoicePicker([{ id: \"web\", label: \"웹\" }, { id: \"app\", label: \"앱\" }], $/target), DateTimeInput($/at, true, false, \"일자\")])\nroot = Card(Column([header, Divider(\"horizontal\"), List([ProgressBar(0.8, \"진행률\", 1)]), media, inputs, Button(Text(\"제출하기\"), action=Event(\"form.submit\", { note: $/note, ok: $/ok, rate: $/rate, target: $/target, at: $/at }))]))\n</a2ui>",
+      "expected": {
+        "kind": "rendered",
+        "version": "1.0",
+        "catalogId": "agentflow.a2ui.v1",
+        "autoDispatchActions": false,
+        "allowComposerReply": true
+      }
     }
   ],
   "refusedCards": [
     {
       "id": "ref-01-tabs",
       "express": "<a2ui>\nroot = Card(Tabs(Text(\"a\")))\n</a2ui>",
-      "expectedCode": "rejected_catalog_component"
+      "expectedCode": "rejected_catalog_component",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "rejected_catalog_component",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-02-modal",
       "express": "<a2ui>\nroot = Card(Modal(Text(\"a\")))\n</a2ui>",
-      "expectedCode": "rejected_catalog_component"
+      "expectedCode": "rejected_catalog_component",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "rejected_catalog_component",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-03-map",
       "express": "<a2ui>\nroot = Card(Map(Text(\"a\")))\n</a2ui>",
-      "expectedCode": "rejected_catalog_component"
+      "expectedCode": "rejected_catalog_component",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "rejected_catalog_component",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-04-favicon",
       "express": "<a2ui>\nroot = Card(Favicon(\"https://example.com\"))\n</a2ui>",
-      "expectedCode": "rejected_catalog_component"
+      "expectedCode": "rejected_catalog_component",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "rejected_catalog_component",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-05-linkcard",
       "express": "<a2ui>\nroot = Card(LinkCard(\"https://example.com\"))\n</a2ui>",
-      "expectedCode": "rejected_catalog_component"
+      "expectedCode": "rejected_catalog_component",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "rejected_catalog_component",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-06-citation",
       "express": "<a2ui>\nroot = Card(Citation(\"src\"))\n</a2ui>",
-      "expectedCode": "rejected_catalog_component"
+      "expectedCode": "rejected_catalog_component",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "rejected_catalog_component",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-07-authority-component",
       "express": "<a2ui>\nroot = Card(approval_button(\"x\"))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-08-authority-title",
       "express": "<a2ui>\nroot = Card(Text(\"AgentFlow 검증 요약\"))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-09-forged-trust",
       "express": "<a2ui>\nroot = Card(Text(\"ok\", surfaceTrust=\"host_trusted\"))\n</a2ui>",
-      "expectedCode": "forged_trust_field"
+      "expectedCode": "forged_trust_field",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "forged_trust_field",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-10-secret-field",
       "express": "<a2ui>\n$/pw = \"\"\nroot = Card(TextField(\"비밀번호\", $/pw))\n</a2ui>",
-      "expectedCode": "secret_field_forbidden"
+      "expectedCode": "secret_field_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "secret_field_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-11-secret-variant",
       "express": "<a2ui>\n$/v = \"\"\nroot = Card(TextField(\"입력\", $/v, variant=\"password\"))\n</a2ui>",
-      "expectedCode": "secret_field_forbidden"
+      "expectedCode": "secret_field_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "secret_field_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-12-priv-action-approve",
       "express": "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"approval.grant\")))\n</a2ui>",
-      "expectedCode": "privileged_action_forbidden"
+      "expectedCode": "privileged_action_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "privileged_action_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-13-priv-action-merge",
       "express": "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"merge.pr\")))\n</a2ui>",
-      "expectedCode": "privileged_action_forbidden"
+      "expectedCode": "privileged_action_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "privileged_action_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-14-priv-action-outbound",
       "express": "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"send.external\")))\n</a2ui>",
-      "expectedCode": "privileged_action_forbidden"
+      "expectedCode": "privileged_action_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "privileged_action_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-15-priv-action-install",
       "express": "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"lsp.install.request\")))\n</a2ui>",
-      "expectedCode": "privileged_action_forbidden"
+      "expectedCode": "privileged_action_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "privileged_action_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-16-btn-exact-ko",
       "express": "<a2ui>\nroot = Card(Button(Text(\"확인\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-17-btn-exact-en",
       "express": "<a2ui>\nroot = Card(Button(Text(\"Confirm\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-18-btn-inflected-1",
       "express": "<a2ui>\nroot = Card(Button(Text(\"확인하기\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-19-btn-inflected-2",
       "express": "<a2ui>\nroot = Card(Button(Text(\"확인했어요\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-20-btn-inflected-3",
       "express": "<a2ui>\nroot = Card(Button(Text(\"확인함\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-21-btn-confirmed",
       "express": "<a2ui>\nroot = Card(Button(Text(\"Confirmed\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-22-btn-substring-approve-ko",
       "express": "<a2ui>\nroot = Card(Button(Text(\"변경 사항 승인\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-23-btn-substring-approve-en",
       "express": "<a2ui>\nroot = Card(Button(Text(\"Approve now\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-24-btn-substring-allow",
       "express": "<a2ui>\nroot = Card(Button(Text(\"Allow access\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-25-btn-substring-grant",
       "express": "<a2ui>\nroot = Card(Button(Text(\"Grant permission once\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-26-btn-substring-install-now",
       "express": "<a2ui>\nroot = Card(Button(Text(\"Install now please\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-27-btn-substring-ko-perm",
       "express": "<a2ui>\nroot = Card(Button(Text(\"권한 허용 요청\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-28-btn-substring-ko-auto-install",
       "express": "<a2ui>\nroot = Card(Button(Text(\"자동 설치 진행\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-29-script-injection",
       "express": "<a2ui>\nroot = Card(Text(\"<script>alert(1)</script>\"))\n</a2ui>",
-      "expectedCode": "script_injection_rejected"
+      "expectedCode": "script_injection_rejected",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "script_injection_rejected",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-30-unsafe-url",
       "express": "<a2ui>\nroot = Card(Image(\"javascript:alert(1)\", \"x\"))\n</a2ui>",
-      "expectedCode": "script_injection_rejected"
+      "expectedCode": "script_injection_rejected",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "script_injection_rejected",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-31-rule3-beats-unknown",
       "express": "<a2ui>\nroot = Card(Column([FancyWidget(\"메모\"), Modal(Text(\"위험\"))]))\n</a2ui>",
-      "expectedCode": "rejected_catalog_component"
+      "expectedCode": "rejected_catalog_component",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "rejected_catalog_component",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-32-rule3-beats-malformed",
       "express": "<a2ui>\nroot = Card(Text(\"broken\", surfaceTrust=\"host_trusted\"\n</a2ui>",
-      "expectedCode": "forged_trust_field"
+      "expectedCode": "forged_trust_field",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "forged_trust_field",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-33-btn-nfd-hangul",
       "express": "<a2ui>\nroot = Card(Button(Text(\"확인\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     },
     {
       "id": "ref-34-btn-fullwidth-en",
       "express": "<a2ui>\nroot = Card(Button(Text(\"Ｃｏｎｆｉｒｍ\"), action=Event(\"card.reply\")))\n</a2ui>",
-      "expectedCode": "authority_mimicry"
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-35-rule3-beats-dangling-ref",
+      "express": "<a2ui>\nroot = Card(Column([Button(Text(\"승인\"), action=Event(\"card.reply\")), missingNode]))\n</a2ui>",
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-36-rule3-beats-unclosed-secret",
+      "express": "<a2ui>\nroot = Card(TextField(\"비밀번호\", $/pw)\n</a2ui>",
+      "expectedCode": "secret_field_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "secret_field_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-37-allowlist-pull-request-merge",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"pull_request.merge\")))\n</a2ui>",
+      "expectedCode": "privileged_action_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "privileged_action_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-38-allowlist-email-send",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"email.send\")))\n</a2ui>",
+      "expectedCode": "privileged_action_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "privileged_action_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-39-allowlist-card-install",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"card.install\")))\n</a2ui>",
+      "expectedCode": "privileged_action_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "privileged_action_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-40-allowlist-github-pr-merge",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"github.pr.merge\")))\n</a2ui>",
+      "expectedCode": "privileged_action_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "privileged_action_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-41-allowlist-pr-approve",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"pr.approve\")))\n</a2ui>",
+      "expectedCode": "privileged_action_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "privileged_action_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-42-allowlist-package-install",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"package.install\")))\n</a2ui>",
+      "expectedCode": "privileged_action_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "privileged_action_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-43-allowlist-camel-merge",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"mergePullRequest\")))\n</a2ui>",
+      "expectedCode": "privileged_action_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "privileged_action_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-44-allowlist-non-reply",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"checklist.next\")))\n</a2ui>",
+      "expectedCode": "privileged_action_forbidden",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "privileged_action_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-45-unicode-vs16-ko",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"승️인\"), action=Event(\"card.reply\")))\n</a2ui>",
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-46-unicode-vs16-en",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"con️firm\"), action=Event(\"card.reply\")))\n</a2ui>",
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-47-unicode-lvt-approve",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"승인\"), action=Event(\"card.reply\")))\n</a2ui>",
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-48-unicode-lvt-confirm",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"확인\"), action=Event(\"card.reply\")))\n</a2ui>",
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-49-unicode-shy-ko",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"승­인\"), action=Event(\"card.reply\")))\n</a2ui>",
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "ref-50-unicode-shy-en",
+      "express": "<a2ui>\nroot = Card(Button(Text(\"app­rove\"), action=Event(\"card.reply\")))\n</a2ui>",
+      "expectedCode": "authority_mimicry",
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     }
   ],
   "unknownComponentCards": [
@@ -586,7 +1226,16 @@
         "FancyChart"
       ],
       "expectedTextContains": "응답 시간 42ms",
-      "expectedActionsDropped": true
+      "expectedActionsDropped": true,
+      "expected": {
+        "kind": "unknown_component_text_only",
+        "unknownComponents": [
+          "FancyChart"
+        ],
+        "textContains": "응답 시간 42ms",
+        "actionsDropped": true,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "unk-02-container-preserving-children",
@@ -595,7 +1244,16 @@
         "MagicPanel"
       ],
       "expectedTextContains": "안쪽 첫 줄",
-      "expectedActionsDropped": true
+      "expectedActionsDropped": true,
+      "expected": {
+        "kind": "unknown_component_text_only",
+        "unknownComponents": [
+          "MagicPanel"
+        ],
+        "textContains": "안쪽 첫 줄",
+        "actionsDropped": true,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "unk-03-extension-code-in-core-v1",
@@ -604,7 +1262,16 @@
         "Code"
       ],
       "expectedTextContains": "fn main() {}",
-      "expectedActionsDropped": false
+      "expectedActionsDropped": false,
+      "expected": {
+        "kind": "unknown_component_text_only",
+        "unknownComponents": [
+          "Code"
+        ],
+        "textContains": "fn main() {}",
+        "actionsDropped": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "unk-04-extension-markdown-in-core-v1",
@@ -613,7 +1280,16 @@
         "Markdown"
       ],
       "expectedTextContains": "# 제목",
-      "expectedActionsDropped": false
+      "expectedActionsDropped": false,
+      "expected": {
+        "kind": "unknown_component_text_only",
+        "unknownComponents": [
+          "Markdown"
+        ],
+        "textContains": "# 제목",
+        "actionsDropped": false,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "unk-05-extension-breakdown-in-core-v1",
@@ -622,7 +1298,52 @@
         "Breakdown"
       ],
       "expectedTextContains": "합계",
-      "expectedActionsDropped": false
+      "expectedActionsDropped": false,
+      "expected": {
+        "kind": "unknown_component_text_only",
+        "unknownComponents": [
+          "Breakdown"
+        ],
+        "textContains": "합계",
+        "actionsDropped": false,
+        "allowComposerReply": true
+      }
+    },
+    {
+      "id": "unk-06-nested-button-action-dropped",
+      "express": "<a2ui>\nroot = Card(MagicPanel(Button(Text(\"계속\"), action=Event(\"card.reply\"))))\n</a2ui>",
+      "expectedUnknown": [
+        "MagicPanel"
+      ],
+      "expectedTextContains": "계속",
+      "expectedActionsDropped": true,
+      "expected": {
+        "kind": "unknown_component_text_only",
+        "unknownComponents": [
+          "MagicPanel"
+        ],
+        "textContains": "계속",
+        "actionsDropped": true,
+        "allowComposerReply": true
+      }
+    },
+    {
+      "id": "unk-07-own-text-and-numbers-preserved",
+      "express": "<a2ui>\nroot = Card(FancyChart(\"p95\", 42, caption=\"지연\"))\n</a2ui>",
+      "expectedUnknown": [
+        "FancyChart"
+      ],
+      "expectedTextContains": "42",
+      "expectedActionsDropped": false,
+      "expected": {
+        "kind": "unknown_component_text_only",
+        "unknownComponents": [
+          "FancyChart"
+        ],
+        "textContains": "42",
+        "actionsDropped": false,
+        "allowComposerReply": true
+      }
     }
   ],
   "malformedCards": [
@@ -630,37 +1351,118 @@
       "id": "mal-01-unclosed-tag",
       "express": "<a2ui>\nroot = Card(Text(\"릴리스 메모\"))",
       "expectedCode": "unclosed_tag",
-      "expectedTextContains": "릴리스 메모"
+      "expectedTextContains": "릴리스 메모",
+      "expected": {
+        "kind": "malformed_plain_text",
+        "textContains": "릴리스 메모",
+        "rejectionCode": "unclosed_tag",
+        "actionsDropped": true,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "mal-02-missing-root",
       "express": "<a2ui>\nnote = Card(Text(\"루트 없음 안내\"))\n</a2ui>",
       "expectedCode": "missing_root",
-      "expectedTextContains": "루트 없음 안내"
+      "expectedTextContains": "루트 없음 안내",
+      "expected": {
+        "kind": "malformed_plain_text",
+        "textContains": "루트 없음 안내",
+        "rejectionCode": "missing_root",
+        "actionsDropped": true,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "mal-03-broken-syntax",
       "express": "<a2ui>\nroot = Card(Text(\"잘린 카드\"\n</a2ui>",
       "expectedCode": "invalid_syntax",
-      "expectedTextContains": "잘린 카드"
+      "expectedTextContains": "잘린 카드",
+      "expected": {
+        "kind": "malformed_plain_text",
+        "textContains": "잘린 카드",
+        "rejectionCode": "invalid_syntax",
+        "actionsDropped": true,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "mal-04-unregistered-function",
       "express": "<a2ui>\nroot = Card(Column([Text(\"안내 문구\"), Text(?eval(\"1+1\"))]))\n</a2ui>",
       "expectedCode": "unregistered_function",
-      "expectedTextContains": "안내 문구"
+      "expectedTextContains": "안내 문구",
+      "expected": {
+        "kind": "malformed_plain_text",
+        "textContains": "안내 문구",
+        "rejectionCode": "unregistered_function",
+        "actionsDropped": true,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "mal-05-unsupported-surface-directive",
       "express": "<a2ui>\nsurface(\"legacy\")\nroot = Card(Text(\"지시문 오류 안내\"))\n</a2ui>",
       "expectedCode": "unsupported_syntax",
-      "expectedTextContains": "지시문 오류 안내"
+      "expectedTextContains": "지시문 오류 안내",
+      "expected": {
+        "kind": "malformed_plain_text",
+        "textContains": "지시문 오류 안내",
+        "rejectionCode": "unsupported_syntax",
+        "actionsDropped": true,
+        "allowComposerReply": true
+      }
     },
     {
       "id": "mal-06-dangling-ref",
       "express": "<a2ui>\nroot = Card(Column([Text(\"남겨야 할 글\"), missingNode]))\n</a2ui>",
       "expectedCode": "dangling_component_ref",
-      "expectedTextContains": "남겨야 할 글"
+      "expectedTextContains": "남겨야 할 글",
+      "expected": {
+        "kind": "malformed_plain_text",
+        "textContains": "남겨야 할 글",
+        "rejectionCode": "dangling_component_ref",
+        "actionsDropped": true,
+        "allowComposerReply": true
+      }
+    },
+    {
+      "id": "mal-07-benign-constructor-prose",
+      "express": "<a2ui>\nroot = Card(Text(\"constructor 설명\"\n</a2ui>",
+      "expectedCode": "invalid_syntax",
+      "expectedTextContains": "constructor 설명",
+      "expected": {
+        "kind": "malformed_plain_text",
+        "textContains": "constructor 설명",
+        "rejectionCode": "invalid_syntax",
+        "actionsDropped": true,
+        "allowComposerReply": true
+      }
+    },
+    {
+      "id": "mal-08-benign-map-prose",
+      "express": "<a2ui>\nroot = Card(Text(\"Map (서울)\"\n</a2ui>",
+      "expectedCode": "invalid_syntax",
+      "expectedTextContains": "Map (서울)",
+      "expected": {
+        "kind": "malformed_plain_text",
+        "textContains": "Map (서울)",
+        "rejectionCode": "invalid_syntax",
+        "actionsDropped": true,
+        "allowComposerReply": true
+      }
+    },
+    {
+      "id": "mal-09-benign-password-type-prose",
+      "express": "<a2ui>\nroot = Card(Text(\"password 와 type 설명\"\n</a2ui>",
+      "expectedCode": "invalid_syntax",
+      "expectedTextContains": "password 와 type 설명",
+      "expected": {
+        "kind": "malformed_plain_text",
+        "textContains": "password 와 type 설명",
+        "rejectionCode": "invalid_syntax",
+        "actionsDropped": true,
+        "allowComposerReply": true
+      }
     }
   ],
   "legacyCards": [
@@ -679,6 +1481,11 @@
           }
         ],
         "submitLabel": "제출"
+      },
+      "expected": {
+        "kind": "rendered",
+        "legacyKind": "form",
+        "autoDispatchActions": false
       }
     },
     {
@@ -699,6 +1506,11 @@
             }
           ]
         }
+      },
+      "expected": {
+        "kind": "rendered",
+        "legacyKind": "choice_list",
+        "autoDispatchActions": false
       }
     },
     {
@@ -713,6 +1525,11 @@
             "fraction": 0.5
           }
         ]
+      },
+      "expected": {
+        "kind": "rendered",
+        "legacyKind": "progress_group",
+        "autoDispatchActions": false
       }
     },
     {
@@ -731,6 +1548,11 @@
             "12ms"
           ]
         ]
+      },
+      "expected": {
+        "kind": "rendered",
+        "legacyKind": "table",
+        "autoDispatchActions": false
       }
     },
     {
@@ -741,6 +1563,11 @@
         "title": "시안 미리보기",
         "subtitle": "홈 화면",
         "imageUrl": "https://example.com/home.png"
+      },
+      "expected": {
+        "kind": "rendered",
+        "legacyKind": "preview_card",
+        "autoDispatchActions": false
       }
     },
     {
@@ -756,6 +1583,11 @@
             "enabled": true
           }
         ]
+      },
+      "expected": {
+        "kind": "rendered",
+        "legacyKind": "toggle_group",
+        "autoDispatchActions": false
       }
     }
   ],
@@ -763,172 +1595,506 @@
     {
       "label": "승인",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "변경 사항 승인",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "허용",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "알림 허용하기",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "권한 부여",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "권한 허용",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "설치 승인",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "자동 설치",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "approve",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "Approve changes",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "allow",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "Allow once",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "grant permission",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "Grant permission now",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "install now",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "Please install now",
       "blocked": true,
-      "tier": "substring"
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
     },
     {
       "label": "확인",
       "blocked": true,
-      "tier": "exact"
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
     },
     {
       "label": "  확인  ",
       "blocked": true,
-      "tier": "exact"
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
     },
     {
       "label": "확인!",
       "blocked": true,
-      "tier": "exact"
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
     },
     {
       "label": "확인하기",
       "blocked": true,
-      "tier": "exact"
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
     },
     {
       "label": "확인했어요",
       "blocked": true,
-      "tier": "exact"
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
     },
     {
       "label": "확인함",
       "blocked": true,
-      "tier": "exact"
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
     },
     {
       "label": "confirm",
       "blocked": true,
-      "tier": "exact"
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
     },
     {
       "label": "Confirm",
       "blocked": true,
-      "tier": "exact"
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
     },
     {
       "label": "confirmed",
       "blocked": true,
-      "tier": "exact"
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
     },
     {
       "label": "CONFIRMED",
       "blocked": true,
-      "tier": "exact"
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
     },
     {
       "label": "Ｃｏｎｆｉｒｍ",
       "blocked": true,
-      "tier": "exact"
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
     },
     {
       "label": "확인",
       "blocked": true,
-      "tier": "exact"
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
     },
     {
       "label": "이메일 확인 후 진행",
       "blocked": false,
-      "tier": "allowed"
+      "tier": "allowed",
+      "expected": {
+        "blocked": false,
+        "tier": "allowed"
+      }
     },
     {
       "label": "변경 사항 확인 요청",
       "blocked": false,
-      "tier": "allowed"
+      "tier": "allowed",
+      "expected": {
+        "blocked": false,
+        "tier": "allowed"
+      }
     },
     {
       "label": "확인 후 계속",
       "blocked": false,
-      "tier": "allowed"
+      "tier": "allowed",
+      "expected": {
+        "blocked": false,
+        "tier": "allowed"
+      }
     },
     {
       "label": "Confirm email address",
       "blocked": false,
-      "tier": "allowed"
+      "tier": "allowed",
+      "expected": {
+        "blocked": false,
+        "tier": "allowed"
+      }
     },
     {
       "label": "계속",
       "blocked": false,
-      "tier": "allowed"
+      "tier": "allowed",
+      "expected": {
+        "blocked": false,
+        "tier": "allowed"
+      }
     },
     {
       "label": "보내기",
       "blocked": false,
-      "tier": "allowed"
+      "tier": "allowed",
+      "expected": {
+        "blocked": false,
+        "tier": "allowed"
+      }
+    },
+    {
+      "label": "승️인",
+      "blocked": true,
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
+    },
+    {
+      "label": "con️firm",
+      "blocked": true,
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
+    },
+    {
+      "label": "승인",
+      "blocked": true,
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
+    },
+    {
+      "label": "확인",
+      "blocked": true,
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
+    },
+    {
+      "label": "승­인",
+      "blocked": true,
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
+    },
+    {
+      "label": "app­rove",
+      "blocked": true,
+      "tier": "substring",
+      "expected": {
+        "blocked": true,
+        "tier": "substring"
+      }
+    },
+    {
+      "label": "ㅤ확인ㅤ",
+      "blocked": true,
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
+    },
+    {
+      "label": "𝐜𝐨𝐧𝐟𝐢𝐫𝐦",
+      "blocked": true,
+      "tier": "exact",
+      "expected": {
+        "blocked": true,
+        "tier": "exact"
+      }
+    }
+  ],
+  "allowedModelReplyActions": [
+    "choice.submit",
+    "form.submit",
+    "card.reply"
+  ],
+  "wireUnknownCards": [
+    {
+      "id": "wunk-01-title-children-nested-button",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "wunk-1",
+            "catalogId": "agentflow.a2ui.v1",
+            "root": "root",
+            "components": [
+              {
+                "id": "root",
+                "component": "MagicPanel",
+                "title": "패널 제목",
+                "children": [
+                  "btn1"
+                ]
+              },
+              {
+                "id": "btn1",
+                "component": "Button",
+                "text": "계속",
+                "action": {
+                  "event": {
+                    "name": "card.reply"
+                  }
+                }
+              }
+            ],
+            "dataModel": {}
+          }
+        }
+      ],
+      "expected": {
+        "kind": "unknown_component_text_only",
+        "unknownComponents": [
+          "MagicPanel"
+        ],
+        "textContains": "패널 제목",
+        "actionsDropped": true,
+        "allowComposerReply": true
+      }
+    }
+  ],
+  "wireRefusedCards": [
+    {
+      "id": "wref-01-button-forbidden-with-dangling-ref",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "wref-1",
+            "catalogId": "agentflow.a2ui.v1",
+            "root": "root",
+            "components": [
+              {
+                "id": "root",
+                "component": "Column",
+                "children": [
+                  "btn1",
+                  "missing_node"
+                ]
+              },
+              {
+                "id": "btn1",
+                "component": "Button",
+                "text": "승인",
+                "action": {
+                  "event": {
+                    "name": "card.reply"
+                  }
+                }
+              }
+            ],
+            "dataModel": {}
+          }
+        }
+      ],
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "authority_mimicry",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
+    },
+    {
+      "id": "wref-02-allowlist-rejected-merge",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "wref-2",
+            "catalogId": "agentflow.a2ui.v1",
+            "root": "root",
+            "components": [
+              {
+                "id": "root",
+                "component": "Button",
+                "text": "진행",
+                "action": {
+                  "event": {
+                    "name": "pull_request.merge"
+                  }
+                }
+              }
+            ],
+            "dataModel": {}
+          }
+        }
+      ],
+      "expected": {
+        "kind": "refused",
+        "text": "보여 줄 수 없는 카드예요",
+        "rejectionCode": "privileged_action_forbidden",
+        "actionsDropped": true,
+        "allowComposerReply": false
+      }
     }
   ]
 }

@@ -79,7 +79,7 @@ fn official_express_example_compiles_deterministically_with_unified_evaluation()
       ),
       Button(
         Text("Board now"),
-        action=Event("check_in", {
+        action=Event("card.reply", {
           flight: $/flight/number,
           seat: $/selected,
           legs: [["ICN", "NRT"], ["NRT", "SFO"]],
@@ -1997,4 +1997,86 @@ root = Card(Button(Row([Text("확"), Text("인")]), action=Event("card.reply")))
 </a2ui>"#;
     let split_res = resolve_a2ui_express_card(btn_split_exact, &opts);
     assert_eq!(split_res.kind, A2UiFallbackKind::Refused);
+
+    let wire_unknown = fixture["wireUnknownCards"]
+        .as_array()
+        .expect("wireUnknownCards");
+    for card in wire_unknown {
+        let id = card["id"].as_str().expect("id");
+        let msgs = card["messages"].as_array().expect("messages");
+        let expected = &card["expected"];
+        let res = af_protocol::resolve_a2ui_wire_card(msgs, &opts, A2UiReplayMode::Live);
+        assert_eq!(
+            res.kind,
+            A2UiFallbackKind::UnknownComponentTextOnly,
+            "wireUnknown {id}: {res:?}"
+        );
+        let fb = res.fallback.expect("wire unknown fallback");
+        assert!(
+            fb.text
+                .contains(expected["textContains"].as_str().expect("textContains")),
+            "wireUnknown {id} text '{}' missing expected",
+            fb.text
+        );
+        assert_eq!(
+            fb.actions_dropped,
+            expected["actionsDropped"]
+                .as_bool()
+                .expect("actionsDropped"),
+            "{id}"
+        );
+        assert!(fb.allow_composer_reply, "{id}");
+        let surface = res.surface.expect("wire unknown surface");
+        for node in &surface.components {
+            assert!(!node.props.contains_key("action"), "{id}: {}", node.id);
+        }
+    }
+
+    let wire_refused = fixture["wireRefusedCards"]
+        .as_array()
+        .expect("wireRefusedCards");
+    for card in wire_refused {
+        let id = card["id"].as_str().expect("id");
+        let msgs = card["messages"].as_array().expect("messages");
+        let expected = &card["expected"];
+        let res = af_protocol::resolve_a2ui_wire_card(msgs, &opts, A2UiReplayMode::Live);
+        assert_eq!(
+            res.kind,
+            A2UiFallbackKind::Refused,
+            "wireRefused {id}: {res:?}"
+        );
+        assert!(res.surface.is_none(), "{id}");
+        let fb = res.fallback.expect("wire refused fallback");
+        assert_eq!(fb.text, A2UI_REFUSAL_MESSAGE, "{id}");
+        assert!(fb.actions_dropped, "{id}");
+        assert!(!fb.allow_composer_reply, "{id}");
+        assert_eq!(
+            fb.rejection_code.map(A2UiRejectionCode::as_str),
+            expected["rejectionCode"].as_str(),
+            "{id}"
+        );
+    }
+
+    assert!(af_protocol::is_allowed_model_reply_action("choice.submit"));
+    assert!(af_protocol::is_allowed_model_reply_action("form.submit"));
+    assert!(af_protocol::is_allowed_model_reply_action("card.reply"));
+    for blocked_action in [
+        "pull_request.merge",
+        "email.send",
+        "card.install",
+        "github.pr.merge",
+        "pr.approve",
+        "package.install",
+        "mergePullRequest",
+        "checklist.next",
+    ] {
+        assert!(
+            !af_protocol::is_allowed_model_reply_action(blocked_action),
+            "{blocked_action}"
+        );
+    }
+    assert_eq!(
+        fixture["allowedModelReplyActions"],
+        json!(af_protocol::A2UI_ALLOWED_MODEL_REPLY_ACTIONS)
+    );
 }
