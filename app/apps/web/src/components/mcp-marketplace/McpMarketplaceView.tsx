@@ -7,6 +7,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CloudDownload,
   PlugZap,
+  Plus,
   RefreshCw,
   Search,
   Settings2,
@@ -28,7 +29,9 @@ import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useProviderChoices } from "@/lib/provider-choices";
+import { McpCustomDialog } from "./McpCustomDialog";
 import { type BotOptionItem, McpInstallDrawer } from "./McpInstallDrawer";
+import { McpOAuthActions, McpOAuthBadge } from "./McpOAuthControls";
 import { McpRemoteCatalogDialog } from "./McpRemoteCatalogDialog";
 import { evaluateMcpInstallState, searchUsableMcpTools } from "./mcp-install-state";
 
@@ -159,6 +162,7 @@ export function McpMarketplaceView({
   const [search, setSearch] = useState("");
   const [toolSearch, setToolSearch] = useState("");
   const [remoteOpen, setRemoteOpen] = useState(false);
+  const [customOpen, setCustomOpen] = useState(false);
   const [selectedEntry, setSelectedEntry] = useState<McpCatalogEntry | null>(null);
   const [selectedExisting, setSelectedExisting] = useState<McpMarketplaceInstallView | null>(null);
   const [wizardKind, setWizardKind] = useState<ExternalConnectorKind | null>(null);
@@ -383,6 +387,10 @@ export function McpMarketplaceView({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+          <Button type="button" size="sm" variant="outline" onClick={() => setCustomOpen(true)}>
+            <Plus className="mr-1.5 size-3.5" />
+            {t("mcp.custom.open")}
+          </Button>
           <Button type="button" size="sm" variant="outline" onClick={() => setRemoteOpen(true)}>
             <CloudDownload className="mr-1.5 size-3.5" />
             {t("mcp.remote.open")}
@@ -413,6 +421,18 @@ export function McpMarketplaceView({
           </p>
         ) : null}
       </div>
+      {customOpen ? (
+        <McpCustomDialog
+          onClose={() => setCustomOpen(false)}
+          onInstalled={(install) => {
+            setCustomOpen(false);
+            setActionError(null);
+            setStatusMessage(t("mcp.custom.added", { name: install.titleKo }));
+            void queryClient.invalidateQueries({ queryKey: ["mcp-marketplace", "installs"] });
+            runTestInstall(install.installId);
+          }}
+        />
+      ) : null}
       <McpRemoteCatalogDialog
         open={remoteOpen}
         onOpenChange={setRemoteOpen}
@@ -494,6 +514,7 @@ export function McpMarketplaceView({
                       >
                         {evaluation.permissionLabel}
                       </span>
+                      <McpOAuthBadge install={install} />
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-2xs text-fg3">
                       <span className="truncate font-mono">{install.pinnedVersion}</span>
@@ -543,6 +564,24 @@ export function McpMarketplaceView({
                     >
                       {install.enabled ? "끄기" : "켜기"}
                     </Button>
+                    <McpOAuthActions
+                      install={install}
+                      disabled={testingThis || uninstallingThis}
+                      onChanged={(message) => {
+                        setActionError(null);
+                        setStatusMessage(message);
+                        void queryClient.invalidateQueries({
+                          queryKey: ["mcp-marketplace", "installs"],
+                        });
+                      }}
+                      onError={(message) => {
+                        setStatusMessage(null);
+                        setActionError(message);
+                        void queryClient.invalidateQueries({
+                          queryKey: ["mcp-marketplace", "installs"],
+                        });
+                      }}
+                    />
                     {catEntry ? (
                       <Button
                         type="button"
@@ -602,7 +641,7 @@ export function McpMarketplaceView({
                     key={`${match.installId}:${match.tool.name}`}
                     data-testid={`mcp-tool-item-${match.installId}-${match.tool.name}`}
                     title={match.tool.description ?? undefined}
-                    className="badge font-mono text-3xs"
+                    className="badge max-w-full shrink whitespace-normal break-all font-mono text-3xs"
                   >
                     {match.tool.name} · {match.installId} · {match.permissionLabel}
                   </span>

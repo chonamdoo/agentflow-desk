@@ -60,6 +60,7 @@ export const UpdateStatus = z.object({
   canRollback: z.boolean(),
   /** Set when the launcher could not start the pinned version and fell back. */
   warning: z.string().nullable(),
+  checkConfigured: z.boolean().optional(),
   cliUpdateSummary: z.array(ProviderCliUpdateSummaryItem).optional(),
 });
 export type UpdateStatus = z.infer<typeof UpdateStatus>;

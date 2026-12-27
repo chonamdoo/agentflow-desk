@@ -87,25 +87,8 @@ function StatefulLimitsEditor({
 }) {
   const [draft, setDraft] = useState(initial);
   const [tuning, setTuning] = useState<TuningDraft>({
-    requireCi: true,
-    auditCommand: null,
-    maxFixAttempts: 2,
-    watchTimeoutMin: 30,
     learnFromReviews: true,
     spotCheckPercent: 0,
-    minBacklog: 0,
-    discoveryIntervalMin: 360,
-    discoveryPerRound: 3,
-    maxIssuesPerRound: 3,
-    scoutProvider: "auto" as const,
-    scoutModel: null,
-    builderProvider: "auto" as const,
-    builderModel: null,
-    docsBuilderProvider: "auto" as const,
-    docsBuilderModel: null,
-    reviewerProvider: "auto" as const,
-    reviewerModel: null,
-    reviewerFallback: "builder" as const,
   });
   return (
     <LimitsEditor

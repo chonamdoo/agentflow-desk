@@ -52,7 +52,6 @@ import {
   type SpotCheckEntry,
   specHeld,
   spotCheckShare,
-  stripBudgetUsd,
   Timestamp,
   VisionResponse,
   WorkType,
@@ -267,11 +266,20 @@ function heldRetryInfo(
 }
 
 const RUST_STEPS: Record<string, FactoryWorkItem["step"]> = {
+  candidate: "intake",
+  ignored: "ignored",
   queued: "queued",
   building: "implement",
   verifying: "review",
+  publishing: "review",
+  gates: "review",
+  ci: "review",
   ready: "merge",
   watching: "merge",
+  merged: "done",
+  reverted: "stopped",
+  rejected: "stopped",
+  failed: "stopped",
 };
 
 function rustStopReason(data: Record<string, unknown>): string | null {
@@ -336,7 +344,7 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
     typeof stateObj.work_type === "string" && stateObj.work_type ? stateObj.work_type : null;
   const type = WorkType.safeParse(workType);
   const previous = isRecord(dataObj.previous) ? dataObj.previous : {};
-  const stepStage = rawStage === "held" ? previous.stage : rawStage;
+  const stepStage = rawStage === "held" ? previous.stage : (stateObj.step ?? rawStage);
   const specState = adaptSpecApproval(stateObj.specApproval, entry.updatedAt)?.state ?? null;
   const designing =
     type.data === "feature" &&
@@ -353,6 +361,9 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
     stage,
     heldRetry: held.heldRetry,
     step: designing ? "analyze" : typeof stepStage === "string" ? RUST_STEPS[stepStage] : undefined,
+    attempts: typeof stateObj.fixAttempts === "number" ? stateObj.fixAttempts : 0,
+    maxFixAttempts:
+      typeof stateObj.maxFixAttempts === "number" ? stateObj.maxFixAttempts : undefined,
     type: type.success ? type.data : null,
     workType,
     trust,
@@ -427,7 +438,6 @@ export function adaptFactoryItemResponse(raw: unknown): AdaptedFactoryItemRespon
       reviewerNote: null,
       review: null,
       checks: [],
-      attempts: 0,
       mergeSha: typeof data.merge_sha === "string" ? data.merge_sha : null,
       revertOf: null,
       triageRequestedAt: null,
@@ -614,6 +624,41 @@ const savedMode = SetAutonomyModeResponse.pick({ projectId: true, mode: true }).
   factoryLimits: serverLimits.transform(fromServerLimitsPayload).pipe(FactoryLimits).nullable(),
 });
 
+function toServerAutonomyRequest({ mode, limits, tuning }: SetAutonomyModeRequestInit) {
+  return {
+    mode,
+    ...(limits
+      ? {
+          limits: {
+            maxConcurrentBuilds: limits.maxConcurrentSessions,
+            maxOpenPrs: limits.maxOpenPrs,
+            dailyBudgetUsd: limits.dailyBudget?.usd,
+            itemBudgetUsd: limits.itemBudget?.usd,
+            consecutiveFailureLimit: limits.pauseAfterConsecutiveFailures,
+            maxReviewableLines: limits.maxReviewableLines,
+            maxReviewableFiles: limits.maxReviewableFiles,
+            maxFixAttempts: limits.maxFixAttempts,
+            protectedPaths: limits.protectedPaths,
+            trustedAuthors: limits.trustedAuthors,
+            intakeBatchLimit: limits.intakeBatchLimit,
+            ciGraceSeconds: limits.ciGraceSeconds,
+            mainCiWatchSeconds: limits.mainCiWatchSeconds,
+            specApproval: limits.specApproval,
+            postMergeWatch: limits.postMergeWatch,
+          },
+        }
+      : {}),
+    ...(tuning
+      ? {
+          tuning: {
+            spotCheckPercent: tuning.spotCheckPercent,
+            learnFromReviews: tuning.learnFromReviews,
+          },
+        }
+      : {}),
+  };
+}
+
 function parseSavedMode(value: unknown): SetAutonomyModeResponse {
   if (!isRecord(value) || !("ok" in value || "autonomyMode" in value || "factoryLimits" in value)) {
     return SetAutonomyModeResponse.parse(value);
@@ -696,22 +741,9 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
     scorecard: (id, days) =>
       get(`${p(id)}/factory/scorecard?days=${days}`, (v) => FactoryScorecard.parse(v)),
     setMode: async (id, req) => {
-      const { limits } = req;
-      const payload = limits
-        ? {
-            ...req,
-            limits: {
-              ...limits,
-              dailyBudget: stripBudgetUsd(limits.dailyBudget),
-              itemBudget: stripBudgetUsd(limits.itemBudget),
-              dailyBudgetUsd: limits.dailyBudget?.usd,
-              itemBudgetUsd: limits.itemBudget?.usd,
-              maxConcurrentBuilds: limits.maxConcurrentSessions,
-              consecutiveFailureLimit: limits.pauseAfterConsecutiveFailures,
-            },
-          }
-        : req;
-      const saved = parseSavedMode(await call<unknown>("PUT", `${p(id)}/autonomy`, payload));
+      const saved = parseSavedMode(
+        await call<unknown>("PUT", `${p(id)}/autonomy`, toServerAutonomyRequest(req)),
+      );
       if (saved.projectId !== id || saved.mode !== req.mode) {
         throw new Error("The server confirmed a different project or mode");
       }

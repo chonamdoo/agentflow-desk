@@ -255,7 +255,7 @@ export const GithubNewComment = z.object({
   createdAt: Timestamp,
   url: z.url(),
   /** Posted by CodeDen itself (carries its hidden marker); never triggers automations. */
-  fromCodeden: z.boolean(),
+  fromSelf: z.boolean(),
 });
 export type GithubNewComment = z.infer<typeof GithubNewComment>;
 const prPayload = { pr: GithubPr };

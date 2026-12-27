@@ -152,6 +152,34 @@ export const LspManualInstallGuideSchema = z.object({
 });
 export type LspManualInstallGuide = z.infer<typeof LspManualInstallGuideSchema>;
 
+export const LspInstallProposalSchema = z.object({
+  approvalId: z.string().min(1),
+  intentHash: z.string().min(1),
+  version: z.string(),
+  source: z.object({
+    officialProvider: z.string(),
+    httpsUrl: z.string(),
+    sha256: z.string(),
+    sizeBytes: z.number().int().nonnegative(),
+  }),
+  targetPath: z.string(),
+  requiredPermissions: z.object({
+    outboundDomain: z.string(),
+    writeDir: z.string(),
+    executableMode: z.string(),
+    toolchainInvocation: z.boolean(),
+    readScope: z.string(),
+  }),
+  expiresAtMs: z.number(),
+});
+export type LspInstallProposal = z.infer<typeof LspInstallProposalSchema>;
+
+export const LspPendingProposalSchema = z.object({
+  proposal: LspInstallProposalSchema,
+  proposalCard: z.object({ surfaceId: z.string().min(1) }),
+});
+export type LspPendingProposal = z.infer<typeof LspPendingProposalSchema>;
+
 export const LspServerDiscoverySchema = z.object({
   language: LspLanguageSchema,
   serverName: z.string(),
@@ -171,6 +199,7 @@ export const LspServerDiscoverySchema = z.object({
   directDownloadEnabled: z.boolean().optional(),
   installMode: LspInstallModeSchema.optional(),
   unavailableCode: LspUnavailableCodeSchema.nullable().optional(),
+  pendingProposal: LspPendingProposalSchema.optional(),
 });
 export type LspServerDiscovery = z.infer<typeof LspServerDiscoverySchema>;
 

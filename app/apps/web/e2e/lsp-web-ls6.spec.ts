@@ -379,7 +379,7 @@ test.describe("LS6 web code analysis on a real Desk server", () => {
     });
   });
 
-  test("managed install proposal waits for desktop approval and the browser never approves or installs", async ({
+  test("the owner reviews a managed install proposal in the browser and rejects it without installing", async ({
     browser,
   }) => {
     test.setTimeout(150_000);
@@ -429,22 +429,23 @@ test.describe("LS6 web code analysis on a real Desk server", () => {
       const { ctx, page } = await openFile(browser, server, sessionId, "src/main.rs");
       const installCalls: string[] = [];
       page.on("request", (req) => {
-        if (req.url().includes("/api/lsp/install")) installCalls.push(req.url());
+        if (req.url().includes("/api/lsp/install")) installCalls.push(req.postData() ?? "");
       });
       const region = await openCodeIntel(page);
       const card = region.getByRole("group", { name: "rust-analyzer 설치 안내" });
       await expect(card).toBeVisible({ timeout: 15_000 });
-      await expect(card.getByText("데스크톱 앱 승인 대기")).toBeVisible();
-      await expect(card.getByRole("status")).toContainText("브라우저에서는 승인할 수 없습니다");
-      await expect(card.getByRole("button", { name: /승인/ })).toHaveCount(0);
+      await expect(card.getByText("설치 승인 대기")).toBeVisible();
+      const proposal = card.getByTestId("lsp-install-proposal");
+      await expect(proposal).toContainText("2026-03-01");
+      await expect(proposal).toContainText("a".repeat(64));
+      await expect(proposal.getByRole("button", { name: "설치 승인" })).toBeEnabled();
       await shot(page, "ls6-install-pending-approval.png");
 
-      const cancelRes = await fetch(`${server.url}/api/lsp/install/cancel`, {
-        method: "POST",
-        headers: owner,
-        body: JSON.stringify({ approvalId }),
-      });
-      expect(cancelRes.status).toBe(200);
+      await proposal.getByRole("button", { name: "거절" }).click();
+      await expect(card.getByText("설치를 취소함")).toBeVisible({ timeout: 15_000 });
+      expect(installCalls.map((body) => JSON.parse(body))).toEqual([
+        expect.objectContaining({ action: "lsp.install.cancel", approvalId }),
+      ]);
       await page.reload({ waitUntil: "domcontentloaded" });
       await page.keyboard.press("Alt+2");
       await page.getByRole("tab", { name: "폴더", exact: true }).first().click();
@@ -456,12 +457,12 @@ test.describe("LS6 web code analysis on a real Desk server", () => {
       await shot(page, "ls6-install-cancelled.png");
       await cancelledCard.getByRole("button", { name: "다시 확인" }).click();
       await expect(cancelledCard.getByText("설치를 취소함")).toHaveCount(0, { timeout: 15_000 });
-      await expect(cancelledCard.getByText("데스크톱 앱 승인 대기")).toHaveCount(0);
+      await expect(cancelledCard.getByText("설치 승인 대기")).toHaveCount(0);
       await expect(cancelledCard.getByRole("button", { name: "다시 확인" })).toBeEnabled();
 
       const tools = join(server.home, "tools", "lsp", "rust-analyzer");
       expect(existsSync(tools)).toBe(false);
-      expect(installCalls).toEqual([]);
+      expect(installCalls).toHaveLength(1);
       await ctx.close();
     } finally {
       await server.stop();

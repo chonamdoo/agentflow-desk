@@ -25,7 +25,7 @@ export type McpCatalogEntryId = z.infer<typeof McpCatalogEntryId>;
 export const McpMarketplaceInstallId = z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/);
 export type McpMarketplaceInstallId = z.infer<typeof McpMarketplaceInstallId>;
 
-export const McpVaultRefSchema = z.string().regex(/^vault:mcp\.[a-z0-9-]+\.[A-Za-z0-9_]+$/);
+export const McpVaultRefSchema = z.string().regex(/^vault:mcp\.[a-z0-9-]+(\.[A-Za-z0-9_-]+)+$/);
 export type McpVaultRef = z.infer<typeof McpVaultRefSchema>;
 
 export const McpMarketplaceTrustTier = z.enum([
@@ -307,35 +307,90 @@ export const McpMarketplaceInstallRequest = z
   .strict();
 export type McpMarketplaceInstallRequest = z.infer<typeof McpMarketplaceInstallRequest>;
 
-export const McpMarketplaceInstallView = z
-  .object({
-    installId: McpMarketplaceInstallId,
-    catalogId: z.string(),
-    name: z.string(),
-    titleKo: z.string(),
-    publisher: z.string(),
-    trustTier: McpMarketplaceTrustTier,
-    category: McpMarketplaceCategory,
-    transport: McpMarketplaceTransport,
-    riskTier: McpMarketplaceRiskTier,
-    pinnedVersion: z.string(),
-    enabled: z.boolean(),
-    specWithoutSecrets: McpServerSpec,
-    vaultRefs: z.record(z.string(), McpVaultRefSchema),
-    targetProviders: z.array(McpMarketplaceProviderTarget),
-    targetBotIds: z.array(z.string()),
-    toolManifestSha256: z
-      .string()
-      .regex(/^[0-9a-f]{64}$/)
-      .nullable(),
-    lastTestOk: z.boolean().nullable(),
-    lastTestError: z.string().nullable(),
-    lastToolCount: z.number().int().nonnegative().nullable(),
-    discoveredTools: z.array(McpTestTool).default([]),
-    installedAt: z.number().int().nonnegative(),
-    updatedAt: z.number().int().nonnegative(),
-  })
-  .strict();
+export const McpOAuthStatus = z.object({
+  authStatus: z.enum(["connected", "expiring", "expired", "needs_reauth"]).catch("needs_reauth"),
+  hasRefreshToken: z.boolean(),
+  expiresAt: z.number().int().nullable().optional(),
+  lastRefreshErrorCode: z.string().nullable().optional(),
+});
+export type McpOAuthStatus = z.infer<typeof McpOAuthStatus>;
+
+export const McpOAuthTokenInput = z.object({
+  accessToken: z.string().min(1),
+  refreshToken: z.string().min(1).optional(),
+  tokenEndpoint: z.string().min(1).optional(),
+  clientId: z.string().min(1).optional(),
+  clientSecret: z.string().min(1).optional(),
+  expiresIn: z.number().int().positive().optional(),
+});
+export type McpOAuthTokenInput = z.infer<typeof McpOAuthTokenInput>;
+
+export const McpCustomSpec = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("stdio"),
+    command: z.string().min(1),
+    args: z.array(z.string()),
+    env: z.record(z.string(), z.string()).optional(),
+  }),
+  z.object({
+    type: z.literal("http"),
+    url: z.string().min(1),
+    headers: z.record(z.string(), z.string()).optional(),
+  }),
+]);
+export type McpCustomSpec = z.infer<typeof McpCustomSpec>;
+
+export const McpCustomInstallRequest = z.object({
+  catalogId: z.literal("custom"),
+  installId: McpMarketplaceInstallId,
+  name: z.string().min(1),
+  transport: z.enum(["stdio", "streamable-http"]),
+  pinnedVersion: z.string().min(1),
+  specWithoutSecrets: McpCustomSpec,
+  secrets: z.record(z.string(), z.string()).default({}),
+  confirmedByOwner: z.literal(true),
+  targetProviders: z.array(McpMarketplaceProviderTarget).min(1),
+  targetBotIds: z.array(z.string().min(1).max(128)).default([]),
+});
+export type McpCustomInstallRequest = z.input<typeof McpCustomInstallRequest>;
+
+export const McpCustomPreviewTestRequest = z.object({
+  catalogId: z.literal("custom"),
+  spec: McpCustomSpec,
+  secrets: z.record(z.string(), z.string()).default({}),
+  confirmedByOwner: z.literal(true),
+});
+export type McpCustomPreviewTestRequest = z.input<typeof McpCustomPreviewTestRequest>;
+
+export const McpMarketplaceInstallView = z.object({
+  installId: McpMarketplaceInstallId,
+  catalogId: z.string(),
+  name: z.string(),
+  titleKo: z.string(),
+  publisher: z.string(),
+  trustTier: McpMarketplaceTrustTier,
+  category: McpMarketplaceCategory,
+  transport: McpMarketplaceTransport,
+  riskTier: McpMarketplaceRiskTier,
+  pinnedVersion: z.string(),
+  enabled: z.boolean(),
+  specWithoutSecrets: McpServerSpec,
+  vaultRefs: z.record(z.string(), McpVaultRefSchema),
+  targetProviders: z.array(McpMarketplaceProviderTarget),
+  targetBotIds: z.array(z.string()),
+  toolManifestSha256: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .nullable(),
+  lastTestOk: z.boolean().nullable(),
+  lastTestError: z.string().nullable(),
+  lastToolCount: z.number().int().nonnegative().nullable(),
+  discoveredTools: z.array(McpTestTool).default([]),
+  installedAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+  ownerConfirmed: z.boolean().optional(),
+  oauth: McpOAuthStatus.optional(),
+});
 export type McpMarketplaceInstallView = z.infer<typeof McpMarketplaceInstallView>;
 
 export const McpMarketplaceInstallsResponse = z

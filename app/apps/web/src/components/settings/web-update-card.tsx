@@ -140,42 +140,53 @@ export function WebUpdateCard({
     focusStatusBody();
   };
 
-  const isAvailable = evaluation.phase === "available";
-  const isCurrent = evaluation.phase === "current";
-  const isUnverified = evaluation.phase === "unverified";
-  const isOffline = evaluation.phase === "offline";
-  const isError = evaluation.phase === "error";
-  const isDisabled = evaluation.phase === "disabled";
-  const isBusy = evaluation.phase === "checking";
-  const isNeutralMark = isError || isOffline || isUnverified || isDisabled;
+  const notConfigured =
+    status?.checkConfigured === false &&
+    evaluation.phase !== "checking" &&
+    evaluation.phase !== "offline" &&
+    !queryErrorMessage &&
+    !checkFailure;
+  const phase = notConfigured ? "not-configured" : evaluation.phase;
+  const isAvailable = phase === "available";
+  const isCurrent = phase === "current";
+  const isUnverified = phase === "unverified";
+  const isOffline = phase === "offline";
+  const isError = phase === "error";
+  const isDisabled = phase === "disabled";
+  const isBusy = phase === "checking";
+  const isNeutralMark = isError || isOffline || isUnverified || isDisabled || notConfigured;
 
-  const title = isBusy
-    ? t("settings.updates.titleChecking")
-    : isOffline
-      ? t("settings.updates.titleOffline")
-      : isError
-        ? t("settings.updates.titleError")
-        : isUnverified
-          ? t("settings.updates.titleUnverified")
-          : isDisabled
-            ? t("settings.updates.titleDisabled")
-            : isCurrent
-              ? t("settings.updates.titleCurrent")
-              : t("settings.updates.titleAvailable");
+  const title = notConfigured
+    ? t("settings.updateCheck.notConfigured")
+    : isBusy
+      ? t("settings.updates.titleChecking")
+      : isOffline
+        ? t("settings.updates.titleOffline")
+        : isError
+          ? t("settings.updates.titleError")
+          : isUnverified
+            ? t("settings.updates.titleUnverified")
+            : isDisabled
+              ? t("settings.updates.titleDisabled")
+              : isCurrent
+                ? t("settings.updates.titleCurrent")
+                : t("settings.updates.titleAvailable");
 
-  const copy = isBusy
-    ? t("settings.updates.copyChecking")
-    : isOffline
-      ? t("settings.updates.copyOffline")
-      : isError
-        ? t("settings.updates.copyError")
-        : isUnverified
-          ? t("settings.updates.copyUnverified")
-          : isDisabled
-            ? t("settings.updates.copyDisabled")
-            : isCurrent
-              ? t("settings.updates.copyCurrent")
-              : t("settings.updates.copyAvailable");
+  const copy = notConfigured
+    ? null
+    : isBusy
+      ? t("settings.updates.copyChecking")
+      : isOffline
+        ? t("settings.updates.copyOffline")
+        : isError
+          ? t("settings.updates.copyError")
+          : isUnverified
+            ? t("settings.updates.copyUnverified")
+            : isDisabled
+              ? t("settings.updates.copyDisabled")
+              : isCurrent
+                ? t("settings.updates.copyCurrent")
+                : t("settings.updates.copyAvailable");
 
   const sourceBadge =
     status?.source === "source"
@@ -192,7 +203,7 @@ export function WebUpdateCard({
         ref={cardMountRef}
         aria-label={t("settings.updates.cardAria")}
         data-testid="web-update-card"
-        data-phase={evaluation.phase}
+        data-phase={phase}
         data-upstream-dep={evaluation.upstreamDependency}
         className="my-[var(--s5u)] flex flex-col gap-[var(--s4u)] rounded-[var(--r-xl)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-[var(--s6u)] text-[length:var(--t-body)] leading-[var(--lh-body)] text-[var(--fg,var(--foreground))] [word-break:keep-all]"
       >
@@ -232,7 +243,7 @@ export function WebUpdateCard({
                 strokeWidth={1.8}
                 aria-hidden="true"
               />
-            ) : isUnverified || isDisabled ? (
+            ) : isUnverified || isDisabled || notConfigured ? (
               <Info className="size-[var(--sz-icon-lg)]" strokeWidth={1.8} aria-hidden="true" />
             ) : (
               <Download className="size-[var(--sz-icon-lg)]" strokeWidth={1.8} aria-hidden="true" />
@@ -270,25 +281,27 @@ export function WebUpdateCard({
           </div>
         </div>
 
-        <div data-testid="web-update-copy" className="text-[var(--fg3,var(--muted-foreground))]">
-          {copy}
-          {(isError || isOffline) && evaluation.errorMessage && (
-            <div
-              data-testid="web-update-error-detail"
-              className="mt-[var(--s1u)] text-[length:var(--t-2xs)] text-[var(--fg3,var(--muted-foreground))]"
-            >
-              {evaluation.errorMessage}
-            </div>
-          )}
-          {(isError || isOffline || isUnverified) && evaluation.lastKnownLatest && (
-            <div
-              data-testid="web-update-last-success"
-              className="mt-[var(--s1u)] text-[length:var(--t-2xs)] text-[var(--fg3,var(--muted-foreground))] tabular-nums"
-            >
-              {t("settings.updates.lastSuccessHint", { version: evaluation.lastKnownLatest })}
-            </div>
-          )}
-        </div>
+        {!notConfigured && (
+          <div data-testid="web-update-copy" className="text-[var(--fg3,var(--muted-foreground))]">
+            {copy}
+            {(isError || isOffline) && evaluation.errorMessage && (
+              <div
+                data-testid="web-update-error-detail"
+                className="mt-[var(--s1u)] text-[length:var(--t-2xs)] text-[var(--fg3,var(--muted-foreground))]"
+              >
+                {evaluation.errorMessage}
+              </div>
+            )}
+            {(isError || isOffline || isUnverified) && evaluation.lastKnownLatest && (
+              <div
+                data-testid="web-update-last-success"
+                className="mt-[var(--s1u)] text-[length:var(--t-2xs)] text-[var(--fg3,var(--muted-foreground))] tabular-nums"
+              >
+                {t("settings.updates.lastSuccessHint", { version: evaluation.lastKnownLatest })}
+              </div>
+            )}
+          </div>
+        )}
 
         {isAvailable && targetVersion && (
           <details
@@ -341,8 +354,8 @@ export function WebUpdateCard({
           </details>
         )}
 
-        <div className="flex flex-wrap items-center gap-[var(--s2_5u)]">
-          {isAvailable && targetVersion ? (
+        <div className="flex flex-wrap items-center gap-[var(--s2_5u)] empty:hidden">
+          {notConfigured ? null : isAvailable && targetVersion ? (
             <>
               <Button
                 type="button"

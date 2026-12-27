@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_FACTORY_FIX_ATTEMPTS } from "./checks";
 
 /**
  * Project autonomy modes, the software factory and the dark factory (§10.1). The factory loop
@@ -136,6 +137,7 @@ export const FactoryLimits = z.object({
    */
   specApproval: z.boolean().default(false),
   maxOpenPrs: z.int().nonnegative().default(2),
+  maxFixAttempts: z.int().min(0).max(MAX_FACTORY_FIX_ATTEMPTS).default(MAX_FACTORY_FIX_ATTEMPTS),
   maxReviewableLines: z.int().nonnegative().default(1000),
   maxReviewableFiles: z.int().nonnegative().default(50),
   intakeBatchLimit: z.int().nonnegative().optional().catch(undefined),

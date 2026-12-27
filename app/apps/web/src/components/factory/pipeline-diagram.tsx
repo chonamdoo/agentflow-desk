@@ -73,7 +73,9 @@ function Chip({
     typeName,
     queued ? "Waiting for a free agent" : null,
     w.trust === "admitted" ? "Let in by hand: a person merges it" : null,
-    w.attempts > 0 ? `Revise round ${w.attempts}` : null,
+    w.attempts > 0
+      ? `Revise round ${w.attempts}${w.maxFixAttempts === undefined ? "" : ` of ${w.maxFixAttempts}`}`
+      : null,
     w.note,
     sessionId ? "Click to open the agent's session" : "Click to open the item",
   ]
