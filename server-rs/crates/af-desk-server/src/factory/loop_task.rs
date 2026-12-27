@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use af_adr_lint::lint_comments_in_diff_with_files;
 use af_desk_db::factory::{
-    FactoryInboxNoticeInput, FactoryItemStateRow, FactoryReviewGateReportInput,
+    DrainCompletion, FactoryInboxNoticeInput, FactoryItemStateRow, FactoryReviewGateReportInput,
+    parse_factory_drain,
 };
 use af_desk_db::models::ProjectRecord;
 use af_desk_db::settings::try_read_settings_json;
@@ -269,6 +270,7 @@ pub enum PassTrigger {
 pub struct PassReport {
     pub project_id: String,
     pub phase: LoopPhase,
+    pub draining: bool,
     pub stop_reason: Option<StopReason>,
     pub worker: FactoryWorkerStatus,
     pub intaken_queued: usize,
@@ -369,6 +371,7 @@ struct PassWorkCtx<'a> {
     board_dirty: &'a mut bool,
     resume: &'a mut ResumeCursor,
     live_worker_refusal: &'a mut Option<FactoryWorkerRefusal>,
+    is_draining: bool,
 }
 
 struct MidPassStopArgs<'a> {
@@ -413,6 +416,13 @@ enum IssueBodyResolution {
     Stopped(PassReport),
 }
 
+impl PassReport {
+    fn with_draining(mut self, draining: bool) -> Self {
+        self.draining = draining;
+        self
+    }
+}
+
 impl PassProgress {
     fn into_report(
         self,
@@ -424,6 +434,7 @@ impl PassProgress {
         PassReport {
             project_id: project_id.to_string(),
             phase,
+            draining: false,
             stop_reason,
             worker,
             intaken_queued: self.intaken_queued,
@@ -489,6 +500,8 @@ struct ProjectWorkerHandle {
     notify: Arc<Notify>,
     force_intake: Arc<AtomicBool>,
     kill_switch: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
+    drain_deadline: Arc<Mutex<Option<Timestamp>>>,
     resume_epoch: Arc<AtomicU64>,
     stop_tx: watch::Sender<bool>,
     pass_lock: Arc<tokio::sync::Mutex<()>>,
@@ -505,6 +518,8 @@ impl ProjectWorkerHandle {
             notify: Arc::new(Notify::new()),
             force_intake: Arc::new(AtomicBool::new(false)),
             kill_switch: Arc::new(AtomicBool::new(false)),
+            draining: Arc::new(AtomicBool::new(false)),
+            drain_deadline: Arc::new(Mutex::new(None)),
             resume_epoch: Arc::new(AtomicU64::new(0)),
             stop_tx,
             pass_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -513,6 +528,24 @@ impl ProjectWorkerHandle {
             closed_prs: Mutex::new(HashMap::new()),
             task: Mutex::new(None),
         }
+    }
+
+    fn next_drain_wait(&self, now: Timestamp, max_wait: Duration) -> Option<Duration> {
+        if !self.draining.load(Ordering::Acquire) {
+            return None;
+        }
+        let deadline = *self
+            .drain_deadline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let deadline = deadline?;
+        let remaining_secs = deadline.saturating_sub(now);
+        let wait = if remaining_secs <= 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(u64::try_from(remaining_secs).unwrap_or(u64::MAX))
+        };
+        (wait < max_wait).then_some(wait)
     }
 
     fn known_closed_prs(&self) -> HashSet<u64> {
@@ -577,6 +610,7 @@ pub struct FactorySupervisor {
     ports: FactoryPorts,
     config: FactoryLoopConfig,
     attach_supervisor: Mutex<Option<Arc<AfAttachSupervisor>>>,
+    session_state: Mutex<Option<Arc<crate::session_state::SessionRuntimeState>>>,
     utility_executor: Mutex<Option<Arc<dyn crate::utility_model::UtilityModelExecutor>>>,
     global_kill_switch: AtomicBool,
     post_merge_watch_open: AtomicBool,
@@ -614,6 +648,7 @@ impl FactorySupervisor {
                 .map(PathBuf::from),
             history_root: None,
             attach_supervisor: Mutex::new(None),
+            session_state: Mutex::new(None),
             utility_executor: Mutex::new(None),
             global_kill_switch: AtomicBool::new(false),
             post_merge_watch_open: AtomicBool::new(
@@ -637,6 +672,21 @@ impl FactorySupervisor {
             .attach_supervisor
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = attach;
+    }
+
+    pub fn set_session_state(&self, state: Option<Arc<crate::session_state::SessionRuntimeState>>) {
+        *self.session_state.lock().unwrap_or_else(|p| p.into_inner()) = state;
+    }
+
+    async fn abort_completion_checks_if_stopped(&self) {
+        let state = self
+            .session_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(state) = state {
+            crate::completion_checks::abort_running_checks_if_stopped(&self.db, &state).await;
+        }
     }
 
     pub fn set_utility_executor(
@@ -830,6 +880,7 @@ impl FactorySupervisor {
             let mut ticker = tokio::time::interval_at(start, interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
+                let drain_wait = entry_ref.next_drain_wait(sup.clock_now(), interval);
                 tokio::select! {
                     biased;
                     _ = wait_for_true(&mut project_stop_rx) => {
@@ -842,6 +893,12 @@ impl FactorySupervisor {
                         break;
                     }
                     _ = entry_ref.notify.notified() => {}
+                    _ = async {
+                        match drain_wait {
+                            Some(wait) => tokio::time::sleep(wait).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
                     _ = ticker.tick() => {}
                 }
                 if *project_stop_rx.borrow() || *local_rx.borrow() || *server_rx.borrow() {
@@ -978,8 +1035,43 @@ impl FactorySupervisor {
     pub fn set_project_kill_switch(self: &Arc<Self>, project_id: &str, active: bool) {
         if let Some(entry) = self.get_project_handle(project_id) {
             entry.kill_switch.store(active, Ordering::Release);
+            if active {
+                entry.draining.store(false, Ordering::Release);
+                *entry
+                    .drain_deadline
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = None;
+            }
             entry.notify.notify_one();
         }
+    }
+
+    pub fn set_project_draining(self: &Arc<Self>, project_id: &str, draining: bool) {
+        let entry = self.get_or_create_project_handle(project_id);
+        entry.draining.store(draining, Ordering::Release);
+        if !draining {
+            *entry
+                .drain_deadline
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+        }
+        entry.notify.notify_one();
+    }
+
+    pub fn set_project_drain_deadline(&self, project_id: &str, deadline: Option<Timestamp>) {
+        if let Some(entry) = self.get_project_handle(project_id) {
+            *entry
+                .drain_deadline
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = deadline;
+            entry.notify.notify_one();
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_project_draining(&self, project_id: &str) -> bool {
+        self.get_project_handle(project_id)
+            .is_some_and(|entry| entry.draining.load(Ordering::Acquire))
     }
 
     pub fn mark_project_resumed(&self, project_id: &str) {
@@ -1264,6 +1356,59 @@ impl FactorySupervisor {
 
         let project_ref = ProjectRef::new(&project.id, &project.path);
 
+        let drain_record = parse_factory_drain(existing_loop_obj.get("drain"));
+        let mut is_draining = false;
+        if loop_state.gate_stop_reason().is_none() {
+            if let Some(record) = drain_record {
+                let deadline_ts = record.deadline_ts();
+                entry.draining.store(true, Ordering::Release);
+                *entry
+                    .drain_deadline
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = deadline_ts;
+                let pid_drain = project_id.to_string();
+                let completion = run_db(&self.db, move |db| {
+                    db.complete_project_drain_if_ready(&pid_drain, now)
+                })
+                .await
+                .map_err(|err| err.to_string())?;
+                match completion {
+                    DrainCompletion::NotDraining => {
+                        entry.draining.store(false, Ordering::Release);
+                        *entry
+                            .drain_deadline
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = None;
+                    }
+                    DrainCompletion::StillDraining { .. } => {
+                        is_draining = true;
+                    }
+                    DrainCompletion::Stopped { .. } => {
+                        entry.draining.store(false, Ordering::Release);
+                        *entry
+                            .drain_deadline
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = None;
+                        entry.kill_switch.store(true, Ordering::Release);
+                        self.abort_completion_checks_if_stopped().await;
+                        loop_state.project_kill_switch = true;
+                    }
+                }
+            } else {
+                entry.draining.store(false, Ordering::Release);
+                *entry
+                    .drain_deadline
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = None;
+            }
+        } else {
+            entry.draining.store(false, Ordering::Release);
+            *entry
+                .drain_deadline
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+        }
+
         if let Some(stop_reason) = loop_state.gate_stop_reason() {
             let mut progress = PassProgress::default();
             if matches!(
@@ -1298,6 +1443,7 @@ impl FactorySupervisor {
                     board_dirty: &mut dirty,
                     resume: &mut resume,
                     live_worker_refusal: &mut abort_refusal,
+                    is_draining: false,
                 };
                 self.abort_unpublished_builds_under_kill_switch(&mut abort_ctx, &mut items)
                     .await?;
@@ -1340,11 +1486,13 @@ impl FactorySupervisor {
                     factory_enabled_at,
                 },
             );
+            next_loop.insert("drain".to_string(), Value::Null);
+            resumed_next_loop.insert("drain".to_string(), Value::Null);
             resumed_next_loop.extend(worker_fields);
             self.persist_loop_summary_checked(
                 project_id,
                 resume.seq,
-                phase,
+                loop_phase_wire(phase),
                 Value::Object(next_loop),
                 phase,
                 Value::Object(resumed_next_loop),
@@ -1395,6 +1543,7 @@ impl FactorySupervisor {
                 board_dirty: &mut false,
                 resume: &mut resume,
                 live_worker_refusal: &mut watch_refusal,
+                is_draining,
             };
             if let Some(report) = self
                 .process_post_merge_watches(&mut watch_ctx, &mut items)
@@ -1607,7 +1756,8 @@ impl FactorySupervisor {
             } else {
                 loop_state.clone()
             };
-            let intake_allowed = intake_loop_state.effective_pause_reason(&limits).is_none()
+            let intake_allowed = !is_draining
+                && intake_loop_state.effective_pause_reason(&limits).is_none()
                 && limits.intake_batch_limit > 0;
             let intake_due = intake_allowed
                 && (force_intake
@@ -2196,6 +2346,7 @@ impl FactorySupervisor {
                 board_dirty: &mut board_dirty,
                 resume: &mut resume,
                 live_worker_refusal: &mut live_worker_refusal,
+                is_draining,
             };
             match self
                 .process_active_board_items(
@@ -2212,7 +2363,9 @@ impl FactorySupervisor {
             }
         }
 
-        if loop_state.effective_pause_reason(&limits).is_none()
+        if !is_draining
+            && !entry.draining.load(Ordering::Acquire)
+            && loop_state.effective_pause_reason(&limits).is_none()
             && limits.intake_batch_limit > 0
             && let (Some(repo_ref), Some(viewer), Some(issues)) = (
                 repo.as_ref(),
@@ -2306,7 +2459,7 @@ impl FactorySupervisor {
             Some(&closed_prs),
         );
 
-        {
+        if !is_draining && !entry.draining.load(Ordering::Acquire) {
             let mut work_ctx = PassWorkCtx {
                 project_id,
                 project: &project,
@@ -2328,6 +2481,7 @@ impl FactorySupervisor {
                 board_dirty: &mut board_dirty,
                 resume: &mut resume,
                 live_worker_refusal: &mut live_worker_refusal,
+                is_draining: false,
             };
             if let Some(report) = self
                 .process_queued_slots(
@@ -2499,25 +2653,145 @@ impl FactorySupervisor {
         resumed_next_loop.insert("workerRefusal".to_string(), worker_refusal_val);
         resumed_next_loop.insert("workerNotices".to_string(), worker_notices_val);
 
+        if is_draining || entry.draining.load(Ordering::Acquire) {
+            let pid_drain = project_id.to_string();
+            let drain_now = self.ports.clock.now();
+            match run_db(&self.db, move |db| {
+                db.complete_project_drain_if_ready(&pid_drain, drain_now)
+            })
+            .await
+            .map_err(|err| err.to_string())?
+            {
+                DrainCompletion::NotDraining => {
+                    is_draining = false;
+                    entry.draining.store(false, Ordering::Release);
+                    *entry
+                        .drain_deadline
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = None;
+                }
+                DrainCompletion::StillDraining { .. } => {
+                    is_draining = true;
+                }
+                DrainCompletion::Stopped { expired, .. } => {
+                    entry.draining.store(false, Ordering::Release);
+                    *entry
+                        .drain_deadline
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = None;
+                    entry.kill_switch.store(true, Ordering::Release);
+                    loop_state.project_kill_switch = true;
+                    if expired {
+                        let empty_issues = BTreeMap::new();
+                        let empty_prs = BTreeMap::new();
+                        let empty_closed = HashSet::new();
+                        let no_merge_wait = HashSet::new();
+                        let mut err_slot = None;
+                        let mut dirty = false;
+                        let mut abort_refusal = None;
+                        let mut abort_ctx = PassWorkCtx {
+                            project_id,
+                            project: &latest_project,
+                            settings: &settings,
+                            project_ref: &project_ref,
+                            entry: &entry,
+                            worker: &worker,
+                            limits: &limits,
+                            now: drain_now,
+                            now_rfc3339: &now_rfc3339,
+                            gh_repo: GhRepoState::Unconfigured,
+                            observed_issues: &empty_issues,
+                            observed_prs: &empty_prs,
+                            closed_prs: &empty_closed,
+                            awaiting_merge_commit: &no_merge_wait,
+                            loop_state: &mut loop_state,
+                            progress: &mut progress,
+                            last_error: &mut err_slot,
+                            board_dirty: &mut dirty,
+                            resume: &mut resume,
+                            live_worker_refusal: &mut abort_refusal,
+                            is_draining: false,
+                        };
+                        self.abort_unpublished_builds_under_kill_switch(&mut abort_ctx, &mut items)
+                            .await?;
+                    }
+                    self.abort_completion_checks_if_stopped().await;
+                    let mut next_loop = Map::new();
+                    write_common_loop_fields(
+                        &mut next_loop,
+                        LoopSummaryPatch {
+                            mode,
+                            loop_state: &loop_state,
+                            worker: &worker,
+                            reason: Some(stop_reason_wire(StopReason::ProjectKillSwitch)),
+                            last_pass_at: &now_rfc3339,
+                            last_intake_at,
+                            last_issue_sync_at,
+                            factory_enabled_at,
+                        },
+                    );
+                    let mut resumed_loop_state = loop_state.apply_resume();
+                    normalize_sticky_pause(&mut resumed_loop_state, &limits);
+                    let mut resumed_next_loop = Map::new();
+                    write_common_loop_fields(
+                        &mut resumed_next_loop,
+                        LoopSummaryPatch {
+                            mode,
+                            loop_state: &resumed_loop_state,
+                            worker: &worker,
+                            reason: Some(stop_reason_wire(StopReason::ProjectKillSwitch)),
+                            last_pass_at: &now_rfc3339,
+                            last_intake_at,
+                            last_issue_sync_at,
+                            factory_enabled_at,
+                        },
+                    );
+                    self.persist_loop_summary_checked(
+                        project_id,
+                        resume.seq,
+                        loop_phase_wire(LoopPhase::Stopped),
+                        Value::Object(next_loop),
+                        LoopPhase::Stopped,
+                        Value::Object(resumed_next_loop),
+                    )
+                    .await?;
+                    drop(notice_guard);
+                    self.set_worker_status(&entry, &worker);
+                    return Ok(progress.into_report(
+                        project_id,
+                        LoopPhase::Stopped,
+                        Some(StopReason::ProjectKillSwitch),
+                        worker,
+                    ));
+                }
+            }
+        }
+        let summary_state = if is_draining && phase != LoopPhase::Stopped {
+            "draining"
+        } else {
+            loop_phase_wire(phase)
+        };
         let persisted = self
             .persist_loop_summary_checked(
                 project_id,
                 resume.seq,
-                phase,
+                summary_state,
                 Value::Object(next_loop),
                 resumed_phase,
                 Value::Object(resumed_next_loop),
             )
             .await?;
         drop(notice_guard);
-        let final_phase = persisted
-            .get("state")
-            .and_then(Value::as_str)
+        let persisted_state = persisted.get("state").and_then(Value::as_str);
+        let final_draining = persisted_state == Some("draining");
+        let final_phase = persisted_state
             .and_then(parse_loop_phase_wire)
             .unwrap_or(phase);
         self.set_worker_status(&entry, &worker);
 
-        Ok(progress.into_report(project_id, final_phase, None, worker))
+        Ok(progress
+            .into_report(project_id, final_phase, None, worker)
+            .with_draining(final_draining))
     }
 
     async fn mid_pass_stop(&self, ctx: &mut PassWorkCtx<'_>) -> Result<Option<PassReport>, String> {
@@ -2766,52 +3040,58 @@ impl FactorySupervisor {
                 );
             }
         }
-        for item in items.iter_mut() {
-            let queued_changes = matches!(item.state.data, StageData::Queued { .. })
-                && item.state.has_spec_changes_requested();
-            if !ctx.limits.spec_approval && (item.state.is_spec_blocking_build() || queued_changes)
-            {
-                if let Some(report) = self.mid_pass_stop(ctx).await? {
-                    return Ok(StartCallResult::Stopped(report));
-                }
-                let _ = self
-                    .apply_row_event(
-                        ctx,
-                        item,
-                        ItemEvent::SpecDecided {
-                            decision: af_factory_core::SpecDecision::Approve,
-                            by: "auto".to_string(),
-                            feedback: None,
-                            decided_at: ctx.now_rfc3339.to_string(),
-                        },
-                    )
-                    .await?;
-            }
-        }
-        let Some(board) = board else {
+        if !ctx.is_draining {
             for item in items.iter_mut() {
-                if item.state.is_spec_changes_requested()
-                    && ctx.limits.spec_approval
-                    && find_planned_spec_request(&item.state, ctx)
+                let queued_changes = matches!(item.state.data, StageData::Queued { .. })
+                    && item.state.has_spec_changes_requested();
+                if !ctx.limits.spec_approval
+                    && (item.state.is_spec_blocking_build() || queued_changes)
                 {
                     if let Some(report) = self.mid_pass_stop(ctx).await? {
                         return Ok(StartCallResult::Stopped(report));
                     }
-                    let prev_requested_at = item
-                        .state
-                        .spec_approval
-                        .as_ref()
-                        .and_then(|s| s.requested_at.as_deref());
-                    let requested_at = next_spec_requested_at(
-                        ctx.now_rfc3339,
-                        prev_requested_at,
-                        Some(&item.updated_at),
-                    );
-                    if self
-                        .apply_row_event(ctx, item, ItemEvent::SpecRequested { requested_at })
-                        .await?
+                    let _ = self
+                        .apply_row_event(
+                            ctx,
+                            item,
+                            ItemEvent::SpecDecided {
+                                decision: af_factory_core::SpecDecision::Approve,
+                                by: "auto".to_string(),
+                                feedback: None,
+                                decided_at: ctx.now_rfc3339.to_string(),
+                            },
+                        )
+                        .await?;
+                }
+            }
+        }
+        let Some(board) = board else {
+            if !ctx.is_draining {
+                for item in items.iter_mut() {
+                    if item.state.is_spec_changes_requested()
+                        && ctx.limits.spec_approval
+                        && find_planned_spec_request(&item.state, ctx)
                     {
-                        ctx.progress.spec_requests = ctx.progress.spec_requests.saturating_add(1);
+                        if let Some(report) = self.mid_pass_stop(ctx).await? {
+                            return Ok(StartCallResult::Stopped(report));
+                        }
+                        let prev_requested_at = item
+                            .state
+                            .spec_approval
+                            .as_ref()
+                            .and_then(|s| s.requested_at.as_deref());
+                        let requested_at = next_spec_requested_at(
+                            ctx.now_rfc3339,
+                            prev_requested_at,
+                            Some(&item.updated_at),
+                        );
+                        if self
+                            .apply_row_event(ctx, item, ItemEvent::SpecRequested { requested_at })
+                            .await?
+                        {
+                            ctx.progress.spec_requests =
+                                ctx.progress.spec_requests.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -2867,27 +3147,29 @@ impl FactorySupervisor {
             }
         }
         let mut throttled = initial_start_throttled;
-        for idx in 0..items.len() {
-            if matches!(items[idx].state.data, StageData::Building { run: None, .. })
-                && !items[idx].state.is_spec_pending()
-            {
-                match self
-                    .process_unattached_or_queued(ctx, &mut items[idx], board, throttled)
-                    .await?
+        if !ctx.is_draining && !ctx.entry.draining.load(Ordering::Acquire) {
+            for idx in 0..items.len() {
+                if matches!(items[idx].state.data, StageData::Building { run: None, .. })
+                    && !items[idx].state.is_spec_pending()
                 {
-                    StartCallResult::Stopped(report) => {
-                        return Ok(StartCallResult::Stopped(report));
+                    match self
+                        .process_unattached_or_queued(ctx, &mut items[idx], board, throttled)
+                        .await?
+                    {
+                        StartCallResult::Stopped(report) => {
+                            return Ok(StartCallResult::Stopped(report));
+                        }
+                        StartCallResult::Continued => {}
+                        StartCallResult::StopStartingMore => throttled = true,
                     }
-                    StartCallResult::Continued => {}
-                    StartCallResult::StopStartingMore => throttled = true,
+                    recompute_loop_counts_with_prs(
+                        ctx.loop_state,
+                        items,
+                        ctx.awaiting_merge_commit,
+                        Some(ctx.observed_prs),
+                        Some(ctx.closed_prs),
+                    );
                 }
-                recompute_loop_counts_with_prs(
-                    ctx.loop_state,
-                    items,
-                    ctx.awaiting_merge_commit,
-                    Some(ctx.observed_prs),
-                    Some(ctx.closed_prs),
-                );
             }
         }
         Ok(if throttled {
@@ -4639,35 +4921,55 @@ impl FactorySupervisor {
         if let Some(report) = self.mid_pass_stop(ctx).await? {
             return Ok(StartCallResult::Stopped(report));
         }
+        if ctx.is_draining || ctx.entry.draining.load(Ordering::Acquire) {
+            return Ok(StartCallResult::StopStartingMore);
+        }
         {
             let stop_host_mode = self.host_mode.current_mode();
             let stop_data_dir = self.data_dir.clone();
             let stop_global_kill = self.global_kill_switch.load(Ordering::Acquire);
             let stop_project_kill = ctx.project.kill_switch;
+            let stop_project_id = ctx.project_id.to_string();
             let stop_provider = req.provider.clone();
             let stop_repo_path = ctx.project_ref.repo_path.clone();
             let stop_autonomy = crate::policy_shadow::AfStartAutonomy {
                 requested: af_protocol::policy::AutonomyLevel::WorkspaceAuto,
                 attended: false,
             };
-            let stop_check = run_db(&self.db, move |db| {
-                Ok(crate::policy_shadow::enforce_af_start_policy(
-                    crate::policy_shadow::AfStartPolicyParams {
-                        db,
-                        data_dir: &stop_data_dir,
-                        host_mode: stop_host_mode,
-                        scope_paused: stop_global_kill,
-                        project_paused: stop_project_kill,
-                        explicit_provider: Some(&stop_provider),
-                        explicit_model: None,
-                        write_target: Some(&stop_repo_path),
-                        autonomy: stop_autonomy,
-                    },
-                )
-                .map(|outcome| outcome.effective_autonomy))
+            let (draining_in_db, stop_check) = run_db(&self.db, move |db| {
+                if db.is_project_draining(&stop_project_id)? {
+                    return Ok((true, None));
+                }
+                Ok((
+                    false,
+                    Some(
+                        crate::policy_shadow::enforce_af_start_policy(
+                            crate::policy_shadow::AfStartPolicyParams {
+                                db,
+                                data_dir: &stop_data_dir,
+                                host_mode: stop_host_mode,
+                                scope_paused: stop_global_kill,
+                                project_paused: stop_project_kill,
+                                explicit_provider: Some(&stop_provider),
+                                explicit_model: None,
+                                write_target: Some(&stop_repo_path),
+                                autonomy: stop_autonomy,
+                            },
+                        )
+                        .map(|outcome| outcome.effective_autonomy),
+                    ),
+                ))
             })
             .await
             .map_err(|e| e.to_string())?;
+            if draining_in_db {
+                ctx.entry.draining.store(true, Ordering::Release);
+                return Ok(StartCallResult::StopStartingMore);
+            }
+            let Some(stop_check) = stop_check else {
+                ctx.entry.draining.store(true, Ordering::Release);
+                return Ok(StartCallResult::StopStartingMore);
+            };
             let effective_autonomy = match stop_check {
                 Ok(level) => level,
                 Err(af_protocol::policy::PolicyDenyReason::OwnerAutonomyCapReadOnly) => {
@@ -4954,6 +5256,7 @@ impl FactorySupervisor {
                             board_dirty: &mut dirty,
                             resume: &mut abort_resume,
                             live_worker_refusal: &mut abort_refusal,
+                            is_draining: false,
                         };
                         self.abort_unpublished_builds_under_kill_switch(&mut abort_ctx, &mut items)
                             .await?;
@@ -4992,7 +5295,7 @@ impl FactorySupervisor {
                 self.persist_loop_summary_checked(
                     args.project_id,
                     args.resume.seq,
-                    LoopPhase::Stopped,
+                    loop_phase_wire(LoopPhase::Stopped),
                     Value::Object(next_loop),
                     LoopPhase::Stopped,
                     Value::Object(resumed_loop),
@@ -5112,25 +5415,32 @@ impl FactorySupervisor {
         resumed_loop.insert("lastError".to_string(), Value::String(err_msg));
         resumed_loop.extend(worker_fields);
 
+        let summary_state =
+            if ctx.entry.draining.load(Ordering::Acquire) && phase != LoopPhase::Stopped {
+                "draining"
+            } else {
+                loop_phase_wire(phase)
+            };
         let persisted = self
             .persist_loop_summary_checked(
                 ctx.project_id,
                 ctx.resume.seq,
-                phase,
+                summary_state,
                 Value::Object(next_loop),
                 resumed_phase,
                 Value::Object(resumed_loop),
             )
             .await?;
-        let final_phase = persisted
-            .get("state")
-            .and_then(Value::as_str)
+        let persisted_state = persisted.get("state").and_then(Value::as_str);
+        let final_draining = persisted_state == Some("draining");
+        let final_phase = persisted_state
             .and_then(parse_loop_phase_wire)
             .unwrap_or(phase);
         self.set_worker_status(ctx.entry, &worker);
         Ok(ctx
             .progress
-            .into_report(ctx.project_id, final_phase, None, worker))
+            .into_report(ctx.project_id, final_phase, None, worker)
+            .with_draining(final_draining))
     }
 
     async fn apply_event_or_skip(
@@ -5229,13 +5539,13 @@ impl FactorySupervisor {
         &self,
         project_id: &str,
         expected_resume_seq: u64,
-        phase: LoopPhase,
+        state_str: &str,
         loop_obj: Value,
         resumed_phase: LoopPhase,
         resumed_loop_obj: Value,
     ) -> Result<Value, String> {
         let pid = project_id.to_string();
-        let state_str = loop_phase_wire(phase).to_string();
+        let state_str = state_str.to_string();
         let resumed_state_str = loop_phase_wire(resumed_phase).to_string();
         let persisted = run_db(&self.db, move |db| {
             db.merge_factory_loop_state_checking_resume(
@@ -14060,6 +14370,323 @@ mod tests {
         assert_eq!(
             next_spec_requested_at("2026-12-27T12:00:00Z", None, Some("2026-12-27T12:00:00Z")),
             "2026-12-27T12:00:01Z"
+        );
+    }
+
+    fn drain_test_item(
+        id: &str,
+        number: u64,
+        data: StageData,
+        spec_approval: Option<af_factory_core::SpecApprovalRecord>,
+    ) -> ItemState {
+        ItemState {
+            id: id.to_string(),
+            issue: IssueRef {
+                repo: "acme/demo".to_string(),
+                number,
+                title: format!("Issue {number}"),
+                author: "maintainer".to_string(),
+                labels: Vec::new(),
+                created_at: 1_764_892_810,
+            },
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some(format!("req-{number}")),
+            protected_touched: false,
+            retry_count: 0,
+            fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
+            spec_approval,
+            provider: Some("codex".to_string()),
+            post_merge: None,
+            data,
+        }
+    }
+
+    fn insert_drain_item(h: &UnitHarness, item: ItemState) {
+        h.db.insert_factory_item_from_issue(
+            &h.project_id,
+            &item,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: item.work_type.unwrap_or(WorkType::Bug),
+                request_id: item.last_request_id.clone(),
+            },
+            "2026-12-05T00:00:00Z",
+        )
+        .expect("insert drain item");
+    }
+
+    #[tokio::test]
+    async fn project_drain_blocks_new_work_finishes_in_flight_and_persists_across_reload() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "drain-lifecycle",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let vision_dir = h.root.join("repo").join(".agent-flow");
+        fs::create_dir_all(&vision_dir).expect("mkdir");
+        fs::write(vision_dir.join("VISION.md"), "# Vision\n").expect("vision");
+        h.db.set_project_factory_mode_at(
+            &h.project_id,
+            "software_factory",
+            Some(&json!({
+                "dailyBudgetUsd": 25.0,
+                "maxConcurrentBuilds": 4,
+                "specApproval": false,
+                "trustedAuthors": ["teammate"]
+            })),
+            base_ts,
+        )
+        .expect("mode");
+
+        h.gh.upsert_issue(
+            &h.repo_ref,
+            sample_issue(505, "maintainer", "New intake during drain", base_ts + 20),
+        );
+        insert_drain_item(
+            &h,
+            drain_test_item(
+                "in-flight-501",
+                501,
+                StageData::Building {
+                    request_id: "req-501".to_string(),
+                    run: Some("run-501".to_string()),
+                },
+                None,
+            ),
+        );
+        insert_drain_item(
+            &h,
+            drain_test_item(
+                "queued-502",
+                502,
+                StageData::Queued {
+                    request_id: "req-502".to_string(),
+                    resume_required: false,
+                },
+                None,
+            ),
+        );
+        insert_drain_item(
+            &h,
+            drain_test_item(
+                "spec-503",
+                503,
+                StageData::Building {
+                    request_id: "req-503".to_string(),
+                    run: None,
+                },
+                Some(af_factory_core::SpecApprovalRecord {
+                    state: af_factory_core::SpecApprovalState::Pending,
+                    requested_at: Some("2026-12-05T00:00:00Z".to_string()),
+                    decided_at: None,
+                    by: None,
+                    feedback: None,
+                    rounds: 0,
+                    sent_at: None,
+                }),
+            ),
+        );
+
+        let started =
+            h.db.start_project_drain(&h.project_id, Some(Some(60)), base_ts)
+                .expect("start drain");
+        assert_eq!(started["draining"], true);
+        assert_eq!(started["inFlight"], 1);
+        assert_eq!(started["state"], "draining");
+
+        h.af.set_board(
+            &h.project_id,
+            Ok(BoardSnapshot {
+                runs: vec![BoardRunEntry {
+                    run: RunId::new("run-501"),
+                    origin: Some("issue:501".to_string()),
+                    request_id: Some("req-501".to_string()),
+                    desired: BoardRunDesired::Live,
+                    waiting: WaitingKind::None,
+                    card_state: "WORKING".to_string(),
+                    done_sha: DoneSha::Unknown,
+                    provider: Some("codex".to_string()),
+                }],
+                prs: Vec::new(),
+                requests: Vec::new(),
+                on_hold: false,
+                capacity: None,
+            }),
+        );
+
+        let (_tx, rx) = watch::channel(false);
+        let reloaded_sup = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: h.gh.clone(),
+                af: h.af.clone(),
+                clock: h.clock.clone(),
+                inbox: h.inbox.clone(),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_millis(50),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: false,
+            },
+            rx,
+        );
+
+        let r1 = reloaded_sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("drain pass 1");
+        assert!(r1.draining);
+        assert_eq!(r1.builds_started, 0);
+        assert_eq!(r1.intaken_queued, 0);
+        assert_eq!(r1.aborted_runs, 0);
+        assert!(reloaded_sup.is_project_draining(&h.project_id));
+        assert!(
+            !h.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. } | AfCallRecord::Abort { .. }))
+        );
+        let spec_item =
+            h.db.get_factory_item_state(&h.project_id, "spec-503")
+                .expect("get spec item")
+                .expect("spec exists");
+        assert!(spec_item.state.is_spec_pending());
+        assert!(
+            h.db.find_factory_item_state_by_work_key(&h.project_id, "issue:acme/demo#505")
+                .expect("lookup 505")
+                .is_none()
+        );
+
+        h.af.set_board(
+            &h.project_id,
+            Ok(BoardSnapshot {
+                runs: vec![BoardRunEntry {
+                    run: RunId::new("run-501"),
+                    origin: Some("issue:501".to_string()),
+                    request_id: Some("req-501".to_string()),
+                    desired: BoardRunDesired::Aborted,
+                    waiting: WaitingKind::None,
+                    card_state: "ABORTED".to_string(),
+                    done_sha: DoneSha::Unknown,
+                    provider: Some("codex".to_string()),
+                }],
+                prs: Vec::new(),
+                requests: Vec::new(),
+                on_hold: false,
+                capacity: None,
+            }),
+        );
+        let r2 = reloaded_sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("drain pass 2");
+        assert!(!r2.draining);
+        assert_eq!(r2.phase, LoopPhase::Stopped);
+        assert_eq!(r2.stop_reason, Some(StopReason::ProjectKillSwitch));
+        assert!(!reloaded_sup.is_project_draining(&h.project_id));
+        assert!(
+            h.db.get_project(&h.project_id)
+                .expect("project")
+                .kill_switch
+        );
+        let state =
+            h.db.get_factory_project_state(&h.project_id)
+                .expect("factory state");
+        assert_eq!(state["loop"]["state"], "stopped");
+        assert!(state["drain"].is_null());
+        assert!(
+            !h.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. } | AfCallRecord::Abort { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn project_drain_deadline_expiry_stops_and_aborts_live_build() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "drain-deadline",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        insert_drain_item(
+            &h,
+            drain_test_item(
+                "in-flight-601",
+                601,
+                StageData::Building {
+                    request_id: "req-601".to_string(),
+                    run: Some("run-601".to_string()),
+                },
+                None,
+            ),
+        );
+        h.af.set_board(
+            &h.project_id,
+            Ok(BoardSnapshot {
+                runs: vec![BoardRunEntry {
+                    run: RunId::new("run-601"),
+                    origin: Some("issue:601".to_string()),
+                    request_id: Some("req-601".to_string()),
+                    desired: BoardRunDesired::Live,
+                    waiting: WaitingKind::None,
+                    card_state: "WORKING".to_string(),
+                    done_sha: DoneSha::Unknown,
+                    provider: Some("codex".to_string()),
+                }],
+                prs: Vec::new(),
+                requests: Vec::new(),
+                on_hold: false,
+                capacity: None,
+            }),
+        );
+
+        let started =
+            h.db.start_project_drain(&h.project_id, Some(Some(1)), base_ts)
+                .expect("start drain");
+        assert_eq!(started["draining"], true);
+        h.supervisor.set_project_draining(&h.project_id, true);
+
+        let r_before = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("before deadline");
+        assert!(r_before.draining);
+        assert_eq!(r_before.aborted_runs, 0);
+
+        h.clock.advance(60);
+        let r_expired = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("after deadline");
+        assert!(!r_expired.draining);
+        assert_eq!(r_expired.phase, LoopPhase::Stopped);
+        assert_eq!(r_expired.stop_reason, Some(StopReason::ProjectKillSwitch));
+        assert_eq!(r_expired.aborted_runs, 1);
+        assert!(
+            h.db.get_project(&h.project_id)
+                .expect("project")
+                .kill_switch
+        );
+        assert!(!h.supervisor.is_project_draining(&h.project_id));
+        assert!(
+            h.af.calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Abort { run, .. } if run.0 == "run-601"))
         );
     }
 }

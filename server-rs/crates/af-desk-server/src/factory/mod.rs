@@ -838,14 +838,50 @@ async fn handle_project_kill_switch_post(
             "Invalid project stop command",
         );
     }
-    if body["mode"] == "drain" {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "drain_unavailable",
-            "This factory does not support draining",
-        );
-    }
     let pid_notify = project_id.clone();
+    if body["mode"] == "drain" {
+        let drain_limit_min = body.get("drainLimitMin").map(Value::as_u64);
+        let now_ts = ctx
+            .state
+            .factory_supervisor()
+            .map(|sup| sup.clock_now())
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+        let res = run_db(ctx.db, move |db| {
+            db.start_project_drain(&project_id, drain_limit_min, now_ts)
+        })
+        .await;
+        return match res {
+            Ok(v) => {
+                let is_draining = v["draining"].as_bool() == Some(true);
+                let is_stopped = v["killSwitch"].as_bool() == Some(true);
+                if let Some(sup) = ctx.state.factory_supervisor() {
+                    if is_draining {
+                        let deadline_ts = v
+                            .pointer("/drain/deadline")
+                            .and_then(Value::as_str)
+                            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                            .map(|dt| dt.timestamp());
+                        sup.set_project_draining(&pid_notify, true);
+                        sup.set_project_drain_deadline(&pid_notify, deadline_ts);
+                        sup.notify_project_if_tracked(&pid_notify);
+                    } else if is_stopped {
+                        sup.set_project_draining(&pid_notify, false);
+                        sup.set_project_drain_deadline(&pid_notify, None);
+                        sup.set_project_kill_switch(&pid_notify, true);
+                    }
+                }
+                if is_stopped {
+                    crate::completion_checks::abort_running_checks_if_stopped(
+                        ctx.db,
+                        ctx.state.session_state(),
+                    )
+                    .await;
+                }
+                project_response(aliases, ctx, StatusCode::OK, v)
+            }
+            Err(err) => ctx.db_error(err),
+        };
+    }
     let res = run_db(ctx.db, move |db| {
         db.set_project_kill_switch(&project_id, true)
     })
@@ -853,6 +889,8 @@ async fn handle_project_kill_switch_post(
     match res {
         Ok(v) => {
             if let Some(sup) = ctx.state.factory_supervisor() {
+                sup.set_project_draining(&pid_notify, false);
+                sup.set_project_drain_deadline(&pid_notify, None);
                 sup.set_project_kill_switch(&pid_notify, true);
             }
             crate::completion_checks::abort_running_checks_if_stopped(
@@ -905,6 +943,8 @@ async fn handle_project_resume(
         Ok(v) => {
             if let Some(sup) = ctx.state.factory_supervisor() {
                 sup.mark_project_resumed(&pid_notify);
+                sup.set_project_draining(&pid_notify, false);
+                sup.set_project_drain_deadline(&pid_notify, None);
                 sup.set_project_kill_switch(&pid_notify, false);
                 let is_autonomous = v["project"]["autonomyMode"]
                     .as_str()

@@ -2,12 +2,13 @@ use crate::models::ProjectRecord;
 use crate::post_merge_watch::LimitsWriter;
 pub(crate) use af_desk_db_delivery::factory::ensure_factory_spot_check_schema;
 pub use af_desk_db_delivery::factory::{
-    DEFAULT_FACTORY_LESSONS_IN_BRIEF, FACTORY_AUTONOMY_MODES, FactoryInboxNoticeInput,
-    FactoryItemStateRow, FactoryLessonInput, FactoryLoopRow, FactoryPassOutcome, FactoryRevertScan,
-    FactoryReviewGateReportInput, FactoryTuningPatch, MAX_FACTORY_LESSON_CHARS,
-    MAX_FACTORY_LESSONS_PER_VERDICT, SpotCheckFilingReservation,
-    factory_learn_from_reviews_enabled, is_factory_autonomy_mode,
+    DEFAULT_FACTORY_LESSONS_IN_BRIEF, DrainCompletion, FACTORY_AUTONOMY_MODES, FactoryDrainRecord,
+    FactoryInboxNoticeInput, FactoryItemStateRow, FactoryLessonInput, FactoryLoopRow,
+    FactoryPassOutcome, FactoryRevertScan, FactoryReviewGateReportInput, FactoryTuningPatch,
+    MAX_FACTORY_LESSON_CHARS, MAX_FACTORY_LESSONS_PER_VERDICT, SpotCheckFilingReservation,
+    factory_learn_from_reviews_enabled, is_factory_autonomy_mode, is_item_in_flight_for_drain,
     migrate_legacy_project_autonomy_mode_on_conn, normalize_factory_autonomy_mode,
+    parse_factory_drain,
 };
 use af_desk_db_delivery::factory::{FactoryCostBreakdown, FactorySessionCostSlice};
 use af_factory_core::{InboxKind, ItemEvent, ItemState};
@@ -97,6 +98,54 @@ impl DeskDb {
             )?;
             Ok(())
         })
+    }
+
+    pub fn is_project_draining(&self, project_id: &str) -> Result<bool, crate::DbError> {
+        DeliveryDb(&self.handle).is_project_draining(project_id)
+    }
+
+    pub fn start_project_drain(
+        &self,
+        project_id: &str,
+        drain_limit_min: Option<Option<u64>>,
+        now_ts: i64,
+    ) -> Result<serde_json::Value, crate::DbError> {
+        DeliveryDb(&self.handle).start_project_drain(
+            project_id,
+            drain_limit_min,
+            now_ts,
+            |tx, pid, now| {
+                crate::completion_checks::record_stop_for_project_on_conn(
+                    tx,
+                    pid,
+                    crate::completion_checks::STOP_PROJECT_PAUSED,
+                    Some(crate::completion_checks::STOP_PROJECT_PAUSED),
+                    now,
+                )?;
+                Ok(())
+            },
+        )
+    }
+
+    pub fn complete_project_drain_if_ready(
+        &self,
+        project_id: &str,
+        now_ts: i64,
+    ) -> Result<DrainCompletion, crate::DbError> {
+        DeliveryDb(&self.handle).complete_project_drain_if_ready(
+            project_id,
+            now_ts,
+            |tx, pid, now| {
+                crate::completion_checks::record_stop_for_project_on_conn(
+                    tx,
+                    pid,
+                    crate::completion_checks::STOP_PROJECT_PAUSED,
+                    Some(crate::completion_checks::STOP_PROJECT_PAUSED),
+                    now,
+                )?;
+                Ok(())
+            },
+        )
     }
 
     pub fn resume_project_factory(&self, project_id: &str) -> Result<Value, crate::DbError> {
