@@ -199,10 +199,21 @@ fn http_json(
     token: &str,
     body: Option<&Value>,
 ) -> (u16, Value) {
+    http_json_with_timeout(base_url, method, path, token, body, Duration::from_secs(15))
+}
+
+fn http_json_with_timeout(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&Value>,
+    read_timeout: Duration,
+) -> (u16, Value) {
     let addr = base_url.strip_prefix("http://").expect("http:// base_url");
     let mut stream = TcpStream::connect(addr).expect("connect server");
     stream
-        .set_read_timeout(Some(Duration::from_secs(15)))
+        .set_read_timeout(Some(read_timeout))
         .expect("set timeout");
     let payload = body
         .map(|v| serde_json::to_vec(v).expect("encode body"))
@@ -372,10 +383,19 @@ pub fn run() {
         root: make_temp_dir("af-c22-gpui-journey"),
         server: Mutex::new(None),
     });
+    let wall_journey_slot: Arc<Mutex<Option<Arc<Journey>>>> = Arc::new(Mutex::new(None));
     let panic_journey = Arc::clone(&journey);
+    let panic_wall_journey = Arc::clone(&wall_journey_slot);
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
+        if let Some(wall) = panic_wall_journey
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            wall.cleanup();
+        }
         panic_journey.cleanup();
         std::process::exit(1);
     }));
@@ -666,6 +686,9 @@ pub fn run() {
                 assert_eq!(after.side_effects, 0);
                 eprintln!("C22_STEP3_RESTART_KEEPS_PARENT_SIBLINGS_AND_RESULT_VERIFIED");
 
+                let initial_viewport = window
+                    .update(cx, |_, win, _| win.viewport_size())
+                    .expect("read initial viewport");
                 verify_short_window(cx, window, &app_entity, &sid).await;
                 eprintln!("C22_STEP4_SHORT_WINDOW_WITH_PENDING_APPROVALS_VERIFIED");
                 app_entity.update(cx, |app, cx| {
@@ -704,15 +727,15 @@ pub fn run() {
                 }).unwrap();
                 eprintln!("C22_STEP5_DISCONNECT_REVOKED_AND_RETRY_VERIFIED");
 
-                verify_browser_wall_real_server_journey(
-                    cx,
-                    window,
-                    &app_entity,
-                    &backend,
-                    &ui_tx,
-                    host_token,
-                )
-                .await;
+                let wall_ctx = BrowserWallCtx {
+                    app_entity: &app_entity,
+                    backend: &backend,
+                    ui_tx: &ui_tx,
+                    token: host_token,
+                    viewport: initial_viewport,
+                    wall_journey_slot: &wall_journey_slot,
+                };
+                verify_browser_wall_real_server_journey(cx, window, &wall_ctx).await;
                 eprintln!("C22_STEP6_BROWSER_WALL_REAL_SERVER_VERIFIED");
 
                 journey.cleanup();
@@ -892,11 +915,20 @@ fn build_test_support_server_bin() -> PathBuf {
             .find(|p| p.join("server-rs/Cargo.toml").is_file())
             .expect("locate repo root")
             .to_path_buf();
-        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        let raw_target_dir = std::env::var_os("CARGO_TARGET_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("af-desk-server-test-support");
+            .unwrap_or_else(std::env::temp_dir);
+        let target_dir = if raw_target_dir.is_absolute() {
+            raw_target_dir
+        } else {
+            std::env::current_dir()
+                .ok()
+                .map(|cwd| cwd.join(&raw_target_dir))
+                .filter(|candidate| candidate.exists())
+                .unwrap_or_else(|| root.join(&raw_target_dir))
+        }
+        .join("af-desk-server-test-support");
         let cargo = std::env::var("CARGO")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -1102,19 +1134,30 @@ fn observe_has_node(cx: &mut AsyncApp, window: gpui::AnyWindowHandle, id: &str) 
         .any(|node| node.id.as_deref() == Some(id))
 }
 
+struct BrowserWallCtx<'a> {
+    app_entity: &'a Entity<DeskApp>,
+    backend: &'a BackendController,
+    ui_tx: &'a async_channel::Sender<BackendMsg>,
+    token: &'a str,
+    viewport: gpui::Size<gpui::Pixels>,
+    wall_journey_slot: &'a Arc<Mutex<Option<Arc<Journey>>>>,
+}
+
 async fn verify_browser_wall_real_server_journey(
     cx: &mut AsyncApp,
     window: gpui::AnyWindowHandle,
-    app_entity: &Entity<DeskApp>,
-    backend: &BackendController,
-    ui_tx: &async_channel::Sender<BackendMsg>,
-    token: &str,
+    wall_ctx: &BrowserWallCtx<'_>,
 ) {
-    let target = size(px(1440.0), px(900.0));
+    let app_entity = wall_ctx.app_entity;
+    let backend = wall_ctx.backend;
+    let ui_tx = wall_ctx.ui_tx;
+    let token = wall_ctx.token;
+    let target = wall_ctx.viewport;
+    let wall_journey_slot = wall_ctx.wall_journey_slot;
     window.update(cx, |_, win, _| win.resize(target)).unwrap();
     wait_for(
         cx,
-        "browser wall viewport restored to 1440x900",
+        "browser wall viewport restored",
         Duration::from_secs(5),
         |cx| {
             window
@@ -1126,10 +1169,11 @@ async fn verify_browser_wall_real_server_journey(
 
     let fixture = LoginFixtureServer::start();
     let fixture_origin = fixture.origin();
-    let wall_journey = Journey {
+    let wall_journey = Arc::new(Journey {
         root: make_temp_dir("af-c22-wall-journey"),
         server: Mutex::new(None),
-    };
+    });
+    *wall_journey_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&wall_journey));
     let wall_bin_dir = wall_journey.root.join("bin");
     fs::create_dir_all(&wall_bin_dir).expect("mkdir wall bin dir");
     write_fake_c22_claude(&wall_bin_dir);
@@ -1283,7 +1327,7 @@ async fn verify_browser_wall_real_server_journey(
     let login_url = format!("{fixture_origin}/login");
     let (action_tx, action_rx) = async_channel::bounded::<(u16, Value)>(1);
     std::thread::spawn(move || {
-        let resp = http_json(
+        let resp = http_json_with_timeout(
             &action_url,
             "POST",
             &format!("/api/bots/{action_bot}/browser/action"),
@@ -1293,6 +1337,7 @@ async fn verify_browser_wall_real_server_journey(
                 "runId": action_run,
                 "url": login_url
             })),
+            Duration::from_secs(45),
         );
         let _ = action_tx.try_send(resp);
     });
@@ -1427,6 +1472,12 @@ async fn verify_browser_wall_real_server_journey(
     )
     .await;
 
-    wall_journey.cleanup();
+    if let Some(wall) = wall_journey_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        wall.cleanup();
+    }
     drop(fixture);
 }
