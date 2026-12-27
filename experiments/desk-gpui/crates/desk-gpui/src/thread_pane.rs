@@ -10461,8 +10461,7 @@ impl Render for ThreadPane {
                                         &it.role_kind,
                                         &pane.item_error_resets_at,
                                         pane.session_limit_resume.as_ref(),
-                                        pane.session_archived,
-                                        pane.is_turn_active(),
+                                        pane.session_archived || pane.is_turn_active(),
                                         chrono::Utc::now().timestamp(),
                                         pane.display_lang,
                                     )
@@ -13828,12 +13827,11 @@ pub(crate) fn format_error_row_reset_note(
     item_role: &ThreadRoleKind,
     item_error_resets_at: &HashMap<String, String>,
     session_limit_resume: Option<&desk_protocol::LimitResume>,
-    session_archived: bool,
-    turn_active: bool,
+    hidden: bool,
     now_secs: i64,
     lang: crate::ui_components::nara::NaraDisplayLang,
 ) -> Option<String> {
-    if *item_role != ThreadRoleKind::Error || session_archived || turn_active {
+    if *item_role != ThreadRoleKind::Error || hidden {
         return None;
     }
     if session_limit_resume.is_some_and(|resume| resume.reason_code() == Some("account_changed")) {
@@ -21647,7 +21645,6 @@ mod tests {
                 &error_resets,
                 Some(&scheduled),
                 false,
-                false,
                 now,
                 NaraDisplayLang::Ko,
             )
@@ -21660,7 +21657,6 @@ mod tests {
                 &error_resets,
                 Some(&account_changed),
                 false,
-                false,
                 now,
                 NaraDisplayLang::Ko,
             ),
@@ -21672,20 +21668,6 @@ mod tests {
                 &ThreadRoleKind::Error,
                 &error_resets,
                 Some(&scheduled),
-                true,
-                false,
-                now,
-                NaraDisplayLang::Ko,
-            ),
-            None
-        );
-        assert_eq!(
-            format_error_row_reset_note(
-                "err-1",
-                &ThreadRoleKind::Error,
-                &error_resets,
-                Some(&scheduled),
-                false,
                 true,
                 now,
                 NaraDisplayLang::Ko,

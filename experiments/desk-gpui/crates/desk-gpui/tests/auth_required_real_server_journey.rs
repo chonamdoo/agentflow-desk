@@ -3116,6 +3116,14 @@ fn verify_issue_2764_limit_resume_real_server(
             failed_turn.error
         ));
     }
+    assert_eq!(
+        failed_turn
+            .error
+            .as_ref()
+            .and_then(|e| e.resets_at.as_deref()),
+        Some(reset_at.as_str()),
+        "expected real server turns[].error.resetsAt directly on failed turn"
+    );
     let scheduled_lr = snap_scheduled
         .session
         .limit_resume
@@ -3185,7 +3193,6 @@ fn verify_issue_2764_limit_resume_real_server(
                     &pane.item_error_resets_at,
                     pane.session_limit_resume.as_ref(),
                     false,
-                    false,
                     now_secs,
                     lang,
                 ),
@@ -3242,15 +3249,47 @@ fn verify_issue_2764_limit_resume_real_server(
     let snap_rescheduled = rt
         .block_on(client.get_session_snapshot(&sid, None))
         .map_err(|e| format!("get #2764 rescheduled snapshot: {e}"))?;
-    if !snap_rescheduled
+    let rescheduled_lr = snap_rescheduled
         .session
         .limit_resume
         .as_ref()
-        .is_some_and(|lr| lr.is_scheduled())
+        .ok_or_else(|| "expected rescheduled limitResume".to_string())?;
+    if !rescheduled_lr.is_scheduled() {
+        return Err(format!(
+            "expected rescheduled limitResume, got {rescheduled_lr:?}"
+        ));
+    }
+    let rescheduled_banner = thread_pane::format_limit_resume_banner(
+        Some(rescheduled_lr),
+        latest_turn_id.as_deref(),
+        latest_limit_resets_at.as_deref(),
+        false,
+        false,
+        now_secs,
+        lang,
+    )
+    .ok_or_else(|| "expected rescheduled banner".to_string())?;
+    if !rescheduled_banner.scheduled || !rescheduled_banner.message.contains("저절로 이어서 해요")
     {
         return Err(format!(
-            "expected rescheduled limitResume, got {:?}",
-            snap_rescheduled.session.limit_resume
+            "unexpected rescheduled banner: {rescheduled_banner:?}"
+        ));
+    }
+    let rescheduled_err_note = thread_pane::format_error_row_reset_note(
+        &err_item_id,
+        &thread_pane::ThreadRoleKind::Error,
+        &item_resets,
+        Some(rescheduled_lr),
+        false,
+        now_secs,
+        lang,
+    );
+    if !rescheduled_err_note
+        .as_deref()
+        .is_some_and(|n| n.contains("초기화 시각:"))
+    {
+        return Err(format!(
+            "unexpected rescheduled error row reset note: {rescheduled_err_note:?}"
         ));
     }
 

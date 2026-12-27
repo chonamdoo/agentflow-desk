@@ -8894,13 +8894,18 @@ impl DeskApp {
         });
     }
 
+    fn request_thread_tracked(&mut self, sid: String) -> u64 {
+        let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.thread_in_flight = Some((sid.clone(), t_gen));
+        self.backend.request_thread(sid, t_gen);
+        t_gen
+    }
+
     fn request_active_thread_refresh(&mut self) {
         let Some(sid) = self.active_session_id.clone() else {
             return;
         };
-        let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        self.thread_in_flight = Some((sid.clone(), t_gen));
-        self.backend.request_thread(sid, t_gen);
+        self.request_thread_tracked(sid);
     }
 
     fn refresh_active_thread_if_limit_resume_affected(&mut self, cx: &App) {
@@ -8952,9 +8957,7 @@ impl DeskApp {
                 pane.confirm_login_again(id, cx);
             }
         });
-        if !confirmed.is_empty() || self.thread_pane.read(cx).has_limit_resume() {
-            self.refresh_active_thread_if_limit_resume_affected(cx);
-        }
+        self.refresh_active_thread_if_limit_resume_affected(cx);
     }
 
     fn open_provider_connect(
@@ -9204,7 +9207,6 @@ impl DeskApp {
         self.files_gen.fetch_add(1, Ordering::Relaxed);
         self.git_status_gen.fetch_add(1, Ordering::Relaxed);
         self.file_content_gen.fetch_add(1, Ordering::Relaxed);
-        let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.diff_file_count = 0;
         self.diff_manual_override = None;
         self.last_active_session_was_running = self
@@ -9251,7 +9253,7 @@ impl DeskApp {
         } else {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
         }
-        self.backend.request_thread(sid.to_string(), t_gen);
+        self.request_thread_tracked(sid.to_string());
         self.reload_session_queue(sid.to_string(), cx);
         self.sync_diff_pane_guard_context(cx);
         self.sync_tool_approvals(cx);
@@ -10786,8 +10788,7 @@ impl DeskApp {
                                         || is_active_turn_status(&pane.session_status)
                                 };
                                 if self.last_active_session_was_running || pane_active {
-                                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                                    self.backend.request_thread(active_sid, t_gen);
+                                    self.request_thread_tracked(active_sid);
                                 }
                             }
                             if let Some(active_rid) =
@@ -11150,8 +11151,7 @@ impl DeskApp {
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                 if let Some(sid) = self.active_session_id.clone() {
-                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.backend.request_thread(sid.clone(), t_gen);
+                    self.request_thread_tracked(sid.clone());
                     if self.right_panel.diff_open {
                         self.refresh_active_workspace_inspector(&sid, cx);
                     }
@@ -11565,8 +11565,7 @@ impl DeskApp {
                             pane.finish_manual_compact(&session_id, request_seq, None, false, cx);
                         });
                         if is_active_session {
-                            let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                            self.backend.request_thread(session_id, t_gen);
+                            self.request_thread_tracked(session_id);
                         }
                     }
                     Err(err) => {
@@ -12043,8 +12042,7 @@ impl DeskApp {
                             if changed {
                                 self.load_session_surfaces(&sid, cx);
                             } else if force_reload_if_same {
-                                let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                                self.backend.request_thread(sid, t_gen);
+                                self.request_thread_tracked(sid);
                             }
                         }
                         ProjectSelectionTarget::OpenNewTaskDraft { project_name } => {
@@ -12755,8 +12753,7 @@ impl DeskApp {
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     self.reload_session_queue(session_id.clone(), cx);
                     if reason.is_some() {
-                        let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                        self.backend.request_thread(session_id, t_gen);
+                        self.request_thread_tracked(session_id);
                     }
                 }
             }
@@ -12768,8 +12765,7 @@ impl DeskApp {
             }
             BackendMsg::SessionTranscriptChanged(sid) => {
                 if self.active_session_id.as_deref() == Some(sid.as_str()) {
-                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.backend.request_thread(sid, t_gen);
+                    self.request_thread_tracked(sid);
                 }
             }
             BackendMsg::SessionTurnProgress {
@@ -13176,8 +13172,7 @@ impl DeskApp {
                     && self.active_session_id.as_deref() == Some(sid.as_ref())
                 {
                     self.active_session_usage_sync.clear();
-                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.backend.request_thread(sid.to_string(), t_gen);
+                    self.request_thread_tracked(sid.to_string());
                     self.reload_session_queue(sid.to_string(), cx);
                     let load = self
                         .thread_pane
@@ -13277,8 +13272,7 @@ impl DeskApp {
                 cx.notify();
                 if should_refresh_thread {
                     if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                        let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                        self.backend.request_thread(session_id, t_gen);
+                        self.request_thread_tracked(session_id);
                     }
                     self.sync_thread_pending_approvals(cx);
                     self.backend.refresh_resolved_inbox();
@@ -19434,9 +19428,7 @@ impl DeskApp {
                 self.refresh_active_workspace_inspector(&active_sid, cx);
             }
             let post_idle_thread_gen = if should_request_thread {
-                let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                self.backend.request_thread(active_sid.clone(), t_gen);
-                Some(t_gen)
+                Some(self.request_thread_tracked(active_sid.clone()))
             } else {
                 None
             };
@@ -22459,8 +22451,7 @@ impl DeskApp {
             self.load_session_surfaces(&sid, cx);
             Some(pid)
         } else {
-            let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-            self.backend.request_thread(sid.clone(), t_gen);
+            self.request_thread_tracked(sid.clone());
             None
         };
         let should_persist = persist && !self.is_session_or_project_archived_for_persist(&sid);
