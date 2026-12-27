@@ -205,13 +205,15 @@ impl SingleFlightSlot {
     }
 }
 
-fn active_project_scans() -> &'static Mutex<HashMap<PathBuf, Arc<SingleFlightSlot>>> {
-    static MAP: OnceLock<Mutex<HashMap<PathBuf, Arc<SingleFlightSlot>>>> = OnceLock::new();
+type ScanKey = (String, PathBuf);
+
+fn active_project_scans() -> &'static Mutex<HashMap<ScanKey, Arc<SingleFlightSlot>>> {
+    static MAP: OnceLock<Mutex<HashMap<ScanKey, Arc<SingleFlightSlot>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 struct FlightGuard {
-    key: PathBuf,
+    key: ScanKey,
     slot: Arc<SingleFlightSlot>,
     completed: bool,
 }
@@ -341,7 +343,7 @@ fn terminate_child_process_group(child: &mut std::process::Child) {
             let grace_deadline = Instant::now() + PGID_KILL_GRACE;
             while Instant::now() < grace_deadline {
                 if let Ok(Some(_)) = child.try_wait() {
-                    return;
+                    break;
                 }
                 thread::sleep(Duration::from_millis(5));
             }
@@ -432,12 +434,20 @@ fn run_sterile_git_raw(
         }
     };
 
-    let (stdout, stdout_exceeded) = stdout_rx
-        .recv_timeout(READER_JOIN_TIMEOUT)
-        .map_err(|_| GitError::Timeout)?;
-    let (stderr, _) = stderr_rx
-        .recv_timeout(READER_JOIN_TIMEOUT)
-        .unwrap_or_default();
+    let (stdout, stdout_exceeded) = match stdout_rx.recv_timeout(READER_JOIN_TIMEOUT) {
+        Ok(out) => out,
+        Err(_) => {
+            terminate_child_process_group(&mut child);
+            return Err(GitError::Timeout);
+        }
+    };
+    let (stderr, _) = match stderr_rx.recv_timeout(READER_JOIN_TIMEOUT) {
+        Ok(out) => out,
+        Err(_) => {
+            terminate_child_process_group(&mut child);
+            return Err(GitError::Timeout);
+        }
+    };
     if stdout_exceeded {
         return Err(GitError::OutputTooLarge);
     }
@@ -600,17 +610,19 @@ fn resolve_base_oid(
     default_branch: Option<&str>,
     deadline: Instant,
 ) -> Result<Option<String>, &'static str> {
-    if let Some(branch) = default_branch.map(str::trim).filter(|b| !b.is_empty())
-        && !branch.starts_with('-')
-    {
+    if let Some(branch) = default_branch.map(str::trim).filter(|b| !b.is_empty()) {
+        if branch.starts_with('-') {
+            return Err("invalid_base_branch");
+        }
         let full_ref = if branch.starts_with("refs/") {
             branch.to_string()
         } else {
             format!("refs/heads/{branch}")
         };
-        if let Ok(Some(oid)) = resolve_optional_oid(project_root, &full_ref, deadline) {
-            return Ok(Some(oid));
-        }
+        return match resolve_optional_oid(project_root, &full_ref, deadline)? {
+            Some(oid) => Ok(Some(oid)),
+            None => Err("base_branch_missing"),
+        };
     }
     resolve_optional_oid(project_root, "HEAD", deadline)
 }
@@ -693,8 +705,36 @@ fn insert_bounded(set: &mut BTreeSet<String>, path: String, truncated: &mut bool
     set.insert(path);
 }
 
-fn hash_uncommitted_file(worktree: &Path, rel: &str) -> Option<FileDigest> {
-    if is_forbidden_setup_secret_path(rel) {
+fn is_secret_path_for_digest(rel_path: &str) -> bool {
+    let mut segs = Vec::new();
+    for comp in Path::new(rel_path).components() {
+        if let Component::Normal(seg) = comp {
+            let Some(text) = seg.to_str() else {
+                return true;
+            };
+            let lower_raw = text.to_ascii_lowercase();
+            if is_allowed_env_template(&lower_raw) {
+                segs.push(text.to_string());
+                continue;
+            }
+            if is_forbidden_secret_filename(text) {
+                return true;
+            }
+            let lower = strip_backup_suffixes(text);
+            if PROTECTED_SETUP_DIRS.contains(&lower.as_str()) || matches_secret_pattern(&lower) {
+                return true;
+            }
+            segs.push(text.to_string());
+        }
+    }
+    is_forbidden_secret_rel_path(&segs)
+}
+
+fn hash_uncommitted_file(worktree: &Path, rel: &str, deadline: Instant) -> Option<FileDigest> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    if is_secret_path_for_digest(rel) {
         return None;
     }
     let rel_path = Path::new(rel);
@@ -719,6 +759,9 @@ fn hash_uncommitted_file(worktree: &Path, rel: &str) -> Option<FileDigest> {
     let (file_name, parent_segs) = segs.split_last()?;
     let mut current: Option<PinnedDir> = None;
     for seg in parent_segs {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let parent_ref = current.as_ref().unwrap_or(&pinned);
         let st = stat_child_nofollow(parent_ref, seg).ok()?;
         if st.is_symlink || !st.is_dir {
@@ -744,6 +787,9 @@ fn hash_uncommitted_file(worktree: &Path, rel: &str) -> Option<FileDigest> {
     let mut total = 0u64;
     let mut buf = [0u8; 8192];
     loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let n = file.read(&mut buf).ok()?;
         if n == 0 {
             break;
@@ -796,11 +842,15 @@ fn get_or_compute_digest(
     canon_root: &Path,
     measurement: &mut WorktreeMeasurement,
     rel: &str,
+    deadline: Instant,
 ) -> Option<FileDigest> {
+    if Instant::now() >= deadline {
+        return None;
+    }
     if let Some(existing) = measurement.digests.get(rel) {
         return *existing;
     }
-    let computed = hash_uncommitted_file(canon_root, rel);
+    let computed = hash_uncommitted_file(canon_root, rel, deadline);
     measurement.digests.insert(rel.to_string(), computed);
     computed
 }
@@ -1018,6 +1068,35 @@ fn compute_project_worktree_conflicts_uncached(
     }
 
     type DiffCacheEntry = Result<(BTreeSet<String>, bool), &'static str>;
+    let mut own_by_head: BTreeMap<String, DiffCacheEntry> = BTreeMap::new();
+    if let Some(base) = base_oid.as_deref() {
+        let mut unique_heads = BTreeSet::new();
+        for (_, root) in &resolved {
+            if let Some(Ok(m)) = cache.get(root)
+                && let Some(head) = m.head_oid.as_deref()
+            {
+                unique_heads.insert(head.to_string());
+            }
+        }
+        for head in unique_heads {
+            if Instant::now() >= deadline {
+                truncated = true;
+                own_by_head.insert(head, Err("scan_timeout"));
+                continue;
+            }
+            let own_res = if head == base {
+                Ok((BTreeSet::new(), false))
+            } else {
+                match resolve_pair_merge_base(&canon_project_root, base, &head, deadline) {
+                    Ok(Some(mb)) => diff_names_between(&canon_project_root, &mb, &head, deadline),
+                    Ok(None) => Err("no_common_ancestor"),
+                    Err(reason) => Err(reason),
+                }
+            };
+            own_by_head.insert(head, own_res);
+        }
+    }
+
     let mut mb_cache: BTreeMap<(String, String), Result<Option<String>, &'static str>> =
         BTreeMap::new();
     let mut diff_cache: BTreeMap<(String, String), DiffCacheEntry> = BTreeMap::new();
@@ -1026,15 +1105,31 @@ fn compute_project_worktree_conflicts_uncached(
 
     for i in 0..resolved.len() {
         let (sess_a, root_a) = &resolved[i];
-        let head_a = match cache.get(root_a) {
-            Some(Ok(m)) => {
-                if m.truncated {
-                    truncated = true;
-                }
-                m.head_oid.clone()
-            }
+        let (head_a, uncomm_a, trunc_ua) = match cache.get(root_a) {
+            Some(Ok(m)) => (m.head_oid.clone(), m.uncommitted.clone(), m.truncated),
             _ => continue,
         };
+        if trunc_ua {
+            truncated = true;
+        }
+        let own_a = match head_a.as_deref().and_then(|h| own_by_head.get(h)) {
+            Some(Ok((set, trunc))) => {
+                if *trunc {
+                    truncated = true;
+                }
+                set.clone()
+            }
+            Some(Err(reason)) => {
+                record_unmeasured_once(&mut unmeasured_map, &sess_a.id, reason);
+                continue;
+            }
+            None => BTreeSet::new(),
+        };
+        let mut combined_a = BTreeSet::new();
+        for p in own_a.iter().chain(uncomm_a.iter()) {
+            insert_bounded(&mut combined_a, p.clone(), &mut truncated);
+        }
+
         for (sess_b, root_b) in resolved.iter().skip(i + 1) {
             if Instant::now() >= deadline {
                 truncated = true;
@@ -1045,114 +1140,143 @@ fn compute_project_worktree_conflicts_uncached(
             let same_worktree = root_a == root_b;
             let mut overlap = BTreeSet::new();
             let (mod_count_a, mod_count_b) = if same_worktree {
-                let Some(Ok(meas)) = cache.get(root_a) else {
-                    continue;
-                };
-                if meas.uncommitted.is_empty() {
+                if uncomm_a.is_empty() {
                     continue;
                 }
-                for path in &meas.uncommitted {
+                for path in &uncomm_a {
                     overlap.insert(sanitize_conflict_path(path));
                 }
-                (meas.uncommitted.len(), meas.uncommitted.len())
+                (uncomm_a.len(), uncomm_a.len())
             } else {
-                let head_b = match cache.get(root_b) {
-                    Some(Ok(m)) => m.head_oid.clone(),
+                let (head_b, uncomm_b, trunc_ub) = match cache.get(root_b) {
+                    Some(Ok(m)) => (m.head_oid.clone(), m.uncommitted.clone(), m.truncated),
                     _ => continue,
                 };
-                let (committed_a, committed_b) = match (head_a.as_deref(), head_b.as_deref()) {
-                    (Some(ha), Some(hb)) if ha != hb => {
-                        let mb_key = if ha <= hb {
-                            (ha.to_string(), hb.to_string())
-                        } else {
-                            (hb.to_string(), ha.to_string())
-                        };
-                        let mb_res = mb_cache
-                            .entry(mb_key)
-                            .or_insert_with(|| {
-                                resolve_pair_merge_base(&canon_project_root, ha, hb, deadline)
-                            })
-                            .clone();
-                        match mb_res {
-                            Ok(Some(mb)) => {
-                                let key_a = (mb.clone(), ha.to_string());
-                                let diff_a = diff_cache
-                                    .entry(key_a)
-                                    .or_insert_with(|| {
-                                        diff_names_between(&canon_project_root, &mb, ha, deadline)
-                                    })
-                                    .clone();
-                                let key_b = (mb.clone(), hb.to_string());
-                                let diff_b = diff_cache
-                                    .entry(key_b)
-                                    .or_insert_with(|| {
-                                        diff_names_between(&canon_project_root, &mb, hb, deadline)
-                                    })
-                                    .clone();
-                                match (diff_a, diff_b) {
-                                    (Ok((set_a, trunc_a)), Ok((set_b, trunc_b))) => {
-                                        if trunc_a || trunc_b {
-                                            truncated = true;
-                                        }
-                                        (set_a, set_b)
+                if trunc_ub {
+                    truncated = true;
+                }
+                let own_b = match head_b.as_deref().and_then(|h| own_by_head.get(h)) {
+                    Some(Ok((set, trunc))) => {
+                        if *trunc {
+                            truncated = true;
+                        }
+                        set.clone()
+                    }
+                    Some(Err(reason)) => {
+                        record_unmeasured_once(&mut unmeasured_map, &sess_b.id, reason);
+                        continue;
+                    }
+                    None => BTreeSet::new(),
+                };
+                let mut combined_b = BTreeSet::new();
+                for p in own_b.iter().chain(uncomm_b.iter()) {
+                    insert_bounded(&mut combined_b, p.clone(), &mut truncated);
+                }
+
+                let mut candidate_paths = BTreeSet::new();
+                for path in combined_a.intersection(&combined_b) {
+                    candidate_paths.insert(path.clone());
+                }
+                if candidate_paths.is_empty() {
+                    continue;
+                }
+
+                let mut committed_overlap = BTreeSet::new();
+                let own_shared: BTreeSet<String> = own_a.intersection(&own_b).cloned().collect();
+                if !own_shared.is_empty()
+                    && let (Some(ha), Some(hb)) = (head_a.as_deref(), head_b.as_deref())
+                    && ha != hb
+                {
+                    let mb_key = if ha <= hb {
+                        (ha.to_string(), hb.to_string())
+                    } else {
+                        (hb.to_string(), ha.to_string())
+                    };
+                    let mb_res = mb_cache
+                        .entry(mb_key)
+                        .or_insert_with(|| {
+                            resolve_pair_merge_base(&canon_project_root, ha, hb, deadline)
+                        })
+                        .clone();
+                    match mb_res {
+                        Ok(Some(mb)) => {
+                            let key_a = (mb.clone(), ha.to_string());
+                            let diff_a = diff_cache
+                                .entry(key_a)
+                                .or_insert_with(|| {
+                                    diff_names_between(&canon_project_root, &mb, ha, deadline)
+                                })
+                                .clone();
+                            let key_b = (mb.clone(), hb.to_string());
+                            let diff_b = diff_cache
+                                .entry(key_b)
+                                .or_insert_with(|| {
+                                    diff_names_between(&canon_project_root, &mb, hb, deadline)
+                                })
+                                .clone();
+                            match (diff_a, diff_b) {
+                                (Ok((set_a, trunc_a)), Ok((set_b, trunc_b))) => {
+                                    if trunc_a || trunc_b {
+                                        truncated = true;
                                     }
-                                    (Err(reason), _) | (_, Err(reason)) => {
-                                        record_unmeasured_once(
-                                            &mut unmeasured_map,
-                                            &sess_a.id,
-                                            reason,
-                                        );
-                                        record_unmeasured_once(
-                                            &mut unmeasured_map,
-                                            &sess_b.id,
-                                            reason,
-                                        );
-                                        continue;
+                                    for path in own_shared {
+                                        if set_a.contains(&path) && set_b.contains(&path) {
+                                            committed_overlap.insert(path);
+                                        }
                                     }
                                 }
-                            }
-                            Ok(None) => (BTreeSet::new(), BTreeSet::new()),
-                            Err(reason) => {
-                                record_unmeasured_once(&mut unmeasured_map, &sess_a.id, reason);
-                                record_unmeasured_once(&mut unmeasured_map, &sess_b.id, reason);
-                                continue;
+                                (Err(reason), _) | (_, Err(reason)) => {
+                                    record_unmeasured_once(&mut unmeasured_map, &sess_a.id, reason);
+                                    record_unmeasured_once(&mut unmeasured_map, &sess_b.id, reason);
+                                    continue;
+                                }
                             }
                         }
+                        Ok(None) => {
+                            record_unmeasured_once(
+                                &mut unmeasured_map,
+                                &sess_a.id,
+                                "no_common_ancestor",
+                            );
+                            record_unmeasured_once(
+                                &mut unmeasured_map,
+                                &sess_b.id,
+                                "no_common_ancestor",
+                            );
+                            continue;
+                        }
+                        Err(reason) => {
+                            record_unmeasured_once(&mut unmeasured_map, &sess_a.id, reason);
+                            record_unmeasured_once(&mut unmeasured_map, &sess_b.id, reason);
+                            continue;
+                        }
                     }
-                    _ => (BTreeSet::new(), BTreeSet::new()),
-                };
-
-                let (uncomm_a, uncomm_b) = {
-                    let ua = match cache.get(root_a) {
-                        Some(Ok(m)) => m.uncommitted.clone(),
-                        _ => continue,
-                    };
-                    let ub = match cache.get(root_b) {
-                        Some(Ok(m)) => m.uncommitted.clone(),
-                        _ => continue,
-                    };
-                    (ua, ub)
-                };
-
-                for path in committed_a.intersection(&committed_b) {
-                    overlap.insert(sanitize_conflict_path(path));
-                }
-                for path in committed_a.intersection(&uncomm_b) {
-                    overlap.insert(sanitize_conflict_path(path));
-                }
-                for path in committed_b.intersection(&uncomm_a) {
-                    overlap.insert(sanitize_conflict_path(path));
                 }
 
-                let shared_uncommitted: Vec<String> =
-                    uncomm_a.intersection(&uncomm_b).cloned().collect();
-                for path in shared_uncommitted {
+                let mut raw_overlap = committed_overlap;
+                for path in own_a.intersection(&uncomm_b) {
+                    raw_overlap.insert(path.clone());
+                }
+                for path in own_b.intersection(&uncomm_a) {
+                    raw_overlap.insert(path.clone());
+                }
+                for path in uncomm_a.intersection(&uncomm_b) {
+                    raw_overlap.insert(path.clone());
+                }
+
+                for path in raw_overlap {
+                    if Instant::now() >= deadline {
+                        truncated = true;
+                        record_unmeasured_once(&mut unmeasured_map, &sess_a.id, "scan_timeout");
+                        record_unmeasured_once(&mut unmeasured_map, &sess_b.id, "scan_timeout");
+                        break;
+                    }
                     let digest_a = match cache.get_mut(root_a) {
-                        Some(Ok(m)) => get_or_compute_digest(root_a, m, &path),
+                        Some(Ok(m)) => get_or_compute_digest(root_a, m, &path, deadline),
                         _ => None,
                     };
                     let digest_b = match cache.get_mut(root_b) {
-                        Some(Ok(m)) => get_or_compute_digest(root_b, m, &path),
+                        Some(Ok(m)) => get_or_compute_digest(root_b, m, &path, deadline),
                         _ => None,
                     };
                     if let (Some(da), Some(db)) = (digest_a, digest_b)
@@ -1163,11 +1287,7 @@ fn compute_project_worktree_conflicts_uncached(
                     overlap.insert(sanitize_conflict_path(&path));
                 }
 
-                let mut union_a = committed_a;
-                union_a.extend(uncomm_a);
-                let mut union_b = committed_b;
-                union_b.extend(uncomm_b);
-                (union_a.len(), union_b.len())
+                (combined_a.len(), combined_b.len())
             };
 
             if overlap.is_empty() {
@@ -1238,7 +1358,8 @@ pub fn detect_project_worktree_conflicts(
     sessions: &[SessionRecord],
     include_worktree_paths: bool,
 ) -> WorktreeConflictsReport {
-    let key = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let canon_root = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let key = (project_id.to_string(), canon_root);
     let (slot, is_leader) = {
         let mut map = active_project_scans()
             .lock()
@@ -1329,18 +1450,8 @@ fn is_allowed_env_template(lower: &str) -> bool {
     matches!(lower, ".env.example" | ".env.sample" | ".env.template")
 }
 
-fn is_forbidden_secret_segment(segment: &str) -> bool {
-    if !segment.is_ascii() {
-        return true;
-    }
-    let lower = strip_backup_suffixes(segment);
-    if is_allowed_env_template(&lower) {
-        return false;
-    }
-    if is_forbidden_secret_filename(segment) {
-        return true;
-    }
-    if lower == ".env" || lower.starts_with(".env.") || lower.ends_with(".env") {
+fn matches_secret_pattern(lower: &str) -> bool {
+    if lower == ".env" || lower.starts_with(".env") || lower.ends_with(".env") {
         return true;
     }
     if lower.starts_with("id_rsa")
@@ -1356,15 +1467,30 @@ fn is_forbidden_secret_segment(segment: &str) -> bool {
     {
         return true;
     }
-    if lower.ends_with(".tfvars") || lower.ends_with(".tfvars.json") {
+    if lower.contains(".tfvars") {
         return true;
     }
-    matches!(lower.as_str(), ".pgpass" | ".vault-token")
+    matches!(lower, ".pgpass" | ".vault-token")
         || lower.starts_with(".envrc")
         || lower.starts_with(".npmrc")
         || lower.starts_with(".netrc")
         || lower.starts_with(".pypirc")
         || lower.starts_with(".git-credentials")
+}
+
+fn is_forbidden_secret_segment(segment: &str) -> bool {
+    if !segment.is_ascii() {
+        return true;
+    }
+    let lower_raw = segment.to_ascii_lowercase();
+    if is_allowed_env_template(&lower_raw) {
+        return false;
+    }
+    let lower = strip_backup_suffixes(segment);
+    if is_forbidden_secret_filename(segment) {
+        return true;
+    }
+    matches_secret_pattern(&lower)
 }
 
 fn is_forbidden_secret_rel_path(segs: &[String]) -> bool {
@@ -1441,13 +1567,18 @@ fn parse_safe_setup_segments(raw: &str) -> Result<Vec<String>, &'static str> {
     Ok(segs)
 }
 
-fn contains_redacted_secret(bytes: &[u8]) -> bool {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => inspect_text_for_persistence(text) != SecretVerdict::Clean,
+fn check_setup_file_content(bytes: &[u8]) -> Result<(), &'static str> {
+    let verdict = match std::str::from_utf8(bytes) {
+        Ok(text) => inspect_text_for_persistence(text),
         Err(_) => {
             let lossy = String::from_utf8_lossy(bytes);
-            inspect_text_for_persistence(&lossy) != SecretVerdict::Clean
+            inspect_text_for_persistence(&lossy)
         }
+    };
+    match verdict {
+        SecretVerdict::Clean => Ok(()),
+        SecretVerdict::Indeterminate { .. } => Err("content_unverifiable"),
+        _ => Err("secret_content_detected"),
     }
 }
 
@@ -1542,9 +1673,7 @@ fn read_source_setup_file_nofollow(
     if (bytes.len() as u64) > remaining_budget {
         return Err("total_size_exceeded");
     }
-    if contains_redacted_secret(&bytes) {
-        return Err("secret_content_detected");
-    }
+    check_setup_file_content(&bytes)?;
     Ok(bytes)
 }
 
@@ -2170,6 +2299,8 @@ mod tests {
 
         let secret_files = [
             ".env",
+            ".env.example.bak",
+            ".env-private",
             ".env.dist",
             "app.env",
             "sub/.env.local",
@@ -2184,6 +2315,7 @@ mod tests {
             ".pgpass",
             ".vault-token",
             "prod.tfvars",
+            "prod.tfvars.local",
             ".npmrc",
             ".netrc",
             "android/key.properties",
@@ -2199,6 +2331,7 @@ mod tests {
 
         let token = ["ghp", "_", &"a".repeat(30)].concat();
         fs::write(src.join("notes.txt"), format!("leaked={token}\n")).expect("write leaky");
+        fs::write(src.join("jsonc.json"), "{ invalid json\n").expect("write jsonc");
         fs::write(src.join(".git/config"), "[core]\n").expect("write git config");
         fs::write(src.join(".docker/config.json"), "{}\n").expect("write docker cfg");
         fs::write(src.join("node_modules/x"), "pkg\n").expect("write pkg");
@@ -2231,6 +2364,7 @@ mod tests {
             ".ßh/x".to_string(),
             "existing.txt".to_string(),
             "notes.txt".to_string(),
+            "jsonc.json".to_string(),
             "../outside.txt".to_string(),
             outside.display().to_string(),
             ".git/config".to_string(),
@@ -2249,67 +2383,82 @@ mod tests {
         assert!(disabled.copied.is_empty());
         assert!(!dst.join(".tool-versions").exists());
 
-        let report_secrets =
-            copy_non_secret_setup_files_with_flag(&src, &dst, &batch_secrets, false);
-        assert!(!report_secrets.disabled);
-        assert_eq!(
-            report_secrets.copied,
-            vec![
-                ".tool-versions",
-                ".nvmrc",
-                "config/tsconfig.local.json",
-                ".env.example",
-                ".env.sample",
-                ".env.template",
-            ],
-            "rejected={:?}",
-            report_secrets.rejected
-        );
-        let secret_reason_for = |target: &str| {
-            report_secrets
-                .rejected
-                .iter()
-                .find(|r| r.path == target)
-                .map(|r| r.reason)
-        };
-        for rel in secret_files {
-            assert_eq!(secret_reason_for(rel), Some("secret_path"), "{rel}");
-            assert!(!dst.join(rel).exists(), "{rel} must not be copied");
+        #[cfg(not(unix))]
+        {
+            let non_unix = copy_non_secret_setup_files_with_flag(&src, &dst, &batch_secrets, false);
+            assert!(non_unix.copied.is_empty());
+            assert!(
+                non_unix
+                    .rejected
+                    .iter()
+                    .all(|r| r.reason == "platform_unsupported")
+            );
         }
 
-        let report_guards = copy_non_secret_setup_files_with_flag(&src, &dst, &batch_guards, false);
-        assert!(
-            report_guards.copied.is_empty(),
-            "copied={:?}",
-            report_guards.copied
-        );
-        assert_eq!(
-            fs::read_to_string(dst.join("existing.txt")).expect("read existing"),
-            "keep-me\n"
-        );
-        let reason_for = |target: &str| {
-            report_guards
-                .rejected
-                .iter()
-                .find(|r| r.path == target)
-                .map(|r| r.reason)
-        };
-        for rel in unicode_paths {
-            assert_eq!(reason_for(rel), Some("invalid_path"), "{rel}");
-        }
-        assert_eq!(reason_for("existing.txt"), Some("destination_exists"));
-        assert_eq!(reason_for("notes.txt"), Some("secret_content_detected"));
-        assert_eq!(reason_for("../outside.txt"), Some("invalid_path"));
-        assert_eq!(
-            reason_for(&outside.display().to_string()),
-            Some("invalid_path")
-        );
-        assert_eq!(reason_for(".git/config"), Some("protected_dir"));
-        assert_eq!(reason_for(".docker/config.json"), Some("protected_dir"));
-        assert_eq!(reason_for("node_modules/x"), Some("protected_dir"));
-        assert_eq!(reason_for("big.txt"), Some("file_too_large"));
-        assert_eq!(reason_for("hard.txt"), Some("hardlink_rejected"));
-        if cfg!(unix) {
+        #[cfg(unix)]
+        {
+            let report_secrets =
+                copy_non_secret_setup_files_with_flag(&src, &dst, &batch_secrets, false);
+            assert!(!report_secrets.disabled);
+            assert_eq!(
+                report_secrets.copied,
+                vec![
+                    ".tool-versions",
+                    ".nvmrc",
+                    "config/tsconfig.local.json",
+                    ".env.example",
+                    ".env.sample",
+                    ".env.template",
+                ],
+                "rejected={:?}",
+                report_secrets.rejected
+            );
+            let secret_reason_for = |target: &str| {
+                report_secrets
+                    .rejected
+                    .iter()
+                    .find(|r| r.path == target)
+                    .map(|r| r.reason)
+            };
+            for rel in secret_files {
+                assert_eq!(secret_reason_for(rel), Some("secret_path"), "{rel}");
+                assert!(!dst.join(rel).exists(), "{rel} must not be copied");
+            }
+
+            let report_guards =
+                copy_non_secret_setup_files_with_flag(&src, &dst, &batch_guards, false);
+            assert!(
+                report_guards.copied.is_empty(),
+                "copied={:?}",
+                report_guards.copied
+            );
+            assert_eq!(
+                fs::read_to_string(dst.join("existing.txt")).expect("read existing"),
+                "keep-me\n"
+            );
+            let reason_for = |target: &str| {
+                report_guards
+                    .rejected
+                    .iter()
+                    .find(|r| r.path == target)
+                    .map(|r| r.reason)
+            };
+            for rel in unicode_paths {
+                assert_eq!(reason_for(rel), Some("invalid_path"), "{rel}");
+            }
+            assert_eq!(reason_for("existing.txt"), Some("destination_exists"));
+            assert_eq!(reason_for("notes.txt"), Some("secret_content_detected"));
+            assert_eq!(reason_for("jsonc.json"), Some("content_unverifiable"));
+            assert_eq!(reason_for("../outside.txt"), Some("invalid_path"));
+            assert_eq!(
+                reason_for(&outside.display().to_string()),
+                Some("invalid_path")
+            );
+            assert_eq!(reason_for(".git/config"), Some("protected_dir"));
+            assert_eq!(reason_for(".docker/config.json"), Some("protected_dir"));
+            assert_eq!(reason_for("node_modules/x"), Some("protected_dir"));
+            assert_eq!(reason_for("big.txt"), Some("file_too_large"));
+            assert_eq!(reason_for("hard.txt"), Some("hardlink_rejected"));
             assert_eq!(reason_for("sym.txt"), Some("symlink_rejected"));
             assert_eq!(reason_for("symdir/inner.txt"), Some("symlink_rejected"));
             assert_eq!(reason_for("dssymb.txt"), Some("symlink_rejected"));
@@ -2330,8 +2479,112 @@ mod tests {
             requested.push(name);
         }
         let report = copy_non_secret_setup_files_with_flag(&src, &dst, &requested, false);
-        assert_eq!(report.copied.len(), MAX_SETUP_FILES);
-        assert_eq!(report.rejected.len(), 2);
-        assert!(report.rejected.iter().all(|r| r.reason == "too_many_files"));
+        #[cfg(unix)]
+        {
+            assert_eq!(report.copied.len(), MAX_SETUP_FILES);
+            assert_eq!(report.rejected.len(), 2);
+            assert!(report.rejected.iter().all(|r| r.reason == "too_many_files"));
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(report.copied.is_empty());
+            assert!(
+                report
+                    .rejected
+                    .iter()
+                    .all(|r| r.reason == "platform_unsupported")
+            );
+        }
+    }
+
+    #[test]
+    fn main_advance_and_committed_identical_bytes_and_hangul_dedupe_behave_accurately() {
+        let fx = RepoFixture::new();
+        let wt_a = fx.add_worktree("a");
+        let wt_b = fx.add_worktree("b");
+
+        fx.edit(&fx.repo(), SHARED, "pub fn shared() { let _ = 99; }\n");
+        git(&fx.repo(), &["commit", "-q", "-am", "main moves on"]);
+
+        let sessions = vec![
+            make_session("s-a", "A", "codex", &wt_a, "running", None),
+            make_session("s-b", "B", "claude", &wt_b, "running", None),
+        ];
+        let after_main_move =
+            detect_project_worktree_conflicts("proj-m", &fx.repo(), Some("main"), &sessions, true);
+        assert!(after_main_move.conflicts.is_empty(), "{after_main_move:?}");
+
+        fx.edit(&wt_a, "src/a.rs", "pub fn a() { let _ = 7; }\n");
+        git(&wt_a, &["commit", "-q", "-am", "a edit"]);
+        fx.edit(&wt_b, "src/a.rs", "pub fn a() { let _ = 7; }\n");
+        git(&wt_b, &["commit", "-q", "-am", "b same edit"]);
+        let same_committed =
+            detect_project_worktree_conflicts("proj-m", &fx.repo(), Some("main"), &sessions, true);
+        assert!(same_committed.conflicts.is_empty(), "{same_committed:?}");
+
+        fx.edit(&wt_a, "설계문서.md", "same content\n");
+        fx.edit(&wt_b, "설계문서.md", "same content\n");
+        let same_hangul =
+            detect_project_worktree_conflicts("proj-m", &fx.repo(), Some("main"), &sessions, true);
+        assert!(same_hangul.conflicts.is_empty(), "{same_hangul:?}");
+
+        fx.edit(&wt_b, "설계문서.md", "different content\n");
+        let diff_hangul =
+            detect_project_worktree_conflicts("proj-m", &fx.repo(), Some("main"), &sessions, true);
+        assert_eq!(diff_hangul.conflicts.len(), 1);
+        assert_eq!(
+            diff_hangul.conflicts[0].overlapping_paths,
+            vec!["설계문서.md"]
+        );
+    }
+
+    #[test]
+    fn missing_configured_base_branch_is_reported_in_unmeasured() {
+        let fx = RepoFixture::new();
+        let wt_a = fx.add_worktree("a");
+        let sessions = vec![make_session("s-a", "A", "codex", &wt_a, "running", None)];
+        let report = detect_project_worktree_conflicts(
+            "proj-base",
+            &fx.repo(),
+            Some("no-such-branch"),
+            &sessions,
+            true,
+        );
+        assert!(report.base_ref.is_none());
+        assert_eq!(report.unmeasured.len(), 1);
+        assert_eq!(report.unmeasured[0].reason, "base_branch_missing");
+    }
+
+    #[test]
+    fn single_flight_key_isolates_projects_and_mobile_waiter_omits_paths() {
+        let fx = RepoFixture::new();
+        let wt_a = fx.add_worktree("a");
+        let wt_b = fx.add_worktree("b");
+        fx.edit(&wt_a, SHARED, "a\n");
+        fx.edit(&wt_b, SHARED, "b\n");
+        let s_p1 = vec![
+            make_session("p1-a", "P1 A", "codex", &wt_a, "running", None),
+            make_session("p1-b", "P1 B", "claude", &wt_b, "running", None),
+        ];
+        let s_p2 = vec![
+            make_session("p2-a", "P2 A", "codex", &wt_a, "running", None),
+            make_session("p2-b", "P2 B", "claude", &wt_b, "running", None),
+        ];
+        let repo_p1 = fx.repo();
+        let repo_p2 = fx.repo();
+        let t1 = thread::spawn(move || {
+            detect_project_worktree_conflicts("proj-one", &repo_p1, Some("main"), &s_p1, true)
+        });
+        let t2 = thread::spawn(move || {
+            detect_project_worktree_conflicts("proj-two", &repo_p2, Some("main"), &s_p2, false)
+        });
+        let r1 = t1.join().expect("p1");
+        let r2 = t2.join().expect("p2");
+        assert_eq!(r1.project_id, "proj-one");
+        assert_eq!(r1.conflicts[0].session_a.id, "p1-a");
+        assert!(r1.conflicts[0].session_a.worktree_path.is_some());
+        assert_eq!(r2.project_id, "proj-two");
+        assert_eq!(r2.conflicts[0].session_a.id, "p2-a");
+        assert!(r2.conflicts[0].session_a.worktree_path.is_none());
     }
 }
