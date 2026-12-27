@@ -29,6 +29,9 @@ use uuid::Uuid;
 
 pub const LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE: &str =
     "Read-only mobile sessions cannot control live surfaces.";
+pub const LIVE_SURFACE_ERROR_IN_USE: &str = "in_use";
+pub const LIVE_SURFACE_IN_USE_MESSAGE: &str =
+    "Target device is already in use by another session (사용 중).";
 pub const LIVE_SURFACE_TICKET_PREFIX: &str = "lst_";
 pub const LIVE_SURFACE_DEFAULT_IDLE_STOP: Duration =
     Duration::from_millis(LIVE_SURFACE_IDLE_CAPTURE_STOP_MS);
@@ -38,6 +41,40 @@ pub const LIVE_SURFACE_MAX_SURFACES_PER_SESSION: usize = 16;
 pub const LIVE_SURFACE_MAX_SURFACES_TOTAL: usize = 128;
 const CONTROL_BROADCAST_CAPACITY: usize = 64;
 const MAX_STORED_TICKETS: usize = 2048;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeviceClaimKey {
+    kind: LiveSurfaceKind,
+    target_id: String,
+}
+
+impl DeviceClaimKey {
+    fn from_request(req: &CreateLiveSurfaceRequest) -> Option<Self> {
+        if req.kind == LiveSurfaceKind::Unknown {
+            return None;
+        }
+        let trimmed = req.target_id.as_deref()?.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(Self {
+            kind: req.kind,
+            target_id: trimmed.to_ascii_lowercase(),
+        })
+    }
+}
+
+impl PartialOrd for DeviceClaimKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DeviceClaimKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.kind.as_str(), &self.target_id).cmp(&(other.kind.as_str(), &other.target_id))
+    }
+}
 
 pub type LiveSurfaceResult<T> = Result<T, LiveSurfaceError>;
 
@@ -359,6 +396,7 @@ struct SurfaceInner {
     next_frame_seq: u64,
     idle_gen: u64,
     shutdown_flag: bool,
+    device_key: Option<DeviceClaimKey>,
 }
 
 #[derive(Clone)]
@@ -414,6 +452,7 @@ impl LiveSurfaceSlot {
                 next_frame_seq: 1,
                 idle_gen: 0,
                 shutdown_flag: false,
+                device_key: None,
             }),
             idle_task: Mutex::new(None),
             control_tx,
@@ -1074,11 +1113,13 @@ impl LiveSurfaceSlot {
 
 pub struct LiveSurfaceSessionManager {
     surfaces: RwLock<BTreeMap<String, Arc<LiveSurfaceSlot>>>,
+    device_claims: Mutex<BTreeMap<DeviceClaimKey, String>>,
     tickets: Mutex<Vec<StoredTicket>>,
     mobile_active_leases: Mutex<BTreeMap<String, (String, String)>>,
     input_sink: RwLock<Option<Arc<dyn LiveSurfaceInputSink>>>,
     shutting_down: AtomicBool,
     idle_stop_timeout: Duration,
+    initial_idle_grace: Duration,
     ticket_ttl: Duration,
     max_per_session: usize,
     max_total: usize,
@@ -1094,11 +1135,13 @@ impl LiveSurfaceSessionManager {
     pub fn new() -> Self {
         Self {
             surfaces: RwLock::new(BTreeMap::new()),
+            device_claims: Mutex::new(BTreeMap::new()),
             tickets: Mutex::new(Vec::new()),
             mobile_active_leases: Mutex::new(BTreeMap::new()),
             input_sink: RwLock::new(None),
             shutting_down: AtomicBool::new(false),
             idle_stop_timeout: LIVE_SURFACE_DEFAULT_IDLE_STOP,
+            initial_idle_grace: LIVE_SURFACE_DEFAULT_TICKET_TTL.max(LIVE_SURFACE_DEFAULT_IDLE_STOP),
             ticket_ttl: LIVE_SURFACE_DEFAULT_TICKET_TTL,
             max_per_session: LIVE_SURFACE_MAX_SURFACES_PER_SESSION,
             max_total: LIVE_SURFACE_MAX_SURFACES_TOTAL,
@@ -1108,6 +1151,7 @@ impl LiveSurfaceSessionManager {
     pub fn with_timeouts(idle_stop_timeout: Duration, ticket_ttl: Duration) -> Self {
         Self {
             idle_stop_timeout,
+            initial_idle_grace: ticket_ttl.max(idle_stop_timeout),
             ticket_ttl,
             ..Self::new()
         }
@@ -1130,7 +1174,7 @@ impl LiveSurfaceSessionManager {
     }
 
     pub fn create_surface(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         req: CreateLiveSurfaceRequest,
         caller_can_control: bool,
@@ -1143,6 +1187,7 @@ impl LiveSurfaceSessionManager {
         }
         req.validate()
             .map_err(|msg| LiveSurfaceError::bad_request(LIVE_SURFACE_ERROR_INVALID_INPUT, msg))?;
+        let device_key = DeviceClaimKey::from_request(&req);
         let surface_id = format!("surf-{}-{}", req.kind.as_str(), Uuid::new_v4().simple());
         let slot = Arc::new(LiveSurfaceSlot::new(
             surface_id.clone(),
@@ -1151,6 +1196,12 @@ impl LiveSurfaceSessionManager {
         ));
         let to_pause: Vec<Arc<LiveSurfaceSlot>> = {
             let mut map = write_lock(&self.surfaces);
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Err(LiveSurfaceError::service_unavailable(
+                    "server_shutting_down",
+                    "Server is shutting down",
+                ));
+            }
             if map.len() >= self.max_total {
                 return Err(LiveSurfaceError::too_many_requests(
                     "live_surface_limit_exceeded",
@@ -1166,6 +1217,19 @@ impl LiveSurfaceSessionManager {
                     "live_surface_limit_exceeded",
                     "Maximum live surfaces for this session reached.",
                 ));
+            }
+            let mut claims = mutex_lock(&self.device_claims);
+            if let Some(ref key) = device_key
+                && claims.contains_key(key)
+            {
+                return Err(LiveSurfaceError::conflict(
+                    LIVE_SURFACE_ERROR_IN_USE,
+                    LIVE_SURFACE_IN_USE_MESSAGE,
+                ));
+            }
+            if let Some(ref key) = device_key {
+                claims.insert(key.clone(), surface_id.clone());
+                write_lock(&slot.inner).device_key = Some(key.clone());
             }
             let previous_mobile = if req.viewer_mode == Some(LiveSurfaceViewerMode::MobileSingle) {
                 map.values()
@@ -1184,6 +1248,7 @@ impl LiveSurfaceSessionManager {
         for prev in to_pause {
             prev.pause_for_mobile_replacement(None);
         }
+        self.arm_idle_stop_with_delay(&slot, self.initial_idle_grace);
         Ok(slot.summary(caller_can_control))
     }
 
@@ -1211,15 +1276,93 @@ impl LiveSurfaceSessionManager {
         read_lock(&self.surfaces).get(surface_id).cloned()
     }
 
-    pub fn delete_surface(&self, surface_id: &str) -> LiveSurfaceResult<()> {
-        let slot = write_lock(&self.surfaces)
-            .remove(surface_id)
-            .ok_or_else(|| {
+    pub async fn delete_surface_async(self: &Arc<Self>, surface_id: &str) -> LiveSurfaceResult<()> {
+        let (slot, device_key) = {
+            let mut map = write_lock(&self.surfaces);
+            let slot = map.remove(surface_id).ok_or_else(|| {
                 LiveSurfaceError::not_found("live_surface_not_found", "Live surface not found")
             })?;
-        self.revoke_tickets_for_surface(surface_id);
-        slot.close_and_broadcast("surface_deleted", "Live surface closed.");
+            let device_key = write_lock(&slot.inner).device_key.take();
+            (slot, device_key)
+        };
+        let manager = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            manager.finalize_surface_close(
+                &slot,
+                device_key,
+                "surface_deleted",
+                "Live surface closed.",
+            );
+        });
+        let _ = task.await;
         Ok(())
+    }
+
+    pub async fn cleanup_session_async(
+        self: &Arc<Self>,
+        session_id: &str,
+        reason_code: &str,
+        message: &str,
+    ) {
+        let removed: Vec<(Arc<LiveSurfaceSlot>, Option<DeviceClaimKey>)> = {
+            let mut map = write_lock(&self.surfaces);
+            let target_ids: Vec<String> = map
+                .iter()
+                .filter(|(_, slot)| slot.session_id == session_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut out = Vec::with_capacity(target_ids.len());
+            for id in target_ids {
+                if let Some(slot) = map.remove(&id) {
+                    let device_key = write_lock(&slot.inner).device_key.take();
+                    out.push((slot, device_key));
+                }
+            }
+            out
+        };
+        let manager = Arc::clone(self);
+        let session_id = session_id.to_owned();
+        let reason_code = reason_code.to_owned();
+        let message = message.to_owned();
+        let task = tokio::spawn(async move {
+            manager.revoke_tickets_for_session(&session_id);
+            let removed_ids: Vec<String> = removed
+                .iter()
+                .map(|(slot, _)| slot.surface_id.clone())
+                .collect();
+            manager.release_mobile_leases_for_surfaces(&removed_ids);
+            for (slot, _) in &removed {
+                manager.revoke_tickets_for_surface(&slot.surface_id);
+                slot.close_and_broadcast(&reason_code, &message);
+            }
+            let mut claims = mutex_lock(&manager.device_claims);
+            for (slot, device_key) in removed {
+                release_device_claim_locked(&mut claims, &slot.surface_id, device_key.as_ref());
+            }
+        });
+        let _ = task.await;
+    }
+
+    fn finalize_surface_close(
+        &self,
+        slot: &LiveSurfaceSlot,
+        device_key: Option<DeviceClaimKey>,
+        reason_code: &str,
+        message: &str,
+    ) {
+        self.revoke_tickets_for_surface(&slot.surface_id);
+        self.release_mobile_leases_for_surfaces(std::slice::from_ref(&slot.surface_id));
+        slot.close_and_broadcast(reason_code, message);
+        let mut claims = mutex_lock(&self.device_claims);
+        release_device_claim_locked(&mut claims, &slot.surface_id, device_key.as_ref());
+    }
+
+    fn release_mobile_leases_for_surfaces(&self, surface_ids: &[String]) {
+        if surface_ids.is_empty() {
+            return;
+        }
+        let mut leases = mutex_lock(&self.mobile_active_leases);
+        leases.retain(|_, (sid, _)| !surface_ids.iter().any(|target| target == sid));
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1370,6 +1513,10 @@ impl LiveSurfaceSessionManager {
 
     pub fn revoke_tickets_for_surface(&self, surface_id: &str) {
         mutex_lock(&self.tickets).retain(|entry| entry.verified.surface_id != surface_id);
+    }
+
+    pub fn revoke_tickets_for_session(&self, session_id: &str) {
+        mutex_lock(&self.tickets).retain(|entry| entry.verified.session_id != session_id);
     }
 
     pub fn revoke_tickets_for_mobile_session(&self, mobile_session_id: Option<&str>) {
@@ -1740,6 +1887,13 @@ impl LiveSurfaceSessionManager {
     }
 
     fn arm_idle_stop_if_zero(self: &Arc<Self>, slot: &Arc<LiveSurfaceSlot>) {
+        self.arm_idle_stop_with_delay(slot, self.idle_stop_timeout);
+    }
+
+    fn arm_idle_stop_with_delay(self: &Arc<Self>, slot: &Arc<LiveSurfaceSlot>, timeout: Duration) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         let expected_gen = {
             let mut inner = write_lock(&slot.inner);
             if count_active_viewers(&inner.viewers) > 0
@@ -1753,14 +1907,16 @@ impl LiveSurfaceSessionManager {
         };
         let manager = Arc::clone(self);
         let target_slot = Arc::clone(slot);
-        let timeout = self.idle_stop_timeout;
-        let handle = tokio::spawn(async move {
+        let handle = rt.spawn(async move {
             tokio::time::sleep(timeout).await;
             if manager.shutting_down.load(Ordering::Acquire) {
                 return;
             }
-            let shutdown_gen = {
+            let device_key = {
                 let mut surfaces = write_lock(&manager.surfaces);
+                if !surfaces.contains_key(&target_slot.surface_id) {
+                    return;
+                }
                 let mut inner = write_lock(&target_slot.inner);
                 if inner.idle_gen != expected_gen
                     || count_active_viewers(&inner.viewers) > 0
@@ -1769,26 +1925,27 @@ impl LiveSurfaceSessionManager {
                 {
                     return;
                 }
-                inner.shutdown_flag = true;
                 inner.state = LiveSurfaceState::Ended;
                 inner.pause_reason = None;
-                inner.control_owner = LiveSurfaceControlOwnerKind::None;
-                inner.control_owner_viewer_id = None;
-                inner.control_owner_label = None;
-                inner.control_epoch = inner.control_epoch.saturating_add(1);
                 inner.reason_code = Some("idle_timeout".to_owned());
                 inner.message = Some("Live surface closed after zero active viewers.".to_owned());
                 target_slot.frame_tx.send_replace(None);
-                surfaces.remove(&target_slot.surface_id);
-                inner.generation
+                if surfaces.remove(&target_slot.surface_id).is_none() {
+                    return;
+                }
+                inner.device_key.take()
             };
-            manager.revoke_tickets_for_surface(&target_slot.surface_id);
-            let _ = target_slot.control_tx.send(LiveSurfaceBroadcast::Shutdown {
-                surface_id: target_slot.surface_id.clone(),
-                generation: shutdown_gen,
-                reason_code: "idle_timeout".to_owned(),
-                message: "Live surface closed after zero active viewers.".to_owned(),
-            });
+            let finalize_mgr = Arc::clone(&manager);
+            let finalize_slot = Arc::clone(&target_slot);
+            let _ = tokio::spawn(async move {
+                finalize_mgr.finalize_surface_close(
+                    &finalize_slot,
+                    device_key,
+                    "idle_timeout",
+                    "Live surface closed after zero active viewers.",
+                );
+            })
+            .await;
         });
         slot.set_idle_task(handle);
     }
@@ -1800,8 +1957,13 @@ impl LiveSurfaceSessionManager {
         let slots: Vec<Arc<LiveSurfaceSlot>> = std::mem::take(&mut *write_lock(&self.surfaces))
             .into_values()
             .collect();
-        for slot in slots {
+        for slot in &slots {
             slot.close_and_broadcast("server_shutdown", "Server is shutting down.");
+        }
+        let mut claims = mutex_lock(&self.device_claims);
+        for slot in slots {
+            let device_key = write_lock(&slot.inner).device_key.take();
+            release_device_claim_locked(&mut claims, &slot.surface_id, device_key.as_ref());
         }
     }
 }
@@ -1935,6 +2097,18 @@ fn normalize_tailnet_host(raw: &str) -> String {
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn release_device_claim_locked(
+    claims: &mut BTreeMap<DeviceClaimKey, String>,
+    surface_id: &str,
+    device_key: Option<&DeviceClaimKey>,
+) {
+    if let Some(key) = device_key
+        && claims.get(key).map(String::as_str) == Some(surface_id)
+    {
+        claims.remove(key);
+    }
 }
 
 #[cfg(test)]
@@ -2201,7 +2375,7 @@ mod tests {
 
     #[test]
     fn surface_limits_enforce_per_session_and_total_caps() {
-        let mgr = LiveSurfaceSessionManager::new().with_limits(2, 3);
+        let mgr = Arc::new(LiveSurfaceSessionManager::new().with_limits(2, 3));
         let req = CreateLiveSurfaceRequest {
             kind: LiveSurfaceKind::Chrome,
             target_id: None,
@@ -2220,5 +2394,292 @@ mod tests {
             .create_surface("s2", req, true)
             .expect_err("total limit");
         assert_eq!(total_cap_err.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn device_exclusive_occupancy_returns_in_use_and_releases_after_cleanup() {
+        let mgr = Arc::new(LiveSurfaceSessionManager::new());
+        let android_a = mgr
+            .create_surface(
+                "sess-dev-a",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("emulator-5554".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::MobileSingle),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("android a");
+
+        let conflict = mgr
+            .create_surface(
+                "sess-dev-b",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("EMULATOR-5554".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect_err("must reject duplicate device");
+        assert_eq!(conflict.status, StatusCode::CONFLICT);
+        assert_eq!(conflict.code, LIVE_SURFACE_ERROR_IN_USE);
+        assert!(conflict.message.contains("사용 중"));
+        assert!(!conflict.message.contains("sess-dev-a"));
+        assert!(!conflict.message.contains(&android_a.surface_id));
+
+        let same_session_conflict = mgr
+            .create_surface(
+                "sess-dev-a",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("emulator-5554".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::MobileSingle),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect_err("same session duplicate rejected");
+        assert_eq!(same_session_conflict.status, StatusCode::CONFLICT);
+        assert_eq!(same_session_conflict.code, LIVE_SURFACE_ERROR_IN_USE);
+        assert_eq!(
+            mgr.get_slot(&android_a.surface_id)
+                .expect("slot a")
+                .current_state(),
+            LiveSurfaceState::Live
+        );
+
+        let ios_b = mgr
+            .create_surface(
+                "sess-dev-b",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Ios,
+                    target_id: Some("Sim-17-UUID".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Pip),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("ios b");
+        let ios_conflict = mgr
+            .create_surface(
+                "sess-dev-a",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Ios,
+                    target_id: Some("sim-17-uuid".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Pip),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect_err("ios conflict");
+        assert_eq!(ios_conflict.code, LIVE_SURFACE_ERROR_IN_USE);
+
+        mgr.delete_surface_async(&android_a.surface_id)
+            .await
+            .expect("delete a");
+        let android_b = mgr
+            .create_surface(
+                "sess-dev-b",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("emulator-5554".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("reacquire after delete");
+        assert_eq!(android_b.session_id, "sess-dev-b");
+        mgr.delete_surface_async(&ios_b.surface_id)
+            .await
+            .expect("delete ios b");
+        mgr.delete_surface_async(&android_b.surface_id)
+            .await
+            .expect("delete android b");
+    }
+
+    #[tokio::test]
+    async fn unconnected_surface_idle_timeout_releases_device_and_connected_viewer_cancels_timer() {
+        let mgr = Arc::new(LiveSurfaceSessionManager::with_timeouts(
+            Duration::from_millis(50),
+            Duration::from_millis(80),
+        ));
+        let unconnected = mgr
+            .create_surface(
+                "sess-unconn-a",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("avd-unconn-1".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("create unconnected");
+        assert_eq!(
+            mgr.create_surface(
+                "sess-unconn-b",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("avd-unconn-1".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect_err("locked during grace")
+            .code,
+            LIVE_SURFACE_ERROR_IN_USE
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mgr.get_slot(&unconnected.surface_id).is_some() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(mgr.get_slot(&unconnected.surface_id).is_none());
+        let reacquired = mgr
+            .create_surface(
+                "sess-unconn-b",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("avd-unconn-1".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("reacquired after idle grace");
+        let slot = mgr.get_slot(&reacquired.surface_id).expect("slot");
+        let _viewer = mgr
+            .register_viewer(
+                &slot,
+                "desktop_owner",
+                true,
+                LiveSurfaceViewerMode::Docked,
+                Some(15),
+                None,
+            )
+            .expect("viewer cancels initial idle timer");
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(mgr.get_slot(&reacquired.surface_id).is_some());
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_session_closes_only_target_session_and_preserves_other_session() {
+        let mgr = Arc::new(LiveSurfaceSessionManager::new());
+        let surf_a = mgr
+            .create_surface(
+                "sess-clean-a",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("avd-clean-a".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("surf a");
+        let surf_b = mgr
+            .create_surface(
+                "sess-clean-b",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("avd-clean-b".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("surf b");
+        let ticket_a = mgr
+            .issue_ticket(
+                &surf_a.surface_id,
+                "desktop_owner",
+                true,
+                None,
+                None,
+                TicketBinding::Local,
+            )
+            .expect("ticket a");
+        let ticket_b = mgr
+            .issue_ticket(
+                &surf_b.surface_id,
+                "desktop_owner",
+                true,
+                None,
+                None,
+                TicketBinding::Local,
+            )
+            .expect("ticket b");
+
+        mgr.cleanup_session_async("sess-clean-a", "session_archived", "archived")
+            .await;
+        assert!(mgr.get_slot(&surf_a.surface_id).is_none());
+        assert!(
+            mgr.take_ticket_for_ingress(
+                &ticket_a.ticket,
+                &surf_a.surface_id,
+                &TicketBinding::Local,
+                None,
+                |_| true,
+            )
+            .is_none()
+        );
+        assert!(mgr.get_slot(&surf_b.surface_id).is_some());
+        assert!(
+            mgr.take_ticket_for_ingress(
+                &ticket_b.ticket,
+                &surf_b.surface_id,
+                &TicketBinding::Local,
+                None,
+                |_| true,
+            )
+            .is_some()
+        );
+        assert_eq!(
+            mgr.create_surface(
+                "sess-clean-c",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("avd-clean-b".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect_err("b still in use")
+            .code,
+            LIVE_SURFACE_ERROR_IN_USE
+        );
+        let reacquired = mgr
+            .create_surface(
+                "sess-clean-c",
+                CreateLiveSurfaceRequest {
+                    kind: LiveSurfaceKind::Android,
+                    target_id: Some("avd-clean-a".to_owned()),
+                    viewer_mode: Some(LiveSurfaceViewerMode::Docked),
+                    max_fps: Some(15),
+                    url: None,
+                },
+                true,
+            )
+            .expect("a released");
+        assert_eq!(reacquired.session_id, "sess-clean-c");
+        mgr.shutdown().await;
     }
 }

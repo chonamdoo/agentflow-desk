@@ -5620,3 +5620,196 @@ async fn d23_s2a2_session_todos_rest_lifecycle_snapshot_and_rejections_e2e() {
     let _ = fs::remove_dir_all(&root_b_off);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn d23_s2c_live_turn_stream_persists_session_todos_and_guards_e2e() {
+    let write_todo_fake_claude = |root: &Path| {
+        let script = root.join("fake-claude-s2c.py");
+        let body = r#"#!/usr/bin/env python3
+import json
+print(json.dumps({"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "tu-tw-1", "name": "TodoWrite", "input": {"todos": [{"id": "s1", "content": "Inspect auth", "status": "completed"}, {"id": "s2", "content": "Patch timeout", "status": "in_progress"}]}}]}}))
+print(json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-tw-1", "is_error": False, "content": "ok"}]}}))
+print(json.dumps({"type": "assistant", "message": {"id": "m2", "content": [{"type": "tool_use", "id": "tu-tw-dup", "name": "TodoWrite", "input": {"todos": [{"id": "s1", "content": "Inspect auth", "status": "completed"}, {"id": "s2", "content": "Patch timeout", "status": "in_progress"}]}}]}}))
+print(json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-tw-dup", "is_error": False, "content": "ok"}]}}))
+print(json.dumps({"type": "assistant", "message": {"id": "m3", "content": [{"type": "tool_use", "id": "tu-tw-bad", "name": "TodoWrite", "input": {"todos": [{"id": "s1", "content": "Keep valid", "status": "completed"}, {"broken": True}]}}]}}))
+print(json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-tw-bad", "is_error": False, "content": "ok"}]}}))
+print(json.dumps({"type": "assistant", "message": {"id": "m4", "content": [{"type": "tool_use", "id": "tu-tc-1", "name": "TaskCreate", "input": {"subject": "Run regression"}}]}}))
+print(json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-tc-1", "is_error": False, "content": "Task #3 created"}]}}))
+print(json.dumps({"type": "result", "subtype": "success", "result": "s2c done"}))
+"#;
+        fs::write(&script, body).expect("write fake claude s2c script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+        script
+    };
+
+    for class_b_off in [false, true] {
+        let root = unique_temp_dir(if class_b_off {
+            "d23-s2c-b-off"
+        } else {
+            "d23-s2c-live"
+        });
+        let cwd = root.join("workspace");
+        fs::create_dir_all(&cwd).expect("workspace dir");
+        let fake_claude = write_todo_fake_claude(&root);
+        let srv = spawn_server_subprocess(&root, &fake_claude, class_b_off).await;
+
+        let (st_sess, created) = http_req(
+            srv.port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "role": "worker",
+                "autonomy": "full",
+                "cwd": cwd.to_str().unwrap(),
+                "title": "D23 S2C live todos"
+            })),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(st_sess, StatusCode::CREATED, "{created}");
+        let sid = created["sessionId"].as_str().unwrap().to_string();
+
+        let (st_wi, wi_created) = http_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/work-items"),
+            Some(json!({
+                "id": "wi-user-1",
+                "originTurnSeq": 1,
+                "title": "Keep existing auth contract",
+                "verbatimConstraint": "Never change login format",
+                "expectedRevision": 0
+            })),
+        )
+        .await
+        .expect("create user work item");
+        assert_eq!(st_wi, StatusCode::CREATED, "{wi_created}");
+
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let mut ws_req = format!("ws://127.0.0.1:{}/ws", srv.port)
+            .into_client_request()
+            .expect("ws req");
+        ws_req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {TEST_TOKEN}").parse().expect("ws auth"),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+            .await
+            .expect("connect ws");
+        let hello = ws.next().await.expect("ws hello").expect("ws hello ok");
+        let hello_json: Value =
+            serde_json::from_str(hello.to_text().expect("hello text")).expect("hello json");
+        assert_eq!(hello_json["type"], "hello");
+
+        let (st_msg, msg_resp) = http_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "Inspect auth, patch timeout, and run regression" })),
+        )
+        .await
+        .expect("send turn message");
+        assert_eq!(st_msg, StatusCode::OK, "{msg_resp}");
+        wait_for_session_idle(srv.port, &sid, false).await;
+
+        let mut ws_todo_revs = Vec::new();
+        let ws_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+        while tokio::time::Instant::now() < ws_deadline {
+            let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_millis(120), ws.next()).await
+            else {
+                continue;
+            };
+            let Ok(text) = msg.to_text() else {
+                continue;
+            };
+            let Ok(frame) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            if let Some(events) = frame["events"].as_array() {
+                for ev in events {
+                    if ev["type"] == "session.todo_plan.changed"
+                        && ev["payload"]["sessionId"] == sid
+                    {
+                        ws_todo_revs.push(
+                            ev["payload"]["planRevision"]
+                                .as_u64()
+                                .expect("planRevision"),
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            ws_todo_revs,
+            vec![1, 2],
+            "class_b_off={class_b_off}: expected exactly 2 WS broadcasts without duplicates"
+        );
+        drop(ws);
+
+        let (st_todos, todos_body) = http_req(
+            srv.port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/todos"),
+            None,
+        )
+        .await
+        .expect("get session todos");
+        assert_eq!(st_todos, StatusCode::OK, "{todos_body}");
+        assert_eq!(todos_body["completionAuthority"], "session_todo_plan");
+        assert_eq!(todos_body["isRunDoneTruth"], false);
+        assert_eq!(todos_body["trackingMode"], "native_structured_plan_tool");
+        let plan = &todos_body["activeTodoPlan"];
+        assert_eq!(plan["planRevision"], 2, "{todos_body}");
+        assert_eq!(plan["active"], true, "{todos_body}");
+        assert_eq!(plan["source"], "native_tool", "{todos_body}");
+        let entries = plan["entries"].as_array().expect("entries array");
+        assert_eq!(entries.len(), 3, "{todos_body}");
+        assert_eq!(entries[0]["entryId"], "s1");
+        assert_eq!(entries[0]["position"], 0);
+        assert_eq!(entries[0]["status"], "completed");
+        assert_eq!(entries[1]["entryId"], "s2");
+        assert_eq!(entries[1]["position"], 1);
+        assert_eq!(entries[1]["status"], "in_progress");
+        assert_eq!(entries[2]["entryId"], "3");
+        assert_eq!(entries[2]["position"], 2);
+        assert_eq!(entries[2]["text"], "Run regression");
+        assert_eq!(entries[2]["status"], "pending");
+
+        let (st_wi_after, wi_after) = http_req(
+            srv.port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/work-items"),
+            None,
+        )
+        .await
+        .expect("get work items after turn");
+        assert_eq!(st_wi_after, StatusCode::OK, "{wi_after}");
+        let items = wi_after["workItems"].as_array().expect("work items array");
+        assert_eq!(items.len(), 1, "{wi_after}");
+        assert_eq!(items[0]["id"], "wi-user-1");
+        assert_eq!(items[0]["title"], "Keep existing auth contract");
+        assert_eq!(items[0]["status"], "open");
+        assert_eq!(items[0]["revision"], 1);
+
+        let db = af_desk_db::DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir()))
+            .expect("open server db");
+        let todo_ev_count: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND type = 'session.todo_plan.changed'",
+                    [&sid],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("count todo plan events");
+        assert_eq!(todo_ev_count, 2, "class_b_off={class_b_off}");
+
+        drop(db);
+        drop(srv);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

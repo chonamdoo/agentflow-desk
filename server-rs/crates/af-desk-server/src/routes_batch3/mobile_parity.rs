@@ -912,6 +912,7 @@ impl MobileParityState {
         PushConfig::from_env()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_push_config_override(&self, cfg: Option<PushConfig>) {
         if let Ok(mut guard) = self.push_config_override.write() {
             *guard = cfg;

@@ -2217,6 +2217,32 @@ impl DeskClient {
         self.clear_ws_connection_id_on_auth_loss(res, false)
     }
 
+    pub(crate) async fn post_url_json_with_timeout<
+        B: Serialize + ?Sized,
+        T: serde::de::DeserializeOwned,
+    >(
+        &self,
+        url: Url,
+        body: &B,
+        timeout: Duration,
+    ) -> Result<T, DeskError> {
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .timeout(timeout)
+            .json(body)
+            .send()
+            .await
+            .map_err(|err| {
+                if err.is_timeout() {
+                    DeskError::Transport(format!("request timed out: {err}"))
+                } else {
+                    DeskError::Transport(err.to_string())
+                }
+            })?;
+        let res = decode_json_response(response).await;
+        self.clear_ws_connection_id_on_auth_loss(res, false)
+    }
+
     pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,

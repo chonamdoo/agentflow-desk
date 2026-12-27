@@ -580,6 +580,57 @@ fn ensure_private_dir(dir: &Path, uid: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_cache_subdir(name: &str) -> Result<PathBuf, String> {
+    let temp_base = std::env::temp_dir();
+    let uid = current_uid(&temp_base)?;
+    let cache_root = temp_base.join(format!("af-test-cache-v1-{uid}"));
+    ensure_private_dir(&cache_root, uid)?;
+    let sub = cache_root.join(name);
+    ensure_private_dir(&sub, uid)?;
+    Ok(sub)
+}
+
+fn write_cached_wrapper(path: &Path, body: &str) -> Result<(), String> {
+    let wrappers_dir = ensure_cache_subdir("journey-wrappers")?;
+    let digest = sha256_lower_hex(body.as_bytes());
+    let cached = wrappers_dir.join(&digest);
+    if !cached.is_file() {
+        let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = wrappers_dir.join(format!(".tmp.{digest}.{}.{seq}", std::process::id()));
+        write_mode(&tmp, body.as_bytes(), Some(0o555))?;
+        if let Err(err) = fs::rename(&tmp, &cached) {
+            let _ = fs::remove_file(&tmp);
+            if !cached.is_file() {
+                return Err(format!(
+                    "publish cached wrapper {}: {err}",
+                    cached.display()
+                ));
+            }
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(s)?;
+    }
+    let _ = fs::remove_file(path);
+    if fs::hard_link(&cached, path).is_err() {
+        fs::copy(&cached, path).map_err(s)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).map_err(s)?;
+    }
+    Ok(())
+}
+
+fn sandbox_wrapper_script(runner_bin: &Path, subcommand: &str, pass_provider: bool) -> String {
+    let rq = sh_quote(&runner_bin.display().to_string());
+    let provider_arg = if pass_provider {
+        " --provider \"${p##*/}\""
+    } else {
+        ""
+    };
+    format!(
+        "#!/bin/sh\np=$0\nh=0\nwhile [ -L \"$p\" ]; do\n  h=$((h + 1))\n  [ \"$h\" -le 40 ] || exit 127\n  case \"$p\" in */*) d=${{p%/*}} ;; *) d=. ;; esac\n  if [ -x /usr/bin/readlink ]; then t=$(/usr/bin/readlink \"$p\") || exit 127\n  elif [ -x /bin/readlink ]; then t=$(/bin/readlink \"$p\") || exit 127\n  else exit 127\n  fi\n  case \"$t\" in /*) p=$t ;; *) p=$d/$t ;; esac\ndone\ncase \"$p\" in\n  /*/*) d=${{p%/*}}; if [ \"$h\" -gt 0 ]; then r=$(CDPATH= cd -- \"$d/..\" && pwd) || exit 127; else r=${{d%/*}}; fi ;;\n  *) d=${{p%/*}}; [ \"$d\" = \"$p\" ] && d=.; r=$(CDPATH= cd -- \"$d/..\" && pwd) || exit 127 ;;\nesac\nexec {rq} {subcommand}{provider_arg} --state-dir \"$r/fake\" -- \"$@\"\n"
+    )
+}
+
 fn ensure_git_templates(git_bin: &Path) -> Result<(PathBuf, PathBuf), String> {
     let mut guard = git_template_cache()
         .lock()
@@ -590,12 +641,7 @@ fn ensure_git_templates(git_bin: &Path) -> Result<(PathBuf, PathBuf), String> {
     {
         return Ok((cache.skeleton_git.clone(), cache.empty_commit_git.clone()));
     }
-    let temp_base = std::env::temp_dir();
-    let uid = current_uid(&temp_base)?;
-    let cache_root = temp_base.join(format!("af-test-cache-v1-{uid}"));
-    ensure_private_dir(&cache_root, uid)?;
-    let journey_git_dir = cache_root.join("journey-git");
-    ensure_private_dir(&journey_git_dir, uid)?;
+    let journey_git_dir = ensure_cache_subdir("journey-git")?;
     let key = sha256_lower_hex(git_bin.to_string_lossy().as_bytes());
     let target_dir = journey_git_dir.join(&key);
     let skeleton_git = target_dir.join("skeleton.git");
@@ -960,16 +1006,11 @@ impl OutOfProcessSandbox {
             None,
         )?;
         write_mode(&fake.join("invocations.jsonl"), b"", None)?;
-        let (rq, sq) = (
-            sh_quote(&cfg.paths.runner_bin.display().to_string()),
-            sh_quote(&fake.display().to_string()),
-        );
-        for p in cfg.stubbed_providers.keys() {
-            let sh = format!(
-                "#!/bin/sh\nexec {rq} fake-cli --provider {} --state-dir {sq} -- \"$@\"\n",
-                sh_quote(p)
-            );
-            write_mode(&bin.join(p), sh.as_bytes(), Some(0o755))?;
+        if !cfg.stubbed_providers.is_empty() {
+            let cli_sh = sandbox_wrapper_script(&cfg.paths.runner_bin, "fake-cli", true);
+            for p in cfg.stubbed_providers.keys() {
+                write_cached_wrapper(&bin.join(p), &cli_sh)?;
+            }
         }
         if cfg.fake_af {
             for sub in ["af-state", "af-wt"] {
@@ -984,8 +1025,8 @@ impl OutOfProcessSandbox {
                 )?;
             }
             let af_bin = bin.join("af");
-            let af_sh = format!("#!/bin/sh\nexec {rq} fake-af --state-dir {sq} -- \"$@\"\n");
-            write_mode(&af_bin, af_sh.as_bytes(), Some(0o755))?;
+            let af_sh = sandbox_wrapper_script(&cfg.paths.runner_bin, "fake-af", false);
+            write_cached_wrapper(&af_bin, &af_sh)?;
             let lock = json!({"schema": 1, "af": {"path": af_bin.display().to_string()}});
             let lock_bytes = serde_json::to_vec(&lock).map_err(s)?;
             write_mode(&root.join("data/tools.lock.json"), &lock_bytes, None)?;
@@ -1003,8 +1044,8 @@ impl OutOfProcessSandbox {
                 None,
             )?;
             let gh_bin = bin.join("gh");
-            let gh_sh = format!("#!/bin/sh\nexec {rq} fake-gh --state-dir {sq} -- \"$@\"\n");
-            write_mode(&gh_bin, gh_sh.as_bytes(), Some(0o755))?;
+            let gh_sh = sandbox_wrapper_script(&cfg.paths.runner_bin, "fake-gh", false);
+            write_cached_wrapper(&gh_bin, &gh_sh)?;
         }
         let staged_skills =
             stage_skill_fixtures(cfg.paths.fixtures_dir.as_deref(), &root, &cfg.stage_skills)?;
@@ -2501,6 +2542,70 @@ mod tests {
                     .expect("symlink match");
             assert_eq!(resolved, Some(real));
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_wrapper_script_follows_symlinks_under_minimal_path() {
+        let base = std::env::temp_dir().join(format!(
+            "af-jr-wrapper-sym-{}-{}",
+            std::process::id(),
+            SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _guard = TempRootGuard(base.clone());
+        let sb = base.join("sb");
+        let bin = sb.join("bin");
+        let other = base.join("other");
+        let other2 = base.join("other2");
+        let cwd = base.join("cwd");
+        for d in [&bin, &other, &other2, &cwd] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        let runner_bin = base.join("fake-runner.sh");
+        write_mode(
+            &runner_bin,
+            b"#!/bin/sh\nprintf '%s\\n' \"$@\"\n",
+            Some(0o555),
+        )
+        .expect("write runner");
+        let wrapper = bin.join("claude");
+        let body = sandbox_wrapper_script(&runner_bin, "fake-cli", true);
+        write_mode(&wrapper, body.as_bytes(), Some(0o555)).expect("write wrapper");
+        let alias = other.join("my-alias");
+        symlink(&wrapper, &alias).expect("symlink alias");
+        let chained = other2.join("chain-alias");
+        symlink(Path::new("../other/my-alias"), &chained).expect("symlink chain");
+        let expected_state = format!(
+            "{}/fake",
+            fs::canonicalize(&sb).expect("canonical sb").display()
+        );
+        for target in [&wrapper, &alias, &chained] {
+            let out = std::process::Command::new(target)
+                .args(["arg with space", "two"])
+                .current_dir(&cwd)
+                .env("PATH", &bin)
+                .output()
+                .expect("run wrapper");
+            assert!(
+                out.status.success(),
+                "wrapper {} failed: {}",
+                target.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect();
+            let got_state = fs::canonicalize(lines[4].strip_suffix("/fake").expect("fake suffix"))
+                .map(|p| format!("{}/fake", p.display()))
+                .expect("canonical state");
+            assert_eq!(lines[0], "fake-cli");
+            assert_eq!(lines[1], "--provider");
+            assert_eq!(lines[2], "claude");
+            assert_eq!(lines[3], "--state-dir");
+            assert_eq!(got_state, expected_state);
+            assert_eq!(&lines[5..], &["--", "arg with space", "two"]);
         }
     }
 }
