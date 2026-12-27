@@ -5841,6 +5841,7 @@ impl SettingsPane {
             &self.app_update,
             self.update_notes.as_ref(),
             palette,
+            self.display_lang,
             self.app_update_layout_probe.clone(),
             crate::app_updates::MacUpdateCardCallbacks {
                 on_check: Arc::new(move |app| {
@@ -5988,7 +5989,14 @@ impl SettingsPane {
             Some("packaged") => "패키지",
             _ => "소스 빌드",
         };
-        let upd_desc = if let Some(err) = self
+        let upd_desc = if let Some(status) = self.updates.as_ref()
+            && crate::app_updates::is_unconfigured_update_feed(status)
+        {
+            format!(
+                "모드: {upd_mode_label} · 출처: {upd_source_label} · {}",
+                crate::app_updates::unconfigured_update_feed_notice(self.display_lang)
+            )
+        } else if let Some(err) = self
             .updates
             .as_ref()
             .and_then(|u| u.error.as_deref())

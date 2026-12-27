@@ -460,6 +460,14 @@ pub struct ManagedSshTunnel {
 }
 
 impl ManagedSshTunnel {
+    #[cfg(test)]
+    pub(crate) fn from_gate_for_test(gate: SessionGate) -> Self {
+        Self {
+            child: Arc::new(Mutex::new(None)),
+            gate,
+        }
+    }
+
     pub fn gate(&self) -> &SessionGate {
         &self.gate
     }

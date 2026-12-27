@@ -1791,7 +1791,7 @@ async fn ax_session_form_surfaces_are_validated_before_storage_and_replay() {
         "kind": "form",
         "title": "valid",
         "fields": fields,
-        "a2ui": { "root": "root", "components": components("form.next"), "dataModel": {} }
+        "a2ui": { "root": "root", "components": components("form.submit"), "dataModel": {} }
     });
     let invalid = json!({
         "kind": "form",
@@ -1805,14 +1805,14 @@ async fn ax_session_form_surfaces_are_validated_before_storage_and_replay() {
         "kind": "form",
         "title": "competing",
         "fields": fields,
-        "components": components("form.next"),
+        "components": components("form.submit"),
         "messages": [{
             "version": "1.0",
             "createSurface": {
                 "surfaceId": "form-1",
                 "catalogId": "agentflow.a2ui.v1",
                 "root": "root",
-                "components": components("form.other"),
+                "components": components("choice.submit"),
                 "dataModel": {}
             }
         }]
@@ -1821,10 +1821,10 @@ async fn ax_session_form_surfaces_are_validated_before_storage_and_replay() {
         "kind": "form",
         "title": "nested",
         "fields": fields,
-        "components": components("form.next"),
+        "components": components("form.submit"),
         "content": {
             "note": "kept",
-            "a2ui": { "root": "root", "components": components("form.other"), "dataModel": {} }
+            "a2ui": { "root": "root", "components": components("choice.submit"), "dataModel": {} }
         }
     });
     let mut wire_beside_valid = valid.clone();
@@ -1848,7 +1848,7 @@ async fn ax_session_form_surfaces_are_validated_before_storage_and_replay() {
             "createSurface": {
                 "surfaceId": "form-1",
                 "root": "root",
-                "components": components("form.next"),
+                "components": components("form.submit"),
                 "dataModel": {}
             },
             "deleteSurface": { "surfaceId": "form-1" }

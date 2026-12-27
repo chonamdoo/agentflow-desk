@@ -1684,6 +1684,37 @@ fn is_workflow_lookup(text: &str) -> bool {
     text.split_whitespace().next() == Some("/btw")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComposerSpecialRoute {
+    SideChat(slash_commands::ParsedSideChatDraft),
+    InspectWorkflow,
+    Compact,
+}
+
+fn resolve_composer_special_route(
+    text: &str,
+    workflow_btw_priority: bool,
+    has_side_chat_handler: bool,
+    has_session: bool,
+) -> Option<ComposerSpecialRoute> {
+    if let Some(parsed) = parse_side_chat_draft(text) {
+        if parsed.command == SideChatVerb::Btw && (workflow_btw_priority || !has_side_chat_handler)
+        {
+            return Some(ComposerSpecialRoute::InspectWorkflow);
+        }
+        if has_side_chat_handler {
+            return Some(ComposerSpecialRoute::SideChat(parsed));
+        }
+    }
+    if is_workflow_lookup(text) && (workflow_btw_priority || !has_side_chat_handler) {
+        return Some(ComposerSpecialRoute::InspectWorkflow);
+    }
+    if is_compact_draft(text) && has_session {
+        return Some(ComposerSpecialRoute::Compact);
+    }
+    None
+}
+
 pub struct WorkItemOpError {
     pub message: String,
     pub code: Option<String>,
@@ -2523,6 +2554,7 @@ pub struct ThreadPane {
     moved_chats: moved_chat::MovedChats,
     send_server: Option<Arc<str>>,
     send_ready: bool,
+    pub connected: bool,
     pub(crate) draft_scope_locked: bool,
     expanded_send_files: Option<u64>,
     draft_project: Option<String>,
@@ -2611,6 +2643,7 @@ pub struct ThreadPane {
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
     subagents: Option<SubagentControlCoordinator>,
     pub(crate) subagent_scroll_handle: ScrollHandle,
+    pub(crate) subtasks_sheet_open: bool,
     on_stop_subagent: Option<StopSubagentHandler>,
     subagents_connected: bool,
     subagent_auth_revoked: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -2762,6 +2795,7 @@ impl ThreadPane {
             approvals_scroll_handle: ScrollHandle::new(),
             subagents: None,
             subagent_scroll_handle: ScrollHandle::new(),
+            subtasks_sheet_open: false,
             on_stop_subagent: None,
             subagents_connected: false,
             subagent_auth_revoked: None,
@@ -2778,6 +2812,7 @@ impl ThreadPane {
             moved_chats: moved_chat::MovedChats::default(),
             send_server: None,
             send_ready: false,
+            connected: true,
             draft_scope_locked: false,
             expanded_send_files: None,
             draft_project: None,
@@ -4929,16 +4964,20 @@ impl ThreadPane {
     }
 
     pub fn submit_queue_edit(&mut self, cx: &mut Context<Self>) {
-        let (Some(sid), Some(mid), Some(cb)) = (
-            self.session_id.clone(),
-            self.queue_editing_message_id.clone(),
-            self.on_queue_edit.clone(),
+        let Some((sid, mid)) = resolve_queue_edit_submit_target(
+            self.session_id.as_deref(),
+            self.queue_editing_message_id.as_deref(),
+            self.on_queue_edit.is_some(),
+            self.busy_queue_message_id.is_some(),
+            self.connected,
+            self.is_session_archived(),
+            self.work_items_device_read_only,
         ) else {
             return;
         };
-        if self.busy_queue_message_id.is_some() {
+        let Some(cb) = self.on_queue_edit.clone() else {
             return;
-        }
+        };
         let next_text = self.composer.text().trim().to_string();
         if next_text.is_empty() {
             self.error_message = Some("수정할 내용을 입력해 주세요.".to_string());
@@ -5254,6 +5293,7 @@ impl ThreadPane {
     pub fn reset_subagents(&mut self) {
         self.subagents_connected = false;
         self.subagents = None;
+        self.subtasks_sheet_open = false;
     }
 
     pub fn refresh_subagent_support(
@@ -5438,6 +5478,7 @@ impl ThreadPane {
             self.side_chat_disabled_reason(),
             compact_disabled,
             self.session_id.is_some(),
+            self.workflow_btw_priority,
         );
         let active_ix = if items.is_empty() {
             0
@@ -5555,6 +5596,22 @@ impl ThreadPane {
             self.model_picker.resolved_model = resolved;
             cx.notify();
         }
+    }
+
+    pub fn selected_provider_id(&self) -> Option<String> {
+        self.model_picker
+            .model_selection
+            .as_ref()
+            .map(|sel| sel.provider.as_str())
+            .or_else(|| {
+                self.model_picker
+                    .resolved_model
+                    .as_ref()
+                    .and_then(|res| res.selection.as_ref().map(|sel| sel.provider.as_str()))
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
     }
 
     pub fn effective_resolved_model(&self) -> Option<ResolvedModelSelection> {
@@ -5941,6 +5998,7 @@ impl ThreadPane {
         self.draft_project = (self.capture_start)().project_id;
         self.new_task_draft = true;
         self.unread_message_id = None;
+        self.subtasks_sheet_open = false;
         self.new_task_project_name = project_name;
         self.session_id = None;
         self.session_provider = None;
@@ -6283,6 +6341,9 @@ impl ThreadPane {
             now,
         )?;
         apply_progress_to_working_card(&mut card, &self.working_progress);
+        card.subtask_count = self
+            .visible_subagents()
+            .map_or(0, |coord| coord.projection().children.len());
         Some(card)
     }
 
@@ -6303,7 +6364,8 @@ impl ThreadPane {
         let pane_retry = pane.clone();
         let pane_toggle = pane.clone();
         let pane_relogin = pane.clone();
-        let pane_dismiss = pane;
+        let pane_dismiss = pane.clone();
+        let pane_subtasks = pane;
         let captured_provider = captured_provider
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -6342,6 +6404,12 @@ impl ThreadPane {
                         this.working_dismissed_note_key = Some(key);
                         cx.notify();
                     }
+                });
+            })),
+            on_open_subtasks: Some(Arc::new(move |cx| {
+                pane_subtasks.update(cx, |this, cx| {
+                    this.subtasks_sheet_open = !this.subtasks_sheet_open;
+                    cx.notify();
                 });
             })),
         }
@@ -6460,6 +6528,7 @@ impl ThreadPane {
             self.own_archive = false;
             self.archive_project_id = None;
             self.unread_message_id = None;
+            self.subtasks_sheet_open = false;
             self.items.clear();
             self.item_thread_ids.clear();
             self.pending_approvals.clear();
@@ -7243,78 +7312,81 @@ impl ThreadPane {
             self.submit_queue_edit(cx);
             return;
         }
-        if let Some(parsed) = parse_side_chat_draft(self.composer.text()) {
-            if parsed.command == SideChatVerb::Btw
-                && (self.workflow_btw_priority || self.on_side_chat.is_none())
-            {
+        match resolve_composer_special_route(
+            self.composer.text(),
+            self.workflow_btw_priority,
+            self.on_side_chat.is_some(),
+            self.session_id.is_some(),
+        ) {
+            Some(ComposerSpecialRoute::InspectWorkflow) => {
                 cx.emit(InspectWorkflow(self.session_id.clone()));
                 return;
             }
-            if let Some(handler) = self.on_side_chat.clone() {
-                if let Some(reason) = self.side_chat_disabled_reason() {
-                    self.error_message = Some(reason.to_string());
-                    cx.notify();
-                    return;
-                }
-                if self.side_chat_submitting {
-                    return;
-                }
-                if let Some(sid) = self.session_id.clone() {
-                    let question = (!parsed.question.is_empty()).then_some(parsed.question);
-                    if self.pending_attachments.is_empty() {
-                        self.composer.clear();
-                        self.composer_scroll_y = px(0.0);
-                        self.reset_slash_nav();
-                        self.pending_side_chat_child = None;
-                        self.side_chat_submitting = true;
-                        self.error_message = None;
-                        handler(sid, question, Vec::new(), None);
+            Some(ComposerSpecialRoute::SideChat(parsed)) => {
+                if let Some(handler) = self.on_side_chat.clone() {
+                    if let Some(reason) = self.side_chat_disabled_reason() {
+                        self.error_message = Some(reason.to_string());
                         cx.notify();
                         return;
                     }
-                    let encoded = match crate::composer::build_protocol_attachments(
-                        &self.pending_attachments,
-                    ) {
-                        Ok(items) => items,
-                        Err(err) => {
-                            self.error_message = Some(err);
+                    if self.side_chat_submitting {
+                        return;
+                    }
+                    if let Some(sid) = self.session_id.clone() {
+                        let question = (!parsed.question.is_empty()).then_some(parsed.question);
+                        if self.pending_attachments.is_empty() {
+                            self.composer.clear();
+                            self.composer_scroll_y = px(0.0);
+                            self.reset_slash_nav();
+                            self.pending_side_chat_child = None;
+                            self.side_chat_submitting = true;
+                            self.error_message = None;
+                            handler(sid, question, Vec::new(), None);
                             cx.notify();
                             return;
                         }
-                    };
-                    let existing_child_id = self
-                        .pending_side_chat_child
-                        .as_ref()
-                        .filter(|(parent, _)| parent == &sid)
-                        .map(|(_, child)| child.clone());
-                    self.side_chat_submitting = true;
+                        let encoded = match crate::composer::build_protocol_attachments(
+                            &self.pending_attachments,
+                        ) {
+                            Ok(items) => items,
+                            Err(err) => {
+                                self.error_message = Some(err);
+                                cx.notify();
+                                return;
+                            }
+                        };
+                        let existing_child_id = self
+                            .pending_side_chat_child
+                            .as_ref()
+                            .filter(|(parent, _)| parent == &sid)
+                            .map(|(_, child)| child.clone());
+                        self.side_chat_submitting = true;
+                        self.error_message = None;
+                        handler(sid, question, encoded, existing_child_id);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            Some(ComposerSpecialRoute::Compact) => {
+                if let (Some(sid), Some(handler)) =
+                    (self.session_id.clone(), self.on_compact_session.clone())
+                {
+                    if self.is_turn_active() || self.sending() {
+                        self.error_message = Some(COMPACT_RUNNING_REASON_KO.to_string());
+                        cx.notify();
+                        return;
+                    }
+                    self.composer.clear();
+                    self.composer_scroll_y = px(0.0);
+                    self.reset_slash_nav();
                     self.error_message = None;
-                    handler(sid, question, encoded, existing_child_id);
+                    handler(sid);
                     cx.notify();
                     return;
                 }
             }
-        }
-        if is_workflow_lookup(self.composer.text()) {
-            cx.emit(InspectWorkflow(self.session_id.clone()));
-            return;
-        }
-        if is_compact_draft(self.composer.text())
-            && let (Some(sid), Some(handler)) =
-                (self.session_id.clone(), self.on_compact_session.clone())
-        {
-            if self.is_turn_active() || self.sending() {
-                self.error_message = Some(COMPACT_RUNNING_REASON_KO.to_string());
-                cx.notify();
-                return;
-            }
-            self.composer.clear();
-            self.composer_scroll_y = px(0.0);
-            self.reset_slash_nav();
-            self.error_message = None;
-            handler(sid);
-            cx.notify();
-            return;
+            None => {}
         }
         if can_interrupt_session(&self.session_status) || !self.can_send() {
             return;
@@ -9515,9 +9587,13 @@ impl Render for ThreadPane {
         let has_draft =
             !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
         let turn_active = self.is_turn_active();
-        let lookup = is_workflow_lookup(self.composer.text())
-            || parse_side_chat_draft(self.composer.text()).is_some()
-            || (is_compact_draft(self.composer.text()) && self.session_id.is_some());
+        let lookup = resolve_composer_special_route(
+            self.composer.text(),
+            self.workflow_btw_priority,
+            self.on_side_chat.is_some(),
+            self.session_id.is_some(),
+        )
+        .is_some();
         let send_enabled = lookup || (!turn_active && can_send && has_draft);
         let show_jump =
             item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
@@ -10195,8 +10271,28 @@ impl Render for ThreadPane {
                 })
         };
 
-        let (subagent_layout, mut root) = if show_starter_surface {
-            (None, root)
+        let working_card = self.build_working_card_data(Instant::now()).filter(|card| {
+            working_card_dismiss_key(card, &self.items)
+                .as_deref()
+                .is_none_or(|key| self.working_dismissed_note_key.as_deref() != Some(key))
+        });
+        let sheet_replaces_top_subagent_panel = self.subtasks_sheet_open
+            && working_card
+                .as_ref()
+                .is_some_and(|card| card.subtask_count > 0);
+        let (subagent_layout, mut root) = if show_starter_surface
+            || !should_render_top_subagent_panel(
+                self.subtasks_sheet_open,
+                working_card.as_ref().map_or(0, |card| card.subtask_count),
+            ) {
+            (
+                None,
+                if show_starter_surface {
+                    root
+                } else {
+                    root.child(body)
+                },
+            )
         } else if let Some(panel) = self.render_subagent_panel(palette, cx) {
             let tasks = div()
                 .id("thread-subagent-panel")
@@ -10222,11 +10318,7 @@ impl Render for ThreadPane {
         } else {
             (None, root.child(body))
         };
-        if let Some(mut working_card) = self.build_working_card_data(Instant::now())
-            && working_card_dismiss_key(&working_card, &self.items)
-                .as_deref()
-                .is_none_or(|key| self.working_dismissed_note_key.as_deref() != Some(key))
-        {
+        if let Some(mut working_card) = working_card {
             let captured_provider = self.relogin_provider_id();
             let has_relogin_target =
                 self.on_connect_provider.is_some() && captured_provider.is_some();
@@ -10248,16 +10340,81 @@ impl Render for ThreadPane {
             root = root.child(
                 div()
                     .w_full()
-                    .flex_shrink_0()
+                    .when(sheet_replaces_top_subagent_panel, |el| {
+                        el.flex()
+                            .flex_col()
+                            .min_h_0()
+                            .flex_shrink()
+                            .overflow_hidden()
+                    })
+                    .when(!sheet_replaces_top_subagent_panel, |el| el.flex_shrink_0())
                     .pt(px(space::S2U))
                     .pb(px(space::S1U))
                     .bg(rgb(palette.bg))
-                    .child(centered_reading_row(render_working_card(
-                        &working_card,
-                        &callbacks,
-                        palette,
-                        false,
+                    .child(div().w_full().flex_shrink_0().child(centered_reading_row(
+                        render_working_card(&working_card, &callbacks, palette, false),
                     )))
+                    .when(sheet_replaces_top_subagent_panel, |col| {
+                        col.children(self.render_subagent_panel(palette, cx).map(|panel| {
+                            centered_reading_row(
+                                div()
+                                    .id("thread-subtasks-sheet-drawer")
+                                    .w_full()
+                                    .min_h_0()
+                                    .flex_shrink()
+                                    .overflow_hidden()
+                                    .mt(px(space::S1_5U))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(space::S1U))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(type_scale::XS2))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(palette.fg2))
+                                                    .child(format!(
+                                                        "하위 작업 {}",
+                                                        working_card.subtask_count
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("thread-subtasks-sheet-close")
+                                                    .px(px(space::S2U))
+                                                    .py(px(space::S0_5U))
+                                                    .rounded(px(radius::SM))
+                                                    .bg(rgb(palette.s2))
+                                                    .text_size(px(type_scale::XS3))
+                                                    .text_color(rgb(palette.fg2))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.subtasks_sheet_open = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("닫기"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("thread-subtasks-sheet-scroll")
+                                            .block()
+                                            .w_full()
+                                            .max_h(subtasks_sheet_max_height(
+                                                window.viewport_size().height,
+                                            ))
+                                            .track_scroll(&self.subagent_scroll_handle)
+                                            .overflow_y_scroll()
+                                            .child(panel),
+                                    ),
+                            )
+                        }))
+                    })
                     .children(login.map(centered_reading_row)),
             );
         }
@@ -11020,8 +11177,20 @@ impl Render for ThreadPane {
             );
         }
 
+        let is_turn_active = self.sending() || can_interrupt_session(&self.session_status);
         if !self.queued_messages.is_empty() || self.queue_editing_message_id.is_some() {
             let q_busy = self.busy_queue_message_id.is_some();
+            let q_enabled = queue_actions_enabled(
+                q_busy,
+                self.connected,
+                self.is_session_archived(),
+                self.work_items_device_read_only,
+            );
+            let show_send_now_warning = should_show_queue_send_now_warning(
+                !self.queued_messages.is_empty(),
+                is_turn_active,
+                q_enabled,
+            );
             let mut tray = div()
                 .w_full()
                 .flex_shrink_0()
@@ -11048,6 +11217,15 @@ impl Render for ThreadPane {
                             .child(format!("대기 중인 메시지 {}건", self.queued_messages.len())),
                     ),
             );
+            if show_send_now_warning {
+                tray = tray.child(
+                    div()
+                        .id("thread-queue-send-now-warning")
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(QUEUE_SEND_NOW_WARNING_KO),
+                );
+            }
             if self.queue_editing_message_id.is_some() {
                 tray = tray.child(
                     div()
@@ -11095,14 +11273,14 @@ impl Render for ThreadPane {
                                         .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.action_fg))
-                                        .when(!q_busy, |d| {
+                                        .when(q_enabled, |d| {
                                             d.cursor_pointer().on_click(cx.listener(
                                                 |this, _, _, cx| {
                                                     this.submit_queue_edit(cx);
                                                 },
                                             ))
                                         })
-                                        .when(q_busy, |d| {
+                                        .when(!q_enabled, |d| {
                                             d.opacity(crate::theme::opacity::DISABLED)
                                         })
                                         .child("수정 저장"),
@@ -11152,15 +11330,23 @@ impl Render for ThreadPane {
                                             .bg(rgb(palette.s3))
                                             .text_size(px(type_scale::XS2))
                                             .text_color(rgb(palette.fg2))
-                                            .when(!q_busy, |b| {
+                                            .when(q_enabled, |b| {
                                                 b.cursor_pointer().on_click(cx.listener(
                                                     move |this, _, _, cx| {
+                                                        if !queue_actions_enabled(
+                                                            this.busy_queue_message_id.is_some(),
+                                                            this.connected,
+                                                            this.is_session_archived(),
+                                                            this.work_items_device_read_only,
+                                                        ) {
+                                                            return;
+                                                        }
                                                         this.begin_queue_edit(&qm_edit);
                                                         cx.notify();
                                                     },
                                                 ))
                                             })
-                                            .when(q_busy, |b| {
+                                            .when(!q_enabled, |b| {
                                                 b.opacity(crate::theme::opacity::DISABLED)
                                             })
                                             .child("수정"),
@@ -11175,10 +11361,15 @@ impl Render for ThreadPane {
                                         .bg(rgb(palette.s3))
                                         .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg))
-                                        .when(!q_busy, |b| {
+                                        .when(q_enabled, |b| {
                                             b.cursor_pointer().on_click(cx.listener(
                                                 move |this, _, _, cx| {
-                                                    if this.busy_queue_message_id.is_some() {
+                                                    if !queue_actions_enabled(
+                                                        this.busy_queue_message_id.is_some(),
+                                                        this.connected,
+                                                        this.is_session_archived(),
+                                                        this.work_items_device_read_only,
+                                                    ) {
                                                         return;
                                                     }
                                                     if let (Some(sid), Some(cb)) = (
@@ -11194,10 +11385,10 @@ impl Render for ThreadPane {
                                                 },
                                             ))
                                         })
-                                        .when(q_busy, |b| {
+                                        .when(!q_enabled, |b| {
                                             b.opacity(crate::theme::opacity::DISABLED)
                                         })
-                                        .child("지금 보내기"),
+                                        .child(QUEUE_SEND_NOW_LABEL_KO),
                                 )
                                 .child(
                                     div()
@@ -11207,11 +11398,16 @@ impl Render for ThreadPane {
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s3))
                                         .text_size(px(type_scale::XS2))
-                                        .text_color(rgb(palette.failed))
-                                        .when(!q_busy, |b| {
+                                        .text_color(rgb(palette.fg3))
+                                        .when(q_enabled, |b| {
                                             b.cursor_pointer().on_click(cx.listener(
                                                 move |this, _, _, cx| {
-                                                    if this.busy_queue_message_id.is_some() {
+                                                    if !queue_actions_enabled(
+                                                        this.busy_queue_message_id.is_some(),
+                                                        this.connected,
+                                                        this.is_session_archived(),
+                                                        this.work_items_device_read_only,
+                                                    ) {
                                                         return;
                                                     }
                                                     if let (Some(sid), Some(cb)) = (
@@ -11227,10 +11423,10 @@ impl Render for ThreadPane {
                                                 },
                                             ))
                                         })
-                                        .when(q_busy, |b| {
+                                        .when(!q_enabled, |b| {
                                             b.opacity(crate::theme::opacity::DISABLED)
                                         })
-                                        .child("삭제"),
+                                        .child(QUEUE_CANCEL_LABEL_KO),
                                 ),
                         ),
                 );
@@ -11250,8 +11446,6 @@ impl Render for ThreadPane {
         } else {
             root
         };
-
-        let is_turn_active = self.sending() || can_interrupt_session(&self.session_status);
         let compact_dismissed = self.session_id.as_deref().is_some_and(|sid| {
             self.compact_suggestion_dismissed_sessions
                 .iter()
@@ -13847,7 +14041,53 @@ pub(crate) fn build_thread_working_card_data(
         },
         details_expanded: working_details_expanded,
         waiting_in_room: false,
+        subtask_count: 0,
     })
+}
+
+pub(crate) const QUEUE_SEND_NOW_WARNING_KO: &str = "지금 보내면 하던 답을 멈춰요";
+pub(crate) const QUEUE_SEND_NOW_LABEL_KO: &str = "지금 보내기";
+pub(crate) const QUEUE_CANCEL_LABEL_KO: &str = "취소";
+
+pub(crate) fn queue_actions_enabled(
+    busy: bool,
+    connected: bool,
+    archived: bool,
+    read_only_device: bool,
+) -> bool {
+    !busy && connected && !archived && !read_only_device
+}
+
+pub(crate) fn should_show_queue_send_now_warning(
+    has_queued_messages: bool,
+    is_turn_active: bool,
+    actions_enabled: bool,
+) -> bool {
+    has_queued_messages && is_turn_active && actions_enabled
+}
+
+pub(crate) fn should_render_top_subagent_panel(sheet_open: bool, subtask_count: usize) -> bool {
+    !(sheet_open && subtask_count > 0)
+}
+
+pub(crate) fn subtasks_sheet_max_height(viewport_height: Pixels) -> Pixels {
+    let available = viewport_height * 0.25;
+    available.clamp(px(dim::legacy::D96), px(WORK_ITEMS_LIST_MAX_H_PX))
+}
+
+pub(crate) fn resolve_queue_edit_submit_target(
+    session_id: Option<&str>,
+    editing_message_id: Option<&str>,
+    has_callback: bool,
+    busy: bool,
+    connected: bool,
+    archived: bool,
+    read_only_device: bool,
+) -> Option<(String, String)> {
+    if !has_callback || !queue_actions_enabled(busy, connected, archived, read_only_device) {
+        return None;
+    }
+    Some((session_id?.to_string(), editing_message_id?.to_string()))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -18039,6 +18279,7 @@ mod tests {
             Some(slash_commands::SIDE_CHAT_NEEDS_REPLY_REASON_KO),
             None,
             false,
+            false,
         );
         assert!(
             home_items
@@ -18070,6 +18311,7 @@ mod tests {
             None,
             Some(slash_commands::COMPACT_RUNNING_REASON_KO),
             true,
+            false,
         );
         assert!(
             running_session_items
@@ -18092,6 +18334,7 @@ mod tests {
             Some(slash_commands::SIDE_CHAT_NESTED_REASON_KO),
             None,
             true,
+            false,
         );
         assert_eq!(
             nested_items
@@ -18101,11 +18344,57 @@ mod tests {
             Some(slash_commands::SIDE_CHAT_NESTED_REASON_KO)
         );
 
+        let workflow_items = slash_commands::build_slash_suggestions(
+            &remote_cmds,
+            "",
+            Some(slash_commands::SIDE_CHAT_NEEDS_REPLY_REASON_KO),
+            None,
+            true,
+            true,
+        );
+        let wf_btw = workflow_items
+            .iter()
+            .find(|s| s.name == "btw")
+            .expect("workflow btw item");
+        assert!(wf_btw.disabled_reason.is_none());
+        assert_eq!(
+            wf_btw.description,
+            "현재 워크플로우 진행 상태와 막힌 지점을 조회합니다"
+        );
+        assert_eq!(
+            workflow_items
+                .iter()
+                .find(|s| s.name == "side")
+                .and_then(|s| s.disabled_reason.as_deref()),
+            Some(slash_commands::SIDE_CHAT_NEEDS_REPLY_REASON_KO)
+        );
+
         assert!(is_workflow_lookup("/btw current blocker?"));
         let parsed =
             slash_commands::parse_side_chat_draft("/btw current blocker?").expect("btw draft");
         assert_eq!(parsed.command, slash_commands::SideChatVerb::Btw);
         assert_eq!(parsed.question, "current blocker?");
+        assert_eq!(
+            resolve_composer_special_route(" /btw q", false, true, true),
+            Some(ComposerSpecialRoute::SideChat(
+                slash_commands::ParsedSideChatDraft {
+                    command: slash_commands::SideChatVerb::Btw,
+                    question: "q".to_string(),
+                }
+            ))
+        );
+        assert_eq!(
+            resolve_composer_special_route(" /btw q", true, true, true),
+            Some(ComposerSpecialRoute::InspectWorkflow)
+        );
+        assert_eq!(
+            resolve_composer_special_route(" /btw q", false, false, true),
+            Some(ComposerSpecialRoute::InspectWorkflow)
+        );
+        assert_eq!(
+            resolve_composer_special_route("hello /btw q", false, true, true),
+            None
+        );
     }
 
     #[test]
@@ -19316,6 +19605,101 @@ mod tests {
                 crate::ui_components::nara::NaraDisplayLang::Ko
             )
             .contains("[검사 통과]\n검사 통과 — 자동 반환 0/3회 · 자동 턴 0회")
+        );
+    }
+
+    #[test]
+    fn queue_tray_shows_single_top_warning_and_respects_guards() {
+        assert_eq!(QUEUE_SEND_NOW_WARNING_KO, "지금 보내면 하던 답을 멈춰요");
+        assert_eq!(QUEUE_SEND_NOW_LABEL_KO, "지금 보내기");
+        assert_eq!(QUEUE_CANCEL_LABEL_KO, "취소");
+        assert!(queue_actions_enabled(false, true, false, false));
+        assert!(!queue_actions_enabled(true, true, false, false));
+        assert!(!queue_actions_enabled(false, false, false, false));
+        assert!(!queue_actions_enabled(false, true, true, false));
+        assert!(!queue_actions_enabled(false, true, false, true));
+        assert!(should_show_queue_send_now_warning(true, true, true));
+        assert!(!should_show_queue_send_now_warning(false, true, true));
+        assert!(!should_show_queue_send_now_warning(true, false, true));
+        assert!(!should_show_queue_send_now_warning(true, true, false));
+        assert!(should_render_top_subagent_panel(false, 2));
+        assert!(!should_render_top_subagent_panel(true, 2));
+        assert!(should_render_top_subagent_panel(true, 0));
+    }
+
+    #[test]
+    fn submit_queue_edit_blocks_when_disconnected_archived_readonly_or_busy() {
+        assert_eq!(
+            resolve_queue_edit_submit_target(
+                Some("s-1"),
+                Some("m-1"),
+                true,
+                false,
+                false,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_queue_edit_submit_target(
+                Some("s-1"),
+                Some("m-1"),
+                true,
+                false,
+                true,
+                true,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_queue_edit_submit_target(
+                Some("s-1"),
+                Some("m-1"),
+                true,
+                false,
+                true,
+                false,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_queue_edit_submit_target(
+                Some("s-1"),
+                Some("m-1"),
+                true,
+                true,
+                true,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_queue_edit_submit_target(
+                Some("s-1"),
+                Some("m-1"),
+                false,
+                false,
+                true,
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_queue_edit_submit_target(
+                Some("s-1"),
+                Some("m-1"),
+                true,
+                false,
+                true,
+                false,
+                false
+            ),
+            Some(("s-1".to_string(), "m-1".to_string()))
         );
     }
 }

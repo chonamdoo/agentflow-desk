@@ -25,7 +25,7 @@ app/packages/contracts/src/ws.ts 5
 experiments/desk-gpui/crates/desk-gpui/src/backend.rs 3
 experiments/desk-gpui/crates/desk-gpui/src/features/workflows/af_start_modal.rs 2
 experiments/desk-gpui/crates/desk-gpui/src/icons.rs 3
-experiments/desk-gpui/crates/desk-gpui/src/main.rs 4
+experiments/desk-gpui/crates/desk-gpui/src/main.rs 3
 experiments/desk-gpui/crates/desk-gpui/src/mcp_install_modal.rs 1
 experiments/desk-gpui/crates/desk-gpui/src/provider_accounts_view.rs 3
 experiments/desk-gpui/crates/desk-gpui/src/realtime_sync_regressions.rs 3
@@ -41,10 +41,10 @@ server-rs/crates/af-desk-db-base/src/project_config.rs 1
 server-rs/crates/af-desk-db/src/read.rs 1
 server-rs/crates/af-desk-db/src/read_bots.rs 2
 server-rs/crates/af-desk-db/src/session_lifecycle.rs 1
-server-rs/crates/af-desk-db-base/src/settings.rs 10
+server-rs/crates/af-desk-db-base/src/settings.rs 4
 server-rs/crates/af-desk-db/src/write_bots.rs 1
 server-rs/crates/af-desk-db/src/write_sessions.rs 1
-server-rs/crates/af-desk-db/src/write_usage.rs 4
+server-rs/crates/af-desk-db/src/write_usage.rs 1
 server-rs/crates/af-desk-server/src/agent_instructions.rs 9
 server-rs/crates/af-desk-server/src/features/af_cli/attach.rs 3
 server-rs/crates/af-desk-server/src/features/af_cli/review.rs 4
@@ -56,7 +56,7 @@ server-rs/crates/af-desk-server/src/providers/drivers.rs 2
 server-rs/crates/af-desk-server/src/providers/mod.rs 2
 server-rs/crates/af-desk-server/src/quota_summary.rs 3
 server-rs/crates/af-desk-server/src/routes_batch2/network_mobile_config.rs 2
-server-rs/crates/af-desk-server/src/routes_batch2/providers_secrets.rs 16
+server-rs/crates/af-desk-server/src/routes_batch2/providers_secrets.rs 15
 server-rs/crates/af-desk-server/src/routes_batch3/mod.rs 1
 server-rs/crates/af-desk-server/src/server.rs 1
 server-rs/crates/af-desk-server/src/session_runner.rs 6
@@ -68,6 +68,5 @@ server-rs/crates/af-journey-runner/src/self_test.rs 2
 server-rs/crates/af-journey-runner/src/state_model.rs 18
 server-rs/crates/af-policy/src/review_policy.rs 2
 server-rs/crates/af-protocol/src/policy.rs 3
-server-rs/crates/af-protocol/src/usage.rs 1
 server-rs/crates/af-skill-bundle/src/materialize.rs 18
 server-rs/crates/af-skills-mcp/src/publish.rs 9

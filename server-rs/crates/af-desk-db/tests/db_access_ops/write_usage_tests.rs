@@ -644,7 +644,8 @@ mod tests {
         };
 
         assert!(
-            !db.apply_codex_quota_probe_scoped(
+            !db.apply_quota_probe_scoped(
+                "codex",
                 &gen1,
                 1,
                 "2026-12-22T01:00:00Z",
@@ -660,7 +661,8 @@ mod tests {
         );
 
         let err = db
-            .apply_codex_quota_probe_scoped(
+            .apply_quota_probe_scoped(
+                "codex",
                 &RateLimitWriteScope {
                     provider: "claude".to_string(),
                     account_id: "codex-probe".to_string(),
@@ -679,10 +681,15 @@ mod tests {
             }
         ));
 
-        let probe_1 = db.begin_codex_quota_probe("codex-probe").expect("probe 1");
-        let probe_2 = db.begin_codex_quota_probe("codex-probe").expect("probe 2");
+        let probe_1 = db
+            .begin_quota_probe("codex", "codex-probe")
+            .expect("probe 1");
+        let probe_2 = db
+            .begin_quota_probe("codex", "codex-probe")
+            .expect("probe 2");
         assert!(
-            db.apply_codex_quota_probe_scoped(
+            db.apply_quota_probe_scoped(
+                "codex",
                 &gen1,
                 probe_2,
                 "2026-12-22T01:01:00Z",
@@ -697,7 +704,8 @@ mod tests {
             .expect("probe 2 gen 1")
         );
         assert!(
-            !db.apply_codex_quota_probe_scoped(
+            !db.apply_quota_probe_scoped(
+                "codex",
                 &gen1,
                 probe_1,
                 "2026-12-22T01:02:00Z",
@@ -717,9 +725,12 @@ mod tests {
                 .expect("bump"),
             2
         );
-        let probe_3 = db.begin_codex_quota_probe("codex-probe").expect("probe 3");
+        let probe_3 = db
+            .begin_quota_probe("codex", "codex-probe")
+            .expect("probe 3");
         assert!(
-            !db.apply_codex_quota_probe_scoped(
+            !db.apply_quota_probe_scoped(
+                "codex",
                 &gen1,
                 probe_3,
                 "2026-12-22T01:05:00Z",
@@ -761,7 +772,8 @@ mod tests {
         );
 
         assert!(
-            db.apply_codex_quota_probe_scoped(
+            db.apply_quota_probe_scoped(
+                "codex",
                 &gen2,
                 probe_3,
                 "2026-12-22T01:06:00Z",
@@ -1050,9 +1062,10 @@ mod tests {
         let older_ts = "2026-12-22T09:59:00Z";
         let newer_ts = "2026-12-22T10:05:00Z";
         let omit_ts = "2026-12-22T10:10:00Z";
-        let probe_1 = db.begin_codex_quota_probe("codex-eq").expect("probe 1");
+        let probe_1 = db.begin_quota_probe("codex", "codex-eq").expect("probe 1");
         assert!(
-            db.apply_codex_quota_probe_scoped(
+            db.apply_quota_probe_scoped(
+                "codex",
                 &scope,
                 probe_1,
                 ts,
@@ -1060,9 +1073,10 @@ mod tests {
             )
             .expect("initial probe")
         );
-        let probe_2 = db.begin_codex_quota_probe("codex-eq").expect("probe 2");
+        let probe_2 = db.begin_quota_probe("codex", "codex-eq").expect("probe 2");
         assert!(
-            db.apply_codex_quota_probe_scoped(
+            db.apply_quota_probe_scoped(
+                "codex",
                 &scope,
                 probe_2,
                 ts,
@@ -1075,9 +1089,10 @@ mod tests {
         assert_eq!(after_eq.windows[0].status, "ok");
         assert_eq!(after_eq.windows[0].used_percent, Some(20.0));
 
-        let probe_3 = db.begin_codex_quota_probe("codex-eq").expect("probe 3");
+        let probe_3 = db.begin_quota_probe("codex", "codex-eq").expect("probe 3");
         let err = db
-            .apply_codex_quota_probe_scoped(
+            .apply_quota_probe_scoped(
+                "codex",
                 &scope,
                 probe_3,
                 ts,
@@ -1095,9 +1110,10 @@ mod tests {
         assert_eq!(after_invalid.windows[0].status, "ok");
         assert_eq!(after_invalid.windows[0].used_percent, Some(20.0));
 
-        let probe_4 = db.begin_codex_quota_probe("codex-eq").expect("probe 4");
+        let probe_4 = db.begin_quota_probe("codex", "codex-eq").expect("probe 4");
         assert!(
-            db.apply_codex_quota_probe_scoped(
+            db.apply_quota_probe_scoped(
+                "codex",
                 &scope,
                 probe_4,
                 ts,
@@ -1111,9 +1127,10 @@ mod tests {
         assert_eq!(after_older.windows[0].status, "ok");
         assert_eq!(after_older.windows[0].used_percent, Some(20.0));
 
-        let probe_5 = db.begin_codex_quota_probe("codex-eq").expect("probe 5");
+        let probe_5 = db.begin_quota_probe("codex", "codex-eq").expect("probe 5");
         assert!(
-            db.apply_codex_quota_probe_scoped(
+            db.apply_quota_probe_scoped(
+                "codex",
                 &scope,
                 probe_5,
                 newer_ts,
@@ -1125,9 +1142,9 @@ mod tests {
         assert_eq!(after_newer.windows[0].status, "ok");
         assert_eq!(after_newer.windows[0].used_percent, Some(35.0));
 
-        let probe_6 = db.begin_codex_quota_probe("codex-eq").expect("probe 6");
+        let probe_6 = db.begin_quota_probe("codex", "codex-eq").expect("probe 6");
         assert!(
-            db.apply_codex_quota_probe_scoped(&scope, probe_6, omit_ts, vec![])
+            db.apply_quota_probe_scoped("codex", &scope, probe_6, omit_ts, vec![])
                 .expect("omitted window marked stale")
         );
         let after_omit = db.usage_limits().expect("limits after omission");
@@ -1141,10 +1158,10 @@ mod tests {
         let id = "subscribed";
         insert_test_provider_account(&db, id, "codex", 1, None);
         let observed = "2026-12-01T00:00:00Z";
-        let older = db.begin_codex_quota_probe(id).unwrap();
-        let newer = db.begin_codex_quota_probe(id).unwrap();
+        let older = db.begin_quota_probe("codex", id).unwrap();
+        let newer = db.begin_quota_probe("codex", id).unwrap();
         assert!(
-            db.apply_codex_quota_probe(id, newer, observed, vec![])
+            db.apply_quota_probe("codex", id, newer, observed, vec![])
                 .unwrap()
         );
         let weekly = RecordRateLimitWindowInput {
@@ -1158,7 +1175,7 @@ mod tests {
             session_id: None,
         };
         assert!(
-            !db.apply_codex_quota_probe(id, older, observed, vec![weekly])
+            !db.apply_quota_probe("codex", id, older, observed, vec![weekly])
                 .unwrap()
         );
         assert!(db.usage_limits().unwrap().windows.is_empty());

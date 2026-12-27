@@ -227,9 +227,17 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     &detail.queued_messages,
                     is_owner,
                 );
+                let turn_timing = crate::turn_budget_diagnostics::compute_session_turn_timing_on_db(
+                    db,
+                    &detail.session.id,
+                    &detail.turns,
+                );
                 let mut detail = serde_json::to_value(&detail)?;
                 detail["session"] = session;
                 detail["queuedMessages"] = Value::Array(queued_messages);
+                if let Some(timing) = turn_timing {
+                    detail["turnTiming"] = serde_json::to_value(timing)?;
+                }
                 Ok((detail, attached_control))
             })
             .await;
@@ -359,8 +367,16 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 );
                 aliases.session(&mut snapshot.session);
                 let session = with_limit_resume(db, &data_dir, &snapshot.session)?;
+                let turn_timing = crate::turn_budget_diagnostics::compute_session_turn_timing_on_db(
+                    db,
+                    &snapshot.session.id,
+                    &snapshot.turns,
+                );
                 let mut detail = serde_json::to_value(&snapshot)?;
                 detail["session"] = session;
+                if let Some(timing) = turn_timing {
+                    detail["turnTiming"] = serde_json::to_value(timing)?;
+                }
                 Ok((detail, attached_control))
             })
             .await;

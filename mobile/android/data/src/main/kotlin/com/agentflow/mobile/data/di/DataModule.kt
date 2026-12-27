@@ -49,6 +49,8 @@ import com.agentflow.mobile.data.repository.SharedPrefsGenUiHoldArchive
 import com.agentflow.mobile.data.repository.SharedPrefsQaResumeStore
 import com.agentflow.mobile.domain.approval.OutboundSendRepository
 import com.agentflow.mobile.domain.repository.AccountFailoverRepository
+import com.agentflow.mobile.domain.repository.AccountManagementRepository
+import com.agentflow.mobile.data.repository.AccountManagementRepositoryImpl
 import com.agentflow.mobile.domain.repository.AfActionRepository
 import com.agentflow.mobile.domain.repository.ApprovalRepository
 import com.agentflow.mobile.domain.repository.EvidenceRepository
@@ -239,6 +241,10 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindAccountFailoverRepository(impl: AccountFailoverRepositoryImpl): AccountFailoverRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindAccountManagementRepository(impl: AccountManagementRepositoryImpl): AccountManagementRepository
 
     @Binds
     @Singleton

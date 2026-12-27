@@ -65,7 +65,7 @@ extension AppStores {
                     attachedMaterial: state.attachedMaterial
                 )
             ))
-        case .messageSent(let sessionId, _, let sendToken):
+        case .messageSent(let sessionId, _, let sendToken), .compactSucceeded(let sessionId, let sendToken):
             let sent = previous.pendingSubmissionsBySessionId[sessionId]?.first { $0.sendToken == sendToken }
             if let sent { target.send(.reconcileSentDraft(sessionId: sessionId, submission: sent)) }
         default:

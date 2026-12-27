@@ -317,10 +317,16 @@ async fn handle_deny_approval(
     }
     match res {
         Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-        Err(DbError::Conflict {
-            code: "approval_bot_mismatch",
-            ..
-        }) => ctx.err(
+        Err(
+            DbError::Conflict {
+                code: "approval_bot_mismatch",
+                ..
+            }
+            | DbError::NotFound {
+                code: "approval_not_found",
+                ..
+            },
+        ) => ctx.err(
             StatusCode::NOT_FOUND,
             "approval_not_found",
             "Approval not found",
@@ -379,9 +385,18 @@ async fn handle_answer_approval(
             rid
         } else if let Some(stripped) = approval_id.strip_prefix("needs_you:") {
             stripped.to_string()
-        } else {
+        } else if db
+            .owning_bot_id(af_desk_db::BotOwned::Approval, &approval_id)?
+            .as_deref()
+            == Some(bot_id.as_str())
+        {
             db.lookup_bot_approval_run_id(&approval_id)?
                 .unwrap_or_default()
+        } else {
+            return Err(DbError::Conflict {
+                code: "resume_approval_not_found",
+                message: "Matching resume_run approval not found".to_string(),
+            });
         };
         let approval_id_opt = if approval_id.starts_with("needs_you:") {
             None

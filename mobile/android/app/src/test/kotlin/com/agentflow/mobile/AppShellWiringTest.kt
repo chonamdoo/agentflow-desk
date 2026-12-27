@@ -42,6 +42,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.collections.immutable.ImmutableMap
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -148,6 +149,60 @@ class AppShellWiringTest {
         pairedAtEpochMs = 1L,
     )
 
+    private fun settingsViewModel(
+        events: MutableSharedFlow<DeskRealtimeEvent>,
+        accounts: suspend () -> Result<AccountFailoverSnapshot>,
+    ): SettingsViewModel {
+        val context = RuntimeEnvironment.getApplication()
+        val profile = host("desk-resync", first, active = true)
+        val devicePrefs = DevicePrefs(context)
+        val hostRepo = object : HostConnectionRepository {
+            override val profiles: StateFlow<List<HostProfile>> = MutableStateFlow(listOf(profile))
+            override val activeProfile: StateFlow<HostProfile?> = MutableStateFlow(profile)
+            override val vpnState: StateFlow<VpnTransportState> = MutableStateFlow(VpnTransportState())
+            override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
+            override suspend fun switchActiveHost(profileId: String): HostProfile? = null
+            override suspend fun removeProfile(profileId: String) = Unit
+            override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String): Result<HostProfile> = error("unused")
+            override suspend fun probeHost(baseUrl: String, bearerToken: String?): HostProbeResult = error("unused")
+            override suspend fun activeBearerToken(): String = "tok"
+            override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
+            override suspend fun previewHost(baseUrl: String): HostPreview = error("unused")
+        }
+        return SettingsViewModel(
+            devicePrefs = devicePrefs,
+            hostRepository = hostRepo,
+            notifier = OngoingStatusNotifier(context),
+            approvalNotifier = com.agentflow.mobile.notification.ApprovalNotifier(context),
+            accountFailoverRepository = object : AccountFailoverRepository {
+                override suspend fun load(): Result<AccountFailoverSnapshot> = accounts()
+                override suspend fun patchPolicy(
+                    provider: ProviderId,
+                    autoSwitchOnLimit: Boolean?,
+                    backupAccountIds: List<String>?,
+                ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = error("unused")
+            },
+            deskRealtime = object : DeskRealtimeRepository {
+                override fun observeEvents(): Flow<DeskRealtimeEvent> = events
+                override fun observePersonalEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+                override fun observeSessionEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+            },
+            pushRegistrar = PushRegistrar(
+                repository = object : PushRegistrationRepository {
+                    override suspend fun registerFcmToken(token: String, quietHours: PushQuietHours?): Result<Boolean> = Result.success(false)
+                    override suspend fun remove(): Result<Unit> = Result.success(Unit)
+                },
+                tokenSource = object : PushTokenSource {
+                    override suspend fun currentToken(): String? = null
+                },
+                devicePrefs = devicePrefs,
+                hostRepository = hostRepo,
+                isEnabled = { false },
+                currentZoneId = java.time.ZoneId::systemDefault,
+            ),
+        )
+    }
+
     @Before
     fun launch() {
         SoftwareAndroidKeyStore.key.set(null)
@@ -244,59 +299,45 @@ class AppShellWiringTest {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
+    fun aFailedOrRefusedSettingsReadStopsAllowingPhoneAccountManagement() = runTest {
+        Dispatchers.setMain(UnconfinedTestDispatcher(testScheduler))
+        try {
+            var answer = Result.success(AccountFailoverSnapshot(allowAccountManagement = true))
+            var gate: CompletableDeferred<Unit>? = null
+            val vm = settingsViewModel(MutableSharedFlow()) {
+                gate?.await()
+                answer
+            }
+            vm.loadAccountFailover()
+            advanceUntilIdle()
+            assertEquals(true, vm.accountFailover.value.allowAccountManagement)
+
+            answer = Result.failure(IllegalStateException("offline"))
+            vm.loadAccountFailover()
+            advanceUntilIdle()
+            assertEquals(false, vm.accountFailover.value.allowAccountManagement)
+
+            answer = Result.success(AccountFailoverSnapshot(allowAccountManagement = true))
+            vm.loadAccountFailover()
+            advanceUntilIdle()
+            assertEquals(true, vm.accountFailover.value.allowAccountManagement)
+
+            gate = CompletableDeferred()
+            vm.revokeAccountManagement()
+            assertEquals(false, vm.accountFailover.value.allowAccountManagement)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
     fun settingsViewModelCoalescesReconnectResyncAndEstopChangesOnlyWhileConnected() = runTest {
         val testDispatcher = UnconfinedTestDispatcher(testScheduler)
         Dispatchers.setMain(testDispatcher)
         try {
             val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
-            val context = RuntimeEnvironment.getApplication()
-            val profile = host("desk-resync", first, active = true)
-            val devicePrefs = DevicePrefs(context)
-            val hostRepo = object : HostConnectionRepository {
-                override val profiles: StateFlow<List<HostProfile>> = MutableStateFlow(listOf(profile))
-                override val activeProfile: StateFlow<HostProfile?> = MutableStateFlow(profile)
-                override val vpnState: StateFlow<VpnTransportState> = MutableStateFlow(VpnTransportState())
-                override suspend fun saveAndActivateProfile(profile: HostProfile, bearerToken: String?) = Unit
-                override suspend fun switchActiveHost(profileId: String): HostProfile? = null
-                override suspend fun removeProfile(profileId: String) = Unit
-                override suspend fun pairFromPayload(payload: PairingPayload, deviceLabel: String): Result<HostProfile> = error("unused")
-                override suspend fun probeHost(baseUrl: String, bearerToken: String?): HostProbeResult = error("unused")
-                override suspend fun activeBearerToken(): String = "tok"
-                override suspend fun signOutActiveDevice(): Result<Unit> = Result.success(Unit)
-                override suspend fun previewHost(baseUrl: String): HostPreview = error("unused")
-            }
-            val vm = SettingsViewModel(
-                devicePrefs = devicePrefs,
-                hostRepository = hostRepo,
-                notifier = OngoingStatusNotifier(context),
-                approvalNotifier = com.agentflow.mobile.notification.ApprovalNotifier(context),
-                accountFailoverRepository = object : AccountFailoverRepository {
-                    override suspend fun load(): Result<AccountFailoverSnapshot> = Result.success(AccountFailoverSnapshot())
-                    override suspend fun patchPolicy(
-                        provider: ProviderId,
-                        autoSwitchOnLimit: Boolean?,
-                        backupAccountIds: List<String>?,
-                    ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = error("unused")
-                },
-                deskRealtime = object : DeskRealtimeRepository {
-                    override fun observeEvents(): Flow<DeskRealtimeEvent> = events
-                    override fun observePersonalEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
-                    override fun observeSessionEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
-                },
-                pushRegistrar = PushRegistrar(
-                    repository = object : PushRegistrationRepository {
-                        override suspend fun registerFcmToken(token: String, quietHours: PushQuietHours?): Result<Boolean> = Result.success(false)
-                        override suspend fun remove(): Result<Unit> = Result.success(Unit)
-                    },
-                    tokenSource = object : PushTokenSource {
-                        override suspend fun currentToken(): String? = null
-                    },
-                    devicePrefs = devicePrefs,
-                    hostRepository = hostRepo,
-                    isEnabled = { false },
-                    currentZoneId = java.time.ZoneId::systemDefault,
-                ),
-            )
+            val vm = settingsViewModel(events) { Result.success(AccountFailoverSnapshot()) }
             vm.syncRealtime(true)
             advanceUntilIdle()
             assertEquals(1, events.subscriptionCount.value)

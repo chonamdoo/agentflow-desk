@@ -23,6 +23,7 @@ pub use af_desk_bots::boot_hold;
 pub use af_desk_bots::bot_account_gate;
 pub use af_desk_bots::bot_answer;
 pub use af_desk_bots::bot_chat_runner;
+pub mod bot_knowledge_folder;
 pub use af_desk_bots::bot_shared;
 pub use af_desk_bots::bot_write_scope;
 pub use af_desk_bots::budget_alerts;

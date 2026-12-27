@@ -457,8 +457,9 @@ mod unix_pty {
         Some(tty)
     }
 
-    async fn reap_pty_and_descendants(
+    async fn reap_pty_and_descendants<M>(
         child: &mut tokio::process::Child,
+        pty_master: M,
         root_pid: u32,
         tty: Option<&str>,
         seed_pids: &[u32],
@@ -470,8 +471,9 @@ mod unix_pty {
         };
         terminate_pty_tree_async(root_pid, tty, seed_pids, seed_pgids).await;
         reap_child_process_group(Some(root_pid), Duration::from_millis(50)).await;
+        drop(pty_master);
         if exit_status.is_none() {
-            let _ = child.kill().await;
+            let _ = child.start_kill();
             exit_status = match tokio::time::timeout(CHILD_EXIT_WAIT_TIMEOUT, child.wait()).await {
                 Ok(Ok(status)) => Some(status),
                 _ => None,
@@ -693,6 +695,7 @@ mod unix_pty {
             }
             let reaped_status = reap_pty_and_descendants(
                 &mut child,
+                (pty_read, pty_write),
                 pid,
                 tty_for_reap.as_deref(),
                 &pre_pids,
@@ -723,18 +726,22 @@ mod unix_pty {
             let tail = flush_utf8_tail(&mut utf8_tail);
             deliver_output_to_client(&state, tail).await;
         }
-
         if exit_status.is_none() {
             exit_status = reap_pty_and_descendants(
                 &mut child,
+                (pty_read, pty_write),
                 pid,
                 tty_for_reap.as_deref(),
                 &pre_pids,
                 &pre_pgids,
             )
             .await;
-        } else if !pre_pids.is_empty() || !pre_pgids.is_empty() {
-            terminate_pty_tree_async(pid, tty_for_reap.as_deref(), &pre_pids, &pre_pgids).await;
+        } else {
+            if !pre_pids.is_empty() || !pre_pgids.is_empty() {
+                terminate_pty_tree_async(pid, tty_for_reap.as_deref(), &pre_pids, &pre_pgids).await;
+            }
+            drop(pty_read);
+            drop(pty_write);
         }
         guard.disarm();
 
@@ -1099,6 +1106,7 @@ mod unix_pty {
                     };
                     let _ = reap_pty_and_descendants(
                         &mut child,
+                        pty,
                         pid,
                         tty_now.as_deref(),
                         &seed_pids,

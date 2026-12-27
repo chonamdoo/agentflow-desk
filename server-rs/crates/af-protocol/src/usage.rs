@@ -11,7 +11,8 @@ pub const DEFAULT_BOT_CONTEXT_WINDOW_TOKENS: i64 = 200_000;
 pub const BOT_COMPACTION_TOKEN_THRESHOLD: i64 = DEFAULT_BOT_CONTEXT_WINDOW_TOKENS * 3 / 4;
 
 pub fn provider_supports_isolated_bot_resume(provider: &str) -> bool {
-    provider.trim().eq_ignore_ascii_case("agy")
+    crate::providers::ProviderId::resolve(provider)
+        .is_some_and(|id| id.registration().supports_isolated_bot_resume)
 }
 
 pub fn bot_compaction_token_threshold_for_window(context_window_tokens: i64) -> i64 {
@@ -889,5 +890,35 @@ impl NewTaskHeadroomSelection {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::provider_supports_isolated_bot_resume;
+    use crate::providers::ProviderId;
+
+    #[test]
+    fn isolated_bot_resume_matches_registry_and_resolves_aliases() {
+        for provider in ProviderId::ALL {
+            let registration = provider.registration();
+            assert_eq!(
+                provider_supports_isolated_bot_resume(registration.id),
+                registration.supports_isolated_bot_resume,
+                "{}",
+                registration.id
+            );
+            for alias in registration.aliases {
+                assert_eq!(
+                    provider_supports_isolated_bot_resume(alias),
+                    registration.supports_isolated_bot_resume,
+                    "{alias}"
+                );
+            }
+        }
+        assert!(provider_supports_isolated_bot_resume("antigravity"));
+        assert!(provider_supports_isolated_bot_resume(" Antigravity "));
+        assert!(!provider_supports_isolated_bot_resume("claude-code"));
+        assert!(!provider_supports_isolated_bot_resume("acme"));
     }
 }

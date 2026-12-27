@@ -162,6 +162,7 @@ fun SettingsScreen(
     onSwitchHost: (String) -> Unit = {},
     onRemoveHost: (String) -> Unit = {},
     realtimeEvents: Flow<DeskRealtimeEvent>? = null,
+    accountManagement: AccountManagementBinding? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val sheetController = LocalNaraSheetController.current
@@ -559,9 +560,11 @@ fun SettingsScreen(
                 }
                 item(key = "account-failover-panel", contentType = "account-failover-panel") {
                     val allowSwitch = writable && accountFailoverState().allowConversationAccountSwitch
-                    AccountFailoverSectionPanel(
+                    ManagedAccountsSection(
                         stateProvider = accountFailoverState,
-                        onRetryLoad = onLoadAccountFailover,
+                        binding = accountManagement,
+                        scope = host.scope.takeIf { writable },
+                        onReload = onLoadAccountFailover,
                         hostName = host.displayName,
                         canSwitchConversationAccount = allowSwitch,
                         onSelectConversationAccount = if (allowSwitch) onSelectConversationAccount else null,

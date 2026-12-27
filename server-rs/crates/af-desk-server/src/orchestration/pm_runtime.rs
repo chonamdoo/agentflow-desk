@@ -49,9 +49,11 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::compositions::find_project;
 use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
-use crate::features::af_cli::worker_autonomy::capped_worker_preset;
+use crate::features::af_cli::worker_autonomy::{
+    preset_to_autonomy_level, worker_preset_for_autonomy,
+};
 use crate::http_primitives::run_db;
-use crate::providers::{PmSwarmMcpAttachment, SupportedProvider};
+use crate::providers::PmSwarmMcpAttachment;
 use crate::readonly_brief_mcp::BoxBackendFuture;
 use crate::session_runner::PmTurnHandle;
 use crate::session_state::SessionRuntimeState;
@@ -63,6 +65,14 @@ pub use crate::turn_wake::{RoleScopeExec, role_scope_exec_args};
 
 const UNATTRIBUTED_PROVIDER: &str = "unattributed";
 const MAX_DIGEST_PATH_LINES: usize = 40;
+
+fn dispatch_error_json(err: &PmToolError) -> serde_json::Value {
+    let mut obj = json!({ "code": err.code, "message": err.message });
+    if let Some(missing) = err.missing.as_deref() {
+        obj["missing"] = json!(missing);
+    }
+    obj
+}
 
 fn db_error(err: DbError) -> PmToolError {
     match &err {
@@ -1362,6 +1372,10 @@ impl DeskPmBackend {
         }
         let body: StoredPlanBody = serde_json::from_str(&plan.body_json)
             .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        let settings = self.settings_json();
+        for planned in &body.slices {
+            super::pm_mcp::require_supported_provider(&planned.provider, &settings)?;
+        }
         pm_workflow::require_shown(&body.slices, compositions_shown)?;
         for planned in &body.slices {
             self.confirm_workflow(planned).await?;
@@ -1593,7 +1607,7 @@ impl DeskPmBackend {
         .map_err(db_error)?;
         self.publish_swarm_batch_frame("approved", plan_id, plan_sha, "partial_failure")
             .await;
-        Ok(json!({"slices":outcomes,"dispatchError":{"code":err.code,"message":err.message}}))
+        Ok(json!({"slices":outcomes,"dispatchError":dispatch_error_json(&err)}))
     }
 
     async fn publish_swarm_batch_frame(
@@ -1652,6 +1666,7 @@ impl DeskPmBackend {
             }
             Self::keep_work_fields(&existing.body_json, &mut slices)?;
         }
+        let settings = self.settings_json();
         let mut seen_refs = BTreeSet::new();
         for slice in &mut slices {
             slice.slice_ref = slice.slice_ref.trim().to_string();
@@ -1720,19 +1735,7 @@ impl DeskPmBackend {
                     "Each slice requires a non-empty acceptanceCommand",
                 ));
             }
-            let official = match SupportedProvider::from_id(slice.provider.trim()) {
-                Ok(official) if official.descriptor().capabilities.af_coding_delegation => official,
-                _ => {
-                    return Err(PmToolError::new(
-                        "unsupported_af_coding_provider",
-                        format!(
-                            "af coding workers support only {}; the pinned provider is never substituted",
-                            super::pm_mcp::coding_providers_label()
-                        ),
-                    ));
-                }
-            };
-            slice.provider = official.id().to_string();
+            slice.provider = super::pm_mcp::require_supported_provider(&slice.provider, &settings)?;
             slice.model = slice.model.trim().to_string();
             if slice.model.is_empty() || slice.model.len() > 128 || slice.model.contains('\0') {
                 return Err(PmToolError::new(
@@ -2339,8 +2342,10 @@ impl DeskPmBackend {
         let (_, _, current_epoch) = run_db(&self.db, |db| db.get_estop_state())
             .await
             .map_err(db_error)?;
+        let settings = self.settings_json();
         for slice_ref in &selected_refs {
             let (planned, source, _) = class_by_ref[slice_ref.as_str()];
+            super::pm_mcp::require_supported_provider(&planned.provider, &settings)?;
             self.confirm_workflow(planned)
                 .await
                 .map_err(pm_workflow::after_approval)?;
@@ -2544,7 +2549,7 @@ impl DeskPmBackend {
                         "preserved": preserved,
                         "unknown": unknown,
                         "excludedCancelled": excluded_cancelled,
-                        "dispatchError": {"code": err.code, "message": err.message},
+                        "dispatchError": dispatch_error_json(&err),
                     }));
                 }
             }
@@ -2608,6 +2613,8 @@ impl DeskPmBackend {
         task: &str,
         done_checks: Option<Vec<String>>,
     ) -> Result<PmSwarmSlice, PmToolError> {
+        let settings = self.settings_json();
+        super::pm_mcp::require_supported_provider(&slice.pinned_provider, &settings)?;
         let (verdict, _permit) = self
             .admit_start(PmAdmission {
                 project_id: slice.project_id.clone(),
@@ -2706,17 +2713,7 @@ impl DeskPmBackend {
         let argv = with_host_arg(argv, &host_id);
         let autonomy =
             resolve_project_autonomy_for_af_start(&self.db, &slice.project_id, &cwd).await;
-        let preset = capped_worker_preset(
-            &self.data_dir,
-            WorkerAutonomyPreset::from_project_autonomy(autonomy.as_deref()),
-            false,
-        )
-        .await;
-        let provider = start_provider_from_argv(&argv);
-        let argv = with_exec_args(argv, preset.exec_args(provider));
-        let pin = worker_pin_from_start_body(&body, &argv);
-        let argv = apply_af_start_worker_pin(argv, pin.as_ref(), false, is_class_b_off())
-            .map_err(|(code, message)| PmToolError::new(code, message))?;
+        let requested_preset = WorkerAutonomyPreset::from_project_autonomy(autonomy.as_deref());
         let estop_epoch = slice.authorized_estop_epoch;
         let pm_host_mode = self.state.current_host_mode();
         let pm_data_dir = self.data_dir.clone();
@@ -2725,8 +2722,14 @@ impl DeskPmBackend {
             crate::policy_shadow::extract_explicit_flag_value(&argv, "--provider")
                 .map(ToString::to_string);
         let pm_explicit_model = worker_model.clone();
-        run_db(&self.db, move |db| {
-            if let Err(reason) = crate::policy_shadow::enforce_af_start_policy(
+        let pm_autonomy = crate::policy_shadow::AfStartAutonomy {
+            requested: preset_to_autonomy_level(requested_preset),
+            attended: false,
+        };
+        let pm_req_id = crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
+            .map(ToString::to_string);
+        let effective_autonomy = run_db(&self.db, move |db| {
+            let outcome = match crate::policy_shadow::enforce_af_start_policy(
                 crate::policy_shadow::AfStartPolicyParams {
                     db,
                     data_dir: &pm_data_dir,
@@ -2736,14 +2739,30 @@ impl DeskPmBackend {
                     explicit_provider: pm_explicit_provider.as_deref(),
                     explicit_model: pm_explicit_model.as_deref(),
                     write_target: Some(&pm_cwd),
+                    autonomy: pm_autonomy,
                 },
             ) {
-                return Err(crate::policy_shadow::stop_deny_db_error(reason));
+                Ok(outcome) => outcome,
+                Err(reason) => return Err(crate::policy_shadow::stop_deny_db_error(reason)),
+            };
+            db.recheck_estop_epoch(estop_epoch)?;
+            if let Some(ref req_id) = pm_req_id {
+                crate::policy_shadow::record_af_start_cause_db(
+                    db,
+                    req_id,
+                    outcome.interactive_cause,
+                );
             }
-            db.recheck_estop_epoch(estop_epoch)
+            Ok(outcome.effective_autonomy)
         })
         .await
         .map_err(db_error)?;
+        let preset = worker_preset_for_autonomy(effective_autonomy);
+        let provider = start_provider_from_argv(&argv);
+        let argv = with_exec_args(argv, preset.exec_args(provider));
+        let pin = worker_pin_from_start_body(&body, &argv);
+        let argv = apply_af_start_worker_pin(argv, pin.as_ref(), false, is_class_b_off())
+            .map_err(|(code, message)| PmToolError::new(code, message))?;
         let shadow_db = Arc::clone(&self.db);
         let shadow_data_dir = self.data_dir.clone();
         let shadow_host_mode = self.state.current_host_mode();
@@ -2770,13 +2789,14 @@ impl DeskPmBackend {
                     explicit_provider: shadow_explicit_provider.as_deref(),
                     explicit_model: shadow_explicit_model.as_deref(),
                     write_target: Some(&shadow_cwd),
+                    autonomy: pm_autonomy,
                     actual: crate::policy_shadow::ActualExecution {
                         will_start: true,
                         deny_reason: None,
                         provider: shadow_explicit_provider.clone(),
                         model: shadow_explicit_model.clone(),
                         account: None,
-                        autonomy: None,
+                        autonomy: Some(effective_autonomy),
                         ask: None,
                     },
                 },
@@ -3096,6 +3116,10 @@ impl PmMcpBackend for DeskPmBackend {
     fn work_tasks_enabled(&self) -> bool {
         crate::capability::pm_work_tasks_enabled_for_data_dir(Some(&self.data_dir))
     }
+
+    fn settings_json(&self) -> serde_json::Value {
+        af_desk_db::read_settings_json(&self.data_dir)
+    }
 }
 
 fn build_batch_detail_view(
@@ -3373,6 +3397,7 @@ mod tests {
     use crate::features::af_cli::attach_plan::BoardProject;
     use crate::features::af_cli::cli::ScopeExecRole;
     use crate::limit_resume::{LimitResumeQueue, LimitResumeRuntime};
+    use crate::providers::SupportedProvider;
     use af_desk_db::limit_resume::{
         LimitFailure, LimitResumeRequest, LimitResumeTarget, USAGE_LIMIT_CODE,
     };
@@ -5022,5 +5047,27 @@ mod tests {
             assert_eq!(desk.turns(&waiting), 1, "{provider}");
             assert_eq!(desk.view(&waiting)["state"], "scheduled", "{provider}");
         }
+    }
+
+    #[test]
+    fn dispatch_error_json_preserves_missing_when_present() {
+        let plain = PmToolError::new("provider_disabled", "disabled");
+        assert_eq!(
+            dispatch_error_json(&plain),
+            json!({ "code": "provider_disabled", "message": "disabled" })
+        );
+        let with_missing = PmToolError {
+            code: "unsupported_af_coding_provider".to_string(),
+            message: "no attached".to_string(),
+            missing: Some("attached".to_string()),
+        };
+        assert_eq!(
+            dispatch_error_json(&with_missing),
+            json!({
+                "code": "unsupported_af_coding_provider",
+                "message": "no attached",
+                "missing": "attached",
+            })
+        );
     }
 }

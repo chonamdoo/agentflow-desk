@@ -103,7 +103,7 @@ class SessionToolApprovalLiveTest {
             all.replaceAll { if (it.approvalId == id) it.copy(status = status, decision = decision, decisionReason = reason) else it }
         }
 
-        override suspend fun compactSession(host: HostProfile, sessionId: String): Result<SessionCompactReceipt> =
+        override suspend fun compactSession(host: HostProfile, sessionId: String, focus: String?): Result<SessionCompactReceipt> =
             error("Unexpected compactSession")
 
         val slowReads = ArrayDeque<CompletableDeferred<Unit>>()

@@ -807,6 +807,7 @@ fun ProjectSessionScreen(
                     text = it.text,
                     holdForTurnEnd = it.messageId in state.heldQueuedMessageIds,
                     busy = it.messageId in state.busyQueuedMessageIds,
+                    held = it.held,
                 )
             },
             offline = effectiveOffline,
@@ -907,6 +908,16 @@ fun ProjectSessionScreen(
                             body = state.starter.sendBlockNotice,
                             tone = NoticeTone.WARN,
                             modifier = Modifier.testTag("starter_send_block_notice"),
+                        )
+                    }
+                }
+                state.composerNotice != null -> {
+                    {
+                        NoticeBox(
+                            title = "문맥 압축",
+                            body = state.composerNotice,
+                            tone = NoticeTone.INFO,
+                            modifier = Modifier.testTag("compact_notice"),
                         )
                     }
                 }

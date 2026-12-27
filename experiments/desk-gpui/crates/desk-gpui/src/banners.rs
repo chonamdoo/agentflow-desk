@@ -42,7 +42,12 @@ pub fn render_remote_local_only_badge(palette: &'static ThemePalette) -> Div {
         .child(REMOTE_LOCAL_ONLY_BADGE)
 }
 
-/// Renders the `<=15s` disconnect banner (`"연결 끊김 — hh:mm:ss 기준"`) when offline.
+pub fn format_disconnect_header_line(connection: &ConnectionHealth) -> Option<String> {
+    let headline = connection.disconnect_banner_text()?;
+    let detail = disconnect_banner_detail(connection);
+    Some(format!("{headline} · {detail}"))
+}
+
 pub fn render_disconnect_banner(
     connection: &ConnectionHealth,
     palette: &'static ThemePalette,
@@ -62,42 +67,43 @@ pub fn render_disconnect_banner(
             .flex()
             .items_center()
             .justify_between()
-            .flex_wrap()
-            .gap(px(space::S2_5U))
+            .flex_nowrap()
+            .gap(px(space::S2U))
             .px(px(space::S4U))
-            .py(px(space::legacy::PX9))
+            .py(px(space::S1_5U))
             .bg(danger_bg)
             .border_b_1()
             .border_color(danger_border)
-            .shadow(palette.lift_1())
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(space::legacy::PX9))
-                    .min_w(px(dim::legacy::D200))
-                    .max_w_full()
-                    .flex_grow()
+                    .gap(px(space::S2U))
+                    .overflow_hidden()
                     .child(div().flex_shrink_0().child(icon_svg(
                         IconName::Alert,
-                        15.0,
+                        14.0,
                         Hsla::from(danger_fg),
                     )))
                     .child(
-                        render_fill_column_compact()
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::UI))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(danger_fg)
-                                    .child(headline),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.text_secondary))
-                                    .child(detail),
-                            ),
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(danger_fg)
+                            .child(headline),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.text_secondary))
+                            .child(format!("· {detail}")),
                     ),
             )
             .child(
@@ -105,8 +111,8 @@ pub fn render_disconnect_banner(
                     .id("disconnect-banner-reconnect-btn")
                     .relative()
                     .flex_shrink_0()
-                    .px(px(space::S3U))
-                    .py(px(space::S1_5U))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::MD))
                     .bg(action_bg)
                     .hover(|s| s.shadow(palette.lift_2()))
@@ -1227,8 +1233,9 @@ mod tests {
     use desk_protocol::HostMode;
 
     use super::{
-        disconnect_banner_detail, format_connection_error_ko, format_disconnect_reason_ko,
-        has_http_status_token, host_note, remote_attach_step_error_detail,
+        disconnect_banner_detail, format_connection_error_ko, format_disconnect_header_line,
+        format_disconnect_reason_ko, has_http_status_token, host_note,
+        remote_attach_step_error_detail,
     };
     use crate::surface_state::{ConnectionHealth, HostModeState};
 
@@ -1517,6 +1524,9 @@ mod tests {
         assert!(detail.contains("상태를 바꾸는 버튼이 잠겼습니다"));
         assert!(detail.contains("실시간 연결이 끊겼습니다"));
         assert!(!detail.contains("realtime disconnected"));
+        let line = format_disconnect_header_line(&conn).expect("single line header");
+        assert!(line.contains("연결 끊김 — 12:00:00 기준 · "));
+        assert!(!line.contains('\n'));
 
         conn.disconnect_reason = Some("IO error: Connection refused (os error 61)".to_string());
         let refused = disconnect_banner_detail(&conn);

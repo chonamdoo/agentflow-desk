@@ -82,6 +82,32 @@ pub enum AgyIdentitySource {
     CliStatus,
 }
 
+impl AgyIdentitySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::AcpSession => "acp_session",
+            Self::CliStatus => "cli_status",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "none" => Some(Self::None),
+            "acp_session" => Some(Self::AcpSession),
+            "cli_status" => Some(Self::CliStatus),
+            _ => None,
+        }
+    }
+
+    pub fn parse_verified(raw: &str) -> Option<Self> {
+        match Self::parse(raw) {
+            Some(source @ (Self::AcpSession | Self::CliStatus)) => Some(source),
+            Some(Self::None) | None => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgyUsageProvenance {
@@ -195,8 +221,9 @@ struct AgyAcpTrackedSession {
 #[derive(Default)]
 struct AgyAcpTrackerState {
     sessions: HashMap<String, AgyAcpTrackedSession>,
-    invalidated_accounts: std::collections::HashSet<String>,
+    invalidated_accounts: HashMap<String, u64>,
     history_blocked_chats: std::collections::HashSet<String>,
+    history_blocked_keys: std::collections::HashSet<String>,
     next_seq: u64,
 }
 
@@ -285,6 +312,17 @@ impl AgyAcpSessionTracker {
         true
     }
 
+    pub fn can_verify_pending_resume(&self, account_id: &str, auth_generation: u64) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .invalidated_accounts
+            .get(account_id)
+            .is_none_or(|&min_gen| auth_generation >= min_gen)
+    }
+
     pub fn resolve_turn_resume(
         &self,
         desk_session_id: &str,
@@ -298,7 +336,7 @@ impl AgyAcpSessionTracker {
         let prior_entry = state.sessions.get(desk_session_id).cloned();
         let account_was_invalidated = state
             .invalidated_accounts
-            .contains(&current_binding.account_id);
+            .contains_key(&current_binding.account_id);
         let effective_disconnected = disconnected_or_login_changed
             || prior_entry.as_ref().is_some_and(|entry| entry.invalidated);
         if prior_entry.is_none() && account_was_invalidated {
@@ -335,17 +373,32 @@ impl AgyAcpSessionTracker {
     }
 
     pub fn invalidate_account(&self, account_id: &str) {
+        self.invalidate_account_inner(account_id, None);
+    }
+
+    pub fn invalidate_account_at_generation(&self, account_id: &str, generation: u64) {
+        self.invalidate_account_inner(account_id, Some(generation));
+    }
+
+    fn invalidate_account_inner(&self, account_id: &str, min_generation: Option<u64>) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.invalidated_accounts.insert(account_id.to_string());
+        let mut max_seen_generation = 0u64;
         for entry in state.sessions.values_mut() {
             if entry.binding.account_id == account_id {
+                max_seen_generation = max_seen_generation.max(entry.binding.auth_generation);
                 entry.invalidated = true;
                 entry.acp_resume_session_id = None;
             }
         }
+        let next_min_generation = min_generation.unwrap_or(max_seen_generation);
+        let entry = state
+            .invalidated_accounts
+            .entry(account_id.to_string())
+            .or_insert(next_min_generation);
+        *entry = (*entry).max(next_min_generation);
     }
 
     pub fn invalidate_session(&self, desk_session_id: &str) {
@@ -390,6 +443,9 @@ impl AgyAcpSessionTracker {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .history_blocked_keys
+            .insert(desk_session_id.to_string());
         if let Some(entry) = state.sessions.get_mut(desk_session_id) {
             entry.history_blocked = true;
             if !entry.invalidated {
@@ -403,10 +459,11 @@ impl AgyAcpSessionTracker {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state
-            .sessions
-            .get(desk_session_id)
-            .is_some_and(|entry| entry.history_blocked)
+        state.history_blocked_keys.contains(desk_session_id)
+            || state
+                .sessions
+                .get(desk_session_id)
+                .is_some_and(|entry| entry.history_blocked)
     }
 
     pub fn awaits_identity_check(
@@ -447,7 +504,7 @@ impl AgyAcpSessionTracker {
             .get(desk_session_id)
             .is_some_and(|entry| entry.invalidated)
             || (!state.sessions.contains_key(desk_session_id)
-                && state.invalidated_accounts.contains(account_id))
+                && state.invalidated_accounts.contains_key(account_id))
     }
 }
 
@@ -1074,5 +1131,97 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn test_identity(subject: &str, organization: Option<&str>) -> AgyAccountIdentity {
+        AgyAccountIdentity {
+            subject: subject.to_string(),
+            organization: organization.map(ToString::to_string),
+            source: AgyIdentitySource::AcpSession,
+        }
+    }
+
+    fn test_binding(
+        account_id: &str,
+        auth_generation: u64,
+        identity: Option<AgyAccountIdentity>,
+    ) -> AgyAcpConnectionBinding {
+        AgyAcpConnectionBinding {
+            account_id: account_id.to_string(),
+            auth_generation,
+            profile_fingerprint: "fp-host".to_string(),
+            identity,
+        }
+    }
+
+    #[test]
+    fn account_invalidation_never_infers_owner_from_other_sessions() {
+        let tracker = AgyAcpSessionTracker::default();
+        let alpha = test_identity("acct-alpha", Some("org-one"));
+
+        assert!(tracker.record_connected(
+            "visited-a",
+            test_binding("host:agy", 1, Some(alpha.clone())),
+            Some("conv-a".to_string()),
+        ));
+
+        tracker.invalidate_account_at_generation("host:agy", 2);
+        assert!(tracker.is_session_invalidated("unvisited-b", "host:agy"));
+        assert!(!tracker.can_verify_pending_resume("host:agy", 1));
+        assert!(tracker.can_verify_pending_resume("host:agy", 2));
+        assert_eq!(
+            tracker.resolve_turn_resume("unvisited-b", &test_binding("host:agy", 2, None), false),
+            Ok(None)
+        );
+
+        assert!(tracker.record_connected(
+            "visited-a",
+            test_binding("host:agy", 2, Some(alpha)),
+            Some("conv-a2".to_string()),
+        ));
+        assert!(tracker.is_session_invalidated("unvisited-b", "host:agy"));
+    }
+
+    #[test]
+    fn repeated_auth_failure_raises_min_generation_for_pending_resume() {
+        let tracker = AgyAcpSessionTracker::default();
+        tracker.invalidate_account_at_generation("host:agy", 2);
+        tracker.invalidate_account_at_generation("host:agy", 3);
+
+        assert!(!tracker.can_verify_pending_resume("host:agy", 1));
+        assert!(!tracker.can_verify_pending_resume("host:agy", 2));
+        assert!(tracker.can_verify_pending_resume("host:agy", 3));
+        assert!(tracker.is_session_invalidated("unvisited", "host:agy"));
+    }
+
+    #[test]
+    fn reject_identity_blocks_history_even_for_untracked_session_key() {
+        let tracker = AgyAcpSessionTracker::default();
+        assert!(!tracker.is_history_blocked("cwd:conv-untracked"));
+        tracker.reject_identity("cwd:conv-untracked");
+        assert!(tracker.is_history_blocked("cwd:conv-untracked"));
+    }
+
+    #[test]
+    fn agy_identity_source_round_trips_and_rejects_unknown_or_none_as_verified() {
+        for source in [
+            AgyIdentitySource::None,
+            AgyIdentitySource::AcpSession,
+            AgyIdentitySource::CliStatus,
+        ] {
+            assert_eq!(AgyIdentitySource::parse(source.as_str()), Some(source));
+        }
+        assert_eq!(
+            AgyIdentitySource::parse_verified("acp_session"),
+            Some(AgyIdentitySource::AcpSession)
+        );
+        assert_eq!(
+            AgyIdentitySource::parse_verified("cli_status"),
+            Some(AgyIdentitySource::CliStatus)
+        );
+        assert_eq!(AgyIdentitySource::parse_verified("none"), None);
+        assert_eq!(AgyIdentitySource::parse_verified(""), None);
+        assert_eq!(AgyIdentitySource::parse_verified("unknown"), None);
+        assert_eq!(AgyIdentitySource::parse("unknown"), None);
     }
 }

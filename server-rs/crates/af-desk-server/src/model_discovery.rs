@@ -762,9 +762,10 @@ impl ModelDiscoveryCache {
                 };
                 let started = now_iso();
                 let key = account_id.clone();
-                let Ok(generation) =
-                    crate::http_primitives::run_db(&db, move |d| d.begin_codex_quota_probe(&key))
-                        .await
+                let Ok(generation) = crate::http_primitives::run_db(&db, move |d| {
+                    d.begin_quota_probe(provider_id, &key)
+                })
+                .await
                 else {
                     return;
                 };
@@ -797,7 +798,7 @@ impl ModelDiscoveryCache {
                     map.insert(provider_id.to_owned(), (Instant::now(), 0));
                 }
                 let _ = crate::http_primitives::run_db(&db, move |d| {
-                    d.apply_codex_quota_probe_scoped(&scope, generation, &started, windows)
+                    d.apply_quota_probe_scoped(provider.id(), &scope, generation, &started, windows)
                 })
                 .await;
             });
@@ -1036,37 +1037,72 @@ impl ModelDiscoveryCache {
                 }
                 _ => (Vec::new(), "pending", None, None),
             };
+            let read_only = crate::providers::read_only_supported(Some(data_dir), provider);
             out.push(json!({
                 "id": id,
                 "displayName": desc.display_name,
-                "capabilities": {
-                    "resume": true,
-                    "steer": false,
-                    "interrupt": true,
-                    "approvals": true,
-                    "userQuestions": false,
-                    "subagents": false,
-                    "rollback": false,
-                    "fork": false,
-                    "images": false,
-                    "planMode": false,
-                    "compact": true,
-                    "readOnly": crate::providers::read_only_supported(Some(data_dir), provider),
-                    "reasoningEffort": desc.models.reasoning_effort,
-                    "oneShot": desc.capabilities.text_only_one_shot,
-                    "mcp": true,
-                    "skills": true,
-                    "liveTodoStream": provider.live_todo_stream_support().is_supported(),
-                    "liveSubagentStream": provider.live_subagent_stream_support().is_supported(),
-                    "discoveryStatus": status,
-                    "discoveryError": error,
-                    "fetchedAt": fetched_at,
-                },
+                "capabilities": runner_provider_capabilities_json(
+                    desc,
+                    read_only,
+                    status,
+                    error,
+                    fetched_at,
+                ),
                 "models": models,
             }));
         }
         out
     }
+}
+
+pub(crate) fn runner_provider_capabilities_json(
+    desc: &crate::providers::ProviderDescriptor,
+    read_only: bool,
+    status: &str,
+    error: Option<String>,
+    fetched_at: Option<String>,
+) -> Value {
+    runner_provider_capabilities_from_caps(
+        &desc.capabilities,
+        desc.models.reasoning_effort,
+        read_only,
+        status,
+        error,
+        fetched_at,
+    )
+}
+
+pub(crate) fn runner_provider_capabilities_from_caps(
+    caps: &crate::providers::Capabilities,
+    reasoning_effort: bool,
+    read_only: bool,
+    status: &str,
+    error: Option<String>,
+    fetched_at: Option<String>,
+) -> Value {
+    json!({
+        "resume": true,
+        "steer": false,
+        "interrupt": true,
+        "approvals": true,
+        "userQuestions": caps.interactive_question,
+        "subagents": caps.subagents,
+        "rollback": false,
+        "fork": caps.fork_handoff,
+        "images": caps.images,
+        "planMode": caps.plan_mode && read_only,
+        "compact": true,
+        "readOnly": read_only,
+        "reasoningEffort": reasoning_effort,
+        "oneShot": caps.text_only_one_shot,
+        "mcp": true,
+        "skills": true,
+        "liveTodoStream": caps.live_todo_stream.is_supported(),
+        "liveSubagentStream": caps.live_subagent_stream.is_supported(),
+        "discoveryStatus": status,
+        "discoveryError": error,
+        "fetchedAt": fetched_at,
+    })
 }
 
 pub fn resolve_model_orchestration_for_entry(
@@ -2577,5 +2613,97 @@ mod tests {
             ),
             OrchestrationCapability::UNKNOWN_FAIL_CLOSED
         );
+    }
+
+    #[test]
+    fn runner_provider_capabilities_follow_descriptor_without_name_branching() {
+        use super::runner_provider_capabilities_json;
+        use crate::providers::SupportedProvider;
+        let claude = runner_provider_capabilities_json(
+            SupportedProvider::Claude.descriptor(),
+            true,
+            "live",
+            None,
+            None,
+        );
+        assert_eq!(claude["userQuestions"], true);
+        assert_eq!(claude["subagents"], true);
+        assert_eq!(claude["fork"], true);
+        assert_eq!(claude["images"], true);
+        assert_eq!(claude["planMode"], true);
+
+        let codex = runner_provider_capabilities_json(
+            SupportedProvider::Codex.descriptor(),
+            true,
+            "live",
+            None,
+            None,
+        );
+        assert_eq!(codex["userQuestions"], false);
+        assert_eq!(codex["subagents"], true);
+        assert_eq!(codex["fork"], true);
+        assert_eq!(codex["images"], true);
+        assert_eq!(codex["planMode"], true);
+
+        let agy_locked = runner_provider_capabilities_json(
+            SupportedProvider::Agy.descriptor(),
+            false,
+            "live",
+            None,
+            None,
+        );
+        assert_eq!(agy_locked["userQuestions"], false);
+        assert_eq!(agy_locked["subagents"], false);
+        assert_eq!(agy_locked["fork"], true);
+        assert_eq!(agy_locked["images"], true);
+        assert_eq!(agy_locked["planMode"], false);
+
+        let agy_unlocked = runner_provider_capabilities_json(
+            SupportedProvider::Agy.descriptor(),
+            true,
+            "live",
+            None,
+            None,
+        );
+        assert_eq!(agy_unlocked["planMode"], true);
+
+        let mut custom_caps = SupportedProvider::Agy.descriptor().capabilities;
+        custom_caps.interactive_question = true;
+        custom_caps.subagents = true;
+        custom_caps.fork_handoff = false;
+        custom_caps.images = true;
+        custom_caps.plan_mode = true;
+        let custom = super::runner_provider_capabilities_from_caps(
+            &custom_caps,
+            false,
+            true,
+            "live",
+            None,
+            None,
+        );
+        assert_eq!(custom["userQuestions"], true);
+        assert_eq!(custom["subagents"], true);
+        assert_eq!(custom["fork"], false);
+        assert_eq!(custom["images"], true);
+        assert_eq!(custom["planMode"], true);
+
+        custom_caps.interactive_question = false;
+        custom_caps.subagents = false;
+        custom_caps.fork_handoff = true;
+        custom_caps.images = false;
+        custom_caps.plan_mode = false;
+        let custom_flipped = super::runner_provider_capabilities_from_caps(
+            &custom_caps,
+            true,
+            true,
+            "live",
+            None,
+            None,
+        );
+        assert_eq!(custom_flipped["userQuestions"], false);
+        assert_eq!(custom_flipped["subagents"], false);
+        assert_eq!(custom_flipped["fork"], true);
+        assert_eq!(custom_flipped["images"], false);
+        assert_eq!(custom_flipped["planMode"], false);
     }
 }

@@ -265,7 +265,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     liveSurfaceAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get(com.agentflow.mobile.core.model.LiveSurfaceConstants.CAPABILITY_SURFACE)
                         ?.state == "available",
-                    providers = mapProviderDirectory(snapBody.providers),
+                    providers = mapProviderDirectory(snapBody.providers, snapBody.runner?.providers.orEmpty()),
                 ),
             )
         } catch (ce: CancellationException) {

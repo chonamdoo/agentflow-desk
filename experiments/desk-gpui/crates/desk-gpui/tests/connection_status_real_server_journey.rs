@@ -224,6 +224,25 @@ async fn lost_connection(screen: &mut Screen<'_>, journey: &Journey) -> Result<(
     if shown.band.is_none() {
         return Err("the red band is missing".to_string());
     }
+    let disconnect_line = screen
+        .app
+        .read_with(screen.cx, |app, _| {
+            crate::banners::format_disconnect_header_line(&app.surface_state.connection)
+        })
+        .map_err(|err| err.to_string())?;
+    let line = disconnect_line.ok_or("single-line disconnect header is missing")?;
+    if line.contains('\n') {
+        return Err(format!("disconnect header must be single line: {line:?}"));
+    }
+    let sidebar_connected = screen
+        .app
+        .read_with(screen.cx, |app, cx| app.task_pane.read(cx).connected)
+        .map_err(|err| err.to_string())?;
+    same(
+        "sidebar connected flag stops row motion when disconnected",
+        sidebar_connected,
+        false,
+    )?;
     let started_new_work = screen
         .app
         .update(screen.cx, |app, cx| {

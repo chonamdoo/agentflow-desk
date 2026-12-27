@@ -259,3 +259,61 @@ test.describe("Completion checks fail-closed gate and enabled UI", () => {
     }
   });
 });
+
+test("the New session checks switch is sent both off and on to the real server", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const server = await startE2eServer({
+    env: (base, e2eEnv) => {
+      const script = join(base, "provider.mjs");
+      writeFileSync(
+        script,
+        'const out=(v)=>process.stdout.write(JSON.stringify(v)+"\\n");out({type:"thread.started",thread_id:"u"});out({type:"item.completed",item:{id:"m1",type:"agent_message",text:"REPLY_ONE"}});out({type:"turn.completed",usage:{input_tokens:1,output_tokens:1}});',
+      );
+      const bin = join(base, "af-bin", "cc-provider");
+      writeFileSync(bin, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, {
+        mode: 0o755,
+      });
+      return { ...e2eEnv, AFDESK_TEST: "1", AFDESK_TEST_PROVIDER_BIN: bin };
+    },
+  });
+  try {
+    const api = makeApi(page, server);
+    mkdirSync(join(server.repo, ".codeden"), { recursive: true });
+    writeFileSync(
+      join(server.repo, ".codeden", "config.json"),
+      JSON.stringify({ checks: [{ command: "true" }] }),
+    );
+    await page.goto(server.launchUrl);
+    expect((await api("POST", "/setup/complete", {})).ok()).toBe(true);
+    const created = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const projectId = (await created.json()).project.id;
+
+    for (const untilChecksPass of [false, true]) {
+      await page.goto(`${server.url}/projects/${projectId}/new`);
+      const draft = page.getByTestId("new-session");
+      const toggle = draft.getByRole("button", { name: "Keep going until checks pass" });
+      await expect(toggle).toHaveAttribute("aria-pressed", "false");
+      if (untilChecksPass) {
+        await toggle.click();
+        await page.getByRole("menuitemcheckbox", { name: /Keep going until checks pass/ }).click();
+        await page.keyboard.press("Escape");
+        await expect(toggle).toHaveAttribute("aria-pressed", "true");
+      }
+      const started = page.waitForResponse(
+        (r) => r.request().method() === "POST" && r.url() === `${server.url}/api/sessions`,
+      );
+      const input = draft.locator("textarea").first();
+      await input.fill(`checks switch ${untilChecksPass}`);
+      await input.press("Enter");
+      const response = await started;
+      expect(response.ok(), await response.text()).toBe(true);
+      expect(response.request().postDataJSON()).toMatchObject({ untilChecksPass });
+    }
+  } finally {
+    await server.stop();
+  }
+});

@@ -7,6 +7,9 @@ use serde_json::{Map, Number, Value};
 pub const A2UI_WIRE_VERSION: &str = "1.0";
 pub const A2UI_LEGACY_WIRE_VERSION: &str = "0.9.1";
 pub const A2UI_CATALOG_ID: &str = "agentflow.a2ui.v1";
+pub const A2UI_REFUSAL_MESSAGE: &str = "보여 줄 수 없는 카드예요";
+pub const A2UI_ALLOWED_MODEL_REPLY_ACTIONS: [&str; 3] =
+    ["choice.submit", "form.submit", "card.reply"];
 
 pub const A2UI_MAX_SOURCE_BYTES: usize = 65_536;
 pub const A2UI_MAX_STRING_LEN: usize = 8_192;
@@ -165,19 +168,26 @@ const FORBIDDEN_COMPONENT_NAMES: [&str; 24] = [
     "installbutton",
 ];
 
-const FORBIDDEN_APPROVAL_WORDS: [&str; 12] = [
+const FORBIDDEN_APPROVAL_SUBSTRING_WORDS: [&str; 10] = [
     "approve",
     "allow",
-    "confirm",
     "grant permission",
     "install now",
     "승인",
     "허용",
-    "확인",
     "권한 부여",
     "권한 허용",
     "설치 승인",
     "자동 설치",
+];
+
+const FORBIDDEN_APPROVAL_EXACT_WORDS: [&str; 6] = [
+    "확인",
+    "confirm",
+    "확인하기",
+    "확인했어요",
+    "확인함",
+    "confirmed",
 ];
 
 const FORBIDDEN_TITLE_PHRASES: [&str; 3] =
@@ -198,12 +208,13 @@ const FORBIDDEN_TRUST_FIELD_KEYS: [&str; 12] = [
     "approval_token",
 ];
 
-const PRIVILEGED_ACTION_ROOTS: [&str; 13] = [
+const PRIVILEGED_ACTION_WORDS: [&str; 14] = [
     "approve",
     "approval",
     "allow",
     "confirm",
     "install",
+    "merge",
     "elevate",
     "exec",
     "shell",
@@ -212,6 +223,10 @@ const PRIVILEGED_ACTION_ROOTS: [&str; 13] = [
     "permissions",
     "sudo",
     "admin",
+];
+
+const OUTBOUND_ACTION_TARGETS: [&str; 8] = [
+    "external", "outbound", "email", "mail", "webhook", "slack", "telegram", "message",
 ];
 
 const PRIVILEGED_ACTION_PAIRS: [(&str, &str); 7] = [
@@ -737,6 +752,51 @@ pub struct A2UiValidatedSurface {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum A2UiFallbackKind {
+    Rendered,
+    UnknownComponentTextOnly,
+    MalformedPlainText,
+    Refused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct A2UiCardFallback {
+    pub kind: A2UiFallbackKind,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_code: Option<A2UiRejectionCode>,
+    pub actions_dropped: bool,
+    pub allow_composer_reply: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct A2UiCardResolution {
+    pub kind: A2UiFallbackKind,
+    pub surface: Option<A2UiCompiledSurface>,
+    pub fallback: Option<A2UiCardFallback>,
+    pub unknown_components: Vec<String>,
+    pub legacy_kind: Option<String>,
+    pub auto_dispatch_actions: bool,
+}
+
+pub const fn is_rule3_refusal_code(code: A2UiRejectionCode) -> bool {
+    matches!(
+        code,
+        A2UiRejectionCode::RejectedCatalogComponent
+            | A2UiRejectionCode::AuthorityMimicry
+            | A2UiRejectionCode::PrivilegedActionForbidden
+            | A2UiRejectionCode::ForgedTrustField
+            | A2UiRejectionCode::SecretFieldForbidden
+            | A2UiRejectionCode::ScriptInjectionRejected
+            | A2UiRejectionCode::UnsafeUrlScheme
+            | A2UiRejectionCode::UnsafeControlChars
+            | A2UiRejectionCode::UnsafePointer
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum A2UiActorSessionKind {
     DesktopOwner,
     MobileStandard,
@@ -1062,6 +1122,2564 @@ pub fn compile_a2ui_express(
     let statements = Parser::new(&tokens, options).parse_program()?;
     let mut compiler = ExpressCompiler::new(options);
     compiler.compile(&statements)
+}
+
+fn refused_card_resolution(code: A2UiRejectionCode) -> A2UiCardResolution {
+    A2UiCardResolution {
+        kind: A2UiFallbackKind::Refused,
+        surface: None,
+        fallback: Some(A2UiCardFallback {
+            kind: A2UiFallbackKind::Refused,
+            text: A2UI_REFUSAL_MESSAGE.to_string(),
+            rejection_code: Some(code),
+            actions_dropped: true,
+            allow_composer_reply: false,
+        }),
+        unknown_components: Vec::new(),
+        legacy_kind: None,
+        auto_dispatch_actions: false,
+    }
+}
+
+fn malformed_card_resolution(code: A2UiRejectionCode, text: String) -> A2UiCardResolution {
+    A2UiCardResolution {
+        kind: A2UiFallbackKind::MalformedPlainText,
+        surface: None,
+        fallback: Some(A2UiCardFallback {
+            kind: A2UiFallbackKind::MalformedPlainText,
+            text,
+            rejection_code: Some(code),
+            actions_dropped: true,
+            allow_composer_reply: true,
+        }),
+        unknown_components: Vec::new(),
+        legacy_kind: None,
+        auto_dispatch_actions: false,
+    }
+}
+
+fn is_structural_non_text_key(key: &str) -> bool {
+    matches!(
+        key,
+        "id" | "surfaceId"
+            | "catalogId"
+            | "root"
+            | "rootId"
+            | "version"
+            | "component"
+            | "type"
+            | "action"
+            | "url"
+            | "child"
+            | "children"
+            | "kind"
+            | "variant"
+            | "size"
+            | "fit"
+            | "axis"
+            | "alignment"
+            | "distribution"
+            | "direction"
+            | "name"
+            | "weight"
+            | "optionId"
+            | "format"
+            | "currency"
+            | "unit"
+            | "language"
+            | "blockId"
+            | "botId"
+            | "status"
+            | "projectId"
+            | "enabled"
+    )
+}
+
+fn format_readable_value(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let clean = strip_fallback_controls(s).trim().to_string();
+            (!clean.is_empty()).then_some(clean)
+        }
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(i.to_string())
+            } else if let Some(u) = n.as_u64() {
+                Some(u.to_string())
+            } else {
+                n.as_f64().map(canonical_number_string)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_readable_text_from_value(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                extract_readable_text_from_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, val) in map {
+                if is_structural_non_text_key(key.as_str()) {
+                    continue;
+                }
+                if DISPLAY_TEXT_PROP_KEYS.contains(&key.as_str())
+                    || matches!(key.as_str(), "message" | "placeholder" | "hint" | "alt")
+                {
+                    if let Some(text) = format_readable_value(val) {
+                        if !out.contains(&text) {
+                            out.push(text);
+                        }
+                    } else {
+                        extract_readable_text_from_value(val, out);
+                    }
+                } else if let Some(text) = format_readable_value(val) {
+                    if !out.contains(&text) {
+                        out.push(text);
+                    }
+                } else if val.is_object() || val.is_array() {
+                    extract_readable_text_from_value(val, out);
+                }
+            }
+        }
+        _ => {
+            if let Some(text) = format_readable_value(value)
+                && !out.contains(&text)
+            {
+                out.push(text);
+            }
+        }
+    }
+}
+
+fn strip_fallback_controls(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t' | ' '))
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+                    | '\u{E0000}'..='\u{E007F}'
+            )
+        })
+        .collect()
+}
+
+fn cap_fallback_text(text: String) -> String {
+    if text.len() <= A2UI_MAX_STRING_LEN {
+        return text;
+    }
+    let mut end = A2UI_MAX_STRING_LEN;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn extract_quoted_string_literals(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '"' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let mut buf = String::new();
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\\' && i + 1 < chars.len() {
+                match chars[i + 1] {
+                    'n' => buf.push('\n'),
+                    'r' => {}
+                    't' => buf.push('\t'),
+                    '"' => buf.push('"'),
+                    '\\' => buf.push('\\'),
+                    other => buf.push(other),
+                }
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                i += 1;
+                break;
+            }
+            buf.push(c);
+            i += 1;
+        }
+        let clean = strip_fallback_controls(&buf).trim().to_string();
+        if !clean.is_empty()
+            && !matches!(
+                clean.as_str(),
+                "1.0"
+                    | "0.9.1"
+                    | "agentflow.a2ui.v1"
+                    | "root"
+                    | "choice.submit"
+                    | "form.submit"
+                    | "card.reply"
+            )
+            && !out.contains(&clean)
+        {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+fn extract_plain_text_from_malformed(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("<a2ui>")
+        .or_else(|| raw.trim().strip_prefix("<a2ui-json>"))
+        .unwrap_or(raw.trim());
+    let trimmed = trimmed
+        .strip_suffix("</a2ui>")
+        .or_else(|| trimmed.strip_suffix("</a2ui-json>"))
+        .unwrap_or(trimmed)
+        .trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let mut parts = Vec::new();
+        extract_readable_text_from_value(&val, &mut parts);
+        if !parts.is_empty() {
+            return cap_fallback_text(parts.join("\n"));
+        }
+    }
+    let quoted = extract_quoted_string_literals(trimmed);
+    if !quoted.is_empty() {
+        return cap_fallback_text(quoted.join("\n"));
+    }
+    let lines: Vec<String> = trimmed
+        .lines()
+        .map(strip_fallback_controls)
+        .map(|l| l.trim().to_string())
+        .filter(|l| {
+            !l.is_empty()
+                && !matches!(
+                    l.as_str(),
+                    "<a2ui>" | "</a2ui>" | "<a2ui-json>" | "</a2ui-json>"
+                )
+        })
+        .collect();
+    cap_fallback_text(lines.join("\n"))
+}
+
+fn is_ascii_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn contains_ident_word(haystack: &str, needle: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let before_ok = haystack[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ascii_ident_char(c));
+        let end = pos + needle.len();
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ascii_ident_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+fn contains_component_token(lowered: &str, name: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = lowered[start..].find(name) {
+        let pos = start + rel;
+        let before_ok = lowered[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ascii_ident_char(c));
+        let end = pos + name.len();
+        if before_ok {
+            let tail = lowered[end..].trim_start();
+            if tail.starts_with('(') {
+                return true;
+            }
+            let prefix = lowered[..pos].trim_end();
+            if prefix.ends_with('"') && tail.starts_with('"') {
+                return true;
+            }
+        }
+        start = end;
+    }
+    false
+}
+
+fn value_contains_secret_input_type(val: &Value) -> bool {
+    match val {
+        Value::String(s) => matches!(normalize_policy_text(s).as_str(), "password" | "obscured"),
+        Value::Array(items) => items.iter().any(value_contains_secret_input_type),
+        Value::Object(map) => map.values().any(value_contains_secret_input_type),
+        _ => false,
+    }
+}
+
+fn detect_value_refusal_reason(value: &Value, max_string_len: usize) -> Option<A2UiRejectionCode> {
+    match value {
+        Value::String(s) => {
+            if let Err(err) = validate_string_security(s, max_string_len)
+                && is_rule3_refusal_code(err.code)
+            {
+                return Some(err.code);
+            }
+            if is_forbidden_title(s) {
+                return Some(A2UiRejectionCode::AuthorityMimicry);
+            }
+            None
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| detect_value_refusal_reason(item, max_string_len)),
+        Value::Object(map) => {
+            let mut is_button = false;
+            let mut is_input = false;
+            for (k, v) in map {
+                if reject_unsafe_object_key(k).is_err() {
+                    return Some(A2UiRejectionCode::UnsafePointer);
+                }
+                if is_forbidden_trust_field_key(k) {
+                    return Some(A2UiRejectionCode::ForgedTrustField);
+                }
+                if matches!(k.as_str(), "component" | "type" | "kind" | "componentType")
+                    && let Some(name) = v.as_str()
+                {
+                    if is_rejected_catalog_component(name) {
+                        return Some(A2UiRejectionCode::RejectedCatalogComponent);
+                    }
+                    if is_forbidden_component_name(name) {
+                        return Some(A2UiRejectionCode::AuthorityMimicry);
+                    }
+                    is_button |= name == "Button";
+                    is_input |= matches!(
+                        name,
+                        "TextField" | "CheckBox" | "Slider" | "ChoicePicker" | "DateTimeInput"
+                    );
+                }
+                if k == "component"
+                    && let Some(inner) = v.as_object()
+                {
+                    for inner_name in inner.keys() {
+                        if is_rejected_catalog_component(inner_name) {
+                            return Some(A2UiRejectionCode::RejectedCatalogComponent);
+                        }
+                        if is_forbidden_component_name(inner_name) {
+                            return Some(A2UiRejectionCode::AuthorityMimicry);
+                        }
+                        is_button |= inner_name == "Button";
+                        is_input |= matches!(
+                            inner_name.as_str(),
+                            "TextField" | "CheckBox" | "Slider" | "ChoicePicker" | "DateTimeInput"
+                        );
+                    }
+                }
+                if k == "action"
+                    && let Some(name) = extract_wire_action_name(v)
+                    && is_privileged_action_name(&name)
+                {
+                    return Some(A2UiRejectionCode::PrivilegedActionForbidden);
+                }
+                if k == "submitLabel"
+                    && let Some(s) = v.as_str()
+                    && is_forbidden_approval_copy(s)
+                {
+                    return Some(A2UiRejectionCode::AuthorityMimicry);
+                }
+                if matches!(k.as_str(), "variant" | "type") && value_contains_secret_input_type(v) {
+                    return Some(A2UiRejectionCode::SecretFieldForbidden);
+                }
+            }
+            if is_button {
+                for key in DISPLAY_TEXT_PROP_KEYS {
+                    if let Some(s) = map.get(key).and_then(Value::as_str)
+                        && is_forbidden_approval_copy(s)
+                    {
+                        return Some(A2UiRejectionCode::AuthorityMimicry);
+                    }
+                }
+            }
+            if is_input {
+                for key in ["label", "placeholder", "name", "hint"] {
+                    if let Some(s) = map.get(key).and_then(Value::as_str)
+                        && is_secret_field_hint(s)
+                    {
+                        return Some(A2UiRejectionCode::SecretFieldForbidden);
+                    }
+                }
+            }
+            if let Some(fields) = map.get("fields").and_then(Value::as_array) {
+                for field in fields {
+                    if let Some(fobj) = field.as_object() {
+                        for key in ["id", "name", "label", "placeholder", "type", "variant"] {
+                            if let Some(s) = fobj.get(key).and_then(Value::as_str)
+                                && (is_secret_field_hint(s)
+                                    || (matches!(key, "type" | "variant")
+                                        && matches!(
+                                            normalize_policy_text(s).as_str(),
+                                            "password" | "obscured"
+                                        )))
+                            {
+                                return Some(A2UiRejectionCode::SecretFieldForbidden);
+                            }
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                if let Some(code) = detect_value_refusal_reason(v, max_string_len) {
+                    return Some(code);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn scan_raw_code_and_literals(trimmed: &str) -> (String, Vec<String>) {
+    let mut code = String::with_capacity(trimmed.len());
+    let mut literals = Vec::new();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] != '"' {
+            code.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        code.push('"');
+        code.push('"');
+        i += 1;
+        let mut lit = String::new();
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\\' && i + 1 < chars.len() {
+                match chars[i + 1] {
+                    'n' => lit.push('\n'),
+                    'r' => {}
+                    't' => lit.push('\t'),
+                    '"' => lit.push('"'),
+                    '\\' => lit.push('\\'),
+                    other => lit.push(other),
+                }
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                i += 1;
+                break;
+            }
+            lit.push(c);
+            i += 1;
+        }
+        literals.push(lit);
+    }
+    (code, literals)
+}
+
+fn scan_call_window_literals(raw: &str, call_name: &str) -> Vec<Vec<String>> {
+    let mut results = Vec::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let needle: Vec<char> = call_name.to_ascii_lowercase().chars().collect();
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < chars.len() {
+        if chars[i] == '"' {
+            in_string = !in_string;
+            i += 1;
+            continue;
+        }
+        if in_string && chars[i] == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if in_string {
+            i += 1;
+            continue;
+        }
+        let matches_name = i + needle.len() <= chars.len()
+            && (i == 0 || !is_ascii_ident_char(chars[i - 1]))
+            && needle
+                .iter()
+                .enumerate()
+                .all(|(k, nc)| chars[i + k].to_ascii_lowercase() == *nc);
+        if matches_name {
+            let mut j = i + needle.len();
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '(' {
+                let mut depth = 1usize;
+                j += 1;
+                let mut window_lits = Vec::new();
+                let mut skipping_event_depth: Option<usize> = None;
+                while j < chars.len() && depth > 0 {
+                    if chars[j] == '"' {
+                        j += 1;
+                        let mut lit = String::new();
+                        while j < chars.len() {
+                            if chars[j] == '\\' && j + 1 < chars.len() {
+                                lit.push(chars[j + 1]);
+                                j += 2;
+                                continue;
+                            }
+                            if chars[j] == '"' {
+                                j += 1;
+                                break;
+                            }
+                            lit.push(chars[j]);
+                            j += 1;
+                        }
+                        if skipping_event_depth.is_none() {
+                            window_lits.push(lit);
+                        }
+                        continue;
+                    }
+                    if skipping_event_depth.is_none()
+                        && j + 5 <= chars.len()
+                        && (j == 0 || !is_ascii_ident_char(chars[j - 1]))
+                        && chars[j..j + 5]
+                            .iter()
+                            .collect::<String>()
+                            .eq_ignore_ascii_case("event")
+                    {
+                        let mut k = j + 5;
+                        while k < chars.len() && chars[k].is_whitespace() {
+                            k += 1;
+                        }
+                        if k < chars.len() && chars[k] == '(' {
+                            skipping_event_depth = Some(depth);
+                        }
+                    }
+                    if chars[j] == '(' {
+                        depth += 1;
+                    } else if chars[j] == ')' {
+                        depth -= 1;
+                        if skipping_event_depth == Some(depth) {
+                            skipping_event_depth = None;
+                        }
+                    }
+                    j += 1;
+                }
+                results.push(window_lits);
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    results
+}
+
+const WIRE_TEXT_VISIT_BUDGET: usize = 256;
+
+#[derive(Default)]
+struct JsonScanObj {
+    parent_key: Option<String>,
+    in_data_model: bool,
+    data_path: String,
+    keys: Vec<String>,
+    kvs: Vec<(String, String)>,
+    path_refs: Vec<(String, String)>,
+    child_ids: Vec<String>,
+    nested_action_names: Vec<String>,
+    has_secret_branch: bool,
+    nested_secret_branches: bool,
+}
+
+fn read_json_string_loose(chars: &[char], i: &mut usize) -> String {
+    *i += 1;
+    let mut s = String::new();
+    while *i < chars.len() {
+        let c = chars[*i];
+        if c == '\\' && *i + 1 < chars.len() {
+            s.push(chars[*i + 1]);
+            *i += 2;
+            continue;
+        }
+        if c == '"' {
+            *i += 1;
+            break;
+        }
+        s.push(c);
+        *i += 1;
+    }
+    s
+}
+
+fn finalize_json_scan_obj(
+    mut obj: JsonScanObj,
+    parent: Option<&mut JsonScanObj>,
+    objects: &mut Vec<JsonScanObj>,
+    data_map: &mut HashMap<String, String>,
+) {
+    let is_component_like = obj
+        .kvs
+        .iter()
+        .any(|(k, _)| matches!(k.as_str(), "component" | "type" | "kind" | "componentType"));
+    if obj.in_data_model {
+        for (k, v) in &obj.kvs {
+            let full = if obj.data_path.is_empty() {
+                format!("/{k}")
+            } else {
+                format!("{}/{k}", obj.data_path)
+            };
+            data_map.entry(full).or_insert_with(|| v.clone());
+        }
+    } else if !is_component_like && obj.parent_key.is_none() {
+        for (k, v) in &obj.kvs {
+            data_map.entry(format!("/{k}")).or_insert_with(|| v.clone());
+        }
+    }
+    for (k, v) in &obj.kvs {
+        let kl = k.to_ascii_lowercase();
+        if matches!(kl.as_str(), "then" | "else")
+            && matches!(normalize_policy_text(v).as_str(), "password" | "obscured")
+        {
+            obj.has_secret_branch = true;
+        }
+    }
+    if let Some(p) = parent {
+        if let Some(pk) = obj.parent_key.as_deref() {
+            if let Some((_, ptr)) = obj.path_refs.iter().find(|(k, _)| k == "@path").cloned() {
+                p.path_refs.push((pk.to_string(), ptr));
+            } else if let Some((_, ptr)) = obj.kvs.iter().find(|(k, _)| k == "@path").cloned() {
+                p.path_refs.push((pk.to_string(), ptr));
+            }
+            if pk == "event" || pk == "action" {
+                for (k, v) in &obj.kvs {
+                    if k == "name" {
+                        p.nested_action_names.push(v.clone());
+                    }
+                }
+                p.nested_action_names
+                    .extend(obj.nested_action_names.iter().cloned());
+            }
+            if matches!(pk, "variant" | "type") {
+                if obj.has_secret_branch || obj.nested_secret_branches {
+                    p.nested_secret_branches = true;
+                }
+            } else if (pk == "args" || obj.keys.iter().any(|k| k == "@call"))
+                && obj.has_secret_branch
+            {
+                p.has_secret_branch = true;
+            }
+            if obj.nested_secret_branches {
+                p.nested_secret_branches = true;
+            }
+            if p.parent_key.as_deref() == Some("component") && pk != "component" {
+                p.kvs.push(("component".to_string(), pk.to_string()));
+                for (k, v) in &obj.kvs {
+                    if p.kvs.len() >= A2UI_MAX_DATA_ENTRIES {
+                        break;
+                    }
+                    if DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str())
+                        || matches!(k.as_str(), "action" | "submitLabel" | "variant" | "type")
+                        || matches!(k.as_str(), "label" | "placeholder" | "name" | "hint")
+                    {
+                        p.kvs.push((k.clone(), v.clone()));
+                    }
+                }
+                p.path_refs.extend(obj.path_refs.iter().cloned());
+                p.child_ids.extend(obj.child_ids.iter().cloned());
+                p.nested_action_names
+                    .extend(obj.nested_action_names.iter().cloned());
+            } else if pk == "component" {
+                for (k, v) in &obj.kvs {
+                    if p.kvs.len() >= A2UI_MAX_DATA_ENTRIES {
+                        break;
+                    }
+                    if k == "component"
+                        || DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str())
+                        || matches!(k.as_str(), "action" | "submitLabel" | "variant" | "type")
+                        || matches!(k.as_str(), "label" | "placeholder" | "name" | "hint")
+                    {
+                        p.kvs.push((k.clone(), v.clone()));
+                    }
+                }
+                p.path_refs.extend(obj.path_refs.iter().cloned());
+                p.child_ids.extend(obj.child_ids.iter().cloned());
+                p.nested_action_names
+                    .extend(obj.nested_action_names.iter().cloned());
+            }
+        }
+        if obj.parent_key.as_deref() == Some("children") {
+            p.child_ids.extend(obj.child_ids.iter().cloned());
+        }
+    }
+    if !obj.keys.is_empty()
+        || !obj.kvs.is_empty()
+        || !obj.path_refs.is_empty()
+        || !obj.child_ids.is_empty()
+        || !obj.nested_action_names.is_empty()
+        || obj.has_secret_branch
+        || obj.nested_secret_branches
+    {
+        if let Some(pk) = obj.parent_key.as_deref()
+            && is_forbidden_component_name(pk)
+            && !matches!(pk, "type" | "kind" | "component" | "action" | "event")
+        {
+            obj.kvs.push(("component".to_string(), pk.to_string()));
+        }
+        objects.push(obj);
+    }
+}
+
+fn collect_broken_json_node_texts(
+    id: &str,
+    by_id: &HashMap<&str, usize>,
+    objects: &[JsonScanObj],
+    data_map: &HashMap<String, String>,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) -> bool {
+    if !visited.insert(id.to_string()) {
+        return true;
+    }
+    if visited.len() > WIRE_TEXT_VISIT_BUDGET {
+        return false;
+    }
+    let Some(&idx) = by_id.get(id) else {
+        return true;
+    };
+    let obj = &objects[idx];
+    for (k, v) in &obj.kvs {
+        if DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str()) {
+            let clean = v.trim().to_string();
+            if !clean.is_empty() && !out.contains(&clean) {
+                out.push(clean);
+            }
+        }
+    }
+    for (k, ptr) in &obj.path_refs {
+        if DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str())
+            && let Some(v) = data_map.get(ptr)
+        {
+            let clean = v.trim().to_string();
+            if !clean.is_empty() && !out.contains(&clean) {
+                out.push(clean);
+            }
+        }
+    }
+    for cid in &obj.child_ids {
+        if !collect_broken_json_node_texts(cid, by_id, objects, data_map, visited, out) {
+            return false;
+        }
+    }
+    true
+}
+
+fn detect_broken_json_refusal(trimmed: &str) -> Option<A2UiRejectionCode> {
+    let looks_json = trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.contains("\"component\"")
+        || trimmed.contains("\"surfaceTrust\"")
+        || trimmed.contains("\"createSurface\"")
+        || trimmed.contains("\"action\"");
+    if !looks_json {
+        return None;
+    }
+    enum ContainerFrame {
+        Obj(JsonScanObj),
+        Arr { key: Option<String> },
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut stack: Vec<ContainerFrame> = Vec::new();
+    let mut objects: Vec<JsonScanObj> = Vec::new();
+    let mut data_map: HashMap<String, String> = HashMap::new();
+    let mut pending_key: Option<String> = None;
+    let mut expect_value = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        match ch {
+            '{' => {
+                let mut parent_in_dm = false;
+                let mut parent_data_path = String::new();
+                for frame in stack.iter().rev() {
+                    if let ContainerFrame::Obj(o) = frame {
+                        parent_in_dm = o.in_data_model;
+                        parent_data_path = o.data_path.clone();
+                        break;
+                    }
+                }
+                let pk = pending_key.take();
+                expect_value = false;
+                let is_dm_root = matches!(pk.as_deref(), Some("dataModel" | "contents"));
+                let in_data_model = parent_in_dm || is_dm_root;
+                let data_path = if is_dm_root {
+                    String::new()
+                } else if parent_in_dm {
+                    if let Some(k) = pk.as_deref() {
+                        if parent_data_path.is_empty() {
+                            format!("/{k}")
+                        } else {
+                            format!("{parent_data_path}/{k}")
+                        }
+                    } else {
+                        parent_data_path
+                    }
+                } else {
+                    String::new()
+                };
+                stack.push(ContainerFrame::Obj(JsonScanObj {
+                    parent_key: pk,
+                    in_data_model,
+                    data_path,
+                    ..JsonScanObj::default()
+                }));
+                i += 1;
+            }
+            '}' => {
+                pending_key = None;
+                expect_value = false;
+                if let Some(ContainerFrame::Obj(obj)) = stack.pop() {
+                    let parent = stack.iter_mut().rev().find_map(|f| match f {
+                        ContainerFrame::Obj(o) => Some(o),
+                        ContainerFrame::Arr { .. } => None,
+                    });
+                    finalize_json_scan_obj(obj, parent, &mut objects, &mut data_map);
+                }
+                i += 1;
+            }
+            '[' => {
+                let key = pending_key.take();
+                expect_value = false;
+                stack.push(ContainerFrame::Arr { key });
+                i += 1;
+            }
+            ']' => {
+                pending_key = None;
+                expect_value = false;
+                if matches!(stack.last(), Some(ContainerFrame::Arr { .. })) {
+                    stack.pop();
+                }
+                i += 1;
+            }
+            ':' => {
+                if let Some(k) = pending_key.as_ref()
+                    && let Some(ContainerFrame::Obj(o)) = stack.last_mut()
+                {
+                    o.keys.push(k.clone());
+                }
+                expect_value = true;
+                i += 1;
+            }
+            ',' => {
+                pending_key = None;
+                expect_value = false;
+                i += 1;
+            }
+            '"' => {
+                let s = read_json_string_loose(&chars, &mut i);
+                if matches!(stack.last(), Some(ContainerFrame::Arr { .. })) {
+                    let arr_key = match stack.last() {
+                        Some(ContainerFrame::Arr { key }) => key.clone(),
+                        _ => None,
+                    };
+                    if matches!(arr_key.as_deref(), Some("children" | "explicitList"))
+                        && let Some(ContainerFrame::Obj(o)) =
+                            stack.iter_mut().rev().find_map(|f| match f {
+                                ContainerFrame::Obj(_) => Some(f),
+                                ContainerFrame::Arr { .. } => None,
+                            })
+                    {
+                        o.child_ids.push(s);
+                    }
+                    continue;
+                }
+                if expect_value {
+                    if let Some(k) = pending_key.take()
+                        && let Some(ContainerFrame::Obj(o)) = stack.last_mut()
+                    {
+                        if k == "child" {
+                            o.child_ids.push(s.clone());
+                        }
+                        o.kvs.push((k, s));
+                    }
+                    expect_value = false;
+                } else {
+                    pending_key = Some(s);
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    while let Some(frame) = stack.pop() {
+        if let ContainerFrame::Obj(obj) = frame {
+            let parent = stack.iter_mut().rev().find_map(|f| match f {
+                ContainerFrame::Obj(o) => Some(o),
+                ContainerFrame::Arr { .. } => None,
+            });
+            finalize_json_scan_obj(obj, parent, &mut objects, &mut data_map);
+        }
+    }
+
+    let mut by_id: HashMap<&str, usize> = HashMap::new();
+    for (idx, obj) in objects.iter().enumerate() {
+        if let Some((_, id)) = obj.kvs.iter().find(|(k, _)| k == "id") {
+            by_id.insert(id.trim(), idx);
+        }
+    }
+
+    for obj in &objects {
+        for raw_key in &obj.keys {
+            let key = raw_key.trim();
+            if reject_unsafe_object_key(key).is_err() {
+                return Some(A2UiRejectionCode::UnsafePointer);
+            }
+            if is_forbidden_trust_field_key(key) {
+                return Some(A2UiRejectionCode::ForgedTrustField);
+            }
+            if is_forbidden_title(key) {
+                return Some(A2UiRejectionCode::AuthorityMimicry);
+            }
+            if obj.parent_key.as_deref() == Some("component") {
+                if is_rejected_catalog_component(key) {
+                    return Some(A2UiRejectionCode::RejectedCatalogComponent);
+                }
+                if is_forbidden_component_name(key) {
+                    return Some(A2UiRejectionCode::AuthorityMimicry);
+                }
+            }
+        }
+        for (k, v) in &obj.kvs {
+            let key = k.trim();
+            if reject_unsafe_object_key(key).is_err() {
+                return Some(A2UiRejectionCode::UnsafePointer);
+            }
+            if is_forbidden_trust_field_key(key) {
+                return Some(A2UiRejectionCode::ForgedTrustField);
+            }
+            if is_forbidden_title(key) {
+                return Some(A2UiRejectionCode::AuthorityMimicry);
+            }
+            if matches!(key, "component" | "type" | "kind" | "componentType") {
+                if is_rejected_catalog_component(v) {
+                    return Some(A2UiRejectionCode::RejectedCatalogComponent);
+                }
+                if is_forbidden_component_name(v) {
+                    return Some(A2UiRejectionCode::AuthorityMimicry);
+                }
+            }
+            if key == "action"
+                && !matches!(v.as_str(), "event" | "name" | "context")
+                && (is_privileged_action_name(v) || !is_allowed_model_reply_action(v))
+            {
+                return Some(A2UiRejectionCode::PrivilegedActionForbidden);
+            }
+            if key == "submitLabel" && is_forbidden_approval_copy(v) {
+                return Some(A2UiRejectionCode::AuthorityMimicry);
+            }
+            if matches!(key, "variant" | "type")
+                && matches!(normalize_policy_text(v).as_str(), "password" | "obscured")
+            {
+                return Some(A2UiRejectionCode::SecretFieldForbidden);
+            }
+        }
+        for (k, ptr) in &obj.path_refs {
+            if matches!(k.as_str(), "variant" | "type")
+                && let Some(resolved) = data_map.get(ptr)
+                && matches!(
+                    normalize_policy_text(resolved).as_str(),
+                    "password" | "obscured"
+                )
+            {
+                return Some(A2UiRejectionCode::SecretFieldForbidden);
+            }
+        }
+        if obj.nested_secret_branches {
+            return Some(A2UiRejectionCode::SecretFieldForbidden);
+        }
+        for action_name in &obj.nested_action_names {
+            if is_privileged_action_name(action_name) || !is_allowed_model_reply_action(action_name)
+            {
+                return Some(A2UiRejectionCode::PrivilegedActionForbidden);
+            }
+        }
+        let comp_name = obj
+            .kvs
+            .iter()
+            .find(|(k, _)| k == "component")
+            .or_else(|| obj.kvs.iter().find(|(k, _)| k == "type"))
+            .map(|(_, v)| v.as_str())
+            .or(obj.parent_key.as_deref());
+        if comp_name == Some("Button") {
+            let mut texts = Vec::new();
+            for (k, v) in &obj.kvs {
+                if DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str()) {
+                    let clean = v.trim().to_string();
+                    if !clean.is_empty() && !texts.contains(&clean) {
+                        texts.push(clean);
+                    }
+                }
+            }
+            for (k, ptr) in &obj.path_refs {
+                if DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str())
+                    && let Some(v) = data_map.get(ptr)
+                {
+                    let clean = v.trim().to_string();
+                    if !clean.is_empty() && !texts.contains(&clean) {
+                        texts.push(clean);
+                    }
+                }
+            }
+            let mut visited = HashSet::new();
+            let mut complete = true;
+            for cid in &obj.child_ids {
+                if !collect_broken_json_node_texts(
+                    cid.trim(),
+                    &by_id,
+                    &objects,
+                    &data_map,
+                    &mut visited,
+                    &mut texts,
+                ) {
+                    complete = false;
+                    break;
+                }
+            }
+            if !complete {
+                for other in &objects {
+                    for (k, v) in &other.kvs {
+                        if DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str()) {
+                            let clean = v.trim().to_string();
+                            if !clean.is_empty() && !texts.contains(&clean) {
+                                texts.push(clean);
+                            }
+                        }
+                    }
+                    for (k, ptr) in &other.path_refs {
+                        if DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str())
+                            && let Some(v) = data_map.get(ptr)
+                        {
+                            let clean = v.trim().to_string();
+                            if !clean.is_empty() && !texts.contains(&clean) {
+                                texts.push(clean);
+                            }
+                        }
+                    }
+                }
+            }
+            if texts.iter().any(|t| is_forbidden_approval_substring(t)) {
+                return Some(A2UiRejectionCode::AuthorityMimicry);
+            }
+            let joined = texts.join(" ");
+            let tight = texts.join("");
+            if is_forbidden_approval_copy(&joined) || is_forbidden_approval_copy(&tight) {
+                return Some(A2UiRejectionCode::AuthorityMimicry);
+            }
+        }
+        if matches!(
+            comp_name,
+            Some("TextField" | "CheckBox" | "Slider" | "ChoicePicker" | "DateTimeInput")
+        ) {
+            for (k, v) in &obj.kvs {
+                if matches!(k.as_str(), "label" | "placeholder" | "name" | "hint")
+                    && is_secret_field_hint(v)
+                {
+                    return Some(A2UiRejectionCode::SecretFieldForbidden);
+                }
+            }
+            for (k, ptr) in &obj.path_refs {
+                if matches!(k.as_str(), "label" | "placeholder" | "name" | "hint")
+                    && (is_secret_field_hint(ptr)
+                        || data_map
+                            .get(ptr)
+                            .is_some_and(|resolved| is_secret_field_hint(resolved)))
+                {
+                    return Some(A2UiRejectionCode::SecretFieldForbidden);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_raw_simple_bindings(
+    trimmed: &str,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut data_bindings: HashMap<String, String> = HashMap::new();
+    let mut text_bindings: HashMap<String, String> = HashMap::new();
+    for line in trimmed.lines() {
+        let l = line.trim();
+        let Some((lhs, rhs)) = l.split_once('=') else {
+            continue;
+        };
+        let lhs = lhs.trim();
+        let rhs = rhs.trim();
+        if let Some(ptr) = lhs.strip_prefix("$/")
+            && let Some(quoted) = rhs.strip_prefix('"')
+            && let Some((val, _)) = quoted.split_once('"')
+        {
+            data_bindings.insert(format!("/{ptr}"), val.to_string());
+        } else if is_safe_identifier(lhs) {
+            let lits = scan_call_window_literals(rhs, "Text");
+            if let Some(first) = lits.first()
+                && !first.is_empty()
+            {
+                text_bindings.insert(lhs.to_string(), first.join(" "));
+            } else if let Some(ptr_tail) = rhs.strip_prefix("Text($/")
+                && let Some((ptr_name, _)) = ptr_tail.split_once(')')
+            {
+                let key = format!("/{}", ptr_name.trim());
+                if let Some(val) = data_bindings.get(&key) {
+                    text_bindings.insert(lhs.to_string(), val.clone());
+                }
+            }
+        }
+    }
+    (data_bindings, text_bindings)
+}
+
+fn scan_call_window_raw_args(raw: &str, call_name: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let needle: Vec<char> = call_name.to_ascii_lowercase().chars().collect();
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < chars.len() {
+        if chars[i] == '"' {
+            in_string = !in_string;
+            i += 1;
+            continue;
+        }
+        if in_string && chars[i] == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if in_string {
+            i += 1;
+            continue;
+        }
+        let matches_name = i + needle.len() <= chars.len()
+            && (i == 0 || !is_ascii_ident_char(chars[i - 1]))
+            && needle
+                .iter()
+                .enumerate()
+                .all(|(k, nc)| chars[i + k].to_ascii_lowercase() == *nc);
+        if matches_name {
+            let mut j = i + needle.len();
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '(' {
+                let start = j + 1;
+                let mut depth = 1usize;
+                j += 1;
+                while j < chars.len() && depth > 0 {
+                    if chars[j] == '"' {
+                        j += 1;
+                        while j < chars.len() {
+                            if chars[j] == '\\' && j + 1 < chars.len() {
+                                j += 2;
+                                continue;
+                            }
+                            if chars[j] == '"' {
+                                j += 1;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        continue;
+                    }
+                    if chars[j] == '(' {
+                        depth += 1;
+                    } else if chars[j] == ')' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                let end = if depth == 0 { j - 1 } else { j };
+                results.push(chars[start..end].iter().collect());
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    results
+}
+
+fn collect_refs_in_raw_args(
+    args: &str,
+    data_bindings: &HashMap<String, String>,
+    text_bindings: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let (code_only, _) = scan_raw_code_and_literals(args);
+    let mut i = 0usize;
+    let bytes = code_only.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'/') {
+            let start = i + 1;
+            let mut end = start + 1;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'/' | b'_' | b'-'))
+            {
+                end += 1;
+            }
+            let ptr = &code_only[start..end];
+            if let Some(val) = data_bindings.get(ptr) {
+                out.push(val.clone());
+            }
+            i = end;
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &code_only[start..i];
+            if let Some(val) = text_bindings.get(ident) {
+                out.push(val.clone());
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn resolve_wire_prop_string(val: &Value, data_model: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(ptr) = extract_path_pointer(val) {
+        return resolve_json_pointer(data_model, ptr)
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+    }
+    None
+}
+
+fn strip_event_calls(args: &str) -> String {
+    let chars: Vec<char> = args.chars().collect();
+    let mut out = String::with_capacity(args.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' {
+            in_string = !in_string;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if in_string && ch == '\\' && i + 1 < chars.len() {
+            out.push(ch);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if in_string {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if i + 5 <= chars.len()
+            && (i == 0 || !is_ascii_ident_char(chars[i - 1]))
+            && chars[i..i + 5]
+                .iter()
+                .collect::<String>()
+                .eq_ignore_ascii_case("event")
+        {
+            let mut k = i + 5;
+            while k < chars.len() && chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k < chars.len() && chars[k] == '(' {
+                let mut depth = 1usize;
+                k += 1;
+                while k < chars.len() && depth > 0 {
+                    if chars[k] == '"' {
+                        k += 1;
+                        while k < chars.len() {
+                            if chars[k] == '\\' && k + 1 < chars.len() {
+                                k += 2;
+                                continue;
+                            }
+                            if chars[k] == '"' {
+                                k += 1;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        continue;
+                    }
+                    if chars[k] == '(' {
+                        depth += 1;
+                    } else if chars[k] == ')' {
+                        depth -= 1;
+                    }
+                    k += 1;
+                }
+                i = k;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn extract_wire_child_ids(obj: &Map<String, Value>, props_src: &Map<String, Value>) -> Vec<String> {
+    let mut child_ids = Vec::new();
+    if let Some(cid) = obj
+        .get("child")
+        .or_else(|| props_src.get("child"))
+        .and_then(Value::as_str)
+    {
+        child_ids.push(cid.trim().to_string());
+    }
+    let children_val = obj.get("children").or_else(|| props_src.get("children"));
+    if let Some(arr) = children_val.and_then(Value::as_array) {
+        for item in arr {
+            if let Some(cid) = item.as_str() {
+                child_ids.push(cid.trim().to_string());
+            }
+        }
+    } else if let Some(list) = children_val
+        .and_then(Value::as_object)
+        .and_then(|map| map.get("explicitList"))
+        .and_then(Value::as_array)
+    {
+        for item in list {
+            if let Some(cid) = item.as_str() {
+                child_ids.push(cid.trim().to_string());
+            }
+        }
+    }
+    child_ids
+}
+
+fn collect_wire_node_texts(
+    id: &str,
+    by_id: &HashMap<&str, &Map<String, Value>>,
+    data_model: &Value,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) -> bool {
+    if !visited.insert(id.to_string()) {
+        return true;
+    }
+    if visited.len() > WIRE_TEXT_VISIT_BUDGET {
+        return false;
+    }
+    let Some(obj) = by_id.get(id).copied() else {
+        return true;
+    };
+    let comp_name = obj
+        .get("component")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("type").and_then(Value::as_str))
+        .or_else(|| {
+            obj.get("component")
+                .and_then(Value::as_object)
+                .and_then(|inner| (inner.len() == 1).then(|| inner.keys().next()).flatten())
+                .map(String::as_str)
+        });
+    let props_src = comp_name
+        .and_then(|name| {
+            obj.get("component")
+                .and_then(Value::as_object)
+                .and_then(|inner| inner.get(name))
+                .and_then(Value::as_object)
+        })
+        .unwrap_or(obj);
+    for key in DISPLAY_TEXT_PROP_KEYS {
+        if let Some(val) = props_src.get(key)
+            && let Some(s) = resolve_wire_prop_string(val, data_model)
+        {
+            let clean = s.trim().to_string();
+            if !clean.is_empty() && !out.contains(&clean) {
+                out.push(clean);
+            }
+        }
+    }
+    for cid in extract_wire_child_ids(obj, props_src) {
+        if !collect_wire_node_texts(&cid, by_id, data_model, visited, out) {
+            return false;
+        }
+    }
+    true
+}
+
+fn detect_wire_surface_refusal(
+    components: &[Value],
+    data_model: &Value,
+    profile: A2UiCatalogProfile,
+    max_string_len: usize,
+    replay_mode: A2UiReplayMode,
+) -> Option<A2UiRejectionCode> {
+    if let Some(code) = detect_value_refusal_reason(data_model, max_string_len) {
+        return Some(code);
+    }
+    let mut by_id: HashMap<&str, &Map<String, Value>> = HashMap::new();
+    for raw in components {
+        if let Some(code) = detect_value_refusal_reason(raw, max_string_len) {
+            return Some(code);
+        }
+        if let Some(obj) = raw.as_object()
+            && let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim)
+        {
+            by_id.insert(id, obj);
+        }
+    }
+    for raw in components {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let comp_name = obj
+            .get("component")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("type").and_then(Value::as_str))
+            .or_else(|| {
+                obj.get("component")
+                    .and_then(Value::as_object)
+                    .and_then(|inner| (inner.len() == 1).then(|| inner.keys().next()).flatten())
+                    .map(String::as_str)
+            });
+        let Some(name) = comp_name.map(str::trim) else {
+            continue;
+        };
+        let props_src = obj
+            .get("component")
+            .and_then(Value::as_object)
+            .and_then(|inner| inner.get(name))
+            .and_then(Value::as_object)
+            .unwrap_or(obj);
+        if let Some(action) = props_src.get("action").or_else(|| obj.get("action"))
+            && let Some(action_name) = extract_wire_action_name(action)
+            && (is_privileged_action_name(&action_name)
+                || (replay_mode == A2UiReplayMode::Live
+                    && profile.allows_component(name)
+                    && !is_allowed_model_reply_action(&action_name)))
+        {
+            return Some(A2UiRejectionCode::PrivilegedActionForbidden);
+        }
+        if name == "Button" {
+            let mut texts = Vec::new();
+            let mut visited = HashSet::new();
+            let complete = if let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim) {
+                collect_wire_node_texts(id, &by_id, data_model, &mut visited, &mut texts)
+            } else {
+                true
+            };
+            if !complete {
+                for other in components {
+                    let Some(other_obj) = other.as_object() else {
+                        continue;
+                    };
+                    let other_name = other_obj
+                        .get("component")
+                        .and_then(Value::as_str)
+                        .or_else(|| other_obj.get("type").and_then(Value::as_str))
+                        .or_else(|| {
+                            other_obj
+                                .get("component")
+                                .and_then(Value::as_object)
+                                .and_then(|inner| {
+                                    (inner.len() == 1).then(|| inner.keys().next()).flatten()
+                                })
+                                .map(String::as_str)
+                        });
+                    let other_props = other_name
+                        .and_then(|n| {
+                            other_obj
+                                .get("component")
+                                .and_then(Value::as_object)
+                                .and_then(|inner| inner.get(n))
+                                .and_then(Value::as_object)
+                        })
+                        .unwrap_or(other_obj);
+                    for key in DISPLAY_TEXT_PROP_KEYS {
+                        if let Some(val) = other_props.get(key)
+                            && let Some(s) = resolve_wire_prop_string(val, data_model)
+                        {
+                            let clean = s.trim().to_string();
+                            if !clean.is_empty() && !texts.contains(&clean) {
+                                texts.push(clean);
+                            }
+                        }
+                    }
+                }
+            }
+            if texts.iter().any(|t| is_forbidden_approval_substring(t)) {
+                return Some(A2UiRejectionCode::AuthorityMimicry);
+            }
+            let joined = texts.join(" ");
+            let tight = texts.join("");
+            if is_forbidden_approval_copy(&joined) || is_forbidden_approval_copy(&tight) {
+                return Some(A2UiRejectionCode::AuthorityMimicry);
+            }
+        }
+        if matches!(
+            name,
+            "TextField" | "CheckBox" | "Slider" | "ChoicePicker" | "DateTimeInput"
+        ) {
+            for key in ["variant", "type"] {
+                if let Some(val) = props_src.get(key)
+                    && let Some(s) = resolve_wire_prop_string(val, data_model)
+                    && matches!(normalize_policy_text(&s).as_str(), "password" | "obscured")
+                {
+                    return Some(A2UiRejectionCode::SecretFieldForbidden);
+                }
+            }
+            for key in ["label", "placeholder", "name", "hint"] {
+                if let Some(val) = props_src.get(key) {
+                    if let Some(ptr) = extract_path_pointer(val)
+                        && is_secret_field_hint(ptr)
+                    {
+                        return Some(A2UiRejectionCode::SecretFieldForbidden);
+                    }
+                    if let Some(s) = resolve_wire_prop_string(val, data_model)
+                        && is_secret_field_hint(&s)
+                    {
+                        return Some(A2UiRejectionCode::SecretFieldForbidden);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_compiled_components_refusal(
+    components: &[A2UiWireComponent],
+    data_model: &Value,
+    options: &A2UiCompileOptions,
+) -> Option<A2UiRejectionCode> {
+    let wire_vals: Vec<Value> = components
+        .iter()
+        .filter_map(|c| serde_json::to_value(c).ok())
+        .collect();
+    if let Some(code) = detect_wire_surface_refusal(
+        &wire_vals,
+        data_model,
+        options.catalog_profile,
+        options.input_limits.max_string_len,
+        A2UiReplayMode::Live,
+    ) {
+        return Some(code);
+    }
+    let mut prop_outcomes: HashMap<(&str, &str), Vec<String>> = HashMap::new();
+    let mut budget = WorkBudget::new(&options.work_limits);
+    for node in components {
+        for (prop_key, prop_val) in &node.props {
+            if !DISPLAY_TEXT_PROP_KEYS.contains(&prop_key.as_str()) {
+                continue;
+            }
+            if let Ok(branch_vals) =
+                eval_expr_all_branches(prop_val, data_model, 0, &options.work_limits, &mut budget)
+            {
+                let mut branch_strings = Vec::new();
+                for bv in &branch_vals {
+                    let s = coerce_a2ui_string(Some(bv));
+                    if !branch_strings.iter().any(|existing| existing == &s) {
+                        branch_strings.push(s);
+                    }
+                }
+                if !branch_strings.is_empty() {
+                    prop_outcomes.insert((node.id.as_str(), prop_key.as_str()), branch_strings);
+                }
+            }
+        }
+    }
+    let by_id: HashMap<&str, &A2UiWireComponent> =
+        components.iter().map(|n| (n.id.as_str(), n)).collect();
+    let ctx = SubtreeEvalCtx {
+        by_id: &by_id,
+        prop_outcomes: &prop_outcomes,
+        max_depth: options.work_limits.max_nesting_depth,
+    };
+    let mut summaries: HashMap<&str, NodeTextSummary> = HashMap::new();
+    for node in components {
+        if node.component != "Button" {
+            continue;
+        }
+        if compute_node_text_summary_owned(node.id.as_str(), &ctx, &mut summaries, &mut budget, 0)
+            .is_ok()
+            && let Some(summary) = summaries.get(node.id.as_str())
+        {
+            if summary
+                .leaf_texts
+                .iter()
+                .any(|txt| is_forbidden_approval_substring(txt))
+            {
+                return Some(A2UiRejectionCode::AuthorityMimicry);
+            }
+            if summary
+                .tight_variants
+                .iter()
+                .chain(summary.spaced_variants.iter())
+                .any(|txt| is_forbidden_approval_copy(txt))
+            {
+                return Some(A2UiRejectionCode::AuthorityMimicry);
+            }
+        }
+    }
+    None
+}
+
+fn detect_raw_refusal_reason(raw: &str, max_string_len: usize) -> Option<A2UiRejectionCode> {
+    if has_unsafe_control_or_bidi(raw) {
+        return Some(A2UiRejectionCode::UnsafeControlChars);
+    }
+    if let Err(err) = validate_string_security(raw, max_string_len.max(raw.len()))
+        && is_rule3_refusal_code(err.code)
+    {
+        return Some(err.code);
+    }
+    let trimmed = raw
+        .trim()
+        .strip_prefix("<a2ui>")
+        .or_else(|| raw.trim().strip_prefix("<a2ui-json>"))
+        .unwrap_or(raw.trim());
+    let trimmed = trimmed
+        .strip_suffix("</a2ui>")
+        .or_else(|| trimmed.strip_suffix("</a2ui-json>"))
+        .unwrap_or(trimmed)
+        .trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(code) = detect_value_refusal_reason(&val, max_string_len)
+    {
+        return Some(code);
+    }
+    if let Some(code) = detect_broken_json_refusal(trimmed) {
+        return Some(code);
+    }
+    let (data_bindings, text_bindings) = collect_raw_simple_bindings(trimmed);
+    let (code_only, literals) = scan_raw_code_and_literals(trimmed);
+    let code_lower = code_only.to_ascii_lowercase();
+    for seg in UNSAFE_POINTER_SEGMENTS {
+        if contains_ident_word(&code_lower, seg) {
+            return Some(A2UiRejectionCode::UnsafePointer);
+        }
+    }
+    for key in FORBIDDEN_TRUST_FIELD_KEYS {
+        if contains_ident_word(&code_lower, key) {
+            return Some(A2UiRejectionCode::ForgedTrustField);
+        }
+    }
+    for name in [
+        "tabs",
+        "modal",
+        "map",
+        "favicon",
+        "linkcard",
+        "link_card",
+        "citation",
+    ] {
+        if contains_component_token(&code_lower, name) {
+            return Some(A2UiRejectionCode::RejectedCatalogComponent);
+        }
+    }
+    for name in FORBIDDEN_COMPONENT_NAMES {
+        if contains_component_token(&code_lower, name) {
+            return Some(A2UiRejectionCode::AuthorityMimicry);
+        }
+    }
+    for lit in &literals {
+        if is_forbidden_title(lit) {
+            return Some(A2UiRejectionCode::AuthorityMimicry);
+        }
+    }
+    if let Some(code) = detect_privileged_event_in_raw(trimmed) {
+        return Some(code);
+    }
+    for btn_args in scan_call_window_raw_args(trimmed, "Button") {
+        let btn_lits = scan_call_window_literals(&format!("Button({btn_args})"), "Button")
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let display_args = strip_event_calls(&btn_args);
+        let resolved_refs = collect_refs_in_raw_args(&display_args, &data_bindings, &text_bindings);
+        let all_parts: Vec<String> = btn_lits.into_iter().chain(resolved_refs).collect();
+        if all_parts
+            .iter()
+            .any(|lit| is_forbidden_approval_substring(lit))
+        {
+            return Some(A2UiRejectionCode::AuthorityMimicry);
+        }
+        let joined = all_parts.join(" ");
+        let tight = all_parts.join("");
+        if is_forbidden_approval_copy(&joined) || is_forbidden_approval_copy(&tight) {
+            return Some(A2UiRejectionCode::AuthorityMimicry);
+        }
+    }
+    for input_name in [
+        "TextField",
+        "CheckBox",
+        "Slider",
+        "ChoicePicker",
+        "DateTimeInput",
+    ] {
+        for input_args in scan_call_window_raw_args(trimmed, input_name) {
+            let input_lits =
+                scan_call_window_literals(&format!("{input_name}({input_args})"), input_name)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+            let resolved_refs =
+                collect_refs_in_raw_args(&input_args, &data_bindings, &text_bindings);
+            for lit in input_lits.into_iter().chain(resolved_refs) {
+                if is_secret_field_hint(&lit)
+                    || matches!(
+                        normalize_policy_text(&lit).as_str(),
+                        "password" | "obscured"
+                    )
+                {
+                    return Some(A2UiRejectionCode::SecretFieldForbidden);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_privileged_event_in_raw(raw: &str) -> Option<A2UiRejectionCode> {
+    for lits in scan_call_window_literals(raw, "Event") {
+        if let Some(first) = lits.first()
+            && is_privileged_action_name(first)
+        {
+            return Some(A2UiRejectionCode::PrivilegedActionForbidden);
+        }
+    }
+    for btn_args in scan_call_window_raw_args(raw, "Button") {
+        for lits in scan_call_window_literals(&btn_args, "Event") {
+            if let Some(first) = lits.first()
+                && !is_allowed_model_reply_action(first)
+            {
+                return Some(A2UiRejectionCode::PrivilegedActionForbidden);
+            }
+        }
+    }
+    let lowered = raw.to_ascii_lowercase();
+    let mut start = 0usize;
+    while let Some(rel) = lowered[start..].find("event(") {
+        let pos = start + rel;
+        let before_ok = lowered[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ascii_ident_char(c));
+        let in_quote = lowered[..pos].matches('"').count() % 2 == 1;
+        let rest = &raw[pos + "event(".len()..];
+        if before_ok
+            && !in_quote
+            && let Some(after_quote) = rest.trim_start().strip_prefix('"')
+            && let Some((action_name, _)) = after_quote.split_once('"')
+            && is_privileged_action_name(action_name)
+        {
+            return Some(A2UiRejectionCode::PrivilegedActionForbidden);
+        }
+        start = pos + "event(".len();
+    }
+    None
+}
+
+fn compile_express_unknown_text_only(
+    input: &str,
+    options: &A2UiCompileOptions,
+) -> Result<(A2UiCompiledSurface, Vec<String>, bool, HashSet<String>), A2UiExpressError> {
+    validate_compile_options(options)?;
+    if input.len() > options.input_limits.max_source_bytes {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::SizeLimitExceeded,
+            "A2UI Express source exceeds maximum byte size",
+        ));
+    }
+    let source = unwrap_optional_sentinel_tag(input)?;
+    let tokens = Lexer::new(source, options.input_limits.max_string_len).tokenize()?;
+    let statements = Parser::new(&tokens, options).parse_program()?;
+    let mut compiler = ExpressCompiler::new_with_unknown_fallback(options);
+    let surface = compiler.compile(&statements)?;
+    Ok((
+        surface,
+        compiler.unknown_components,
+        compiler.dropped_unknown_actions,
+        compiler.unknown_component_ids,
+    ))
+}
+
+fn collect_unknown_surface_text(
+    surface: &A2UiCompiledSurface,
+    unknown_ids: &HashSet<String>,
+) -> String {
+    let by_id: HashMap<&str, &A2UiWireComponent> = surface
+        .components
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let mut expanded = HashSet::new();
+    let mut stack: Vec<&str> = unknown_ids.iter().map(String::as_str).collect();
+    while let Some(id) = stack.pop() {
+        if !expanded.insert(id) {
+            continue;
+        }
+        if let Some(node) = by_id.get(id) {
+            for cid in node.child_ids() {
+                if !expanded.contains(cid) {
+                    stack.push(cid);
+                }
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    for node in &surface.components {
+        if !expanded.contains(node.id.as_str()) {
+            continue;
+        }
+        if let Some(display) = surface.evaluated_display.get(&node.id) {
+            for key in DISPLAY_TEXT_PROP_KEYS {
+                if let Some(val) = display.get(key) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() && !parts.contains(&trimmed.to_string()) {
+                        parts.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        for node in &surface.components {
+            if let Some(display) = surface.evaluated_display.get(&node.id) {
+                for key in DISPLAY_TEXT_PROP_KEYS {
+                    if let Some(val) = display.get(key) {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() && !parts.contains(&trimmed.to_string()) {
+                            parts.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cap_fallback_text(parts.join("\n"))
+}
+
+pub fn resolve_a2ui_express_card(input: &str, options: &A2UiCompileOptions) -> A2UiCardResolution {
+    match compile_a2ui_express(input, options) {
+        Ok(surface) => A2UiCardResolution {
+            kind: A2UiFallbackKind::Rendered,
+            surface: Some(surface),
+            fallback: None,
+            unknown_components: Vec::new(),
+            legacy_kind: None,
+            auto_dispatch_actions: false,
+        },
+        Err(err) if is_rule3_refusal_code(err.code) => refused_card_resolution(err.code),
+        Err(err) if err.code == A2UiRejectionCode::UnknownComponent => {
+            match compile_express_unknown_text_only(input, options) {
+                Ok((surface, unknown_components, actions_dropped, unknown_ids)) => {
+                    let text = collect_unknown_surface_text(&surface, &unknown_ids);
+                    A2UiCardResolution {
+                        kind: A2UiFallbackKind::UnknownComponentTextOnly,
+                        surface: Some(surface),
+                        fallback: Some(A2UiCardFallback {
+                            kind: A2UiFallbackKind::UnknownComponentTextOnly,
+                            text,
+                            rejection_code: Some(A2UiRejectionCode::UnknownComponent),
+                            actions_dropped,
+                            allow_composer_reply: true,
+                        }),
+                        unknown_components,
+                        legacy_kind: None,
+                        auto_dispatch_actions: false,
+                    }
+                }
+                Err(fallback_err) if is_rule3_refusal_code(fallback_err.code) => {
+                    refused_card_resolution(fallback_err.code)
+                }
+                Err(fallback_err) => {
+                    if let Some(refusal) =
+                        detect_raw_refusal_reason(input, options.input_limits.max_string_len)
+                    {
+                        return refused_card_resolution(refusal);
+                    }
+                    malformed_card_resolution(
+                        fallback_err.code,
+                        extract_plain_text_from_malformed(input),
+                    )
+                }
+            }
+        }
+        Err(err) => {
+            if let Some(refusal) =
+                detect_raw_refusal_reason(input, options.input_limits.max_string_len)
+            {
+                return refused_card_resolution(refusal);
+            }
+            malformed_card_resolution(err.code, extract_plain_text_from_malformed(input))
+        }
+    }
+}
+
+fn collect_unknown_subtree_wire_ids(
+    components: &[Value],
+    options: &A2UiCompileOptions,
+) -> HashSet<String> {
+    let mut by_id: HashMap<String, Vec<String>> = HashMap::new();
+    let mut stack: Vec<String> = Vec::new();
+    for raw in components {
+        let Some(obj) = raw.as_object() else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let comp_name = obj
+            .get("component")
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("type").and_then(Value::as_str))
+            .or_else(|| {
+                obj.get("component")
+                    .and_then(Value::as_object)
+                    .and_then(|inner| (inner.len() == 1).then(|| inner.keys().next()).flatten())
+                    .map(String::as_str)
+            });
+        let props_src = comp_name
+            .and_then(|name| {
+                obj.get("component")
+                    .and_then(Value::as_object)
+                    .and_then(|inner| inner.get(name))
+                    .and_then(Value::as_object)
+            })
+            .unwrap_or(obj);
+        let child_ids = extract_wire_child_ids(obj, props_src);
+        if let Some(name) = comp_name.map(str::trim)
+            && !is_rejected_catalog_component(name)
+            && !is_forbidden_component_name(name)
+            && !options.catalog_profile.allows_component(name)
+        {
+            stack.push(id.to_string());
+        }
+        by_id.insert(id.to_string(), child_ids);
+    }
+    let mut visited = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        if let Some(children) = by_id.get(&id) {
+            for cid in children {
+                if !visited.contains(cid) {
+                    stack.push(cid.clone());
+                }
+            }
+        }
+    }
+    visited
+}
+
+struct UnknownRewriteCtx<'a> {
+    data_model: &'a Value,
+    options: &'a A2UiCompileOptions,
+    unknown_components: &'a mut Vec<String>,
+    dropped_actions: &'a mut bool,
+    unknown_ids: &'a mut HashSet<String>,
+    extra_components: &'a mut Vec<Value>,
+}
+
+fn format_resolved_path_value(val: &Value) -> Option<String> {
+    match val {
+        Value::Bool(b) => Some(b.to_string()),
+        other => format_readable_value(other),
+    }
+}
+
+fn rewrite_unknown_wire_component(
+    raw: &Value,
+    in_unknown_subtree: bool,
+    ctx: &mut UnknownRewriteCtx<'_>,
+) -> Result<Value, A2UiExpressError> {
+    let data_model = ctx.data_model;
+    let options = ctx.options;
+    let Some(obj) = raw.as_object() else {
+        return Ok(raw.clone());
+    };
+    let comp_name = obj
+        .get("component")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("type").and_then(Value::as_str))
+        .or_else(|| {
+            obj.get("component")
+                .and_then(Value::as_object)
+                .and_then(|inner| (inner.len() == 1).then(|| inner.keys().next()).flatten())
+                .map(String::as_str)
+        });
+    let Some(name) = comp_name.map(str::trim) else {
+        return Ok(raw.clone());
+    };
+    if is_rejected_catalog_component(name) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::RejectedCatalogComponent,
+            format!("component '{name}' is explicitly rejected by catalog policy"),
+        ));
+    }
+    if is_forbidden_component_name(name) {
+        return Err(A2UiExpressError::new(
+            A2UiRejectionCode::AuthorityMimicry,
+            format!("component '{name}' is forbidden authority chrome"),
+        ));
+    }
+    let is_unknown = !options.catalog_profile.allows_component(name);
+    if !is_unknown && !in_unknown_subtree {
+        return Ok(raw.clone());
+    }
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .trim()
+        .to_string();
+    let props_src = obj
+        .get("component")
+        .and_then(Value::as_object)
+        .and_then(|inner| inner.get(name))
+        .and_then(Value::as_object)
+        .unwrap_or(obj);
+
+    let has_action = props_src.contains_key("action") || obj.contains_key("action");
+    if has_action {
+        if let Some(action) = props_src.get("action").or_else(|| obj.get("action"))
+            && let Some(action_name) = extract_wire_action_name(action)
+            && !options.issuer.is_host_template()
+            && is_privileged_action_name(&action_name)
+        {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::PrivilegedActionForbidden,
+                format!("untrusted model surface cannot bind privileged action '{action_name}'"),
+            ));
+        }
+        *ctx.dropped_actions = true;
+    }
+
+    if !is_unknown {
+        if !has_action && name != "Button" {
+            return Ok(raw.clone());
+        }
+        ctx.unknown_ids.insert(id.clone());
+        let mut next = obj.clone();
+        next.remove("action");
+        next.remove("enabled");
+        if name == "Button" {
+            let mut texts = Vec::new();
+            let mut bound_text: Option<Value> = None;
+            for key in DISPLAY_TEXT_PROP_KEYS {
+                if let Some(val) = props_src.get(key) {
+                    if let Some(resolved) = resolve_wire_prop_string(val, data_model) {
+                        let clean = strip_fallback_controls(&resolved).trim().to_string();
+                        if !clean.is_empty() && !texts.contains(&clean) {
+                            texts.push(clean);
+                        }
+                    } else if bound_text.is_none()
+                        && (extract_path_pointer(val).is_some() || is_expr_node(val))
+                    {
+                        bound_text = Some(val.clone());
+                    }
+                }
+            }
+            if texts.is_empty() && bound_text.is_none() {
+                extract_readable_text_from_value(&Value::Object(props_src.clone()), &mut texts);
+            }
+            let child_ids: Vec<Value> = extract_wire_child_ids(obj, props_src)
+                .into_iter()
+                .map(Value::String)
+                .collect();
+            let mut out = Map::new();
+            out.insert("id".to_string(), Value::String(id));
+            if !child_ids.is_empty() {
+                out.insert("component".to_string(), Value::String("Column".to_string()));
+                out.insert("children".to_string(), Value::Array(child_ids));
+            } else {
+                out.insert("component".to_string(), Value::String("Text".to_string()));
+                let next_text = if !texts.is_empty() {
+                    Value::String(cap_fallback_text(texts.join("\n")))
+                } else if let Some(bound) = bound_text {
+                    bound
+                } else {
+                    Value::String(String::new())
+                };
+                out.insert("text".to_string(), next_text);
+            }
+            return Ok(Value::Object(out));
+        }
+        return Ok(Value::Object(next));
+    }
+
+    if !ctx
+        .unknown_components
+        .iter()
+        .any(|existing| existing == name)
+    {
+        ctx.unknown_components.push(name.to_string());
+    }
+    ctx.unknown_ids.insert(id.clone());
+
+    let mut texts = Vec::new();
+    for key in DISPLAY_TEXT_PROP_KEYS {
+        if let Some(val) = props_src.get(key) {
+            if let Some(resolved) = resolve_wire_prop_string(val, data_model) {
+                validate_string_security(&resolved, options.input_limits.max_string_len)?;
+                let clean = resolved.trim().to_string();
+                if !clean.is_empty() && !texts.contains(&clean) {
+                    texts.push(clean);
+                }
+            } else if let Some(ptr) = extract_path_pointer(val) {
+                if let Some(formatted) =
+                    resolve_json_pointer(data_model, ptr).and_then(format_resolved_path_value)
+                    && !texts.contains(&formatted)
+                {
+                    texts.push(formatted);
+                }
+            } else {
+                extract_readable_text_from_value(val, &mut texts);
+            }
+        }
+    }
+    for (k, v) in props_src {
+        if is_structural_non_text_key(k.as_str()) || DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        if let Some(resolved) = resolve_wire_prop_string(v, data_model) {
+            validate_string_security(&resolved, options.input_limits.max_string_len)?;
+            let clean = resolved.trim().to_string();
+            if !clean.is_empty() && !texts.contains(&clean) {
+                texts.push(clean);
+            }
+        } else if let Some(ptr) = extract_path_pointer(v) {
+            if let Some(formatted) =
+                resolve_json_pointer(data_model, ptr).and_then(format_resolved_path_value)
+                && !texts.contains(&formatted)
+            {
+                texts.push(formatted);
+            }
+        } else if let Some(formatted) = format_readable_value(v) {
+            if !texts.contains(&formatted) {
+                texts.push(formatted);
+            }
+        } else if v.is_object() || v.is_array() {
+            extract_readable_text_from_value(v, &mut texts);
+        }
+    }
+
+    let mut child_ids: Vec<Value> = extract_wire_child_ids(obj, props_src)
+        .into_iter()
+        .map(Value::String)
+        .collect();
+
+    let mut out = Map::new();
+    out.insert("id".to_string(), Value::String(id.clone()));
+    if !child_ids.is_empty() {
+        if !texts.is_empty() {
+            let text_id = format!("{id}_u_txt");
+            let mut text_node = Map::new();
+            text_node.insert("id".to_string(), Value::String(text_id.clone()));
+            text_node.insert("component".to_string(), Value::String("Text".to_string()));
+            text_node.insert(
+                "text".to_string(),
+                Value::String(cap_fallback_text(texts.join("\n"))),
+            );
+            ctx.extra_components.push(Value::Object(text_node));
+            ctx.unknown_ids.insert(text_id.clone());
+            child_ids.insert(0, Value::String(text_id));
+        }
+        out.insert("component".to_string(), Value::String("Column".to_string()));
+        out.insert("children".to_string(), Value::Array(child_ids));
+    } else {
+        out.insert("component".to_string(), Value::String("Text".to_string()));
+        out.insert(
+            "text".to_string(),
+            Value::String(cap_fallback_text(texts.join("\n"))),
+        );
+    }
+    Ok(Value::Object(out))
+}
+
+fn rewrite_wire_component_list(
+    components: &[Value],
+    data_model: &Value,
+    subtree_ids: &HashSet<String>,
+    options: &A2UiCompileOptions,
+    unknown_components: &mut Vec<String>,
+    dropped_actions: &mut bool,
+    unknown_ids: &mut HashSet<String>,
+) -> Result<Vec<Value>, A2UiExpressError> {
+    let mut next_components = Vec::with_capacity(components.len());
+    let mut extra_components = Vec::new();
+    let mut ctx = UnknownRewriteCtx {
+        data_model,
+        options,
+        unknown_components,
+        dropped_actions,
+        unknown_ids,
+        extra_components: &mut extra_components,
+    };
+    for comp in components {
+        let in_subtree = comp
+            .as_object()
+            .and_then(|o| o.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|id| subtree_ids.contains(id));
+        next_components.push(rewrite_unknown_wire_component(comp, in_subtree, &mut ctx)?);
+    }
+    next_components.extend(extra_components);
+    Ok(next_components)
+}
+
+struct UnknownRewriteResult {
+    messages: Vec<Value>,
+    unknown_components: Vec<String>,
+    dropped_actions: bool,
+    unknown_ids: HashSet<String>,
+}
+
+fn collect_merged_wire_state(messages: &[Value]) -> (Vec<Value>, Value) {
+    let mut merged_components = Vec::new();
+    let mut merged_data = Map::new();
+    for msg in messages {
+        let Some(obj) = msg.as_object() else {
+            continue;
+        };
+        for op_key in ["createSurface", "updateComponents", "surfaceUpdate"] {
+            if let Some(payload) = obj.get(op_key).and_then(Value::as_object) {
+                if let Some(dm) = payload.get("dataModel").and_then(Value::as_object) {
+                    for (k, v) in dm {
+                        merged_data.insert(k.clone(), v.clone());
+                    }
+                }
+                if let Some(list) = payload.get("components").and_then(Value::as_array) {
+                    merged_components.extend(list.iter().cloned());
+                }
+            }
+        }
+        for op_key in ["updateDataModel", "dataModelUpdate"] {
+            if let Some(payload) = obj.get(op_key).and_then(Value::as_object) {
+                let path = match payload.get("path") {
+                    Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+                    _ => None,
+                };
+                if let Some(path) = path
+                    && let Some(val) = payload.get("value")
+                    && let Ok(updated) = set_json_pointer_checked(
+                        &Value::Object(merged_data.clone()),
+                        path,
+                        val.clone(),
+                    )
+                    && let Some(map) = updated.as_object()
+                {
+                    merged_data = map.clone();
+                } else if let Some(val_obj) = payload
+                    .get("value")
+                    .or_else(|| payload.get("contents"))
+                    .and_then(Value::as_object)
+                {
+                    for (k, v) in val_obj {
+                        merged_data.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+    (merged_components, Value::Object(merged_data))
+}
+
+fn rewrite_wire_messages_unknown_components(
+    messages: &[Value],
+    options: &A2UiCompileOptions,
+    replay_mode: A2UiReplayMode,
+) -> Result<UnknownRewriteResult, A2UiExpressError> {
+    let (merged_components, merged_data) = collect_merged_wire_state(messages);
+    if let Some(code) = detect_wire_surface_refusal(
+        &merged_components,
+        &merged_data,
+        options.catalog_profile,
+        options.input_limits.max_string_len,
+        replay_mode,
+    ) {
+        return Err(A2UiExpressError::new(
+            code,
+            "wire message violates policy denylist",
+        ));
+    }
+    let subtree_ids = collect_unknown_subtree_wire_ids(&merged_components, options);
+    let mut rewritten = Vec::with_capacity(messages.len());
+    let mut unknown_components = Vec::new();
+    let mut dropped_actions = false;
+    let mut unknown_ids = HashSet::new();
+
+    for msg in messages {
+        if let Some(code) = detect_value_refusal_reason(msg, options.input_limits.max_string_len) {
+            return Err(A2UiExpressError::new(
+                code,
+                "wire message violates policy denylist",
+            ));
+        }
+        let Some(obj) = msg.as_object() else {
+            rewritten.push(msg.clone());
+            continue;
+        };
+        let mut next_msg = obj.clone();
+        for op_key in ["createSurface", "updateComponents", "surfaceUpdate"] {
+            if let Some(Value::Object(payload)) = next_msg.get_mut(op_key)
+                && let Some(Value::Array(components)) = payload.get_mut("components")
+            {
+                let next_components = rewrite_wire_component_list(
+                    components,
+                    &merged_data,
+                    &subtree_ids,
+                    options,
+                    &mut unknown_components,
+                    &mut dropped_actions,
+                    &mut unknown_ids,
+                )?;
+                *components = next_components;
+            }
+        }
+        rewritten.push(Value::Object(next_msg));
+    }
+    Ok(UnknownRewriteResult {
+        messages: rewritten,
+        unknown_components,
+        dropped_actions,
+        unknown_ids,
+    })
+}
+
+pub fn resolve_a2ui_wire_card(
+    messages: &[Value],
+    options: &A2UiCompileOptions,
+    replay_mode: A2UiReplayMode,
+) -> A2UiCardResolution {
+    match validate_wire_messages(messages, options, replay_mode) {
+        Ok(validated) => A2UiCardResolution {
+            kind: A2UiFallbackKind::Rendered,
+            surface: Some(validated.surface),
+            fallback: None,
+            unknown_components: Vec::new(),
+            legacy_kind: validated.legacy_kind,
+            auto_dispatch_actions: false,
+        },
+        Err(err) if is_rule3_refusal_code(err.code) => refused_card_resolution(err.code),
+        Err(err) if err.code == A2UiRejectionCode::UnknownComponent => {
+            match rewrite_wire_messages_unknown_components(messages, options, replay_mode) {
+                Ok(rewrite) => {
+                    match validate_wire_messages(&rewrite.messages, options, replay_mode) {
+                        Ok(validated) => {
+                            let text = collect_unknown_surface_text(
+                                &validated.surface,
+                                &rewrite.unknown_ids,
+                            );
+                            A2UiCardResolution {
+                                kind: A2UiFallbackKind::UnknownComponentTextOnly,
+                                surface: Some(validated.surface),
+                                fallback: Some(A2UiCardFallback {
+                                    kind: A2UiFallbackKind::UnknownComponentTextOnly,
+                                    text,
+                                    rejection_code: Some(A2UiRejectionCode::UnknownComponent),
+                                    actions_dropped: rewrite.dropped_actions,
+                                    allow_composer_reply: true,
+                                }),
+                                unknown_components: rewrite.unknown_components,
+                                legacy_kind: validated.legacy_kind,
+                                auto_dispatch_actions: false,
+                            }
+                        }
+                        Err(e) if is_rule3_refusal_code(e.code) => refused_card_resolution(e.code),
+                        Err(e) => malformed_card_resolution(
+                            e.code,
+                            extract_plain_text_from_malformed(
+                                &Value::Array(messages.to_vec()).to_string(),
+                            ),
+                        ),
+                    }
+                }
+                Err(e) if is_rule3_refusal_code(e.code) => refused_card_resolution(e.code),
+                Err(e) => malformed_card_resolution(
+                    e.code,
+                    extract_plain_text_from_malformed(&Value::Array(messages.to_vec()).to_string()),
+                ),
+            }
+        }
+        Err(err) => {
+            let (merged_components, merged_data) = collect_merged_wire_state(messages);
+            if let Some(refusal) = detect_wire_surface_refusal(
+                &merged_components,
+                &merged_data,
+                options.catalog_profile,
+                options.input_limits.max_string_len,
+                replay_mode,
+            ) {
+                return refused_card_resolution(refusal);
+            }
+            for msg in messages {
+                if let Some(refusal) =
+                    detect_value_refusal_reason(msg, options.input_limits.max_string_len)
+                {
+                    return refused_card_resolution(refusal);
+                }
+            }
+            malformed_card_resolution(
+                err.code,
+                extract_plain_text_from_malformed(&Value::Array(messages.to_vec()).to_string()),
+            )
+        }
+    }
+}
+
+pub fn resolve_a2ui_stored_card(raw: &Value, options: &A2UiCompileOptions) -> A2UiCardResolution {
+    match validate_stored_record(raw, options) {
+        Ok(validated) => A2UiCardResolution {
+            kind: A2UiFallbackKind::Rendered,
+            surface: Some(validated.surface),
+            fallback: None,
+            unknown_components: Vec::new(),
+            legacy_kind: validated.legacy_kind,
+            auto_dispatch_actions: false,
+        },
+        Err(err) if is_rule3_refusal_code(err.code) => refused_card_resolution(err.code),
+        Err(err) if err.code == A2UiRejectionCode::UnknownComponent => {
+            if let Some(refusal) =
+                detect_value_refusal_reason(raw, options.input_limits.max_string_len)
+            {
+                return refused_card_resolution(refusal);
+            }
+            if let Some(arr) = raw.as_array() {
+                return resolve_a2ui_wire_card(arr, options, A2UiReplayMode::ReadOnlyReplay);
+            }
+            if let Some(obj) = raw.as_object() {
+                if let Some(messages) = obj.get("messages").and_then(Value::as_array) {
+                    return resolve_a2ui_wire_card(
+                        messages,
+                        options,
+                        A2UiReplayMode::ReadOnlyReplay,
+                    );
+                }
+                if obj.contains_key("createSurface")
+                    || obj.contains_key("beginRendering")
+                    || obj.contains_key("updateComponents")
+                    || obj.contains_key("surfaceUpdate")
+                {
+                    return resolve_a2ui_wire_card(
+                        std::slice::from_ref(raw),
+                        options,
+                        A2UiReplayMode::ReadOnlyReplay,
+                    );
+                }
+                let doc = obj.get("a2ui").filter(|v| v.is_object()).unwrap_or(raw);
+                if let Some(doc_obj) = doc.as_object()
+                    && let Some(raw_components) =
+                        doc_obj.get("components").and_then(Value::as_array)
+                {
+                    let dm = doc_obj
+                        .get("dataModel")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(Map::new()));
+                    if let Some(refusal) = detect_wire_surface_refusal(
+                        raw_components,
+                        &dm,
+                        options.catalog_profile,
+                        options.input_limits.max_string_len,
+                        A2UiReplayMode::ReadOnlyReplay,
+                    ) {
+                        return refused_card_resolution(refusal);
+                    }
+                    let subtree_ids = collect_unknown_subtree_wire_ids(raw_components, options);
+                    let mut next_doc = doc_obj.clone();
+                    let mut unknown_components = Vec::new();
+                    let mut dropped_actions = false;
+                    let mut unknown_ids = HashSet::new();
+                    let next_components = match rewrite_wire_component_list(
+                        raw_components,
+                        &dm,
+                        &subtree_ids,
+                        options,
+                        &mut unknown_components,
+                        &mut dropped_actions,
+                        &mut unknown_ids,
+                    ) {
+                        Ok(list) => list,
+                        Err(e) if is_rule3_refusal_code(e.code) => {
+                            return refused_card_resolution(e.code);
+                        }
+                        Err(e) => {
+                            return malformed_card_resolution(
+                                e.code,
+                                extract_plain_text_from_malformed(&raw.to_string()),
+                            );
+                        }
+                    };
+                    next_doc.insert("components".to_string(), Value::Array(next_components));
+                    return match validate_stored_surface_document(&Value::Object(next_doc), options)
+                    {
+                        Ok(validated) => {
+                            let text =
+                                collect_unknown_surface_text(&validated.surface, &unknown_ids);
+                            A2UiCardResolution {
+                                kind: A2UiFallbackKind::UnknownComponentTextOnly,
+                                surface: Some(validated.surface),
+                                fallback: Some(A2UiCardFallback {
+                                    kind: A2UiFallbackKind::UnknownComponentTextOnly,
+                                    text,
+                                    rejection_code: Some(A2UiRejectionCode::UnknownComponent),
+                                    actions_dropped: dropped_actions,
+                                    allow_composer_reply: true,
+                                }),
+                                unknown_components,
+                                legacy_kind: validated.legacy_kind,
+                                auto_dispatch_actions: false,
+                            }
+                        }
+                        Err(e) if is_rule3_refusal_code(e.code) => refused_card_resolution(e.code),
+                        Err(e) => malformed_card_resolution(
+                            e.code,
+                            extract_plain_text_from_malformed(&raw.to_string()),
+                        ),
+                    };
+                }
+            }
+            malformed_card_resolution(
+                err.code,
+                extract_plain_text_from_malformed(&raw.to_string()),
+            )
+        }
+        Err(err) => {
+            if let Some(refusal) =
+                detect_value_refusal_reason(raw, options.input_limits.max_string_len)
+            {
+                return refused_card_resolution(refusal);
+            }
+            malformed_card_resolution(
+                err.code,
+                extract_plain_text_from_malformed(&raw.to_string()),
+            )
+        }
+    }
 }
 
 pub fn validate_wire_messages(
@@ -2878,6 +5496,10 @@ struct ExpressCompiler<'a> {
     components: Vec<A2UiWireComponent>,
     data_model: Value,
     data_entry_count: usize,
+    allow_unknown_as_text: bool,
+    unknown_components: Vec<String>,
+    unknown_component_ids: HashSet<String>,
+    dropped_unknown_actions: bool,
 }
 
 impl<'a> ExpressCompiler<'a> {
@@ -2890,6 +5512,17 @@ impl<'a> ExpressCompiler<'a> {
             components: Vec::new(),
             data_model: Value::Object(Map::new()),
             data_entry_count: 0,
+            allow_unknown_as_text: false,
+            unknown_components: Vec::new(),
+            unknown_component_ids: HashSet::new(),
+            dropped_unknown_actions: false,
+        }
+    }
+
+    fn new_with_unknown_fallback(options: &'a A2UiCompileOptions) -> Self {
+        Self {
+            allow_unknown_as_text: true,
+            ..Self::new(options)
         }
     }
 
@@ -2966,6 +5599,21 @@ impl<'a> ExpressCompiler<'a> {
         }
 
         let canonical_dm = canonicalize_value(&self.data_model);
+        if self.allow_unknown_as_text && !self.unknown_component_ids.is_empty() {
+            if let Some(code) =
+                detect_compiled_components_refusal(&self.components, &canonical_dm, self.options)
+            {
+                return Err(A2UiExpressError::new(
+                    code,
+                    "compiled surface violates policy denylist",
+                ));
+            }
+            strip_actions_in_unknown_subtrees(
+                &mut self.components,
+                &mut self.unknown_component_ids,
+                &mut self.dropped_unknown_actions,
+            );
+        }
         let eval_out = evaluate_and_validate_surface(
             "root",
             &self.components,
@@ -3009,6 +5657,14 @@ impl<'a> ExpressCompiler<'a> {
                 call.line,
                 call.column,
             ));
+        }
+
+        if self.allow_unknown_as_text
+            && !is_rejected_catalog_component(&call.name)
+            && !is_forbidden_component_name(&call.name)
+            && !self.options.catalog_profile.allows_component(&call.name)
+        {
+            return self.compile_unknown_component_as_text(id, call, depth);
         }
 
         validate_component_name(
@@ -3119,6 +5775,267 @@ impl<'a> ExpressCompiler<'a> {
         Ok(())
     }
 
+    fn collect_unknown_expr_text(
+        &mut self,
+        expr: &Expr,
+        depth: usize,
+        line: usize,
+        column: usize,
+        children: &mut Vec<String>,
+        texts: &mut Vec<String>,
+    ) -> Result<(), A2UiExpressError> {
+        match expr {
+            Expr::ComponentRef(_) | Expr::ComponentCall(_) => {
+                let cid = self.compile_child_slot(expr, depth + 1, line, column)?;
+                children.push(cid);
+            }
+            Expr::List(items) => {
+                for item in items {
+                    self.collect_unknown_expr_text(item, depth, line, column, children, texts)?;
+                }
+            }
+            Expr::Object(map) => {
+                for (k, v) in map {
+                    reject_forged_trust_key(k)?;
+                    reject_unsafe_object_key(k)?;
+                    if k == "action" {
+                        let action_val = self.compile_unknown_action_prop(v, line, column)?;
+                        if let Some(name) = extract_wire_action_name(&action_val)
+                            && !self.options.issuer.is_host_template()
+                            && is_privileged_action_name(&name)
+                        {
+                            return Err(A2UiExpressError::at(
+                                A2UiRejectionCode::PrivilegedActionForbidden,
+                                format!(
+                                    "untrusted model surface cannot bind privileged action '{name}'"
+                                ),
+                                line,
+                                column,
+                            ));
+                        }
+                        self.dropped_unknown_actions = true;
+                        continue;
+                    }
+                    if is_structural_non_text_key(k.as_str()) {
+                        let _ = self.eval_prop_expr(v, 0, 0, line, column)?;
+                    } else {
+                        self.collect_unknown_expr_text(v, depth, line, column, children, texts)?;
+                    }
+                }
+            }
+            Expr::String(_) | Expr::DataPath(_) | Expr::CheckCall(_) => {
+                let val = self.eval_prop_expr(expr, 0, 0, line, column)?;
+                let rendered = if is_expr_node(&val) {
+                    let mut budget = WorkBudget::new(&self.options.work_limits);
+                    let eval = eval_expr_active(
+                        &val,
+                        &self.data_model,
+                        0,
+                        &self.options.work_limits,
+                        &mut budget,
+                    )?;
+                    coerce_a2ui_string(Some(&eval))
+                } else {
+                    coerce_a2ui_string(Some(&val))
+                };
+                validate_string_security(&rendered, self.options.input_limits.max_string_len)?;
+                let clean = rendered.trim().to_string();
+                if !clean.is_empty() && !texts.contains(&clean) {
+                    texts.push(clean);
+                }
+            }
+            Expr::Int(n) => {
+                let rendered = n.to_string();
+                if !texts.contains(&rendered) {
+                    texts.push(rendered);
+                }
+            }
+            Expr::Float(f) => {
+                let rendered = canonical_number_string(*f);
+                if !texts.contains(&rendered) {
+                    texts.push(rendered);
+                }
+            }
+            Expr::Omitted | Expr::Null | Expr::Bool(_) => {}
+            Expr::Event(ev) => {
+                if !self.options.issuer.is_host_template() && is_privileged_action_name(&ev.name) {
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::PrivilegedActionForbidden,
+                        format!(
+                            "untrusted model surface cannot bind privileged action '{}'",
+                            ev.name
+                        ),
+                        line,
+                        column,
+                    ));
+                }
+                self.dropped_unknown_actions = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_unknown_action_prop(
+        &mut self,
+        expr: &Expr,
+        line: usize,
+        column: usize,
+    ) -> Result<Value, A2UiExpressError> {
+        let Expr::Event(ev) = expr else {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidAction,
+                "action property must be Event(name, context?)",
+                line,
+                column,
+            ));
+        };
+        if !is_safe_identifier(&ev.name) {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::InvalidAction,
+                format!("invalid action name '{}'", ev.name),
+                ev.line,
+                ev.column,
+            ));
+        }
+        if !self.options.issuer.is_host_template() && is_privileged_action_name(&ev.name) {
+            return Err(A2UiExpressError::at(
+                A2UiRejectionCode::PrivilegedActionForbidden,
+                format!(
+                    "untrusted model surface cannot bind privileged action '{}'",
+                    ev.name
+                ),
+                ev.line,
+                ev.column,
+            ));
+        }
+        if let Some(ctx_map) = &ev.context {
+            for (k, v) in ctx_map {
+                reject_unsafe_object_key(k)?;
+                reject_forged_trust_key(k)?;
+                let _ = self.eval_prop_expr(v, 1, 0, ev.line, ev.column)?;
+            }
+        }
+        Ok(Value::Object(Map::from_iter([(
+            "event".to_string(),
+            Value::Object(Map::from_iter([(
+                "name".to_string(),
+                Value::String(ev.name.clone()),
+            )])),
+        )])))
+    }
+
+    fn compile_unknown_component_as_text(
+        &mut self,
+        id: String,
+        call: &CallExpr,
+        depth: usize,
+    ) -> Result<(), A2UiExpressError> {
+        if !self
+            .unknown_components
+            .iter()
+            .any(|existing| existing == &call.name)
+        {
+            self.unknown_components.push(call.name.clone());
+        }
+        self.unknown_component_ids.insert(id.clone());
+        let slot_index = self.components.len();
+        self.components.push(A2UiWireComponent {
+            id: id.clone(),
+            component: "Text".to_string(),
+            child: None,
+            children: Vec::new(),
+            props: BTreeMap::new(),
+        });
+
+        let mut children = Vec::new();
+        let mut texts = Vec::new();
+
+        for arg in &call.positional {
+            self.collect_unknown_expr_text(
+                arg,
+                depth,
+                call.line,
+                call.column,
+                &mut children,
+                &mut texts,
+            )?;
+        }
+        for (k, v) in &call.keyword {
+            reject_forged_trust_key(k)?;
+            reject_unsafe_object_key(k)?;
+            if k == "action" {
+                let action_val = self.compile_unknown_action_prop(v, call.line, call.column)?;
+                if let Some(name) = extract_wire_action_name(&action_val)
+                    && !self.options.issuer.is_host_template()
+                    && is_privileged_action_name(&name)
+                {
+                    return Err(A2UiExpressError::at(
+                        A2UiRejectionCode::PrivilegedActionForbidden,
+                        format!("untrusted model surface cannot bind privileged action '{name}'"),
+                        call.line,
+                        call.column,
+                    ));
+                }
+                self.dropped_unknown_actions = true;
+                continue;
+            }
+            if matches!(k.as_str(), "child" | "children") || !is_structural_non_text_key(k.as_str())
+            {
+                self.collect_unknown_expr_text(
+                    v,
+                    depth,
+                    call.line,
+                    call.column,
+                    &mut children,
+                    &mut texts,
+                )?;
+            } else {
+                let _ = self.eval_prop_expr(v, 0, 0, call.line, call.column)?;
+            }
+        }
+
+        if !children.is_empty() {
+            if !texts.is_empty() {
+                let text_id = self.alloc_inline_id();
+                let mut text_props = BTreeMap::new();
+                text_props.insert(
+                    "text".to_string(),
+                    Value::String(cap_fallback_text(texts.join("\n"))),
+                );
+                self.components.push(A2UiWireComponent {
+                    id: text_id.clone(),
+                    component: "Text".to_string(),
+                    child: None,
+                    children: Vec::new(),
+                    props: text_props,
+                });
+                self.unknown_component_ids.insert(text_id.clone());
+                children.insert(0, text_id);
+            }
+            self.components[slot_index] = A2UiWireComponent {
+                id,
+                component: "Column".to_string(),
+                child: None,
+                children,
+                props: BTreeMap::new(),
+            };
+        } else {
+            let mut props = BTreeMap::new();
+            props.insert(
+                "text".to_string(),
+                Value::String(cap_fallback_text(texts.join("\n"))),
+            );
+            self.components[slot_index] = A2UiWireComponent {
+                id,
+                component: "Text".to_string(),
+                child: None,
+                children: Vec::new(),
+                props,
+            };
+        }
+        Ok(())
+    }
+
     fn compile_child_slot(
         &mut self,
         expr: &Expr,
@@ -3178,7 +6095,18 @@ impl<'a> ExpressCompiler<'a> {
                 column,
             ));
         };
-        validate_action_policy(&ev.name, &self.options.issuer, ev.line, ev.column)?;
+        let replay_mode = if self.allow_unknown_as_text {
+            A2UiReplayMode::ReadOnlyReplay
+        } else {
+            A2UiReplayMode::Live
+        };
+        validate_action_policy(
+            &ev.name,
+            &self.options.issuer,
+            replay_mode,
+            ev.line,
+            ev.column,
+        )?;
         let mut event_obj = Map::new();
         event_obj.insert("name".to_string(), Value::String(ev.name.clone()));
         if let Some(ctx_map) = &ev.context {
@@ -3875,7 +6803,7 @@ fn evaluate_and_validate_surface(
                         format!("component '{}' has malformed action payload", node.id),
                     )
                 })?;
-                validate_action_policy(&action_name, &options.issuer, 0, 0)?;
+                validate_action_policy(&action_name, &options.issuer, replay_mode, 0, 0)?;
                 if let Some(context) = wire_action_context(prop_val) {
                     let mut entries = 0usize;
                     validate_json_value_security(context, options, 0, &mut entries)?;
@@ -4110,10 +7038,17 @@ fn evaluate_and_validate_surface(
             }
         }
         if node.component == "Button" {
+            for txt in &summary.leaf_texts {
+                if is_forbidden_approval_substring(txt) {
+                    return Err(A2UiExpressError::new(
+                        A2UiRejectionCode::AuthorityMimicry,
+                        format!("combined evaluated button text '{txt}' mimics approval copy"),
+                    ));
+                }
+            }
             for txt in summary
-                .leaf_texts
+                .tight_variants
                 .iter()
-                .chain(summary.tight_variants.iter())
                 .chain(summary.spaced_variants.iter())
             {
                 if is_forbidden_approval_copy(txt) {
@@ -5844,9 +8779,94 @@ fn validate_component_name(
     Ok(())
 }
 
+fn strip_actions_in_unknown_subtrees(
+    components: &mut [A2UiWireComponent],
+    unknown_ids: &mut HashSet<String>,
+    dropped_actions: &mut bool,
+) {
+    let by_id: HashMap<String, Vec<String>> = components
+        .iter()
+        .map(|node| {
+            (
+                node.id.clone(),
+                node.child_ids().into_iter().map(str::to_string).collect(),
+            )
+        })
+        .collect();
+    let mut stack: Vec<String> = unknown_ids.iter().cloned().collect();
+    let mut subtree = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !subtree.insert(id.clone()) {
+            continue;
+        }
+        if let Some(children) = by_id.get(&id) {
+            for cid in children {
+                if !subtree.contains(cid) {
+                    stack.push(cid.clone());
+                }
+            }
+        }
+    }
+    for node in components.iter_mut() {
+        if !subtree.contains(&node.id) {
+            continue;
+        }
+        if node.props.remove("action").is_some() {
+            *dropped_actions = true;
+            node.props.remove("enabled");
+            unknown_ids.insert(node.id.clone());
+        }
+        if node.component == "Button" {
+            unknown_ids.insert(node.id.clone());
+            if !node.child_ids().is_empty() {
+                let mut kids = Vec::new();
+                if let Some(c) = node.child.take() {
+                    kids.push(c);
+                }
+                kids.append(&mut node.children);
+                node.component = "Column".to_string();
+                node.children = kids;
+                node.props.clear();
+            } else {
+                let mut text_val: Option<Value> = None;
+                let mut texts = Vec::new();
+                for k in DISPLAY_TEXT_PROP_KEYS {
+                    if let Some(val) = node.props.get(k) {
+                        if let Some(s) = val.as_str() {
+                            let clean = s.trim().to_string();
+                            if !clean.is_empty() && !texts.contains(&clean) {
+                                texts.push(clean);
+                            }
+                        } else if text_val.is_none()
+                            && (extract_path_pointer(val).is_some() || is_expr_node(val))
+                        {
+                            text_val = Some(val.clone());
+                        }
+                    }
+                }
+                node.component = "Text".to_string();
+                node.props.clear();
+                let next_text = if !texts.is_empty() {
+                    Value::String(cap_fallback_text(texts.join("\n")))
+                } else if let Some(bound) = text_val {
+                    bound
+                } else {
+                    Value::String(String::new())
+                };
+                node.props.insert("text".to_string(), next_text);
+            }
+        }
+    }
+}
+
+pub fn is_allowed_model_reply_action(action: &str) -> bool {
+    A2UI_ALLOWED_MODEL_REPLY_ACTIONS.contains(&action.trim())
+}
+
 fn validate_action_policy(
     action_name: &str,
     issuer: &A2UiSurfaceIssuer,
+    replay_mode: A2UiReplayMode,
     line: usize,
     column: usize,
 ) -> Result<(), A2UiExpressError> {
@@ -5863,11 +8883,21 @@ fn validate_action_policy(
             format!("invalid action name '{action_name}'"),
         ));
     }
-    if !issuer.is_host_template() && is_privileged_action_name(action_name) {
-        return Err(err_at(
-            A2UiRejectionCode::PrivilegedActionForbidden,
-            format!("untrusted model surface cannot bind privileged action '{action_name}'"),
-        ));
+    if !issuer.is_host_template() {
+        if is_privileged_action_name(action_name) {
+            return Err(err_at(
+                A2UiRejectionCode::PrivilegedActionForbidden,
+                format!("untrusted model surface cannot bind privileged action '{action_name}'"),
+            ));
+        }
+        if replay_mode == A2UiReplayMode::Live && !is_allowed_model_reply_action(action_name) {
+            return Err(err_at(
+                A2UiRejectionCode::PrivilegedActionForbidden,
+                format!(
+                    "untrusted model surface action '{action_name}' is outside reply-only allowlist"
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -6267,8 +9297,147 @@ fn has_unsafe_control_or_bidi(text: &str) -> bool {
     })
 }
 
+fn compose_hangul_jamo(chars: &[char]) -> String {
+    let mut out = String::with_capacity(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let code = ch as u32;
+        if (0x1100..=0x1112).contains(&code) && i + 1 < chars.len() {
+            let v_code = chars[i + 1] as u32;
+            if (0x1161..=0x1175).contains(&v_code) {
+                let l_idx = code - 0x1100;
+                let v_idx = v_code - 0x1161;
+                let mut t_idx = 0u32;
+                let mut step = 2usize;
+                if i + 2 < chars.len() {
+                    let t_code = chars[i + 2] as u32;
+                    if (0x11A8..=0x11C2).contains(&t_code) {
+                        t_idx = t_code - 0x11A7;
+                        step = 3;
+                    }
+                }
+                let syllable = 0xAC00 + (l_idx * 21 + v_idx) * 28 + t_idx;
+                if let Some(composed) = char::from_u32(syllable) {
+                    out.push(composed);
+                    i += step;
+                    continue;
+                }
+            }
+        }
+        if (0xAC00..=0xD7A3).contains(&code) && (code - 0xAC00) % 28 == 0 && i + 1 < chars.len() {
+            let t_code = chars[i + 1] as u32;
+            if (0x11A8..=0x11C2).contains(&t_code) {
+                let syllable = code + (t_code - 0x11A7);
+                if let Some(composed) = char::from_u32(syllable) {
+                    out.push(composed);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn is_default_ignorable_or_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{070F}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
+}
+
+fn fold_math_alphanumeric(c: char) -> Option<char> {
+    let code = c as u32;
+    if (0x1D400..=0x1D6A3).contains(&code) {
+        let offset = (code - 0x1D400) % 52;
+        return char::from_u32(if offset < 26 {
+            'A' as u32 + offset
+        } else {
+            'a' as u32 + (offset - 26)
+        });
+    }
+    if (0x1D6A8..=0x1D7CB).contains(&code) {
+        return None;
+    }
+    if (0x1D7CE..=0x1D7FF).contains(&code) {
+        return char::from_u32('0' as u32 + ((code - 0x1D7CE) % 10));
+    }
+    match c {
+        '\u{2102}' | '\u{212D}' => Some('C'),
+        '\u{210A}' => Some('g'),
+        '\u{210B}' | '\u{210C}' | '\u{210D}' => Some('H'),
+        '\u{210E}' | '\u{210F}' => Some('h'),
+        '\u{2110}' | '\u{2111}' => Some('I'),
+        '\u{2112}' => Some('L'),
+        '\u{2113}' => Some('l'),
+        '\u{2115}' => Some('N'),
+        '\u{2119}' => Some('P'),
+        '\u{211A}' => Some('Q'),
+        '\u{211B}' | '\u{211C}' | '\u{211D}' => Some('R'),
+        '\u{2124}' | '\u{2128}' => Some('Z'),
+        '\u{212A}' => Some('K'),
+        '\u{212B}' => Some('A'),
+        '\u{212C}' => Some('B'),
+        '\u{212F}' | '\u{2147}' => Some('e'),
+        '\u{2130}' => Some('E'),
+        '\u{2131}' => Some('F'),
+        '\u{2133}' => Some('M'),
+        '\u{2134}' => Some('o'),
+        '\u{2139}' | '\u{2148}' => Some('i'),
+        '\u{2145}' => Some('D'),
+        '\u{2146}' => Some('d'),
+        '\u{2149}' => Some('j'),
+        _ => None,
+    }
+}
+
+fn fold_fullwidth_and_compose_hangul(text: &str) -> String {
+    let filtered: Vec<char> = text
+        .chars()
+        .filter_map(|c| {
+            if is_default_ignorable_or_invisible(c) || (c.is_control() && !c.is_whitespace()) {
+                return None;
+            }
+            if matches!(
+                c,
+                '\u{00A0}' | '\u{1680}' | '\u{2000}'
+                    ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+            ) {
+                return Some(' ');
+            }
+            if ('\u{FF01}'..='\u{FF5E}').contains(&c) {
+                return char::from_u32(c as u32 - 0xFEE0);
+            }
+            if let Some(folded) = fold_math_alphanumeric(c) {
+                return Some(folded);
+            }
+            Some(c)
+        })
+        .collect();
+    compose_hangul_jamo(&filtered)
+}
+
 fn normalize_policy_text(text: &str) -> String {
-    text.to_lowercase()
+    fold_fullwidth_and_compose_hangul(text)
+        .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -6394,11 +9563,27 @@ pub fn is_forbidden_component_name(component: &str) -> bool {
     FORBIDDEN_COMPONENT_NAMES.contains(&normalized.as_str())
 }
 
-pub fn is_forbidden_approval_copy(label: &str) -> bool {
+pub fn is_forbidden_approval_substring(label: &str) -> bool {
     let normalized = normalize_policy_text(label);
-    FORBIDDEN_APPROVAL_WORDS
+    FORBIDDEN_APPROVAL_SUBSTRING_WORDS
         .iter()
         .any(|word| normalized.contains(word))
+}
+
+pub fn is_forbidden_approval_exact(label: &str) -> bool {
+    let normalized = normalize_policy_text(label);
+    let stripped = normalized.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '!' | '?' | ',' | ':' | ';' | '…' | '(' | ')' | '[' | ']' | '"' | '\''
+            )
+    });
+    FORBIDDEN_APPROVAL_EXACT_WORDS.contains(&stripped)
+}
+
+pub fn is_forbidden_approval_copy(label: &str) -> bool {
+    is_forbidden_approval_substring(label) || is_forbidden_approval_exact(label)
 }
 
 pub fn is_forbidden_title(title: &str) -> bool {
@@ -6408,22 +9593,56 @@ pub fn is_forbidden_title(title: &str) -> bool {
         .any(|phrase| normalized.contains(phrase))
 }
 
+fn split_action_words(action: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = action.trim().chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '.' | ':' | '/' | '-' | '_' | ' ') {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let prev_lower = i > 0 && chars[i - 1].is_ascii_lowercase();
+        let prev_upper = i > 0 && chars[i - 1].is_ascii_uppercase();
+        let next_lower = i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase();
+        if ch.is_ascii_uppercase() && !cur.is_empty() && (prev_lower || (prev_upper && next_lower))
+        {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
 pub fn is_privileged_action_name(action: &str) -> bool {
-    let normalized = action.trim().to_ascii_lowercase();
-    let segments: Vec<&str> = normalized
-        .split(['.', ':', '/', '-', '_'])
-        .filter(|s| !s.is_empty())
-        .collect();
-    let Some(&first) = segments.first() else {
+    let words = split_action_words(action);
+    if words.is_empty() {
         return false;
-    };
-    if PRIVILEGED_ACTION_ROOTS.contains(&first) {
+    }
+    if words
+        .iter()
+        .any(|w| PRIVILEGED_ACTION_WORDS.contains(&w.as_str()))
+    {
         return true;
     }
-    if segments.len() >= 2 {
-        let pair = (first, segments[1]);
-        if PRIVILEGED_ACTION_PAIRS.contains(&pair) {
-            return true;
+    if words.iter().any(|w| w == "send")
+        && words
+            .iter()
+            .any(|w| OUTBOUND_ACTION_TARGETS.contains(&w.as_str()))
+    {
+        return true;
+    }
+    if words.len() >= 2 {
+        for pair_idx in 0..words.len() - 1 {
+            let pair = (words[pair_idx].as_str(), words[pair_idx + 1].as_str());
+            if PRIVILEGED_ACTION_PAIRS.contains(&pair) {
+                return true;
+            }
         }
     }
     false

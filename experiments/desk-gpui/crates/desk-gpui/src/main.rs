@@ -41,6 +41,7 @@ mod gallery;
 pub(crate) mod genui_view;
 pub(crate) mod global_search_modal;
 pub(crate) mod health_studio;
+pub mod host_pool;
 pub(crate) mod icons;
 #[allow(dead_code)]
 pub(crate) mod ime;
@@ -66,6 +67,9 @@ pub(crate) mod project_home_confirm;
 pub mod project_home_starters;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod project_home_starters;
+#[cfg(feature = "test-support")]
+pub mod provider_accounts_view;
+#[cfg(not(feature = "test-support"))]
 #[allow(dead_code)]
 pub(crate) mod provider_accounts_view;
 pub(crate) mod provider_cli_update_view;
@@ -749,27 +753,46 @@ fn status_bar_meter_windows(
         }))
 }
 
-fn format_status_bar_window_label(
-    win: &StatusBarQuotaWindow,
-    index: usize,
-    tier: StatusBarWidthTier,
-) -> String {
-    if tier == StatusBarWidthTier::Wide && index == 0 && win.remaining_percent.is_some() {
-        win.window_label_ko.clone()
+fn format_status_bar_window_label(win: &StatusBarQuotaWindow) -> String {
+    win.window_label_ko.trim_end_matches(" 남음").to_string()
+}
+
+fn status_bar_window_tooltip(win_label: &str, win: &StatusBarQuotaWindow) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(countdown) = win.resets_countdown_ko.as_deref() {
+        parts.push(countdown.to_string());
+    } else if let Some(reset) = win.resets_at_short.as_deref() {
+        parts.push(format!("{reset} 초기화"));
+    }
+    if let Some(measured) = win.measured_at_ko.as_deref() {
+        parts.push(measured.to_string());
+    }
+    if parts.is_empty() {
+        None
     } else {
-        win.window_label_ko.trim_end_matches(" 남음").to_string()
+        Some(format!("{win_label} · {}", parts.join(" · ")))
+    }
+}
+
+fn status_bar_no_window_tone_color(meter: &StatusBarQuotaMeter, palette: &ThemePalette) -> u32 {
+    if meter.is_warning && !meter.is_limited {
+        palette.needs
+    } else if meter.remaining_percent.is_none() && !meter.is_limited {
+        palette.text_tertiary
+    } else {
+        crate::ui_components::quota_meter_color_hex(
+            meter.remaining_percent,
+            meter.is_limited,
+            palette,
+        )
     }
 }
 
 fn status_bar_window_tone_color(win: &StatusBarQuotaWindow, palette: &ThemePalette) -> u32 {
-    if win.is_limited {
-        palette.failed
-    } else if win.is_warning {
-        palette.needs
-    } else if win.remaining_percent.is_none() {
+    if win.remaining_percent.is_none() && !win.is_limited {
         palette.text_tertiary
     } else {
-        palette.done
+        crate::ui_components::quota_meter_color_hex(win.remaining_percent, win.is_limited, palette)
     }
 }
 
@@ -1881,6 +1904,85 @@ impl PendingSessionArchiveRollback {
     }
 }
 
+pub(crate) fn normalize_session_slash_provider(
+    registry: &desk_protocol::ProviderRegistry,
+    raw: &str,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let norm = normalize_session_provider_id(registry, trimmed);
+    if norm.is_empty() || norm.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    Some(norm)
+}
+
+pub(crate) fn resolve_session_slash_provider(
+    registry: &desk_protocol::ProviderRegistry,
+    disabled_providers: &[String],
+    picker_has_catalog: bool,
+    enabled_provider_ids: &[String],
+    raw: &str,
+) -> Option<String> {
+    let norm = normalize_session_slash_provider(registry, raw)?;
+    if !picker_has_catalog {
+        return Some(norm);
+    }
+    if provider_accounts_view::is_provider_in_disabled_list(registry, &norm, disabled_providers) {
+        return None;
+    }
+    enabled_provider_ids
+        .iter()
+        .any(|id| normalize_session_provider_id(registry, id).eq_ignore_ascii_case(&norm))
+        .then_some(norm)
+}
+
+pub(crate) fn select_draft_slash_provider(
+    registry: &desk_protocol::ProviderRegistry,
+    disabled_providers: &[String],
+    candidates: &[Option<String>],
+) -> Option<String> {
+    for candidate in candidates.iter().flatten() {
+        let Some(norm) = normalize_session_slash_provider(registry, candidate) else {
+            continue;
+        };
+        if !provider_accounts_view::is_provider_in_disabled_list(
+            registry,
+            &norm,
+            disabled_providers,
+        ) {
+            return Some(norm);
+        }
+    }
+    None
+}
+
+pub(crate) fn apply_slash_commands_loaded(
+    active_connection: u64,
+    latest_request_seq: u64,
+    active_scope_key: &mut Option<String>,
+    msg_connection: u64,
+    msg_request_seq: u64,
+    msg_scope_key: &str,
+    result: Result<Vec<desk_protocol::SlashCommand>, String>,
+) -> Option<Vec<desk_protocol::SlashCommand>> {
+    if msg_connection != active_connection
+        || msg_request_seq != latest_request_seq
+        || active_scope_key.as_deref() != Some(msg_scope_key)
+    {
+        return None;
+    }
+    match result {
+        Ok(commands) => Some(commands),
+        Err(_) => {
+            *active_scope_key = None;
+            None
+        }
+    }
+}
+
 pub(crate) fn normalize_session_provider_id(
     registry: &desk_protocol::ProviderRegistry,
     id: &str,
@@ -2647,6 +2749,7 @@ pub struct DeskApp {
     remote_attach_revision_guard: MonotonicRevisionGuard,
     state_revision_guard: MonotonicRevisionGuard,
     host_status_revision_guard: MonotonicRevisionGuard,
+    host_alert_expiry_task: Option<gpui::Task<()>>,
     qa_verdicts_by_run: HashMap<String, OverallQaVerdict>,
     pr_sha_by_run: HashMap<String, String>,
     af_attach_blocked_by_task: HashMap<(String, String), desk_protocol::AfAttachBlocked>,
@@ -2731,6 +2834,7 @@ pub struct DeskApp {
     pub(crate) sessions_meta: HashMap<String, SessionModelMeta>,
     side_chat_sessions: HashSet<String>,
     slash_commands_scope_key: Option<String>,
+    slash_commands_request_seq: u64,
     project_defaults: HashMap<String, ProjectDefaultModel>,
     project_paths: HashMap<String, std::path::PathBuf>,
     af_workflow_defaults: HashMap<String, af_workflow_codec::AfWorkflowModelDefault>,
@@ -3102,6 +3206,13 @@ impl DeskApp {
             is_standalone: false,
             identity: None,
         };
+        let device_id = self.host_alert_device_id();
+        self.surface_state.set_host_resources(
+            &device_id,
+            None,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        self.host_alert_expiry_task = None;
         self.surface_state.host_mode.headless_host = false;
         self.surface_state.forget_host_restart();
         self.action_notice = None;
@@ -3576,18 +3687,16 @@ impl DeskApp {
                         return;
                     }
                     let tunnel = attached.tunnel;
-                    let backend_for_tunnel = backend.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        backend_for_tunnel.set_remote_tunnel(Some(tunnel));
-                    })
-                    .await;
-                    backend.connect_client_with_mode(
+                    let remote_mode = ConnectionMode::Remote {
+                        destination: attached.destination.clone(),
+                        instance_id: attached.instance_id.clone(),
+                        local_port: attached.local_port,
+                    };
+                    backend.connect_client_with_host_state(
                         attached.client,
-                        ConnectionMode::Remote {
-                            destination: attached.destination.clone(),
-                            instance_id: attached.instance_id.clone(),
-                            local_port: attached.local_port,
-                        },
+                        remote_mode,
+                        attached.host_mode,
+                        Some(tunnel),
                     );
                     let generation = backend.connection_generation();
                     let _ = ev_tx
@@ -3672,6 +3781,7 @@ impl DeskApp {
                             app.previous_problems.reset_connection();
                             app.surface_state
                                 .on_transport_closed(failure.reason.clone());
+                            app.clear_approvals_and_queue_on_disconnect(cx);
                             app.factory_stop
                                 .update(cx, |control, cx| control.bind(None, cx));
                             app.settings_pane
@@ -3681,6 +3791,12 @@ impl DeskApp {
                                 pane.connected = false;
                                 cx.notify();
                             });
+                            app.thread_pane.update(cx, |pane, cx| {
+                                pane.on_work_items_connection_reset();
+                                cx.notify();
+                            });
+                            app.sync_thread_work_items_writable(cx);
+                            app.sync_swarm_submit_guard();
                             cx.notify();
                             false
                         }
@@ -4453,6 +4569,7 @@ impl DeskApp {
             &thread_pane,
             |this, _, _: &thread_pane::ModelPickerSelectionUpdated, cx| {
                 this.sync_thread_model_picker(cx);
+                this.refresh_thread_slash_commands(cx);
             },
         )
         .detach();
@@ -4468,6 +4585,7 @@ impl DeskApp {
                         .expect("draft_models_by_project")
                         .remove(pid);
                     this.sync_thread_model_picker(cx);
+                    this.refresh_thread_slash_commands(cx);
                 }
             },
         )
@@ -5979,6 +6097,7 @@ impl DeskApp {
             host_status_revision_guard: MonotonicRevisionGuard::with_connection_epoch(
                 initial_generation,
             ),
+            host_alert_expiry_task: None,
             qa_verdicts_by_run: HashMap::new(),
             pr_sha_by_run: HashMap::new(),
             af_attach_blocked_by_task: HashMap::new(),
@@ -6065,6 +6184,7 @@ impl DeskApp {
             sessions_meta: HashMap::new(),
             side_chat_sessions: HashSet::new(),
             slash_commands_scope_key: None,
+            slash_commands_request_seq: 0,
             project_defaults: HashMap::new(),
             project_paths: HashMap::new(),
             af_workflow_defaults: HashMap::new(),
@@ -6373,6 +6493,7 @@ impl DeskApp {
                             app.backend.load_usage_server_limits();
                         }
                         app.sync_status_bar_usage(false);
+                        app.backend.fetch_host_status();
                     }
                 });
                 if alive.is_err() {
@@ -7653,6 +7774,41 @@ impl DeskApp {
         }
     }
 
+    fn host_alert_device_id(&self) -> String {
+        self.connection_mode
+            .remote_destination()
+            .unwrap_or("local")
+            .to_string()
+    }
+
+    fn schedule_host_alert_expiry(&mut self, cx: &mut Context<Self>) {
+        let device_id = self.host_alert_device_id();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let Some(delay_ms) = self
+            .surface_state
+            .host_alert_expiry_delay_ms(&device_id, now_ms)
+        else {
+            self.host_alert_expiry_task = None;
+            return;
+        };
+        let wait_ms = delay_ms.saturating_add(1_000);
+        self.host_alert_expiry_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(wait_ms))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let id = app.host_alert_device_id();
+                app.surface_state
+                    .observe_host_resources(&id, chrono::Utc::now().timestamp_millis());
+                if app.surface_state.connection.connected {
+                    app.backend.fetch_host_status();
+                }
+                app.schedule_host_alert_expiry(cx);
+                cx.notify();
+            });
+        }));
+    }
+
     fn clear_approvals_and_queue_on_disconnect(&mut self, cx: &mut Context<Self>) {
         self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
         self.queue_load_seq = self.queue_load_seq.wrapping_add(1);
@@ -7663,7 +7819,9 @@ impl DeskApp {
             pane.clear_tool_approvals_on_disconnect();
             cx.notify();
         });
+        let connected = self.surface_state.connection.connected;
         self.thread_pane.update(cx, |pane, cx| {
+            pane.connected = connected;
             pane.clear_tool_approvals_and_queue_on_disconnect();
             cx.notify();
         });
@@ -8999,13 +9157,42 @@ impl DeskApp {
         });
     }
 
-    fn refresh_thread_slash_commands(&mut self, _cx: &mut Context<Self>) {
+    fn refresh_thread_slash_commands(&mut self, cx: &mut Context<Self>) {
+        let connection = self.quota_connection_generation.load(Ordering::Acquire);
+        let pane_provider = self.thread_pane.read(cx).selected_provider_id();
+        let disabled = &self.provider_accounts_state.disabled_providers;
         if let Some(sid) = self.active_session_id.clone() {
-            let key = format!("session:{sid}");
-            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
-                self.slash_commands_scope_key = Some(key.clone());
-                self.backend.load_session_slash_commands(key, sid);
+            let raw_provider = pane_provider.or_else(|| {
+                self.session_providers_slot
+                    .lock()
+                    .expect("session_providers")
+                    .get(&sid)
+                    .cloned()
+            });
+            let picker_has_catalog = !self.picker_providers.is_empty();
+            let enabled_ids: Vec<String> = self
+                .enabled_picker_providers()
+                .into_iter()
+                .map(|p| p.id)
+                .collect();
+            let provider = raw_provider.as_deref().and_then(|p| {
+                resolve_session_slash_provider(
+                    &self.provider_registry,
+                    disabled,
+                    picker_has_catalog,
+                    &enabled_ids,
+                    p,
+                )
+            });
+            let key = format!("session:{sid}:{}", provider.as_deref().unwrap_or("default"));
+            if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
+                return;
             }
+            self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+            let request_seq = self.slash_commands_request_seq;
+            self.slash_commands_scope_key = Some(key.clone());
+            self.backend
+                .load_session_slash_commands(connection, request_seq, key, sid, provider);
         } else if let Some(pid) = self
             .draft_project_slot
             .lock()
@@ -9013,24 +9200,71 @@ impl DeskApp {
             .clone()
             .or_else(|| self.active_project_id.clone())
         {
-            let provider = self
+            let draft_slot = self
+                .draft_model_slot
+                .lock()
+                .expect("draft_model")
+                .as_ref()
+                .map(|m| m.provider.clone());
+            let draft_project = self
+                .draft_models_by_project
+                .lock()
+                .expect("draft_models_by_project")
+                .get(&pid)
+                .map(|m| m.provider.clone());
+            let project_default = self
                 .project_defaults
                 .get(&pid)
-                .and_then(|d| d.provider.clone())
-                .filter(|p| !p.is_empty())
-                .unwrap_or_else(|| "claude".to_string());
-            let key = format!("project:{pid}:{provider}");
-            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
-                self.slash_commands_scope_key = Some(key.clone());
-                self.backend.load_project_slash_commands(key, pid, provider);
+                .and_then(|d| d.provider.clone());
+            let first_enabled = self
+                .enabled_picker_providers()
+                .first()
+                .map(|p| p.id.clone());
+            let provider = select_draft_slash_provider(
+                &self.provider_registry,
+                disabled,
+                &[draft_slot, draft_project, project_default, first_enabled],
+            );
+            let key = format!("project:{pid}:{}", provider.as_deref().unwrap_or("all"));
+            if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
+                return;
             }
+            self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+            let request_seq = self.slash_commands_request_seq;
+            self.slash_commands_scope_key = Some(key.clone());
+            self.backend
+                .load_project_slash_commands(connection, request_seq, key, pid, provider);
         } else {
-            let key = "global".to_string();
-            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
-                self.slash_commands_scope_key = Some(key.clone());
-                self.backend.load_global_slash_commands(key, None);
+            let draft_slot = self
+                .draft_model_slot
+                .lock()
+                .expect("draft_model")
+                .as_ref()
+                .map(|m| m.provider.clone());
+            let draft_home = self
+                .draft_home_model
+                .lock()
+                .expect("draft_home_model")
+                .as_ref()
+                .map(|m| m.provider.clone());
+            let provider = select_draft_slash_provider(
+                &self.provider_registry,
+                disabled,
+                &[draft_slot, draft_home],
+            );
+            let key = format!("global:{}", provider.as_deref().unwrap_or("all"));
+            if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
+                return;
             }
+            self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+            let request_seq = self.slash_commands_request_seq;
+            self.slash_commands_scope_key = Some(key.clone());
+            self.backend
+                .load_global_slash_commands(connection, request_seq, key, provider);
         }
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.set_slash_commands(Vec::new(), cx);
+        });
     }
 
     fn navigate_home(&mut self, session_slot: &Arc<Mutex<Option<String>>>, cx: &mut Context<Self>) {
@@ -9999,6 +10233,12 @@ impl DeskApp {
             } => {
                 self.workflow_records = Default::default();
                 self.workflow_drawer = Default::default();
+                self.slash_commands_scope_key = None;
+                self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.set_slash_commands(Vec::new(), cx);
+                });
+                self.sync_thread_side_chat_context(cx);
                 self.factory_settings = None;
                 self.factory_settings_busy = false;
                 self.factory_settings_error = None;
@@ -10017,6 +10257,13 @@ impl DeskApp {
                 );
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
+                let device_id = self.host_alert_device_id();
+                self.surface_state.set_host_resources(
+                    &device_id,
+                    None,
+                    chrono::Utc::now().timestamp_millis(),
+                );
+                self.host_alert_expiry_task = None;
                 self.connect_wizard_modal
                     .update(cx, |modal, cx| modal.reset_for_reconnect(is_remote, cx));
                 self.bots_pane.update(cx, |pane, cx| {
@@ -10075,7 +10322,6 @@ impl DeskApp {
                 }
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
-                self.backend.fetch_host_status();
                 self.setup_state.reset_for_new_connection();
                 self.setup_state.loading = true;
                 self.backend.fetch_setup_status(generation, false);
@@ -10188,7 +10434,9 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::RemoteTunnelExited { reason } => {
-                if self.backend.has_live_remote_tunnel() {
+                self.backend
+                    .reap_revoked_remote_tunnels(Some(reason.clone()));
+                if !self.connection_mode.is_remote() || self.backend.has_live_remote_tunnel() {
                     return;
                 }
                 self.previous_problems.reset_connection();
@@ -10236,6 +10484,10 @@ impl DeskApp {
                 destination,
                 reason,
             } => {
+                if let Some(host_id) = crate::host_pool::HostId::remote(&destination) {
+                    self.backend
+                        .disconnect_pool_host(&host_id, Some(reason.clone()));
+                }
                 self.previous_problems.reset_connection();
                 self.surface_state.on_transport_closed(reason.clone());
                 self.connect_wizard_modal.update(cx, |modal, cx| {
@@ -10470,13 +10722,29 @@ impl DeskApp {
                 if let Ok(st) = result
                     && self.host_status_revision_guard.accept_strict(stamp)
                 {
-                    self.surface_state
-                        .set_host_mode(st.mode, st.headless_host, st.reason);
-                    self.sync_safety_gates(cx);
+                    let device_id = self.host_alert_device_id();
+                    let converted = st
+                        .host_resources
+                        .map(crate::surface_state::convert_protocol_host_resources);
+                    self.surface_state.set_host_resources(
+                        &device_id,
+                        converted,
+                        chrono::Utc::now().timestamp_millis(),
+                    );
+                    self.schedule_host_alert_expiry(cx);
+                    if !(self.surface_state.host_mode.restarting && st.mode == HostMode::BootHold) {
+                        self.backend
+                            .update_active_host_mode_if_current(connection, st.mode);
+                        self.surface_state
+                            .set_host_mode(st.mode, st.headless_host, st.reason);
+                        self.sync_safety_gates(cx);
+                    }
                     cx.notify();
                 }
             }
             BackendMsg::HostModeChanged(mode) => {
+                self.backend
+                    .update_active_host_mode_if_current(generation, mode);
                 let host_epoch = self.backend.bump_host_status_epoch();
                 self.host_status_revision_guard
                     .advance_resync_epoch(generation, host_epoch);
@@ -10489,6 +10757,8 @@ impl DeskApp {
             BackendMsg::HostResumeResult(res) => {
                 match res {
                     Ok(resp) => {
+                        self.backend
+                            .update_active_host_mode_if_current(generation, resp.mode);
                         let host_epoch = self.backend.bump_host_status_epoch();
                         self.host_status_revision_guard
                             .advance_resync_epoch(generation, host_epoch);
@@ -11057,10 +11327,21 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SlashCommandsLoaded {
+                connection,
+                request_seq,
                 scope_key,
-                commands,
+                result,
             } => {
-                if self.slash_commands_scope_key.as_deref() == Some(scope_key.as_str()) {
+                let active_connection = self.quota_connection_generation.load(Ordering::Acquire);
+                if let Some(commands) = apply_slash_commands_loaded(
+                    active_connection,
+                    self.slash_commands_request_seq,
+                    &mut self.slash_commands_scope_key,
+                    connection,
+                    request_seq,
+                    &scope_key,
+                    result,
+                ) {
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.set_slash_commands(commands, cx);
                     });
@@ -12008,6 +12289,12 @@ impl DeskApp {
                 self.self_improvement_project_state = None;
                 self.workflow_drawer = Default::default();
                 self.workflow_records = Default::default();
+                self.slash_commands_scope_key = None;
+                self.slash_commands_request_seq = self.slash_commands_request_seq.wrapping_add(1);
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.set_slash_commands(Vec::new(), cx);
+                });
+                self.sync_thread_side_chat_context(cx);
                 self.resolved_inbox.clear();
                 self.last_snapshot_inbox.clear();
                 self.last_resolved_inbox_seq = 0;
@@ -13179,6 +13466,7 @@ impl DeskApp {
                 }
                 cx.notify();
             }
+            BackendMsg::HostSessionStarted { .. } => {}
             BackendMsg::SessionStarted(result) => match result {
                 Ok(StartSessionOutcome::Started { session_id, .. })
                 | Ok(StartSessionOutcome::Queued { session_id, .. })
@@ -14719,6 +15007,7 @@ impl DeskApp {
                 }
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     self.sync_thread_model_picker(cx);
+                    self.refresh_thread_slash_commands(cx);
                 }
             }
             BackendMsg::SessionModelPatchFailed {
@@ -14749,6 +15038,7 @@ impl DeskApp {
                     self.fail_limit_switch_patch(&session_id, patch_gen, &message, cx);
                 if matched && self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     self.sync_thread_model_picker(cx);
+                    self.refresh_thread_slash_commands(cx);
                     if !is_limit_switch {
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.error_message = Some(message);
@@ -17640,7 +17930,10 @@ impl DeskApp {
                 &settings_doc.models,
             );
             let response_style = settings_doc.response_style.clone();
+            let gen_id = self.quota_connection_generation.load(Ordering::Acquire);
             let snap_caps = snap.capabilities.clone();
+            self.backend
+                .update_active_host_capabilities_if_current(gen_id, snap_caps.clone());
             self.settings_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
                 p.sync_from_snapshot(
@@ -17714,6 +18007,8 @@ impl DeskApp {
                 self.backend.load_provider_cli_updates(gen_id, cli_ids);
             }
             if let Some(mode) = snap.host_mode {
+                self.backend
+                    .update_active_host_mode_if_current(gen_id, mode);
                 let headless =
                     self.surface_state.host_mode.headless_host || self.connection_mode.is_remote();
                 self.surface_state.set_snapshot_host_mode(mode, headless);
@@ -18781,8 +19076,6 @@ impl DeskApp {
         self.project_defaults = project_defaults;
         self.project_paths = project_paths;
         self.sync_pane_workspace_roots(cx);
-        self.sync_thread_side_chat_context(cx);
-        self.refresh_thread_slash_commands(cx);
         if let Some(active_sid) = self.active_session_id.clone() {
             let (repo_label, branch, worktree_path) =
                 self.resolve_workspace_context_for_session(&active_sid);
@@ -18897,6 +19190,8 @@ impl DeskApp {
             self.bench.lock().expect("bench").update_seq(seq);
         }
         self.workflow_records = state.snapshot.map(Into::into).unwrap_or_default();
+        self.sync_thread_side_chat_context(cx);
+        self.refresh_thread_slash_commands(cx);
         cx.notify();
     }
 }
@@ -19560,9 +19855,18 @@ impl DeskApp {
 
     fn sync_thread_work_items_writable(&self, cx: &mut Context<Self>) {
         let writable = self.surface_state.can_mutate();
+        let connected = self.surface_state.connection.connected;
         self.thread_pane.update(cx, |pane, cx| {
+            let mut changed = false;
             if pane.work_items_connection_writable != writable {
                 pane.work_items_connection_writable = writable;
+                changed = true;
+            }
+            if pane.connected != connected {
+                pane.connected = connected;
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
         });
@@ -21971,9 +22275,8 @@ impl DeskApp {
     }
 
     fn host_came_back(&mut self) {
-        if self.surface_state.host_reconnected() {
-            self.backend.fetch_host_status();
-        }
+        let _ = self.surface_state.host_reconnected();
+        self.backend.fetch_host_status();
         self.action_notice.take_if(|(text, _)| {
             [true, false]
                 .map(host_resume_notice)
@@ -25267,6 +25570,7 @@ fn build_status_bar_element(
                         .child(note.clone()),
                 );
             }
+            let mut tip_parts = Vec::new();
             for (win_idx, win) in windows.enumerate() {
                 if win_idx > 0 {
                     item = item.child(
@@ -25277,7 +25581,7 @@ fn build_status_bar_element(
                     );
                 }
                 let win_color = status_bar_window_tone_color(win, palette);
-                let win_label = format_status_bar_window_label(win, win_idx, width_tier);
+                let win_label = format_status_bar_window_label(win);
                 let show_reset = width_tier == StatusBarWidthTier::Wide
                     || (width_tier == StatusBarWidthTier::Medium && win_idx == 0);
                 let severity = win.severity_label_ko.as_deref().filter(|_| {
@@ -25285,6 +25589,9 @@ fn build_status_bar_element(
                         || win.remaining_percent.is_none()
                         || width_tier != StatusBarWidthTier::Narrow
                 });
+                if let Some(tip) = status_bar_window_tooltip(&win_label, win) {
+                    tip_parts.push(tip);
+                }
                 item = item.child(crate::ui_components::render_shell_quota_window(
                     win_label,
                     win.remaining_percent,
@@ -25295,14 +25602,14 @@ fn build_status_bar_element(
                     palette,
                 ));
             }
+            if !tip_parts.is_empty() {
+                item = item.tooltip(crate::ui_components::build_room_hint_tooltip(
+                    tip_parts.join(" / "),
+                    palette,
+                ));
+            }
         } else {
-            let pct_color = if meter.is_limited {
-                palette.failed
-            } else if meter.is_warning {
-                palette.needs
-            } else {
-                palette.text_tertiary
-            };
+            let pct_color = status_bar_no_window_tone_color(&meter, palette);
             let status_text = match meter.status_label_ko.as_deref() {
                 Some("로그아웃됨") => "⚠ 로그아웃됨".to_string(),
                 Some(text) => text.to_string(),
@@ -26353,6 +26660,103 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(host_banner);
         }
 
+        let host_device_id = self.host_alert_device_id();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.surface_state
+            .observe_host_resources(&host_device_id, now_ms);
+        if let Some(notice) = self
+            .surface_state
+            .visible_host_resource_notice(&host_device_id, now_ms)
+        {
+            let menu_open = self.surface_state.host_alert_menu_open;
+            let snooze_slot = notice.can_snooze.then(|| {
+                let device_clear = host_device_id.clone();
+                let device_hour = host_device_id.clone();
+                let mut row = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .id("host-alert-more")
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s2))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.surface_state.host_alert_menu_open =
+                                    !this.surface_state.host_alert_menu_open;
+                                cx.notify();
+                            }))
+                            .child(if menu_open { "접기" } else { "더 보기" }),
+                    );
+                if menu_open {
+                    row = row
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child("이 기기에서 숨기기"),
+                        )
+                        .child(
+                            div()
+                                .id("host-alert-snooze-clear")
+                                .px(px(space::S2U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s3))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.surface_state
+                                        .snooze_host_alert_until_clear(&device_clear);
+                                    cx.notify();
+                                }))
+                                .child("풀릴 때까지"),
+                        )
+                        .child(
+                            div()
+                                .id("host-alert-snooze-hour")
+                                .px(px(space::S2U))
+                                .py(px(space::S0_5U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s3))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let now_ms = chrono::Utc::now().timestamp_millis();
+                                    if this
+                                        .surface_state
+                                        .snooze_host_alert_for_hour(&device_hour, now_ms)
+                                    {
+                                        this.schedule_host_alert_expiry(cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("1시간"),
+                        );
+                }
+                row.into_any_element()
+            });
+            workspace_col =
+                workspace_col.child(div().w_full().flex_shrink_0().px(px(space::S4U)).child(
+                    ui_components::nara::nara_host_notice_box_with_snooze(
+                        &notice,
+                        self.display_lang,
+                        menu_open,
+                        snooze_slot,
+                        palette,
+                    ),
+                ));
+        }
+
         let unavailable_caps = collect_unavailable_capabilities(
             self.capabilities.as_ref(),
             workspace_capabilities(
@@ -26764,7 +27168,9 @@ impl Render for DeskApp {
                         } else {
                             let strip =
                                 self.subscription_strip(&subscriptions, visible, palette, cx);
+                            let connected = self.surface_state.connection.connected;
                             self.task_pane.update(cx, |pane, cx| {
+                                pane.connected = connected;
                                 pane.render_sidebar(window, cx, Some(strip))
                                     .into_any_element()
                             })
@@ -27240,13 +27646,17 @@ pub fn run() -> Result<()> {
         match resolved {
             StartupBootstrapOutcome::RemoteConnected(attached) => {
                 bench.lock().expect("bench").mark_auto_discovered(false);
-                backend.set_remote_tunnel(Some(attached.tunnel));
                 let mode = ConnectionMode::Remote {
                     destination: attached.destination,
                     instance_id: attached.instance_id,
                     local_port: attached.local_port,
                 };
-                backend.connect_client_with_mode(attached.client, mode.clone());
+                backend.connect_client_with_host_state(
+                    attached.client,
+                    mode.clone(),
+                    attached.host_mode,
+                    Some(attached.tunnel),
+                );
                 (None, mode, attached.host_mode, None)
             }
             StartupBootstrapOutcome::RemoteFailed(failure) => {
@@ -27278,8 +27688,12 @@ pub fn run() -> Result<()> {
                         .expect("bench")
                         .mark_auto_discovered(conn.auto_discovered);
                     backend.set_managed_server_supervised(conn.managed_server, args.clone());
-                    backend.set_remote_tunnel(conn.remote_tunnel);
-                    backend.connect_client_with_mode(conn.client, conn.connection_mode.clone());
+                    backend.connect_client_with_host_state(
+                        conn.client,
+                        conn.connection_mode.clone(),
+                        conn.initial_host_mode,
+                        conn.remote_tunnel,
+                    );
                     (None, conn.connection_mode, conn.initial_host_mode, None)
                 }
                 ResolvedConnection::DiscoveryFailed { error } => {
@@ -30506,6 +30920,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(0),
                     resets_at_short: Some("12/1 13:00".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: Some("없음".to_string()),
                     is_warning: false,
                     is_limited: true,
@@ -30515,6 +30931,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(0),
                     resets_at_short: Some("12/1 13:00".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: Some("없음".to_string()),
                     is_warning: false,
                     is_limited: true,
@@ -30533,6 +30951,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(45),
                     resets_at_short: Some("12/3 15:52".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: None,
                     is_warning: false,
                     is_limited: false,
@@ -30542,6 +30962,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(45),
                     resets_at_short: Some("12/3 15:52".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: None,
                     is_warning: false,
                     is_limited: false,
@@ -30560,6 +30982,8 @@ mod tests {
                     window_label_ko: "주간 남음".to_string(),
                     remaining_percent: Some(21),
                     resets_at_short: Some("12/3".to_string()),
+                    resets_countdown_ko: None,
+                    measured_at_ko: None,
                     severity_label_ko: Some("적음".to_string()),
                     is_warning: true,
                     is_limited: false,
@@ -30570,6 +30994,8 @@ mod tests {
                         window_label_ko: "5시간 남음".to_string(),
                         remaining_percent: Some(74),
                         resets_at_short: Some("11/30 13:30".to_string()),
+                        resets_countdown_ko: None,
+                        measured_at_ko: None,
                         severity_label_ko: None,
                         is_warning: false,
                         is_limited: false,
@@ -30579,6 +31005,8 @@ mod tests {
                         window_label_ko: "주간 남음".to_string(),
                         remaining_percent: Some(21),
                         resets_at_short: Some("12/3".to_string()),
+                        resets_countdown_ko: None,
+                        measured_at_ko: None,
                         severity_label_ko: Some("적음".to_string()),
                         is_warning: true,
                         is_limited: false,
@@ -30614,14 +31042,57 @@ mod tests {
         let mut windows = status_bar_meter_windows(&meters[2]);
         let gemini_weekly = windows.next().unwrap();
         assert!(windows.next().is_none());
-        assert_eq!(
-            format_status_bar_window_label(gemini_weekly, 0, StatusBarWidthTier::Wide),
-            "주간 남음"
+        assert_eq!(format_status_bar_window_label(gemini_weekly), "주간");
+        let tip = status_bar_window_tooltip(
+            "5시간",
+            &StatusBarQuotaWindow {
+                window_id: "5h".into(),
+                window_label_ko: "5시간 남음".into(),
+                remaining_percent: Some(50),
+                resets_countdown_ko: Some("초기화까지 2시간".into()),
+                measured_at_ko: Some("잰 시각 14:00".into()),
+                ..Default::default()
+            },
         );
         assert_eq!(
-            format_status_bar_window_label(gemini_weekly, 0, StatusBarWidthTier::Narrow),
-            "주간"
+            tip.as_deref(),
+            Some("5시간 · 초기화까지 2시간 · 잰 시각 14:00")
         );
+        let dark = ThemePalette::for_mode(ThemeMode::Dark);
+        assert_eq!(
+            status_bar_no_window_tone_color(&meters[3], dark),
+            dark.needs
+        );
+        let exhausted_meter = StatusBarQuotaMeter {
+            is_limited: true,
+            is_warning: false,
+            remaining_percent: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            status_bar_no_window_tone_color(&exhausted_meter, dark),
+            dark.failed
+        );
+        assert_eq!(status_bar_window_tone_color(gemini_weekly, dark), dark.fg3);
+        let restricted_with_left = StatusBarQuotaWindow {
+            window_id: "5h".into(),
+            window_label_ko: "5시간 남음".into(),
+            remaining_percent: Some(25),
+            is_limited: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            status_bar_window_tone_color(&restricted_with_left, dark),
+            dark.fg3
+        );
+        let exhausted = StatusBarQuotaWindow {
+            window_id: "weekly".into(),
+            window_label_ko: "주간 남음".into(),
+            remaining_percent: Some(0),
+            is_limited: true,
+            ..Default::default()
+        };
+        assert_eq!(status_bar_window_tone_color(&exhausted, dark), dark.failed);
 
         let mut short_window_limited = meters[2].clone();
         short_window_limited.windows[0].is_limited = true;
@@ -30631,6 +31102,8 @@ mod tests {
             remaining_percent: None,
             severity_label_ko: Some("사용 제한".into()),
             resets_at_short: None,
+            resets_countdown_ko: None,
+            measured_at_ko: None,
             is_warning: false,
             is_limited: true,
         });
@@ -34194,6 +34667,117 @@ mod tests {
                 Some(NaraAutonomyLevel::Full),
             ),
             Some(NaraAutonomyLevel::Full)
+        );
+    }
+
+    #[test]
+    fn slash_commands_loaded_drops_stale_seq_old_connection_and_clears_key_on_error() {
+        let cmd = |name: &str| desk_protocol::SlashCommand {
+            name: name.to_string(),
+            description: String::new(),
+            kind: desk_protocol::SlashCommandKind::Command,
+            provider: None,
+            argument_hint: None,
+        };
+
+        let mut scope = Some("project:p1:alpha".to_string());
+        assert_eq!(
+            apply_slash_commands_loaded(
+                2,
+                3,
+                &mut scope,
+                2,
+                1,
+                "project:p1:alpha",
+                Ok(vec![cmd("stale-a")]),
+            ),
+            None
+        );
+        assert_eq!(scope.as_deref(), Some("project:p1:alpha"));
+
+        assert_eq!(
+            apply_slash_commands_loaded(
+                2,
+                3,
+                &mut scope,
+                1,
+                3,
+                "project:p1:alpha",
+                Ok(vec![cmd("old-conn")]),
+            ),
+            None
+        );
+        assert_eq!(scope.as_deref(), Some("project:p1:alpha"));
+
+        assert_eq!(
+            apply_slash_commands_loaded(
+                2,
+                3,
+                &mut scope,
+                2,
+                3,
+                "project:p1:alpha",
+                Err("network error".to_string()),
+            ),
+            None
+        );
+        assert_eq!(scope, None);
+
+        let mut scope_ok = Some("project:p1:alpha".to_string());
+        let loaded = apply_slash_commands_loaded(
+            2,
+            4,
+            &mut scope_ok,
+            2,
+            4,
+            "project:p1:alpha",
+            Ok(vec![cmd("fresh-a")]),
+        )
+        .expect("latest matching response");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "fresh-a");
+    }
+
+    #[test]
+    fn draft_slash_provider_skips_auto_and_disabled_candidates() {
+        let registry = desk_protocol::ProviderRegistry::default();
+        let disabled = vec!["alpha".to_string()];
+        assert_eq!(
+            select_draft_slash_provider(
+                &registry,
+                &disabled,
+                &[
+                    Some("auto".to_string()),
+                    Some("alpha".to_string()),
+                    Some("beta".to_string()),
+                ],
+            ),
+            Some("beta".to_string())
+        );
+        assert_eq!(
+            select_draft_slash_provider(
+                &registry,
+                &disabled,
+                &[Some("AUTO".to_string()), Some("alpha".to_string())],
+            ),
+            None
+        );
+        let enabled_ids = vec!["beta".to_string()];
+        assert_eq!(
+            resolve_session_slash_provider(&registry, &disabled, true, &enabled_ids, "alpha"),
+            None
+        );
+        assert_eq!(
+            resolve_session_slash_provider(&registry, &disabled, true, &enabled_ids, "beta"),
+            Some("beta".to_string())
+        );
+        assert_eq!(
+            resolve_session_slash_provider(&registry, &disabled, false, &[], "alpha"),
+            Some("alpha".to_string())
+        );
+        assert_eq!(
+            resolve_session_slash_provider(&registry, &disabled, true, &[], "alpha"),
+            None
         );
     }
 }

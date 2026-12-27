@@ -687,6 +687,16 @@ pub fn nara_host_notice_box(
     lang: NaraDisplayLang,
     palette: &ThemePalette,
 ) -> Div {
+    nara_host_notice_box_with_snooze(notice, lang, false, None, palette)
+}
+
+pub fn nara_host_notice_box_with_snooze(
+    notice: &HostResourceNotice,
+    lang: NaraDisplayLang,
+    menu_open: bool,
+    snooze_actions_slot: Option<AnyElement>,
+    palette: &ThemePalette,
+) -> Div {
     let mut text = div()
         .w(px(nara_layout::HOST_ALERT_WIDTH_PX - space::S8U))
         .flex_shrink_0()
@@ -765,6 +775,57 @@ pub fn nara_host_notice_box(
                     false,
                     palette,
                 )),
+        );
+    } else if notice.can_snooze {
+        let controls = match snooze_actions_slot {
+            Some(slot) => slot,
+            None => {
+                let mut row = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(render_action_button(
+                        lang.text(
+                            if menu_open { "접기" } else { "더 보기" },
+                            if menu_open { "Less" } else { "More" },
+                        ),
+                        false,
+                        false,
+                        palette,
+                    ));
+                if menu_open {
+                    row = row
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(lang.text("이 기기에서 숨기기", "Hide on this device")),
+                        )
+                        .child(render_action_button(
+                            lang.text("풀릴 때까지", "Until it clears"),
+                            false,
+                            false,
+                            palette,
+                        ))
+                        .child(render_action_button(
+                            lang.text("1시간", "1 hour"),
+                            false,
+                            false,
+                            palette,
+                        ));
+                }
+                row.into_any_element()
+            }
+        };
+        outer = outer.child(
+            div()
+                .w_full()
+                .pl(px(space::S7U))
+                .pt(px(space::S1U))
+                .child(controls),
         );
     }
     outer

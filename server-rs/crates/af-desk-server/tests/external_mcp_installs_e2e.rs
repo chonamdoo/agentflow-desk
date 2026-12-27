@@ -3327,3 +3327,263 @@ done
 
     srv.shutdown();
 }
+
+#[tokio::test]
+async fn remote_http_mcp_oauth_routes_refresh_rotate_fail_closed_and_cleanup_vault() {
+    let srv = TestServer::start("oauth-routes").await;
+    let db = Arc::clone(srv.state.db.as_ref().expect("db"));
+    let vault = Arc::clone(&srv.state.vault);
+
+    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let mode_srv = Arc::clone(&mode);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock");
+    let mock_port = listener.local_addr().expect("addr").port();
+    let mock_base = format!("http://127.0.0.1:{mock_port}");
+    let leaked_marker = "E2E_OAUTH_SECRET_BODY_DO_NOT_LEAK";
+    let mock_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mode = Arc::clone(&mode_srv);
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let mode = Arc::clone(&mode);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        let auth = req
+                            .headers()
+                            .get(AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string);
+                        let raw_body = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default();
+                        let req_json: Value =
+                            serde_json::from_slice(&raw_body).unwrap_or(json!({}));
+                        let (status, resp_body) = if path == "/oauth/token" {
+                            if mode.load(Ordering::SeqCst) == 0 {
+                                (
+                                    200,
+                                    json!({
+                                        "access_token": "e2e-at-rotated",
+                                        "refresh_token": "e2e-rt-rotated",
+                                        "expires_in": 3600,
+                                        "token_type": "Bearer",
+                                    })
+                                    .to_string(),
+                                )
+                            } else {
+                                (
+                                    400,
+                                    json!({
+                                        "error": "invalid_grant",
+                                        "error_description": leaked_marker,
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                        } else if path == "/mcp" {
+                            if auth.as_deref() != Some("Bearer e2e-at-rotated") {
+                                (401, json!({ "error": "unauthorized" }).to_string())
+                            } else if req_json["method"] == "initialize" {
+                                (
+                                        200,
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req_json["id"],
+                                            "result": {
+                                                "protocolVersion": "2025-03-26",
+                                                "serverInfo": { "name": "mock-oauth", "version": "1.0.0" }
+                                            }
+                                        })
+                                        .to_string(),
+                                    )
+                            } else {
+                                (
+                                    200,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_json["id"],
+                                        "result": { "tools": [] }
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                        } else {
+                            (404, "{}".to_string())
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(status)
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Full::new(Bytes::from(resp_body)))
+                                .expect("resp"),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let install_id = "e2e-http-oauth";
+    let (st_install, install_body) = srv
+        .send(
+            Method::POST,
+            "/api/mcp-marketplace/install",
+            Some(json!({
+                "installId": install_id,
+                "catalogId": "custom",
+                "name": "Remote OAuth",
+                "confirmedByOwner": true,
+                "transport": "streamable-http",
+                "riskTier": "read_only",
+                "spec": { "type": "http", "url": format!("{mock_base}/mcp") },
+                "oauth": {
+                    "accessToken": "e2e-at-initial",
+                    "refreshToken": "e2e-rt-initial",
+                    "tokenEndpoint": format!("{mock_base}/oauth/token"),
+                    "clientId": "e2e-client",
+                    "clientSecret": "e2e-client-secret",
+                    "expiresAt": now_ms + 10_000,
+                },
+                "targetProviders": [],
+                "targetBotIds": [],
+            })),
+        )
+        .await;
+    assert_eq!(st_install, StatusCode::CREATED, "{install_body}");
+    let install_str = install_body.to_string();
+    assert!(!install_str.contains("e2e-at-initial"));
+    assert!(!install_str.contains("e2e-rt-initial"));
+    assert!(!install_str.contains("e2e-client-secret"));
+    assert_eq!(install_body["install"]["oauth"]["authStatus"], "expiring");
+    assert_eq!(install_body["install"]["oauth"]["hasRefreshToken"], true);
+
+    let first_vault_key = install_body["install"]["vaultRefs"]["oauthToken"]
+        .as_str()
+        .expect("oauthToken ref")
+        .strip_prefix("vault:")
+        .expect("vault: prefix")
+        .to_string();
+    assert!(vault.get_secret(&first_vault_key).is_some());
+
+    let db_raw = db
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT spec_without_secrets_json || vault_refs_json FROM mcp_marketplace_installs WHERE install_id = ?1",
+                [install_id],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("query raw db");
+    assert!(!db_raw.contains("e2e-at-initial"));
+    assert!(!db_raw.contains("e2e-rt-initial"));
+    assert!(!db_raw.contains("e2e-client-secret"));
+
+    let (st_list, list_body) = srv
+        .send(Method::GET, "/api/mcp-marketplace/installs", None)
+        .await;
+    assert_eq!(st_list, StatusCode::OK, "{list_body}");
+    let listed = list_body["installs"]
+        .as_array()
+        .expect("installs array")
+        .iter()
+        .find(|v| v["installId"] == install_id)
+        .expect("listed install");
+    assert_eq!(listed["oauth"]["authStatus"], "expiring");
+    assert!(!listed.to_string().contains("e2e-at-initial"));
+
+    let (st_test, test_body) = srv
+        .send(
+            Method::POST,
+            &format!("/api/mcp-marketplace/installs/{install_id}/test"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_test, StatusCode::OK, "{test_body}");
+    assert_eq!(test_body["install"]["lastTestOk"], true, "{test_body}");
+    assert_eq!(test_body["install"]["oauth"]["authStatus"], "connected");
+    assert!(!test_body.to_string().contains("e2e-at-rotated"));
+    assert!(!test_body.to_string().contains("e2e-rt-rotated"));
+
+    let (st_put, put_body) = srv
+        .send(
+            Method::PUT,
+            &format!("/api/mcp-marketplace/installs/{install_id}/oauth/token"),
+            Some(json!({
+                "confirmedByOwner": true,
+                "accessToken": "e2e-at-replaced",
+                "refreshToken": "e2e-rt-replaced",
+                "tokenEndpoint": format!("{mock_base}/oauth/token"),
+                "clientId": "e2e-client-2",
+                "expiresAt": now_ms + 300_000,
+            })),
+        )
+        .await;
+    assert_eq!(st_put, StatusCode::OK, "{put_body}");
+    assert!(put_body["install"]["lastTestOk"].is_null());
+    assert!(!put_body.to_string().contains("e2e-at-replaced"));
+    assert!(!put_body.to_string().contains("e2e-rt-replaced"));
+    let second_vault_key = put_body["install"]["vaultRefs"]["oauthToken"]
+        .as_str()
+        .expect("second oauthToken ref")
+        .strip_prefix("vault:")
+        .expect("vault: prefix")
+        .to_string();
+    assert_ne!(first_vault_key, second_vault_key);
+    assert!(vault.get_secret(&first_vault_key).is_none());
+    assert!(vault.get_secret(&second_vault_key).is_some());
+
+    mode.store(1, Ordering::SeqCst);
+    let (st_ref, ref_body) = srv
+        .send(
+            Method::POST,
+            &format!("/api/mcp-marketplace/installs/{install_id}/oauth/refresh"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_ref, StatusCode::CONFLICT, "{ref_body}");
+    assert_eq!(ref_body["error"]["code"], "mcp_oauth_reauth_required");
+    assert!(!ref_body.to_string().contains(leaked_marker));
+    assert!(!ref_body.to_string().contains("e2e-rt-replaced"));
+
+    let (st_list2, list_body2) = srv
+        .send(Method::GET, "/api/mcp-marketplace/installs", None)
+        .await;
+    assert_eq!(st_list2, StatusCode::OK, "{list_body2}");
+    let listed2 = list_body2["installs"]
+        .as_array()
+        .expect("installs array")
+        .iter()
+        .find(|v| v["installId"] == install_id)
+        .expect("listed install 2");
+    assert_eq!(listed2["oauth"]["authStatus"], "needs_reauth");
+    assert_eq!(listed2["oauth"]["hasRefreshToken"], false);
+
+    let (st_del, _) = srv
+        .send(
+            Method::DELETE,
+            &format!("/api/mcp-marketplace/installs/{install_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st_del, StatusCode::OK);
+    assert!(vault.get_secret(&second_vault_key).is_none());
+
+    mock_task.abort();
+    srv.shutdown();
+}

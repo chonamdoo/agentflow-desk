@@ -795,10 +795,7 @@ async fn never_seen_client_reads_every_page_and_starts_a_user_made_workflow() {
     let mut unknown_worker = start_args("req-unseen-worker", Some(AD_FLOW));
     unknown_worker["provider"] = json!("brand-new-agent");
     let refused = client.tool("start_session", unknown_worker).await;
-    assert_eq!(
-        error_code(&refused).as_deref(),
-        Some("unsupported_af_coding_provider")
-    );
+    assert_eq!(error_code(&refused).as_deref(), Some("unknown_provider"));
     assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
 
     let started = client

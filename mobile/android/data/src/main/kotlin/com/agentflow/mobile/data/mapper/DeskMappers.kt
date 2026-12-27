@@ -1111,6 +1111,7 @@ object DeskMappers {
             sender = dto.sender?.trim()?.takeIf { it.isNotEmpty() },
             createdAt = dto.createdAt,
             editable = dto.editable,
+            held = dto.state == "held",
         )
     }
 
@@ -1128,6 +1129,7 @@ object DeskMappers {
                     sender = mapped?.sender ?: q.sender?.trim()?.takeIf { it.isNotEmpty() },
                     createdAt = mapped?.createdAt ?: q.createdAt,
                     editable = (mapped?.editable ?: q.editable) == true,
+                    held = q.state == "held",
                 )
             }
             .toImmutableList()
