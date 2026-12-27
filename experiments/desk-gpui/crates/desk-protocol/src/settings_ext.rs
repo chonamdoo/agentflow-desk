@@ -1055,6 +1055,8 @@ pub struct UpdateStatusResponse {
     pub can_rollback: Option<bool>,
     #[serde(default)]
     pub warning: Option<String>,
+    #[serde(default)]
+    pub check_configured: Option<bool>,
 }
 
 impl UpdateStatusResponse {
