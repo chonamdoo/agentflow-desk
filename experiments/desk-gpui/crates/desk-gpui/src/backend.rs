@@ -748,6 +748,8 @@ pub enum BackendMsg {
     ImagePreviewNext,
     ImagePreviewSelect(usize),
     CloseImagePreview,
+    OpenLiveSurfaceRightPanel,
+    CloseLiveSurfaceRightPanel,
     SessionStarted(Result<StartSessionOutcome, String>),
     HostSessionStarted {
         host_id: HostId,
@@ -1018,7 +1020,7 @@ pub enum BackendMsg {
     BotResultChecklistLoaded {
         bot_id: String,
         block_id: String,
-        result: Result<desk_protocol::parity::BotResultChecklistView, String>,
+        result: Result<desk_protocol::parity::BotResultChecklistView, (bool, String)>,
     },
     BotResultChecklistItemPatched {
         bot_id: String,
@@ -1152,6 +1154,16 @@ pub enum BackendMsg {
     ProviderAccountProbeStarted(u64, u64, String),
     ProviderAccountActionResult(u64, u64, Result<(), String>),
     ProviderSettingsTabSelected(crate::provider_accounts_view::ProviderSettingsTab),
+    SetProviderOwnerAutoRotate {
+        generation: u64,
+        provider_id: String,
+        enabled: bool,
+    },
+    SetProviderProactiveSwitchPct {
+        generation: u64,
+        provider_id: String,
+        pct: Option<u8>,
+    },
     OpenProviderCliUpdatesTab,
     ProviderAccountImpactStarted(
         u64,
@@ -1536,6 +1548,7 @@ impl BackendMsg {
                 | Self::BotDashboardLoaded { .. }
                 | Self::BotMemoryLoaded { .. }
                 | Self::BotMemoryMutationFailed { .. }
+                | Self::ProjectPmStartedFresh { .. }
                 | Self::ProjectMaterialsLoaded { .. }
                 | Self::ProjectMaterialDetailLoaded { .. }
                 | Self::BotResultChecklistLoaded { .. }
@@ -1606,6 +1619,8 @@ impl BackendMsg {
             | Self::ProviderCliAutoUpdateSaved { generation, .. }
             | Self::ProviderCliReinstallStarted { generation, .. }
             | Self::ProviderCliReinstallResult { generation, .. }
+            | Self::SetProviderOwnerAutoRotate { generation, .. }
+            | Self::SetProviderProactiveSwitchPct { generation, .. }
             | Self::ProviderFailoverToast(generation, _)
             | Self::ProviderLimitReached(generation, _)
             | Self::PersonalAssistChanged {
@@ -5147,14 +5162,15 @@ impl BackendController {
     }
 
     pub fn start_fresh_project_pm(&self, project_id: String, session_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::ProjectPmStartedFresh {
+        let (client, tx) = self.scoped_client();
+        let raw_tx = self.ui_tx.clone();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ProjectPmStartedFresh {
                 project_id,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
         };
-        let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
             let result = match client
@@ -5162,7 +5178,7 @@ impl BackendController {
                 .await
             {
                 Ok(new_sid) => {
-                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    refresh_snapshot_and_emit(&client, &rt_slot, &raw_tx).await;
                     Ok(new_sid)
                 }
                 Err(err) => Err(err.to_string()),
@@ -9315,8 +9331,11 @@ impl BackendController {
                 Some(client) => client
                     .get_bot_result_checklist(&bot_id, &block_id)
                     .await
-                    .map_err(|err| err.to_string()),
-                None => Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+                    .map_err(|err| {
+                        let not_found = matches!(err, DeskError::HttpStatus { status: 404, .. });
+                        (not_found, err.to_string())
+                    }),
+                None => Err((false, "Nara 서버에 연결되지 않았습니다.".to_string())),
             };
             let _ = tx
                 .send(BackendMsg::BotResultChecklistLoaded {

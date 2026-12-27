@@ -39,6 +39,7 @@ pub mod incident_approvals;
 pub mod inline_genui;
 pub mod inline_report;
 mod live_game;
+pub mod live_surface;
 pub mod liveness;
 pub mod lsp;
 pub mod mcp;
@@ -331,14 +332,16 @@ pub use personal_connections::{
 pub use provider_accounts::{
     AccountAuthState, AccountIdentitySource, AccountIsolationStatus, AccountLoginCommandResponse,
     AccountQuotaSnapshot, AccountUsageMeta, AccountVerificationState, AutoFailoverScopes,
-    CreateProviderAccountRequest, FailoverModelRef, HostCompatibility, HostDeploymentKind,
-    ProfileIsolation, ProviderAccount, ProviderAccountAuthMode, ProviderAccountImpactAutomation,
+    BILLING_INACTIVE_FAILURE_CLASS, CreateProviderAccountRequest, FailoverModelRef,
+    HostCompatibility, HostDeploymentKind, ProfileIsolation, ProviderAccount,
+    ProviderAccountAuthMode, ProviderAccountCapabilities, ProviderAccountImpactAutomation,
     ProviderAccountImpactBlockingWork, ProviderAccountImpactCapabilities,
     ProviderAccountImpactPreservedRecords, ProviderAccountImpactProject,
     ProviderAccountImpactResponse, ProviderAccountImpactScheduledJob,
     ProviderAccountLogoutResponse, ProviderAccountStatus, ProviderAccountWithStatus,
     ProviderAccountsListResponse, ProviderFailoverEndpoint, ProviderFailoverEvent, RateLimitWindow,
-    RateLimitsResponse, UpdateProviderAccountRequest, parse_provider_failover_event,
+    RateLimitsResponse, UpdateProviderAccountRequest, is_billing_inactive_failure_class,
+    parse_provider_failover_event,
 };
 pub use provider_cli_update::{
     ProviderCliAutoUpdateSaveOutcome, ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck,
@@ -400,23 +403,27 @@ pub use sessions::{
     UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
 };
 pub use settings_ext::{
-    ActiveImageEngine, AppearanceSettings, AutomationsSettings, AutonomySettings,
-    CompactionSettings, CustomModelEntry, DeleteSecretResponse, DictationSettings,
-    FollowupsSettings, GitHubConnectionResponse, IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT,
+    ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT, ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT, ActiveImageEngine,
+    AppearanceSettings, AutomationsSettings, AutonomySettings, CompactionSettings,
+    CustomModelEntry, DeleteSecretResponse, DictationSettings, FollowupsSettings,
+    GitHubConnectionResponse, IDLE_COMPACTION_DEFAULT_MIN_USED_PERCENT,
     IDLE_COMPACTION_MIN_USED_PERCENT_CEILING, IDLE_COMPACTION_MIN_USED_PERCENT_FLOOR,
     ImageArtifactRef, ImageEngineInfo, ImageEnginesResponse, ImageGenerationOverride,
     ImageGenerationSettings, ImageTestError, ImageTestResponse, ImageUsageSummary,
     InstalledVersionInfo, KillSwitchResponse, LocalDictationSettings, LocalVoiceModel,
     MAX_RESPONSE_STYLE_CUSTOM_CHARS, MobileSettings, ModelPickerSettings, NetworkPutRequest,
-    NetworkSettingsResponse, NotificationCategories, NotificationSettings, ProjectPatchResult,
-    ProjectSettingsPatch, ProvidersSettings, PutSecretResponse, QuietHoursWindow,
+    NetworkSettingsResponse, NotificationCategories, NotificationSettings,
+    PROACTIVE_SWITCH_PRESET_PCTS, ProjectPatchResult, ProjectSettingsPatch,
+    ProviderAccountFailoverPolicy, ProvidersSettings, PutSecretResponse, QuietHoursWindow,
     RESPONSE_STYLE_PRESETS, ReadAloudSettings, RefreshProviderModelsResponse,
     ResponseStyleSettings, RoleDefaults, SecretEntryStatus, SecretsListResponse,
     SessionBehaviorSettings, SettingsDocument, TokenSaverLevel, TokenSaverProjectOverride,
     TokenSaverRoleDefaults, TokenSaverSettings, UpdateActionResponse, UpdateMode,
     UpdateModeSettings, UpdateNotesResponse, UpdateStatusResponse, UtilityJobsSettings,
     UtilityModelSettings, VoiceEntry, VoiceInventoryResponse, VoiceSettings, WorktreeSettings,
-    is_valid_http_endpoint_host, validate_network_password, validate_secret_key,
+    build_account_failover_proactive_pct_patch, build_account_failover_settings_patch,
+    is_valid_account_failover_provider_key, is_valid_http_endpoint_host,
+    is_valid_proactive_switch_remaining_pct, validate_network_password, validate_secret_key,
 };
 pub use setup::{
     BrokenExecutable, BrokenExecutableCode, SetupCheck, SetupCheckState, SetupCommand,

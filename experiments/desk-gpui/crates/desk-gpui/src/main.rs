@@ -2556,6 +2556,23 @@ pub(crate) fn home_start_fresh_button_label(starting_fresh: bool) -> &'static st
     }
 }
 
+pub(crate) fn start_fresh_pm_block_reason(
+    status: &str,
+    open_requests: usize,
+) -> Option<&'static str> {
+    let normalized = status.trim().to_ascii_lowercase();
+    if normalized == "waiting" || open_requests > 0 {
+        return Some("열려 있는 담당 PM 질문이나 승인을 먼저 처리해 주세요.");
+    }
+    if normalized == "running" {
+        return Some("담당 PM 응답이 끝난 뒤 다시 시도해 주세요.");
+    }
+    if matches!(normalized.as_str(), "created" | "queued" | "starting") {
+        return Some("담당 PM이 시작되는 중입니다. 잠시 뒤 다시 시도해 주세요.");
+    }
+    None
+}
+
 fn header_notification_dot(id: &'static str, color: u32) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -2876,6 +2893,7 @@ pub struct DeskApp {
     new_task_draft_mode: bool,
     starting_fresh_home: bool,
     starting_fresh_pm_project: Option<String>,
+    confirm_start_fresh_pm_session: Option<(String, String)>,
     session_slot: Arc<Mutex<Option<String>>>,
     draft_project_slot: Arc<Mutex<Option<String>>>,
     draft_model_slot: Arc<Mutex<Option<ModelSelection>>>,
@@ -3017,6 +3035,7 @@ pub struct DeskApp {
     show_sidebar: bool,
     narrow_start_rail_expanded: bool,
     right_panel: RightPanelSlotState,
+    live_surface_panel: Entity<features::live_surface::panel::LiveSurfacePanel>,
     last_viewport_height: f32,
     display_lang: ui_components::nara::NaraDisplayLang,
     diff_manual_override: Option<bool>,
@@ -4784,7 +4803,6 @@ impl DeskApp {
         let backend_for_bot_genui = backend.clone();
         let backend_for_bot_browser_caps = backend.clone();
         let backend_for_bot_browser_wall = backend.clone();
-        let backend_for_bot_mcp = backend.ui_tx.clone();
         let bot_delete_tx = backend.ui_tx.clone();
         let backend_for_rt_toggle = backend.clone();
         let backend_for_rt_del = backend.clone();
@@ -4879,9 +4897,6 @@ impl DeskApp {
                     on_resolve_browser_wall: Arc::new(move |bot_id, action, run_id| {
                         backend_for_bot_browser_wall
                             .resolve_bot_browser_wall(bot_id, action, run_id);
-                    }),
-                    on_open_mcp_settings: Arc::new(move || {
-                        let _ = backend_for_bot_mcp.try_send(BackendMsg::NavigateSettings);
                     }),
                     on_open_routine_modal: Arc::new(move |bot_id, routine| {
                         let _ = bot_routine_modal_tx.try_send(BackendMsg::OpenRoutineModal {
@@ -5521,6 +5536,25 @@ impl DeskApp {
             });
             pane.set_backend_context(qa_client_slot, qa_runtime, cx);
             pane
+        });
+
+        let live_surface_client_slot = client_slot.clone();
+        let live_surface_runtime = backend.runtime.clone();
+        let live_surface_expand_tx = backend.ui_tx.clone();
+        let live_surface_collapse_tx = backend.ui_tx.clone();
+        let live_surface_panel = cx.new(|cx| {
+            let mut panel = features::live_surface::panel::LiveSurfacePanel::new(cx);
+            panel.set_backend_context(live_surface_client_slot, live_surface_runtime);
+            panel.set_panel_handlers(
+                Arc::new(move || {
+                    let _ = live_surface_expand_tx.try_send(BackendMsg::OpenLiveSurfaceRightPanel);
+                }),
+                Arc::new(move || {
+                    let _ =
+                        live_surface_collapse_tx.try_send(BackendMsg::CloseLiveSurfaceRightPanel);
+                }),
+            );
+            panel
         });
 
         let previous_problems = previous_problem::PreviousProblems::new(args.home.as_deref());
@@ -6279,6 +6313,7 @@ impl DeskApp {
             new_task_draft_mode: false,
             starting_fresh_home: false,
             starting_fresh_pm_project: None,
+            confirm_start_fresh_pm_session: None,
             session_slot: session_slot.clone(),
             draft_project_slot,
             draft_model_slot,
@@ -6434,6 +6469,7 @@ impl DeskApp {
             show_sidebar: true,
             narrow_start_rail_expanded: false,
             right_panel: RightPanelSlotState::new(initial_show_diff),
+            live_surface_panel,
             last_viewport_height: dim::legacy::D800,
             display_lang: ui_components::nara::NaraDisplayLang::Ko,
             diff_manual_override: None,
@@ -6739,6 +6775,7 @@ impl DeskApp {
             pane.clear_session();
             cx.notify();
         });
+        self.reset_live_surface_for_transition(None, cx);
         self.pending_thread_focus = true;
 
         self.task_pane.update(cx, |pane, cx| {
@@ -7950,6 +7987,43 @@ impl DeskApp {
         self.recalculate_confirm_counts(cx);
     }
 
+    fn reset_live_surface_for_transition(
+        &mut self,
+        next_session: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let conn_gen = self.backend.connection_generation();
+        self.right_panel.close_live_surface();
+        self.sync_live_surface_slot_collapsed(cx);
+        self.live_surface_panel.update(cx, |panel, cx| {
+            panel.set_session(next_session, conn_gen, cx);
+        });
+    }
+
+    fn sync_live_surface_slot_collapsed(&mut self, cx: &mut Context<Self>) {
+        let slot = &self.right_panel;
+        self.live_surface_panel.update(cx, |panel, cx| {
+            if apply_slot_collapse_if_unowned(slot, &mut panel.state) {
+                panel.sync_after_slot_collapse(cx);
+            }
+        });
+    }
+
+    fn set_diff_drawer_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.right_panel.set_diff_open(open);
+        if open {
+            self.sync_live_surface_slot_collapsed(cx);
+        }
+    }
+
+    fn toggle_diff_drawer(&mut self, cx: &mut Context<Self>) -> bool {
+        let next = self.right_panel.toggle_diff_pane();
+        if next {
+            self.sync_live_surface_slot_collapsed(cx);
+        }
+        next
+    }
+
     fn clear_active_session_surfaces(
         &mut self,
         session_slot: &Arc<Mutex<Option<String>>>,
@@ -7966,6 +8040,7 @@ impl DeskApp {
         if !self.bench_enabled {
             self.right_panel.set_diff_open(false);
         }
+        self.reset_live_surface_for_transition(None, cx);
         self.thread_pane.update(cx, |pane, cx| {
             pane.begin_new_task_draft(None);
             pane.new_task_draft = false;
@@ -9244,6 +9319,7 @@ impl DeskApp {
         if !self.bench_enabled {
             self.right_panel.set_diff_open(false);
         }
+        self.reset_live_surface_for_transition(Some(sid.to_owned()), cx);
         let (repo_label, branch, worktree_path) = self.resolve_workspace_context_for_session(sid);
         let scope_choice = self.diff_pane.update(cx, |pane, cx| {
             pane.begin_session_load(sid);
@@ -9491,6 +9567,26 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn pm_open_request_count(&self, session_id: &str, cx: &App) -> usize {
+        let inbox = self.inbox_pane.read(cx);
+        let items = inbox
+            .open_items
+            .iter()
+            .filter(|it| it.session_id.as_deref() == Some(session_id))
+            .count();
+        let approvals = inbox
+            .tool_approvals
+            .iter()
+            .filter(|ap| ap.session_id == session_id)
+            .count();
+        let pending_q = self
+            .thread_pending_questions
+            .iter()
+            .filter(|q| q.session_id == session_id)
+            .count();
+        items + approvals + pending_q
+    }
+
     fn start_fresh_project_pm(
         &mut self,
         project_id: String,
@@ -9501,6 +9597,7 @@ impl DeskApp {
             return;
         }
         if !self.surface_state.can_start_work() {
+            self.confirm_start_fresh_pm_session = None;
             self.action_notice = Some((
                 if !self.surface_state.connection.connected {
                     "연결이 끊겨 새 담당 PM 대화를 시작할 수 없습니다.".to_string()
@@ -9513,6 +9610,25 @@ impl DeskApp {
             cx.notify();
             return;
         }
+        let status = self
+            .global_search_modal
+            .read(cx)
+            .session_status(&session_id)
+            .unwrap_or("idle");
+        let open_requests = self.pm_open_request_count(&session_id, cx);
+        if let Some(reason) = start_fresh_pm_block_reason(status, open_requests) {
+            self.confirm_start_fresh_pm_session = None;
+            self.action_notice = Some((reason.to_string(), true));
+            cx.notify();
+            return;
+        }
+        let target = (project_id.clone(), session_id.clone());
+        if self.confirm_start_fresh_pm_session.as_ref() != Some(&target) {
+            self.confirm_start_fresh_pm_session = Some(target);
+            cx.notify();
+            return;
+        }
+        self.confirm_start_fresh_pm_session = None;
         self.starting_fresh_pm_project = Some(project_id.clone());
         self.action_notice = None;
         self.backend.start_fresh_project_pm(project_id, session_id);
@@ -10136,6 +10252,8 @@ impl DeskApp {
             self.agent_config_pane
                 .update(cx, |pane, cx| pane.reset_connection(cx));
             self.backend.clear_all_bot_patch_state();
+            self.starting_fresh_pm_project = None;
+            self.confirm_start_fresh_pm_session = None;
             self.thread_pending_questions.clear();
             self.thread_transcript_user_questions.clear();
             self.thread_question_drafts =
@@ -10239,6 +10357,8 @@ impl DeskApp {
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.connections_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.live_surface_panel
+                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.bots_pane
                 .update(cx, |pane, cx| pane.set_parity_context(None, None, cx));
             self.diff_pane
@@ -10264,6 +10384,9 @@ impl DeskApp {
             self.show_add_account_modal = false;
             self.pending_add_account_focus = false;
             self.failover_toast = None;
+            self.thread_pane.update(cx, |pane, _| {
+                pane.clear_all_failover_notices();
+            });
             self.limit_switch_modal = limit_switch_modal::LimitSwitchModal::new(cx);
             self.pending_session_model_patches
                 .lock()
@@ -10590,6 +10713,7 @@ impl DeskApp {
                 self.backend.refresh_settings_document();
                 self.backend.refresh_resolved_inbox();
                 self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reset_live_surface_for_transition(self.active_session_id.clone(), cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
                     self.reload_session_queue(sid, cx);
@@ -10618,6 +10742,7 @@ impl DeskApp {
                     pane.clear_dictation(cx);
                 });
                 self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reset_live_surface_for_transition(None, cx);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -10651,6 +10776,7 @@ impl DeskApp {
                     pane.clear_dictation(cx);
                 });
                 self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reset_live_surface_for_transition(None, cx);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -10700,6 +10826,7 @@ impl DeskApp {
                     pane.clear_dictation(cx);
                 });
                 self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reset_live_surface_for_transition(None, cx);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -10741,6 +10868,7 @@ impl DeskApp {
                     if let Some(sid) = self.active_session_id.clone() {
                         self.reload_session_queue(sid, cx);
                     }
+                    self.reset_live_surface_for_transition(self.active_session_id.clone(), cx);
                     self.settings_pane
                         .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                     self.backend.refresh_snapshot();
@@ -10851,9 +10979,14 @@ impl DeskApp {
                             {
                                 self.read_room(active_rid, cx);
                             }
+                            self.reset_live_surface_for_transition(
+                                self.active_session_id.clone(),
+                                cx,
+                            );
                         }
                     }
                     ConnectionState::Disconnected => {
+                        self.reset_live_surface_for_transition(None, cx);
                         self.ensured_orchestrator = false;
                         self.active_session_usage_sync.clear();
                         self.surface_state.on_transport_closed(
@@ -10870,6 +11003,7 @@ impl DeskApp {
                         self.bots_pane
                             .update(cx, |pane, _| pane.reset_chat_streams());
                         self.thread_pane.update(cx, |pane, cx| {
+                            pane.clear_all_failover_notices();
                             pane.on_work_items_connection_reset();
                             cx.notify();
                         });
@@ -11189,6 +11323,9 @@ impl DeskApp {
                 });
             }
             BackendMsg::RealtimeResynced => {
+                self.thread_pane.update(cx, |pane, _| {
+                    pane.clear_all_failover_notices();
+                });
                 self.backend.refresh_connection_snapshot(generation);
                 self.factory_stop
                     .update(cx, |control, cx| control.refresh(cx));
@@ -12068,6 +12205,7 @@ impl DeskApp {
                         pane.clear_session();
                         cx.notify();
                     });
+                    self.reset_live_surface_for_transition(None, cx);
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.begin_new_task_draft(project_name);
                         pane.set_composer_prefill(&starter_text, cx);
@@ -12119,6 +12257,7 @@ impl DeskApp {
                                 pane.clear_session();
                                 cx.notify();
                             });
+                            self.reset_live_surface_for_transition(None, cx);
                             self.thread_pane.update(cx, |pane, cx| {
                                 pane.begin_new_task_draft(project_name);
                                 cx.notify();
@@ -12525,6 +12664,7 @@ impl DeskApp {
                 self.backend.refresh_settings_document();
                 self.backend.refresh_resolved_inbox();
                 self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reset_live_surface_for_transition(self.active_session_id.clone(), cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
                     self.reload_session_queue(sid, cx);
@@ -13700,6 +13840,7 @@ impl DeskApp {
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
                 );
                 self.right_panel.open_qa_browser(is_non_chat);
+                self.sync_live_surface_slot_collapsed(cx);
                 self.diff_manual_override = Some(true);
                 self.diff_pane
                     .update(cx, |pane, cx| pane.set_tab(InspectorTab::Browser, cx));
@@ -13714,6 +13855,7 @@ impl DeskApp {
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
                 );
                 self.right_panel.open_qa_browser(is_non_chat);
+                self.sync_live_surface_slot_collapsed(cx);
                 self.diff_manual_override = Some(true);
                 self.diff_pane
                     .update(cx, |pane, cx| pane.open_browser_url(url, cx));
@@ -13728,6 +13870,7 @@ impl DeskApp {
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
                 );
                 self.right_panel.open_qa_browser(is_non_chat);
+                self.sync_live_surface_slot_collapsed(cx);
                 self.diff_manual_override = Some(true);
                 self.diff_pane.update(cx, |pane, cx| {
                     pane.open_mobile_device(platform, device_id, cx);
@@ -13739,6 +13882,7 @@ impl DeskApp {
                 active_index,
             } => {
                 if self.right_panel.open_image_preview(items, active_index) {
+                    self.sync_live_surface_slot_collapsed(cx);
                     cx.notify();
                 }
             }
@@ -13758,8 +13902,17 @@ impl DeskApp {
                 self.right_panel.close_image_preview();
                 cx.notify();
             }
+            BackendMsg::OpenLiveSurfaceRightPanel => {
+                self.right_panel.open_live_surface();
+                cx.notify();
+            }
+            BackendMsg::CloseLiveSurfaceRightPanel => {
+                self.right_panel.close_live_surface();
+                self.sync_live_surface_slot_collapsed(cx);
+                cx.notify();
+            }
             BackendMsg::ToggleDiffPane => {
-                let next = self.right_panel.toggle_diff_pane();
+                let next = self.toggle_diff_drawer(cx);
                 self.diff_manual_override = Some(next);
                 if next {
                     self.hydrate_diff_if_needed(cx);
@@ -13912,7 +14065,7 @@ impl DeskApp {
                     && self.backend.connection_generation() == connection_generation
                 {
                     self.diff_manual_override = Some(true);
-                    self.right_panel.set_diff_open(true);
+                    self.set_diff_drawer_open(true, cx);
                 }
                 self.diff_pane.update(cx, |pane, cx| {
                     pane.finish_restore_files(&session_id, connection_generation, result, cx);
@@ -13924,7 +14077,7 @@ impl DeskApp {
                     return;
                 }
                 self.diff_manual_override = Some(true);
-                self.right_panel.set_diff_open(true);
+                self.set_diff_drawer_open(true, cx);
                 self.sync_diff_pane_guard_context(cx);
                 let pending_hydration =
                     self.hydration.pending_diff_session_id.as_deref() == Some(session_id.as_str());
@@ -13969,11 +14122,14 @@ impl DeskApp {
                             (cc, lc)
                         });
                         self.diff_file_count = changed_count;
-                        self.right_panel.set_diff_open(should_show_diff_after_load(
-                            self.bench_enabled,
-                            self.diff_manual_override,
-                            changed_count,
-                        ));
+                        self.set_diff_drawer_open(
+                            should_show_diff_after_load(
+                                self.bench_enabled,
+                                self.diff_manual_override,
+                                changed_count,
+                            ),
+                            cx,
+                        );
                         self.sync_diff_pane_guard_context(cx);
                         let should_open_restore = self
                             .pending_restore_request
@@ -13985,7 +14141,7 @@ impl DeskApp {
                         if should_open_restore {
                             self.pending_restore_request = None;
                             self.diff_manual_override = Some(true);
-                            self.right_panel.set_diff_open(true);
+                            self.set_diff_drawer_open(true, cx);
                             self.diff_pane.update(cx, |pane, cx| {
                                 pane.set_tab(InspectorTab::Changes, cx);
                                 pane.request_restore_all(cx);
@@ -14081,11 +14237,14 @@ impl DeskApp {
                     cc
                 });
                 self.diff_file_count = changed_count;
-                self.right_panel.set_diff_open(should_show_diff_after_load(
-                    self.bench_enabled,
-                    self.diff_manual_override,
-                    changed_count,
-                ));
+                self.set_diff_drawer_open(
+                    should_show_diff_after_load(
+                        self.bench_enabled,
+                        self.diff_manual_override,
+                        changed_count,
+                    ),
+                    cx,
+                );
                 cx.notify();
             }
             BackendMsg::SelectBot(bot_id) => {
@@ -15240,6 +15399,7 @@ impl DeskApp {
                 if self.starting_fresh_pm_project.as_deref() == Some(project_id.as_str()) {
                     self.starting_fresh_pm_project = None;
                 }
+                self.confirm_start_fresh_pm_session = None;
                 match result {
                     Ok(Some(new_sid)) => {
                         self.action_notice = Some((
@@ -16582,6 +16742,9 @@ impl DeskApp {
                     self.provider_accounts_state.account_list_loaded = Some(true);
                     self.provider_accounts_state.is_b_off = list.is_b_off;
                     self.previous_problems.set_off(list.is_b_off);
+                    self.provider_accounts_state
+                        .account_capabilities_by_provider =
+                        list.account_capabilities_by_provider.clone();
                     self.provider_accounts_state.accounts = list.accounts.clone();
                     let signed_in_account =
                         self.pending_account_reauth_recheck
@@ -16758,6 +16921,9 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::ProviderFailoverToast(_, event) => {
+                self.thread_pane.update(cx, |pane, cx| {
+                    pane.record_provider_failover_event(&event, cx);
+                });
                 self.failover_toast = Some(FailoverToastState::from_event(event, now_epoch_ms()));
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
@@ -16871,6 +17037,50 @@ impl DeskApp {
             BackendMsg::ProviderSettingsTabSelected(tab) => {
                 self.provider_accounts_state.active_tab = tab;
                 self.provider_accounts_state.cli_auto_update_pending_consent = None;
+                cx.notify();
+            }
+            BackendMsg::SetProviderOwnerAutoRotate {
+                generation,
+                provider_id,
+                enabled,
+            } => {
+                let pct = if enabled {
+                    self.provider_accounts_state
+                        .proactive_switch_remaining_pct_for(&provider_id)
+                } else {
+                    None
+                };
+                match self
+                    .provider_accounts_state
+                    .provider_account_failover_patch(&provider_id, enabled, pct)
+                {
+                    Ok(patch) => {
+                        self.provider_accounts_state.error_message = None;
+                        self.backend.patch_settings_document(generation, patch);
+                    }
+                    Err(err) => {
+                        self.provider_accounts_state.error_message = Some(err);
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::SetProviderProactiveSwitchPct {
+                generation,
+                provider_id,
+                pct,
+            } => {
+                match self
+                    .provider_accounts_state
+                    .provider_account_failover_proactive_pct_patch(&provider_id, pct)
+                {
+                    Ok(patch) => {
+                        self.provider_accounts_state.error_message = None;
+                        self.backend.patch_settings_document(generation, patch);
+                    }
+                    Err(err) => {
+                        self.provider_accounts_state.error_message = Some(err);
+                    }
+                }
                 cx.notify();
             }
             BackendMsg::OpenProviderCliUpdatesTab => {
@@ -17613,7 +17823,7 @@ impl DeskApp {
                                 self.active_project_id = prev.prev_active_project_id;
                                 self.sync_swarm_active_project(self.active_project_id.clone());
                                 self.sync_self_improvement_project_scope();
-                                self.right_panel.set_diff_open(prev.prev_diff_open);
+                                self.set_diff_drawer_open(prev.prev_diff_open, cx);
                                 if prev.prev_active_session_id.as_deref()
                                     == Some(session_id.as_str())
                                 {
@@ -17779,6 +17989,8 @@ impl DeskApp {
                     let self_improvement = doc.self_improvement.clone();
                     let followups_enabled = doc.followups.enabled;
                     let followups_send_on_click = doc.followups.send_on_click;
+                    self.provider_accounts_state
+                        .sync_account_failover_from_settings_doc(&doc);
                     self.thread_pane.update(cx, |p, cx| {
                         let changed_enabled = p.set_followups_enabled(followups_enabled);
                         let changed_send = p.set_followups_send_on_click(followups_send_on_click);
@@ -17799,7 +18011,7 @@ impl DeskApp {
                         p.set_response_style(response_style, cx);
                     });
                     self.sync_card_language(cx);
-                    let mut notified = false;
+                    let mut notified = true;
                     if factory_request > 0
                         && self
                             .backend
@@ -17868,6 +18080,9 @@ impl DeskApp {
                         if notified {
                             cx.notify();
                         }
+                    } else {
+                        self.provider_accounts_state.error_message = Some(err);
+                        cx.notify();
                     }
                 }
             },
@@ -19074,6 +19289,9 @@ impl DeskApp {
         self.diff_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
+        self.live_surface_panel.update(cx, |p, cx| {
+            p.set_capabilities(caps_for_panes.clone(), cx);
+        });
         self.task_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
@@ -20134,7 +20352,7 @@ impl DeskApp {
     }
 
     fn toggle_diff_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.right_panel.toggle_diff_pane();
+        let next = self.toggle_diff_drawer(cx);
         self.diff_manual_override = Some(next);
         if next {
             self.hydrate_diff_if_needed(cx);
@@ -20157,7 +20375,7 @@ impl DeskApp {
         self.last_workspace_mode = CenterMode::Project;
         self.project_tab = ProjectTab::TasksPr;
         self.right_panel.close_image_preview();
-        self.right_panel.set_diff_open(true);
+        self.set_diff_drawer_open(true, cx);
         self.diff_manual_override = Some(true);
         if let Some(sid) = session_id {
             let _ = self.backend.ui_tx.try_send(BackendMsg::SelectSession(sid));
@@ -20422,6 +20640,9 @@ impl DeskApp {
             p.set_theme(mode, cx);
         });
         self.studios_think_pane.update(cx, |p, cx| {
+            p.set_theme(mode, cx);
+        });
+        self.live_surface_panel.update(cx, |p, cx| {
             p.set_theme(mode, cx);
         });
         self.connect_wizard_modal.update(cx, |p, cx| {
@@ -20946,6 +21167,7 @@ impl DeskApp {
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.right_panel.open_qa_browser(true);
+                            this.sync_live_surface_slot_collapsed(cx);
                             this.diff_manual_override = Some(true);
                             this.diff_pane
                                 .update(cx, |pane, cx| pane.set_tab(InspectorTab::Browser, cx));
@@ -23108,55 +23330,70 @@ impl DeskApp {
                 }
                 let starting_fresh_pm =
                     self.starting_fresh_pm_project.as_deref() == Some(project.id.as_str());
+                let confirming_pm = self.confirm_start_fresh_pm_session.clone();
                 for session in sessions {
                     let project_id_fresh = project.id.clone();
                     let session_id_fresh = session.id.clone();
-                    body = body.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(space::S2U))
-                            .child(
-                                ui_components::render_secondary_button_frame(
-                                    SharedString::from(format!("overview-pm-{}", session.id)),
-                                    palette,
-                                )
-                                .tab_index(0)
-                                .focus(|s| s.border_color(rgb(palette.ring)))
-                                .max_w_full()
-                                .child(
-                                    div()
-                                        .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                                        .truncate()
-                                        .child(session.title),
-                                )
-                                .child(session.detail)
-                                .on_click(cx.listener(
-                                    move |this, _, _, _| {
-                                        let _ = this.backend.ui_tx.try_send(
-                                            BackendMsg::SelectSession(session.id.clone()),
-                                        );
-                                    },
-                                )),
+                    let session_id_cancel = session.id.clone();
+                    let session_status = self
+                        .global_search_modal
+                        .read(cx)
+                        .session_status(&session.id)
+                        .unwrap_or("idle");
+                    let open_requests = self.pm_open_request_count(&session.id, cx);
+                    let blocked_reason = start_fresh_pm_block_reason(session_status, open_requests);
+                    let is_confirming = confirming_pm.as_ref()
+                        == Some(&(project_id_fresh.clone(), session_id_fresh.clone()));
+                    let mut actions_row = div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(
+                            ui_components::render_secondary_button_frame(
+                                SharedString::from(format!("overview-pm-{}", session.id)),
+                                palette,
                             )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
+                            .max_w_full()
                             .child(
-                                ui_components::render_secondary_button(
-                                    SharedString::from(format!(
-                                        "overview-pm-start-fresh-{}",
-                                        session_id_fresh
-                                    )),
-                                    if starting_fresh_pm {
-                                        "초기화 중…"
-                                    } else {
-                                        "보관하고 새 대화"
-                                    },
-                                    palette,
-                                )
-                                .tab_index(0)
-                                .focus(|s| s.border_color(rgb(palette.ring)))
-                                .when(!starting_fresh_pm, |btn| {
+                                div()
+                                    .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                    .truncate()
+                                    .child(session.title),
+                            )
+                            .child(session.detail)
+                            .on_click(cx.listener(
+                                move |this, _, _, _| {
+                                    let _ = this
+                                        .backend
+                                        .ui_tx
+                                        .try_send(BackendMsg::SelectSession(session.id.clone()));
+                                },
+                            )),
+                        )
+                        .child(
+                            ui_components::render_secondary_button(
+                                SharedString::from(format!(
+                                    "overview-pm-start-fresh-{}",
+                                    session_id_fresh
+                                )),
+                                if starting_fresh_pm {
+                                    "초기화 중…"
+                                } else if is_confirming {
+                                    "확인 후 보관"
+                                } else {
+                                    "보관하고 새 대화"
+                                },
+                                palette,
+                            )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
+                            .when(
+                                !starting_fresh_pm && blocked_reason.is_none(),
+                                |btn| {
                                     btn.on_click(cx.listener(move |this, _, _, cx| {
                                         this.start_fresh_project_pm(
                                             project_id_fresh.clone(),
@@ -23164,9 +23401,36 @@ impl DeskApp {
                                             cx,
                                         );
                                     }))
-                                }),
+                                },
                             ),
-                    );
+                        );
+                    if is_confirming && !starting_fresh_pm {
+                        actions_row = actions_row.child(
+                            ui_components::render_secondary_button(
+                                SharedString::from(format!(
+                                    "overview-pm-start-fresh-cancel-{}",
+                                    session_id_cancel
+                                )),
+                                "취소",
+                                palette,
+                            )
+                            .tab_index(0)
+                            .focus(|s| s.border_color(rgb(palette.ring)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_start_fresh_pm_session = None;
+                                cx.notify();
+                            })),
+                        );
+                    }
+                    if let Some(reason) = blocked_reason {
+                        actions_row = actions_row.child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(reason),
+                        );
+                    }
+                    body = body.child(actions_row);
                 }
                 body = body.child(
                     ui_components::render_secondary_button(
@@ -24811,6 +25075,26 @@ impl DeskApp {
                                 enabled,
                             );
                         }
+                        ProviderSettingsAction::SetOwnerAutoRotate {
+                            provider_id,
+                            enabled,
+                        } => {
+                            let _ = ui_tx.try_send(BackendMsg::SetProviderOwnerAutoRotate {
+                                generation: view_generation,
+                                provider_id,
+                                enabled,
+                            });
+                        }
+                        ProviderSettingsAction::SetProactiveSwitchRemainingPct {
+                            provider_id,
+                            pct,
+                        } => {
+                            let _ = ui_tx.try_send(BackendMsg::SetProviderProactiveSwitchPct {
+                                generation: view_generation,
+                                provider_id,
+                                pct,
+                            });
+                        }
                     },
                     move |search_action| {
                         let _ =
@@ -25575,6 +25859,8 @@ impl DeskApp {
         self.workflow_drawer = if let Some(progress) = self.selected_workflow() {
             let pin = Arc::new(progress.pin());
             self.right_panel.close_image_preview();
+            self.right_panel.close_live_surface();
+            self.sync_live_surface_slot_collapsed(cx);
             self.right_panel.set_diff_open(false);
             self.diff_manual_override = Some(false);
             use workflow_progress::{FactoryObservation, WorkflowDrawer};
@@ -25696,6 +25982,15 @@ impl DeskApp {
             }
             _ => None,
         };
+        let live_surface_visible = is_chat_workspace
+            && detail.is_none()
+            && matches!(
+                active_right_panel,
+                ActiveRightPanel::LiveSurface | ActiveRightPanel::None
+            );
+        self.live_surface_panel.update(cx, |panel, cx| {
+            panel.set_panel_visible(live_surface_visible, cx);
+        });
         let unavailable = matches!(&self.workflow_drawer, WorkflowDrawer::Unavailable(sid)
             if self.is_workflow_chat() && sid == &self.active_session_id && progress.is_none());
         let mut center = center;
@@ -25796,6 +26091,40 @@ impl DeskApp {
                 "image-preview-drawer-slide",
                 "image-preview-drawer-stacked-fade",
                 0.76,
+            );
+        }
+
+        if active_right_panel == ActiveRightPanel::LiveSurface {
+            let panel = self
+                .live_surface_panel
+                .update(cx, |p, cx| p.render_right_panel(palette, cx))
+                .into_any_element();
+            let layout = resolve_right_drawer_layout(workspace_width, IMAGE_PREVIEW_PANE_WIDTH_PX);
+            return wrap_animated_right_drawer(
+                center,
+                panel,
+                layout,
+                palette,
+                "live-surface-drawer-slide",
+                "live-surface-drawer-stacked-fade",
+                motion::legacy::RATIO0_76,
+            );
+        }
+
+        if is_chat_workspace
+            && let Some(pip_card) = self
+                .live_surface_panel
+                .update(cx, |p, cx| p.render_pip(palette, cx))
+        {
+            return render_fill_row_clip().child(
+                div().relative().size_full().min_h_0().child(center).child(
+                    div()
+                        .absolute()
+                        .right(px(space::S4U))
+                        .bottom(px(space::S4U))
+                        .occlude()
+                        .child(pip_card),
+                ),
             );
         }
 
@@ -27617,7 +27946,7 @@ impl Render for DeskApp {
                     this.center_mode = this.last_workspace_mode;
                 }
                 this.right_panel.close_image_preview();
-                this.right_panel.set_diff_open(true);
+                this.set_diff_drawer_open(true, cx);
                 this.diff_manual_override = Some(true);
                 this.hydrate_diff_if_needed(cx);
                 this.sync_sidebar_selection(cx);
@@ -29485,6 +29814,19 @@ fn resolve_restorable_startup_session(
         return Some(Some(pid.to_string()));
     }
     Some(None)
+}
+
+fn apply_slot_collapse_if_unowned(
+    slot: &RightPanelSlotState,
+    state: &mut features::live_surface::state::LiveSurfaceViewState,
+) -> bool {
+    if !slot.live_surface_open
+        && state.mode == features::live_surface::state::LiveSurfacePanelMode::RightPanel
+    {
+        state.collapse_to_pip();
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -35388,5 +35730,174 @@ mod tests {
                 Some(NaraAutonomyLevel::Supervised),
             )
         );
+    }
+
+    #[test]
+    fn live_surface_right_panel_diff_close_preserves_pip_and_reopen_state() {
+        use desk_protocol::live_surface::{
+            CAP_LIVE_CHROME, CAP_LIVE_SURFACE, LiveSurfaceActionCapabilities,
+            LiveSurfaceControlOwnerKind, LiveSurfaceKind, LiveSurfaceListResponse,
+            LiveSurfaceState, LiveSurfaceSummary,
+        };
+        use features::live_surface::state::{LiveSurfacePanelMode, LiveSurfaceViewState};
+
+        let mut items = std::collections::BTreeMap::new();
+        items.insert(
+            CAP_LIVE_SURFACE.to_owned(),
+            desk_protocol::CapabilityState::Available,
+        );
+        items.insert(
+            CAP_LIVE_CHROME.to_owned(),
+            desk_protocol::CapabilityState::Available,
+        );
+        let caps = desk_protocol::Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items,
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
+        };
+
+        let mut slot = RightPanelSlotState::new(false);
+        let mut state = LiveSurfaceViewState {
+            capabilities: Some(caps),
+            ..LiveSurfaceViewState::default()
+        };
+        state.reset_for_session(Some("s1".to_owned()), 1);
+        state.apply_surface_list(
+            "s1",
+            1,
+            LiveSurfaceListResponse {
+                surfaces: vec![LiveSurfaceSummary {
+                    surface_id: "surf-1".to_owned(),
+                    session_id: "s1".to_owned(),
+                    kind: LiveSurfaceKind::Chrome,
+                    state: LiveSurfaceState::Live,
+                    display_name: "Web".to_owned(),
+                    subtitle: None,
+                    actions: LiveSurfaceActionCapabilities::default(),
+                    control_epoch: 1,
+                    control_owner: LiveSurfaceControlOwnerKind::None,
+                    control_owner_label: None,
+                    can_control: false,
+                    geometry: None,
+                    last_frame_at: None,
+                    active_viewers: 1,
+                    generation: 1,
+                    reason_code: None,
+                    message: None,
+                }],
+                mobile_single_surface_enforced: true,
+            },
+        );
+
+        state.expand_to_right_panel();
+        slot.open_live_surface();
+        assert_eq!(
+            slot.resolve_active_panel(true, false),
+            ActiveRightPanel::LiveSurface
+        );
+
+        assert!(slot.toggle_diff_pane());
+        assert!(!slot.live_surface_open);
+        assert!(apply_slot_collapse_if_unowned(&slot, &mut state));
+        assert_eq!(state.mode, LiveSurfacePanelMode::Pip);
+        assert_eq!(
+            slot.resolve_active_panel(true, false),
+            ActiveRightPanel::DiffOrBrowser
+        );
+
+        assert!(!slot.toggle_diff_pane());
+        assert_eq!(
+            slot.resolve_active_panel(true, false),
+            ActiveRightPanel::None
+        );
+        assert_eq!(state.mode, LiveSurfacePanelMode::Pip);
+        assert_eq!(state.active_surface_id.as_deref(), Some("surf-1"));
+
+        state.expand_to_right_panel();
+        slot.open_live_surface();
+        slot.close_live_surface();
+        assert!(apply_slot_collapse_if_unowned(&slot, &mut state));
+        assert_eq!(state.mode, LiveSurfacePanelMode::Pip);
+        assert!(!apply_slot_collapse_if_unowned(&slot, &mut state));
+    }
+
+    #[test]
+    fn live_surface_draft_and_connection_generation_change_clear_panel_state() {
+        use desk_protocol::live_surface::{
+            CAP_LIVE_CHROME, CAP_LIVE_SURFACE, LiveSurfaceActionCapabilities,
+            LiveSurfaceControlOwnerKind, LiveSurfaceKind, LiveSurfaceListResponse,
+            LiveSurfaceState, LiveSurfaceSummary,
+        };
+        use features::live_surface::state::{LiveSurfacePanelMode, LiveSurfaceViewState};
+
+        let mut items = std::collections::BTreeMap::new();
+        items.insert(
+            CAP_LIVE_SURFACE.to_owned(),
+            desk_protocol::CapabilityState::Available,
+        );
+        items.insert(
+            CAP_LIVE_CHROME.to_owned(),
+            desk_protocol::CapabilityState::Available,
+        );
+        let caps = desk_protocol::Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items,
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
+        };
+        let list = || LiveSurfaceListResponse {
+            surfaces: vec![LiveSurfaceSummary {
+                surface_id: "surf-1".to_owned(),
+                session_id: "s1".to_owned(),
+                kind: LiveSurfaceKind::Chrome,
+                state: LiveSurfaceState::Live,
+                display_name: "Web".to_owned(),
+                subtitle: None,
+                actions: LiveSurfaceActionCapabilities::default(),
+                control_epoch: 1,
+                control_owner: LiveSurfaceControlOwnerKind::None,
+                control_owner_label: None,
+                can_control: false,
+                geometry: None,
+                last_frame_at: None,
+                active_viewers: 1,
+                generation: 1,
+                reason_code: None,
+                message: None,
+            }],
+            mobile_single_surface_enforced: true,
+        };
+
+        let mut state = LiveSurfaceViewState {
+            capabilities: Some(caps),
+            ..LiveSurfaceViewState::default()
+        };
+        state.reset_for_session(Some("s1".to_owned()), 1);
+        assert!(state.apply_surface_list("s1", 1, list()));
+        state.holds_local_control_lease = true;
+
+        state.reset_for_session(None, 1);
+        assert_eq!(state.mode, LiveSurfacePanelMode::Hidden);
+        assert!(state.active_surface_id.is_none());
+        assert!(!state.holds_local_control_lease);
+
+        state.reset_for_session(Some("s1".to_owned()), 2);
+        assert!(!state.apply_surface_list("s1", 1, list()));
+        assert!(state.surfaces.is_empty());
+    }
+
+    #[test]
+    fn start_fresh_pm_block_reason_guards_busy_and_open_requests() {
+        assert!(start_fresh_pm_block_reason("waiting", 0).is_some());
+        assert!(start_fresh_pm_block_reason("idle", 2).is_some());
+        assert!(start_fresh_pm_block_reason("running", 0).is_some());
+        assert!(start_fresh_pm_block_reason("created", 0).is_some());
+        assert!(start_fresh_pm_block_reason("queued", 0).is_some());
+        assert!(start_fresh_pm_block_reason("starting", 0).is_some());
+        assert!(start_fresh_pm_block_reason("idle", 0).is_none());
+        assert!(start_fresh_pm_block_reason("completed", 0).is_none());
     }
 }

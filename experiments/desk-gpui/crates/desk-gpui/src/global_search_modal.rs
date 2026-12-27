@@ -974,6 +974,10 @@ impl GlobalSearchModal {
         pm_session_entries(&self.sessions, project_id)
     }
 
+    pub(crate) fn session_status(&self, session_id: &str) -> Option<&str> {
+        self.sessions.get(session_id).map(|s| s.status.as_str())
+    }
+
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         if self.theme_mode != mode {
             self.theme_mode = mode;

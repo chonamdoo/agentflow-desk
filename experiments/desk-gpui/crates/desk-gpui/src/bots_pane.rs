@@ -1640,7 +1640,6 @@ pub struct BotsPaneCallbacks {
     pub on_submit_genui: Arc<dyn Fn(String, String, serde_json::Value) + Send + Sync>,
     pub on_set_browser_capabilities: Arc<dyn Fn(String, bool, bool) + Send + Sync>,
     pub on_resolve_browser_wall: Arc<dyn Fn(String, String, Option<String>) + Send + Sync>,
-    pub on_open_mcp_settings: Arc<dyn Fn() + Send + Sync>,
     pub on_open_routine_modal: Arc<dyn Fn(String, Option<BotRoutineSummary>) + Send + Sync>,
     pub on_toggle_routine_paused: Arc<dyn Fn(String, String, bool) + Send + Sync>,
     pub on_delete_routine: Arc<dyn Fn(String, String) + Send + Sync>,
@@ -1657,7 +1656,6 @@ pub struct BotsPaneCallbacks {
     pub on_approve_send_preview: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
     pub on_decide_bot_approval: Arc<dyn Fn(BotApprovalCard, bool) + Send + Sync>,
     pub on_deny_bot_approval: Arc<dyn Fn(BotApprovalCard) + Send + Sync>,
-    #[allow(dead_code)]
     pub on_update_execution_mode: Arc<dyn Fn(String, BotExecutionMode) + Send + Sync>,
     pub on_edit_bot_instructions: Arc<dyn Fn(String, String) + Send + Sync>,
     pub on_update_bot_avatar: Arc<dyn Fn(String, String) + Send + Sync>,
@@ -2065,17 +2063,57 @@ fn is_default_deep_drill_bot(bot: &BotListItemView) -> bool {
 }
 
 pub(crate) fn genui_choice_submit_values(block: &GenUiBlock, option_id: &str) -> serde_json::Value {
-    let label = block
-        .options()
-        .into_iter()
+    let options = block.options();
+    let label = options
+        .iter()
         .find(|opt| opt.id == option_id)
-        .map(|opt| opt.title.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| option_id.to_string());
-    serde_json::json!({
-        "selected": option_id,
-        "label": label,
-    })
+        .map(|opt| opt.title.trim())
+        .filter(|t| !t.is_empty() && *t != option_id && !options.iter().any(|o| o.id == *t));
+    match label {
+        Some(title) => serde_json::json!({
+            "selected": option_id,
+            "label": title,
+        }),
+        None => serde_json::json!({
+            "selected": option_id,
+        }),
+    }
+}
+
+pub(crate) fn merge_checklist_item_update(
+    existing: Option<&desk_protocol::parity::BotResultChecklistView>,
+    incoming: desk_protocol::parity::BotResultChecklistView,
+    updated_item_id: &str,
+    pending_items: Option<&HashMap<String, bool>>,
+) -> desk_protocol::parity::BotResultChecklistView {
+    let Some(current) = existing else {
+        return incoming;
+    };
+    let mut items_by_id: HashMap<String, desk_protocol::parity::BotResultChecklistItemView> =
+        HashMap::new();
+    for item in &current.items {
+        items_by_id.insert(item.item_id.clone(), item.clone());
+    }
+    for item in incoming.items {
+        let is_target = item.item_id == updated_item_id;
+        let has_newer_pending =
+            !is_target && pending_items.is_some_and(|p| p.contains_key(&item.item_id));
+        if !has_newer_pending {
+            items_by_id.insert(item.item_id.clone(), item);
+        }
+    }
+    let mut merged_items: Vec<_> = items_by_id.into_values().collect();
+    merged_items.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+    desk_protocol::parity::BotResultChecklistView {
+        bot_id: incoming.bot_id,
+        block_id: incoming.block_id,
+        conversation_id: incoming
+            .conversation_id
+            .or_else(|| current.conversation_id.clone()),
+        items: merged_items,
+        is_run_done_truth: incoming.is_run_done_truth,
+        creates_approval: incoming.creates_approval,
+    }
 }
 
 pub(crate) fn merged_checklist_toggle_overrides(
@@ -3163,7 +3201,7 @@ pub struct BotsPane {
     pub(crate) on_toggle_result_checklist_item: Option<ToggleResultChecklistItemHandler>,
     pub(crate) result_checklists_by_key:
         HashMap<(String, String), desk_protocol::parity::BotResultChecklistView>,
-    pub(crate) result_checklist_errors_by_key: HashMap<(String, String), String>,
+    pub(crate) result_checklist_errors_by_key: HashMap<(String, String), (bool, String)>,
     pub(crate) result_checklist_overrides: HashMap<(String, String), HashMap<String, bool>>,
     result_checklist_loaded_keys: HashSet<(String, String)>,
     pub(crate) pending_material_ref_by_bot:
@@ -3751,6 +3789,18 @@ impl BotsPane {
         self.updating_execution_modes.remove(bot_id);
         self.upgrading_template_bot_ids.remove(bot_id);
         self.genui_blocks_by_bot.remove(bot_id);
+        self.result_checklists_by_key
+            .retain(|(bid, _), _| bid != bot_id);
+        self.result_checklist_errors_by_key
+            .retain(|(bid, _), _| bid != bot_id);
+        self.result_checklist_overrides
+            .retain(|(bid, _), _| bid != bot_id);
+        self.result_checklist_loaded_keys
+            .retain(|(bid, _)| bid != bot_id);
+        self.pending_material_ref_by_bot.remove(bot_id);
+        self.in_flight_material_ref_by_request
+            .retain(|_, (bid, _)| bid != bot_id);
+        self.material_ref_error_by_bot.remove(bot_id);
         self.browser_state_by_bot.remove(bot_id);
         self.routines_by_bot.remove(bot_id);
         self.workflows_by_bot.remove(bot_id);
@@ -4821,6 +4871,9 @@ impl BotsPane {
             .touch(TranscriptCacheKey::Bot(bot_id.clone()));
         self.enforce_transcript_lru_caps();
         if changed {
+            self.result_checklist_loaded_keys
+                .retain(|(bid, _)| bid != bot_id.as_str());
+            self.sync_result_checklists_for_bot(&bot_id);
             if let Some(prev_id) = prev_selected.as_deref()
                 && prev_id != bot_id.as_str()
             {
@@ -5909,7 +5962,13 @@ impl BotsPane {
             self.memory_panel.clear();
             self.materials_panel.clear();
             self.harness_panel.clear();
+            self.result_checklists_by_key.clear();
+            self.result_checklist_errors_by_key.clear();
+            self.result_checklist_overrides.clear();
             self.result_checklist_loaded_keys.clear();
+            self.pending_material_ref_by_bot.clear();
+            self.in_flight_material_ref_by_request.clear();
+            self.material_ref_error_by_bot.clear();
             cx.notify();
             return;
         }
@@ -6487,6 +6546,8 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         self.genui_blocks_by_bot.insert(bot_id.to_string(), blocks);
+        self.result_checklist_loaded_keys
+            .retain(|(bid, _)| bid != bot_id);
         self.sync_result_checklists_for_bot(bot_id);
         cx.notify();
     }
@@ -6522,15 +6583,19 @@ impl BotsPane {
         &mut self,
         bot_id: &str,
         block_id: &str,
-        result: Result<desk_protocol::parity::BotResultChecklistView, String>,
+        result: Result<desk_protocol::parity::BotResultChecklistView, (bool, String)>,
         cx: &mut Context<Self>,
     ) {
         let key = (bot_id.to_string(), block_id.to_string());
         match result {
             Ok(view) => {
                 self.result_checklist_errors_by_key.remove(&key);
+                let pending_snapshot = self.result_checklist_overrides.get(&key).cloned();
+                let existing = self.result_checklists_by_key.get(&key);
+                let merged =
+                    merge_checklist_item_update(existing, view, "", pending_snapshot.as_ref());
                 if let Some(pending) = self.result_checklist_overrides.get_mut(&key) {
-                    for item in &view.items {
+                    for item in &merged.items {
                         if pending.get(&item.item_id) == Some(&item.checked) {
                             pending.remove(&item.item_id);
                         }
@@ -6539,11 +6604,13 @@ impl BotsPane {
                         self.result_checklist_overrides.remove(&key);
                     }
                 }
-                self.result_checklists_by_key.insert(key, view);
+                self.result_checklists_by_key.insert(key, merged);
             }
-            Err(err) => {
-                if !err.contains("404") {
-                    self.result_checklist_errors_by_key.insert(key, err);
+            Err((not_found, err)) => {
+                self.result_checklist_loaded_keys.remove(&key);
+                if !not_found {
+                    self.result_checklist_errors_by_key
+                        .insert(key, (false, err));
                 }
             }
         }
@@ -6568,10 +6635,24 @@ impl BotsPane {
         match result {
             Ok(view) => {
                 self.result_checklist_errors_by_key.remove(&key);
-                self.result_checklists_by_key.insert(key, view);
+                let pending_snapshot = self.result_checklist_overrides.get(&key).cloned();
+                let existing = self.result_checklists_by_key.get(&key);
+                let merged =
+                    merge_checklist_item_update(existing, view, item_id, pending_snapshot.as_ref());
+                self.result_checklists_by_key.insert(key, merged);
             }
             Err(err) => {
-                self.result_checklist_errors_by_key.insert(key, err);
+                self.result_checklist_errors_by_key
+                    .insert(key.clone(), (true, err));
+                self.result_checklist_loaded_keys.remove(&key);
+                if let Some(loader) = self.on_load_result_checklist.clone()
+                    && desk_protocol::parity::is_result_checklists_available(
+                        self.parity_capabilities.as_ref(),
+                    )
+                {
+                    self.result_checklist_loaded_keys.insert(key);
+                    loader(bot_id.to_string(), block_id.to_string());
+                }
             }
         }
         cx.notify();
@@ -7381,6 +7462,13 @@ impl BotsPane {
         self.triangulating_genui_block_ids.clear();
         self.triangulating_room_card_ids.clear();
         self.optimistic_bot_models.clear();
+        self.result_checklists_by_key.clear();
+        self.result_checklist_errors_by_key.clear();
+        self.result_checklist_overrides.clear();
+        self.result_checklist_loaded_keys.clear();
+        self.pending_material_ref_by_bot.clear();
+        self.in_flight_material_ref_by_request.clear();
+        self.material_ref_error_by_bot.clear();
         for paging in self
             .bot_paging_by_bot
             .values_mut()
@@ -12794,7 +12882,13 @@ impl BotsPane {
             for block in &visible_genui {
                 let is_toggle_group = matches!(block.kind, desk_protocol::GenUiKind::ToggleGroup);
                 let checklist_key = (bot.bot_id.clone(), block.block_id.clone());
-                let on_select_choice = if submit_enabled {
+                let is_open_block = block.status.trim().eq_ignore_ascii_case("open");
+                let selected_choice_id = block
+                    .submitted_values
+                    .as_ref()
+                    .and_then(|v| v.get("selected"))
+                    .and_then(serde_json::Value::as_str);
+                let on_select_choice = if submit_enabled && is_open_block {
                     let on_submit_genui = self.callbacks.on_submit_genui.clone();
                     let bot_id_owned = bot.bot_id.clone();
                     let block_clone = (*block).clone();
@@ -12845,6 +12939,7 @@ impl BotsPane {
                 genui_ctx.on_submit_typed = on_submit_typed.clone();
                 genui_ctx.accent_hex = accent_hex;
                 genui_ctx.provenance = BlockProvenance::HostStored;
+                genui_ctx.selected_choice_id = selected_choice_id;
                 genui_ctx.layout_probe = self.genui_layout_probe.clone();
                 if let Some(ref map) = merged_toggles {
                     genui_ctx.toggle_overrides = Some(map);
@@ -12879,12 +12974,19 @@ impl BotsPane {
                             .text_color(rgb(palette.fg3))
                             .child("이 서버는 체크리스트 저장 기능을 지원하지 않습니다."),
                     );
-                } else if let Some(err) = self.result_checklist_errors_by_key.get(&checklist_key) {
+                } else if let Some((is_save, err)) =
+                    self.result_checklist_errors_by_key.get(&checklist_key)
+                {
+                    let label = if *is_save {
+                        format!("체크리스트 저장 실패: {err}")
+                    } else {
+                        format!("체크리스트 조회 실패: {err}")
+                    };
                     block_wrap = block_wrap.child(
                         div()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.tone_hex(StatusTone::Failed)))
-                            .child(format!("체크리스트 저장 실패: {err}")),
+                            .child(label),
                     );
                 }
                 col = col.child(block_wrap);
@@ -29523,11 +29625,67 @@ mod bot_tone_picker_tests {
 
         let picked_b = genui_choice_submit_values(&block, "opt-b");
         assert_eq!(picked_b["selected"], "opt-b");
-        assert_eq!(picked_b["label"], "opt-b");
+        assert!(picked_b.get("label").is_none());
 
         let picked_missing = genui_choice_submit_values(&block, "opt-z");
         assert_eq!(picked_missing["selected"], "opt-z");
-        assert_eq!(picked_missing["label"], "opt-z");
+        assert!(picked_missing.get("label").is_none());
+    }
+
+    #[test]
+    fn merge_checklist_item_update_preserves_other_in_flight_toggles() {
+        let existing = desk_protocol::parity::BotResultChecklistView {
+            bot_id: "bot-1".to_string(),
+            block_id: "blk-1".to_string(),
+            conversation_id: Some("conv-1".to_string()),
+            items: vec![
+                desk_protocol::parity::BotResultChecklistItemView {
+                    item_id: "item-1".to_string(),
+                    checked: false,
+                    updated_at: "t0".to_string(),
+                },
+                desk_protocol::parity::BotResultChecklistItemView {
+                    item_id: "item-2".to_string(),
+                    checked: true,
+                    updated_at: "t0".to_string(),
+                },
+            ],
+            is_run_done_truth: false,
+            creates_approval: false,
+        };
+        let stale_patch_resp = desk_protocol::parity::BotResultChecklistView {
+            bot_id: "bot-1".to_string(),
+            block_id: "blk-1".to_string(),
+            conversation_id: None,
+            items: vec![
+                desk_protocol::parity::BotResultChecklistItemView {
+                    item_id: "item-1".to_string(),
+                    checked: true,
+                    updated_at: "t1".to_string(),
+                },
+                desk_protocol::parity::BotResultChecklistItemView {
+                    item_id: "item-2".to_string(),
+                    checked: false,
+                    updated_at: "t0".to_string(),
+                },
+            ],
+            is_run_done_truth: false,
+            creates_approval: false,
+        };
+        let mut pending = HashMap::new();
+        pending.insert("item-2".to_string(), true);
+
+        let merged = merge_checklist_item_update(
+            Some(&existing),
+            stale_patch_resp,
+            "item-1",
+            Some(&pending),
+        );
+        let item1 = merged.items.iter().find(|i| i.item_id == "item-1").unwrap();
+        let item2 = merged.items.iter().find(|i| i.item_id == "item-2").unwrap();
+        assert!(item1.checked);
+        assert!(item2.checked);
+        assert_eq!(merged.conversation_id.as_deref(), Some("conv-1"));
     }
 
     #[test]

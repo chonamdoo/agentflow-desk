@@ -3504,6 +3504,36 @@ async fn d21_s3_af_project_remove_cleans_live_surface_releases_device_and_closes
     .expect("browser ws connected");
     let _init_state = recv_text_json(&mut browser_ws).await;
 
+    let fake_browser = install_fake_workbench_browser(&h).await;
+    let closes_before_rem = fake_browser.close_count();
+    let pids_before_rem = fake_browser.pid_count();
+    let (wb_open_status, wb_open_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{sess_id}/browser/open"),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(wb_open_status, StatusCode::OK, "{wb_open_body}");
+    assert_eq!(wb_open_body["tabs"].as_array().map(Vec::len), Some(1));
+    let rem_browser_pid = fake_browser.wait_for_new_pid(pids_before_rem).await;
+
+    let (wb_tabs_before, wb_tabs_before_body) = http_json(
+        h.server.port(),
+        Method::GET,
+        &format!("/api/sessions/{sess_id}/browser/tabs"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(wb_tabs_before, StatusCode::OK, "{wb_tabs_before_body}");
+    assert_eq!(wb_tabs_before_body["open"].as_bool(), Some(true));
+
     let (rem_status, rem_body) = http_json(
         h.server.port(),
         Method::POST,
@@ -3527,6 +3557,25 @@ async fn d21_s3_af_project_remove_cleans_live_surface_releases_device_and_closes
     )
     .await;
     assert_eq!(get_after_rem, StatusCode::NOT_FOUND);
+
+    let (wb_tabs_after, wb_tabs_after_body) = http_json(
+        h.server.port(),
+        Method::GET,
+        &format!("/api/sessions/{sess_id}/browser/tabs"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(wb_tabs_after, StatusCode::OK, "{wb_tabs_after_body}");
+    assert_eq!(wb_tabs_after_body["open"].as_bool(), Some(false));
+    assert_eq!(wb_tabs_after_body["tabs"].as_array().map(Vec::len), Some(0));
+    assert!(
+        fake_browser.close_count() > closes_before_rem,
+        "expected fake CDP connection to close on project remove"
+    );
+    assert_pid_exited(rem_browser_pid).await;
 
     let (reacq_status, reacq_body) = http_json(
         h.server.port(),
@@ -3554,14 +3603,17 @@ async fn d21_s3_af_project_remove_cleans_live_surface_releases_device_and_closes
         let ev = recv_text_json(&mut browser_ws).await;
         match ev["type"].as_str() {
             Some("tabs") => {
-                assert_eq!(ev["tabs"].as_array().map(Vec::len), Some(0), "{ev}");
-                saw_closed_tabs = true;
+                if ev["tabs"].as_array().map(Vec::len) == Some(0) {
+                    saw_closed_tabs = true;
+                }
             }
             Some("state") => {
-                assert_eq!(ev["open"].as_bool(), Some(false), "{ev}");
-                saw_closed_state = true;
+                if ev["open"].as_bool() == Some(false) {
+                    saw_closed_state = true;
+                }
             }
-            _ => break ev,
+            Some("error") => break ev,
+            _ => {}
         }
     };
     assert!(saw_closed_tabs, "expected tabs close broadcast");
@@ -3590,5 +3642,637 @@ async fn d21_s3_af_project_remove_cleans_live_surface_releases_device_and_closes
         Some("project_archived")
     );
 
+    fake_browser.abort();
+    h.shutdown().await;
+}
+
+type CloseGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+struct FakeWorkbenchBrowser {
+    handle: tokio::task::JoinHandle<()>,
+    cdp_closes: Arc<AtomicU64>,
+    pid_file: PathBuf,
+    close_gate: Arc<Mutex<Option<CloseGate>>>,
+}
+
+impl FakeWorkbenchBrowser {
+    fn close_count(&self) -> u64 {
+        self.cdp_closes.load(Ordering::SeqCst)
+    }
+
+    fn pid_count(&self) -> usize {
+        fs::read_to_string(&self.pid_file)
+            .map(|raw| raw.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0)
+    }
+
+    async fn wait_for_new_pid(&self, before_count: usize) -> u32 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = fs::read_to_string(&self.pid_file) {
+                let pids: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+                if pids.len() > before_count {
+                    return pids[pids.len() - 1]
+                        .trim()
+                        .parse::<u32>()
+                        .expect("parse fake chrome pid");
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for fake chrome pid"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn arm_close_gate(&self) -> CloseGate {
+        let gate = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        *self.close_gate.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Arc::clone(&gate.0), Arc::clone(&gate.1)));
+        gate
+    }
+
+    fn abort(self) {
+        self.handle.abort();
+    }
+}
+
+async fn assert_pid_exited(pid: u32) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = tokio::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .expect("run kill -0");
+        if !status.success() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "fake browser process {pid} is still alive after cleanup"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+struct GatedProjectCleanup {
+    inner: Arc<dyn af_desk_server::features::af_cli::context::ProjectArchiveCleanup>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl af_desk_server::features::af_cli::context::ProjectArchiveCleanup for GatedProjectCleanup {
+    fn cleanup_archived_project<'a>(
+        &'a self,
+        db: Arc<af_desk_db::DeskDb>,
+        project_id: String,
+        pre_sids: Vec<String>,
+    ) -> af_desk_server::features::af_cli::context::ProjectArchiveCleanupFuture<'a> {
+        let inner = Arc::clone(&self.inner);
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            inner
+                .cleanup_archived_project(db, project_id, pre_sids)
+                .await;
+        })
+    }
+}
+
+async fn install_fake_workbench_browser(h: &TestHarness) -> FakeWorkbenchBrowser {
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind fake cdp");
+    let port = listener.local_addr().expect("fake cdp addr").port();
+    let pid_file = h.data_dir.join("wb-pids.txt");
+    let binary = h.data_dir.join("fake-workbench-chrome");
+    fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in --user-data-dir=*) profile=\"${{arg#*=}}\" ;; esac\ndone\nprintf '%s\\n' \"$$\" >> '{}'\nprintf '%s\\n' '{port}' \"/devtools/browser/$$\" > \"$profile/DevToolsActivePort\"\nexec /bin/sleep 120\n",
+            pid_file.display()
+        ),
+    )
+    .expect("write fake workbench chrome");
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake workbench chrome");
+    h.server.set_test_live_browser_bin(Some(binary)).await;
+    let cdp_closes = Arc::new(AtomicU64::new(0));
+    let closes_bg = Arc::clone(&cdp_closes);
+    let close_gate: Arc<Mutex<Option<CloseGate>>> = Arc::new(Mutex::new(None));
+    let gate_bg = Arc::clone(&close_gate);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let closes_conn = Arc::clone(&closes_bg);
+            let gate_conn = Arc::clone(&gate_bg);
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let Ok(req) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    let Some(id) = req.get("id").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    if method == "Browser.close" {
+                        let active_gate =
+                            gate_conn.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        if let Some((entered, release)) = active_gate {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                    }
+                    let result = match method {
+                        "Target.getTargets" => json!({
+                            "targetInfos": [{
+                                "targetId": "page-1",
+                                "type": "page",
+                                "url": "about:blank",
+                                "title": "Fixture"
+                            }]
+                        }),
+                        "Target.attachToTarget" => json!({ "sessionId": "cdp-s1" }),
+                        _ => json!({}),
+                    };
+                    if ws
+                        .send(Message::Text(
+                            json!({ "id": id, "result": result }).to_string().into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if method == "Browser.close" {
+                        break;
+                    }
+                }
+                closes_conn.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    FakeWorkbenchBrowser {
+        handle,
+        cdp_closes,
+        pid_file,
+        close_gate,
+    }
+}
+
+struct CleanupExpectation<'a> {
+    session_id: &'a str,
+    surface_id: &'a str,
+    target_id: &'a str,
+    browser_pid: u32,
+    closes_before: u64,
+    expect_session_deleted: bool,
+}
+
+async fn assert_surface_device_and_browser_cleaned(
+    h: &TestHarness,
+    owner_auth: &str,
+    fake_browser: &FakeWorkbenchBrowser,
+    expected: CleanupExpectation<'_>,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (surf_status, _) = http_json(
+            h.server.port(),
+            Method::GET,
+            &format!("/api/live-surfaces/{}", expected.surface_id),
+            Some(owner_auth),
+            None,
+            None,
+            None,
+        )
+        .await;
+        let (tabs_status, tabs_body) = http_json(
+            h.server.port(),
+            Method::GET,
+            &format!("/api/sessions/{}/browser/tabs", expected.session_id),
+            Some(owner_auth),
+            None,
+            None,
+            None,
+        )
+        .await;
+        let browser_closed = fake_browser.close_count() > expected.closes_before
+            && if expected.expect_session_deleted {
+                tabs_status == StatusCode::NOT_FOUND
+            } else {
+                tabs_status == StatusCode::OK
+                    && tabs_body["open"].as_bool() == Some(false)
+                    && tabs_body["tabs"].as_array().map(Vec::len) == Some(0)
+            };
+        if surf_status == StatusCode::NOT_FOUND && browser_closed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cleanup timed out for {}: surf_status={surf_status} tabs_status={tabs_status} tabs_body={tabs_body} cdp_closes={} before={}",
+            expected.session_id,
+            fake_browser.close_count(),
+            expected.closes_before
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_pid_exited(expected.browser_pid).await;
+
+    let (reacq_status, reacq_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": expected.target_id,
+            "viewerMode": "docked"
+        })),
+    )
+    .await;
+    assert_eq!(reacq_status, StatusCode::CREATED, "{reacq_body}");
+}
+
+async fn setup_session_with_surface_and_browser(
+    h: &TestHarness,
+    owner_auth: &str,
+    fake_browser: &FakeWorkbenchBrowser,
+    project_id: &str,
+    title: &str,
+    target_id: &str,
+) -> (String, String, u32) {
+    let (sess_status, sess_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        "/api/sessions",
+        Some(owner_auth),
+        None,
+        None,
+        Some(json!({
+            "projectId": project_id,
+            "title": title,
+            "provider": "claude"
+        })),
+    )
+    .await;
+    assert!(sess_status.is_success(), "{sess_status} {sess_body}");
+    let sess_id = sess_body["session"]["id"]
+        .as_str()
+        .or_else(|| sess_body["id"].as_str())
+        .expect("sess id")
+        .to_string();
+
+    let (surf_status, surf_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{sess_id}/live-surfaces"),
+        Some(owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": target_id,
+            "viewerMode": "docked"
+        })),
+    )
+    .await;
+    assert_eq!(surf_status, StatusCode::CREATED, "{surf_body}");
+    let surf_id = surf_body["surfaceId"]
+        .as_str()
+        .expect("surf id")
+        .to_string();
+
+    let pids_before = fake_browser.pid_count();
+    let (open_status, open_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{sess_id}/browser/open"),
+        Some(owner_auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(open_status, StatusCode::OK, "{open_body}");
+    let browser_pid = fake_browser.wait_for_new_pid(pids_before).await;
+
+    let (tabs_status, tabs_body) = http_json(
+        h.server.port(),
+        Method::GET,
+        &format!("/api/sessions/{sess_id}/browser/tabs"),
+        Some(owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(tabs_status, StatusCode::OK, "{tabs_body}");
+    assert_eq!(tabs_body["open"].as_bool(), Some(true));
+    assert_eq!(tabs_body["tabs"].as_array().map(Vec::len), Some(1));
+
+    (sess_id, surf_id, browser_pid)
+}
+
+#[tokio::test]
+async fn d21_s3_cancel_safe_project_archive_session_archive_and_delete_e2e() {
+    let h = TestHarness::start("d21-s3-cancel").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+    let fake_browser = install_fake_workbench_browser(&h).await;
+    let server_state = h.server.state();
+    let db = server_state.db.clone().expect("server db");
+
+    let proj_dir = h.data_dir.join("repo-cancel-proj");
+    fs::create_dir_all(&proj_dir).expect("cancel proj dir");
+    let (proj_status, proj_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        "/api/projects",
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({ "name": "Cancel Proj", "path": proj_dir.to_string_lossy() })),
+    )
+    .await;
+    assert!(proj_status.is_success(), "{proj_status} {proj_body}");
+    let cancel_proj_id = proj_body["project"]["id"]
+        .as_str()
+        .or_else(|| proj_body["id"].as_str())
+        .expect("cancel proj id")
+        .to_string();
+
+    let (sess_p, surf_p, pid_p) = setup_session_with_surface_and_browser(
+        &h,
+        &owner_auth,
+        &fake_browser,
+        &cancel_proj_id,
+        "Cancel Project Session",
+        "avd-cancel-proj",
+    )
+    .await;
+    let closes_before_p = fake_browser.close_count();
+    let gate_entered_p = Arc::new(tokio::sync::Notify::new());
+    let gate_release_p = Arc::new(tokio::sync::Notify::new());
+    let cleanup_arc: Arc<dyn af_desk_server::features::af_cli::context::ProjectArchiveCleanup> =
+        Arc::new(GatedProjectCleanup {
+            inner: Arc::clone(&server_state.batch3_state)
+                as Arc<dyn af_desk_server::features::af_cli::context::ProjectArchiveCleanup>,
+            entered: Arc::clone(&gate_entered_p),
+            release: Arc::clone(&gate_release_p),
+        });
+    let cancel_proj_fut = af_desk_server::features::af_cli::context::archive_project_and_cleanup(
+        &db,
+        &cancel_proj_id,
+        Some(cleanup_arc),
+        None,
+    );
+    let db_proj_watch = Arc::clone(&db);
+    let proj_id_watch = cancel_proj_id.clone();
+    let proj_watch = async move {
+        loop {
+            if db_proj_watch
+                .get_project(&proj_id_watch)
+                .is_ok_and(|p| p.archived_at.is_some())
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = proj_watch => {}
+        res = cancel_proj_fut => {
+            panic!("expected project archive cancellation after DB commit, got {res:?}");
+        }
+    }
+    assert!(
+        db.get_project(&cancel_proj_id)
+            .expect("archived project")
+            .archived_at
+            .is_some()
+    );
+    tokio::time::timeout(Duration::from_secs(5), gate_entered_p.notified())
+        .await
+        .expect("timed out waiting for detached project archive cleanup gate");
+    gate_release_p.notify_one();
+    assert_surface_device_and_browser_cleaned(
+        &h,
+        &owner_auth,
+        &fake_browser,
+        CleanupExpectation {
+            session_id: &sess_p,
+            surface_id: &surf_p,
+            target_id: "avd-cancel-proj",
+            browser_pid: pid_p,
+            closes_before: closes_before_p,
+            expect_session_deleted: false,
+        },
+    )
+    .await;
+
+    let (sess_a, surf_a, pid_a) = setup_session_with_surface_and_browser(
+        &h,
+        &owner_auth,
+        &fake_browser,
+        &h.allowed_project_id,
+        "Cancel Archive Session",
+        "avd-cancel-arch",
+    )
+    .await;
+    let closes_before_a = fake_browser.close_count();
+    let (close_entered_a, close_release_a) = fake_browser.arm_close_gate();
+    let archive_ctx = af_desk_server::routes_batch3::Batch3Context {
+        model_discovery: &server_state.model_discovery,
+        db: &db,
+        b2: &server_state.batch2_state,
+        state: &server_state.batch3_state,
+        realtime: &server_state.batch4_state,
+        data_dir: &h.data_dir,
+        host_state: &server_state.host_state,
+        ingress_mode: &IngressMode::Local,
+        actor: "local:owner",
+        install_token: TOKEN,
+        version: "0.0.0-d21-s3-cancel",
+        port: h.server.port(),
+        csp_host: None,
+        skip_csp: true,
+        bearer_token: Some(TOKEN),
+        raw_query: None,
+        body: &[],
+    };
+    let archive_path = format!("/api/sessions/{sess_a}/archive");
+    let archive_fut = af_desk_server::routes_batch3::try_handle_batch3_with_headers(
+        &Method::POST,
+        &archive_path,
+        None,
+        &archive_ctx,
+    );
+    tokio::select! {
+        biased;
+        _ = close_entered_a.notified() => {}
+        _ = archive_fut => {
+            panic!("expected session archive cancellation while cleanup is gated");
+        }
+    }
+    assert!(
+        db.get_session(&sess_a)
+            .is_ok_and(|s| s.archived_at.is_some()),
+        "archive commit must have completed before cancellation"
+    );
+    assert!(
+        server_state
+            .batch3_state
+            .session_lock(&sess_a)
+            .try_lock()
+            .is_err(),
+        "detached archive task must keep session_lock until cleanup finishes"
+    );
+    close_release_a.notify_one();
+    assert_surface_device_and_browser_cleaned(
+        &h,
+        &owner_auth,
+        &fake_browser,
+        CleanupExpectation {
+            session_id: &sess_a,
+            surface_id: &surf_a,
+            target_id: "avd-cancel-arch",
+            browser_pid: pid_a,
+            closes_before: closes_before_a,
+            expect_session_deleted: false,
+        },
+    )
+    .await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        server_state.batch3_state.session_lock(&sess_a).lock(),
+    )
+    .await
+    .expect("timed out waiting for archive session_lock release");
+
+    let (sess_d, surf_d, pid_d) = setup_session_with_surface_and_browser(
+        &h,
+        &owner_auth,
+        &fake_browser,
+        &h.allowed_project_id,
+        "Cancel Delete Session",
+        "avd-cancel-del",
+    )
+    .await;
+    let closes_before_d = fake_browser.close_count();
+    let (close_entered_d, close_release_d) = fake_browser.arm_close_gate();
+    let mut del_ws = ws_connect(
+        h.server.port(),
+        &format!("/ws/browser?sessionId={sess_d}"),
+        None,
+        Some(&owner_auth),
+        None,
+    )
+    .await
+    .expect("del browser ws");
+    let del_init = recv_text_json(&mut del_ws).await;
+    assert_eq!(del_init["open"].as_bool(), Some(true), "{del_init}");
+    let delete_ctx = af_desk_server::routes_batch3::Batch3Context {
+        model_discovery: &server_state.model_discovery,
+        db: &db,
+        b2: &server_state.batch2_state,
+        state: &server_state.batch3_state,
+        realtime: &server_state.batch4_state,
+        data_dir: &h.data_dir,
+        host_state: &server_state.host_state,
+        ingress_mode: &IngressMode::Local,
+        actor: "local:owner",
+        install_token: TOKEN,
+        version: "0.0.0-d21-s3-cancel",
+        port: h.server.port(),
+        csp_host: None,
+        skip_csp: true,
+        bearer_token: Some(TOKEN),
+        raw_query: None,
+        body: &[],
+    };
+    let delete_path = format!("/api/sessions/{sess_d}");
+    let delete_fut = af_desk_server::routes_batch3::try_handle_batch3_with_headers(
+        &Method::DELETE,
+        &delete_path,
+        None,
+        &delete_ctx,
+    );
+    tokio::select! {
+        biased;
+        _ = close_entered_d.notified() => {}
+        _ = delete_fut => {
+            panic!("expected session delete cancellation while cleanup is gated");
+        }
+    }
+    assert!(
+        matches!(
+            db.get_session(&sess_d),
+            Err(af_desk_db::DbError::NotFound { .. })
+        ),
+        "delete commit must have completed before cancellation"
+    );
+    assert!(
+        server_state
+            .batch3_state
+            .session_lock(&sess_d)
+            .try_lock()
+            .is_err(),
+        "detached delete task must keep session_lock until cleanup finishes"
+    );
+    close_release_d.notify_one();
+    assert_surface_device_and_browser_cleaned(
+        &h,
+        &owner_auth,
+        &fake_browser,
+        CleanupExpectation {
+            session_id: &sess_d,
+            surface_id: &surf_d,
+            target_id: "avd-cancel-del",
+            browser_pid: pid_d,
+            closes_before: closes_before_d,
+            expect_session_deleted: true,
+        },
+    )
+    .await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        server_state.batch3_state.session_lock(&sess_d).lock(),
+    )
+    .await
+    .expect("timed out waiting for delete session_lock release");
+    let mut saw_del_tabs = false;
+    let mut saw_del_state = false;
+    while !(saw_del_tabs && saw_del_state) {
+        let ev = recv_text_json(&mut del_ws).await;
+        match ev["type"].as_str() {
+            Some("tabs") if ev["tabs"].as_array().map(Vec::len) == Some(0) => saw_del_tabs = true,
+            Some("state") if ev["open"].as_bool() == Some(false) => saw_del_state = true,
+            _ => {}
+        }
+    }
+    let _ = del_ws.close(None).await;
+
+    fake_browser.abort();
     h.shutdown().await;
 }

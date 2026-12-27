@@ -852,7 +852,7 @@ pub async fn handle(
                     && let Err(err) = crate::features::af_cli::context::archive_project_and_cleanup(
                         ctx.db,
                         &id,
-                        ctx.session_cleanup.as_deref(),
+                        ctx.session_cleanup.clone(),
                         None,
                     )
                     .await
