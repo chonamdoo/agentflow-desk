@@ -1252,6 +1252,7 @@ describe("work board projection merge and panel", () => {
       }),
     );
     const snapshotRef: { current: WorkBoardSnapshot | null } = { current: null };
+    let allFail = false;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const botId = new URL(String(input), "http://localhost").searchParams.get("botId");
       if (botId === "bot-a") {
@@ -1269,6 +1270,13 @@ describe("work board projection merge and panel", () => {
                 }),
               ),
             );
+          }, 20);
+        });
+      }
+      if (allFail) {
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => {
+            resolve(Response.json({ error: { code: "internal_error", message: "boom" } }, { status: 500 }));
           }, 20);
         });
       }
@@ -1296,11 +1304,23 @@ describe("work board projection merge and panel", () => {
     expect(screen.getByTestId("work-board-loaded-note").textContent).toBe(
       "불러온 최근 작업 50개 중 초안·검토 0개를 보여줍니다.",
     );
+    fireEvent.click(screen.getByTestId("work-board-filter-review-draft"));
     fireEvent.click(screen.getByTestId("work-board-bot-bot-a"));
     expect(screen.getByTestId("work-board-tab-in_progress").textContent).toBe("진행 중");
+    expect(screen.queryByTestId("work-board-loaded-note")).toBeNull();
     await waitFor(() => expect(snapshotRef.current?.seq).toBe(2));
     expect(screen.getByTestId("work-board-toggle").textContent).toContain("확인 필요 1");
     expect(snapshotRef.current?.needsYouCount).toBe(1);
-    expect(screen.getByTestId("work-board-tab-needs_you").textContent).toBe("확인 필요 (0+)");
+    expect(screen.getByTestId("work-board-tab-needs_you").textContent).toBe("확인 필요 (0)");
+
+    allFail = true;
+    fireEvent.click(screen.getByTestId("work-board-bot-all"));
+    expect(screen.getByTestId("work-board-toggle").textContent).toContain("확인 필요 1");
+    expect(snapshotRef.current?.needsYouCount).toBe(1);
+    expect(screen.queryByTestId("work-board-loaded-note")).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("work-board-error")).toBeTruthy());
+    expect(screen.getByTestId("work-board-toggle").textContent).toContain("확인 필요 1");
+    expect(snapshotRef.current?.needsYouCount).toBe(1);
+    expect(screen.queryByTestId("work-board-loaded-note")).toBeNull();
   });
 });

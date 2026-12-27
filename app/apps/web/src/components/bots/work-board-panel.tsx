@@ -772,24 +772,26 @@ export function WorkBoardPanel({
 
       {projection.nextCursor && onLoadMore ? (
         <div className="flex flex-col items-center gap-1.5 pt-1">
-          <p data-testid="work-board-loaded-note" className="text-xs text-muted-foreground">
-            {selectedFocus === "review_draft"
-              ? t("bots.board.focus.loadedNote", {
-                  loaded: projection.rows.length,
-                  count: visibleRows.length,
-                })
-              : t(
-                  q || filter.bucket || selectedBotId
-                    ? "bots.board.loadedMatchingNote"
-                    : "bots.board.loadedNote",
-                  {
-                    count:
-                      selectedBotId !== null && !onFilterChange
-                        ? visibleRows.length
-                        : projection.rows.length,
-                  },
-                )}
-          </p>
+          {filterReady ? (
+            <p data-testid="work-board-loaded-note" className="text-xs text-muted-foreground">
+              {selectedFocus === "review_draft"
+                ? t("bots.board.focus.loadedNote", {
+                    loaded: projection.rows.length,
+                    count: visibleRows.length,
+                  })
+                : t(
+                    q || filter.bucket || selectedBotId
+                      ? "bots.board.loadedMatchingNote"
+                      : "bots.board.loadedNote",
+                    {
+                      count:
+                        selectedBotId !== null && !onFilterChange
+                          ? visibleRows.length
+                          : projection.rows.length,
+                    },
+                  )}
+            </p>
+          ) : null}
           <button
             type="button"
             data-testid="work-board-load-more"
@@ -818,7 +820,7 @@ export function CollapsibleWorkBoard({
   const { projection, filter, loading = false, error = null } = panelProps;
   const ready = isBoardReady(projection, loading, error);
   const summaryCounts =
-    normalizeBotId(filter?.botId) !== null
+    normalizeBotId(filter?.botId) !== null || panelProps.filterReady === false
       ? totalCountsFromBots(projection)
       : { workingCount: projection.workingCount, needsYouCount: projection.needsYouCount };
 
@@ -1154,7 +1156,7 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
   const snapshot = useMemo<WorkBoardSnapshot | null>(() => {
     if (projection.seq < 0) return null;
     const summaryCounts =
-      normalizeBotId(filter.botId) !== null
+      normalizeBotId(filter.botId) !== null || normalizeBotId(loadedFilter.botId) !== null
         ? totalCountsFromBots(projection)
         : { workingCount: projection.workingCount, needsYouCount: projection.needsYouCount };
     return {
@@ -1165,7 +1167,7 @@ export function useWorkBoardSnapshot(): UseWorkBoardSnapshotResult {
       bots: [...projection.bots],
       rows: [...projection.rows],
     };
-  }, [projection, filter.botId]);
+  }, [projection, filter.botId, loadedFilter.botId]);
 
   const filterReady = isSameFilter(filter, loadedFilter);
   const error = failure ? describeWorkBoardError(failure.cause, t) : null;

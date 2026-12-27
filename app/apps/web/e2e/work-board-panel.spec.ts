@@ -463,9 +463,23 @@ test("work board bot filter, draft/review focus and bot grouping work against re
   await createRun(page, betaId, "wb-filter-beta-done", "DONE");
 
   const requests: string[] = [];
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const badResponses: string[] = [];
   page.on("request", (request) => {
     if (request.url().includes("/api/bots/board?view=snapshot")) {
       requests.push(request.url());
+    }
+  });
+  page.on("console", (message) => {
+    if (message.type() === "error") consoleErrors.push(message.text());
+  });
+  page.on("pageerror", (err) => {
+    pageErrors.push(err.message);
+  });
+  page.on("response", (response) => {
+    if (response.status() >= 400) {
+      badResponses.push(`${response.status()} ${response.url()}`);
     }
   });
 
@@ -518,7 +532,10 @@ test("work board bot filter, draft/review focus and bot grouping work against re
       panel: el.scrollWidth - el.clientWidth,
       page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     }));
-    expect(overflow.panel).toBeLessThanOrEqual(1);
-    expect(overflow.page).toBeLessThanOrEqual(1);
+    expect(overflow.panel).toBeLessThanOrEqual(0);
+    expect(overflow.page).toBeLessThanOrEqual(0);
   }
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+  expect(badResponses).toEqual([]);
 });
