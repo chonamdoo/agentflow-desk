@@ -374,16 +374,16 @@ impl MacAppUpdateState {
 
         match result {
             Ok(status) => {
+                if is_unconfigured_update_feed(&status) {
+                    self.current_error = None;
+                    self.feed_unconfigured = true;
+                    return true;
+                }
                 if status.enabled == Some(false) {
                     self.feed_unconfigured = false;
                     self.current_error = Some(
                         "업데이트 확인이 꺼져 있어 최신 여부를 판정하지 않았습니다.".to_string(),
                     );
-                    return true;
-                }
-                if is_unconfigured_update_feed(&status) {
-                    self.current_error = None;
-                    self.feed_unconfigured = true;
                     return true;
                 }
                 if let Some(err) = status
@@ -1174,7 +1174,9 @@ pub fn render_mac_app_update_card(
         }
     };
 
-    card = card.child(controls);
+    card = card.when(phase != MacAppUpdatePhase::Unconfigured, |el| {
+        el.child(controls)
+    });
 
     if deferred && available_latest.is_some() {
         card = card.child(
@@ -1646,6 +1648,29 @@ mod tests {
 
         st.reset_for_connection(2);
         assert!(!st.feed_unconfigured);
+    }
+
+    #[test]
+    fn disabled_check_is_neutral_only_when_feed_is_unconfigured() {
+        let mut st = MacAppUpdateState::new(installed("1.2.3"));
+        for (check_configured, expects_retry) in [(Some(false), false), (Some(true), true)] {
+            let seq = st.begin_check(1).expect("seq");
+            let disabled = UpdateStatusResponse {
+                enabled: Some(false),
+                source: Some("source".to_string()),
+                check_configured,
+                ..Default::default()
+            };
+            assert!(st.apply_status_response(1, Some(seq), Ok(disabled)));
+            assert_eq!(
+                st.phase() == MacAppUpdatePhase::Unconfigured,
+                !expects_retry
+            );
+            assert_eq!(
+                build_mac_update_card_copy(&st.phase(), NaraDisplayLang::Ko).shows_retry,
+                expects_retry
+            );
+        }
     }
 
     #[test]
