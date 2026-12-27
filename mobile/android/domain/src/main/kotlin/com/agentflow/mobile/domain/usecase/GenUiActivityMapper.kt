@@ -437,8 +437,10 @@ object GenUiActivityMapper {
         if (A2UiComposer.compose(unlinked) == ComposedVerdict.Refused) return refused
         val ready = A2UiSurfaceReader.read(content, submissionId) as? A2UiReadResult.Ready ?: return null
         val sessionInput = A2UiSurfaceReader.check(content, submissionId, session = isPastSession)?.result
-        if (sessionInput is A2UiValidationResult.Valid && sessionInput.payload.sessionInput) return null
-        return when (val verdict = A2UiComposer.compose(ready.surface)) {
+        val verdict = A2UiComposer.compose(ready.surface)
+        val picksSeveral = verdict is ComposedVerdict.Rendered && verdict.card.inputs.any { it.multiple }
+        if (sessionInput is A2UiValidationResult.Valid && sessionInput.payload.sessionInput && !picksSeveral) return null
+        return when (verdict) {
             is ComposedVerdict.Rendered -> header.copy(
                 componentType = GenUiAllowedKind.COMPOSED.wireType,
                 payload = GenUiPayload(composed = verdict.card),

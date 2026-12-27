@@ -3,6 +3,9 @@ package com.agentflow.mobile.core.model
 import androidx.compose.runtime.Immutable
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
 
 enum class ComposedType(val component: String) {
     CARD("Card"),
@@ -45,6 +48,7 @@ data class ComposedNode(
     val path: String = "",
     val value: String = "",
     val options: ImmutableList<GenUiSelectOption> = persistentListOf(),
+    val multiple: Boolean = false,
     val min: Float = 0f,
     val max: Float = 1f,
     val step: Float = 0f,
@@ -55,6 +59,13 @@ data class ComposedNode(
 ) {
     val key: String get() = path.ifEmpty { id }
 
+    fun picked(raw: String = value): List<String> = if (multiple) decodePicks(raw) else listOf(raw).filter { it.isNotEmpty() }
+
+    fun toggled(raw: String, optionId: String): String {
+        val picks = picked(raw)
+        return encodePicks(if (optionId in picks) picks - optionId else picks + optionId)
+    }
+
     fun flatten(): List<ComposedNode> = listOf(this) + children.flatMap { it.flatten() }
 
     fun splitForPages(): List<ComposedNode> {
@@ -62,6 +73,16 @@ data class ComposedNode(
         val inputs = nested.count { it.type.isInput }
         val crowded = inputs > 1 || (inputs == 1 && nested.any { it.type == ComposedType.BUTTON })
         return if (type.isLayout && crowded) children.flatMap { it.splitForPages() } else listOf(this)
+    }
+
+    companion object {
+        private val picksSerializer = ListSerializer(String.serializer())
+
+        fun encodePicks(picks: List<String>): String =
+            Json.encodeToString(picksSerializer, picks.filter { it.isNotBlank() }.distinct())
+
+        private fun decodePicks(raw: String): List<String> =
+            runCatching { Json.decodeFromString(picksSerializer, raw) }.getOrDefault(emptyList())
     }
 }
 
@@ -114,7 +135,9 @@ data class ComposedCard(val root: ComposedNode, val surface: A2UiSurface? = null
         val lines = sent.mapNotNull { input ->
             val raw = values[input.key] ?: input.value
             val shown = when (input.type) {
-                ComposedType.CHOICE -> input.options.firstOrNull { it.id == raw }?.displayName.orEmpty()
+                ComposedType.CHOICE -> input.picked(raw)
+                    .mapNotNull { id -> input.options.firstOrNull { it.id == id }?.displayName }
+                    .joinToString(", ")
                 ComposedType.CHECKBOX -> if (raw == "true") "예" else "아니요"
                 else -> raw.trim()
             }

@@ -14,6 +14,7 @@ object A2UiComposer {
     const val CATALOG_ID = "agentflow.a2ui.v1"
     const val REFUSAL_MESSAGE = "보여 줄 수 없는 카드예요"
     private const val UNREADABLE = "유효하지 않은 A2UI 블록입니다."
+    private const val MULTIPLE_SELECTION = "multipleSelection"
     private const val MAX_DEPTH = 16
     private const val MAX_NODES = 200
 
@@ -54,7 +55,7 @@ object A2UiComposer {
             val written: Any = when (input.type) {
                 ComposedType.CHECKBOX -> typed == "true"
                 ComposedType.SLIDER -> typed.toDoubleOrNull() ?: typed
-                ComposedType.CHOICE -> if (current is List<*>) listOf(typed) else typed
+                ComposedType.CHOICE -> if (input.multiple) input.picked(typed) else typed
                 else -> typed
             }
             model = (put(model, segments, written) as Map<*, *>).entries.associate { it.key.toString() to it.value }
@@ -206,11 +207,16 @@ object A2UiComposer {
                 val max = number(props["max"], model)?.takeIf { it > 0f } ?: 1f
                 base.copy(max = max, value = ((number(props["value"], model) ?: 0f) / max).coerceIn(0f, 1f).toString())
             }
-            ComposedType.CHOICE -> base.copy(
-                path = path,
-                value = value,
-                options = options(props["options"], model).toImmutableList(),
-            )
+            ComposedType.CHOICE -> {
+                val bound = evaluate(props["value"], model)
+                val multiple = bound is List<*> || resolveText(props["variant"], model) == MULTIPLE_SELECTION
+                base.copy(
+                    path = path,
+                    value = if (multiple) ComposedNode.encodePicks((bound as? List<*> ?: listOf(bound)).map(::plainText)) else value,
+                    options = options(props["options"], model).toImmutableList(),
+                    multiple = multiple,
+                )
+            }
             ComposedType.TEXT_FIELD -> base.copy(
                 path = path,
                 value = value,
@@ -284,9 +290,11 @@ object A2UiComposer {
             null
         }
 
-    private fun resolveText(raw: Any?, model: Map<String, Any?>): String =
+    private fun resolveText(raw: Any?, model: Map<String, Any?>): String = plainText(evaluate(raw, model)).trim()
+
+    private fun plainText(value: Any?): String =
         try {
-            A2UiExpression.text(evaluate(raw, model)).trim()
+            A2UiExpression.text(value)
         } catch (unproven: A2UiExpression.Unproven) {
             ""
         }
