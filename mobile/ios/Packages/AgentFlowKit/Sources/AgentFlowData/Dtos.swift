@@ -671,6 +671,7 @@ public struct QueuedMessageDTO: Decodable, Sendable {
     public let sender: String?
     public let createdAt: FlexibleTimestamp?
     public let editable: Bool?
+    public let state: String?
 
     public init(
         id: String,
@@ -679,7 +680,8 @@ public struct QueuedMessageDTO: Decodable, Sendable {
         input: JsonValue?,
         sender: String?,
         createdAt: FlexibleTimestamp?,
-        editable: Bool?
+        editable: Bool?,
+        state: String? = nil
     ) {
         self.id = id
         self.sessionId = sessionId
@@ -688,6 +690,7 @@ public struct QueuedMessageDTO: Decodable, Sendable {
         self.sender = sender
         self.createdAt = createdAt
         self.editable = editable
+        self.state = state
     }
 }
 
@@ -2383,7 +2386,8 @@ extension DtoMapper {
             createdAt: dto.createdAt?.date,
             editable: dto.editable,
             attachmentCount: attachmentCount,
-            turnId: resolvedTurnId
+            turnId: resolvedTurnId,
+            state: dto.state
         )
     }
 
@@ -3012,6 +3016,7 @@ public struct ProviderAccountsResponseDTO: Decodable, Sendable {
     public let accounts: [ProviderAccountEnvelopeDTO]?
     public let providerCapabilities: [String: ProviderAccountCapabilities]?
     public let providerDisplayNames: [String: String]?
+    public let mobileAllowAccountManagement: Bool?
 }
 
 public struct AccountFailoverPatchRequestDTO: Encodable, Sendable {

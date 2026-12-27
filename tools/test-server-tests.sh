@@ -226,6 +226,9 @@ case "$command" in
             ;;
           *)
             echo "nextest list $args" >> "$FAKE_DIR/calls"
+            if [ "${FAKE_INVOKE_GROUP:-}" = list ] && [ -n "${FAKE_INVOKE_CLI:-}" ]; then
+              NEXTEST_TEST_NAME="${FAKE_INVOKE_TEST:-}" "$FAKE_INVOKE_CLI" >/dev/null 2>&1 || true
+            fi
             select_tests "$@"
             [ -z "${FAKE_LEAK:-}" ] || echo "$FAKE_LEAK"
             ;;
@@ -250,6 +253,18 @@ case "$command" in
         done
         [ -s "$metadata" ] && [ -s "$binaries" ] || exit 96
         echo "nextest run $group $args" >> "$FAKE_DIR/calls"
+        echo "pathfirst $group ${PATH%%:*}" >> "$FAKE_DIR/calls"
+        echo "livedisc $group ${AFDESK_DISABLE_LIVE_MODEL_DISCOVERY:-}" >> "$FAKE_DIR/calls"
+        env | awk '/^(AFDESK_TEST_DISCOVERY_BIN_|AFDESK_TEST_PROVIDER_BIN=|AFDESK_ISOLATED_BIN_DIR=)/ { print }' | LC_ALL=C sort | sed "s/^/bypassenv $group /" >> "$FAKE_DIR/calls"
+        if [ "${FAKE_INVOKE_GROUP:-}" = "$group" ] && [ -n "${FAKE_INVOKE_CLI:-}" ]; then
+          if [ -n "${FAKE_INVOKE_CWD:-}" ]; then
+            (cd "$FAKE_INVOKE_CWD" && NEXTEST_TEST_NAME="${FAKE_INVOKE_TEST:-}" "$FAKE_INVOKE_CLI" >/dev/null 2>&1 || true)
+          elif [ -n "${FAKE_INVOKE_EXACT:-}" ]; then
+            bash -c 'NEXTEST_TEST_NAME="" "$1" >/dev/null 2>&1 || true' _ "$FAKE_INVOKE_CLI" --exact "$FAKE_INVOKE_EXACT"
+          else
+            NEXTEST_TEST_NAME="${FAKE_INVOKE_TEST:-}" "$FAKE_INVOKE_CLI" >/dev/null 2>&1 || true
+          fi
+        fi
         echo "$group $(command -v git) -> $(readlink "$(command -v git)" || true)" >> "$FAKE_DIR/git"
         case ":$PATH:" in */git-bin:*) echo "path-has-git-bin" >> "$FAKE_DIR/git" ;; esac
         ! compgen -G "$FAKE_ROOT/scratch/af-server-tests.*/git-bin" > /dev/null || echo "git-bin-exists" >> "$FAKE_DIR/git"
@@ -290,6 +305,36 @@ case "$command" in
             other) printf '<testsuites name="nextest-run" tests="8" failures="0" errors="0">\n  <testsuite name="o" tests="8" disabled="0" errors="0" failures="0"/>\n</testsuites>\n' > "$target/nextest/$group/junit.xml" ;;
             nested) printf '<testsuites name="nextest-run" tests="4" failures="1" errors="0">\n  <testsuite name="n" tests="4" disabled="0" errors="0" failures="1"/>\n</testsuites>\n' > "$target/nextest/$group/junit.xml" ;;
           esac
+        elif [ -n "${FAKE_JUNIT_CASES:-}" ]; then
+          case "$group" in
+            server)
+              {
+                printf '<testsuites name="nextest-run" tests="6" failures="0" errors="0"><testsuite name="s" tests="6" errors="0" failures="0">'
+                for sec in 1.5 14.2 3.3 8.8 11.1 2.2; do
+                  printf '<testcase classname="af-desk-server::all" name="srv_%s" time="%s"/>' "$sec" "$sec"
+                done
+                printf '</testsuite></testsuites>\n'
+              } > "$target/nextest/$group/junit.xml"
+              ;;
+            other)
+              {
+                printf '<testsuites name="nextest-run" tests="6" failures="0" errors="0"><testsuite name="o" tests="6" errors="0" failures="0">'
+                for sec in 0.5 9.9 4.4 12.7 6.6 5.5; do
+                  printf '<testcase classname="af-protocol" name="oth_%s" time="%s"/>' "$sec" "$sec"
+                done
+                printf '</testsuite></testsuites>\n'
+              } > "$target/nextest/$group/junit.xml"
+              ;;
+            nested)
+              printf '<testsuites name="nextest-run" tests="1" failures="0" errors="0"><testsuite name="n" tests="1" errors="0" failures="0"><testcase classname="af-desk-tools::prebuilt_test_binaries" name="nst_7.7" time="7.7"/></testsuite></testsuites>\n' > "$target/nextest/$group/junit.xml"
+              ;;
+          esac
+        elif [ -n "${FAKE_JUNIT_ROUNDING:-}" ]; then
+          if [ "$group" = server ]; then
+            printf '<testsuites name="nextest-run" tests="2" failures="0" errors="0"><testsuite name="s" tests="2" errors="0" failures="0"><testcase classname="af-desk-server::all" name="earlier_raw" time="1.0001"/><testcase classname="af-desk-server::all" name="later_raw" time="1.0004"/></testsuite></testsuites>\n' > "$target/nextest/$group/junit.xml"
+          else
+            echo "$group" > "$target/nextest/$group/junit.xml"
+          fi
         else
           echo "$group" > "$target/nextest/$group/junit.xml"
         fi
@@ -504,8 +549,53 @@ server_layout() {
   merged_list alpha extra qa_codemode_mcp_e2e
 }
 
+provider_registry_fixtures() {
+  local prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  local pol_dir="$FAKE_REPO/server-rs/crates/af-policy/src"
+  rm -rf "$prov_dir" "$pol_dir"
+  mkdir -p "$prov_dir" "$pol_dir"
+  cat > "$prov_dir/mod.rs" <<'RS'
+use self::alpha::AlphaAdapter;
+use self::beta::BetaAdapter;
+
+supported_providers! {
+    Alpha => AlphaAdapter,
+    #[cfg(feature = "extra-provider")]
+    Beta => BetaAdapter,
+}
+RS
+  cat > "$prov_dir/alpha.rs" <<'RS'
+impl ProviderAdapter for AlphaAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "alpha",
+        binary_name: "alpha-cli",
+    };
+}
+RS
+  cat > "$prov_dir/beta.rs" <<'RS'
+impl ProviderAdapter for BetaAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "beta-local",
+        binary_name: "beta-cli",
+    };
+}
+RS
+  cat > "$pol_dir/providers.rs" <<'RS'
+provider_registry! {
+    Alpha => ProviderRegistration {
+        id: "alpha",
+    },
+    #[cfg(feature = "extra-provider")]
+    Beta => ProviderRegistration {
+        id: "beta-local",
+    },
+}
+RS
+}
+
 reset_fixtures() {
   server_layout
+  provider_registry_fixtures
   rm -rf "$FAKE_DIR" "$TMP_DIR/scratch" "$TMP_DIR/volumes" "$TMP_DIR/mem" "$TMP_DIR/mem-link" "$TMP_DIR/elsewhere"
   mkdir -p "$TMP_DIR/scratch" "$TMP_DIR/volumes" "$TMP_DIR/mem" "$TMP_DIR/elsewhere"
   ln -s "$TMP_DIR/mem" "$TMP_DIR/mem-link"
@@ -690,9 +780,9 @@ RUNNER_ENV=(env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN
   -u AFDESK_DESK_SKILLS_BIN -u AFDESK_JOURNEY_RUNNER_BIN -u AFDESK_QA_NODE_BIN
   -u AF_SERVER_TESTS_NESTED_JOBS
   -u SERVER_TEST_THREADS_SERVER -u SERVER_TEST_THREADS_OTHER -u SERVER_TEST_THREADS_NESTED
-  -u SERVER_TESTS_STOP_SECONDS -u AFDESK_TEST_BINARIES -u AFDESK_TEST_BINARIES_TREE
+  -u SERVER_TESTS_STOP_SECONDS -u SERVER_TESTS_TARGET_SECONDS -u AFDESK_TEST_BINARIES -u AFDESK_TEST_BINARIES_TREE
   -u SERVER_TESTS_MEMORY_DISK_GB -u CARGO_BUILD_BUILD_DIR
-  -u AF_SCCACHE_OFF -u AFDESK_B_OFF -u AF_B_OFF -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER -u SCCACHE_ALLOW_INCREMENTAL -u SCCACHE_IGNORE_SERVER_IO_ERROR
+  -u AF_TEST_TIME_GUARD_OFF -u AF_SCCACHE_OFF -u AFDESK_B_OFF -u AF_B_OFF -u RUSTC_WRAPPER -u CARGO_BUILD_RUSTC_WRAPPER -u SCCACHE_ALLOW_INCREMENTAL -u SCCACHE_IGNORE_SERVER_IO_ERROR
   -u CARGO_INCREMENTAL -u CARGO_BUILD_INCREMENTAL
   -u CARGO_PROFILE_DEV_INCREMENTAL -u CARGO_PROFILE_TEST_INCREMENTAL -u CARGO_PROFILE_DEV_CODEGEN_UNITS -u CARGO_PROFILE_TEST_CODEGEN_UNITS
   FAKE_ROOT="$TMP_DIR" FAKE_XCRUN_GIT="$DIRECT_GIT"
@@ -758,7 +848,7 @@ interrupted() {
     count=$((count + 2))
   done
   set -m
-  "${RUNNER_ENV[@]}" FAKE_HANG="$hang" "$@" perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "${run[@]}" > "$OUT" 2>&1 &
+  "${RUNNER_ENV[@]}" FAKE_HANG="$hang" "$@" perl -e '$SIG{INT} = "DEFAULT"; $SIG{HUP} = "DEFAULT"; exec @ARGV' "${run[@]}" > "$OUT" 2>&1 &
   job=$!
   set +m
   while [ "$(cat "$FAKE_DIR/hung" 2>/dev/null | wc -l | tr -d ' ')" -lt "$count" ]; do
@@ -2445,6 +2535,7 @@ af-desk-db rooms rooms_test' ] || fail "database list differs"
   rm -rf "$FAKE_CRATE"
   mkdir -p "$FAKE_CRATE"
   cp -R "$real/Cargo.toml" "$real/tests" "$FAKE_CRATE/"
+  provider_registry_fixtures
   bash "$REPO_ROOT/tools/check-adr-ci.sh" --print-ssot > "$FAKE_DIR/ssot"
   drop_tests '^af-desk-server test '
   names="$(awk -F '|' '$1 == "TEST" && $2 == "server-rs/Cargo.toml" && $3 == "af-desk-server" {
@@ -2535,6 +2626,284 @@ af-desk-db rooms rooms_test' ] || fail "database list differs"
   has "$CALLS" "nextest run server "
   has "$CALLS" "nextest run other "
   rm -rf "$FAKE_REPO/server-rs/crates/af-desk-db"
+
+  CASE="provider CLI shims block registered binaries and report test name"
+  reset_fixtures
+  real_shadow_dir="$TMP_DIR/real-shadow"
+  rm -rf "$real_shadow_dir"
+  mkdir -p "$real_shadow_dir"
+  cat > "$real_shadow_dir/alpha-cli" <<SH
+#!/bin/sh
+echo REAL_CALLED > "$FAKE_DIR/real-cli-called"
+exit 0
+SH
+  chmod +x "$real_shadow_dir/alpha-cli"
+  run_blocked env PATH="$FAKE_BIN:$real_shadow_dir:$PATH" \
+    FAKE_SECRET_TOKEN="secret-never-log-3168" \
+    FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=alpha-cli \
+    FAKE_INVOKE_TEST="alpha::calls_real_cli" \
+    "${run[@]}" run
+  has "$OUT" "차단된 실제 프로바이더 CLI 호출이 감지되었습니다"
+  has "$OUT" "binary=alpha-cli"
+  has "$OUT" "test=alpha::calls_real_cli"
+  lacks "$OUT" "secret-never-log-3168"
+  [ ! -e "$FAKE_DIR/real-cli-called" ] || fail "real CLI behind shim must not execute"
+
+  CASE="provider CLI shim extracts --exact test name when NEXTEST_TEST_NAME is unset"
+  reset_fixtures
+  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=beta-cli \
+    FAKE_INVOKE_EXACT="beta::exact_cli_call" \
+    "${run[@]}" run
+  has "$OUT" "binary=beta-cli"
+  has "$OUT" "test=beta::exact_cli_call"
+
+  CASE="provider CLI shim blocks calls during verify"
+  reset_fixtures
+  run_blocked FAKE_INVOKE_GROUP=list FAKE_INVOKE_CLI=alpha-cli \
+    FAKE_INVOKE_TEST="verify::invokes_cli" \
+    "${run[@]}" verify
+  has "$OUT" "binary=alpha-cli"
+  has "$OUT" "test=verify::invokes_cli"
+
+  CASE="provider CLI block puts shims first, does not force discovery vars, and unsets inherited bypass vars"
+  reset_fixtures
+  run_ok "${run[@]}" run
+  pathfirst_line="$(sed -n 's/^pathfirst server //p' "$CALLS" | head -n 1)"
+  case "$pathfirst_line" in
+    /*/provider-block-bin) ;;
+    *) fail "shim dir not absolute and first in PATH: '$pathfirst_line'" ;;
+  esac
+  lacks "$CALLS" "bypassenv server "
+  has "$CALLS" "livedisc server 1"
+  reset_fixtures
+  run_ok env \
+    AFDESK_DISABLE_LIVE_MODEL_DISCOVERY="0" \
+    AFDESK_TEST_PROVIDER_BIN="/host/bypass/cli" \
+    AFDESK_ISOLATED_BIN_DIR="/host/isolated bin" \
+    AFDESK_TEST_DISCOVERY_BIN_ALPHA="/host/discovery/alpha bin" \
+    AFDESK_TEST_DISCOVERY_BIN_BETA-LOCAL="/host/discovery/beta local" \
+    "${RUNNER_ENV[@]}" "${run[@]}" run
+  lacks "$CALLS" "bypassenv server "
+  has "$CALLS" "livedisc server 1"
+  lacks "$CALLS" "livedisc server 0"
+
+  CASE="adapter file with multiple binary_name entries blocks all non-test binaries"
+  reset_fixtures
+  prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  cat > "$prov_dir/alpha.rs" <<'RS'
+impl ProviderAdapter for AlphaAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "alpha",
+        binary_name: "alpha-cli",
+    };
+}
+const ALT_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+    id: "alpha-alt",
+    binary_name: "alpha-alt-cli",
+};
+#[cfg(not(test))]
+mod prod_extra {
+    const EXTRA: ProviderDescriptor = ProviderDescriptor {
+        id: "alpha-prod",
+        binary_name: "alpha-prod-cli",
+    };
+}
+#[cfg(test)]
+mod tests {
+    const DUMMY: ProviderDescriptor = ProviderDescriptor {
+        id: "dummy",
+        binary_name: "alpha-test-dummy",
+    };
+}
+RS
+  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=alpha-prod-cli \
+    FAKE_INVOKE_TEST="alpha::calls_prod_cli" \
+    "${run[@]}" run
+  has "$OUT" "alpha-cli"
+  has "$OUT" "alpha-alt-cli"
+  has "$OUT" "alpha-prod-cli"
+  lacks "$OUT" "alpha-test-dummy"
+  has "$OUT" "binary=alpha-prod-cli"
+  has "$OUT" "test=alpha::calls_prod_cli"
+
+  CASE="adapter defined directly in mod.rs blocks its binary_name"
+  reset_fixtures
+  prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  pol_dir="$FAKE_REPO/server-rs/crates/af-policy/src"
+  cat > "$prov_dir/mod.rs" <<'RS'
+use self::alpha::AlphaAdapter;
+use self::beta::BetaAdapter;
+
+supported_providers! {
+    Alpha => AlphaAdapter,
+    Beta => BetaAdapter,
+    Inline => InlineAdapter,
+}
+
+impl ProviderAdapter for InlineAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "inline",
+        binary_name: "inline-cli",
+    };
+}
+#[cfg(test)]
+mod tests {
+    const DUMMY: ProviderDescriptor = ProviderDescriptor {
+        id: "inline-dummy",
+        binary_name: "inline-test-dummy",
+    };
+}
+RS
+  cat > "$pol_dir/providers.rs" <<'RS'
+provider_registry! {
+    Alpha => ProviderRegistration { id: "alpha", },
+    Beta => ProviderRegistration { id: "beta-local", },
+    Inline => ProviderRegistration { id: "inline", },
+}
+RS
+  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=inline-cli \
+    FAKE_INVOKE_TEST="inline::calls_inline_cli" \
+    "${run[@]}" run
+  has "$OUT" "inline-cli"
+  lacks "$OUT" "inline-test-dummy"
+  has "$OUT" "binary=inline-cli"
+  has "$OUT" "test=inline::calls_inline_cli"
+
+  CASE="relative TMPDIR normalizes WORK_DIR to absolute path and blocks from another cwd"
+  reset_fixtures
+  rel_tmp="$TMP_DIR/rel tmp base"
+  rm -rf "$rel_tmp" "$TMP_DIR/other-cwd"
+  mkdir -p "$rel_tmp" "$TMP_DIR/other-cwd"
+  run_blocked bash -c 'cd "$1" && shift && TMPDIR="./rel tmp base" exec "$@"' _ "$TMP_DIR" \
+    env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN \
+    FAKE_ROOT="$TMP_DIR" FAKE_XCRUN_GIT="$DIRECT_GIT" \
+    PATH="$FAKE_BIN:$PATH" FAKE_DIR="$FAKE_DIR" CARGO_TARGET_DIR="$TMP_DIR/target" \
+    FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=alpha-cli \
+    FAKE_INVOKE_CWD="$TMP_DIR/other-cwd" \
+    FAKE_INVOKE_TEST="alpha::from_other_cwd" \
+    "${run[@]}" run
+  rel_pathfirst="$(sed -n 's/^pathfirst server //p' "$CALLS" | head -n 1)"
+  case "$rel_pathfirst" in
+    /*/rel\ tmp\ base/af-server-tests.*/provider-block-bin) ;;
+    *) fail "relative TMPDIR did not normalize to absolute path: '$rel_pathfirst'" ;;
+  esac
+  rel_tmpdir_seen="$(sed -n 's/^server TMPDIR=\(.*\) DB=.*/\1/p' "$FAKE_DIR/env" | head -n 1)"
+  case "$rel_tmpdir_seen" in
+    /*/rel\ tmp\ base) ;;
+    *) fail "relative TMPDIR was not re-exported as absolute path: '$rel_tmpdir_seen'" ;;
+  esac
+  has "$OUT" "binary=alpha-cli"
+  has "$OUT" "test=alpha::from_other_cwd"
+
+  CASE="newly registered provider CLI is blocked dynamically without editing runner"
+  reset_fixtures
+  prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  pol_dir="$FAKE_REPO/server-rs/crates/af-policy/src"
+  cat > "$prov_dir/mod.rs" <<'RS'
+use self::alpha::AlphaAdapter;
+use self::beta::BetaAdapter;
+use self::gamma::GammaAdapter;
+
+supported_providers! {
+    Alpha => AlphaAdapter,
+    Beta => BetaAdapter,
+    Gamma => GammaAdapter,
+}
+RS
+  cat > "$prov_dir/gamma.rs" <<'RS'
+impl ProviderAdapter for GammaAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "gamma-local",
+        binary_name: "gamma-cli",
+    };
+}
+RS
+  cat > "$pol_dir/providers.rs" <<'RS'
+provider_registry! {
+    Alpha => ProviderRegistration { id: "alpha", },
+    Beta => ProviderRegistration { id: "beta-local", },
+    Gamma => ProviderRegistration { id: "gamma-local", },
+}
+RS
+  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=gamma-cli \
+    FAKE_INVOKE_TEST="gamma::auto_discovered" \
+    "${run[@]}" run
+  has "$OUT" "binary=gamma-cli"
+  has "$OUT" "test=gamma::auto_discovered"
+
+  CASE="missing provider policy entry fails closed before running tests"
+  reset_fixtures
+  cat > "$FAKE_REPO/server-rs/crates/af-policy/src/providers.rs" <<'RS'
+provider_registry! {
+    Alpha => ProviderRegistration { id: "alpha", },
+}
+RS
+  run_blocked "${run[@]}" run
+  has "$OUT" "프로바이더 등록부에서 차단할 CLI 목록을 읽지 못했습니다"
+  lacks "$CALLS" "nextest run"
+
+  CASE="live repository provider registry parses cleanly"
+  reset_fixtures
+  prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  pol_dir="$FAKE_REPO/server-rs/crates/af-policy/src"
+  rm -rf "$prov_dir" "$pol_dir"
+  mkdir -p "$(dirname "$prov_dir")" "$pol_dir"
+  cp -R "$REPO_ROOT/server-rs/crates/af-desk-server/src/providers" "$prov_dir"
+  cp "$REPO_ROOT/server-rs/crates/af-policy/src/providers.rs" "$pol_dir/providers.rs"
+  run_ok "${run[@]}" run
+  has "$OUT" "프로바이더 CLI 차단:"
+  live_bin_count="$(sed -n 's/.*프로바이더 CLI 차단: \([0-9][0-9]*\)개.*/\1/p' "$OUT" | head -n 1)"
+  [ -n "$live_bin_count" ] && [ "$live_bin_count" -ge 3 ] || fail "expected at least 3 live blocked CLIs, got '$live_bin_count'"
+
+  CASE="timing report prints top 10 slowest tests sorted across groups"
+  reset_fixtures
+  run_ok FAKE_JUNIT_CASES=1 "${run[@]}" run
+  has "$OUT" "==> 가장 긴 시험 상위 10개:"
+  jq -e '
+    (.targetSeconds == 298)
+    and ((.slowestTests | length) == 10)
+    and (.slowestTests[0].name == "srv_14.2")
+    and (.slowestTests[1].name == "oth_12.7")
+    and (.slowestTests[2].name == "srv_11.1")
+    and (.slowestTests[9].name == "srv_3.3")
+  ' "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
+    || fail "slowestTests mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
+  lacks "$OUT" "srv_2.2"
+  lacks "$OUT" "경고: 전체 시험 시간"
+
+  CASE="exceeding target seconds warns without failing"
+  reset_fixtures
+  run_ok FAKE_JUNIT_CASES=1 FAKE_SLOW="build-server run-server" SERVER_TESTS_TARGET_SECONDS=1 "${run[@]}" run
+  has "$OUT" "경고: 전체 시험 시간"
+  has "$OUT" "목표 1초(CPU 18개 기준, 현재 CPU 18개)를 넘었습니다. 실패로 처리하지 않습니다."
+
+  CASE="target zero and B_OFF disable switches suppress warning and top 10"
+  reset_fixtures
+  run_ok FAKE_JUNIT_CASES=1 FAKE_SLOW="build-server run-server" SERVER_TESTS_TARGET_SECONDS=0 "${run[@]}" run
+  has "$OUT" "==> 가장 긴 시험 상위 10개:"
+  lacks "$OUT" "경고: 전체 시험 시간"
+  run_ok FAKE_JUNIT_CASES=1 FAKE_SLOW="build-server run-server" SERVER_TESTS_TARGET_SECONDS=1 AF_TEST_TIME_GUARD_OFF=1 "${run[@]}" run
+  lacks "$OUT" "==> 가장 긴 시험 상위 10개:"
+  lacks "$OUT" "경고: 전체 시험 시간"
+  run_ok FAKE_JUNIT_CASES=1 FAKE_SLOW="build-server run-server" SERVER_TESTS_TARGET_SECONDS=1 AFDESK_B_OFF=1 "${run[@]}" run
+  lacks "$OUT" "==> 가장 긴 시험 상위 10개:"
+  lacks "$OUT" "경고: 전체 시험 시간"
+
+  CASE="invalid SERVER_TESTS_TARGET_SECONDS fails fast before build"
+  for value in abc 1000000000; do
+    reset_fixtures
+    run_blocked "SERVER_TESTS_TARGET_SECONDS=$value" "${run[@]}" run
+    has "$OUT" "SERVER_TESTS_TARGET_SECONDS 는 0 이상의 정수여야 합니다: '$value'"
+    lacks "$CALLS" "nextest run"
+  done
+
+  CASE="slowestTests sorts by unrounded seconds before rounding"
+  reset_fixtures
+  mkdir -p "$TMP_DIR/target/nextest/server"
+  FAKE_JUNIT_ROUNDING=1 run_ok "${run[@]}" run
+  jq -e '(.slowestTests[0].name == "later_raw") and (.slowestTests[0].seconds == 1.0) and (.slowestTests[1].name == "earlier_raw") and (.slowestTests[1].seconds == 1.0)' \
+    "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
+    || fail "raw rounding sort mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
 
   echo "ok: $SHELL_BIN"
 done

@@ -7,6 +7,7 @@ struct SessionQueueSheet: View {
 
     @Environment(\.colorScheme) private var colorScheme
     let messages: [QueuedSessionMessage]
+    var blocks: [String: QueuedMessageBlock] = [:]
     let showsActions: Bool
     let canAct: Bool
     let onSendNow: (String) -> Void
@@ -41,10 +42,19 @@ struct SessionQueueSheet: View {
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityIdentifier("session-queue-sheet-text-\(message.id)")
-            if showsActions {
+            if let status = blocks[message.id]?.statusKo {
+                Text(status)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("session-queue-sheet-blocked-\(message.id)")
+            }
+            if showsActions, blocks[message.id] != .parked {
                 HStack(spacing: AgentFlowSpace.u2) {
-                    Button("지금 보내기") { onSendNow(message.id) }
-                        .accessibilityIdentifier("session-queue-sheet-send-now-\(message.id)")
+                    if blocks[message.id] != .behindParked {
+                        Button("지금 보내기") { onSendNow(message.id) }
+                            .accessibilityIdentifier("session-queue-sheet-send-now-\(message.id)")
+                    }
                     Button("취소") { onCancel(message.id) }
                         .accessibilityIdentifier("session-queue-sheet-cancel-\(message.id)")
                 }

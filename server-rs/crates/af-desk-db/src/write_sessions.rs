@@ -946,6 +946,15 @@ type SessionTurnInnerContext<'a, 'b, 'c, 'd> = (
     Option<&'a str>,
 );
 
+type SessionTurnMeta<'a> = (
+    (
+        TurnOrigin,
+        bool,
+        Option<&'a crate::held_queue::VerifiedSenderDevice>,
+    ),
+    (Option<&'a LastTurnProvenanceWrite<'a>>, Option<&'a Value>),
+);
+
 fn narrow_prior_flag_on_tx(tx: &Connection, prior: &PriorFlagNarrow<'_>) -> Result<(), DbError> {
     let previous: Option<String> = tx
         .query_row(
@@ -1589,9 +1598,10 @@ fn load_drainable_queued_message_row_on_conn(
                     sender_device_id, sender_device_name, rowid
              FROM queued_messages
              WHERE session_id = ?1
+               AND COALESCE(held_state, '') <> ?2
              ORDER BY created_at ASC, rowid ASC
              LIMIT 1",
-            [session_id],
+            params![session_id, crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -1876,23 +1886,37 @@ fn record_turn_dequeue(
 }
 
 fn record_dropped_turns(tx: &Connection, sid: &str, now: &str) -> Result<(), DbError> {
-    for message in load_queued_messages_on_conn(tx, sid)? {
-        if message.state.as_deref() == Some(crate::held_queue::HELD_STATE_HELD) {
-            continue;
-        }
-        if let Some(turn_id) = queued_owner_turn_id(&message.id) {
-            tx.execute(
-                "UPDATE items SET status = 'cancelled', updated_at = ?3,
-                 data = json_set(data, '$.status', 'cancelled')
-                 WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message'
-                 AND json_extract(data, '$.input.origin') = 'owner'
-                 AND EXISTS (SELECT 1 FROM turns WHERE session_id = ?1 AND id = ?2
-                              AND status = 'queued' AND kind = 'messages' AND held_state IS NULL)",
-                params![sid, turn_id, now],
-            )?;
-            record_turn_dequeue(tx, sid, turn_id, "dropped")?;
-            clear_home_bound_turn_flag_on_tx(tx, sid, turn_id)?;
-        }
+    let mut stmt = tx.prepare(
+        "SELECT t.id FROM turns t
+         JOIN items i ON i.rowid = (
+             SELECT u.rowid FROM items u
+             WHERE u.session_id = t.session_id AND u.turn_id = t.id
+               AND u.kind = 'user_message'
+             ORDER BY u.position, u.rowid LIMIT 1
+         )
+         WHERE t.session_id = ?1
+           AND t.status = 'queued'
+           AND t.kind = 'messages'
+           AND t.held_state IS NULL
+           AND json_extract(i.data, '$.input.origin') = 'owner'
+         ORDER BY t.started_at, t.rowid",
+    )?;
+    let turn_ids: Vec<String> = stmt
+        .query_map([sid], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for turn_id in turn_ids {
+        tx.execute(
+            "UPDATE items SET status = 'cancelled', updated_at = ?3,
+             data = json_set(data, '$.status', 'cancelled')
+             WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message'
+             AND json_extract(data, '$.input.origin') = 'owner'
+             AND EXISTS (SELECT 1 FROM turns WHERE session_id = ?1 AND id = ?2
+                          AND status = 'queued' AND kind = 'messages' AND held_state IS NULL)",
+            params![sid, turn_id, now],
+        )?;
+        record_turn_dequeue(tx, sid, &turn_id, "dropped")?;
+        clear_home_bound_turn_flag_on_tx(tx, sid, &turn_id)?;
     }
     tx.execute(
         "DELETE FROM desk_flags WHERE key IN (
@@ -2367,11 +2391,18 @@ fn extract_message_attachments(body: &Value) -> Vec<Value> {
 }
 
 pub const RESERVED_PR_FEEDBACK_FIX_PREFIX: &str = "pr-feedback-fix:";
+pub const RESERVED_SIDE_CHAT_DELIVER_PREFIX: &str = "side-chat-deliver:";
 
-pub fn is_reserved_client_message_id(raw: &str) -> bool {
+pub fn is_reserved_side_chat_deliver_id(raw: &str) -> bool {
     raw.trim()
         .to_ascii_lowercase()
-        .starts_with(RESERVED_PR_FEEDBACK_FIX_PREFIX)
+        .starts_with(RESERVED_SIDE_CHAT_DELIVER_PREFIX)
+}
+
+pub fn is_reserved_client_message_id(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with(RESERVED_PR_FEEDBACK_FIX_PREFIX)
+        || lower.starts_with(RESERVED_SIDE_CHAT_DELIVER_PREFIX)
 }
 
 pub fn reject_reserved_client_message_id(body: &Value) -> Result<(), DbError> {
@@ -2796,7 +2827,15 @@ fn create_session_on_conn_with_git_refs(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map_or_else(|| Ok("codex".to_string()), new_session_provider_id)?;
+        .map_or_else(
+            || {
+                Ok(crate::settings::resolve_default_provider_for_kind(
+                    crate::settings::DefaultProviderKind::Bot,
+                    &crate::settings::default_settings_json(),
+                ))
+            },
+            new_session_provider_id,
+        )?;
     let model = input
         .get("model")
         .and_then(Value::as_str)
@@ -3803,6 +3842,7 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let current = get_session_on_conn(tx, &sid)?;
                 let wire_role = current.validate_wire_role()?;
+                let was_archived = current.archived_at.is_some() || current.status == "archived";
                 let archived_val = archived.then(|| now.clone());
                 let ended_val = archived.then(|| now.clone());
                 let status = if archived { "archived" } else { "idle" };
@@ -3846,6 +3886,11 @@ impl DeskDb {
                 if archived {
                     crate::held_queue::ensure_session_archivable_no_held_on_tx(tx, &sid)?;
                 }
+                if !archived
+                    && is_session_archived_state(current.archived_at.as_deref(), &current.status)
+                {
+                    crate::held_queue::park_queued_for_archive_on_tx(tx, &sid, &now)?;
+                }
                 tx.execute(
                     "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?3), \
                      status = ?4, updated_at = CASE WHEN ?6 = 1 THEN ?5 ELSE updated_at END, \
@@ -3855,7 +3900,21 @@ impl DeskDb {
                 )?;
                 if archived {
                     crate::archived_turns::end_running_turns_on_conn(tx, &sid, &now)?;
+                    crate::held_queue::park_queued_for_archive_on_tx(tx, &sid, &now)?;
                     close_limit_resume_on_conn(tx, &sid, LimitResumeReason::Stopped)?;
+                    if !was_archived {
+                        let board_json = if af_desk_db_sessions::pm_swarm::work::has_unfinished_checks_for_parent_on_conn(tx, &sid)? {
+                            self.data_dir()
+                                .and_then(|dir| crate::ProjectionReader::for_data_dir(dir).work_board_snapshot_json())
+                        } else {
+                            None
+                        };
+                        af_desk_db_sessions::pm_swarm::work::mark_archived_parent_failures_seen_on_conn(
+                            tx,
+                            &sid,
+                            board_json.as_ref(),
+                        )?;
+                    }
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
                 let updated_val = serialize_session_record_value(&updated)?;
@@ -4159,7 +4218,7 @@ impl DeskDb {
             (None, None, None, None, None, false, None),
             (
                 (origin, origin == TurnOrigin::Owner, None),
-                Some(last_turn_prov),
+                (Some(last_turn_prov), None),
             ),
         )
         .map(|(val, _)| val)
@@ -4180,7 +4239,7 @@ impl DeskDb {
             body,
             models,
             (role_guard, None, None, None, None, false, None),
-            ((origin, origin == TurnOrigin::Owner, None), None),
+            ((origin, origin == TurnOrigin::Owner, None), (None, None)),
         )
         .map(|(val, _)| val)
     }
@@ -4208,7 +4267,7 @@ impl DeskDb {
                 false,
                 None,
             ),
-            ((TurnOrigin::Owner, true, None), None),
+            ((TurnOrigin::Owner, true, None), (None, None)),
         )
         .map(|(val, _)| val)
     }
@@ -4236,7 +4295,10 @@ impl DeskDb {
                 false,
                 None,
             ),
-            ((TurnOrigin::Owner, true, None), Some(last_turn_prov)),
+            (
+                (TurnOrigin::Owner, true, None),
+                (Some(last_turn_prov), None),
+            ),
         )
         .map(|(val, _)| val)
     }
@@ -4268,7 +4330,29 @@ impl DeskDb {
                 calls_bot,
                 None,
             ),
-            (sender, None),
+            (sender, (None, None)),
+        )
+        .map(|(val, _)| val)
+    }
+
+    pub fn append_session_turn_from_side_chat(
+        &self,
+        session_id: &str,
+        body: &Value,
+        role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
+        prior: &PriorFlagNarrow<'_>,
+        side_chat_delivery: &Value,
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_inner(
+            session_id,
+            "messages",
+            body,
+            (None, &TurnEffortPatch::Unchanged),
+            (role_guard, Some(prior), None, None, None, false, None),
+            (
+                (TurnOrigin::Host, false, None),
+                (None, Some(side_chat_delivery)),
+            ),
         )
         .map(|(val, _)| val)
     }
@@ -4306,7 +4390,7 @@ impl DeskDb {
                 calls_bot,
                 Some(message_id),
             ),
-            (sender, None),
+            (sender, (None, None)),
         )?;
         let (popped, remaining) = claimed.unwrap_or_default();
         Ok((val, popped, remaining))
@@ -4325,7 +4409,7 @@ impl DeskDb {
             body,
             (None, &TurnEffortPatch::Unchanged),
             (None, None, None, None, Some(failed_turn_id), false, None),
-            ((origin, origin == TurnOrigin::Owner, None), None),
+            ((origin, origin == TurnOrigin::Owner, None), (None, None)),
         )
         .map(|(val, _)| val)
     }
@@ -4337,14 +4421,9 @@ impl DeskDb {
         body: &Value,
         (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
         context: SessionTurnInnerContext<'_, '_, '_, '_>,
-        ((origin, is_owner, sender_device), last_turn_prov): (
-            (
-                TurnOrigin,
-                bool,
-                Option<&crate::held_queue::VerifiedSenderDevice>,
-            ),
-            Option<&LastTurnProvenanceWrite<'_>>,
-        ),
+        ((origin, is_owner, sender_device), (last_turn_prov, side_chat_delivery)): SessionTurnMeta<
+            '_,
+        >,
     ) -> Result<(Value, Option<ClaimedQueuedMessage>), DbError> {
         let (
             role_guard,
@@ -4376,10 +4455,54 @@ impl DeskDb {
                 let is_archived =
                     is_session_archived_state(session.archived_at.as_deref(), &session.status);
                 if !is_stop && is_archived {
+                    let code = if side_chat_delivery.is_some()
+                        && matches!(session.role.as_str(), "pm" | "orchestrator")
+                    {
+                        "role_session_archived"
+                    } else {
+                        "session_archived"
+                    };
                     return Err(DbError::Conflict {
-                        code: "session_archived",
+                        code,
                         message: format!("Session {sid} is archived"),
                     });
+                }
+                if side_chat_delivery.is_some() {
+                    let project_id: Option<String> = tx
+                        .query_row(
+                            "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
+                            [&sid],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    if let Some(pid) = project_id.as_deref() {
+                        let archived_at: Option<Option<String>> = tx
+                            .query_row(
+                                "SELECT archived_at FROM projects WHERE id = ?1 LIMIT 1",
+                                [pid],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        match archived_at {
+                            None => {
+                                return Err(DbError::NotFound {
+                                    code: "project_not_found",
+                                    message: "Parent project was deleted or does not exist"
+                                        .to_string(),
+                                });
+                            }
+                            Some(Some(_)) => {
+                                return Err(DbError::Conflict {
+                                    code: "project_archived",
+                                    message:
+                                        "Cannot deliver to a parent conversation in an archived project"
+                                            .to_string(),
+                                });
+                            }
+                            Some(None) => {}
+                        }
+                    }
                 }
                 if !matches!(act.as_str(), "interrupt" | "stop" | "compact") {
                     ensure_session_worktree_available_on_conn(tx, &sid)?;
@@ -4674,6 +4797,16 @@ impl DeskDb {
                     });
                 }
                 let client_message_id = extract_client_message_id(&payload)?;
+                if side_chat_delivery.is_none()
+                    && client_message_id
+                        .as_deref()
+                        .is_some_and(is_reserved_side_chat_deliver_id)
+                {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_client_message_id",
+                        message: "clientMessageId uses a reserved server prefix".to_string(),
+                    });
+                }
                 if let Some(cmid) = client_message_id.as_deref()
                     && let Some(existing) =
                         find_turn_by_client_message_id_on_conn(tx, &sid, cmid)?
@@ -4781,8 +4914,10 @@ impl DeskDb {
                             })?,
                         };
                         let has_active_turn: bool = tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued'))",
-                            [&sid],
+                            "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 \
+                             AND status IN ('running', 'starting', 'queued') \
+                             AND (status <> 'queued' OR COALESCE(held_state, '') <> ?2))",
+                            params![&sid, crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER],
                             |r| r.get(0),
                         )?;
                         match when_busy {
@@ -4904,6 +5039,9 @@ impl DeskDb {
                 }
                 if let Some(cmid) = client_message_id.as_deref() {
                     item_json["clientMessageId"] = Value::String(cmid.to_string());
+                }
+                if let Some(meta) = side_chat_delivery {
+                    item_json["sideChatDelivery"] = meta.clone();
                 }
                 if let Some(quote_refs) = payload.get("quoteRefs").and_then(Value::as_array)
                     && !quote_refs.is_empty()
@@ -5151,13 +5289,15 @@ impl DeskDb {
                      FROM turns t \
                      WHERE t.session_id = ?1 AND t.status = 'queued' \
                      AND (?2 IS NULL OR t.id = ?2) \
+                     AND (?2 IS NOT NULL OR COALESCE(t.held_state, '') <> ?4) \
                      AND COALESCE(t.kind, '') <> ?3 \
                      ORDER BY t.started_at ASC, t.rowid ASC \
                      LIMIT 1",
                     params![
                         session_id,
                         only,
-                        crate::completion_checks::COMPLETION_CHECK_TURN_KIND
+                        crate::completion_checks::COMPLETION_CHECK_TURN_KIND,
+                        crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER
                     ],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
@@ -5178,10 +5318,21 @@ impl DeskDb {
                         .prepare(
                             "SELECT data FROM items \
                              WHERE session_id = ?1 AND kind = 'user_message' \
+                               AND NOT EXISTS ( \
+                                   SELECT 1 FROM turns t \
+                                   WHERE t.session_id = items.session_id \
+                                     AND t.id = items.turn_id \
+                                     AND t.held_state = ?2 \
+                               ) \
                              ORDER BY position DESC, rowid DESC",
                         )
                         .ok()?;
-                    let mut rows = stmt.query([session_id]).ok()?;
+                    let mut rows = stmt
+                        .query(params![
+                            session_id,
+                            crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER
+                        ])
+                        .ok()?;
                     while let Ok(Some(row)) = rows.next() {
                         if let Ok(raw) = row.get::<_, String>(0)
                             && let Some(found) = prompt_and_attachments_from_item_json(&raw)
@@ -6416,6 +6567,94 @@ impl DeskDb {
         })
     }
 
+    pub fn resolve_side_chat_request_turn_id(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|conn| {
+            let head: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT id, COALESCE(kind, '') FROM turns \
+                     WHERE session_id = ?1 \
+                     ORDER BY CASE WHEN status IN ('running', 'starting') THEN 0 ELSE 1 END ASC, \
+                              rowid DESC \
+                     LIMIT 1",
+                    [session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((mut turn_id, mut kind)) = head else {
+                return Ok(None);
+            };
+            let mut visited = std::collections::HashSet::new();
+            for step in 0..=16 {
+                if !visited.insert(turn_id.clone()) {
+                    return Err(DbError::Conflict {
+                        code: "recovery_chain_cycle",
+                        message: "Side chat resume recovery chain contains a cycle".to_string(),
+                    });
+                }
+                if kind != "resume_recovery" {
+                    return Ok(Some(turn_id));
+                }
+                if step == 16 {
+                    return Err(DbError::Conflict {
+                        code: "recovery_chain_too_deep",
+                        message: "Side chat resume recovery chain exceeded maximum depth"
+                            .to_string(),
+                    });
+                }
+                if let Some(src) =
+                    crate::material_refs::load_recovery_source(conn, session_id, &turn_id)?
+                    && !src.trim().is_empty()
+                {
+                    if visited.contains(&src) {
+                        return Err(DbError::Conflict {
+                            code: "recovery_chain_cycle",
+                            message: "Side chat resume recovery chain contains a cycle".to_string(),
+                        });
+                    }
+                    let Some(src_kind): Option<String> = conn
+                        .query_row(
+                            "SELECT COALESCE(kind, '') FROM turns \
+                             WHERE session_id = ?1 AND id = ?2 LIMIT 1",
+                            params![session_id, src],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                    else {
+                        return Err(DbError::Conflict {
+                            code: "recovery_source_missing",
+                            message: "Side chat resume recovery source turn is missing".to_string(),
+                        });
+                    };
+                    turn_id = src;
+                    kind = src_kind;
+                    continue;
+                }
+                let fallback: Option<String> = conn
+                    .query_row(
+                        "SELECT i.turn_id FROM items i \
+                         JOIN turns t ON t.session_id = i.session_id AND t.id = ?2 \
+                         WHERE i.session_id = ?1 AND i.kind = 'user_message' \
+                           AND i.created_at <= t.started_at \
+                         ORDER BY i.position DESC LIMIT 1",
+                        params![session_id, turn_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                return fallback.map(Some).ok_or_else(|| DbError::Conflict {
+                    code: "recovery_source_missing",
+                    message: "Side chat resume recovery source turn is missing".to_string(),
+                });
+            }
+            Err(DbError::Conflict {
+                code: "recovery_chain_too_deep",
+                message: "Side chat resume recovery chain exceeded maximum depth".to_string(),
+            })
+        })
+    }
+
     pub fn resume_session_recovery(&self, session_id: &str) -> Result<Value, DbError> {
         self.resume_session_recovery_inner(session_id, None)
     }
@@ -6450,9 +6689,10 @@ impl DeskDb {
                     .query_row(
                         "SELECT id FROM turns
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')
+                           AND (status <> 'queued' OR COALESCE(held_state, '') <> ?2)
                          ORDER BY started_at DESC, rowid DESC
                          LIMIT 1",
-                        [&sid],
+                        params![&sid, crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -7698,7 +7938,20 @@ impl DeskDb {
                         params![sid, now],
                     )?;
                     crate::archived_turns::end_running_turns_on_conn(tx, sid, &now)?;
+                    crate::held_queue::park_queued_for_archive_on_tx(tx, sid, &now)?;
                     close_limit_resume_on_conn(tx, sid, LimitResumeReason::Stopped)?;
+                    let board_json = if af_desk_db_sessions::pm_swarm::work::has_unfinished_checks_for_parent_on_conn(tx, sid)? {
+                        data_dir
+                            .as_deref()
+                            .and_then(|dir| crate::ProjectionReader::for_data_dir(dir).work_board_snapshot_json())
+                    } else {
+                        None
+                    };
+                    af_desk_db_sessions::pm_swarm::work::mark_archived_parent_failures_seen_on_conn(
+                        tx,
+                        sid,
+                        board_json.as_ref(),
+                    )?;
                     let updated = get_session_on_conn(tx, sid)?;
                     let updated_val = serialize_session_record_value(&updated)?;
                     append_event_on_conn(
@@ -10205,5 +10458,130 @@ mod tests {
             db.session_login_in_use(&sess.id, "claude").expect("read"),
             Some(Some("default:claude".to_string()))
         );
+    }
+
+    #[test]
+    fn resolve_side_chat_request_turn_id_fails_closed_on_missing_cycle_and_deep_chains() {
+        let db = DeskDb::open_in_memory(None).expect("db");
+        let (project, _) = db
+            .create_project(&serde_json::json!({
+                "name": "p-rec",
+                "path": "/tmp/p-rec-chain",
+            }))
+            .expect("project");
+        let (sess, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": project.id,
+                    "provider": "claude",
+                    "title": "rec",
+                }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        let seed_recovery_turn = |id: &str, status: &str, src: Option<&str>| {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, '2026-12-27T00:00:00Z')",
+                    rusqlite::params![sess.id, sess.id],
+                )?;
+                conn.execute(
+                    "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) \
+                     VALUES (?1, ?2, ?3, ?4, '2026-12-27T00:00:01Z', 'resume_recovery')",
+                    rusqlite::params![sess.id, id, sess.id, status],
+                )?;
+                if let Some(source) = src {
+                    crate::write::set_policy_flag_on_tx(
+                        conn,
+                        &format!("recovery_source_turn:{}:{id}", sess.id),
+                        source,
+                        0,
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("seed recovery turn");
+        };
+
+        seed_recovery_turn("rec-missing", "running", Some("does-not-exist"));
+        let missing_err = db
+            .resolve_side_chat_request_turn_id(&sess.id)
+            .expect_err("missing recovery source must fail closed");
+        assert!(matches!(
+            missing_err,
+            DbError::Conflict { code, .. } if code == "recovery_source_missing"
+        ));
+
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM turns WHERE session_id = ?1", [&sess.id])?;
+            Ok(())
+        })
+        .expect("clear turns");
+        seed_recovery_turn("rec-a", "completed", Some("rec-b"));
+        seed_recovery_turn("rec-b", "running", Some("rec-a"));
+        let cycle_err = db
+            .resolve_side_chat_request_turn_id(&sess.id)
+            .expect_err("cyclic recovery chain must fail closed");
+        assert!(matches!(
+            cycle_err,
+            DbError::Conflict { code, .. } if code == "recovery_chain_cycle"
+        ));
+
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM turns WHERE session_id = ?1", [&sess.id])?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) \
+                 VALUES (?1, 'orig-0', ?2, 'completed', '2026-12-27T00:00:00Z', 'messages')",
+                rusqlite::params![sess.id, sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("seed orig turn");
+        for idx in 1..=17 {
+            let prev = if idx == 1 {
+                "orig-0".to_string()
+            } else {
+                format!("deep-{}", idx - 1)
+            };
+            let status = if idx == 17 { "running" } else { "completed" };
+            seed_recovery_turn(&format!("deep-{idx}"), status, Some(&prev));
+        }
+        let deep_err = db
+            .resolve_side_chat_request_turn_id(&sess.id)
+            .expect_err("recovery chain exceeding 16 steps must fail closed");
+        assert!(matches!(
+            deep_err,
+            DbError::Conflict { code, .. } if code == "recovery_chain_too_deep"
+        ));
+
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM turns WHERE session_id = ?1", [&sess.id])?;
+            conn.execute("DELETE FROM desk_flags WHERE key LIKE ?1", [format!("recovery_source_turn:{}:%", sess.id)])?;
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) \
+                 VALUES (?1, 'orig-fb', ?2, 'completed', '2026-12-27T00:00:00Z', 'messages')",
+                rusqlite::params![sess.id, sess.id],
+            )?;
+            conn.execute(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                 VALUES (?1, 'item-fb', ?2, 'orig-fb', 1, 'user_message', 'completed', '{\"input\":{\"text\":\"hi\"}}', '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+                rusqlite::params![sess.id, sess.id],
+            )?;
+            Ok(())
+        })
+        .expect("seed fallback orig turn");
+        seed_recovery_turn("deep-fb-1", "completed", None);
+        for idx in 2..=17 {
+            let prev = format!("deep-fb-{}", idx - 1);
+            let status = if idx == 17 { "running" } else { "completed" };
+            seed_recovery_turn(&format!("deep-fb-{idx}"), status, Some(&prev));
+        }
+        let deep_fb_err = db
+            .resolve_side_chat_request_turn_id(&sess.id)
+            .expect_err("17th recovery turn with fallback only must fail closed");
+        assert!(matches!(
+            deep_fb_err,
+            DbError::Conflict { code, .. } if code == "recovery_chain_too_deep"
+        ));
     }
 }

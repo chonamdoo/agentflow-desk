@@ -49,14 +49,15 @@ impl AfInboxVersion {
 
 static AF_INBOX_VERSION: OnceLock<AfInboxVersion> = OnceLock::new();
 
-pub fn versioned_af_inbox_with_dir(
+pub fn versioned_af_inbox_with_db(
+    db: Option<&DeskDb>,
     data_dir: Option<&Path>,
     supervisor: Option<&AfAttachSupervisor>,
     pr_notices: &watch::Receiver<Vec<InboxItemRecord>>,
 ) -> (Vec<InboxItemRecord>, Value) {
     AF_INBOX_VERSION
         .get_or_init(AfInboxVersion::new)
-        .versioned(|| computed_af_inbox_with_dir(data_dir, supervisor, pr_notices))
+        .versioned(|| computed_af_inbox_with_db(db, data_dir, supervisor, pr_notices))
 }
 
 pub fn split_af_inbox_ids(ids: Vec<String>) -> (Vec<String>, Vec<String>) {
@@ -85,6 +86,10 @@ pub fn af_inbox_read_only_message(id: &str) -> String {
     } else if id.ends_with(&format!(":{CONFLICT_KIND}")) {
         format!(
             "Inbox item {id} is computed from overlapping worktree changes and is read-only; remove the overlapping paths from one of the worktrees or slices, or have a person decide which work lands first."
+        )
+    } else if af_desk_db::parse_work_run_failed_inbox_id(id).is_some() {
+        format!(
+            "Inbox item {id} is computed from an archived parent conversation's failed work task; dismiss it with POST /api/inbox/dismiss and review the task in that conversation's work-task list."
         )
     } else {
         format!("Inbox item {id} is computed from af and is read-only.")
@@ -534,7 +539,73 @@ fn computed_board_inbox(data_dir: &Path) -> Vec<InboxItemRecord> {
     items
 }
 
-pub fn computed_af_inbox_with_dir(
+fn computed_work_run_failed_items(db: &DeskDb, data_dir: &Path) -> Vec<InboxItemRecord> {
+    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(data_dir)) {
+        return Vec::new();
+    }
+    let board_json =
+        af_desk_db::ProjectionReader::for_data_dir(data_dir).work_board_snapshot_json();
+    let Ok(items) = db.list_archived_parent_run_failed(board_json.as_ref()) else {
+        return Vec::new();
+    };
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let aliases = Registry::aliases(db).ok();
+    items
+        .into_iter()
+        .map(|entry| {
+            let mut project_id = entry.project_id;
+            if let Some(aliases) = aliases.as_ref() {
+                aliases.public_id(&mut project_id);
+            }
+            let title = if entry.reason == "run_blocked" {
+                format!("작업 막힘: {}", entry.title)
+            } else {
+                format!("작업 실패: {}", entry.title)
+            };
+            let body = if entry.reason == "run_blocked" {
+                "보관된 부모 대화의 작업 실행이 막혔어요. 알림을 닫거나 보관된 대화의 작업 목록에서 상태를 확인해 주세요."
+            } else {
+                "보관된 부모 대화의 작업이 실패했어요. 알림을 닫거나 보관된 대화의 작업 목록에서 상태를 확인해 주세요."
+            };
+            InboxItemRecord {
+                id: af_desk_db::work_run_failed_inbox_id(&project_id, &entry.task_id),
+                kind: "run_failed".to_string(),
+                status: "open".to_string(),
+                priority: "high".to_string(),
+                notify: "failure".to_string(),
+                title,
+                body: Some(body.to_string()),
+                project_id: Some(project_id.clone()),
+                session_id: Some(entry.parent_session_id.clone()),
+                thread_id: None,
+                item_id: None,
+                request_id: None,
+                issue: None,
+                pr: None,
+                automation_run_id: None,
+                attempts: i64::from(entry.attempt + 1),
+                created_at: entry.at.clone(),
+                updated_at: entry.at,
+                resolved_at: None,
+                resolution: Some(json!({
+                    "af": {
+                        "project": project_id,
+                        "taskId": entry.task_id,
+                        "parentSessionId": entry.parent_session_id,
+                        "run": entry.run_id,
+                        "reason": entry.reason,
+                    }
+                })),
+                questions: None,
+            }
+        })
+        .collect()
+}
+
+pub fn computed_af_inbox_with_db(
+    db: Option<&DeskDb>,
     data_dir: Option<&Path>,
     supervisor: Option<&AfAttachSupervisor>,
     pr_notices: &watch::Receiver<Vec<InboxItemRecord>>,
@@ -545,6 +616,9 @@ pub fn computed_af_inbox_with_dir(
             items.extend(overdue_wait_items(dir, host.now_ms()));
         }
         items.extend(computed_board_inbox(dir));
+        if let Some(db) = db {
+            items.extend(computed_work_run_failed_items(db, dir));
+        }
     }
     if let Some(supervisor) = supervisor {
         items.extend(
@@ -562,6 +636,7 @@ pub fn computed_af_inbox_with_dir(
 
 pub struct AfAttachRead {
     supervisor: Option<Arc<AfAttachSupervisor>>,
+    db: Option<Arc<DeskDb>>,
     data_dir: Option<PathBuf>,
     pr_notices: watch::Receiver<Vec<InboxItemRecord>>,
 }
@@ -569,11 +644,13 @@ pub struct AfAttachRead {
 impl AfAttachRead {
     pub fn new(
         supervisor: Option<Arc<AfAttachSupervisor>>,
+        db: Option<Arc<DeskDb>>,
         data_dir: Option<PathBuf>,
         pr_notices: watch::Receiver<Vec<InboxItemRecord>>,
     ) -> Self {
         Self {
             supervisor,
+            db,
             data_dir,
             pr_notices,
         }
@@ -586,7 +663,8 @@ impl AfAttachReadView for AfAttachRead {
     }
 
     fn computed_inbox(&self, project_id: Option<&str>) -> Vec<InboxItemRecord> {
-        computed_af_inbox_with_dir(
+        computed_af_inbox_with_db(
+            self.db.as_deref(),
             self.data_dir.as_deref(),
             self.supervisor.as_deref(),
             &self.pr_notices,
@@ -597,13 +675,16 @@ impl AfAttachReadView for AfAttachRead {
     }
 
     fn versioned_inbox(&self) -> (Vec<InboxItemRecord>, Value) {
-        versioned_af_inbox_with_dir(
+        versioned_af_inbox_with_db(
+            self.db.as_deref(),
             self.data_dir.as_deref(),
             self.supervisor.as_deref(),
             &self.pr_notices,
         )
     }
 }
+
+const DB_NOTIFY_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
 pub fn spawn_af_inbox_broadcaster(
     supervisor: &Arc<AfAttachSupervisor>,
@@ -614,6 +695,7 @@ pub fn spawn_af_inbox_broadcaster(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut changes = supervisor.subscribe_changes();
+    let mut db_changes = realtime.db_notify_tx.subscribe();
     let weak = Arc::downgrade(supervisor);
     tokio::spawn(async move {
         let mut last_sent = Value::Array(Vec::new());
@@ -629,22 +711,73 @@ pub fn spawn_af_inbox_broadcaster(
                         break;
                     }
                 }
-                _ = shutdown_rx.wait_for(|v| *v) => break,
+                db_changed = db_changes.recv() => {
+                    if matches!(db_changed, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        break;
+                    }
+                    let has_work_run_failed = last_sent
+                        .as_array()
+                        .is_some_and(|items| {
+                            items.iter().any(|item| {
+                                item.get("id")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|id| {
+                                        af_desk_db::parse_work_run_failed_inbox_id(id).is_some()
+                                    })
+                            })
+                        });
+                    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(&data_dir))
+                        && !has_work_run_failed
+                    {
+                        db_changes = db_changes.resubscribe();
+                        continue;
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(DB_NOTIFY_SETTLE_DELAY) => {}
+                        stopped = shutdown_rx.changed() => {
+                            if stopped.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                    db_changes = db_changes.resubscribe();
+                }
+                stopped = shutdown_rx.changed() => {
+                    if stopped.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
             }
             let Some(supervisor) = weak.upgrade() else {
                 break;
             };
-            let peek = serde_json::to_value(computed_af_inbox_with_dir(
-                Some(&data_dir),
-                Some(&supervisor),
-                &pr_notices,
-            ))
-            .unwrap_or(Value::Null);
+            let peek_dir = data_dir.clone();
+            let peek_sup = Arc::clone(&supervisor);
+            let peek_notices = pr_notices.clone();
+            let Ok(peek) = run_db(&db, move |db| {
+                Ok(serde_json::to_value(computed_af_inbox_with_db(
+                    Some(db),
+                    Some(&peek_dir),
+                    Some(&peek_sup),
+                    &peek_notices,
+                ))
+                .unwrap_or(Value::Null))
+            })
+            .await
+            else {
+                continue;
+            };
             drop(supervisor);
             if peek == last_sent {
                 continue;
             }
-            let Ok(mut items) = run_db(&db, |db| {
+            let Some(supervisor) = weak.upgrade() else {
+                break;
+            };
+            let frame_dir = data_dir.clone();
+            let frame_sup = Arc::clone(&supervisor);
+            let frame_notices = pr_notices.clone();
+            let Ok((mut items, computed, version)) = run_db(&db, move |db| {
                 let mut items = db.list_inbox(Some("open"), None, AF_INBOX_FRAME_DB_LIMIT)?;
                 let mut ids = items
                     .iter_mut()
@@ -656,19 +789,21 @@ pub fn spawn_af_inbox_broadcaster(
                         registry.public_id(id);
                     }
                 }
-                Ok(items)
+                let (computed, version) = versioned_af_inbox_with_db(
+                    Some(db),
+                    Some(&frame_dir),
+                    Some(&frame_sup),
+                    &frame_notices,
+                );
+                Ok((items, computed, version))
             })
             .await
             else {
                 continue;
             };
-            let Some(supervisor) = weak.upgrade() else {
-                break;
-            };
-            let (computed, version) =
-                versioned_af_inbox_with_dir(Some(&data_dir), Some(&supervisor), &pr_notices);
             drop(supervisor);
             last_sent = serde_json::to_value(&computed).unwrap_or(Value::Null);
+            realtime.publish_computed_af_inbox(computed.clone());
             items.extend(computed);
             realtime.publish_frame(json!({
                 "type": "inbox",
@@ -851,5 +986,90 @@ mod tests {
         let msg = af_inbox_read_only_message("af:proj-a:card:1:attach_needs_interactive");
         assert!(msg.contains("resolution.af.cause"), "{msg}");
         assert!(!msg.contains("raise settings.autonomy.ownerCap"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn broadcaster_forwards_non_empty_computed_af_items_to_push_channel() {
+        let dir =
+            std::env::temp_dir().join(format!("af-broadcaster-push-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = Arc::new(
+            DeskDb::open(
+                &dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        let realtime = Arc::new(Batch4State::default());
+        let mut af_rx = realtime.subscribe_computed_af_inbox();
+        let mut frame_rx = realtime.subscribe_frames();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (pr_tx, pr_rx) = watch::channel(Vec::new());
+        let supervisor = AfAttachSupervisor::new(
+            dir.clone(),
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal)
+                .mode_handle(),
+            None,
+            shutdown_rx.clone(),
+            crate::features::af_cli::attach::AfAttachConfig::default(),
+        );
+        spawn_af_inbox_broadcaster(
+            &supervisor,
+            dir.clone(),
+            Arc::clone(&db),
+            Arc::clone(&realtime),
+            pr_rx,
+            shutdown_rx,
+        );
+
+        let item = InboxItemRecord {
+            id: "af:proj-a:card-1:run-1:pr_unreachable".to_string(),
+            kind: "run_failed".to_string(),
+            status: "open".to_string(),
+            priority: "high".to_string(),
+            notify: "failure".to_string(),
+            title: "PR unreachable".to_string(),
+            body: Some("secret stderr".to_string()),
+            project_id: Some("proj-a".to_string()),
+            session_id: None,
+            thread_id: None,
+            item_id: None,
+            request_id: None,
+            issue: None,
+            pr: None,
+            automation_run_id: None,
+            attempts: 1,
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            updated_at: "2026-12-27T00:00:00Z".to_string(),
+            resolved_at: None,
+            resolution: Some(json!({ "af": { "project": "proj-a", "run": "run-1" } })),
+            questions: None,
+        };
+        pr_tx.send(vec![item.clone()]).expect("send pr notice");
+        let forwarded = tokio::time::timeout(Duration::from_secs(5), af_rx.recv())
+            .await
+            .expect("forwarded timeout")
+            .expect("forwarded items");
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].id, item.id);
+        let frame = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
+            .await
+            .expect("frame timeout")
+            .expect("frame");
+        assert!(frame.contains(&item.id), "{frame}");
+
+        pr_tx.send(Vec::new()).expect("clear pr notices");
+        let cleared = tokio::time::timeout(Duration::from_secs(5), af_rx.recv())
+            .await
+            .expect("cleared push snapshot timeout")
+            .expect("cleared push snapshot");
+        assert!(cleared.is_empty(), "{cleared:?}");
+        let _ = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
+            .await
+            .expect("clear frame timeout")
+            .expect("clear frame");
+
+        let _ = shutdown_tx.send(true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

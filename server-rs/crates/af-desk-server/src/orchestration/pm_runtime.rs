@@ -130,8 +130,7 @@ fn capacity_waiting(kind: af_factory_core::WaitingKind) -> WaitingKind {
     }
 }
 
-/// Derives capacity snapshots for every tracked project, attributing each live run to the provider of the submitted slice with the same run id and leaving every other live run `unattributed`.
-pub fn capacity_snapshots_from_fleet(
+fn fleet_capacity_snapshots(
     rt: &OrchestrationRuntime,
     submitted: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> Vec<ProjectCapacitySnapshot> {
@@ -165,6 +164,17 @@ pub fn capacity_snapshots_from_fleet(
             })
             .collect()
     })
+}
+
+/// Derives capacity snapshots for every tracked project, attributing each live run to the provider of the submitted slice with the same run id and leaving every other live run `unattributed`.
+pub fn capacity_snapshots_from_fleet(
+    rt: &OrchestrationRuntime,
+    submitted: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Vec<ProjectCapacitySnapshot> {
+    let mut snapshots = fleet_capacity_snapshots(rt, submitted);
+    rt.fair
+        .with_scheduler(|scheduler| scheduler.fill_host_live_children(&mut snapshots));
+    snapshots
 }
 
 fn is_host_wide_full(verdict: &AdmissionVerdict) -> bool {
@@ -243,7 +253,7 @@ async fn reserve_host_slot(
     let _gate = rt.work_slot_gate.lock().await;
     let sessions = run_db(db, DeskDb::active_pm_work_sessions).await?;
     Ok(reserve_pm_start(rt, project_id, start, || {
-        let mut snapshots = capacity_snapshots_from_fleet(rt, &submitted);
+        let mut snapshots = fleet_capacity_snapshots(rt, &submitted);
         snapshots.push(work_session_snapshot(sessions));
         snapshots
     }))
@@ -1027,17 +1037,17 @@ pub async fn read_run_facts(
                     None
                 }
             });
+            let refused = start_was_refused(&board, project_id, slice);
             let facts = RunFacts {
                 status: match status {
                     "done" | "merged" => RunStatus::Done,
                     "failed" => RunStatus::Failed,
-                    "cancelled" if start_was_refused(&board, project_id, slice) => {
-                        RunStatus::Refused
-                    }
+                    "cancelled" if refused => RunStatus::Refused,
                     "cancelled" => RunStatus::Cancelled,
-                    "unknown" => RunStatus::Unknown,
                     _ if is_blocked => RunStatus::Blocked,
                     _ if waits_for_person => RunStatus::NeedsYou,
+                    _ if run.is_none() && refused => RunStatus::Refused,
+                    "unknown" => RunStatus::Unknown,
                     _ => RunStatus::Running,
                 },
                 board_paused,
@@ -3537,6 +3547,7 @@ mod tests {
                     queued_runs: 0,
                     live_run_refs: live_refs(live_runs),
                     exceptions: Vec::new(),
+                    run_identities: BTreeMap::new(),
                 }),
                 Instant::now(),
             );
@@ -3653,6 +3664,7 @@ mod tests {
                 })
                 .collect(),
             exceptions: Vec::new(),
+            run_identities: BTreeMap::new(),
         }
     }
 
@@ -3701,7 +3713,7 @@ mod tests {
             provider: provider.to_string(),
         };
         reserve_pm_start(rt, project_id, &request, || {
-            capacity_snapshots_from_fleet(rt, &BTreeMap::new())
+            fleet_capacity_snapshots(rt, &BTreeMap::new())
         })
     }
 
@@ -3745,12 +3757,71 @@ mod tests {
                             waiting,
                         }],
                         exceptions: Vec::new(),
+                        run_identities: BTreeMap::new(),
                     }),
                     Instant::now(),
                 );
             });
             assert_eq!(start(&rt, "p2", "q", OTHER).0.is_allowed(), allowed);
         }
+    }
+
+    #[test]
+    fn degraded_project_live_host_children_count_against_global_and_provider_caps() {
+        let rt = capped_runtime(1, 1, 0);
+        rt.fleet.with_projector(|p| {
+            p.apply_poll_result("p1", ProjectPollResult::TimedOut, Instant::now());
+        });
+        let child = rt.fair.track_host_live_child(
+            "r-live".to_string(),
+            "p1".to_string(),
+            None,
+            4242,
+            "claude".to_string(),
+        );
+
+        let snapshots = capacity_snapshots_from_fleet(&rt, &BTreeMap::new());
+        let p1 = snapshots
+            .iter()
+            .find(|snap| snap.project_id == "p1")
+            .expect("p1 snapshot");
+        assert_eq!(p1.health, ProjectHealth::Stale);
+        assert_eq!(p1.host_live_children.len(), 1);
+        assert_eq!(p1.host_live_children[0].provider, "claude");
+        assert_eq!(
+            start(&rt, "p2", "q-global", "claude").0,
+            AdmissionVerdict::Denied(GateDenyReason::GlobalCapacityFull { used: 1, cap: 1 })
+        );
+
+        let rt_prov = capped_runtime(4, 1, 0);
+        rt_prov.fleet.with_projector(|p| {
+            p.apply_poll_result("p1", ProjectPollResult::TimedOut, Instant::now());
+        });
+        let child_prov = rt_prov.fair.track_host_live_child(
+            "r-live".to_string(),
+            "p1".to_string(),
+            None,
+            4243,
+            "claude".to_string(),
+        );
+        assert_eq!(
+            start(&rt_prov, "p2", "q-claude", "claude").0,
+            AdmissionVerdict::Denied(GateDenyReason::ProviderCapacityFull {
+                provider: "claude".to_string(),
+                used: 1,
+                cap: 1,
+            })
+        );
+        assert!(start(&rt_prov, "p2", "q-codex", "codex").0.is_allowed());
+
+        drop(child);
+        drop(child_prov);
+        assert!(start(&rt, "p2", "q-after-exit", "claude").0.is_allowed());
+        assert!(
+            start(&rt_prov, "p2", "q-after-exit", "claude")
+                .0
+                .is_allowed()
+        );
     }
 
     #[test]

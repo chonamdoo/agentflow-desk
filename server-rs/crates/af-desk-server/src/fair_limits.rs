@@ -373,11 +373,21 @@ struct PolicyGuards {
     no_inflight_reservation: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackedHostLiveChild {
+    token: u64,
+    project_id: String,
+    request_id: Option<String>,
+    child: HostLiveChild,
+}
+
 /// Stateful Class B fair scheduler consuming the Class A `GlobalHoldGate` and reserving in-flight admissions.
 #[derive(Debug, Clone)]
 pub struct FairScheduler {
     config: FairLimitsConfig,
     next_admit_seq: u64,
+    next_host_child_token: u64,
+    host_live_children: BTreeMap<String, TrackedHostLiveChild>,
     #[cfg(any(test, feature = "test-support"))]
     last_admitted_seq: BTreeMap<String, u64>,
     in_flight_reservations: BTreeMap<StartKey, InFlightReservation>,
@@ -391,12 +401,83 @@ impl FairScheduler {
         Self {
             config,
             next_admit_seq: 0,
+            next_host_child_token: 0,
+            host_live_children: BTreeMap::new(),
             #[cfg(any(test, feature = "test-support"))]
             last_admitted_seq: BTreeMap::new(),
             in_flight_reservations: BTreeMap::new(),
             #[cfg(any(test, feature = "test-support"))]
             guards: PolicyGuards::default(),
         }
+    }
+
+    pub fn fill_host_live_children(&self, snapshots: &mut [ProjectCapacitySnapshot]) {
+        if self.host_live_children.is_empty() {
+            return;
+        }
+        for project in snapshots {
+            if !project.host_live_children.is_empty() {
+                continue;
+            }
+            project.host_live_children.extend(
+                self.host_live_children
+                    .values()
+                    .filter(|entry| entry.project_id == project.project_id)
+                    .map(|entry| entry.child.clone()),
+            );
+        }
+    }
+
+    fn register_host_live_child(
+        &mut self,
+        run_id: String,
+        project_id: String,
+        request_id: Option<String>,
+        pid: u32,
+        provider: String,
+    ) -> u64 {
+        self.next_host_child_token = self.next_host_child_token.saturating_add(1);
+        let token = self.next_host_child_token;
+        self.host_live_children.insert(
+            run_id,
+            TrackedHostLiveChild {
+                token,
+                project_id,
+                request_id,
+                child: HostLiveChild { pid, provider },
+            },
+        );
+        token
+    }
+
+    fn unregister_host_live_child(&mut self, run_id: &str, token: u64) {
+        if self
+            .host_live_children
+            .get(run_id)
+            .is_some_and(|entry| entry.token == token)
+        {
+            self.host_live_children.remove(run_id);
+        }
+    }
+
+    fn degraded_host_live_child(
+        &self,
+        snapshots: &[ProjectCapacitySnapshot],
+        start: &InFlightReservation,
+    ) -> Option<&HostLiveChild> {
+        let degraded = snapshots
+            .iter()
+            .any(|p| p.project_id == start.project_id && p.health.is_degraded());
+        if !degraded || self.guard_stale_counts_as_zero() || self.guard_stale_snapshot_counted() {
+            return None;
+        }
+        self.host_live_children
+            .iter()
+            .find(|(run_id, entry)| {
+                entry.project_id == start.project_id
+                    && start.is_run(run_id, entry.request_id.as_deref())
+            })
+            .map(|(_, entry)| &entry.child)
     }
 
     /// Creates a new scheduler reading `AFDESK_B_OFF` from the environment.
@@ -494,7 +575,8 @@ impl FairScheduler {
 
         if !self.guard_no_inflight_reservation() {
             for (key, res) in &self.in_flight_reservations {
-                if observed.contains(key) {
+                if observed.contains(key) || self.degraded_host_live_child(snapshots, res).is_some()
+                {
                     continue;
                 }
                 summary.active_reservations += 1;
@@ -786,8 +868,12 @@ impl FairScheduler {
             match start.live_slot(snapshots) {
                 None if start.shown => {}
                 None => {
-                    global_used += 1;
-                    provider_used += usize::from(same_provider);
+                    if let Some(child) = self.degraded_host_live_child(snapshots, start) {
+                        provider_used += usize::from(same_provider && child.provider != provider);
+                    } else {
+                        global_used += 1;
+                        provider_used += usize::from(same_provider);
+                    }
                 }
                 Some(run) => {
                     provider_used +=
@@ -836,6 +922,15 @@ impl FairScheduler {
                     .iter()
                     .any(|p| p.project_id == start.project_id && p.health.is_degraded())
         });
+        let filled;
+        let snapshots = if self.host_live_children.is_empty() {
+            snapshots
+        } else {
+            let mut copy = snapshots.to_vec();
+            self.fill_host_live_children(&mut copy);
+            filled = copy;
+            filled.as_slice()
+        };
         let decision = self.check_start(hold_gate, snapshots, project_id, request);
         if decision != AttachDecision::Allowed {
             return decision;
@@ -1147,6 +1242,45 @@ impl SharedFairScheduler {
             project_id: project_id.to_string(),
             request_id: request_id.to_string(),
         }
+    }
+
+    pub fn track_host_live_child(
+        &self,
+        run_id: String,
+        project_id: String,
+        request_id: Option<String>,
+        pid: u32,
+        provider: String,
+    ) -> HostLiveChildGuard {
+        let token = self.with_scheduler(|scheduler| {
+            scheduler.register_host_live_child(
+                run_id.clone(),
+                project_id,
+                request_id,
+                pid,
+                provider,
+            )
+        });
+        HostLiveChildGuard {
+            fair: self.clone(),
+            run_id,
+            token,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct HostLiveChildGuard {
+    fair: SharedFairScheduler,
+    run_id: String,
+    token: u64,
+}
+
+impl Drop for HostLiveChildGuard {
+    fn drop(&mut self) {
+        self.fair.with_scheduler(|scheduler| {
+            scheduler.unregister_host_live_child(&self.run_id, self.token)
+        });
     }
 }
 
@@ -1956,5 +2090,172 @@ mod tests {
                 AdmissionDecision::Denied(GateDenyReason::ProjectDegraded)
             );
         }
+    }
+
+    #[test]
+    fn degraded_project_counts_tracked_host_children_without_double_counting_reservations() {
+        let hold = GlobalHoldGate::default();
+        let fair = SharedFairScheduler::new(FairLimitsConfig {
+            max_global_live_runs: 2,
+            default_provider_cap: 2,
+            default_project_max_live_runs: 2,
+            ..FairLimitsConfig::default()
+        });
+
+        let stale = |health| {
+            let mut p0 = ProjectCapacitySnapshot::healthy("p0");
+            p0.health = health;
+            let p1 = ProjectCapacitySnapshot::healthy("p1");
+            vec![p0, p1]
+        };
+
+        let g1 = fair.track_host_live_child(
+            "r-1".to_string(),
+            "p0".to_string(),
+            None,
+            101,
+            "claude".to_string(),
+        );
+
+        for health in [ProjectHealth::Stale, ProjectHealth::LockStuck] {
+            let mut snaps = stale(health);
+            fair.with_scheduler(|s| s.fill_host_live_children(&mut snaps));
+            assert_eq!(snaps[0].host_live_children.len(), 1);
+            let summary = fair.with_scheduler(|s| s.summarize(&snaps));
+            assert_eq!(summary.global_usage, 1);
+            assert_eq!(summary.live_worker_processes, 1);
+            assert_eq!(summary.provider_usage.get("claude"), Some(&1));
+            assert_eq!(summary.provider_live_processes.get("claude"), Some(&1));
+            assert_eq!(summary.degraded_projects, 1);
+        }
+
+        let mut snaps = stale(ProjectHealth::Stale);
+        assert_eq!(
+            fair.with_scheduler(|s| {
+                s.reserve_start(&hold, &snaps, "p0", &make_req("q-1", "claude"))
+            }),
+            AttachDecision::Denied(GateDenyReason::ProjectDegraded)
+        );
+
+        let p0_healthy = ProjectCapacitySnapshot::healthy("p0");
+        let p1_healthy = ProjectCapacitySnapshot::healthy("p1");
+        assert_eq!(
+            fair.with_scheduler(|s| {
+                let d = s.reserve_start(
+                    &hold,
+                    &[p0_healthy, p1_healthy],
+                    "p0",
+                    &make_req("q-1", "claude"),
+                );
+                s.open_start_call("p0", "q-1", "r-1");
+                d
+            }),
+            AttachDecision::Allowed
+        );
+        fair.with_scheduler(|s| s.fill_host_live_children(&mut snaps));
+        let dedup_summary = fair.with_scheduler(|s| s.summarize(&snaps));
+        assert_eq!(dedup_summary.global_usage, 1);
+        assert_eq!(dedup_summary.live_worker_processes, 1);
+        assert_eq!(dedup_summary.provider_usage.get("claude"), Some(&1));
+        assert_eq!(dedup_summary.active_reservations, 0);
+        assert_eq!(
+            fair.with_scheduler(|s| s.check_start(&hold, &snaps, "p1", &make_req("q-2", "claude"))),
+            AttachDecision::Allowed
+        );
+
+        let fair_req = SharedFairScheduler::new(FairLimitsConfig {
+            max_global_live_runs: 2,
+            default_provider_cap: 2,
+            default_project_max_live_runs: 2,
+            ..FairLimitsConfig::default()
+        });
+        let p0_healthy = ProjectCapacitySnapshot::healthy("p0");
+        let p1_healthy = ProjectCapacitySnapshot::healthy("p1");
+        assert_eq!(
+            fair_req.with_scheduler(|s| {
+                let d = s.reserve_start(
+                    &hold,
+                    &[p0_healthy, p1_healthy],
+                    "p0",
+                    &make_req("q-req", "claude"),
+                );
+                s.settle_start("p0", "q-req", None);
+                d
+            }),
+            AttachDecision::Allowed
+        );
+        let g_req = fair_req.track_host_live_child(
+            "r-req-unknown".to_string(),
+            "p0".to_string(),
+            Some("q-req".to_string()),
+            201,
+            "claude".to_string(),
+        );
+        let mut req_snaps = stale(ProjectHealth::Stale);
+        fair_req.with_scheduler(|s| s.fill_host_live_children(&mut req_snaps));
+        let req_summary = fair_req.with_scheduler(|s| s.summarize(&req_snaps));
+        assert_eq!(req_summary.global_usage, 1);
+        assert_eq!(req_summary.live_worker_processes, 1);
+        assert_eq!(req_summary.provider_usage.get("claude"), Some(&1));
+        assert_eq!(req_summary.active_reservations, 0);
+        assert_eq!(
+            fair_req.with_scheduler(|s| s.check_start(
+                &hold,
+                &req_snaps,
+                "p1",
+                &make_req("q-next", "claude")
+            )),
+            AttachDecision::Allowed
+        );
+        drop(g_req);
+
+        let g2 = fair.track_host_live_child(
+            "r-2".to_string(),
+            "p0".to_string(),
+            None,
+            102,
+            "claude".to_string(),
+        );
+        let mut two_child_snaps = stale(ProjectHealth::Stale);
+        fair.with_scheduler(|s| s.fill_host_live_children(&mut two_child_snaps));
+        let two_summary = fair.with_scheduler(|s| s.summarize(&two_child_snaps));
+        assert_eq!(two_summary.global_usage, 2);
+        assert_eq!(two_summary.live_worker_processes, 2);
+        assert_eq!(
+            fair.with_scheduler(|s| s.check_start(
+                &hold,
+                &two_child_snaps,
+                "p1",
+                &make_req("q-2", "claude")
+            )),
+            AttachDecision::Denied(GateDenyReason::GlobalCapacityFull { used: 2, cap: 2 })
+        );
+
+        let replacement = fair.track_host_live_child(
+            "r-1".to_string(),
+            "p0".to_string(),
+            None,
+            103,
+            "claude".to_string(),
+        );
+        drop(g1);
+        let mut after_old_drop = stale(ProjectHealth::Stale);
+        fair.with_scheduler(|s| s.fill_host_live_children(&mut after_old_drop));
+        assert_eq!(after_old_drop[0].host_live_children.len(), 2);
+
+        drop(replacement);
+        drop(g2);
+        let mut after_all_drop = stale(ProjectHealth::Stale);
+        fair.with_scheduler(|s| s.fill_host_live_children(&mut after_all_drop));
+        assert!(after_all_drop[0].host_live_children.is_empty());
+        assert_eq!(
+            fair.with_scheduler(|s| s.check_start(
+                &hold,
+                &after_all_drop,
+                "p1",
+                &make_req("q-2", "claude")
+            )),
+            AttachDecision::Allowed
+        );
     }
 }

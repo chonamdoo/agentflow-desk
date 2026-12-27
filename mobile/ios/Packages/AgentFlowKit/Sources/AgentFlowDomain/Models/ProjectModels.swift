@@ -724,6 +724,7 @@ public struct QueuedSessionMessage: Identifiable, Codable, Sendable, Equatable, 
     public let editable: Bool?
     public let attachmentCount: Int
     public let turnId: String?
+    public let state: String?
 
     public init(
         id: String,
@@ -733,7 +734,8 @@ public struct QueuedSessionMessage: Identifiable, Codable, Sendable, Equatable, 
         createdAt: Date? = nil,
         editable: Bool? = nil,
         attachmentCount: Int = 0,
-        turnId: String? = nil
+        turnId: String? = nil,
+        state: String? = nil
     ) {
         self.id = id
         self.sessionId = sessionId
@@ -743,7 +745,10 @@ public struct QueuedSessionMessage: Identifiable, Codable, Sendable, Equatable, 
         self.editable = editable
         self.attachmentCount = attachmentCount
         self.turnId = turnId
+        self.state = state
     }
+
+    public var isParkedByHost: Bool { state == "held" }
 
     public var resolvedTurnId: String? {
         if let clean = turnId?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
@@ -762,6 +767,32 @@ public struct QueuedSessionMessage: Identifiable, Codable, Sendable, Equatable, 
             return false
         }
         return sender == "user" || sender == "owner"
+    }
+}
+
+public enum QueuedMessageBlock: Sendable, Equatable {
+    case open
+    case parked
+    case behindParked
+
+    public static func resolve(_ messageId: String, in queue: [QueuedSessionMessage]) -> QueuedMessageBlock {
+        var sawParked = false
+        for message in queue {
+            if message.id == messageId {
+                if message.isParkedByHost { return .parked }
+                return sawParked ? .behindParked : .open
+            }
+            sawParked = sawParked || message.isParkedByHost
+        }
+        return .open
+    }
+
+    public var statusKo: String? {
+        switch self {
+        case .open: return nil
+        case .parked: return "멈춘 말이에요. 연결된 컴퓨터에서 보내거나 지울 수 있어요."
+        case .behindParked: return "멈춘 말 뒤에서 기다리고 있어요."
+        }
     }
 }
 

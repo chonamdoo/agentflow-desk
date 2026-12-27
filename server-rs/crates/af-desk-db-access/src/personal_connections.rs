@@ -210,6 +210,20 @@ fn owner_binding(tx: &Connection, owner: &str) -> Result<String, DbError> {
     .ok_or_else(missing)
 }
 
+pub struct ImapLinkSnapshot {
+    pub estop_epoch: i64,
+    pub config_json: String,
+    pub vault_ref: Option<String>,
+    pub updated_at: i64,
+}
+
+pub struct ImapLinkCheck<'a> {
+    pub expected_estop_epoch: i64,
+    pub expected_config_json: &'a str,
+    pub expected_vault_ref: Option<&'a str>,
+    pub expected_updated_at: i64,
+}
+
 impl crate::AccessDb<'_> {
     pub fn link_verified_personal_account(
         &self,
@@ -233,6 +247,121 @@ impl crate::AccessDb<'_> {
                 ON CONFLICT(connector, account) WHERE status='active' DO NOTHING",
                 params![id,owner,binding,connector,account])?;
             if n != 1 { return Err(missing()); }
+            tx.execute(
+                "INSERT OR IGNORE INTO personal_connection_display(connection_id) VALUES(?1)",
+                [&id],
+            )?;
+            Ok(id)
+        })
+    }
+
+    pub fn imap_link_snapshot(&self, connector: &str) -> Result<Option<ImapLinkSnapshot>, DbError> {
+        self.with_conn(|tx| {
+            if is_estop_on_conn(tx)? {
+                return Err(DbError::Conflict {
+                    code: "estop_active",
+                    message: "Emergency stop is active".into(),
+                });
+            }
+            let estop_epoch = estop_epoch_on_conn(tx)?;
+            let row = tx
+                .query_row(
+                    "SELECT config_json_nonsecret, vault_ref, updated_at \
+                     FROM external_connectors \
+                     WHERE id = ?1 AND kind = 'imap_smtp' AND state = 'connected'",
+                    [connector],
+                    |r| {
+                        Ok(ImapLinkSnapshot {
+                            estop_epoch,
+                            config_json: r.get(0)?,
+                            vault_ref: r.get(1)?,
+                            updated_at: r.get(2)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+    }
+
+    pub fn link_verified_imap_account(
+        &self,
+        owner: &str,
+        connector: &str,
+        account: &str,
+        check: &ImapLinkCheck<'_>,
+    ) -> Result<String, DbError> {
+        if account.trim().is_empty()
+            || account.trim() != account
+            || account.len() > 256
+            || account.chars().any(char::is_control)
+        {
+            return Err(denied());
+        }
+        self.with_write_tx(|tx| {
+            if is_estop_on_conn(tx)? {
+                return Err(DbError::Conflict {
+                    code: "estop_active",
+                    message: "Emergency stop is active".into(),
+                });
+            }
+            if estop_epoch_on_conn(tx)? != check.expected_estop_epoch {
+                return Err(DbError::Conflict {
+                    code: "permission_changed",
+                    message: "Emergency stop state changed during IMAP verification".into(),
+                });
+            }
+            let binding = owner_binding(tx, owner)?;
+            let row = tx
+                .query_row(
+                    "SELECT kind, state, config_json_nonsecret, vault_ref, updated_at \
+                     FROM external_connectors WHERE id = ?1",
+                    [connector],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(missing)?;
+            if row.0 != "imap_smtp" || row.1 != "connected" {
+                return Err(missing());
+            }
+            if row.2 != check.expected_config_json
+                || row.3.as_deref() != check.expected_vault_ref
+                || row.4 != check.expected_updated_at
+            {
+                return Err(DbError::Conflict {
+                    code: "permission_changed",
+                    message: "Connector configuration changed during IMAP verification".into(),
+                });
+            }
+            let already_active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM personal_connections \
+                 WHERE connector = ?1 AND account = ?2 AND status = 'active')",
+                params![connector, account],
+                |r| r.get(0),
+            )?;
+            if already_active {
+                return Err(DbError::Conflict {
+                    code: "already_linked",
+                    message: "This IMAP account is already linked".into(),
+                });
+            }
+            let id = new_uuid();
+            let n = tx.execute(
+                "INSERT INTO personal_connections (id,owner,binding,connector,account,status)
+                 VALUES (?1,?2,?3,?4,?5,'active')",
+                params![id, owner, binding, connector, account],
+            )?;
+            if n != 1 {
+                return Err(missing());
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO personal_connection_display(connection_id) VALUES(?1)",
                 [&id],

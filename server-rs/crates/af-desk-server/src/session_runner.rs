@@ -60,6 +60,9 @@ use crate::prompt_compaction::{
     CompactionMessage, CompactionToolEvent, compact_structured_checkpoint,
     render_handoff_summary_block_with_executor, render_handoff_summary_block_with_focus,
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::providers::ProviderError;
+#[cfg(any(test, feature = "test-support"))]
 pub use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
 use crate::providers::drivers::{
     self, LiveProgressStreamConfig, ProviderCli, TurnExecutionControl, TurnHandles,
@@ -70,9 +73,9 @@ use crate::providers::live_progress::{
     parse_persisted_todo_entries,
 };
 use crate::providers::{
-    AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ProfileDirEnv, ProviderError,
-    ResolvedPermission, StreamDialect, SupportedProvider, TurnExecutionEvidence,
-    TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport, UsageMode,
+    AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ProfileDirEnv, ResolvedPermission,
+    StreamDialect, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
+    TurnInstructions, TurnRequest, TurnTransport, UsageMode,
 };
 use crate::runtime_state::ActiveTurnHandle;
 use crate::session_extensions::PendingLimitResume;
@@ -179,6 +182,7 @@ pub fn resolve_turn_permission_policy_with_effective(
 }
 
 /// Resolves the effective per-turn permission policy from session role, unattended status, and stored session autonomy.
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_turn_permission_policy(
     session: &SessionRecord,
     tool_profile: ToolProfile,
@@ -221,6 +225,7 @@ pub fn effective_session_tool_profile_with_autonomy(
 }
 
 /// Resolves the effective tool profile for a session, clamping unattended non-`full` sessions so unexpected permissions are rejected immediately.
+#[cfg(test)]
 pub fn effective_session_tool_profile(session: &SessionRecord) -> ToolProfile {
     effective_session_tool_profile_with_autonomy(session, &session.autonomy)
 }
@@ -567,6 +572,37 @@ pub fn is_everyday_session_record(session: &SessionRecord) -> bool {
     parse_session_mode_and_lens_from_record(session)
         .ok()
         .is_some_and(|(mode, _)| mode.is_some_and(SessionModeKind::is_everyday))
+}
+
+pub fn verified_side_chat_parent_id(session: &SessionRecord) -> Option<&str> {
+    let forked = session.forked_from.as_ref()?;
+    if forked.get("kind").and_then(Value::as_str) != Some("side_chat") {
+        return None;
+    }
+    let forked_parent = forked
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let parent_id = session
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    (parent_id == forked_parent).then_some(forked_parent)
+}
+
+fn should_attach_side_chat_deliver_mcp(
+    session: &SessionRecord,
+    permission: ResolvedPermission,
+    attended: bool,
+) -> bool {
+    verified_side_chat_parent_id(session).is_some()
+        && !session.is_af_bound()
+        && session.archived_at.is_none()
+        && session.status != "archived"
+        && attended
+        && permission.allows_session_work_items_mcp()
 }
 
 fn should_attach_session_work_items_mcp(
@@ -1691,6 +1727,7 @@ fn session_needs_role_prompt(provider: &str, resume_token: Option<&str>) -> bool
 }
 
 /// Builds the CLI argument vector and environment overrides for a single provider turn without a role system prompt.
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_cli_invocation(
     provider: &str,
     prompt: &str,
@@ -1714,6 +1751,7 @@ pub fn build_cli_invocation(
 }
 
 /// Builds the CLI argument vector and environment overrides for a single official provider turn, failing fast on unsupported providers.
+#[cfg(any(test, feature = "test-support"))]
 pub fn try_build_cli_turn_invocation(
     input: &CliTurnInvocationInput<'_>,
 ) -> Result<CliInvocation, ProviderError> {
@@ -1772,6 +1810,7 @@ pub fn try_build_cli_turn_invocation(
 }
 
 /// Builds the CLI argument vector and environment overrides for a single provider turn with an optional role system prompt.
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_cli_turn_invocation(input: &CliTurnInvocationInput<'_>) -> CliInvocation {
     try_build_cli_turn_invocation(input).unwrap_or_else(|err| panic!("{err}"))
 }
@@ -1927,6 +1966,7 @@ pub fn resolve_workflow_models(
 }
 
 /// Resolves a single workflow step's provider/model/effort (`workflowDefault.steps[stepId] > workflowDefault > fallbackProvider`) and builds its CLI invocation.
+#[cfg(any(test, feature = "test-support"))]
 pub fn resolve_workflow_step_invocation(
     settings: &Value,
     flow_key: &str,
@@ -1971,6 +2011,7 @@ pub fn merge_activity_events(target: &mut Vec<Value>, incoming: &[Value]) {
 }
 
 /// Extracts assistant message text, optional resume token, and structured activity events from provider stdout.
+#[cfg(any(test, feature = "test-support"))]
 pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
     match SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect) {
         Ok(Some(dialect)) => {
@@ -1985,6 +2026,7 @@ pub fn parse_cli_output(provider: &str, stdout: &str) -> ParsedCliOutput {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn extract_cli_usage_snapshot(provider: &str, stdout: &str) -> Option<CliUsageSnapshot> {
     match SupportedProvider::from_id(provider).map(SupportedProvider::stream_dialect) {
         Ok(Some(dialect)) => drivers::extract_usage_for_dialect(dialect, stdout),
@@ -1994,6 +2036,7 @@ pub fn extract_cli_usage_snapshot(provider: &str, stdout: &str) -> Option<CliUsa
 }
 
 /// Extracts a concise error code and sanitized human-readable message from provider CLI output.
+#[cfg(any(test, feature = "test-support"))]
 pub fn extract_cli_error(
     provider: &str,
     stdout: &str,
@@ -4806,6 +4849,7 @@ pub struct PreparedSessionTurnContext {
 }
 
 impl PreparedSessionTurnContext {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn commit_turn_context_delivered(self, delivered_resume_token: Option<&str>) {
         if let Some(ts_delivery) = self.token_saver_delivery {
             ts_delivery.commit_delivered(delivered_resume_token);
@@ -4820,6 +4864,7 @@ impl PreparedSessionTurnContext {
 }
 
 /// Prepares per-turn instructions and prompt reinforcement so stack-matched `slug@sha256` skills survive Turn 1, resumed turns (with compact reminder when unchanged), and mid-task `/compact` across Claude, Codex, and Agy.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn prepare_session_turn_context(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -4926,6 +4971,7 @@ pub struct SkillMcpSessionOptions {
 }
 
 /// Deterministic test seam for session turn preparation with explicit `af` binary path and Class B kill-switch states.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn prepare_session_turn_context_with_skill_mcp_options(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -4963,6 +5009,7 @@ struct TurnContextResolveOptions {
     home_dir: Option<PathBuf>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn prepare_session_turn_context_inner(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -5681,6 +5728,7 @@ async fn prepare_session_turn_context_with_options(
 }
 
 /// Resolves per-turn instructions (role prompt and shared `INSTRUCTIONS.md`, plus Turn 1 auto-skills for non-Claude providers; Claude receives auto-skills in the user turn prompt layer via `prepare_session_turn_context`) alongside host-pinned `slug@sha256` skill receipts without mutating the DB.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn resolve_session_turn_instructions_with_receipts(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -9696,6 +9744,7 @@ fn spawn_live_progress_consumer(
 }
 
 /// Spawns a background provider CLI task for a session turn, racing completion against cancellation and timeout.
+#[cfg(any(test, feature = "test-support"))]
 pub fn spawn_session_turn(params: SpawnTurnParams) {
     let provenance = crate::policy_shadow::TurnProvenance {
         grant: crate::policy_shadow::session_stored_elevation_grant_on_db(
@@ -10894,16 +10943,26 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let session_work_items_mcp = if let Some(scope) =
-            crate::work_items::SessionMcpScope::for_session(
-                &db,
-                &data_dir,
-                &session.id,
-                should_attach_session_work_items_mcp(&session, permission),
-                !session_autonomy_input.attended,
-            )
-            .await
-        {
+        let side_chat_scope = should_attach_side_chat_deliver_mcp(
+            &session,
+            permission,
+            session_autonomy_input.attended,
+        )
+        .then_some(crate::work_items::SessionMcpScope::SideChatDeliver);
+        let scope = match side_chat_scope {
+            Some(s) => Some(s),
+            None => {
+                crate::work_items::SessionMcpScope::for_session(
+                    &db,
+                    &data_dir,
+                    &session.id,
+                    should_attach_session_work_items_mcp(&session, permission),
+                    !session_autonomy_input.attended,
+                )
+                .await
+            }
+        };
+        let session_work_items_mcp = if let Some(scope) = scope {
             crate::work_items::maybe_prepare_session_work_items_mcp(
                 &db,
                 &data_dir,
@@ -12136,6 +12195,29 @@ pub fn spawn_session_turn_with_provenance(
             }
             Err(_) => crate::session_genui::SessionGenuiBlocks::default(),
         };
+        let mut pending_turn_results = turn_results.stage().await;
+        let prepared_checkpoint = if outcome.is_ok() {
+            crate::turn_git_checkpoint::prepare_git_checkpoint_tree(
+                &session,
+                Path::new(&preferred_cwd),
+                Some(&turn_id),
+            )
+            .await
+        } else {
+            None
+        };
+        let completion_check_end_fp = if outcome.is_ok()
+            && completion_check_start_fp
+                .as_ref()
+                .is_some_and(Result::is_ok)
+        {
+            Some(
+                crate::completion_checks::compute_code_fingerprint(Path::new(&preferred_cwd)).await,
+            )
+        } else {
+            None
+        };
+        drop(_write_lease);
         let session_lock = state.session_lock(&session.id);
         let _session_guard = session_lock.lock().await;
         if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
@@ -12178,8 +12260,9 @@ pub fn spawn_session_turn_with_provenance(
             handle_non_success_compaction_boundary(&db, &data_dir, &session.id, fallback.as_ref())
                 .await;
             drop(_session_guard);
-            turn_results.finish().await;
-            drop(_write_lease);
+            if let Some(pending) = pending_turn_results.take() {
+                pending.commit().await;
+            }
             return;
         }
         match outcome {
@@ -12414,6 +12497,9 @@ pub fn spawn_session_turn_with_provenance(
                         files,
                     )
                     .await;
+                    if let Some(pending) = pending_turn_results.take() {
+                        pending.commit().await;
+                    }
                 } else {
                     let observed_agy_id = output.observed_account_identity.clone();
                     let persisted_resume_token = if has_one_shot_quotes {
@@ -12450,6 +12536,9 @@ pub fn spawn_session_turn_with_provenance(
                             files,
                         )
                         .await;
+                        if let Some(pending) = pending_turn_results.take() {
+                            pending.commit().await;
+                        }
                     } else {
                         let reply_preview: String = final_text.chars().take(512).collect();
                         let focus_delivery = observed_compact_focus_gen.map_or(
@@ -12469,6 +12558,9 @@ pub fn spawn_session_turn_with_provenance(
                             final_genui_blocks,
                         )
                         .await;
+                        if let Some(pending) = pending_turn_results.take() {
+                            pending.commit().await;
+                        }
                         if committed && let Some(ref mut ask_turn) = human_check_turn {
                             ask_turn.disarm();
                         }
@@ -12495,14 +12587,12 @@ pub fn spawn_session_turn_with_provenance(
                                 session.project_id.clone(),
                                 session.worktree_path.clone(),
                             );
-                            crate::turn_git_checkpoint::capture_git_checkpoint_for_turn(
-                                &db,
-                                &realtime,
-                                &session,
-                                Path::new(&preferred_cwd),
-                                Some(&turn_id),
-                            )
-                            .await;
+                            if let Some(prepared) = prepared_checkpoint {
+                                crate::turn_git_checkpoint::commit_prepared_git_checkpoint(
+                                    &db, &realtime, prepared,
+                                )
+                                .await;
+                            }
                             crate::completion_checks::on_turn_completed(
                                 crate::completion_checks::TurnCompletedContext {
                                     db: &db,
@@ -12515,6 +12605,7 @@ pub fn spawn_session_turn_with_provenance(
                                     provenance,
                                     cwd: Path::new(&preferred_cwd),
                                     start_fingerprint: completion_check_start_fp,
+                                    end_fingerprint: completion_check_end_fp,
                                 },
                             )
                             .await;
@@ -12823,11 +12914,12 @@ pub fn spawn_session_turn_with_provenance(
                 })
                 .await;
                 sync_db_events_and_notify(&db, &realtime).await;
+                if let Some(pending) = pending_turn_results.take() {
+                    pending.commit().await;
+                }
             }
         }
         drop(_session_guard);
-        turn_results.finish().await;
-        drop(_write_lease);
         let session_lock = state.session_lock(&session.id);
         let _drain_guard = session_lock.lock().await;
         if !has_active_turn(&state, &session.id) {

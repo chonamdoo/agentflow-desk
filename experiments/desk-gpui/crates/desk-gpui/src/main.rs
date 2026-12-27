@@ -12,6 +12,7 @@ pub(crate) mod banners;
 #[allow(dead_code)]
 pub(crate) mod bench;
 pub mod bot_avatars;
+mod first_run_af;
 pub use desk_pane_bots;
 pub use desk_pane_chat;
 pub use desk_pane_ops;
@@ -2792,6 +2793,7 @@ pub struct DeskApp {
     pending_account_search_focus: bool,
     provider_accounts_slot: Arc<Mutex<Vec<ProviderAccountWithStatus>>>,
     provider_registry: desk_protocol::ProviderRegistry,
+    live_todo_support: HashMap<String, desk_protocol::LiveStreamSupport>,
     live_subagent_support: HashMap<String, desk_protocol::LiveStreamSupport>,
     provider_registry_slot: Arc<Mutex<desk_protocol::ProviderRegistry>>,
     refreshing_usage: bool,
@@ -2970,6 +2972,7 @@ pub struct DeskApp {
     pending_diff_loaded: Option<(usize, usize)>,
     pub(crate) active_session_id: Option<String>,
     last_session_path: Option<std::path::PathBuf>,
+    first_run_af: first_run_af::FirstRunAfState,
     pending_startup_restore_session_id: Option<String>,
     startup_restore_applied: bool,
     preserved_session_id: Option<String>,
@@ -2987,6 +2990,10 @@ pub struct DeskApp {
 pub(crate) struct QaPaneObservation {
     pub(crate) selected_request_id: Option<String>,
     pub(crate) selected_commit_sha: Option<String>,
+    pub(crate) selected_request_node_online: Option<bool>,
+    pub(crate) node_status: crate::features::qa::state::QaNodeStatus,
+    pub(crate) effective_node_status: crate::features::qa::state::QaNodeStatus,
+    pub(crate) has_qa_verifier_bot: bool,
     pub(crate) rendered_bounds: std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>,
     pub(crate) artifact_preview_summary: Option<String>,
     pub(crate) error_message: Option<String>,
@@ -3148,6 +3155,14 @@ impl DeskApp {
         self.connection_mode.is_remote()
             || self.remote_attach_progress.is_some()
             || self.args.is_remote_mode()
+    }
+
+    fn sync_first_run_af_notice(&mut self) {
+        if !self.is_cloud_target_selected() {
+            let report = server_host::latest_bundled_af_sync_report();
+            self.first_run_af
+                .set_notice(report.as_ref().and_then(first_run_af::notice_from_report));
+        }
     }
 
     fn current_target_pill_label(&self) -> String {
@@ -3822,6 +3837,13 @@ impl DeskApp {
         QaPaneObservation {
             selected_request_id: pane.selected_request_id.clone(),
             selected_commit_sha: selected_req.map(|req| req.commit_sha.clone()),
+            selected_request_node_online: selected_req.map(|req| req.node_online),
+            node_status: pane.node_status,
+            effective_node_status: crate::features::qa::state::effective_qa_node_status(
+                pane.node_status,
+                pane.active_request(),
+            ),
+            has_qa_verifier_bot: pane.has_qa_verifier_bot,
             rendered_bounds: pane.rendered_bounds_snapshot(),
             artifact_preview_summary: pane.artifact_preview_summary(),
             error_message: pane.error_message.clone(),
@@ -6029,6 +6051,15 @@ impl DeskApp {
         backend.set_room_outbox_dir(room_outbox::explicit_dir(args.home.as_deref()));
 
         let last_session_path = resolve_last_session_path(args.home.as_deref());
+        let first_run_af_prefs_path = first_run_af::resolve_prefs_path(
+            std::env::var_os(DESK_STATE_DIR_ENV).as_deref(),
+            args.home.as_deref(),
+        );
+        let first_run_af_report = server_host::latest_bundled_af_sync_report();
+        let first_run_af = first_run_af::FirstRunAfState::from_startup(
+            first_run_af_prefs_path,
+            first_run_af_report.as_ref(),
+        );
         let pending_startup_restore_session_id = if args.session_id.is_some() {
             None
         } else {
@@ -6179,6 +6210,7 @@ impl DeskApp {
             picker_catalog_loaded: false,
             settings_providers: serde_json::Value::Null,
             provider_registry: Default::default(),
+            live_todo_support: HashMap::new(),
             live_subagent_support: HashMap::new(),
             provider_registry_slot,
             sessions_meta: HashMap::new(),
@@ -6330,6 +6362,7 @@ impl DeskApp {
             pending_diff_loaded: None,
             active_session_id: args.session_id.clone(),
             last_session_path,
+            first_run_af,
             pending_startup_restore_session_id,
             startup_restore_applied,
             preserved_session_id: None,
@@ -7700,9 +7733,11 @@ impl DeskApp {
         self.backend.load_pending_tool_approvals(req);
     }
 
-    fn reload_session_queue(&mut self, sid: String) {
+    fn reload_session_queue(&mut self, sid: String, cx: &mut Context<Self>) {
         self.queue_load_seq = self.queue_load_seq.wrapping_add(1);
         let req = self.queue_load_seq;
+        self.thread_pane
+            .update(cx, |pane, _| pane.sync_queue_issued_seq(req));
         self.backend.load_session_queue(sid, req);
     }
 
@@ -9127,7 +9162,7 @@ impl DeskApp {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
         }
         self.backend.request_thread(sid.to_string(), t_gen);
-        self.reload_session_queue(sid.to_string());
+        self.reload_session_queue(sid.to_string(), cx);
         self.sync_diff_pane_guard_context(cx);
         self.sync_tool_approvals(cx);
         let pid = resolve_thread_new_task_project_id(
@@ -10016,9 +10051,19 @@ impl DeskApp {
             self.status_bar_last_session_usage_fetch = None;
             self.active_session_usage_sync.clear();
             self.bots_last_usage_fetch = None;
+            self.live_todo_support.clear();
             self.live_subagent_support.clear();
+            self.hydration.qa_dirty = true;
+            self.qa_pane.update(cx, |pane, cx| {
+                pane.set_nodes_error(cx);
+                pane.set_has_qa_verifier_bot(false, cx);
+            });
             self.thread_pane.update(cx, |pane, cx| {
                 pane.reset_subagents();
+                pane.set_live_stream_support(
+                    desk_protocol::LiveStreamSupport::Unknown,
+                    desk_protocol::LiveStreamSupport::Unknown,
+                );
                 pane.compaction_policy_pending = false;
                 pane.compaction_threshold_draft_percent = None;
                 pane.set_session_context_usage(None, None, false, cx);
@@ -10264,6 +10309,7 @@ impl DeskApp {
                 );
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
+                self.sync_first_run_af_notice();
                 let device_id = self.host_alert_device_id();
                 self.surface_state.set_host_resources(
                     &device_id,
@@ -10397,7 +10443,7 @@ impl DeskApp {
                 self.clear_approvals_and_queue_on_disconnect(cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
-                    self.reload_session_queue(sid);
+                    self.reload_session_queue(sid, cx);
                 }
                 self.sync_inbox_connection(cx);
                 self.sync_tool_approvals(cx);
@@ -10414,6 +10460,7 @@ impl DeskApp {
             BackendMsg::ServerDiscoveryFailed(err) => {
                 self.previous_problems.reset_connection();
                 self.server_error = Some(err.clone());
+                self.sync_first_run_af_notice();
                 self.surface_state.on_transport_closed(err);
                 self.connect_wizard_modal.update(cx, |modal, cx| {
                     modal.reset_for_reconnect(modal.is_remote, cx);
@@ -10543,7 +10590,7 @@ impl DeskApp {
                         .update(cx, |control, cx| control.refresh(cx));
                     self.reload_pending_tool_approvals();
                     if let Some(sid) = self.active_session_id.clone() {
-                        self.reload_session_queue(sid);
+                        self.reload_session_queue(sid, cx);
                     }
                     self.settings_pane
                         .update(cx, |pane, cx| pane.personal_capability_changed(cx));
@@ -10863,11 +10910,10 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::QaNodesLoaded(res) => {
-                if let Ok(resp) = res {
-                    self.qa_pane.update(cx, |pane, cx| {
-                        pane.set_nodes(resp, cx);
-                    });
-                }
+                self.qa_pane.update(cx, |pane, cx| match res {
+                    Ok(resp) => pane.set_nodes(resp, cx),
+                    Err(_) => pane.set_nodes_error(cx),
+                });
             }
             BackendMsg::ResumableSessionsLoaded(sessions) => {
                 self.resumable_sessions = sessions;
@@ -10983,6 +11029,12 @@ impl DeskApp {
                 }
             }
             BackendMsg::StateError(err) => {
+                let cleared_stop_guard = self
+                    .thread_pane
+                    .update(cx, |pane, _| pane.clear_queue_stop_pending_on_error());
+                if cleared_stop_guard && let Some(sid) = self.active_session_id.clone() {
+                    self.reload_session_queue(sid, cx);
+                }
                 self.task_pane.update(cx, |pane, cx| {
                     pane.error_message = Some(crate::banners::format_connection_error_ko(&err));
                     cx.notify();
@@ -10998,7 +11050,7 @@ impl DeskApp {
                         .thread_pane
                         .update(cx, |pane, _| pane.reload_tool_approvals(&sid));
                     self.load_tool_approvals(load);
-                    self.reload_session_queue(sid);
+                    self.reload_session_queue(sid, cx);
                 }
                 self.bots_pane
                     .update(cx, |pane, cx| pane.reload_open_page(cx));
@@ -12311,7 +12363,7 @@ impl DeskApp {
                 self.clear_approvals_and_queue_on_disconnect(cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
-                    self.reload_session_queue(sid);
+                    self.reload_session_queue(sid, cx);
                 }
                 self.sync_inbox_connection(cx);
                 self.sync_tool_approvals(cx);
@@ -12563,7 +12615,9 @@ impl DeskApp {
                 ) {
                     self.thread_pane.update(cx, |pane, cx| {
                         match result {
-                            Ok(msgs) => pane.apply_queue_loaded(&session_id, msgs),
+                            Ok(msgs) => {
+                                pane.apply_queue_loaded_with_seq(&session_id, msgs, request)
+                            }
                             Err(err) => pane.error_message = Some(err),
                         }
                         cx.notify();
@@ -12588,7 +12642,7 @@ impl DeskApp {
             }
             BackendMsg::SessionQueueChanged { session_id, reason } => {
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.reload_session_queue(session_id.clone());
+                    self.reload_session_queue(session_id.clone(), cx);
                     if reason.is_some() {
                         let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                         self.backend.request_thread(session_id, t_gen);
@@ -12703,6 +12757,7 @@ impl DeskApp {
                             &self.project_autonomies,
                             self.default_autonomy,
                         );
+                        let todo_support = self.live_todo_support_for(&payload_provider);
                         let subagent_support = self.live_subagent_support_for(&payload_provider);
                         let subagents = payload.subagents;
                         let user_questions = payload.user_questions;
@@ -12735,6 +12790,7 @@ impl DeskApp {
                                 }
                                 pane.session_id = Some(session_id.clone());
                                 pane.set_session_provider(Some(payload_provider.clone()));
+                                pane.set_live_stream_support(todo_support, subagent_support);
                                 pane.set_session_autonomy(resolved_autonomy);
                                 pane.session_title = clean_title;
                                 pane.session_status = payload.status;
@@ -12972,7 +13028,7 @@ impl DeskApp {
                     self.active_session_usage_sync.clear();
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     self.backend.request_thread(sid.to_string(), t_gen);
-                    self.reload_session_queue(sid.to_string());
+                    self.reload_session_queue(sid.to_string(), cx);
                     let load = self
                         .thread_pane
                         .update(cx, |pane, _| pane.reload_tool_approvals(sid));
@@ -14602,6 +14658,14 @@ impl DeskApp {
                     .map(|bot| (bot.bot_id.clone(), display_bot_title(bot).to_string()))
                     .collect();
                 let mention_candidates: Vec<_> = views.iter().map(bot_mention_candidate).collect();
+                let has_qa_verifier_bot = views.iter().any(|bot| {
+                    bot.slug
+                        .trim()
+                        .eq_ignore_ascii_case(add_bot_modal::QA_VERIFIER_SLUG)
+                });
+                self.qa_pane.update(cx, |pane, cx| {
+                    pane.set_has_qa_verifier_bot(has_qa_verifier_bot, cx);
+                });
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_estop(estop, cx);
                     pane.set_bots(views, next_selected, cx);
@@ -15061,7 +15125,7 @@ impl DeskApp {
                 patch_gen,
                 message,
             } => {
-                let matched = {
+                let (matched, restored_provider) = {
                     let mut pending_guard = self
                         .pending_session_model_patches
                         .lock()
@@ -15070,18 +15134,37 @@ impl DeskApp {
                         .session_providers_slot
                         .lock()
                         .expect("session_providers");
-                    apply_session_model_patch_failed(
+                    let matched = apply_session_model_patch_failed(
                         &self.provider_registry,
                         &mut pending_guard,
                         &self.sessions_meta,
                         &mut providers_guard,
                         &session_id,
                         patch_gen,
-                    )
+                    );
+                    let restored_provider = matched
+                        .then(|| providers_guard.get(&session_id).cloned())
+                        .flatten();
+                    (matched, restored_provider)
                 };
                 let is_limit_switch =
                     self.fail_limit_switch_patch(&session_id, patch_gen, &message, cx);
                 if matched && self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    let (todo_support, subagent_support) = match restored_provider.as_deref() {
+                        Some(provider) => (
+                            self.live_todo_support_for(provider),
+                            self.live_subagent_support_for(provider),
+                        ),
+                        None => (
+                            desk_protocol::LiveStreamSupport::Unknown,
+                            desk_protocol::LiveStreamSupport::Unknown,
+                        ),
+                    };
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.set_live_stream_support(todo_support, subagent_support);
+                        pane.refresh_subagent_support(&session_id, subagent_support);
+                        cx.notify();
+                    });
                     self.sync_thread_model_picker(cx);
                     self.refresh_thread_slash_commands(cx);
                     if !is_limit_switch {
@@ -17900,6 +17983,16 @@ impl DeskApp {
         }
     }
 
+    fn live_todo_support_for(&self, provider: &str) -> desk_protocol::LiveStreamSupport {
+        let key = provider.trim();
+        let canonical = self.provider_registry.canonical_id(key).unwrap_or(key);
+        self.live_todo_support
+            .get(&canonical.to_ascii_lowercase())
+            .or_else(|| self.live_todo_support.get(&key.to_ascii_lowercase()))
+            .copied()
+            .unwrap_or(desk_protocol::LiveStreamSupport::Unknown)
+    }
+
     fn live_subagent_support_for(&self, provider: &str) -> desk_protocol::LiveStreamSupport {
         let key = provider.trim();
         let canonical = self.provider_registry.canonical_id(key).unwrap_or(key);
@@ -17953,6 +18046,12 @@ impl DeskApp {
         if let Some(snap) = &state.snapshot {
             let registry = snap.provider_registry();
             self.provider_registry = registry.clone();
+            self.live_todo_support = snap
+                .runner
+                .providers
+                .iter()
+                .map(|p| (p.id.to_ascii_lowercase(), p.live_todo_support()))
+                .collect();
             self.live_subagent_support = snap
                 .runner
                 .providers
@@ -19104,9 +19203,23 @@ impl DeskApp {
                 self.sessions_meta.contains_key(sid) || pending_override_sids.contains(sid)
             });
         }
+        let current_thread_sid = self.thread_pane.read(cx).session_id.clone();
+        if let Some(sid) = current_thread_sid.as_deref()
+            && let Some(provider) = session_providers.get(sid)
+        {
+            let todo_support = self.live_todo_support_for(provider);
+            let subagent_support = self.live_subagent_support_for(provider);
+            self.thread_pane.update(cx, |pane, cx| {
+                pane.set_live_stream_support(todo_support, subagent_support);
+                pane.refresh_subagent_support(sid, subagent_support);
+                cx.notify();
+            });
+        }
         if let Some(coord) = self.thread_pane.read(cx).subagent_coordinator() {
             let sid = coord.projection().session_id.clone();
-            if let Some(provider) = session_providers.get(&sid) {
+            if current_thread_sid.as_deref() != Some(sid.as_str())
+                && let Some(provider) = session_providers.get(&sid)
+            {
                 let support = self.live_subagent_support_for(provider);
                 self.thread_pane.update(cx, |pane, cx| {
                     pane.refresh_subagent_support(&sid, support);
@@ -26703,6 +26816,81 @@ impl Render for DeskApp {
             },
         ) {
             workspace_col = workspace_col.child(host_banner);
+        }
+
+        let is_remote_target = self.is_cloud_target_selected();
+        self.first_run_af
+            .observe_window_active(window.is_window_active(), is_remote_target);
+        if let Some(af_banner) = first_run_af::render_first_run_af_banner(
+            &self.first_run_af,
+            is_remote_target,
+            self.display_lang,
+            palette,
+            first_run_af::FirstRunAfCallbacks {
+                on_copy_path: Box::new({
+                    let app = cx.weak_entity();
+                    move |line, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(line));
+                        let _ = app.update(cx, |this, cx| {
+                            this.first_run_af
+                                .mark_copied(first_run_af::FirstRunAfCopyTarget::Path);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_dismiss_path: Box::new({
+                    let app = cx.weak_entity();
+                    move |cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            if let Err(err) = this.first_run_af.dismiss_path() {
+                                let msg = match this.display_lang {
+                                    ui_components::nara::NaraDisplayLang::Ko => {
+                                        format!("PATH 안내 닫기 저장에 실패했습니다: {err}")
+                                    }
+                                    ui_components::nara::NaraDisplayLang::En => {
+                                        format!("Could not save PATH notice dismissal: {err}")
+                                    }
+                                };
+                                this.action_notice = Some((msg, true));
+                            }
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_copy_scope: Box::new({
+                    let app = cx.weak_entity();
+                    move |cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            first_run_af::SCOPE_INIT_COMMAND.to_string(),
+                        ));
+                        let _ = app.update(cx, |this, cx| {
+                            this.first_run_af
+                                .mark_copied(first_run_af::FirstRunAfCopyTarget::ScopeInit);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_recheck_scope: Box::new({
+                    let app = cx.weak_entity();
+                    move |cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            this.first_run_af.refresh_scope_status();
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_dismiss_error: Box::new({
+                    let app = cx.weak_entity();
+                    move |cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            this.first_run_af.dismiss_error();
+                            cx.notify();
+                        });
+                    }
+                }),
+            },
+        ) {
+            workspace_col = workspace_col.child(af_banner);
         }
 
         let host_device_id = self.host_alert_device_id();

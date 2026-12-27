@@ -1367,7 +1367,7 @@ fn holds_credential(value: &str) -> bool {
         lowered.match_indices(label).any(|(at, _)| {
             lowered[at + label.len()..]
                 .trim_start()
-                .strip_prefix([':', '=', '：'])
+                .strip_prefix([':', '=', '：', '＝'])
                 .is_some_and(|secret| !secret.trim().is_empty())
         })
     };

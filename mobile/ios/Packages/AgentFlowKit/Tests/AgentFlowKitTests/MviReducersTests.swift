@@ -903,6 +903,7 @@ final class MviReducersTests: XCTestCase {
             projectId: "proj-1",
             title: "일반 대화",
             status: "idle",
+            provider: "claude",
             isSideChat: false
         )
         let nestedSideChat = ProjectSessionSummary(
@@ -910,6 +911,7 @@ final class MviReducersTests: XCTestCase {
             projectId: "proj-1",
             title: "곁가지 대화",
             status: "idle",
+            provider: "claude",
             isSideChat: true
         )
         let supportedCaps = PhaseBServerCapabilities.resolve(
@@ -926,12 +928,35 @@ final class MviReducersTests: XCTestCase {
             items: [PhaseBCapabilityContract.sessionsSideChat: .available]
         )
 
+        let readOnlyProviders = ProviderDirectory([
+            ProviderEntry(id: .claude, displayName: "Claude", supportsReadOnly: true),
+            ProviderEntry(id: .codex, displayName: "Codex", supportsReadOnly: true),
+            ProviderEntry(id: .agy, displayName: "Antigravity", supportsReadOnly: true),
+        ])
+        let writeOnlyProviders = ProviderDirectory([
+            ProviderEntry(id: .claude, displayName: "Claude", supportsReadOnly: false),
+            ProviderEntry(id: .codex, displayName: "Codex", supportsReadOnly: false),
+            ProviderEntry(id: .agy, displayName: "Antigravity", supportsReadOnly: false),
+        ])
+        for blocked in [writeOnlyProviders, knownProviders, ProviderDirectory()] {
+            XCTAssertFalse(
+                ProjectSessionView.canOpenSideChat(
+                    writable: true,
+                    hasProjectRepository: true,
+                    session: normalSession,
+                    capabilities: supportedCaps,
+                    providers: blocked
+                )
+            )
+        }
+
         XCTAssertTrue(
             ProjectSessionView.canOpenSideChat(
                 writable: true,
                 hasProjectRepository: true,
                 session: normalSession,
-                capabilities: supportedCaps
+                capabilities: supportedCaps,
+                providers: readOnlyProviders
             )
         )
         XCTAssertFalse(
@@ -939,7 +964,8 @@ final class MviReducersTests: XCTestCase {
                 writable: true,
                 hasProjectRepository: true,
                 session: nestedSideChat,
-                capabilities: supportedCaps
+                capabilities: supportedCaps,
+                providers: readOnlyProviders
             )
         )
         XCTAssertFalse(
@@ -947,7 +973,8 @@ final class MviReducersTests: XCTestCase {
                 writable: true,
                 hasProjectRepository: true,
                 session: normalSession,
-                capabilities: disabledCaps
+                capabilities: disabledCaps,
+                providers: readOnlyProviders
             )
         )
         XCTAssertFalse(
@@ -955,7 +982,8 @@ final class MviReducersTests: XCTestCase {
                 writable: true,
                 hasProjectRepository: true,
                 session: normalSession,
-                capabilities: missingKeyCaps
+                capabilities: missingKeyCaps,
+                providers: readOnlyProviders
             )
         )
         XCTAssertFalse(
@@ -963,7 +991,8 @@ final class MviReducersTests: XCTestCase {
                 writable: true,
                 hasProjectRepository: true,
                 session: normalSession,
-                capabilities: unknownSchemaCaps
+                capabilities: unknownSchemaCaps,
+                providers: readOnlyProviders
             )
         )
         XCTAssertFalse(
@@ -971,7 +1000,8 @@ final class MviReducersTests: XCTestCase {
                 writable: true,
                 hasProjectRepository: true,
                 session: normalSession,
-                capabilities: nil
+                capabilities: nil,
+                providers: readOnlyProviders
             )
         )
 
@@ -980,7 +1010,8 @@ final class MviReducersTests: XCTestCase {
                 writable: true,
                 hasProjectRepository: true,
                 session: normalSession,
-                capabilities: supportedCaps
+                capabilities: supportedCaps,
+                providers: readOnlyProviders
             )
         )
         XCTAssertNotNil(
@@ -988,7 +1019,8 @@ final class MviReducersTests: XCTestCase {
                 writable: true,
                 hasProjectRepository: true,
                 session: nestedSideChat,
-                capabilities: supportedCaps
+                capabilities: supportedCaps,
+                providers: readOnlyProviders
             )
         )
         XCTAssertNotNil(
@@ -996,7 +1028,8 @@ final class MviReducersTests: XCTestCase {
                 writable: true,
                 hasProjectRepository: true,
                 session: normalSession,
-                capabilities: disabledCaps
+                capabilities: disabledCaps,
+                providers: readOnlyProviders
             )
         )
         XCTAssertNotNil(
@@ -1004,7 +1037,8 @@ final class MviReducersTests: XCTestCase {
                 writable: true,
                 hasProjectRepository: true,
                 session: normalSession,
-                capabilities: missingKeyCaps
+                capabilities: missingKeyCaps,
+                providers: readOnlyProviders
             )
         )
         XCTAssertNotNil(
@@ -1012,7 +1046,8 @@ final class MviReducersTests: XCTestCase {
                 writable: false,
                 hasProjectRepository: true,
                 session: normalSession,
-                capabilities: supportedCaps
+                capabilities: supportedCaps,
+                providers: readOnlyProviders
             )
         )
 

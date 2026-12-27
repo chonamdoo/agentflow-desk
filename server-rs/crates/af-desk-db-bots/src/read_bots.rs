@@ -2011,7 +2011,7 @@ impl BotsDb<'_> {
             }
 
             let mut bot_stmt = conn.prepare(&format!(
-                "SELECT r.run_id, r.bot_id, r.domain, r.state, r.updated_at, COALESCE(pb.harness, 'codex') \
+                "SELECT r.run_id, r.bot_id, r.domain, r.state, r.updated_at, COALESCE(pb.harness, ?2) \
                  FROM bot_runs r \
                  LEFT JOIN bots b ON b.bot_id = r.bot_id \
                  LEFT JOIN provider_bindings pb ON pb.binding_id = b.binding_id \
@@ -2020,7 +2020,9 @@ impl BotsDb<'_> {
                 bot_in_allowed_projects("r.bot_id", 1)
             ))?;
             let bot_rows = bot_stmt
-                .query_map([allowed.as_deref()], |r| {
+                .query_map(
+                    rusqlite::params![allowed.as_deref(), default_provider],
+                    |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,

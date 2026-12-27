@@ -12237,6 +12237,18 @@ done
             filter_sandbox_work_items_mcp(Some(&separate_attachment), Some(&denied_session)),
             Some(separate_attachment)
         );
+        let side_chat_attachment = SessionWorkItemsMcpAttachment {
+            url: "http://127.0.0.1:45679/mcp".to_string(),
+            token: "sc-token".to_string(),
+            server_name: crate::mcp_contract::SIDE_CHAT_DELIVER_MCP_SERVER_NAME.to_string(),
+            token_env_var: crate::mcp_contract::SIDE_CHAT_DELIVER_TOKEN_ENV_VAR.to_string(),
+            allowed_tool_names: vec![crate::mcp_contract::MCP_TOOL_DELIVER_TO_PARENT.to_string()],
+            mcp_config_path: None,
+        };
+        assert_eq!(
+            filter_sandbox_work_items_mcp(Some(&side_chat_attachment), Some(&denied_session)),
+            Some(side_chat_attachment)
+        );
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }

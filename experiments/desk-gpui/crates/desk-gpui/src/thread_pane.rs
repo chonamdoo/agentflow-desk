@@ -2532,6 +2532,12 @@ pub struct ThreadPane {
     tool_approvals: ToolApprovals,
     on_decide_tool_approval: Option<ToolApprovalDecideHandler>,
     pub queued_messages: Vec<QueuedMessageRecord>,
+    preserved_queue_message_ids: HashSet<String>,
+    pending_queued_snapshots: Vec<PendingQueuedSnapshot>,
+    preserved_recovery_keys: std::collections::BTreeMap<u64, PreservedQueueKey>,
+    queue_load_seq: u64,
+    queue_stop_pending: bool,
+    queue_stop_seq: u64,
     pub busy_queue_message_id: Option<String>,
     pub queue_editing_message_id: Option<String>,
     queue_saved_composer_text: Option<String>,
@@ -2551,6 +2557,7 @@ pub struct ThreadPane {
     composer_content_height: Pixels,
     composer_viewport_height: Pixels,
     outbox: SendOutbox,
+    queued_send_ids: HashSet<u64>,
     moved_chats: moved_chat::MovedChats,
     send_server: Option<Arc<str>>,
     send_ready: bool,
@@ -2642,6 +2649,8 @@ pub struct ThreadPane {
     pub compaction_threshold_draft_percent: Option<u8>,
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
     subagents: Option<SubagentControlCoordinator>,
+    live_todo_support: desk_protocol::LiveStreamSupport,
+    live_subagent_support: desk_protocol::LiveStreamSupport,
     pub(crate) subagent_scroll_handle: ScrollHandle,
     pub(crate) subtasks_sheet_open: bool,
     on_stop_subagent: Option<StopSubagentHandler>,
@@ -2784,6 +2793,12 @@ impl ThreadPane {
             tool_approvals: ToolApprovals::default(),
             on_decide_tool_approval: None,
             queued_messages: Vec::new(),
+            preserved_queue_message_ids: HashSet::new(),
+            pending_queued_snapshots: Vec::new(),
+            preserved_recovery_keys: std::collections::BTreeMap::new(),
+            queue_load_seq: 0,
+            queue_stop_pending: false,
+            queue_stop_seq: 0,
             busy_queue_message_id: None,
             queue_editing_message_id: None,
             queue_saved_composer_text: None,
@@ -2794,6 +2809,8 @@ impl ThreadPane {
             list_state: ListState::new(0, ListAlignment::Bottom, px(dim::legacy::D400)),
             approvals_scroll_handle: ScrollHandle::new(),
             subagents: None,
+            live_todo_support: desk_protocol::LiveStreamSupport::Unknown,
+            live_subagent_support: desk_protocol::LiveStreamSupport::Unknown,
             subagent_scroll_handle: ScrollHandle::new(),
             subtasks_sheet_open: false,
             on_stop_subagent: None,
@@ -2809,6 +2826,7 @@ impl ThreadPane {
             composer_content_height: px(THREAD_COMPOSER_LINE_HEIGHT_PX),
             composer_viewport_height: px(THREAD_COMPOSER_MIN_HEIGHT_PX),
             outbox: SendOutbox::default(),
+            queued_send_ids: HashSet::new(),
             moved_chats: moved_chat::MovedChats::default(),
             send_server: None,
             send_ready: false,
@@ -3569,6 +3587,12 @@ impl ThreadPane {
         } else if !can_mutate {
             header_left_div =
                 header_left_div.child(status_pill(palette, "•", "읽기 전용", StatusTone::Idle));
+        }
+        if let Some(label) =
+            live_stream_unsupported_label_ko(self.live_todo_support, self.live_subagent_support)
+        {
+            header_left_div =
+                header_left_div.child(status_pill(palette, "•", label, StatusTone::Idle));
         }
         let header_left =
             probe_div_children(child_probe, "work-items-header-left", header_left_div);
@@ -4894,10 +4918,41 @@ impl ThreadPane {
         cx.notify();
     }
 
-    pub fn apply_queue_loaded(&mut self, sid: &str, msgs: Vec<QueuedMessageRecord>) {
+    pub fn sync_queue_issued_seq(&mut self, seq: u64) {
+        self.queue_load_seq = self.queue_load_seq.max(seq);
+    }
+
+    pub fn clear_queue_stop_pending_on_error(&mut self) -> bool {
+        let was_pending = self.queue_stop_pending;
+        self.queue_stop_pending = false;
+        was_pending
+    }
+
+    pub fn apply_queue_loaded_with_seq(
+        &mut self,
+        sid: &str,
+        msgs: Vec<QueuedMessageRecord>,
+        loaded_seq: u64,
+    ) {
         if self.session_id.as_deref() != Some(sid) {
             return;
         }
+        self.queue_load_seq = self.queue_load_seq.max(loaded_seq);
+        if self.queue_stop_pending
+            && loaded_seq > self.queue_stop_seq
+            && (!can_interrupt_session(&self.session_status) || msgs.is_empty())
+        {
+            self.queue_stop_pending = false;
+        }
+        reconcile_queue_snapshot_and_recovery(
+            &msgs,
+            &mut self.pending_queued_snapshots,
+            &mut self.preserved_recovery_keys,
+            &mut self.preserved_queue_message_ids,
+            &mut self.outbox,
+            Some(loaded_seq),
+            self.queue_stop_pending,
+        );
         let cancel_edit =
             should_cancel_queue_edit_after_load(self.queue_editing_message_id.as_deref(), &msgs);
         self.queued_messages = msgs;
@@ -4920,6 +4975,15 @@ impl ThreadPane {
         }
         match result {
             Ok(msgs) => {
+                reconcile_queue_snapshot_and_recovery(
+                    &msgs,
+                    &mut self.pending_queued_snapshots,
+                    &mut self.preserved_recovery_keys,
+                    &mut self.preserved_queue_message_ids,
+                    &mut self.outbox,
+                    None,
+                    self.queue_stop_pending,
+                );
                 let cancel_edit = should_cancel_queue_edit_after_action(
                     self.queue_editing_message_id.as_deref(),
                     message_id,
@@ -4958,6 +5022,11 @@ impl ThreadPane {
 
     pub fn clear_queue_state(&mut self) {
         self.queued_messages.clear();
+        self.preserved_queue_message_ids.clear();
+        self.pending_queued_snapshots.clear();
+        self.preserved_recovery_keys.clear();
+        self.queue_stop_pending = false;
+        self.queue_stop_seq = 0;
         self.busy_queue_message_id = None;
         self.queue_editing_message_id = None;
         self.queue_saved_composer_text = None;
@@ -5294,6 +5363,15 @@ impl ThreadPane {
         self.subagents_connected = false;
         self.subagents = None;
         self.subtasks_sheet_open = false;
+    }
+
+    pub fn set_live_stream_support(
+        &mut self,
+        todo_support: desk_protocol::LiveStreamSupport,
+        subagent_support: desk_protocol::LiveStreamSupport,
+    ) {
+        self.live_todo_support = todo_support;
+        self.live_subagent_support = subagent_support;
     }
 
     pub fn refresh_subagent_support(
@@ -6002,6 +6080,8 @@ impl ThreadPane {
         self.new_task_project_name = project_name;
         self.session_id = None;
         self.session_provider = None;
+        self.live_todo_support = desk_protocol::LiveStreamSupport::Unknown;
+        self.live_subagent_support = desk_protocol::LiveStreamSupport::Unknown;
         self.session_autonomy = None;
         self.session_context_usage = None;
         self.session_completion_check_usage = None;
@@ -6243,6 +6323,10 @@ impl ThreadPane {
             now,
         );
         if applied {
+            self.working_was_active = true;
+            if self.working_started_at.is_none() {
+                self.working_started_at = Some(now);
+            }
             cx.notify();
         }
     }
@@ -6266,18 +6350,13 @@ impl ThreadPane {
         let was_active = self.working_was_active;
         self.working_was_active = is_active;
         if is_active {
-            if !was_active {
-                self.working_started_at = Some(now);
-                self.working_last_activity_at = Some(now);
-                self.working_progress.begin_turn();
-            } else {
-                if self.working_started_at.is_none() {
-                    self.working_started_at = Some(now);
-                }
-                if self.working_last_activity_at.is_none() {
-                    self.working_last_activity_at = Some(now);
-                }
-            }
+            sync_working_tracker_for_active_turn(
+                was_active,
+                now,
+                &mut self.working_started_at,
+                &mut self.working_last_activity_at,
+                &mut self.working_progress,
+            );
             self.working_final_elapsed_ms = None;
             self.working_stopped_by_user = false;
             self.working_dismissed_note_key = None;
@@ -6415,7 +6494,49 @@ impl ThreadPane {
         }
     }
 
-    fn stop_active_working_turn(&mut self, cx: &mut Context<Self>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn preserved_recovery_texts(&self) -> Vec<String> {
+        self.outbox
+            .visible()
+            .filter(|entry| entry.failure.is_some())
+            .map(|entry| entry.intent.content.text.to_string())
+            .collect()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn pending_stop_after_send(&self) -> bool {
+        self.pending_stop_after_send
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_pending_stop_after_send_for_test(&mut self, pending: bool) {
+        self.pending_stop_after_send = pending;
+    }
+
+    fn preserve_queued_messages_on_stop(&mut self) {
+        let origin = self.outbox.active.clone().or_else(|| {
+            let server = self.send_server.clone()?;
+            let sid = self.session_id.clone()?;
+            Some(Origin {
+                server,
+                chat: Chat::Existing(Arc::from(sid.as_str())),
+            })
+        });
+        let Some(origin) = origin else {
+            return;
+        };
+        preserve_queued_messages(
+            &self.queued_messages,
+            &mut self.pending_queued_snapshots,
+            &mut self.preserved_queue_message_ids,
+            &mut self.preserved_recovery_keys,
+            &origin,
+            &mut self.outbox,
+            self.display_lang,
+        );
+    }
+
+    pub(crate) fn stop_active_working_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(started) = self.working_started_at
             && self.working_final_elapsed_ms.is_none()
         {
@@ -6426,13 +6547,22 @@ impl ThreadPane {
         }
         let was_sending = self.sending();
         let was_active = self.is_turn_active();
+        if self.controls_ready()
+            && (can_interrupt_session(&self.session_status)
+                || was_active
+                || can_stop_session(&self.session_status))
+        {
+            self.queue_stop_pending = true;
+            self.queue_stop_seq = self.queue_load_seq;
+            self.preserve_queued_messages_on_stop();
+        }
         self.working_stopped_by_user = true;
         self.working_was_active = false;
         self.awaiting_turn_confirmation = false;
         self.working_progress.finish_turn();
         self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
         self.working_tick_task = None;
-        if was_sending && !can_interrupt_session(&self.session_status) {
+        if was_sending {
             self.pending_stop_after_send = true;
         }
         self.trigger_stop_or_interrupt(was_active);
@@ -6522,6 +6652,8 @@ impl ThreadPane {
         self.session_id = Some(sid.to_string());
         if changed {
             self.session_provider = None;
+            self.live_todo_support = desk_protocol::LiveStreamSupport::Unknown;
+            self.live_subagent_support = desk_protocol::LiveStreamSupport::Unknown;
             self.session_autonomy = None;
             self.displayed_session_id = None;
             self.session_archived = false;
@@ -6579,6 +6711,22 @@ impl ThreadPane {
             && self.model_picker.selection_available()
     }
 
+    fn has_composer_draft(&self) -> bool {
+        !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty()
+    }
+
+    fn queue_blocked_reason(&self) -> Option<&'static str> {
+        resolve_queue_blocked_reason(
+            self.is_session_archived(),
+            self.archive_notice(),
+            self.draft_scope_locked,
+            self.send_connection().is_some(),
+            self.controls_ready(),
+            self.new_task_draft,
+            self.model_picker.selection_available(),
+        )
+    }
+
     fn apply_a2ui_send_outcome(&mut self, failed: bool, sent_text: &str) {
         match resolve_a2ui_submit(&mut self.last_a2ui_submit, failed, sent_text) {
             A2uiSubmitOutcome::Unrelated | A2uiSubmitOutcome::Failed { .. } => {}
@@ -6595,6 +6743,7 @@ impl ThreadPane {
     }
 
     pub(crate) fn forget_restored_send(&mut self, id: u64) {
+        self.queued_send_ids.remove(&id);
         self.outbox
             .forget_restored_send(id, &mut self.working_last_attachments);
     }
@@ -6631,6 +6780,13 @@ impl ThreadPane {
             self.moved_chats.forget(&entry.intent.origin);
         }
         let active = self.outbox.finish(id, result.err());
+        let was_queued_send = self.queued_send_ids.remove(&id);
+        apply_queued_failure_stop_guard(
+            active.is_some(),
+            failed,
+            was_queued_send,
+            &mut self.pending_stop_after_send,
+        );
         if !failed && !completed_files.is_empty() {
             for att in &completed_files {
                 let still_referenced = self
@@ -6658,17 +6814,72 @@ impl ThreadPane {
         }
         if let Some(intent) = &active {
             if failed {
-                detach_restored_files(&mut self.working_last_attachments, &intent.content.files);
-                self.reset_working_tracking();
-                self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
+                if was_queued_send {
+                    let failure_info = self
+                        .outbox
+                        .entries
+                        .get(&id)
+                        .and_then(|entry| entry.failure.as_ref())
+                        .map(|failure| {
+                            (
+                                failure.reason().to_string(),
+                                !matches!(failure, SendFailure::Unknown),
+                            )
+                        });
+                    if let Some((err_reason, can_restore)) = failure_info
+                        && can_restore
+                        && restore_failed_queued_draft(
+                            self.draft_scope_locked,
+                            self.queue_editing_message_id.is_some(),
+                            intent.recall.is_some(),
+                            &mut self.composer,
+                            &mut self.pending_attachments,
+                            intent.content.text.as_ref(),
+                            &intent.content.files,
+                        )
+                    {
+                        self.outbox.entries.remove(&id);
+                        self.error_message = Some(err_reason);
+                    }
+                    self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
+                } else {
+                    detach_restored_files(
+                        &mut self.working_last_attachments,
+                        &intent.content.files,
+                    );
+                    self.reset_working_tracking();
+                    self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
+                }
             } else {
                 self.apply_a2ui_send_outcome(false, intent.content.text.as_ref());
+                if was_queued_send {
+                    self.pending_queued_snapshots.push(PendingQueuedSnapshot {
+                        send_id: id,
+                        client_message_id: intent
+                            .recall
+                            .as_ref()
+                            .map(|r| r.client_message_id().to_string()),
+                        text: intent.content.text.to_string(),
+                        attachment_names: intent
+                            .content
+                            .files
+                            .iter()
+                            .map(|f| f.name.clone())
+                            .collect(),
+                        accepted_at_queue_seq: self.queue_load_seq,
+                    });
+                }
                 if self.pending_stop_after_send {
                     self.pending_stop_after_send = false;
                     self.awaiting_turn_confirmation = false;
                     self.working_stopped_by_user = true;
+                    if was_queued_send {
+                        self.queue_stop_pending = true;
+                        self.queue_stop_seq = self.queue_load_seq;
+                        self.preserve_queued_messages_on_stop();
+                    }
                     self.trigger_stop_or_interrupt(true);
-                } else {
+                } else if !was_queued_send {
                     self.awaiting_turn_confirmation = !can_interrupt_session(&self.session_status);
                 }
             }
@@ -7306,6 +7517,14 @@ impl ThreadPane {
         }
         self.close_composer_tools();
         if self.draft_scope_locked || self.send_held_by_modal || self.is_session_archived() {
+            if !self.send_held_by_modal
+                && can_interrupt_session(&self.session_status)
+                && self.has_composer_draft()
+                && let Some(reason) = self.queue_blocked_reason()
+            {
+                self.error_message = Some(reason.to_string());
+                cx.notify();
+            }
             return;
         }
         if self.queue_editing_message_id.is_some() {
@@ -7388,7 +7607,14 @@ impl ThreadPane {
             }
             None => {}
         }
-        if can_interrupt_session(&self.session_status) || !self.can_send() {
+        if !self.can_send() {
+            if can_interrupt_session(&self.session_status)
+                && self.has_composer_draft()
+                && let Some(reason) = self.queue_blocked_reason()
+            {
+                self.error_message = Some(reason.to_string());
+                cx.notify();
+            }
             return;
         }
         let draft_text = self.composer.text().to_string();
@@ -7469,11 +7695,19 @@ impl ThreadPane {
     }
 
     fn dispatch_send(&mut self, intent: Arc<SendIntent>, cx: &mut Context<Self>) {
+        self.error_message = None;
+        if should_queue_send_during_active_turn(&intent.origin.chat, &self.session_status) {
+            self.pending_stop_after_send = false;
+            self.queued_send_ids.insert(intent.id);
+            self.sync_working_timer(cx);
+            (self.on_send)(intent);
+            cx.notify();
+            return;
+        }
         if let Some(session_id) = self.session_id.clone() {
             self.login_again.expired(&session_id);
         }
         let now = Instant::now();
-        self.error_message = None;
         self.working_started_at = Some(now);
         self.working_last_activity_at = Some(now);
         self.working_final_elapsed_ms = None;
@@ -7512,6 +7746,7 @@ impl ThreadPane {
         if self.sending() || !self.can_send() {
             return;
         }
+        self.preserved_recovery_keys.remove(&id);
         let Some(entry) = self.outbox.visible().find(|entry| entry.intent.id == id) else {
             return;
         };
@@ -9584,8 +9819,9 @@ impl Render for ThreadPane {
         let status_spec = badge_for_session_status(&self.session_status);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let can_send = self.can_send();
-        let has_draft =
-            !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
+        let has_draft = self.has_composer_draft();
+        let running = can_interrupt_session(&self.session_status);
+        let sending = self.sending();
         let turn_active = self.is_turn_active();
         let lookup = resolve_composer_special_route(
             self.composer.text(),
@@ -9594,7 +9830,8 @@ impl Render for ThreadPane {
             self.session_id.is_some(),
         )
         .is_some();
-        let send_enabled = lookup || (!turn_active && can_send && has_draft);
+        let send_enabled =
+            is_composer_send_enabled(lookup, can_send, has_draft, turn_active, running, sending);
         let show_jump =
             item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
         let selected_detail = self
@@ -10694,14 +10931,23 @@ impl Render for ThreadPane {
                 });
             composer_card = composer_card.child(notices);
         }
-        root = root.when(turn_active && has_draft, |section| {
+        let turn_hint = composer_turn_hint(
+            has_draft,
+            turn_active,
+            lookup,
+            running,
+            sending,
+            can_send,
+            self.queue_blocked_reason(),
+        );
+        root = root.when_some(turn_hint, |section, hint| {
             section.child(
                 div()
                     .px(px(space::S3_5U))
                     .pt(px(space::S2U))
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
-                    .child("응답이 끝나면 보낼 수 있습니다."),
+                    .child(hint),
             )
         });
         let followup_suggestion = self.visible_followup_suggestion().cloned();
@@ -10976,6 +11222,13 @@ impl Render for ThreadPane {
                                         )
                                         .with_icon(IconName::Search)
                                         .with_tooltip("조회")
+                                    } else if running && !sending && can_send && has_draft {
+                                        ComposerSendButton::standard(
+                                            "thread-send-btn",
+                                            palette,
+                                            send_enabled,
+                                        )
+                                        .with_tooltip(QUEUE_SEND_TOOLTIP_KO)
                                     } else {
                                         ComposerSendButton::standard(
                                             "thread-send-btn",
@@ -12057,6 +12310,19 @@ fn render_completion_check_row(
     .into_any_element()
 }
 
+pub(crate) fn live_stream_unsupported_label_ko(
+    todo_support: desk_protocol::LiveStreamSupport,
+    subagent_support: desk_protocol::LiveStreamSupport,
+) -> Option<&'static str> {
+    use desk_protocol::LiveStreamSupport::Unsupported;
+    match (todo_support, subagent_support) {
+        (Unsupported, Unsupported) => Some("실시간 할 일·하위 작업 미지원"),
+        (Unsupported, _) => Some("할 일 실시간 미지원"),
+        (_, Unsupported) => Some("하위 작업 실시간 미지원"),
+        _ => None,
+    }
+}
+
 fn render_unread_divider(palette: &'static ThemePalette) -> Div {
     centered_reading_row(
         div()
@@ -12993,6 +13259,329 @@ pub(crate) fn thread_mention_name(candidate: &BotMentionCandidate, home: bool) -
     } else {
         candidate.mention_name()
     }
+}
+
+const QUEUE_READ_ONLY_REASON_KO: &str =
+    "읽기 전용 상태에서는 메시지를 대기열에 넣을 수 없어요. 작성한 내용은 그대로 남겨 뒀어요.";
+const QUEUE_OFFLINE_REASON_KO: &str = "서버와 연결되지 않았어요. 작성한 내용은 그대로 남겨 뒀어요.";
+const QUEUE_LOADING_REASON_KO: &str =
+    "대화를 불러오는 중이라 지금은 메시지를 보낼 수 없어요. 작성한 내용은 그대로 남겨 뒀어요.";
+const QUEUE_HINT_READY_KO: &str = "Enter로 대기열에 추가할 수 있습니다.";
+const QUEUE_HINT_SENDING_KO: &str = "메시지를 보내는 중입니다.";
+const QUEUE_HINT_WAIT_KO: &str = "응답이 끝나면 보낼 수 있습니다.";
+const QUEUE_SEND_TOOLTIP_KO: &str = "대기열에 추가";
+const QUEUE_PRESERVED_ON_STOP_REASON_KO: &str =
+    "중단되어 실행하지 않은 대기 메시지예요. 필요하면 다시 보내세요.";
+const QUEUE_PRESERVED_ON_STOP_REASON_EN: &str =
+    "This queued message was stopped before running. Resend it if needed.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingQueuedSnapshot {
+    send_id: u64,
+    client_message_id: Option<String>,
+    text: String,
+    attachment_names: Vec<String>,
+    accepted_at_queue_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreservedQueueKey {
+    server_id: Option<String>,
+    client_message_id: Option<String>,
+    text: String,
+    attachment_names: Vec<String>,
+}
+
+fn apply_queued_failure_stop_guard(
+    active_matches_origin: bool,
+    failed: bool,
+    was_queued_send: bool,
+    pending_stop_after_send: &mut bool,
+) {
+    if active_matches_origin && failed && was_queued_send {
+        *pending_stop_after_send = false;
+    }
+}
+
+fn format_preserved_queue_reason(
+    lang: crate::ui_components::nara::NaraDisplayLang,
+    attachment_names: &[String],
+    has_attachments: bool,
+) -> String {
+    let base = match lang {
+        crate::ui_components::nara::NaraDisplayLang::Ko => QUEUE_PRESERVED_ON_STOP_REASON_KO,
+        crate::ui_components::nara::NaraDisplayLang::En => QUEUE_PRESERVED_ON_STOP_REASON_EN,
+    };
+    if !has_attachments {
+        return base.to_string();
+    }
+    let names = if attachment_names.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", attachment_names.join(", "))
+    };
+    match lang {
+        crate::ui_components::nara::NaraDisplayLang::Ko => {
+            format!("{base}\n첨부 파일은 다시 첨부해 주세요{names}")
+        }
+        crate::ui_components::nara::NaraDisplayLang::En => {
+            format!("{base}\nPlease re-attach files{names}")
+        }
+    }
+}
+
+fn preserve_queued_messages(
+    queued_messages: &[QueuedMessageRecord],
+    pending_snapshots: &mut Vec<PendingQueuedSnapshot>,
+    preserved_ids: &mut HashSet<String>,
+    preserved_keys: &mut std::collections::BTreeMap<u64, PreservedQueueKey>,
+    origin: &Origin,
+    outbox: &mut SendOutbox,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+) -> usize {
+    let mut preserved_count = 0;
+    for qm in queued_messages {
+        if qm.is_held() || preserved_ids.contains(&qm.id) {
+            continue;
+        }
+        let text = qm.text();
+        let has_attachments = qm.has_attachments();
+        if text.trim().is_empty() && !has_attachments {
+            continue;
+        }
+        let att_names = qm.attachment_names();
+        let reason = format_preserved_queue_reason(lang, &att_names, has_attachments);
+        let failure = if has_attachments {
+            SendFailure::Files(reason)
+        } else {
+            SendFailure::Rejected(reason)
+        };
+        if let Some(outbox_id) =
+            outbox.record_preserved_with_failure(origin.clone(), text.to_string(), failure)
+        {
+            preserved_ids.insert(qm.id.clone());
+            preserved_keys.insert(
+                outbox_id,
+                PreservedQueueKey {
+                    server_id: Some(qm.id.clone()),
+                    client_message_id: qm.client_message_id().map(ToOwned::to_owned),
+                    text: text.to_string(),
+                    attachment_names: att_names,
+                },
+            );
+            preserved_count += 1;
+        }
+    }
+    for snap in pending_snapshots.drain(..) {
+        let dedup_key = format!("pending:{}", snap.send_id);
+        if preserved_ids.contains(&dedup_key) {
+            continue;
+        }
+        let has_attachments = !snap.attachment_names.is_empty();
+        if snap.text.trim().is_empty() && !has_attachments {
+            continue;
+        }
+        let reason = format_preserved_queue_reason(lang, &snap.attachment_names, has_attachments);
+        let failure = if has_attachments {
+            SendFailure::Files(reason)
+        } else {
+            SendFailure::Rejected(reason)
+        };
+        if let Some(outbox_id) =
+            outbox.record_preserved_with_failure(origin.clone(), snap.text.clone(), failure)
+        {
+            preserved_ids.insert(dedup_key);
+            preserved_keys.insert(
+                outbox_id,
+                PreservedQueueKey {
+                    server_id: None,
+                    client_message_id: snap.client_message_id,
+                    text: snap.text,
+                    attachment_names: snap.attachment_names,
+                },
+            );
+            preserved_count += 1;
+        }
+    }
+    preserved_count
+}
+
+fn queued_content_matches(
+    server: &QueuedMessageRecord,
+    client_message_id: Option<&str>,
+    text: &str,
+    attachment_names: &[String],
+    allow_content_fallback: bool,
+) -> bool {
+    let server_cid = server.client_message_id();
+    if let (Some(a), Some(b)) = (client_message_id, server_cid) {
+        return a == b;
+    }
+    allow_content_fallback
+        && server.text().trim() == text.trim()
+        && server.attachment_names() == attachment_names
+}
+
+fn reconcile_queue_snapshot_and_recovery(
+    msgs: &[QueuedMessageRecord],
+    pending_snapshots: &mut Vec<PendingQueuedSnapshot>,
+    preserved_keys: &mut std::collections::BTreeMap<u64, PreservedQueueKey>,
+    preserved_ids: &mut HashSet<String>,
+    outbox: &mut SendOutbox,
+    loaded_seq: Option<u64>,
+    queue_stop_pending: bool,
+) {
+    for qm in msgs {
+        if let Some(pos) = pending_snapshots.iter().position(|snap| {
+            queued_content_matches(
+                qm,
+                snap.client_message_id.as_deref(),
+                &snap.text,
+                &snap.attachment_names,
+                true,
+            )
+        }) {
+            pending_snapshots.remove(pos);
+        }
+    }
+    if queue_stop_pending {
+        return;
+    }
+    if let Some(seq) = loaded_seq {
+        pending_snapshots.retain(|snap| seq <= snap.accepted_at_queue_seq);
+    }
+    let stale_recovery_ids: Vec<(u64, String, bool)> = preserved_keys
+        .iter()
+        .filter_map(|(outbox_id, key)| {
+            let matched = msgs.iter().find(|qm| {
+                if key.server_id.as_deref() == Some(qm.id.as_str()) {
+                    return true;
+                }
+                queued_content_matches(
+                    qm,
+                    key.client_message_id.as_deref(),
+                    &key.text,
+                    &key.attachment_names,
+                    key.server_id.is_none(),
+                )
+            })?;
+            Some((*outbox_id, matched.id.clone(), matched.is_held()))
+        })
+        .collect();
+    for (outbox_id, server_id, is_held) in stale_recovery_ids {
+        preserved_keys.remove(&outbox_id);
+        outbox.entries.remove(&outbox_id);
+        if !is_held {
+            preserved_ids.remove(&server_id);
+        }
+    }
+}
+
+fn should_queue_send_during_active_turn(chat: &Chat, session_status: &str) -> bool {
+    matches!(chat, Chat::Existing(_)) && can_interrupt_session(session_status)
+}
+
+fn resolve_queue_blocked_reason(
+    archived: bool,
+    archive_notice: &'static str,
+    draft_scope_locked: bool,
+    connected: bool,
+    controls_ready: bool,
+    new_task_draft: bool,
+    model_available: bool,
+) -> Option<&'static str> {
+    if archived {
+        Some(archive_notice)
+    } else if draft_scope_locked {
+        Some(QUEUE_READ_ONLY_REASON_KO)
+    } else if !connected {
+        Some(QUEUE_OFFLINE_REASON_KO)
+    } else if !controls_ready && !new_task_draft {
+        Some(QUEUE_LOADING_REASON_KO)
+    } else if !model_available {
+        Some(crate::model_picker::RESELECT_MODEL_KO)
+    } else {
+        None
+    }
+}
+
+fn is_composer_send_enabled(
+    lookup: bool,
+    can_send: bool,
+    has_draft: bool,
+    turn_active: bool,
+    running: bool,
+    sending: bool,
+) -> bool {
+    lookup || (can_send && has_draft && !sending && (!turn_active || running))
+}
+
+fn composer_turn_hint(
+    has_draft: bool,
+    turn_active: bool,
+    lookup: bool,
+    running: bool,
+    sending: bool,
+    can_send: bool,
+    blocked_reason: Option<&str>,
+) -> Option<&str> {
+    if !has_draft || !turn_active || lookup {
+        None
+    } else if running && !sending {
+        if can_send {
+            Some(QUEUE_HINT_READY_KO)
+        } else {
+            blocked_reason
+        }
+    } else if sending {
+        Some(QUEUE_HINT_SENDING_KO)
+    } else {
+        Some(QUEUE_HINT_WAIT_KO)
+    }
+}
+
+fn sync_working_tracker_for_active_turn(
+    was_active: bool,
+    now: Instant,
+    working_started_at: &mut Option<Instant>,
+    working_last_activity_at: &mut Option<Instant>,
+    working_progress: &mut ThreadTurnProgressTracker,
+) {
+    if !was_active && !working_progress.has_active_progress() {
+        *working_started_at = Some(now);
+        *working_last_activity_at = Some(now);
+        working_progress.begin_turn();
+        return;
+    }
+    if working_started_at.is_none() {
+        *working_started_at = Some(now);
+    }
+    if working_last_activity_at.is_none() {
+        *working_last_activity_at = Some(now);
+    }
+}
+
+fn restore_failed_queued_draft(
+    draft_scope_locked: bool,
+    queue_editing: bool,
+    has_recall: bool,
+    composer: &mut ComposerBuffer,
+    pending_attachments: &mut Vec<ComposerAttachment>,
+    text: &str,
+    files: &[ComposerAttachment],
+) -> bool {
+    if draft_scope_locked
+        || queue_editing
+        || has_recall
+        || composer.is_composing()
+        || !composer.text().is_empty()
+        || !pending_attachments.is_empty()
+    {
+        return false;
+    }
+    crate::project_home_starters::set_composer_text_cursor_end(composer, text);
+    *pending_attachments = files.to_vec();
+    true
 }
 
 fn is_composer_turn_stoppable(controls_ready: bool, session_status: &str, sending: bool) -> bool {
@@ -14166,6 +14755,13 @@ fn apply_progress_to_working_card(
 }
 
 impl ThreadTurnProgressTracker {
+    pub(crate) fn has_active_progress(&self) -> bool {
+        self.active_turn_id.is_some()
+            || self.phase_label.is_some()
+            || self.progress_phase.is_some()
+            || !self.recent_steps.is_empty()
+    }
+
     pub(crate) fn begin_turn(&mut self) {
         self.active_turn_id = None;
         self.phase_label = None;
@@ -15419,6 +16015,621 @@ mod tests {
         assert!(!should_render_thread_composer_stop(false, true, "", true));
         assert!(!should_render_thread_composer_stop(true, true, "", false));
         assert!(!should_render_thread_composer_stop(false, false, "", false));
+    }
+
+    #[test]
+    fn running_turn_allows_queuing_existing_chat_without_blocking_active_state() {
+        let existing = Chat::Existing(Arc::from("sess-1"));
+        let new_chat = Chat::New(1);
+
+        for status in ["active", "working", "running", "busy", "starting", "queued"] {
+            assert!(should_queue_send_during_active_turn(&existing, status));
+            assert!(!should_queue_send_during_active_turn(&new_chat, status));
+        }
+        for status in ["idle", "waiting", "completed", "failed", "archived"] {
+            assert!(!should_queue_send_during_active_turn(&existing, status));
+        }
+
+        assert!(is_composer_send_enabled(
+            false, true, true, true, true, false
+        ));
+        assert!(!is_composer_send_enabled(
+            false, true, true, true, true, true
+        ));
+        assert!(!is_composer_send_enabled(
+            false, true, true, true, false, false
+        ));
+        assert!(!is_composer_send_enabled(
+            false, false, true, true, true, false
+        ));
+        assert!(!is_composer_send_enabled(
+            false, true, false, true, true, false
+        ));
+        assert!(is_composer_send_enabled(
+            true, false, false, true, true, true
+        ));
+        assert!(is_composer_send_enabled(
+            false, true, true, false, false, false
+        ));
+
+        assert_eq!(
+            composer_turn_hint(true, true, false, true, false, true, None),
+            Some(QUEUE_HINT_READY_KO)
+        );
+        assert_eq!(
+            composer_turn_hint(
+                true,
+                true,
+                false,
+                true,
+                false,
+                false,
+                Some(QUEUE_OFFLINE_REASON_KO)
+            ),
+            Some(QUEUE_OFFLINE_REASON_KO)
+        );
+        assert_eq!(
+            composer_turn_hint(true, true, false, true, true, true, None),
+            Some(QUEUE_HINT_SENDING_KO)
+        );
+        assert_eq!(
+            composer_turn_hint(true, true, false, false, false, true, None),
+            Some(QUEUE_HINT_WAIT_KO)
+        );
+        assert_eq!(
+            composer_turn_hint(false, true, false, true, false, true, None),
+            None
+        );
+        assert_eq!(
+            composer_turn_hint(true, true, true, true, false, true, None),
+            None
+        );
+    }
+
+    #[test]
+    fn running_turn_queue_refuses_offline_archived_and_read_only_with_clear_reason() {
+        let archive_notice = "보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요.";
+        assert_eq!(
+            resolve_queue_blocked_reason(true, archive_notice, false, true, false, false, true),
+            Some(archive_notice)
+        );
+        assert_eq!(
+            resolve_queue_blocked_reason(false, archive_notice, true, false, true, false, true),
+            Some(QUEUE_READ_ONLY_REASON_KO)
+        );
+        assert_eq!(
+            resolve_queue_blocked_reason(false, archive_notice, false, false, true, false, true),
+            Some(QUEUE_OFFLINE_REASON_KO)
+        );
+        assert_eq!(
+            resolve_queue_blocked_reason(false, archive_notice, false, true, false, false, true),
+            Some(QUEUE_LOADING_REASON_KO)
+        );
+        assert_eq!(
+            resolve_queue_blocked_reason(false, archive_notice, false, true, true, false, false),
+            Some(crate::model_picker::RESELECT_MODEL_KO)
+        );
+        assert_eq!(
+            resolve_queue_blocked_reason(false, archive_notice, false, true, true, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn queued_outbox_blocks_duplicate_inflight_submit_and_restores_draft_on_failure() {
+        let mut outbox = SendOutbox::default();
+        outbox.generation = 1;
+        outbox.active = Some(Origin {
+            server: Arc::from("local"),
+            chat: Chat::Existing(Arc::from("sess-1")),
+        });
+        let file = draft_file("followup.txt");
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "후속 메시지");
+        let mut files = vec![file.clone()];
+
+        let first = outbox
+            .capture_composer_with_model(
+                &mut composer,
+                &mut files,
+                StartSessionRequest::default,
+                None,
+            )
+            .expect("first queued send");
+        assert!(composer.text().is_empty());
+        assert!(files.is_empty());
+        assert!(outbox.sending());
+
+        composer.replace_text_in_range(None, "중복 클릭");
+        assert!(
+            outbox
+                .capture_composer_with_model(
+                    &mut composer,
+                    &mut files,
+                    StartSessionRequest::default,
+                    None,
+                )
+                .is_none()
+        );
+        assert_eq!(composer.text(), "중복 클릭");
+
+        outbox.finish(first.id, Some(SendFailure::Rejected("server_busy".into())));
+        assert!(!outbox.sending());
+        assert!(!restore_failed_queued_draft(
+            false,
+            false,
+            false,
+            &mut composer,
+            &mut files,
+            first.content.text.as_ref(),
+            &first.content.files,
+        ));
+        assert_eq!(composer.text(), "중복 클릭");
+
+        composer.clear();
+        assert!(!restore_failed_queued_draft(
+            true,
+            false,
+            false,
+            &mut composer,
+            &mut files,
+            first.content.text.as_ref(),
+            &first.content.files,
+        ));
+        assert!(composer.text().is_empty());
+        assert!(files.is_empty());
+
+        assert!(!restore_failed_queued_draft(
+            false,
+            true,
+            false,
+            &mut composer,
+            &mut files,
+            first.content.text.as_ref(),
+            &first.content.files,
+        ));
+        assert!(composer.text().is_empty());
+        assert!(files.is_empty());
+
+        assert!(!restore_failed_queued_draft(
+            false,
+            false,
+            true,
+            &mut composer,
+            &mut files,
+            first.content.text.as_ref(),
+            &first.content.files,
+        ));
+        assert!(composer.text().is_empty());
+        assert!(files.is_empty());
+
+        composer.replace_and_mark_text_in_range(None, "ㅈ", None);
+        assert!(!restore_failed_queued_draft(
+            false,
+            false,
+            false,
+            &mut composer,
+            &mut files,
+            first.content.text.as_ref(),
+            &first.content.files,
+        ));
+        composer.clear();
+
+        assert!(restore_failed_queued_draft(
+            false,
+            false,
+            false,
+            &mut composer,
+            &mut files,
+            first.content.text.as_ref(),
+            &first.content.files,
+        ));
+        assert_eq!(composer.text(), "후속 메시지");
+        assert_eq!(files, vec![file]);
+
+        let retried = outbox
+            .capture_composer_with_model(
+                &mut composer,
+                &mut files,
+                StartSessionRequest::default,
+                None,
+            )
+            .expect("retry after failure");
+        assert_eq!(retried.content.text.as_ref(), "후속 메시지");
+        outbox.finish(retried.id, None);
+        assert!(!outbox.sending());
+    }
+
+    #[test]
+    fn failed_queued_send_with_recall_keeps_exclusions_in_recovery_outbox() {
+        let mut outbox = SendOutbox::default();
+        outbox.generation = 7;
+        assert!(!outbox.sync_recall(Some(3), false, true));
+        outbox.active = Some(Origin {
+            server: Arc::from("local"),
+            chat: Chat::Existing(Arc::from("sess-recall")),
+        });
+        let recall = desk_protocol::recall::RecallSelection::new(
+            "msg-recall-1".to_string(),
+            Vec::new(),
+            vec!["mem_alpha".to_string()],
+        )
+        .expect("recall selection");
+        outbox.recall = Some(recall);
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "기억 제외 후속");
+        let mut files = Vec::new();
+        let intent = outbox
+            .capture_composer_with_model(
+                &mut composer,
+                &mut files,
+                StartSessionRequest::default,
+                None,
+            )
+            .expect("captured send with recall");
+        assert!(intent.recall.is_some());
+        outbox.finish(intent.id, Some(SendFailure::Rejected("busy".into())));
+        assert!(!restore_failed_queued_draft(
+            false,
+            false,
+            intent.recall.is_some(),
+            &mut composer,
+            &mut files,
+            intent.content.text.as_ref(),
+            &intent.content.files,
+        ));
+        assert!(composer.text().is_empty());
+        assert!(outbox.entries.contains_key(&intent.id));
+        let retried = outbox
+            .retry_with_model(intent.id, None, None)
+            .expect("retry preserves recall");
+        assert_eq!(
+            retried
+                .recall
+                .as_ref()
+                .map(|r| r.exclusions())
+                .unwrap_or_default(),
+            &["mem_alpha".to_string()]
+        );
+    }
+
+    #[test]
+    fn working_timer_sync_preserves_progress_when_was_active_false() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(5);
+        let mut tracker = ThreadTurnProgressTracker::default();
+        let mut started_at = Some(start);
+        let mut last_activity = Some(start);
+        assert!(tracker.apply_progress(
+            Some("sess-1"),
+            true,
+            "sess-1",
+            "turn-1",
+            "파일 읽는 중…",
+            Some("tool"),
+            false,
+            &mut last_activity,
+            start + Duration::from_secs(1),
+        ));
+        assert!(tracker.has_active_progress());
+        sync_working_tracker_for_active_turn(
+            false,
+            later,
+            &mut started_at,
+            &mut last_activity,
+            &mut tracker,
+        );
+        assert_eq!(started_at, Some(start));
+        assert_eq!(tracker.phase_label.as_deref(), Some("파일 읽는 중…"));
+        assert_eq!(tracker.active_turn_id.as_deref(), Some("turn-1"));
+
+        tracker.finish_turn();
+        assert!(!tracker.has_active_progress());
+        sync_working_tracker_for_active_turn(
+            false,
+            later,
+            &mut started_at,
+            &mut last_activity,
+            &mut tracker,
+        );
+        assert_eq!(started_at, Some(later));
+        assert_eq!(last_activity, Some(later));
+    }
+
+    #[test]
+    fn queued_failure_clears_pending_stop_only_for_active_origin() {
+        let mut pending_stop = true;
+        apply_queued_failure_stop_guard(false, true, true, &mut pending_stop);
+        assert!(pending_stop);
+
+        apply_queued_failure_stop_guard(true, true, true, &mut pending_stop);
+        assert!(!pending_stop);
+    }
+
+    #[test]
+    fn stop_preserves_queued_messages_as_recovery_cards_and_skips_held() {
+        let origin = Origin {
+            server: Arc::from("local"),
+            chat: Chat::Existing(Arc::from("sess-stop")),
+        };
+        let q1 = QueuedMessageRecord {
+            id: "q-1".to_string(),
+            session_id: "sess-stop".to_string(),
+            input: serde_json::json!({ "text": "첫 대기 메시지", "clientMessageId": "cid-1" }),
+            sender: Some("user".to_string()),
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            editable: Some(true),
+            state: None,
+        };
+        let q_held = QueuedMessageRecord {
+            id: "q-held".to_string(),
+            session_id: "sess-stop".to_string(),
+            input: serde_json::json!({ "text": "보류 메시지" }),
+            sender: Some("user".to_string()),
+            created_at: "2026-12-27T00:00:01Z".to_string(),
+            editable: Some(true),
+            state: Some("held".to_string()),
+        };
+        let q_file_only = QueuedMessageRecord {
+            id: "q-file".to_string(),
+            session_id: "sess-stop".to_string(),
+            input: serde_json::json!({
+                "text": "",
+                "attachments": [{ "name": "spec.pdf" }]
+            }),
+            sender: Some("user".to_string()),
+            created_at: "2026-12-27T00:00:02Z".to_string(),
+            editable: Some(true),
+            state: None,
+        };
+
+        let mut outbox = SendOutbox::default();
+        outbox.active = Some(origin.clone());
+        let mut preserved_ids = HashSet::new();
+        let mut preserved_keys = std::collections::BTreeMap::new();
+        let mut pending = vec![PendingQueuedSnapshot {
+            send_id: 42,
+            client_message_id: Some("cid-fast".to_string()),
+            text: "빠른 대기 메시지".to_string(),
+            attachment_names: vec!["shot.png".to_string()],
+            accepted_at_queue_seq: 1,
+        }];
+
+        let count = preserve_queued_messages(
+            &[q1.clone(), q_held.clone(), q_file_only.clone()],
+            &mut pending,
+            &mut preserved_ids,
+            &mut preserved_keys,
+            &origin,
+            &mut outbox,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        );
+        assert_eq!(count, 3);
+        assert!(pending.is_empty());
+        assert!(!outbox.sending());
+        let recovered: Vec<(String, bool, String)> = outbox
+            .visible()
+            .filter_map(|entry| {
+                let failure = entry.failure.as_ref()?;
+                Some((
+                    entry.intent.content.text.to_string(),
+                    matches!(failure, SendFailure::Files(_)),
+                    failure.reason().to_string(),
+                ))
+            })
+            .collect();
+        assert_eq!(recovered.len(), 3);
+        assert_eq!(recovered[0].0, "첫 대기 메시지");
+        assert!(!recovered[0].1);
+        assert_eq!(recovered[1].0, "");
+        assert!(recovered[1].1);
+        assert!(recovered[1].2.contains("spec.pdf"));
+        assert!(recovered[1].2.contains("첨부 파일은 다시 첨부해 주세요"));
+        assert_eq!(recovered[2].0, "빠른 대기 메시지");
+        assert!(recovered[2].1);
+        assert!(recovered[2].2.contains("shot.png"));
+
+        assert_eq!(
+            preserve_queued_messages(
+                &[q1.clone(), q_held, q_file_only],
+                &mut pending,
+                &mut preserved_ids,
+                &mut preserved_keys,
+                &origin,
+                &mut outbox,
+                crate::ui_components::nara::NaraDisplayLang::En,
+            ),
+            0
+        );
+
+        let en_reason = format_preserved_queue_reason(
+            crate::ui_components::nara::NaraDisplayLang::En,
+            &["design.png".to_string()],
+            true,
+        );
+        assert!(en_reason.contains("Please re-attach files: design.png"));
+
+        let alive_on_server = vec![q1.clone()];
+        reconcile_queue_snapshot_and_recovery(
+            &alive_on_server,
+            &mut pending,
+            &mut preserved_keys,
+            &mut preserved_ids,
+            &mut outbox,
+            Some(2),
+            true,
+        );
+        assert_eq!(outbox.visible().count(), 3);
+
+        reconcile_queue_snapshot_and_recovery(
+            &[],
+            &mut pending,
+            &mut preserved_keys,
+            &mut preserved_ids,
+            &mut outbox,
+            Some(3),
+            true,
+        );
+        assert_eq!(outbox.visible().count(), 3);
+
+        reconcile_queue_snapshot_and_recovery(
+            &alive_on_server,
+            &mut pending,
+            &mut preserved_keys,
+            &mut preserved_ids,
+            &mut outbox,
+            Some(4),
+            false,
+        );
+        let remaining: Vec<String> = outbox
+            .visible()
+            .map(|e| e.intent.content.text.to_string())
+            .collect();
+        assert_eq!(
+            remaining,
+            vec!["".to_string(), "빠른 대기 메시지".to_string()]
+        );
+        assert!(!preserved_ids.contains("q-1"));
+
+        let mut pending_reflected = vec![PendingQueuedSnapshot {
+            send_id: 99,
+            client_message_id: Some("cid-1".to_string()),
+            text: "첫 대기 메시지".to_string(),
+            attachment_names: Vec::new(),
+            accepted_at_queue_seq: 4,
+        }];
+        reconcile_queue_snapshot_and_recovery(
+            &[q1.clone()],
+            &mut pending_reflected,
+            &mut preserved_keys,
+            &mut preserved_ids,
+            &mut outbox,
+            Some(4),
+            false,
+        );
+        assert!(pending_reflected.is_empty());
+
+        let mut pending_consumed = vec![PendingQueuedSnapshot {
+            send_id: 100,
+            client_message_id: Some("cid-done".to_string()),
+            text: "이미 실행된 메시지".to_string(),
+            attachment_names: Vec::new(),
+            accepted_at_queue_seq: 4,
+        }];
+        reconcile_queue_snapshot_and_recovery(
+            &[],
+            &mut pending_consumed,
+            &mut preserved_keys,
+            &mut preserved_ids,
+            &mut outbox,
+            Some(4),
+            false,
+        );
+        assert_eq!(pending_consumed.len(), 1);
+        reconcile_queue_snapshot_and_recovery(
+            &[],
+            &mut pending_consumed,
+            &mut preserved_keys,
+            &mut preserved_ids,
+            &mut outbox,
+            Some(5),
+            false,
+        );
+        assert!(pending_consumed.is_empty());
+        assert_eq!(
+            preserve_queued_messages(
+                &[],
+                &mut pending_consumed,
+                &mut preserved_ids,
+                &mut preserved_keys,
+                &origin,
+                &mut outbox,
+                crate::ui_components::nara::NaraDisplayLang::Ko,
+            ),
+            0
+        );
+
+        assert!(!queued_content_matches(
+            &q1,
+            Some("cid-other"),
+            "첫 대기 메시지",
+            &[],
+            true,
+        ));
+        assert!(queued_content_matches(
+            &q1,
+            Some("cid-1"),
+            "다른 본문",
+            &[],
+            false,
+        ));
+        assert!(queued_content_matches(
+            &q1,
+            None,
+            "첫 대기 메시지",
+            &[],
+            true,
+        ));
+        assert!(!queued_content_matches(
+            &q1,
+            None,
+            "첫 대기 메시지",
+            &[],
+            false,
+        ));
+
+        let mut seq_outbox = SendOutbox::default();
+        seq_outbox.active = Some(origin.clone());
+        let mut seq_preserved_ids = HashSet::new();
+        let mut seq_preserved_keys = std::collections::BTreeMap::new();
+        let mut seq_pending = Vec::new();
+        let issued_seq = 4u64.max(5);
+        let mut stop_pending = true;
+        let stop_seq = issued_seq;
+        assert_eq!(
+            preserve_queued_messages(
+                std::slice::from_ref(&q1),
+                &mut seq_pending,
+                &mut seq_preserved_ids,
+                &mut seq_preserved_keys,
+                &origin,
+                &mut seq_outbox,
+                crate::ui_components::nara::NaraDisplayLang::Ko,
+            ),
+            1
+        );
+
+        let stale_seq = 5u64;
+        if stop_pending && stale_seq > stop_seq {
+            stop_pending = false;
+        }
+        assert!(stop_pending);
+        reconcile_queue_snapshot_and_recovery(
+            std::slice::from_ref(&q1),
+            &mut seq_pending,
+            &mut seq_preserved_keys,
+            &mut seq_preserved_ids,
+            &mut seq_outbox,
+            Some(stale_seq),
+            stop_pending,
+        );
+        assert_eq!(seq_outbox.visible().count(), 1);
+
+        let post_stop_seq = 6u64;
+        if stop_pending && post_stop_seq > stop_seq {
+            stop_pending = false;
+        }
+        assert!(!stop_pending);
+        reconcile_queue_snapshot_and_recovery(
+            std::slice::from_ref(&q1),
+            &mut seq_pending,
+            &mut seq_preserved_keys,
+            &mut seq_preserved_ids,
+            &mut seq_outbox,
+            Some(post_stop_seq),
+            stop_pending,
+        );
+        assert_eq!(seq_outbox.visible().count(), 0);
     }
 
     #[test]
@@ -19454,6 +20665,7 @@ mod tests {
             sender: None,
             created_at: "2026-12-27T00:00:00Z".to_string(),
             editable: Some(true),
+            state: None,
         };
         assert!(!should_cancel_queue_edit_after_action(
             Some("q-a"),
@@ -19700,6 +20912,28 @@ mod tests {
                 false
             ),
             Some(("s-1".to_string(), "m-1".to_string()))
+        );
+    }
+
+    #[test]
+    fn live_stream_unsupported_label_tracks_server_flags_without_provider_names() {
+        use desk_protocol::LiveStreamSupport::{Supported, Unknown, Unsupported};
+
+        assert_eq!(live_stream_unsupported_label_ko(Supported, Supported), None);
+        assert_eq!(live_stream_unsupported_label_ko(Unknown, Unknown), None);
+        assert_eq!(live_stream_unsupported_label_ko(Supported, Unknown), None);
+        assert_eq!(live_stream_unsupported_label_ko(Unknown, Supported), None);
+        assert_eq!(
+            live_stream_unsupported_label_ko(Supported, Unsupported),
+            Some("하위 작업 실시간 미지원")
+        );
+        assert_eq!(
+            live_stream_unsupported_label_ko(Unsupported, Supported),
+            Some("할 일 실시간 미지원")
+        );
+        assert_eq!(
+            live_stream_unsupported_label_ko(Unsupported, Unsupported),
+            Some("실시간 할 일·하위 작업 미지원")
         );
     }
 }
