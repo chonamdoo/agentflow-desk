@@ -210,10 +210,11 @@ async fn refuse_foreign_write(
     };
     let starts_held = req.starts_held;
     let quote_scope = scope.clone();
+    let method = req.parts.method.clone();
     let (scope, path, body) = (scope.clone(), req.path.to_string(), req.body.clone());
     let query = query_values_json(req.parts.uri.query());
     let check = run_db(db, move |db| {
-        foreign_write_refusal(db, &scope, &path, query, &body, starts_held)
+        foreign_write_refusal(db, &scope, &method, &path, query, &body, starts_held)
     })
     .await;
     match check {
@@ -223,14 +224,9 @@ async fn refuse_foreign_write(
         Ok(WriteCheck::QuotedCreate {
             project_id,
             refusal,
-        }) => {
-            if let Some(missing) = path_missing {
-                return Err(req.deny(missing));
-            }
-            Err(quote_gate_answer(req, db, quote_scope, project_id)
-                .await
-                .unwrap_or_else(|| req.deny(&refusal)))
-        }
+        }) => Err(quote_gate_answer(req, db, quote_scope, project_id)
+            .await
+            .unwrap_or_else(|| req.deny(&refusal))),
         Err(_) => Err(req.deny(&scope_unknown())),
     }
 }
@@ -309,17 +305,38 @@ async fn authorize_resource(
     match binding {
         Ok(Binding::Visible) => pass(scope, is_shared).map(|auth| (auth, None)),
         Ok(Binding::Projectless) => pass(scope, true).map(|auth| (auth, None)),
-        Ok(Binding::Missing) if !is_read && !quote_gated => Ok((
-            Authorized {
-                scope,
-                strip_foreign_items: false,
-                missing: answers_missing.then(|| refusal.clone()),
-            },
-            Some(refusal),
-        )),
+        Ok(Binding::Missing) if !is_read && !quote_gated => {
+            let override_refusal = (!is_static_bot_write_route(&req.parts.method, req.path))
+                .then_some(refusal.clone());
+            Ok((
+                Authorized {
+                    scope,
+                    strip_foreign_items: false,
+                    missing: answers_missing.then_some(refusal),
+                },
+                override_refusal,
+            ))
+        }
         Ok(_) => Err(req.deny(&refusal)),
         Err(_) => Err(req.deny(&scope_unknown())),
     }
+}
+
+fn is_static_bot_write_route(method: &Method, path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    matches!(
+        (method, parts.as_slice()),
+        (&Method::POST, ["", "api", "bots", "watches"])
+            | (
+                &Method::POST,
+                ["", "api", "bots", "tickets", "issue" | "dispatch"]
+            )
+            | (&Method::PUT, ["", "api", "bots", "provider-bindings", _])
+            | (
+                &Method::POST,
+                ["", "api", "bots", "provider-bindings", _, "preview"]
+            )
+    )
 }
 
 fn is_session_git_path(path: &str) -> bool {
@@ -418,8 +435,7 @@ impl BoundResource {
                 "",
                 "api",
                 "bots",
-                "rooms" | "workflows" | "tool-output" | "approvals" | "provider-bindings"
-                | "watches",
+                "rooms" | "workflows" | "tool-output" | "approvals",
                 ..,
             ] => None,
             ["", "api", "bots", id, ..] | ["", "api", "ag-ui" | "connectors", "bots", id, ..] => {
@@ -953,6 +969,170 @@ mod tests {
             assert!(!text.contains("zzz"), "{label}: {text}");
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn foreign_resources_named_like_static_words_stay_blocked() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("in-memory db"),
+        );
+        let root = std::env::temp_dir().join(format!("af-static-word-{}", uuid::Uuid::new_v4()));
+        let dir_a = root.join("alpha");
+        let dir_b = root.join("bravo");
+        std::fs::create_dir_all(&dir_a).expect("mkdir alpha");
+        std::fs::create_dir_all(&dir_b).expect("mkdir bravo");
+        db.create_project(&json!({"id": "proj-alpha", "name": "Alpha", "path": dir_a}))
+            .expect("create alpha");
+        db.create_project(&json!({"id": "proj-bravo", "name": "Bravo", "path": dir_b}))
+            .expect("create bravo");
+        db.create_automation(&json!({
+            "id": "events",
+            "name": "events",
+            "target": { "type": "project", "projectId": "proj-bravo" }
+        }))
+        .expect("create events automation");
+        for bot_id in ["watches", "provider-bindings"] {
+            db.create_bot_with_actor(
+                &json!({
+                    "botId": bot_id,
+                    "slug": bot_id,
+                    "displayName": bot_id,
+                    "projectId": "proj-bravo"
+                }),
+                "desktop_owner:local-human",
+            )
+            .expect("create foreign bot");
+        }
+        let tokens = StubDeviceTokens {
+            allowed: vec!["proj-alpha".to_string()],
+        };
+        let empty = Bytes::new();
+        for (method, path, expected_code) in [
+            (
+                Method::DELETE,
+                "/api/automations/events",
+                "automation_not_found",
+            ),
+            (Method::GET, "/api/bots/watches/memory", "bot_not_found"),
+            (
+                Method::GET,
+                "/api/bots/provider-bindings/memory",
+                "bot_not_found",
+            ),
+        ] {
+            let (parts, ()) = http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(http::header::AUTHORIZATION, "Bearer cds_scoped")
+                .body(())
+                .expect("request")
+                .into_parts();
+            let resp = authorize(GuardedRequest {
+                parts: &parts,
+                path,
+                body: &empty,
+                actor: "mobile:standard",
+                handler_bearer: Some("cds_scoped"),
+                db: Some(&db),
+                b2: &tokens,
+                data_dir: None,
+                starts_held: false,
+                csp_host: None,
+                skip_csp: true,
+            })
+            .await
+            .expect_err("foreign resource named like static word must be denied");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+            let raw = resp.into_body().collect().await.expect("body").to_bytes();
+            let parsed: Value = serde_json::from_slice(&raw).expect("json");
+            assert_eq!(parsed["error"]["code"], expected_code, "{path}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn tickets_issue_returns_byte_identical_approval_not_found_for_foreign_and_missing() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("in-memory db"),
+        );
+        let root = std::env::temp_dir().join(format!("af-ticket-oracle-{}", uuid::Uuid::new_v4()));
+        let dir_a = root.join("alpha");
+        let dir_b = root.join("bravo");
+        std::fs::create_dir_all(&dir_a).expect("mkdir alpha");
+        std::fs::create_dir_all(&dir_b).expect("mkdir bravo");
+        db.create_project(&json!({"id": "proj-alpha", "name": "Alpha", "path": dir_a}))
+            .expect("create alpha");
+        db.create_project(&json!({"id": "proj-bravo", "name": "Bravo", "path": dir_b}))
+            .expect("create bravo");
+        db.create_bot_with_actor(
+            &json!({
+                "botId": "bot-bravo",
+                "slug": "bot-bravo",
+                "displayName": "bot-bravo",
+                "projectId": "proj-bravo"
+            }),
+            "desktop_owner:local-human",
+        )
+        .expect("create bravo bot");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO bot_approvals (approval_id, bot_id, run_id, action_id, action_class, \
+                 reversible, tainted, payload_sha256, policy_epoch, status, created_at, expires_at) \
+                 VALUES ('approval-bravo', 'bot-bravo', 'run-1', 'act-1', 'write_external', 0, 1, \
+                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'pending', 1, 9999999999999)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed foreign approval");
+        let tokens = StubDeviceTokens {
+            allowed: vec!["proj-alpha".to_string()],
+        };
+        let call = |approval_id: &str, starts_held: bool| {
+            let db = Arc::clone(&db);
+            let tokens = &tokens;
+            let body = Bytes::from(json!({ "approvalId": approval_id }).to_string());
+            async move {
+                let (parts, ()) = http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/bots/tickets/issue")
+                    .header(http::header::AUTHORIZATION, "Bearer cds_scoped")
+                    .body(())
+                    .expect("request")
+                    .into_parts();
+                let resp = authorize(GuardedRequest {
+                    parts: &parts,
+                    path: "/api/bots/tickets/issue",
+                    body: &body,
+                    actor: "mobile:standard",
+                    handler_bearer: Some("cds_scoped"),
+                    db: Some(&db),
+                    b2: tokens,
+                    data_dir: None,
+                    starts_held,
+                    csp_host: None,
+                    skip_csp: true,
+                })
+                .await
+                .expect_err("expected refusal");
+                let status = resp.status();
+                let raw = resp.into_body().collect().await.expect("body").to_bytes();
+                (status, raw)
+            }
+        };
+        let (foreign_st, foreign_raw) = call("approval-bravo", true).await;
+        let (missing_st, missing_raw) = call("approval-missing", true).await;
+        let (unheld_st, unheld_raw) = call("approval-bravo", false).await;
+        assert_eq!(foreign_st, StatusCode::NOT_FOUND);
+        assert_eq!(foreign_st, missing_st);
+        assert_eq!(foreign_raw, missing_raw);
+        assert_eq!(unheld_st, StatusCode::NOT_FOUND);
+        assert_eq!(unheld_raw, foreign_raw);
+        let parsed: Value = serde_json::from_slice(&foreign_raw).expect("json");
+        assert_eq!(parsed["error"]["code"], "approval_not_found");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

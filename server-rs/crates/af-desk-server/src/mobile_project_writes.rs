@@ -137,7 +137,6 @@ impl NamedItem {
                 "inbox_not_found",
                 format!("No inbox item {id}"),
             ),
-            ["automations", "import" | "events", ..] => return None,
             ["automations", id, ..] => Self::new(
                 Item::Automation,
                 id,
@@ -441,9 +440,20 @@ fn handler_checks_named_owners(path: &str) -> bool {
             .any(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+fn is_static_automation_write_route(method: &Method, path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').skip(2).collect();
+    matches!(
+        (method, parts.as_slice()),
+        (&Method::POST, ["automations", "events" | "import"])
+            | (&Method::POST, ["automations", "import", "preview" | "link"])
+            | (&Method::POST, ["automations", "triage", "report"])
+    )
+}
+
 pub(crate) fn foreign_write_refusal(
     db: &DeskDb,
     scope: &RecallProjectScope,
+    method: &Method,
     path: &str,
     query: Value,
     body: &[u8],
@@ -472,7 +482,9 @@ pub(crate) fn foreign_write_refusal(
             Binding::Foreign => return Ok(WriteCheck::Refused(named.refusal)),
             Binding::Missing => {
                 let refusal = named.refusal;
-                missing_path_refusal = Some(refusal.clone());
+                if !is_static_automation_write_route(method, path) {
+                    missing_path_refusal = Some(refusal.clone());
+                }
                 if !is_fixed_path_word(&named.id) {
                     WriteCheck::Missing(refusal)
                 } else {
