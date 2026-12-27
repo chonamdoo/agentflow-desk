@@ -1057,6 +1057,9 @@ pub async fn try_handle_batch3_with_headers(
     if *method == Method::POST && decoded_path == crate::personal_connections::slack::LINK {
         return Some(crate::personal_connections::slack::link_connector(ctx).await);
     }
+    if *method == Method::POST && decoded_path == crate::personal_connections::imap::LINK {
+        return Some(crate::personal_connections::imap::link_connector(ctx).await);
+    }
     if *method == Method::PUT
         && decoded_path == crate::personal_connections::actions::ACTION_PERMISSION
     {

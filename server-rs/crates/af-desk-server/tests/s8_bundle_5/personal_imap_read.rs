@@ -1474,3 +1474,172 @@ async fn chat_route_and_connector_sync_imap_end_to_end() {
     assert!(logs.iter().all(|l| l["cmd"] != "SEEN_MUTATION"));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn imap_link_verifies_credentials_enforces_gates_and_reports_management_status() {
+    let root = temp_root("imap-link-flow");
+    let (s, _, dir) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+
+    let imap_state = json!({
+        "user": TEST_USER,
+        "password": TEST_APP_PASSWORD,
+        "reject_auth": false,
+        "reject_select": false,
+        "mailboxes": {
+            "INBOX": { "uid_validity": 2002, "messages": [] }
+        }
+    });
+    let srv = spawn_synthetic_imap(&dir, TEST_HOST, false, imap_state);
+    s.set_connector_egress_override(format!("{TEST_HOST}:993"), srv.addr);
+    s.set_imap_test_ca_file(format!("{TEST_HOST}:993"), srv.ca_cert.clone());
+
+    assert!(!af_desk_server::personal_connections::reject_path(
+        &Method::POST,
+        "/api/personal-connections/imap-link",
+        "/api/personal-connections/imap-link",
+    ));
+
+    let (st, bad_body) = request(
+        s.port(),
+        Method::POST,
+        "/api/personal-connections/imap-link",
+        Some(json!({ "connectorId": "bad/id" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad_body}");
+
+    let (st, bad_query) = request(
+        s.port(),
+        Method::POST,
+        "/api/personal-connections/imap-link?x=1",
+        Some(json!({ "connectorId": "imap-link-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad_query}");
+
+    let (st, missing) = request(
+        s.port(),
+        Method::POST,
+        "/api/personal-connections/imap-link",
+        Some(json!({ "connectorId": "imap-missing" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{missing}");
+
+    let (st, _) = request(
+        s.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "imap-link-1",
+            "kind": "imap_smtp",
+            "label": "IMAP Link Test",
+            "configNonsecret": { "imapHost": TEST_HOST, "imapPort": 993, "username": TEST_USER, "mailbox": "INBOX" },
+            "secrets": { "imapHost": TEST_HOST, "imapPort": 993, "username": TEST_USER, "password": TEST_APP_PASSWORD, "mailbox": "INBOX" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, unconnected) = request(
+        s.port(),
+        Method::POST,
+        "/api/personal-connections/imap-link",
+        Some(json!({ "connectorId": "imap-link-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{unconnected}");
+
+    let (st, tested) = request(
+        s.port(),
+        Method::POST,
+        "/api/connectors/imap-link-1/test",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tested}");
+    assert_eq!(tested["ok"], true, "{tested}");
+
+    let (st, bad_pass_create) = request(
+        s.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "imap-link-bad",
+            "kind": "imap_smtp",
+            "label": "IMAP Bad Pass",
+            "configNonsecret": { "imapHost": TEST_HOST, "imapPort": 993, "username": TEST_USER, "mailbox": "INBOX" },
+            "secrets": { "imapHost": TEST_HOST, "imapPort": 993, "username": TEST_USER, "password": "wrong-app-password", "mailbox": "INBOX" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{bad_pass_create}");
+
+    let db = DeskDb::open(&dir.join("agentflow.db"), None).unwrap();
+    db.update_connector_runtime(
+        "imap-link-bad",
+        &af_desk_db::ConnectorRuntimePatch {
+            state: Some("connected".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (st, rejected) = request(
+        s.port(),
+        Method::POST,
+        "/api/personal-connections/imap-link",
+        Some(json!({ "connectorId": "imap-link-bad" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{rejected}");
+    assert_eq!(rejected["error"]["code"], "reauth_required");
+    assert_no_password_leak(&rejected.to_string());
+
+    let (st, linked) = request(
+        s.port(),
+        Method::POST,
+        "/api/personal-connections/imap-link",
+        Some(json!({ "connectorId": "imap-link-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{linked}");
+    assert_eq!(linked["authMode"], "app_password");
+    assert!(
+        linked["connectionId"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty()),
+        "{linked}"
+    );
+    assert_no_password_leak(&linked.to_string());
+
+    let (st, mgmt) = request(
+        s.port(),
+        Method::GET,
+        "/api/personal-connections/management",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mgmt}");
+    assert_no_password_leak(&mgmt.to_string());
+    let conn_id = linked["connectionId"].as_str().unwrap();
+    let found = mgmt["connections"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["connectionId"] == conn_id))
+        .expect("linked imap connection in management");
+    assert_eq!(found["kind"], "imap_smtp");
+    assert_eq!(found["authMode"], "app_password");
+    assert_eq!(found["status"], "connected");
+
+    db.set_estop(true).unwrap();
+    let (st, estop_blocked) = request(
+        s.port(),
+        Method::POST,
+        "/api/personal-connections/imap-link",
+        Some(json!({ "connectorId": "imap-link-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{estop_blocked}");
+    assert_eq!(estop_blocked["error"]["code"], "estop_active");
+
+    let _ = fs::remove_dir_all(&root);
+}

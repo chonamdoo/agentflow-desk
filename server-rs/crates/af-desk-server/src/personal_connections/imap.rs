@@ -1,11 +1,22 @@
 use super::{ReadError, identifier};
-use crate::routes_batch3::{Batch3Context, connectors_runtime as rt};
+use crate::{
+    auth::IngressMode,
+    batch1_context::db_error_response,
+    http_primitives::run_db,
+    routes_batch3::{Batch3Context, connectors_runtime as rt},
+    routes_wave0::json_response_opts,
+    vault::ServerVault,
+};
 use af_desk_db::{
     DbError,
     personal_connections::{ReadContext, ReadPermit, ReadPrincipal},
+    personal_oauth::Link,
 };
 use af_vault::{Zeroize, Zeroizing};
+use bytes::Bytes;
 use chrono::{DateTime, FixedOffset, Utc};
+use http::{Response, StatusCode};
+use http_body_util::Full;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -1414,6 +1425,204 @@ fn extract_boundary(content_type: &str) -> Option<String> {
     None
 }
 
+pub(crate) const LINK: &str = "/api/personal-connections/imap-link";
+const REMEDIATION_REAUTH: &str =
+    "Check the IMAP host, username, and app password, then test the connection again.";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LinkRequest {
+    connector_id: String,
+}
+
+fn creds_from_connector(
+    rec: &af_desk_db::ConnectorRuntimeRecord,
+    secrets: &serde_json::Map<String, Value>,
+    mailbox: &str,
+) -> Option<ImapCredentials> {
+    let host = secrets
+        .get("imapHost")
+        .and_then(Value::as_str)
+        .or_else(|| rec.config_nonsecret.get("imapHost").and_then(Value::as_str))
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let port = secrets
+        .get("imapPort")
+        .or_else(|| rec.config_nonsecret.get("imapPort"))
+        .and_then(Value::as_u64)
+        .and_then(|p| u16::try_from(p).ok())
+        .unwrap_or(993);
+    let username = secrets
+        .get("username")
+        .and_then(Value::as_str)
+        .or_else(|| rec.config_nonsecret.get("username").and_then(Value::as_str))
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let password = Zeroizing::new(
+        secrets
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+    );
+    if host.is_empty() || username.is_empty() || password.is_empty() {
+        return None;
+    }
+    Some(ImapCredentials {
+        host,
+        port,
+        username,
+        password,
+        mailbox: mailbox.to_owned(),
+    })
+}
+
+pub(crate) async fn link_connector(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    if let Err(response) = rt::require_connector_gate_open(ctx).await {
+        return rt::with_no_store(*response);
+    }
+    if !matches!(ctx.ingress_mode, IngressMode::Local)
+        || !crate::personal_access::is_install_owner(&ctx.as_batch2())
+    {
+        return rt::with_no_store(ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Local owner required",
+        ));
+    }
+    if ctx.raw_query.is_some() || ctx.body.len() > 4096 {
+        return rt::with_no_store(ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Check IMAP link request",
+        ));
+    }
+    let Ok(req) = serde_json::from_slice::<LinkRequest>(ctx.body) else {
+        return rt::with_no_store(ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Check IMAP link request",
+        ));
+    };
+    if !identifier(&req.connector_id) {
+        return rt::with_no_store(ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Check IMAP link request",
+        ));
+    }
+    let cid = req.connector_id.clone();
+    let rec = match run_db(ctx.db, move |db| db.get_connector_runtime_record(&cid)).await {
+        Ok(Some(r)) if r.kind == "imap_smtp" && r.state == "connected" => r,
+        Ok(_) => {
+            return rt::with_no_store(ctx.err(
+                StatusCode::NOT_FOUND,
+                "personal_connection_not_found",
+                "Connected IMAP connector not found",
+            ));
+        }
+        Err(e) => return rt::with_no_store(db_error_response(e, &ctx.as_batch1())),
+    };
+    let vault = rt::resolve_vault(ctx);
+    let Some(secrets) = rt::load_connector_secrets(&vault, &rec.id) else {
+        return rt::with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "reauth_required",
+            REMEDIATION_REAUTH,
+        ));
+    };
+    let mailbox = secrets
+        .get("mailbox")
+        .and_then(Value::as_str)
+        .or_else(|| rec.config_nonsecret.get("mailbox").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("INBOX");
+    let Some(creds) = creds_from_connector(&rec, &secrets, mailbox) else {
+        return rt::with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "reauth_required",
+            REMEDIATION_REAUTH,
+        ));
+    };
+    if let Err(fail) = probe_connection(&creds, ctx).await {
+        return rt::with_no_store(match fail.stage {
+            ImapStage::Authentication => {
+                ctx.err(StatusCode::CONFLICT, "reauth_required", REMEDIATION_REAUTH)
+            }
+            _ if fail.status == StatusCode::FORBIDDEN => {
+                ctx.err(fail.status, fail.code, &fail.message)
+            }
+            _ => ctx.err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "source_unavailable",
+                "Could not verify IMAP credentials",
+            ),
+        });
+    }
+    let account = creds.username.clone();
+    let connector_id = rec.id.clone();
+    let linked = run_db(ctx.db, move |db| {
+        let (owner, _) = db.personal_install_owner(true)?.ok_or(DbError::Forbidden {
+            code: "owner_required",
+            message: "Local owner required".into(),
+        })?;
+        db.link_verified_personal_account(&owner, &connector_id, &account)
+    })
+    .await;
+    rt::with_no_store(match linked {
+        Ok(connection_id) => json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "connectionId": connection_id,
+                "authMode": "app_password",
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(e) => db_error_response(e, &ctx.as_batch1()),
+    })
+}
+
+pub(crate) fn management_status(
+    vault: Option<&ServerVault>,
+    link: &Link,
+    ext_meta: Option<(Value, Value)>,
+) -> Value {
+    let secrets = vault.and_then(|v| rt::load_connector_secrets(v, &link.connector));
+    let (cfg, _) = ext_meta.unwrap_or((Value::Null, Value::Null));
+    let has_host = secrets
+        .as_ref()
+        .and_then(|s| s.get("imapHost").and_then(Value::as_str))
+        .or_else(|| cfg.get("imapHost").and_then(Value::as_str))
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_user = secrets
+        .as_ref()
+        .and_then(|s| s.get("username").and_then(Value::as_str))
+        .or_else(|| cfg.get("username").and_then(Value::as_str))
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_password = secrets
+        .as_ref()
+        .and_then(|s| s.get("password").and_then(Value::as_str))
+        .is_some_and(|s| !s.is_empty());
+    if !(has_host && has_user && has_password) {
+        return json!({
+            "authMode": "app_password",
+            "status": "reauth_required",
+            "providerStatus": "reauth_required",
+            "remediation": REMEDIATION_REAUTH,
+        });
+    }
+    json!({
+        "authMode": "app_password",
+        "status": "connected",
+        "providerStatus": "unknown",
+        "remediation": REMEDIATION_REAUTH,
+    })
+}
+
 pub(crate) async fn probe_connection(
     creds: &ImapCredentials,
     ctx: &Batch3Context<'_>,
@@ -1553,41 +1762,7 @@ impl Access<'_> {
         let vault = self.ctx.state.vault().ok_or(ReadError::Reauthenticate)?;
         let secrets =
             rt::load_connector_secrets(&vault, &rec.id).ok_or(ReadError::Reauthenticate)?;
-        let host = secrets
-            .get("imapHost")
-            .and_then(Value::as_str)
-            .or_else(|| rec.config_nonsecret.get("imapHost").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_owned();
-        let port = secrets
-            .get("imapPort")
-            .or_else(|| rec.config_nonsecret.get("imapPort"))
-            .and_then(Value::as_u64)
-            .and_then(|p| u16::try_from(p).ok())
-            .unwrap_or(993);
-        let username = secrets
-            .get("username")
-            .and_then(Value::as_str)
-            .or_else(|| rec.config_nonsecret.get("username").and_then(Value::as_str))
-            .unwrap_or("")
-            .to_owned();
-        let password = Zeroizing::new(
-            secrets
-                .get("password")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-        );
-        if host.is_empty() || username.is_empty() || password.is_empty() {
-            return Err(ReadError::Reauthenticate);
-        }
-        Ok(ImapCredentials {
-            host,
-            port,
-            username,
-            password,
-            mailbox: mailbox.to_owned(),
-        })
+        creds_from_connector(&rec, &secrets, mailbox).ok_or(ReadError::Reauthenticate)
     }
 
     async fn list(&self, mut search: Search) -> Outcome<Output> {
