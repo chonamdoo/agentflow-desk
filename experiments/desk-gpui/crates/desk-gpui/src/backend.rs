@@ -12503,10 +12503,10 @@ pub(crate) fn format_refusal_or_fallback(err: &DeskError, action: &str) -> Strin
             if err.is_host_boot_hold() {
                 return "호스트 재개 대기 중에는 이 작업을 실행할 수 없습니다.".to_string();
             }
-            if let Some(code) = err.api_error_code() {
-                if let Some(label) = vault_storage_error_ko(&code) {
-                    return label.to_string();
-                }
+            if let Some(code) = err.api_error_code()
+                && let Some(label) = vault_storage_error_ko(&code)
+            {
+                return label.to_string();
             }
             if let Some(reason) = err.refusal_message() {
                 return reason;
@@ -12551,10 +12551,10 @@ pub(crate) fn format_bot_channel_binding_error_ko(err: &DeskError) -> String {
             if lower.contains("host_boot_hold") {
                 return "호스트 재개 대기 중에는 채널 연결을 변경할 수 없습니다.".to_string();
             }
-            if let Some(code) = err.api_error_code() {
-                if let Some(label) = vault_storage_error_ko(&code) {
-                    return label.to_string();
-                }
+            if let Some(code) = err.api_error_code()
+                && let Some(label) = vault_storage_error_ko(&code)
+            {
+                return label.to_string();
             }
             if let Some(reason) = err.refusal_message() {
                 return reason;
