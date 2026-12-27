@@ -15,7 +15,6 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use super::Batch3Context;
-use super::sessions_inbox_orch::{agy_ro_conflict_err, session_violates_agy_read_only};
 use crate::batch1_context::db_error_response;
 use crate::chat_attachments::rehydrate_saved_attachments;
 use crate::config::HostMode;
@@ -54,46 +53,20 @@ pub(super) fn check_send_now(
             current_account,
         ),
     };
-    let settings = af_desk_db::read_settings_json(data_dir);
-    let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(db, &settings, session);
-    let autonomy = crate::policy_shadow::build_session_autonomy_input(
+    crate::session_runner::check_queued_turn_policy(crate::session_runner::QueuedTurnPolicyCheck {
         db,
-        &settings,
+        data_dir,
+        host_mode,
+        provider_update,
         session,
-        &raw,
+        provider,
         model,
-        Some(send.provenance),
-    );
-    let write_targets =
-        crate::policy_shadow::resolve_session_write_targets_on_db(db, session, &autonomy);
-    crate::policy_shadow::enforce_provider_policy_for_parent(
-        crate::policy_shadow::ProviderPolicyParams {
-            db,
-            data_dir,
-            host_mode,
-            scope_paused: false,
-            project_paused: false,
-            requested_provider: provider,
-            requested_model: model,
-            requested_account: crate::policy_shadow::precheck_account(db, provider, account),
-            account_ready: true,
-            backup_accounts: Vec::new(),
-            write_targets,
-            autonomy,
-        },
-        crate::policy_shadow::claimed_parent_differs(
-            input.get("parentSessionId").and_then(Value::as_str),
-            session.parent_session_id.as_deref(),
-        ),
-    )
-    .map_err(crate::policy_shadow::stop_deny_db_error)?;
-    if !session.is_af_bound() && provider_update.is_provider_id_updating(provider) {
-        return Err(crate::provider_update::provider_update_in_progress_db_error());
-    }
-    if session_violates_agy_read_only(db, data_dir, session, Some(provider)) {
-        return Err(agy_ro_conflict_err());
-    }
-    Ok(())
+        account_id: account,
+        input,
+        provenance: send.provenance,
+        scope_paused: false,
+        project_paused: false,
+    })
 }
 
 pub(super) fn send_now_rights(

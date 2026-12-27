@@ -557,10 +557,7 @@ pub(crate) fn session_turn_error_response(
 }
 
 pub(super) fn agy_ro_conflict_err() -> DbError {
-    DbError::Conflict {
-        code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-        message: crate::providers::agy_read_only_unavailable_message(),
-    }
+    crate::session_runner::agy_ro_conflict_db_error()
 }
 
 pub(crate) fn session_violates_agy_read_only(
@@ -569,31 +566,11 @@ pub(crate) fn session_violates_agy_read_only(
     session: &SessionRecord,
     provider_override: Option<&str>,
 ) -> bool {
-    let effective_provider = provider_override.unwrap_or(&session.provider);
-    let Ok(resolved_provider) = crate::providers::SupportedProvider::from_id(effective_provider)
-    else {
-        return false;
-    };
-    if crate::providers::read_only_supported(Some(data_dir), resolved_provider) {
-        return false;
-    }
-    let settings = af_desk_db::read_settings_json(data_dir);
-    let (enforced_autonomy, enforced_ask) =
-        crate::policy_shadow::evaluate_session_autonomy_on_db(db, &settings, session, None, None);
-    let permission = crate::providers::ResolvedPermission::from_session_policy(
-        session,
-        enforced_autonomy,
-        enforced_ask,
-    );
-    crate::providers::is_read_only_or_unattended_permission(
-        permission.profile(),
-        permission.policy(),
-    ) || crate::providers::is_agy_read_only_session_input(
+    crate::session_runner::session_violates_agy_read_only_for_provider(
+        db,
         data_dir,
-        effective_provider,
-        &session.role,
-        Some(enforced_autonomy.as_str()),
-        session.plan_mode,
+        session,
+        provider_override,
     )
 }
 

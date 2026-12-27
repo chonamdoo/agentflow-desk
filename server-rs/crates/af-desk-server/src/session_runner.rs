@@ -2181,6 +2181,173 @@ fn has_active_turn(state: &SessionRuntimeState, session_id: &str) -> bool {
         .contains_key(session_id)
 }
 
+pub fn agy_ro_conflict_db_error() -> DbError {
+    DbError::Conflict {
+        code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+        message: crate::providers::agy_read_only_unavailable_message(),
+    }
+}
+
+pub fn session_violates_agy_read_only_for_provider(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+    provider_override: Option<&str>,
+) -> bool {
+    let effective_provider = provider_override.unwrap_or(&session.provider);
+    let Ok(resolved_provider) = crate::providers::SupportedProvider::from_id(effective_provider)
+    else {
+        return false;
+    };
+    if crate::providers::read_only_supported(Some(data_dir), resolved_provider) {
+        return false;
+    }
+    let settings = read_settings_json(data_dir);
+    let (enforced_autonomy, enforced_ask) =
+        crate::policy_shadow::evaluate_session_autonomy_on_db(db, &settings, session, None, None);
+    let permission = crate::providers::ResolvedPermission::from_session_policy(
+        session,
+        enforced_autonomy,
+        enforced_ask,
+    );
+    crate::providers::is_read_only_or_unattended_permission(
+        permission.profile(),
+        permission.policy(),
+    ) || crate::providers::is_agy_read_only_session_input(
+        data_dir,
+        effective_provider,
+        &session.role,
+        Some(enforced_autonomy.as_str()),
+        session.plan_mode,
+    )
+}
+
+pub struct QueuedTurnPolicyCheck<'a> {
+    pub db: &'a DeskDb,
+    pub data_dir: &'a Path,
+    pub host_mode: crate::config::HostMode,
+    pub provider_update: &'a crate::provider_update::ProviderUpdateManager,
+    pub session: &'a SessionRecord,
+    pub provider: &'a str,
+    pub model: Option<&'a str>,
+    pub account_id: Option<&'a str>,
+    pub input: &'a Value,
+    pub provenance: crate::policy_shadow::TurnProvenance,
+    pub scope_paused: bool,
+    pub project_paused: bool,
+}
+
+pub fn check_queued_turn_policy(check: QueuedTurnPolicyCheck<'_>) -> Result<(), DbError> {
+    let settings = read_settings_json(check.data_dir);
+    let raw = resolve_raw_session_autonomy_on_db(check.db, &settings, check.session);
+    let autonomy = crate::policy_shadow::build_session_autonomy_input(
+        check.db,
+        &settings,
+        check.session,
+        &raw,
+        check.model,
+        Some(check.provenance),
+    );
+    let write_targets = crate::policy_shadow::resolve_session_write_targets_on_db(
+        check.db,
+        check.session,
+        &autonomy,
+    );
+    crate::policy_shadow::enforce_provider_policy_for_parent(
+        crate::policy_shadow::ProviderPolicyParams {
+            db: check.db,
+            data_dir: check.data_dir,
+            host_mode: check.host_mode,
+            scope_paused: check.scope_paused,
+            project_paused: check.project_paused,
+            requested_provider: check.provider,
+            requested_model: check.model,
+            requested_account: crate::policy_shadow::precheck_account(
+                check.db,
+                check.provider,
+                check.account_id,
+            ),
+            account_ready: true,
+            backup_accounts: Vec::new(),
+            write_targets,
+            autonomy,
+        },
+        crate::policy_shadow::claimed_parent_differs(
+            check.input.get("parentSessionId").and_then(Value::as_str),
+            check.session.parent_session_id.as_deref(),
+        ),
+    )
+    .map_err(crate::policy_shadow::stop_deny_db_error)?;
+    if !check.session.is_af_bound()
+        && check
+            .provider_update
+            .is_provider_id_updating(check.provider)
+    {
+        return Err(crate::provider_update::provider_update_in_progress_db_error());
+    }
+    if session_violates_agy_read_only_for_provider(
+        check.db,
+        check.data_dir,
+        check.session,
+        Some(check.provider),
+    ) {
+        return Err(agy_ro_conflict_db_error());
+    }
+    Ok(())
+}
+
+fn resolve_queued_effort_patch(
+    session: &SessionRecord,
+    input: &Value,
+) -> Result<af_desk_db::write_sessions::TurnEffortPatch, DbError> {
+    let raw = input
+        .get("effort")
+        .or_else(|| input.get("input").and_then(|v| v.get("effort")));
+    let Some(value) = raw else {
+        return Ok(af_desk_db::write_sessions::TurnEffortPatch::Unchanged);
+    };
+    if value.is_null() {
+        return Ok(af_desk_db::write_sessions::TurnEffortPatch::Clear);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_effort",
+            message: "effort must be a string or null".into(),
+        });
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(af_desk_db::write_sessions::TurnEffortPatch::Clear);
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if !crate::providers::drivers::is_safe_effort_token(&normalized) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_effort",
+            message: "effort contains unsupported characters".into(),
+        });
+    }
+    let Ok(provider) = crate::providers::SupportedProvider::from_id(&session.provider) else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_effort",
+            message: "This model does not support reasoning effort selection".into(),
+        });
+    };
+    if !provider.descriptor().models.reasoning_effort {
+        return Err(DbError::InvalidInput {
+            code: "invalid_effort",
+            message: "This model does not support reasoning effort selection".into(),
+        });
+    }
+    const CANONICAL_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+    if !CANONICAL_EFFORTS.contains(&normalized.as_str()) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_effort",
+            message: format!("Effort '{normalized}' is not supported by this model"),
+        });
+    }
+    Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(normalized))
+}
+
 fn queued_message_drain_allowed(
     db: &DeskDb,
     data_dir: &Path,
@@ -2190,77 +2357,47 @@ fn queued_message_drain_allowed(
     input: &Value,
     provenance: crate::policy_shadow::TurnProvenance,
 ) -> bool {
-    if session.archived_at.is_some()
-        || session.status.eq_ignore_ascii_case("archived")
-        || session.status == "stopped"
+    if session.status == "stopped"
+        || db
+            .is_session_or_project_archived(&session.id)
+            .unwrap_or(true)
     {
         return false;
     }
-    if !session.is_af_bound() && provider_update.is_provider_id_updating(&session.provider) {
-        return false;
-    }
-    let settings = read_settings_json(data_dir);
-    if let Ok(resolved_provider) = crate::providers::SupportedProvider::from_id(&session.provider)
-        && !crate::providers::read_only_supported(Some(data_dir), resolved_provider)
-    {
-        let (enforced_autonomy, enforced_ask) =
-            crate::policy_shadow::evaluate_session_autonomy_on_db(
-                db, &settings, session, None, None,
-            );
-        let permission = crate::providers::ResolvedPermission::from_session_policy(
-            session,
-            enforced_autonomy,
-            enforced_ask,
+    let (scope_paused, project_paused) =
+        crate::policy_shadow::resolve_unattended_automation_stop_flags(
+            db, data_dir, session, provenance,
         );
-        if crate::providers::is_read_only_or_unattended_permission(
-            permission.profile(),
-            permission.policy(),
-        ) || crate::providers::is_agy_read_only_session_input(
-            data_dir,
-            &session.provider,
-            &session.role,
-            Some(enforced_autonomy.as_str()),
-            session.plan_mode,
-        ) {
-            return false;
-        }
-    }
-    let raw = resolve_raw_session_autonomy_on_db(db, &settings, session);
-    let autonomy = crate::policy_shadow::build_session_autonomy_input(
+    check_queued_turn_policy(QueuedTurnPolicyCheck {
         db,
-        &settings,
+        data_dir,
+        host_mode,
+        provider_update,
         session,
-        &raw,
-        session.model.as_deref(),
-        Some(provenance),
-    );
-    let write_targets =
-        crate::policy_shadow::resolve_session_write_targets_on_db(db, session, &autonomy);
-    crate::policy_shadow::enforce_provider_policy_for_parent(
-        crate::policy_shadow::ProviderPolicyParams {
-            db,
-            data_dir,
-            host_mode,
-            scope_paused: false,
-            project_paused: false,
-            requested_provider: &session.provider,
-            requested_model: session.model.as_deref(),
-            requested_account: crate::policy_shadow::precheck_account(
-                db,
-                &session.provider,
-                session.account_id.as_deref(),
-            ),
-            account_ready: true,
-            backup_accounts: Vec::new(),
-            write_targets,
-            autonomy,
-        },
-        crate::policy_shadow::claimed_parent_differs(
-            input.get("parentSessionId").and_then(Value::as_str),
-            session.parent_session_id.as_deref(),
-        ),
-    )
+        provider: &session.provider,
+        model: session.model.as_deref(),
+        account_id: session.account_id.as_deref(),
+        input,
+        provenance,
+        scope_paused,
+        project_paused,
+    })
     .is_ok()
+}
+
+enum DrainLegacyQueueStep {
+    Empty,
+    Blocked,
+    Held,
+    SkippedAdvance,
+    Stale,
+    Promoted {
+        thread_id: String,
+        turn_id: String,
+        prompt: String,
+        attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
+        provenance: crate::policy_shadow::TurnProvenance,
+    },
 }
 
 pub async fn drain_next_queued_turn(
@@ -2292,6 +2429,19 @@ pub async fn drain_next_queued_turn(
         return;
     }
     let drain_host_mode = state.current_host_mode();
+    let sid_arch = session_id.to_string();
+    let archived_or_stopped = run_db(db, move |d| {
+        if d.is_session_or_project_archived(&sid_arch)? {
+            return Ok(true);
+        }
+        let session = d.get_session(&sid_arch)?;
+        Ok(session.status == "stopped")
+    })
+    .await
+    .unwrap_or(true);
+    if archived_or_stopped {
+        return;
+    }
     let stop_blocked = run_db(db, move |d| {
         Ok(crate::policy_shadow::enforce_stop_policy(d, drain_host_mode, false, false).is_err())
     })
@@ -2324,105 +2474,179 @@ pub async fn drain_next_queued_turn(
     if has_active_turn(state, session_id) {
         return;
     }
-    let drain_from_legacy_queue = match retry_queue_drain_db(
-        session_id,
-        "peek_next_queued_message_for_drain",
-        QUEUE_DRAIN_RETRY_BACKOFFS,
-        || {
-            let db_c = Arc::clone(db);
-            let state_c = Arc::clone(state);
-            let sid_q = session_id.to_string();
-            let data_dir_q = data_dir.to_path_buf();
-            async move {
-                let connected = crate::held_queue::connected_standard_mobile_device_ids(&state_c);
-                let provider_update = Arc::clone(&state_c.env.provider_update);
-                run_db(&db_c, move |d| {
-                    let Some(qm) = d.peek_next_queued_message_for_drain(&sid_q)? else {
-                        return Ok(None);
-                    };
-                    let session = d.get_session(&sid_q)?;
-                    if d.reject_if_prior_pm_work_attempt_session(&sid_q).is_err() {
-                        return Ok(None);
-                    }
-                    let provenance =
-                        crate::policy_shadow::waiting_message_sender_db(d, &sid_q, &qm.id)
-                            .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
-                    if !queued_message_drain_allowed(
-                        d,
-                        &data_dir_q,
-                        drain_host_mode,
-                        &provider_update,
-                        &session,
-                        &qm.input,
-                        provenance,
-                    ) {
-                        return Ok(None);
-                    }
-                    let prov_key = format!("queued_turn_prov:{sid_q}:");
-                    let prov_val = provenance.encode();
-                    let Some((thread_id, turn_id, prompt, raw_attachments)) = d
-                        .promote_queued_message_to_turn_for_drain(
-                            &sid_q,
-                            &qm.id,
-                            &qm.created_at,
-                            &connected,
-                            &prov_key,
-                            &prov_val,
-                        )?
-                    else {
-                        return Ok(None);
-                    };
-                    let attachments = crate::chat_attachments::rehydrate_saved_attachments(
-                        &raw_attachments,
-                        &data_dir_q,
-                        Some(d),
-                    );
-                    Ok(Some((thread_id, turn_id, prompt, attachments, provenance)))
-                })
-                .await
-            }
-        },
-    )
-    .await
-    {
-        Ok(item) => item,
-        Err(_) => return,
-    };
-    if let Some((thread_id, turn_id, prompt, attachments, provenance)) = drain_from_legacy_queue {
-        sync_db_events_and_notify(db, realtime).await;
-        let Ok(session) = retry_queue_drain_db(
-            session_id,
-            "get_session",
-            QUEUE_DRAIN_RETRY_BACKOFFS,
-            || {
-                let db_c = Arc::clone(db);
-                let sid_s = session_id.to_string();
-                async move { run_db(&db_c, move |d| d.get_session(&sid_s)).await }
-            },
-        )
-        .await
-        else {
-            return;
-        };
+    const MAX_LEGACY_QUEUE_DRAIN_STEPS: usize = 8;
+    for _ in 0..MAX_LEGACY_QUEUE_DRAIN_STEPS {
         if has_active_turn(state, session_id) {
             return;
         }
-        spawn_session_turn_with_provenance(
-            SpawnTurnParams {
-                db: Arc::clone(db),
-                state: Arc::clone(state),
-                realtime: Arc::clone(realtime),
-                data_dir: data_dir.to_path_buf(),
-                session,
+        let step = match retry_queue_drain_db(
+            session_id,
+            "promote_next_queued_message_for_drain",
+            QUEUE_DRAIN_RETRY_BACKOFFS,
+            || {
+                let db_c = Arc::clone(db);
+                let state_c = Arc::clone(state);
+                let sid_q = session_id.to_string();
+                let data_dir_q = data_dir.to_path_buf();
+                async move {
+                    let connected =
+                        crate::held_queue::connected_standard_mobile_device_ids(&state_c);
+                    let provider_update = Arc::clone(&state_c.env.provider_update);
+                    run_db(&db_c, move |d| {
+                        let snapshot = match d.peek_next_queued_message_for_drain(&sid_q)? {
+                            af_desk_db::write_sessions::PeekQueuedMessageOutcome::Empty => {
+                                return Ok(DrainLegacyQueueStep::Empty);
+                            }
+                            af_desk_db::write_sessions::PeekQueuedMessageOutcome::Blocked => {
+                                return Ok(DrainLegacyQueueStep::Blocked);
+                            }
+                            af_desk_db::write_sessions::PeekQueuedMessageOutcome::Ready(snap) => {
+                                snap
+                            }
+                        };
+                        let session = d.get_session(&sid_q)?;
+                        if d.reject_if_prior_pm_work_attempt_session(&sid_q).is_err() {
+                            return Ok(DrainLegacyQueueStep::Blocked);
+                        }
+                        let provenance = crate::policy_shadow::waiting_message_sender_db(
+                            d,
+                            &sid_q,
+                            &snapshot.record.id,
+                        )
+                        .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest);
+                        if !queued_message_drain_allowed(
+                            d,
+                            &data_dir_q,
+                            drain_host_mode,
+                            &provider_update,
+                            &session,
+                            &snapshot.record.input,
+                            provenance,
+                        ) {
+                            return Ok(DrainLegacyQueueStep::Blocked);
+                        }
+                        let Ok(effort_patch) =
+                            resolve_queued_effort_patch(&session, &snapshot.record.input)
+                        else {
+                            return Ok(DrainLegacyQueueStep::Blocked);
+                        };
+                        let prov_key = format!("queued_turn_prov:{sid_q}:");
+                        let prov_val = provenance.encode();
+                        let outcome = d.promote_queued_message_to_turn_for_drain(
+                            af_desk_db::write_sessions::PromoteQueuedMessageParams {
+                                session_id: &sid_q,
+                                snapshot: &snapshot,
+                                connected_standard_device_ids: &connected,
+                                queued_prov_key_prefix: &prov_key,
+                                queued_prov_value: &prov_val,
+                                mark_owner_origin: provenance.attended,
+                                effort_patch: &effort_patch,
+                            },
+                        )?;
+                        match outcome {
+                            af_desk_db::write_sessions::PromoteQueuedOutcome::Empty => {
+                                Ok(DrainLegacyQueueStep::Empty)
+                            }
+                            af_desk_db::write_sessions::PromoteQueuedOutcome::Stale => {
+                                Ok(DrainLegacyQueueStep::Stale)
+                            }
+                            af_desk_db::write_sessions::PromoteQueuedOutcome::Blocked => {
+                                Ok(DrainLegacyQueueStep::Blocked)
+                            }
+                            af_desk_db::write_sessions::PromoteQueuedOutcome::Held => {
+                                Ok(DrainLegacyQueueStep::Held)
+                            }
+                            af_desk_db::write_sessions::PromoteQueuedOutcome::SkippedAdvance => {
+                                Ok(DrainLegacyQueueStep::SkippedAdvance)
+                            }
+                            af_desk_db::write_sessions::PromoteQueuedOutcome::Promoted((
+                                thread_id,
+                                turn_id,
+                                prompt,
+                                raw_attachments,
+                            )) => {
+                                let attachments =
+                                    crate::chat_attachments::rehydrate_saved_attachments(
+                                        &raw_attachments,
+                                        &data_dir_q,
+                                        Some(d),
+                                    );
+                                Ok(DrainLegacyQueueStep::Promoted {
+                                    thread_id,
+                                    turn_id,
+                                    prompt,
+                                    attachments,
+                                    provenance,
+                                })
+                            }
+                        }
+                    })
+                    .await
+                }
+            },
+        )
+        .await
+        {
+            Ok(step) => step,
+            Err(_) => return,
+        };
+        match step {
+            DrainLegacyQueueStep::Empty => break,
+            DrainLegacyQueueStep::Blocked => return,
+            DrainLegacyQueueStep::Held => {
+                sync_db_events_and_notify(db, realtime).await;
+                return;
+            }
+            DrainLegacyQueueStep::SkippedAdvance => {
+                sync_db_events_and_notify(db, realtime).await;
+            }
+            DrainLegacyQueueStep::Stale => continue,
+            DrainLegacyQueueStep::Promoted {
                 thread_id,
                 turn_id,
                 prompt,
                 attachments,
-                is_queued_recovery: true,
-                turn_wake: None,
-            },
-            provenance,
-        );
+                provenance,
+            } => {
+                sync_db_events_and_notify(db, realtime).await;
+                let Ok(session) = retry_queue_drain_db(
+                    session_id,
+                    "get_session",
+                    QUEUE_DRAIN_RETRY_BACKOFFS,
+                    || {
+                        let db_c = Arc::clone(db);
+                        let sid_s = session_id.to_string();
+                        async move { run_db(&db_c, move |d| d.get_session(&sid_s)).await }
+                    },
+                )
+                .await
+                else {
+                    return;
+                };
+                if has_active_turn(state, session_id) {
+                    return;
+                }
+                spawn_session_turn_with_provenance(
+                    SpawnTurnParams {
+                        db: Arc::clone(db),
+                        state: Arc::clone(state),
+                        realtime: Arc::clone(realtime),
+                        data_dir: data_dir.to_path_buf(),
+                        session,
+                        thread_id,
+                        turn_id,
+                        prompt,
+                        attachments,
+                        is_queued_recovery: true,
+                        turn_wake: None,
+                    },
+                    provenance,
+                );
+                return;
+            }
+        }
+    }
+    if has_active_turn(state, session_id) {
         return;
     }
     let next_queued = match retry_queue_drain_db(
@@ -9060,6 +9284,27 @@ pub fn spawn_session_turn_with_provenance(
             project_paused: initial_project_paused,
         })
     {
+        if params.is_queued_recovery
+            && params
+                .db
+                .is_session_turn_queued(&params.session.id, &params.turn_id)
+                .unwrap_or(false)
+        {
+            crate::held_queue::park_queued_turn(
+                &params.db,
+                &params.state,
+                &params.session.id,
+                &params.turn_id,
+                provenance,
+                params.turn_wake.take(),
+            );
+            params
+                .state
+                .unregister_active_account_turn_if_idle(&params.session.id);
+            let (db, realtime) = (params.db, params.realtime);
+            tokio::spawn(async move { sync_db_events_and_notify(&db, &realtime).await });
+            return;
+        }
         if let Err(err) = params.db.append_session_turn_message(
             &params.session.id,
             "interrupt",
