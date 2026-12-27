@@ -7665,9 +7665,11 @@ impl DeskApp {
         self.backend.load_pending_tool_approvals(req);
     }
 
-    fn reload_session_queue(&mut self, sid: String) {
+    fn reload_session_queue(&mut self, sid: String, cx: &mut Context<Self>) {
         self.queue_load_seq = self.queue_load_seq.wrapping_add(1);
         let req = self.queue_load_seq;
+        self.thread_pane
+            .update(cx, |pane, _| pane.sync_queue_issued_seq(req));
         self.backend.load_session_queue(sid, req);
     }
 
@@ -9055,7 +9057,7 @@ impl DeskApp {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
         }
         self.backend.request_thread(sid.to_string(), t_gen);
-        self.reload_session_queue(sid.to_string());
+        self.reload_session_queue(sid.to_string(), cx);
         self.sync_diff_pane_guard_context(cx);
         self.sync_tool_approvals(cx);
         let pid = resolve_thread_new_task_project_id(
@@ -10312,7 +10314,7 @@ impl DeskApp {
                 self.clear_approvals_and_queue_on_disconnect(cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
-                    self.reload_session_queue(sid);
+                    self.reload_session_queue(sid, cx);
                 }
                 self.sync_inbox_connection(cx);
                 self.sync_tool_approvals(cx);
@@ -10452,7 +10454,7 @@ impl DeskApp {
                         .update(cx, |control, cx| control.refresh(cx));
                     self.reload_pending_tool_approvals();
                     if let Some(sid) = self.active_session_id.clone() {
-                        self.reload_session_queue(sid);
+                        self.reload_session_queue(sid, cx);
                     }
                     self.settings_pane
                         .update(cx, |pane, cx| pane.personal_capability_changed(cx));
@@ -10874,6 +10876,12 @@ impl DeskApp {
                 }
             }
             BackendMsg::StateError(err) => {
+                let cleared_stop_guard = self
+                    .thread_pane
+                    .update(cx, |pane, _| pane.clear_queue_stop_pending_on_error());
+                if cleared_stop_guard && let Some(sid) = self.active_session_id.clone() {
+                    self.reload_session_queue(sid, cx);
+                }
                 self.task_pane.update(cx, |pane, cx| {
                     pane.error_message = Some(crate::banners::format_connection_error_ko(&err));
                     cx.notify();
@@ -10889,7 +10897,7 @@ impl DeskApp {
                         .thread_pane
                         .update(cx, |pane, _| pane.reload_tool_approvals(&sid));
                     self.load_tool_approvals(load);
-                    self.reload_session_queue(sid);
+                    self.reload_session_queue(sid, cx);
                 }
                 self.bots_pane
                     .update(cx, |pane, cx| pane.reload_open_page(cx));
@@ -12202,7 +12210,7 @@ impl DeskApp {
                 self.clear_approvals_and_queue_on_disconnect(cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
-                    self.reload_session_queue(sid);
+                    self.reload_session_queue(sid, cx);
                 }
                 self.sync_inbox_connection(cx);
                 self.sync_tool_approvals(cx);
@@ -12481,7 +12489,7 @@ impl DeskApp {
             }
             BackendMsg::SessionQueueChanged { session_id, reason } => {
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.reload_session_queue(session_id.clone());
+                    self.reload_session_queue(session_id.clone(), cx);
                     if reason.is_some() {
                         let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                         self.backend.request_thread(session_id, t_gen);
@@ -12865,7 +12873,7 @@ impl DeskApp {
                     self.active_session_usage_sync.clear();
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     self.backend.request_thread(sid.to_string(), t_gen);
-                    self.reload_session_queue(sid.to_string());
+                    self.reload_session_queue(sid.to_string(), cx);
                     let load = self
                         .thread_pane
                         .update(cx, |pane, _| pane.reload_tool_approvals(sid));

@@ -4904,6 +4904,16 @@ impl ThreadPane {
         cx.notify();
     }
 
+    pub fn sync_queue_issued_seq(&mut self, seq: u64) {
+        self.queue_load_seq = self.queue_load_seq.max(seq);
+    }
+
+    pub fn clear_queue_stop_pending_on_error(&mut self) -> bool {
+        let was_pending = self.queue_stop_pending;
+        self.queue_stop_pending = false;
+        was_pending
+    }
+
     pub fn apply_queue_loaded_with_seq(
         &mut self,
         sid: &str,
@@ -6511,7 +6521,7 @@ impl ThreadPane {
         self.working_progress.finish_turn();
         self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
         self.working_tick_task = None;
-        if was_sending && !can_interrupt_session(&self.session_status) {
+        if was_sending {
             self.pending_stop_after_send = true;
         }
         self.trigger_stop_or_interrupt(was_active);
@@ -16346,6 +16356,59 @@ mod tests {
             &[],
             false,
         ));
+
+        let mut seq_outbox = SendOutbox::default();
+        seq_outbox.active = Some(origin.clone());
+        let mut seq_preserved_ids = HashSet::new();
+        let mut seq_preserved_keys = std::collections::BTreeMap::new();
+        let mut seq_pending = Vec::new();
+        let issued_seq = 4u64.max(5);
+        let mut stop_pending = true;
+        let stop_seq = issued_seq;
+        assert_eq!(
+            preserve_queued_messages(
+                std::slice::from_ref(&q1),
+                &mut seq_pending,
+                &mut seq_preserved_ids,
+                &mut seq_preserved_keys,
+                &origin,
+                &mut seq_outbox,
+                crate::ui_components::nara::NaraDisplayLang::Ko,
+            ),
+            1
+        );
+
+        let stale_seq = 5u64;
+        if stop_pending && stale_seq > stop_seq {
+            stop_pending = false;
+        }
+        assert!(stop_pending);
+        reconcile_queue_snapshot_and_recovery(
+            std::slice::from_ref(&q1),
+            &mut seq_pending,
+            &mut seq_preserved_keys,
+            &mut seq_preserved_ids,
+            &mut seq_outbox,
+            Some(stale_seq),
+            stop_pending,
+        );
+        assert_eq!(seq_outbox.visible().count(), 1);
+
+        let post_stop_seq = 6u64;
+        if stop_pending && post_stop_seq > stop_seq {
+            stop_pending = false;
+        }
+        assert!(!stop_pending);
+        reconcile_queue_snapshot_and_recovery(
+            std::slice::from_ref(&q1),
+            &mut seq_pending,
+            &mut seq_preserved_keys,
+            &mut seq_preserved_ids,
+            &mut seq_outbox,
+            Some(post_stop_seq),
+            stop_pending,
+        );
+        assert_eq!(seq_outbox.visible().count(), 0);
     }
 
     #[test]

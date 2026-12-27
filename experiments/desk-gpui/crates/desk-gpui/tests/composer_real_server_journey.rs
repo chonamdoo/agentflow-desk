@@ -1658,9 +1658,16 @@ fn verify_pending_stop_finish_send_guard(cx: &mut App, failures: &mut Vec<String
         p.composer.replace_text_in_range(None, "즉시 중단 대기");
         p.trigger_send(cx);
         let id_immediate = sent.lock().expect("sent")[4].id;
-        p.set_pending_stop_after_send_for_test(true);
+        p.stop_active_working_turn(cx);
+        if !p.pending_stop_after_send() {
+            failures.push(
+                "pending_stop_guard: stop while running queued send did not set pending flag"
+                    .to_string(),
+            );
+        }
         p.finish_send(id_immediate, Ok(()), cx);
-        if interrupts.load(Ordering::Relaxed) != 2
+        if interrupts.load(Ordering::Relaxed) != 3
+            || p.pending_stop_after_send()
             || !p
                 .preserved_recovery_texts()
                 .iter()
@@ -1668,6 +1675,48 @@ fn verify_pending_stop_finish_send_guard(cx: &mut App, failures: &mut Vec<String
         {
             failures.push(
                 "pending_stop_guard: immediate stop after queued accept lost recovery card"
+                    .to_string(),
+            );
+        }
+
+        let q_stale = desk_protocol::QueuedMessageRecord {
+            id: "q-stale-5".to_string(),
+            session_id: "sess-b".to_string(),
+            input: serde_json::json!({ "text": "즉시 중단 대기" }),
+            sender: Some("user".to_string()),
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            editable: Some(true),
+            state: None,
+        };
+        p.apply_queue_loaded_with_seq("sess-b", Vec::new(), 4);
+        p.sync_queue_issued_seq(5);
+        p.stop_active_working_turn(cx);
+        p.session_status = "idle".to_string();
+        p.apply_queue_loaded_with_seq("sess-b", vec![q_stale.clone()], 5);
+        if !p
+            .preserved_recovery_texts()
+            .iter()
+            .any(|t| t == "즉시 중단 대기")
+        {
+            failures.push(
+                "pending_stop_guard: stale seq 5 response wiped recovery card after issued seq 5"
+                    .to_string(),
+            );
+        }
+        p.apply_queue_loaded_with_seq("sess-b", vec![q_stale], 6);
+        if p.preserved_recovery_texts()
+            .iter()
+            .any(|t| t == "즉시 중단 대기")
+        {
+            failures.push(
+                "pending_stop_guard: post-stop seq 6 response did not reconcile live server item"
+                    .to_string(),
+            );
+        }
+        p.stop_active_working_turn(cx);
+        if !p.clear_queue_stop_pending_on_error() || p.clear_queue_stop_pending_on_error() {
+            failures.push(
+                "pending_stop_guard: clear_queue_stop_pending_on_error returned unexpected state"
                     .to_string(),
             );
         }
