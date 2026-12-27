@@ -23,7 +23,7 @@ import {
   Terminal,
   Unlink,
 } from "lucide-react";
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ProviderMark } from "@/components/common/bits";
 import { SubscriptionStrip } from "@/components/shell/sidebar/subscription-strip";
@@ -426,6 +426,8 @@ function ImpactPreviewList({
   );
 }
 
+const EMPTY_RUNNER_PROVIDERS: ProviderInfo[] = [];
+
 export function ProviderAccountsSettings({
   children,
   disabledProviders,
@@ -479,10 +481,42 @@ export function ProviderAccountsSettings({
   const { data, isLoading, isError } = useProviderAccountsList({ enabled: accountsTabActive });
   const { data: usageLimits } = useProviderUsageLimits({ enabled: accountsTabActive });
   const snapshotProjects = useOptionalSnapshotData((s) => s.projects, [] as Project[]);
-  const snapshotProviders = useOptionalSnapshotData(
+  const runnerProviders = useOptionalSnapshotData(
     (s) => s.runner.providers,
-    [] as ProviderInfo[],
+    EMPTY_RUNNER_PROVIDERS,
   );
+  const registeredDescriptors = useOptionalSnapshotData((s) => s.providers, undefined);
+  const snapshotProviders = useMemo<ProviderInfo[]>(() => {
+    if (registeredDescriptors === undefined) return runnerProviders;
+    const runnerById = new Map(
+      runnerProviders.map((provider) => [normalizeAccountFailoverProvider(provider.id), provider]),
+    );
+    return registeredDescriptors.map((descriptor) => {
+      const runnerEntry = runnerById.get(normalizeAccountFailoverProvider(descriptor.id));
+      return {
+        id: descriptor.id,
+        displayName: descriptor.displayName || runnerEntry?.displayName || descriptor.id,
+        capabilities: {
+          resume: false,
+          steer: false,
+          interrupt: false,
+          approvals: false,
+          userQuestions: false,
+          subagents: false,
+          rollback: false,
+          fork: false,
+          images: false,
+          planMode: false,
+          reasoningEffort: false,
+          mcp: false,
+          skills: false,
+          ...runnerEntry?.capabilities,
+          ...descriptor.capabilities,
+        },
+        models: runnerEntry?.models ?? [],
+      };
+    });
+  }, [registeredDescriptors, runnerProviders]);
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const multiAccountLoginAvailable = isCapabilityAvailable(
     capabilities,

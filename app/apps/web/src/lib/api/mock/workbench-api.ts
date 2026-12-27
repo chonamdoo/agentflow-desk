@@ -147,7 +147,7 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
             ...check,
             state: "ok" as const,
             loggedIn: true,
-            message: "v0.58.0 · signed in with ChatGPT",
+            message: check.version ? `v${check.version} · signed in` : "Signed in",
             fix: null,
           }
         : check,
@@ -259,7 +259,6 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
     network: mockNetworkApi(),
     auth: mockAuthApi(),
     loginCommand: (tool) => {
-      fixedTools.add(tool);
       const fromSetup = setupChecks.find((c) => c.id === tool)?.fix?.command;
       const commands: Readonly<Record<string, string>> = {
         claude: "claude auth login",
@@ -270,6 +269,7 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
       };
       const command = fromSetup ?? commands[tool];
       if (!command) return Promise.reject(new Error("Unknown tool"));
+      fixedTools.add(tool);
       const [bin = tool, ...args] = command.split(" ");
       return delay({ tool, command: bin, args });
     },

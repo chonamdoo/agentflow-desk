@@ -18,6 +18,94 @@ import { defaultSettings } from "../src/settings";
 
 const HASH = "a".repeat(64);
 const NOW = "2026-12-28T00:00:00.000Z";
+const ALLOW_DECISION = {
+  allowed: true,
+  code: null,
+  reason: null,
+  effectiveAutonomy: "auto" as const,
+};
+
+function makeSnapshot(executionMatrix: unknown) {
+  return {
+    seq: 1,
+    serverVersion: "0.1.0",
+    generatedAt: NOW,
+    settings: defaultSettings(),
+    projects: [],
+    sessions: [],
+    inbox: [],
+    automations: [],
+    runner: {
+      state: "connected",
+      runnerId: "home",
+      version: "0.1.0",
+      providers: [],
+      lastError: null,
+    },
+    executionMatrix,
+  };
+}
+
+function makeMatrixRow() {
+  return {
+    session: ALLOW_DECISION,
+    bot: ALLOW_DECISION,
+    room: ALLOW_DECISION,
+    automation: ALLOW_DECISION,
+    workflow: ALLOW_DECISION,
+    swarm: ALLOW_DECISION,
+  };
+}
+
+function makeHarnessSnapshot(provider: string) {
+  return {
+    schema: HARNESS_PROGRESS_SCHEMA_VERSION,
+    runId: "run-01",
+    projectId: "proj-1",
+    cardKey: "card:1",
+    provider,
+    adapter: "acp_v1_standard",
+    providerVersion: null,
+    providerSessionId: null,
+    epoch: 1,
+    connected: true,
+    supportState: "not_yet_received",
+    readOnly: true,
+    managedRun: {
+      runId: "run-01",
+      projectId: "proj-1",
+      cardKey: "card:1",
+      cardState: "WORKING",
+      desired: "live",
+      runDoneVerified: false,
+      capacityCounted: 1,
+      attempt: null,
+    },
+    plan: {
+      supportState: "not_yet_received",
+      authoritativeEmpty: false,
+      planId: null,
+      turnId: null,
+      replacementMode: "whole_list",
+      completedCount: null,
+      totalCount: null,
+      phases: [],
+      lastObservedAt: null,
+    },
+    children: {
+      supportState: "not_yet_received",
+      authoritativeEmpty: false,
+      runningCount: null,
+      unconfirmedCount: 0,
+      previousConnectionCount: 0,
+      entries: [],
+      lastObservedAt: null,
+    },
+    compositeModel: null,
+    lastObservedAt: null,
+    droppedSensitiveFieldCount: 0,
+  };
+}
 
 describe("open provider schemas accept unseen fourth providers", () => {
   it.each(["kimi", "custom-cli"])(
@@ -34,99 +122,36 @@ describe("open provider schemas accept unseen fourth providers", () => {
           disableAllHooks: false,
         }).provider,
       ).toBe(provider);
-
       expect(FileRoot.parse("project")).toBe("project");
       expect(FileRoot.parse(provider)).toBe(provider);
       expect(FileReadQuery.parse({ root: provider, path: "config.toml" }).root).toBe(provider);
-
       expect(HarnessProviderKind.parse(provider)).toBe(provider);
       expect(HarnessProgressListQuery.parse({ provider }).provider).toBe(provider);
-      expect(
-        HarnessRunProgressSnapshot.parse({
-          schema: HARNESS_PROGRESS_SCHEMA_VERSION,
-          runId: "run-01",
-          projectId: "proj-1",
-          cardKey: "card:1",
-          provider,
-          adapter: "acp_v1_standard",
-          providerVersion: null,
-          providerSessionId: null,
-          epoch: 1,
-          connected: true,
-          supportState: "not_yet_received",
-          readOnly: true,
-          managedRun: {
-            runId: "run-01",
-            projectId: "proj-1",
-            cardKey: "card:1",
-            cardState: "WORKING",
-            desired: "live",
-            runDoneVerified: false,
-            capacityCounted: 1,
-            attempt: null,
-          },
-          plan: {
-            supportState: "not_yet_received",
-            authoritativeEmpty: false,
-            planId: null,
-            turnId: null,
-            replacementMode: "whole_list",
-            completedCount: null,
-            totalCount: null,
-            phases: [],
-            lastObservedAt: null,
-          },
-          children: {
-            supportState: "not_yet_received",
-            authoritativeEmpty: false,
-            runningCount: null,
-            unconfirmedCount: 0,
-            previousConnectionCount: 0,
-            entries: [],
-            lastObservedAt: null,
-          },
-          compositeModel: null,
-          lastObservedAt: null,
-          droppedSensitiveFieldCount: 0,
-        }).provider,
-      ).toBe(provider);
-
+      expect(HarnessRunProgressSnapshot.parse(makeHarnessSnapshot(provider)).provider).toBe(
+        provider,
+      );
       expect(AfPresetSummarySchema.parse({ name: "custom", provider }).provider).toBe(provider);
 
-      const decision = {
-        allowed: true,
-        code: null,
-        reason: null,
-        effectiveAutonomy: "auto" as const,
-      };
-      const snapshot = Snapshot.parse({
-        seq: 1,
-        serverVersion: "0.1.0",
-        generatedAt: NOW,
-        settings: defaultSettings(),
-        projects: [],
-        sessions: [],
-        inbox: [],
-        automations: [],
-        runner: {
-          state: "connected",
-          runnerId: "home",
-          version: "0.1.0",
-          providers: [],
-          lastError: null,
-        },
-        executionMatrix: {
-          [provider]: {
-            session: decision,
-            bot: decision,
-            room: decision,
-            automation: decision,
-            workflow: decision,
-            swarm: decision,
-          },
-        },
-      });
-      expect(snapshot.executionMatrix?.[provider]?.workflow).toEqual(decision);
+      const snapshot = Snapshot.parse(makeSnapshot({ [provider]: makeMatrixRow() }));
+      expect(snapshot.executionMatrix?.[provider]?.workflow).toEqual(ALLOW_DECISION);
+    },
+  );
+
+  it.each(["", "../x", "__proto__"])(
+    "rejects invalid provider id %j in FileRoot and drops invalid executionMatrix keys",
+    (invalid) => {
+      expect(FileRoot.safeParse(invalid).success).toBe(false);
+      const wireMatrix = JSON.parse(
+        `{${JSON.stringify(invalid)}:${JSON.stringify(makeMatrixRow())}}`,
+      );
+      const parsed = Snapshot.parse(makeSnapshot(wireMatrix));
+      if (invalid === "__proto__") {
+        expect(Object.hasOwn(parsed.executionMatrix ?? {}, "__proto__")).toBe(false);
+        expect(Object.keys(parsed.executionMatrix ?? {})).toEqual([]);
+        expect(Object.getPrototypeOf(parsed.executionMatrix ?? {})).toBe(Object.prototype);
+      } else {
+        expect(parsed.executionMatrix).toBeUndefined();
+      }
     },
   );
 

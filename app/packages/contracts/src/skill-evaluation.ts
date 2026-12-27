@@ -5,6 +5,7 @@ const provider = ProviderId;
 const providers = z
   .array(provider)
   .min(1)
+  .max(32)
   .refine((ids) => new Set(ids).size === ids.length);
 const count = z.int().nonnegative();
 

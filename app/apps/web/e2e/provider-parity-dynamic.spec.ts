@@ -45,11 +45,13 @@ test("diagnostics and prices dialog populate providers dynamically from the real
     await expect(addDialog).toBeVisible();
     const accountProviderSelect = addDialog.getByLabel("서비스");
     await expect(accountProviderSelect).toHaveValue(snapshotProviderIds[0] ?? "");
-    await expect(
-      accountProviderSelect
-        .locator("option")
-        .evaluateAll((els) => els.map((el) => el.getAttribute("value"))),
-    ).resolves.toEqual(snapshotProviderIds);
+    await expect
+      .poll(() =>
+        accountProviderSelect
+          .locator("option")
+          .evaluateAll((els) => els.map((el) => el.getAttribute("value"))),
+      )
+      .toEqual(snapshotProviderIds);
     await addDialog.getByRole("button", { name: "취소" }).click();
 
     await page.goto(`${server.url}/reports`);

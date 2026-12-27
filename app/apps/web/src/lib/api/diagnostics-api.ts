@@ -265,9 +265,65 @@ export function mockDiagnosticsApi(getProviderIds?: () => readonly string[]): Di
       };
     },
     async getProviderContracts() {
+      const ids = [...(getProviderIds?.() ?? [])];
       return {
-        contracts: [],
-        knownProviderIds: [...(getProviderIds?.() ?? [])],
+        contracts: ids.map((id) => ({
+          id,
+          aliases: [],
+          class: "official_cli" as const,
+          enabled: true,
+          disabled: false,
+          invariantsValid: true,
+          chatTurnAllowed: true,
+          supportsChatTurns: true,
+          readOnlySupported: true,
+          auth: {
+            allowsCliLogin: true,
+            allowsApiKey: true,
+            allowsUnauthenticatedLocal: false,
+            allowsCredentialForwarding: false,
+            requiresTlsForRemoteCredentials: true,
+            forbidsTcpOnlyProbe: true,
+          },
+          modelEffort: {
+            supportsReasoningEffort: true,
+            forbidsImplicitSubstitution: true,
+          },
+          context: {
+            supportsCompactionReporting: true,
+            supportsResponseStylePresets: true,
+            unknownUsageDistinctFromZero: true,
+          },
+          events: {
+            supportsTurnStream: true,
+            forbidsCompletionSpoofing: true,
+          },
+          checklist: {
+            liveTodoStream: true,
+            checklistIsCompletionTruth: false,
+          },
+          delegation: {
+            afCodingDelegation: true,
+            liveSubagentStream: true,
+            parentOwnershipEnforced: true,
+            childCannotEscalateParent: true,
+          },
+          cancelRecovery: {
+            supportsTurnCancel: true,
+            supportsIsolatedResume: true,
+            disabledProviderForbidsResume: true,
+          },
+          usage: {
+            unknownDistinctFromZero: true,
+            deduplicatesReplayedEvents: true,
+          },
+          skillDelivery: {
+            transport: "host" as const,
+            hostBodyAndEventVerified: true,
+            supported: true,
+          },
+        })),
+        knownProviderIds: ids,
         defaultSkillTransport: "host",
       };
     },

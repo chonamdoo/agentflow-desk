@@ -175,16 +175,18 @@ function mockAgentConfig(world: MockWorld): AgentConfigApi {
     syncCli: () => delay({ ok: true, outcomes: [] }, 80),
     loaded: async (sessionId) => {
       const files = configFiles.filter((f) => f.exists);
-      // The storefront project's hooks; the disabled ones (on the shelf) don't run.
       const hooks = await hooksApi.listHooks("p-storefront");
+      const sessionProvider = world.session(sessionId)?.provider ?? "claude";
       return delay({
         sessionId,
-        provider: "claude",
+        provider: sessionProvider,
         cwd: "C:\\Users\\you\\.codeden\\wt\\storefront\\fix-checkout-flake",
         memory: files.filter((f) => f.kind === "memory" || f.kind === "rule"),
         skills: skills().filter((s) => s.file.exists),
         subagents: files.filter((f) => f.kind === "subagent"),
-        mcpServers: servers,
+        mcpServers: servers.filter(
+          (s) => s.provider === sessionProvider || s.file === "(built in)",
+        ),
         hooks: {
           sources: hooks.sources,
           hooks: hooks.hooks.filter((h) => h.enabled),

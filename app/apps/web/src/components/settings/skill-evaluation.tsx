@@ -640,11 +640,15 @@ function ProjectEvaluation({
   );
 }
 
+const EMPTY_PROJECTS: Project[] = [];
+const EMPTY_DESCRIPTORS: ReadonlyArray<{ id: string; displayName?: string }> = [];
+const EMPTY_RUNNER_PROVIDERS: ReadonlyArray<{ id: string; displayName: string }> = [];
+
 export function SkillEvaluationSettings() {
   const { data } = useSnapshot();
-  const projects = data?.projects.filter((project) => !project.archivedAt) ?? [];
-  const descriptors = data?.providers ?? [];
-  const runnerProviders = data?.runner.providers ?? [];
+  const projects = (data?.projects ?? EMPTY_PROJECTS).filter((project) => !project.archivedAt);
+  const descriptors = data?.providers ?? EMPTY_DESCRIPTORS;
+  const runnerProviders = data?.runner.providers ?? EMPTY_RUNNER_PROVIDERS;
   const providerLabels = useMemo(
     () => buildProviderLabels(descriptors, runnerProviders),
     [descriptors, runnerProviders],

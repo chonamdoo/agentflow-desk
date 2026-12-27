@@ -283,6 +283,7 @@ export const SnapshotProviderCapabilities = z.looseObject({
   af_coding_delegation: z.boolean().optional(),
   readOnly: z.boolean().optional(),
   mcpSse: z.boolean().optional(),
+  skillSwitches: z.boolean().optional(),
 });
 export type SnapshotProviderCapabilities = z.infer<typeof SnapshotProviderCapabilities>;
 
