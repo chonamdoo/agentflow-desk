@@ -38,6 +38,22 @@ impl CommandProviderFilter {
         }
     }
 
+    pub(super) fn from_query_override(raw_query: Option<&str>) -> Result<Option<Self>, String> {
+        let q = parse_query_map(raw_query);
+        let Some(raw) = q
+            .get("provider")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        SupportedProvider::from_id(raw)
+            .map(Self::Only)
+            .map(Some)
+            .map_err(|_| format!("Unsupported provider `{raw}`"))
+    }
+
     fn allows_dir(self, predicate: impl FnOnce(SupportedProvider) -> bool) -> bool {
         match self {
             Self::All => true,
@@ -55,18 +71,8 @@ pub(super) fn resolve_command_home_dir(ctx: &Batch1Context<'_>) -> PathBuf {
 }
 
 fn parse_provider_filter_query(raw_query: Option<&str>) -> Result<CommandProviderFilter, String> {
-    let q = parse_query_map(raw_query);
-    let Some(raw) = q
-        .get("provider")
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(CommandProviderFilter::All);
-    };
-    SupportedProvider::from_id(raw)
-        .map(CommandProviderFilter::Only)
-        .map_err(|_| format!("Unsupported provider `{raw}`"))
+    CommandProviderFilter::from_query_override(raw_query)
+        .map(|filter| filter.unwrap_or(CommandProviderFilter::All))
 }
 
 #[derive(Serialize)]

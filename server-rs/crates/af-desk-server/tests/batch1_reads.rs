@@ -1642,6 +1642,7 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
     let home_dir = root.join("home");
     let bin_dir = root.join("bin");
     let proj_dir = root.join("proj");
+    let sub_cwd = proj_dir.join("packages").join("sub");
     let outside_dir = root.join("outside");
     for dir in [
         &data_dir,
@@ -1649,6 +1650,7 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
         &home_dir,
         &bin_dir,
         &proj_dir,
+        &sub_cwd,
         &outside_dir,
     ] {
         fs::create_dir_all(dir).expect("mkdir");
@@ -1720,6 +1722,30 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
         ".agent-flow/skills",
         "p-af-skill",
         "project af shared",
+    );
+    write_skill(
+        &proj_dir,
+        ".agent-flow/skills",
+        "root-shared-skill",
+        "project root shared",
+    );
+    write_cmd(
+        &proj_dir,
+        ".claude/commands",
+        "root-check",
+        "project root command",
+    );
+    write_skill(
+        &sub_cwd,
+        ".agent-flow/skills",
+        "sub-shared-skill",
+        "session subdir shared",
+    );
+    write_cmd(
+        &sub_cwd,
+        ".claude/commands",
+        "sub-check",
+        "session subdir command",
     );
     write_skill(&home_dir, ".claude/skills", "override-skill", "user desc");
     write_skill(
@@ -1855,6 +1881,9 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
     let port = server.port();
     let state = server.state();
     let proj_str = proj_dir.display().to_string();
+    let sub_str = sub_cwd.display().to_string();
+    let base_session_provider = af_desk_server::providers::SupportedProvider::ALL[0];
+    let other_session_provider = af_desk_server::providers::SupportedProvider::ALL[1];
     state
         .db
         .as_ref()
@@ -1873,6 +1902,11 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
                     af_desk_db::rusqlite::params![format!("s-{id}"), format!("wk-{id}"), id, &proj_str],
                 )?;
             }
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-sub-override', 'p-par', 'agent', '{\"kind\":\"human\"}', 'Subdir', 'wk-sub-ovr', '{\"kind\":\"repo\"}', ?1, 'assisted', 'idle', ?2, '2026-11-28T00:01:00Z', '2026-11-28T00:01:00Z')",
+                af_desk_db::rusqlite::params![base_session_provider.id(), &sub_str],
+            )?;
             conn.execute(
                 "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
                  VALUES ('s-unknown', 'p-par', 'agent', '{\"kind\":\"human\"}', 'Unknown', 'wk-unk', '{\"kind\":\"repo\"}', 'future-unknown', 'assisted', 'idle', ?1, '2026-11-28T00:01:00Z', '2026-11-28T00:01:00Z')",
@@ -2000,6 +2034,90 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
     assert_eq!(dual_matches.len(), 1);
     assert!(dual_matches[0].get("provider").is_none());
 
+    for provider in af_desk_server::providers::SupportedProvider::ALL {
+        let id = provider.id();
+        let upper_id = id.to_ascii_uppercase();
+        let desc = provider.descriptor();
+        for url in [
+            format!("/api/sessions/s-sub-override/commands?provider={id}"),
+            format!("/api/sessions/s-sub-override/commands?provider={upper_id}"),
+        ] {
+            let (st, body) = fetch(url.clone()).await;
+            assert_eq!(st, StatusCode::OK, "url={url}");
+            let arr = body.as_array().expect("array");
+            assert!(find(arr, "sub-shared-skill").is_some(), "url={url}");
+            assert!(find(arr, "root-shared-skill").is_none(), "url={url}");
+            assert_eq!(
+                find(arr, "sub-check").is_some(),
+                desc.skills.reads_project_command_dir(".claude/commands"),
+                "url={url}"
+            );
+            assert!(find(arr, "root-check").is_none(), "url={url}");
+            assert_eq!(
+                find(arr, "u-claude-cmd").is_some(),
+                desc.skills.reads_project_command_dir(".claude/commands"),
+                "url={url}"
+            );
+            assert_eq!(
+                find(arr, "u-claude-skill").is_some(),
+                desc.skills.reads_user_skill_dir(".claude/skills"),
+                "url={url}"
+            );
+            assert_eq!(
+                find(arr, "u-codex-skill").is_some(),
+                desc.skills.reads_user_skill_dir(".codex/skills"),
+                "url={url}"
+            );
+            assert_eq!(
+                find(arr, "u-agents-skill").is_some(),
+                desc.skills.reads_user_skill_dir(".agents/skills"),
+                "url={url}"
+            );
+            assert_eq!(
+                find(arr, "u-agy-cli-skill").is_some(),
+                desc.skills
+                    .reads_user_skill_dir(".gemini/antigravity-cli/skills"),
+                "url={url}"
+            );
+            assert_eq!(
+                find(arr, "u-agy-cfg-skill").is_some(),
+                desc.skills.reads_user_skill_dir(".gemini/config/skills"),
+                "url={url}"
+            );
+        }
+    }
+
+    let (st, fallback_ref) = fetch(format!(
+        "/api/sessions/s-sub-override/commands?provider={}",
+        base_session_provider.id()
+    ))
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for url in [
+        "/api/sessions/s-sub-override/commands",
+        "/api/sessions/s-sub-override/commands?provider=",
+        "/api/sessions/s-sub-override/commands?provider=%20%09",
+    ] {
+        let (st, body) = fetch(url.to_string()).await;
+        assert_eq!(st, StatusCode::OK, "url={url}");
+        assert_eq!(body, fallback_ref, "url={url}");
+    }
+
+    let (st, dup_sess) = fetch(format!(
+        "/api/sessions/s-sub-override/commands?provider={}&provider={}",
+        base_session_provider.id(),
+        other_session_provider.id()
+    ))
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, dup_expected) = fetch(format!(
+        "/api/sessions/s-sub-override/commands?provider={}",
+        other_session_provider.id()
+    ))
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dup_sess, dup_expected);
+
     let (st, unk_body) = fetch("/api/sessions/s-unknown/commands".to_string()).await;
     assert_eq!(st, StatusCode::OK);
     let unk_arr = unk_body.as_array().expect("unknown array");
@@ -2008,14 +2126,31 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
     assert!(find(unk_arr, "u-claude-skill").is_none());
     assert!(find(unk_arr, "u-codex-skill").is_none());
     assert!(find(unk_arr, "u-agy-cli-skill").is_none());
-
-    for bad_url in [
-        "/api/commands?provider=not-a-provider",
-        "/api/projects/p-par/commands?provider=not-a-provider",
+    for url in [
+        "/api/sessions/s-unknown/commands?provider=",
+        "/api/sessions/s-unknown/commands?provider=%20%09",
     ] {
-        let (st, err_body) = fetch(bad_url.to_string()).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "url={bad_url}");
-        assert_eq!(err_body["error"]["code"], "invalid_request");
+        let (st, body) = fetch(url.to_string()).await;
+        assert_eq!(st, StatusCode::OK, "url={url}");
+        assert_eq!(body, unk_body, "url={url}");
+    }
+
+    for invalid_value in ["not-a-provider", "all"] {
+        let (proj_st, proj_err) = fetch(format!(
+            "/api/projects/p-par/commands?provider={invalid_value}"
+        ))
+        .await;
+        assert_eq!(proj_st, StatusCode::BAD_REQUEST);
+        assert_eq!(proj_err["error"]["code"], "invalid_request");
+        for bad_url in [
+            format!("/api/commands?provider={invalid_value}"),
+            format!("/api/sessions/s-sub-override/commands?provider={invalid_value}"),
+            format!("/api/sessions/no-such-session/commands?provider={invalid_value}"),
+        ] {
+            let (st, err_body) = fetch(bad_url.clone()).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "url={bad_url}");
+            assert_eq!(err_body, proj_err, "url={bad_url}");
+        }
     }
 
     #[cfg(unix)]
