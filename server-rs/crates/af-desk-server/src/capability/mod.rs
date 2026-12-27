@@ -72,6 +72,29 @@ pub struct AfCliCapabilitySummary {
     pub managed_cost_observation: FeatureSupport,
 }
 
+impl AfCliCapabilitySummary {
+    pub fn has_probe_failure(self) -> bool {
+        [
+            self.gc_run,
+            self.stage_models,
+            self.parallel_review,
+            self.effort_max,
+            self.managed_cost_observation,
+        ]
+        .into_iter()
+        .any(|s| {
+            matches!(
+                s,
+                FeatureSupport::MissingDependency | FeatureSupport::ProbeFailed
+            )
+        })
+    }
+}
+
+pub fn af_cli_available(caps: Option<AfCliCapabilitySummary>) -> bool {
+    caps.is_some_and(|summary| !summary.has_probe_failure())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verb {
     Get,
@@ -437,27 +460,36 @@ fn automations_power_gate(_: &ProbeCtx<'_>) -> State {
 }
 
 pub const MIN_MANAGED_WORKER_LANDLOCK_ABI: u32 = 6;
+#[cfg(target_os = "linux")]
+const LANDLOCK_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(target_os = "linux")]
 fn probe_linux_landlock_abi() -> Option<u32> {
-    let output = std::process::Command::new("python3")
+    let python = if std::path::Path::new("/usr/bin/python3").is_file() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+    let mut child = std::process::Command::new(python)
+        .current_dir("/")
         .args([
+            "-I",
             "-c",
             "import ctypes; lib = ctypes.CDLL(None); print(lib.syscall(444, 0, 0, 1))",
         ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+    let status = crate::qa_tooling::wait_child_with_timeout(&mut child, LANDLOCK_PROBE_TIMEOUT)?;
+    if !status.success() {
         return None;
     }
-    let abi = String::from_utf8(output.stdout)
-        .ok()?
-        .trim()
-        .parse::<i64>()
-        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut stdout, &mut buf).ok()?;
+    let abi = String::from_utf8(buf).ok()?.trim().parse::<i64>().ok()?;
     if abi > 0 {
         u32::try_from(abi).ok()
     } else {
@@ -475,6 +507,11 @@ pub fn cached_linux_landlock_abi() -> Option<u32> {
     {
         None
     }
+}
+
+pub fn prewarm_host_capability_probes() {
+    let _ = cached_linux_landlock_abi();
+    let _ = crate::qa_tooling::host_mobile_qa_tooling_present();
 }
 
 fn host_managed_coding_worker_for(
@@ -1003,6 +1040,34 @@ mod tests {
             Some(expected_worker)
         );
         assert!(ssh_caps.items.contains_key(Capability::HostMobileQa.id()));
+    }
+
+    #[test]
+    fn af_cli_available_rejects_none_and_probe_failures() {
+        let supported = AfCliCapabilitySummary {
+            gc_run: FeatureSupport::Supported,
+            stage_models: FeatureSupport::Supported,
+            parallel_review: FeatureSupport::Supported,
+            effort_max: FeatureSupport::Supported,
+            managed_cost_observation: FeatureSupport::Supported,
+        };
+        let unsupported = AfCliCapabilitySummary {
+            gc_run: FeatureSupport::Unsupported,
+            ..supported
+        };
+        let missing_dep = AfCliCapabilitySummary {
+            stage_models: FeatureSupport::MissingDependency,
+            ..supported
+        };
+        let probe_failed = AfCliCapabilitySummary {
+            managed_cost_observation: FeatureSupport::ProbeFailed,
+            ..supported
+        };
+        assert!(!af_cli_available(None));
+        assert!(!af_cli_available(Some(missing_dep)));
+        assert!(!af_cli_available(Some(probe_failed)));
+        assert!(af_cli_available(Some(supported)));
+        assert!(af_cli_available(Some(unsupported)));
     }
 
     #[tokio::test]

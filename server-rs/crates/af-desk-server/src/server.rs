@@ -1350,6 +1350,7 @@ impl ServerState {
             );
         }
         state.af_cli_probe.spawn_refresh();
+        tokio::task::spawn_blocking(crate::capability::prewarm_host_capability_probes);
         if state.config.host_mode == HostMode::Normal
             && state.config.legacy_upstream.is_none()
             && let (Some(db), Some(data_dir)) = (state.db.clone(), state.data_dir.clone())
@@ -4851,7 +4852,7 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_personal_reply_style(state.personal_reply_style_state())
         .with_cli_auto_update(state.provider_update.cli_auto_update_capability_state())
         .with_af_cli_capabilities(af_cli_caps)
-        .with_af_available(af_cli_caps.is_some())
+        .with_af_available(crate::capability::af_cli_available(af_cli_caps))
         .with_landlock_abi(crate::capability::cached_linux_landlock_abi())
         .with_completion_checks_state(
             if state.batch3_state.completion_checks.is_capability_enabled() {
