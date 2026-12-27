@@ -762,6 +762,7 @@ pub fn run() {
             m.state.set_capabilities(Some(Capabilities {
                 schema: CAPABILITIES_SCHEMA,
                 items,
+                ..Default::default()
             }));
             m.state.sync_options(
                 vec![ProjectOption {

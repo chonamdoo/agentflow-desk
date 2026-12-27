@@ -140,6 +140,8 @@ const RUNTIME_PROBED_IDS: &[&str] = &[
     "providers.anthropic_messages",
     "providers.openai_responses",
     "providers.google_generate_content",
+    "host.managed_coding_worker",
+    "host.mobile_qa",
 ];
 
 const BUILT_PROBES: &[(&str, &str, &str)] = &[

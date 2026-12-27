@@ -8,6 +8,33 @@ pub fn device_tooling_present() -> bool {
         .any(|program| tool_path(program).is_file())
 }
 
+pub fn host_mobile_qa_tooling_present() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        if !cfg!(target_os = "macos") {
+            return false;
+        }
+        if tool_path("adb").is_file() {
+            return true;
+        }
+        let xcrun = tool_path("xcrun");
+        if !xcrun.is_file() {
+            return false;
+        }
+        xcrun_finds_simctl(&xcrun)
+    })
+}
+
+fn xcrun_finds_simctl(xcrun: &std::path::Path) -> bool {
+    std::process::Command::new(xcrun)
+        .args(["--find", "simctl"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 pub fn ios_input_tooling_present() -> bool {
     cfg!(target_os = "macos") && tool_path("axe").is_file()
 }

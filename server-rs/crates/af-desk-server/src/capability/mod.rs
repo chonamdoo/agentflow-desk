@@ -163,6 +163,8 @@ pub struct ProbeCtx<'a> {
     inline_reports_override: Option<State>,
     direct_api: Option<DirectApiCapabilityProbe>,
     ssh_attach_enabled: bool,
+    af_available: bool,
+    landlock_abi: Option<u32>,
 }
 
 impl<'a> ProbeCtx<'a> {
@@ -185,6 +187,8 @@ impl<'a> ProbeCtx<'a> {
             inline_reports_override: None,
             direct_api: None,
             ssh_attach_enabled: false,
+            af_available: false,
+            landlock_abi: None,
         }
     }
 
@@ -197,6 +201,20 @@ impl<'a> ProbeCtx<'a> {
 
     pub(crate) fn ssh_attach_enabled(&self) -> bool {
         self.ssh_attach_enabled
+    }
+
+    pub fn with_af_available(self, available: bool) -> Self {
+        Self {
+            af_available: available,
+            ..self
+        }
+    }
+
+    pub fn with_landlock_abi(self, abi: Option<u32>) -> Self {
+        Self {
+            landlock_abi: abi,
+            ..self
+        }
     }
 
     pub fn with_direct_api(self, direct_api: DirectApiCapabilityProbe) -> Self {
@@ -418,16 +436,69 @@ fn automations_power_gate(_: &ProbeCtx<'_>) -> State {
     automations_power_gate_for_os(cfg!(target_os = "macos"))
 }
 
-fn host_managed_coding_worker_for_os(is_linux: bool) -> State {
-    if is_linux {
-        State::Available
+pub const MIN_MANAGED_WORKER_LANDLOCK_ABI: u32 = 6;
+
+#[cfg(target_os = "linux")]
+fn probe_linux_landlock_abi() -> Option<u32> {
+    let output = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import ctypes; lib = ctypes.CDLL(None); print(lib.syscall(444, 0, 0, 1))",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let abi = String::from_utf8(output.stdout)
+        .ok()?
+        .trim()
+        .parse::<i64>()
+        .ok()?;
+    if abi > 0 {
+        u32::try_from(abi).ok()
     } else {
-        State::Unavailable(Reason::UnsupportedPlatform)
+        None
     }
 }
 
-fn host_managed_coding_worker(_: &ProbeCtx<'_>) -> State {
-    host_managed_coding_worker_for_os(cfg!(target_os = "linux"))
+pub fn cached_linux_landlock_abi() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        static CACHED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(probe_linux_landlock_abi)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn host_managed_coding_worker_for(
+    is_linux: bool,
+    af_available: bool,
+    landlock_abi: Option<u32>,
+) -> State {
+    if !is_linux {
+        return State::Unavailable(Reason::UnsupportedPlatform);
+    }
+    if af_available && landlock_abi.is_some_and(|abi| abi >= MIN_MANAGED_WORKER_LANDLOCK_ABI) {
+        State::Available
+    } else {
+        State::Unavailable(Reason::MissingDependency)
+    }
+}
+
+fn host_managed_coding_worker(probe: &ProbeCtx<'_>) -> State {
+    let landlock_abi = if cfg!(target_os = "linux") {
+        probe.landlock_abi.or_else(cached_linux_landlock_abi)
+    } else {
+        None
+    };
+    host_managed_coding_worker_for(cfg!(target_os = "linux"), probe.af_available, landlock_abi)
 }
 
 fn host_mobile_qa_for_os(is_macos: bool, tooling_present: bool) -> State {
@@ -444,7 +515,7 @@ fn host_mobile_qa_for_os(is_macos: bool, tooling_present: bool) -> State {
 fn host_mobile_qa(_: &ProbeCtx<'_>) -> State {
     host_mobile_qa_for_os(
         cfg!(target_os = "macos"),
-        crate::qa_tooling::device_tooling_present(),
+        crate::qa_tooling::host_mobile_qa_tooling_present(),
     )
 }
 
@@ -869,9 +940,32 @@ mod tests {
 
     #[test]
     fn host_execution_capabilities_and_meta_reflect_platform_and_ssh_attach() {
-        assert_eq!(host_managed_coding_worker_for_os(true), State::Available);
         assert_eq!(
-            host_managed_coding_worker_for_os(false),
+            host_managed_coding_worker_for(true, true, Some(6)),
+            State::Available
+        );
+        assert_eq!(
+            host_managed_coding_worker_for(true, true, Some(7)),
+            State::Available
+        );
+        assert_eq!(
+            host_managed_coding_worker_for(true, true, Some(5)),
+            State::Unavailable(Reason::MissingDependency)
+        );
+        assert_eq!(
+            host_managed_coding_worker_for(true, true, None),
+            State::Unavailable(Reason::MissingDependency)
+        );
+        assert_eq!(
+            host_managed_coding_worker_for(true, false, Some(6)),
+            State::Unavailable(Reason::MissingDependency)
+        );
+        assert_eq!(
+            host_managed_coding_worker_for(false, true, Some(6)),
+            State::Unavailable(Reason::UnsupportedPlatform)
+        );
+        assert_eq!(
+            host_managed_coding_worker_for(false, false, None),
             State::Unavailable(Reason::UnsupportedPlatform)
         );
         assert_eq!(host_mobile_qa_for_os(true, true), State::Available);
@@ -887,7 +981,12 @@ mod tests {
         assert_eq!(default_caps.os.as_deref(), Some(std::env::consts::OS));
         assert_eq!(default_caps.arch.as_deref(), Some(std::env::consts::ARCH));
         assert_eq!(default_caps.ssh_attach_enabled, Some(false));
-        let ssh_caps = snapshot_capabilities(&ProbeCtx::default().with_ssh_attach_enabled(true));
+        let ssh_caps = snapshot_capabilities(
+            &ProbeCtx::default()
+                .with_ssh_attach_enabled(true)
+                .with_af_available(true)
+                .with_landlock_abi(Some(6)),
+        );
         assert_eq!(ssh_caps.ssh_attach_enabled, Some(true));
         let expected_worker = if cfg!(target_os = "linux") {
             CapabilityState::Available

@@ -1601,6 +1601,7 @@ mod tests {
                 CapabilityId::BotsWorkflowHandoffSteps.id().to_string(),
                 CapabilityState::Available,
             )]),
+            ..Default::default()
         }));
         state.reset_for_bot("bot-1".to_string(), None, HostMode::Normal, false);
         state
@@ -1683,6 +1684,7 @@ mod tests {
                     },
                 ),
             ]),
+            ..Default::default()
         };
         state.set_capabilities(Some(disabled_caps));
         assert!(!state.handoff_steps_available());
@@ -1779,6 +1781,7 @@ mod tests {
                     CapabilityState::Available,
                 ),
             ]),
+            ..Default::default()
         };
         state.set_capabilities(Some(enabled_caps));
         assert!(state.handoff_steps_available());

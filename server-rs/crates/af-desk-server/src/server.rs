@@ -4812,6 +4812,7 @@ fn qa_artifact_too_large_response(
 }
 
 fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
+    let af_cli_caps = state.af_cli_probe.cached_summary();
     ProbeCtx::new(Some(&*state.computer_use))
         .with_data_dir(state.data_dir.as_deref())
         .with_qa_browser(
@@ -4849,7 +4850,9 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         )
         .with_personal_reply_style(state.personal_reply_style_state())
         .with_cli_auto_update(state.provider_update.cli_auto_update_capability_state())
-        .with_af_cli_capabilities(state.af_cli_probe.cached_summary())
+        .with_af_cli_capabilities(af_cli_caps)
+        .with_af_available(af_cli_caps.is_some())
+        .with_landlock_abi(crate::capability::cached_linux_landlock_abi())
         .with_completion_checks_state(
             if state.batch3_state.completion_checks.is_capability_enabled() {
                 crate::capability::State::Available

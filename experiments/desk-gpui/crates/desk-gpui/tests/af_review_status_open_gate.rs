@@ -24,6 +24,7 @@ fn parallel_review_caps(state: CapabilityState) -> Capabilities {
     Capabilities {
         schema: CAPABILITIES_SCHEMA,
         items: BTreeMap::from([(CapabilityId::AfParallelReview.id().to_string(), state)]),
+        ..Default::default()
     }
 }
 

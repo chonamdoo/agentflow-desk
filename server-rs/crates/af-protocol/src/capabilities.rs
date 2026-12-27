@@ -188,6 +188,18 @@ pub struct Capabilities {
     pub ssh_attach_enabled: Option<bool>,
 }
 
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            schema: CAPABILITIES_SCHEMA,
+            items: BTreeMap::new(),
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
 pub struct CapabilityUnavailableErrorBody {

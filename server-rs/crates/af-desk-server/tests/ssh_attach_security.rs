@@ -397,8 +397,22 @@ async fn attach_port_resolution_and_headless_gating() {
         .ssh_attach_port()
         .expect("ssh_attach_port active for non-headless enable_ssh_attach");
     let attach_host = format!("127.0.0.1:{attach_port}");
+    let attach_origin = format!("http://127.0.0.1:{attach_port}");
+    let (_, _, _, cookie_pair) =
+        issue_and_exchange_attach(&non_headless_attach, &attach_host, &attach_origin).await;
     for denied in ["/mcp", "/runner", "/api/secrets"] {
-        let resp = send_req(attach_port, "GET", denied, &[("host", &attach_host)], None).await;
+        let resp = send_req(
+            attach_port,
+            "GET",
+            denied,
+            &[
+                ("host", &attach_host),
+                ("origin", &attach_origin),
+                ("cookie", &cookie_pair),
+            ],
+            None,
+        )
+        .await;
         assert_eq!(
             resp.status,
             StatusCode::NOT_FOUND,
@@ -409,7 +423,11 @@ async fn attach_port_resolution_and_headless_gating() {
         attach_port,
         "POST",
         "/api/auth/device/issue",
-        &[("host", &attach_host)],
+        &[
+            ("host", &attach_host),
+            ("origin", &attach_origin),
+            ("cookie", &cookie_pair),
+        ],
         Some(&json!({})),
     )
     .await;
@@ -418,31 +436,55 @@ async fn attach_port_resolution_and_headless_gating() {
         issue_on_attach.json["error"]["code"],
         "local_ingress_required"
     );
-    let issue_on_local = send_req(
-        non_headless_attach.port(),
-        "POST",
-        "/api/auth/device/issue",
-        &[("authorization", &local_auth)],
-        Some(&json!({})),
-    )
-    .await;
-    assert_eq!(issue_on_local.status, StatusCode::OK);
-    let caps_on_local = send_req(
-        non_headless_attach.port(),
+    let token_on_attach = send_req(
+        attach_port,
         "GET",
         "/api/snapshot",
-        &[("authorization", &local_auth)],
+        &[
+            ("host", &attach_host),
+            ("origin", &attach_origin),
+            ("authorization", &local_auth),
+        ],
         None,
     )
     .await;
-    assert_eq!(caps_on_local.status, StatusCode::OK);
-    assert_eq!(caps_on_local.json["capabilities"]["sshAttachEnabled"], true);
+    assert_eq!(token_on_attach.status, StatusCode::UNAUTHORIZED);
+    let wrong_origin_resp = send_req(
+        attach_port,
+        "GET",
+        "/api/snapshot",
+        &[
+            ("host", &attach_host),
+            ("origin", "http://127.0.0.1:1"),
+            ("cookie", &cookie_pair),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(wrong_origin_resp.status, StatusCode::FORBIDDEN);
+    let caps_on_attach = send_req(
+        attach_port,
+        "GET",
+        "/api/snapshot",
+        &[
+            ("host", &attach_host),
+            ("origin", &attach_origin),
+            ("cookie", &cookie_pair),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(caps_on_attach.status, StatusCode::OK);
     assert_eq!(
-        caps_on_local.json["capabilities"]["os"],
+        caps_on_attach.json["capabilities"]["sshAttachEnabled"],
+        true
+    );
+    assert_eq!(
+        caps_on_attach.json["capabilities"]["os"],
         std::env::consts::OS
     );
     assert_eq!(
-        caps_on_local.json["capabilities"]["arch"],
+        caps_on_attach.json["capabilities"]["arch"],
         std::env::consts::ARCH
     );
     non_headless_attach.shutdown().await;

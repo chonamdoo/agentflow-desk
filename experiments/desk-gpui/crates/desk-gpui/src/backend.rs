@@ -15806,6 +15806,7 @@ mod tests {
         let with_parallel_review = |state: CapabilityState| Capabilities {
             schema: CAPABILITIES_SCHEMA,
             items: BTreeMap::from([(CapabilityId::AfParallelReview.id().to_string(), state)]),
+            ..Default::default()
         };
         let disabled = with_parallel_review(CapabilityState::Unavailable {
             reason: CapabilityUnavailableReason::Disabled,
@@ -16219,6 +16220,7 @@ mod tests {
                             desk_protocol::CapabilityId::AfStageModels.id().to_string(),
                             desk_protocol::CapabilityState::Available,
                         )]),
+                        ..Default::default()
                     }));
                     modal.reset_for_project(connection, project.into(), project.into());
                     modal.clone_builtin_template("core-stage1");
