@@ -89,6 +89,8 @@ pub fn clear_owner_send_now(session_id: &str, turn_id: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard.remove(&(session_id.to_string(), turn_id.to_string()));
+    drop(guard);
+    clear_archived_leftover_send_now(session_id, turn_id);
 }
 
 fn approved_archived_leftover_send_now() -> &'static Mutex<HashSet<(String, String)>> {
@@ -110,7 +112,7 @@ fn take_archived_leftover_send_now(session_id: &str, turn_id: &str) -> bool {
     guard.remove(&(session_id.to_string(), turn_id.to_string()))
 }
 
-pub fn clear_archived_leftover_send_now(session_id: &str, turn_id: &str) {
+fn clear_archived_leftover_send_now(session_id: &str, turn_id: &str) {
     let mut guard = approved_archived_leftover_send_now()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -171,7 +173,7 @@ pub(crate) async fn start_queued_turn_or_hold(
     provenance: TurnProvenance,
 ) -> PreStartStartResult {
     let allow_held = take_owner_send_now(&sid, &trid);
-    let allow_archived_leftover = allow_held || take_archived_leftover_send_now(&sid, &trid);
+    let allow_archived_leftover = take_archived_leftover_send_now(&sid, &trid) || allow_held;
     let sid_wake = sid.clone();
     let trid_wake = trid.clone();
     let sid_log = sid.clone();

@@ -1635,7 +1635,13 @@ fn find_last_user_prompt(
     crate::policy_shadow::TurnProvenance,
 ) {
     if let Ok(mut messages) = db.list_items(session_id) {
-        messages.retain(|rec| rec.item.get("kind").and_then(Value::as_str) == Some("user_message"));
+        let leftovers = db
+            .archived_leftover_turn_ids(session_id)
+            .unwrap_or_default();
+        messages.retain(|rec| {
+            rec.item.get("kind").and_then(Value::as_str) == Some("user_message")
+                && !leftovers.contains(&rec.turn_id)
+        });
         let received_last = messages.iter().map(|rec| &rec.created_at).max();
         for rec in messages.iter().rev() {
             let attachments = rehydrate_saved_attachments_from_body(&rec.item, data_dir, Some(db));

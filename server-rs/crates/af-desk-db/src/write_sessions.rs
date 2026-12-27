@@ -1877,23 +1877,37 @@ fn record_turn_dequeue(
 }
 
 fn record_dropped_turns(tx: &Connection, sid: &str, now: &str) -> Result<(), DbError> {
-    for message in load_queued_messages_on_conn(tx, sid)? {
-        if message.state.as_deref() == Some(crate::held_queue::HELD_STATE_HELD) {
-            continue;
-        }
-        if let Some(turn_id) = queued_owner_turn_id(&message.id) {
-            tx.execute(
-                "UPDATE items SET status = 'cancelled', updated_at = ?3,
-                 data = json_set(data, '$.status', 'cancelled')
-                 WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message'
-                 AND json_extract(data, '$.input.origin') = 'owner'
-                 AND EXISTS (SELECT 1 FROM turns WHERE session_id = ?1 AND id = ?2
-                              AND status = 'queued' AND kind = 'messages' AND held_state IS NULL)",
-                params![sid, turn_id, now],
-            )?;
-            record_turn_dequeue(tx, sid, turn_id, "dropped")?;
-            clear_home_bound_turn_flag_on_tx(tx, sid, turn_id)?;
-        }
+    let mut stmt = tx.prepare(
+        "SELECT t.id FROM turns t
+         JOIN items i ON i.rowid = (
+             SELECT u.rowid FROM items u
+             WHERE u.session_id = t.session_id AND u.turn_id = t.id
+               AND u.kind = 'user_message'
+             ORDER BY u.position, u.rowid LIMIT 1
+         )
+         WHERE t.session_id = ?1
+           AND t.status = 'queued'
+           AND t.kind = 'messages'
+           AND t.held_state IS NULL
+           AND json_extract(i.data, '$.input.origin') = 'owner'
+         ORDER BY t.started_at, t.rowid",
+    )?;
+    let turn_ids: Vec<String> = stmt
+        .query_map([sid], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for turn_id in turn_ids {
+        tx.execute(
+            "UPDATE items SET status = 'cancelled', updated_at = ?3,
+             data = json_set(data, '$.status', 'cancelled')
+             WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message'
+             AND json_extract(data, '$.input.origin') = 'owner'
+             AND EXISTS (SELECT 1 FROM turns WHERE session_id = ?1 AND id = ?2
+                          AND status = 'queued' AND kind = 'messages' AND held_state IS NULL)",
+            params![sid, turn_id, now],
+        )?;
+        record_turn_dequeue(tx, sid, &turn_id, "dropped")?;
+        clear_home_bound_turn_flag_on_tx(tx, sid, &turn_id)?;
     }
     tx.execute(
         "DELETE FROM desk_flags WHERE key IN (
@@ -3847,6 +3861,9 @@ impl DeskDb {
                 if archived {
                     crate::held_queue::ensure_session_archivable_no_held_on_tx(tx, &sid)?;
                 }
+                if !archived {
+                    crate::held_queue::park_queued_for_archive_on_tx(tx, &sid, &now)?;
+                }
                 tx.execute(
                     "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?3), \
                      status = ?4, updated_at = CASE WHEN ?6 = 1 THEN ?5 ELSE updated_at END, \
@@ -3856,7 +3873,7 @@ impl DeskDb {
                 )?;
                 if archived {
                     crate::archived_turns::end_running_turns_on_conn(tx, &sid, &now)?;
-                    crate::held_queue::park_queued_for_archive_on_tx(tx, &sid)?;
+                    crate::held_queue::park_queued_for_archive_on_tx(tx, &sid, &now)?;
                     close_limit_resume_on_conn(tx, &sid, LimitResumeReason::Stopped)?;
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
@@ -5184,10 +5201,21 @@ impl DeskDb {
                         .prepare(
                             "SELECT data FROM items \
                              WHERE session_id = ?1 AND kind = 'user_message' \
+                               AND NOT EXISTS ( \
+                                   SELECT 1 FROM turns t \
+                                   WHERE t.session_id = items.session_id \
+                                     AND t.id = items.turn_id \
+                                     AND t.held_state = ?2 \
+                               ) \
                              ORDER BY position DESC, rowid DESC",
                         )
                         .ok()?;
-                    let mut rows = stmt.query([session_id]).ok()?;
+                    let mut rows = stmt
+                        .query(params![
+                            session_id,
+                            crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER
+                        ])
+                        .ok()?;
                     while let Ok(Some(row)) = rows.next() {
                         if let Ok(raw) = row.get::<_, String>(0)
                             && let Some(found) = prompt_and_attachments_from_item_json(&raw)
@@ -7705,7 +7733,7 @@ impl DeskDb {
                         params![sid, now],
                     )?;
                     crate::archived_turns::end_running_turns_on_conn(tx, sid, &now)?;
-                    crate::held_queue::park_queued_for_archive_on_tx(tx, sid)?;
+                    crate::held_queue::park_queued_for_archive_on_tx(tx, sid, &now)?;
                     close_limit_resume_on_conn(tx, sid, LimitResumeReason::Stopped)?;
                     let updated = get_session_on_conn(tx, sid)?;
                     let updated_val = serialize_session_record_value(&updated)?;

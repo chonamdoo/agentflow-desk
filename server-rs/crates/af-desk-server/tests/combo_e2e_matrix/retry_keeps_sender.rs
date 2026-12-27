@@ -1000,3 +1000,117 @@ async fn unarchived_leftover_queue_never_autodrains_while_new_messages_still_dra
 
     chat.harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn leftover_excluded_from_resume_recovery_stopped_mobile_send_now_and_restart() {
+    let chat = Chat::open("leftover-r2-2817", SupportedProvider::ALL[0], Some("one")).await;
+    chat.queue(SANDBOX_TOKEN, "old-leftover").await;
+    let (_, qm_created) = call_as(
+        &chat.harness,
+        SANDBOX_TOKEN,
+        Method::POST,
+        &format!("/api/sessions/{}/queue", chat.sid),
+        json!({ "text": "old-qm" }),
+    )
+    .await;
+    let old_qm_id = qm_created["message"]["id"]
+        .as_str()
+        .expect("old qm id")
+        .to_string();
+
+    for action in ["archive", "unarchive"] {
+        let path = format!("/api/sessions/{}/{action}", chat.sid);
+        chat.call(SANDBOX_TOKEN, Method::POST, &path, json!({}))
+            .await;
+    }
+
+    let (_, recovered) = call_as(
+        &chat.harness,
+        SANDBOX_TOKEN,
+        Method::POST,
+        &format!("/api/sessions/{}/resume-recovery", chat.sid),
+        json!({}),
+    )
+    .await;
+    assert_eq!(recovered["alreadyQueued"], false, "{recovered}");
+    let after_recovery = chat.answers().await;
+    assert!(
+        after_recovery.contains(&answer("old-leftover", "queued", "")),
+        "{after_recovery:?}"
+    );
+    let recovery_runs = recorded_runs(&chat.recorded);
+    assert!(
+        recovery_runs.len() >= 2
+            && !recovery_runs[1].contains("old-leftover")
+            && recovery_runs[1].contains("one"),
+        "{recovery_runs:#?}"
+    );
+    assert!(
+        after_recovery
+            .iter()
+            .all(|(q, st, _)| q != "old-leftover" || st == "queued"),
+        "{after_recovery:?}"
+    );
+    assert!(
+        chat.db
+            .list_queued_messages(&chat.sid)
+            .expect("list after recovery")
+            .iter()
+            .any(|m| m.id == old_qm_id),
+        "old-qm must remain parked after recovery"
+    );
+
+    chat.call(
+        SANDBOX_TOKEN,
+        Method::POST,
+        &format!("/api/sessions/{}/stop", chat.sid),
+        json!({}),
+    )
+    .await;
+    let leftover_path = waiting_path(&chat.harness, &chat.sid, "old-leftover").await;
+    let sent_stopped = chat
+        .call(
+            &chat.phone,
+            Method::POST,
+            &format!("{leftover_path}/send-now"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(sent_stopped["status"], "steered", "{sent_stopped}");
+    let after_stopped_send = chat.answers().await;
+    assert!(
+        after_stopped_send
+            .iter()
+            .any(|(q, st, _)| q == "old-leftover" && st == "completed"),
+        "{after_stopped_send:?}"
+    );
+
+    let db_path = chat.db.db_path().expect("db path").to_path_buf();
+    let sid = chat.sid.clone();
+    let reopened = std::sync::Arc::new(
+        af_desk_db::DeskDb::open(&db_path, None).expect("reopen db after restart"),
+    );
+    reopened
+        .with_conn(af_desk_db::write_sessions::repair_orphaned_running_turns_on_conn)
+        .expect("repair on restart");
+    assert_eq!(reopened.get_session(&sid).expect("session").status, "idle");
+    assert!(
+        reopened
+            .next_queued_session_turn_with_attachments(&sid)
+            .expect("next turn after restart")
+            .is_none()
+    );
+    assert!(matches!(
+        reopened
+            .peek_next_queued_message_for_drain(&sid)
+            .expect("peek qm after restart"),
+        af_desk_db::write_sessions::PeekQueuedMessageOutcome::Empty
+    ));
+    let still_parked = reopened
+        .list_queued_messages(&sid)
+        .expect("list after restart");
+    assert_eq!(still_parked.len(), 1);
+    assert_eq!(still_parked[0].id, old_qm_id);
+    drop(reopened);
+    chat.harness.shutdown().await;
+}

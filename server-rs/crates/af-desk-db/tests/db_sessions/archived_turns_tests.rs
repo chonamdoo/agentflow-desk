@@ -18,7 +18,7 @@ fn answering_session(db: &DeskDb, role: &str) -> String {
             &session.id,
             "messages",
             &json!({ "text": text }),
-            TurnOrigin::Host,
+            TurnOrigin::Owner,
         )
         .expect("append turn");
     }
@@ -456,4 +456,262 @@ fn archiving_project_parks_queued_rows_and_phone_disconnect_upgrades_leftover_to
             Some(af_desk_db::HELD_REASON_PHONE_ACCESS_CHANGED.to_string()),
         )
     );
+}
+
+#[test]
+fn pre_upgrade_archived_session_and_restored_project_park_unmarked_queues() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    let (session, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "cwd": "/tmp", "role": "agent" }),
+            UsageInitiatorKind::Unknown,
+        )
+        .expect("session");
+    let _running = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "active" }),
+            TurnOrigin::Owner,
+        )
+        .expect("running");
+    let leftover = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "pre-upgrade turn" }),
+            TurnOrigin::Owner,
+        )
+        .expect("leftover");
+    let leftover_id = leftover["turnId"].as_str().expect("turn id");
+    let (leftover_qm, _) = db
+        .enqueue_session_message_with_sender(
+            &session.id,
+            &json!({ "text": "pre-upgrade qm" }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .expect("leftover qm");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE turns SET status = 'interrupted' WHERE session_id = ?1 AND status = 'running'",
+            [&session.id],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET archived_at = '2026-01-01T00:00:00Z', status = 'archived' WHERE id = ?1",
+            [&session.id],
+        )?;
+        Ok(())
+    })
+    .expect("simulate pre-upgrade archive");
+
+    db.set_session_archived(&session.id, false)
+        .expect("unarchive");
+    assert_eq!(
+        held_state_of_turn(&db, &session.id, leftover_id),
+        (
+            Some(af_desk_db::HELD_STATE_ARCHIVED_LEFTOVER.to_string()),
+            Some(af_desk_db::HELD_REASON_SESSION_ARCHIVED.to_string()),
+        )
+    );
+    assert_eq!(
+        held_state_of_queued_message(&db, &session.id, &leftover_qm.id),
+        (
+            Some(af_desk_db::HELD_STATE_ARCHIVED_LEFTOVER.to_string()),
+            Some(af_desk_db::HELD_REASON_SESSION_ARCHIVED.to_string()),
+        )
+    );
+    assert!(
+        db.next_queued_session_turn_with_attachments(&session.id)
+            .expect("next turn")
+            .is_none()
+    );
+    assert!(matches!(
+        db.peek_next_queued_message_for_drain(&session.id)
+            .expect("peek qm"),
+        af_desk_db::write_sessions::PeekQueuedMessageOutcome::Empty
+    ));
+
+    let (project, _) = db
+        .create_project(&json!({ "name": "RestoreProj", "path": "/tmp/restore-proj" }))
+        .expect("project");
+    let (psess, _) = db
+        .create_session(
+            &json!({ "projectId": project.id, "provider": "codex", "cwd": "/tmp/restore-proj", "role": "agent" }),
+            UsageInitiatorKind::Unknown,
+        )
+        .expect("psess");
+    db.archive_project(&project.id).expect("archive project");
+    let (in_archive_qm, _) = db
+        .enqueue_session_message_with_sender(
+            &psess.id,
+            &json!({ "text": "queued while project archived" }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .expect("in-archive qm");
+    db.restore_registered_project(&project.id)
+        .expect("restore project");
+    assert_eq!(
+        held_state_of_queued_message(&db, &psess.id, &in_archive_qm.id),
+        (
+            Some(af_desk_db::HELD_STATE_ARCHIVED_LEFTOVER.to_string()),
+            Some(af_desk_db::HELD_REASON_SESSION_ARCHIVED.to_string()),
+        )
+    );
+    assert!(matches!(
+        db.peek_next_queued_message_for_drain(&psess.id)
+            .expect("peek restored qm"),
+        af_desk_db::write_sessions::PeekQueuedMessageOutcome::Empty
+    ));
+
+    let (active_qm, _) = db
+        .enqueue_session_message_with_sender(
+            &psess.id,
+            &json!({ "text": "queued while project active" }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .expect("active qm");
+    db.restore_registered_project(&project.id)
+        .expect("noop restore active project");
+    assert_eq!(
+        held_state_of_queued_message(&db, &psess.id, &active_qm.id),
+        (None, None)
+    );
+}
+
+#[test]
+fn stop_and_interrupt_do_not_drop_or_clear_home_bound_flag_for_archived_leftover() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    let (session, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "cwd": "/tmp", "role": "agent" }),
+            UsageInitiatorKind::Unknown,
+        )
+        .expect("session");
+    let _running = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "active" }),
+            TurnOrigin::Owner,
+        )
+        .expect("running");
+    let leftover = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "bound leftover" }),
+            TurnOrigin::Owner,
+        )
+        .expect("leftover");
+    let leftover_id = leftover["turnId"].as_str().expect("leftover id");
+    let flag_key = format!("home_bound_turn:{}:{leftover_id}", session.id);
+    db.set_policy_flag(&flag_key, "sha256:bound")
+        .expect("set flag");
+
+    db.set_session_archived(&session.id, true).expect("archive");
+    db.set_session_archived(&session.id, false)
+        .expect("unarchive");
+    db.append_session_turn_message(&session.id, "stop", &json!({}), TurnOrigin::Owner)
+        .expect("stop");
+    db.append_session_turn_message(&session.id, "interrupt", &json!({}), TurnOrigin::Owner)
+        .expect("interrupt");
+    db.append_session_turn_message(
+        &session.id,
+        "messages",
+        &json!({ "text": "urgent", "whenBusy": "interrupt" }),
+        TurnOrigin::Owner,
+    )
+    .expect("urgent");
+
+    assert_eq!(
+        held_state_of_turn(&db, &session.id, leftover_id),
+        (
+            Some(af_desk_db::HELD_STATE_ARCHIVED_LEFTOVER.to_string()),
+            Some(af_desk_db::HELD_REASON_SESSION_ARCHIVED.to_string()),
+        )
+    );
+    assert_eq!(
+        db.get_policy_flag(&flag_key).expect("get flag").as_deref(),
+        Some("sha256:bound")
+    );
+    let dropped_events: i64 = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM events
+                 WHERE session_id = ?1
+                   AND type = 'message.dequeued'
+                   AND json_extract(payload, '$.reason') = 'dropped'
+                   AND json_extract(payload, '$.messageId') = ?2",
+                af_desk_db::rusqlite::params![&session.id, format!("turn-{leftover_id}")],
+                |r| r.get(0),
+            )?)
+        })
+        .expect("dropped count");
+    assert_eq!(dropped_events, 0);
+}
+
+#[test]
+fn archiving_interrupts_non_owner_queued_turns_so_session_purge_succeeds() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    let (session, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "cwd": "/tmp", "role": "agent" }),
+            UsageInitiatorKind::Unknown,
+        )
+        .expect("session");
+    let _running = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "active" }),
+            TurnOrigin::Owner,
+        )
+        .expect("running");
+    let host_queued = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "host relay" }),
+            TurnOrigin::Host,
+        )
+        .expect("host queued");
+    let host_turn_id = host_queued["turnId"].as_str().expect("host turn id");
+    let recovery_turn_id = "recovery-queued-1";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind)
+             VALUES (?1, ?2, ?1, 'queued', '2026-12-27T00:00:00Z', 'resume_recovery')",
+            af_desk_db::rusqlite::params![&session.id, recovery_turn_id],
+        )?;
+        Ok(())
+    })
+    .expect("seed recovery turn");
+
+    db.set_session_archived(&session.id, true).expect("archive");
+    for tid in [host_turn_id, recovery_turn_id] {
+        let (status, stop_reason, held_state): (String, Option<String>, Option<String>) = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT status, stop_reason, held_state FROM turns WHERE session_id = ?1 AND id = ?2",
+                    af_desk_db::rusqlite::params![&session.id, tid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?)
+            })
+            .expect("turn row");
+        assert_eq!(status, "interrupted", "{tid}");
+        assert_eq!(stop_reason.as_deref(), Some("system_interrupted"), "{tid}");
+        assert_eq!(held_state, None, "{tid}");
+    }
+    assert_eq!(cancelled_events(&db, &session.id).len(), 3);
+    db.delete_session(&session.id, |_| None)
+        .expect("purge succeeds without hidden queued turns");
 }
