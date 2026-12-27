@@ -4722,7 +4722,7 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
     write_executable(
         &fake_xcrun,
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"--find\" ]; then exit 0; fi\nif [ \"$2\" = \"list\" ] && [ \"$3\" = \"devices\" ]; then\n  printf '{{\"devices\":{{\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[{{\"udid\":\"{udid}\",\"state\":\"Booted\",\"isAvailable\":true,\"deviceTypeIdentifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-16\"}}]}}}}'\n  exit 0\nfi\nif [ \"$2\" = \"list\" ] && [ \"$3\" = \"devicetypes\" ]; then\n  printf '{{\"devicetypes\":[{{\"identifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-16\",\"bundlePath\":\"{}\"}}]}}'\n  exit 0\nfi\ncat \"{}\"\nexit 0\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"--find\" ]; then exit 0; fi\nif [ \"$2\" = \"list\" ] && [ \"$3\" = \"devices\" ]; then\n  printf '{{\"devices\":{{\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[{{\"udid\":\"{udid}\",\"state\":\"Booted\",\"isAvailable\":true,\"deviceTypeIdentifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-16\"}}]}}}}'\n  exit 0\nfi\nif [ \"$2\" = \"list\" ] && [ \"$3\" = \"devicetypes\" ]; then\n  printf '{{\"devicetypes\":[{{\"identifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-16\",\"bundlePath\":\"{}\"}}]}}'\n  exit 0\nfi\nif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"io\" ] && [ \"$4\" = \"screenshot\" ] && [ \"$5\" = \"--type=jpeg\" ]; then\n  out=\"$6\"\n  if [ -z \"$out\" ] || [ \"$out\" = \"-\" ]; then\n    echo \"unexpected stdout target\" >&2\n    exit 2\n  fi\n  cp \"{}\" \"$out\"\n  exit 0\nfi\nexit 1\n",
             xcrun_log.display(),
             tool_dir.display(),
             frame_file.display()
@@ -4959,6 +4959,223 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
     assert!(arch_status.is_success(), "{arch_status}");
     let ended = recv_next_message_of_type(&mut ws, "ended").await;
     assert_eq!(ended["surfaceId"].as_str(), Some(surface_id.as_str()));
+
+    let xcrun_text = fs::read_to_string(&xcrun_log).expect("read xcrun log");
+    let prefix = format!("simctl io {udid} screenshot --type=jpeg ");
+    let frame_arg = xcrun_text
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .expect("screenshot invocation logged");
+    assert_ne!(frame_arg, "-");
+    let logged_frame_path = PathBuf::from(frame_arg);
+    assert!(
+        logged_frame_path.starts_with(std::env::temp_dir()),
+        "{logged_frame_path:?}"
+    );
+    let capture_dir = logged_frame_path
+        .parent()
+        .expect("capture dir parent")
+        .to_path_buf();
+    let mut cleaned = false;
+    for _ in 0..40 {
+        if !capture_dir.exists() {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        cleaned,
+        "capture temp dir was not removed: {}",
+        capture_dir.display()
+    );
+
+    let _ = fs::remove_dir_all(&tool_dir);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn d21_ios_bridge_never_reuses_stale_frame_and_cleans_temp_dir() {
+    let h = TestHarness::start("bridge-ios-stale").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+    let tool_dir = temp_dir("bridge-ios-stale-bin");
+    let frame_file = tool_dir.join("ios.jpg");
+    let count_file = tool_dir.join("count.txt");
+    let existed_log = tool_dir.join("existed.log");
+    let xcrun_log = tool_dir.join("xcrun.log");
+    fs::write(&frame_file, minimal_jpeg(1179, 2556)).expect("write jpeg");
+
+    let udid = "12345678-1234-4234-8234-1234567890ab";
+    let fake_xcrun = tool_dir.join("xcrun");
+    write_executable(
+        &fake_xcrun,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"--find\" ]; then exit 0; fi\nif [ \"$2\" = \"list\" ] && [ \"$3\" = \"devices\" ]; then\n  printf '{{\"devices\":{{\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[{{\"udid\":\"{udid}\",\"state\":\"Booted\",\"isAvailable\":true,\"deviceTypeIdentifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-16\"}}]}}}}'\n  exit 0\nfi\nif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"io\" ] && [ \"$4\" = \"screenshot\" ] && [ \"$5\" = \"--type=jpeg\" ]; then\n  out=\"$6\"\n  if [ -z \"$out\" ] || [ \"$out\" = \"-\" ]; then\n    echo \"unexpected stdout target\" >&2\n    exit 2\n  fi\n  n=$(cat \"{}\" 2>/dev/null || echo 0)\n  n=$((n + 1))\n  printf '%s' \"$n\" > \"{}\"\n  if [ \"$n\" -eq 1 ]; then\n    cp \"{}\" \"$out\"\n  else\n    if [ -e \"$out\" ]; then\n      printf 'exists\\n' >> \"{}\"\n    else\n      printf 'missing\\n' >> \"{}\"\n    fi\n    if [ \"$n\" -gt 3 ]; then\n      exec sleep 5\n    fi\n  fi\n  exit 0\nfi\nexit 1\n",
+            xcrun_log.display(),
+            count_file.display(),
+            count_file.display(),
+            frame_file.display(),
+            existed_log.display(),
+            existed_log.display(),
+        ),
+    );
+    let bridges = &h.server.state().batch3_state.live_surface_bridges;
+    bridges.set_test_tool_path("xcrun", Some(fake_xcrun));
+
+    let (status, created) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "ios",
+            "targetId": udid,
+            "viewerMode": "docked",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let surface_id = created["surfaceId"]
+        .as_str()
+        .expect("surfaceId")
+        .to_string();
+
+    let (_, ticket_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let ticket = ticket_body["ticket"].as_str().expect("ticket");
+    let mut ws = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={ticket}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("ios ws");
+    let _ready = recv_next_message_of_type(&mut ws, "ready").await;
+
+    let mut saw_live = false;
+    let mut first_frame_hdr: Option<LiveSurfaceFrameHeader> = None;
+    let mut binary_frames = 0usize;
+    let mut acked = false;
+    let mut saw_reconnecting = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Binary(bytes))) => {
+                    binary_frames += 1;
+                    assert_eq!(
+                        binary_frames, 1,
+                        "stale frame must not be re-emitted after empty capture"
+                    );
+                    let (hdr, _) = decode_live_surface_frame(&bytes).expect("decode afls jpeg");
+                    assert_eq!(hdr.codec, LiveSurfaceFrameCodec::Jpeg);
+                    first_frame_hdr = Some(hdr);
+                }
+                Some(Ok(Message::Text(txt))) => {
+                    let val: Value = serde_json::from_str(&txt).expect("parse ws json");
+                    if val["type"].as_str() == Some("state") {
+                        match val["state"].as_str() {
+                            Some("live") => saw_live = true,
+                            Some("reconnecting") => {
+                                assert_eq!(
+                                    val["reasonCode"].as_str(),
+                                    Some("invalid_frame"),
+                                    "{val}"
+                                );
+                                saw_reconnecting = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some(Ok(Message::Ping(_))) => continue,
+                other => panic!("unexpected ws item: {other:?}"),
+            }
+            if !acked
+                && saw_live
+                && let Some(hdr) = first_frame_hdr.as_ref()
+            {
+                ws.send(Message::Text(
+                    json!({
+                        "type": "frame.ack",
+                        "generation": hdr.generation,
+                        "frameSeq": hdr.frame_seq
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .expect("send frame.ack");
+                acked = true;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for invalid_frame reconnecting state");
+
+    assert!(saw_live);
+    assert!(acked);
+    assert!(saw_reconnecting);
+    assert_eq!(binary_frames, 1);
+
+    let existed = fs::read_to_string(&existed_log).expect("read existed log");
+    let lines: Vec<&str> = existed.lines().collect();
+    assert!(!lines.is_empty());
+    assert!(
+        lines.iter().all(|line| *line == "missing"),
+        "expected missing frame before each retry, got: {lines:?}"
+    );
+
+    let (del_status, _) = http_json(
+        h.server.port(),
+        Method::DELETE,
+        &format!("/api/live-surfaces/{surface_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del_status, StatusCode::OK);
+    let _ended = recv_next_message_of_type(&mut ws, "ended").await;
+
+    let xcrun_text = fs::read_to_string(&xcrun_log).expect("read xcrun log");
+    let prefix = format!("simctl io {udid} screenshot --type=jpeg ");
+    let frame_arg = xcrun_text
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .expect("screenshot invocation logged");
+    assert_ne!(frame_arg, "-");
+    let capture_dir = PathBuf::from(frame_arg)
+        .parent()
+        .expect("capture dir parent")
+        .to_path_buf();
+    let mut cleaned = false;
+    for _ in 0..40 {
+        if !capture_dir.exists() {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        cleaned,
+        "capture temp dir was not removed: {}",
+        capture_dir.display()
+    );
 
     let _ = fs::remove_dir_all(&tool_dir);
     h.shutdown().await;
