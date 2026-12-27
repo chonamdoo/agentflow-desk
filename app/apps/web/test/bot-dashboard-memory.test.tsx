@@ -71,6 +71,7 @@ function makeNote(overrides: Partial<Record<string, unknown>> = {}) {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   useLocaleStore.setState({ language: "en" });
   useConnectionStore.getState().resetHostConnection();
@@ -968,6 +969,7 @@ describe("BotMemoryPanel and memory API", () => {
     const revoked = makeNote({ noteId: "gone", title: "Revoked note" });
     const list = (notes: readonly unknown[]) => jsonResp({ botId: "bot-1", notes, items: notes });
     const pending: ((response: Response) => void)[] = [];
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
       .mockImplementation(() =>
@@ -979,11 +981,13 @@ describe("BotMemoryPanel and memory API", () => {
     await waitFor(() => expect(pending).toHaveLength(1));
 
     const synced = syncRemoteBotMemory(queryClient, "bot-1", new Set(["gone"]));
-    await Promise.race([synced, new Promise((resolve) => setTimeout(resolve, 200))]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
     await act(async () => {
       pending[0]?.(list([kept, revoked]));
       await synced;
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await vi.advanceTimersByTimeAsync(0);
     });
 
     expect(await screen.findByText("Kept note")).toBeTruthy();

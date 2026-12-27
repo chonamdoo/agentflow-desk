@@ -625,6 +625,53 @@ describe("C03 #822 disconnected stream cancel and late chunk / completion guards
     expect(getHealth.mock.calls.length).toBe(callsAfterStop);
   });
 
+  it("relaxes the heartbeat to 30s only while the socket is open and the tab is hidden, and probes at once on return", async () => {
+    vi.useFakeTimers();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const base = createMockClient();
+    const listeners = new Set<(state: "connecting" | "open" | "closed") => void>();
+    const getHealth = vi.fn(() => base.getHealth());
+    const client: CodeDenClient = {
+      ...base,
+      getHealth,
+      onConnectionChange: (listener) => {
+        listeners.add(listener);
+        listener("open");
+        return () => listeners.delete(listener);
+      },
+    };
+    const stop = startHostHeartbeat(client, new QueryClient());
+    const probesDuring = async (run: () => void, ms: number) => {
+      const before = getHealth.mock.calls.length;
+      run();
+      await vi.advanceTimersByTimeAsync(ms);
+      return getHealth.mock.calls.length - before;
+    };
+    const idle = () => undefined;
+    const socket = (state: "open" | "closed") => () => {
+      for (const listener of listeners) listener(state);
+    };
+    const visible = (shown: boolean) => () => {
+      hidden.mockReturnValue(!shown);
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+
+    try {
+      expect(await probesDuring(idle, 5_000)).toBe(1);
+      expect(await probesDuring(visible(false), 25_000)).toBe(0);
+      expect(await probesDuring(idle, 5_000)).toBe(1);
+      expect(await probesDuring(socket("closed"), 0)).toBe(1);
+      expect(await probesDuring(idle, 5_000)).toBe(1);
+      expect(await probesDuring(socket("open"), 25_000)).toBe(0);
+      expect(await probesDuring(visible(true), 0)).toBe(1);
+      expect(await probesDuring(idle, 5_000)).toBe(1);
+    } finally {
+      stop();
+      hidden.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("restores StartComposer failed draft only to its originating project draft key after switching project", async () => {
     const deferred = Promise.withResolvers<{ sessionId: string; status: "sent" }>();
     const base = createMockClient();

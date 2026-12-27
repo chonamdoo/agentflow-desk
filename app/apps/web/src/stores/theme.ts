@@ -66,13 +66,6 @@ export function getThemeRuntimeMeta(): Readonly<ThemeRuntimeMeta> {
   return runtimeMeta;
 }
 
-export function resetThemeRuntimeMetaForTest(source: ThemeSource = "default"): void {
-  setSystemScheme(readSystemScheme());
-  runtimeMeta.source = source;
-  runtimeMeta.choiceGeneration = 0;
-  runtimeMeta.pendingUserPreference = null;
-}
-
 export function hydrateThemeFromServer(
   preference: ThemePreference,
   expectedGeneration?: number,

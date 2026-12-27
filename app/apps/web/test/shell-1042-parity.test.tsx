@@ -180,6 +180,7 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     offReports.view.unmount();
 
     seenQueries.length = 0;
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     const onReports = mountAt("/reports", true);
     await waitFor(() => expect(seenQueries).toHaveLength(2));
     await act(async () => {
@@ -187,7 +188,9 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
       emit(failedEvent(3));
     });
     await waitFor(() => expect(seenQueries).toHaveLength(4));
-    await new Promise((resolve) => setTimeout(resolve, 350));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
     expect(seenQueries).toHaveLength(4);
     expect(seenQueries.slice(2).filter((q) => q.from === range30d.from)).toHaveLength(1);
     expect(seenQueries.slice(2).filter((q) => q.tzOffsetMinutes !== undefined)).toHaveLength(1);
