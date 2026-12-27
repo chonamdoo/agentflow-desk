@@ -1209,6 +1209,7 @@ enum BlobReadOutcome {
     Failed,
 }
 
+#[cfg(test)]
 async fn git_show_blob_bytes(
     workdir: &Path,
     blob_oid: &str,
@@ -1233,21 +1234,48 @@ async fn git_show_blob_bytes(
     }
 }
 
-async fn git_hash_blob_bytes(workdir: &Path, bytes: Vec<u8>) -> Option<String> {
-    let out = run_git_with_timeout_and_stdin(
-        workdir,
-        &["hash-object", "--stdin"],
-        true,
-        GIT_COMMAND_TIMEOUT,
-        Some(bytes),
-    )
-    .await
-    .ok()?;
-    if !out.status.success() {
-        return None;
+async fn git_show_blob_bytes_pinned(
+    boundary: &PinnedGitBoundary,
+    blob_oid: &str,
+    expected_size: Option<u64>,
+) -> Result<BlobReadOutcome, PinnedGitError> {
+    if expected_size.is_some_and(|size| size > MAX_UNTRACKED_DIFF_FILE_BYTES as u64) {
+        return Ok(BlobReadOutcome::Oversized);
     }
-    let oid = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    crate::git_checkpoint::is_valid_oid(&oid).then_some(oid)
+    if !crate::git_checkpoint::is_valid_oid(blob_oid) {
+        return Ok(BlobReadOutcome::Failed);
+    }
+    match boundary
+        .run_readonly_bounded_stdout(
+            &["cat-file", "blob", blob_oid],
+            MAX_UNTRACKED_DIFF_FILE_BYTES,
+        )
+        .await
+    {
+        Ok(Some(out)) if out.status.success() => Ok(BlobReadOutcome::Bytes(out.stdout)),
+        Ok(None) => Ok(BlobReadOutcome::Oversized),
+        Ok(Some(_)) => Ok(BlobReadOutcome::Failed),
+        Err(err @ PinnedGitError::Changed(_)) => Err(err),
+        Err(PinnedGitError::CommandFailed(_)) => Ok(BlobReadOutcome::Failed),
+    }
+}
+
+async fn git_hash_blob_bytes_pinned(
+    boundary: &PinnedGitBoundary,
+    bytes: Vec<u8>,
+) -> Result<Option<String>, PinnedGitError> {
+    match boundary.run_stdin(&["hash-object", "--stdin"], bytes).await {
+        Ok(out) if out.status.success() => {
+            let Ok(text) = String::from_utf8(out.stdout) else {
+                return Ok(None);
+            };
+            let oid = text.trim().to_string();
+            Ok(crate::git_checkpoint::is_valid_oid(&oid).then_some(oid))
+        }
+        Ok(_) => Ok(None),
+        Err(err @ PinnedGitError::Changed(_)) => Err(err),
+        Err(PinnedGitError::CommandFailed(_)) => Ok(None),
+    }
 }
 
 fn open_regular_under_root_no_follow(
@@ -2326,31 +2354,39 @@ fn parse_git_status_output_z(
     (branch, ahead, behind, files, truncated)
 }
 
-async fn run_git_status_porcelain_z(workdir: &Path) -> Result<(Vec<u8>, bool), String> {
+async fn run_git_status_porcelain_z(
+    boundary: &PinnedGitBoundary,
+) -> Result<(Vec<u8>, bool), PinnedGitError> {
     use tokio::io::AsyncReadExt;
 
+    boundary.verify().await?;
     let mut cmd = crate::git_env::git_tokio_command();
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .args([
+            boundary.git_dir_arg.as_str(),
+            boundary.work_tree_arg.as_str(),
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
             "status",
             "--porcelain=v1",
             "-b",
             "-z",
             "--untracked-files=all",
         ])
-        .current_dir(workdir)
+        .current_dir(&boundary.workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to spawn git: {e}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to capture git status stdout".to_string())?;
+        .map_err(|e| PinnedGitError::CommandFailed(format!("Failed to spawn git: {e}")))?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        PinnedGitError::CommandFailed("Failed to capture git status stdout".to_string())
+    })?;
     let stderr_handle = child.stderr.take().map(|err_pipe| {
         tokio::spawn(async move {
             let mut err_buf = Vec::new();
@@ -2366,10 +2402,9 @@ async fn run_git_status_porcelain_z(workdir: &Path) -> Result<(Vec<u8>, bool), S
         let mut nul_count = 0usize;
         let max_nul_budget = MAX_GIT_STATUS_FILES.saturating_mul(2).saturating_add(16);
         loop {
-            let n = stdout
-                .read(&mut chunk)
-                .await
-                .map_err(|e| format!("Failed reading git status stdout: {e}"))?;
+            let n = stdout.read(&mut chunk).await.map_err(|e| {
+                PinnedGitError::CommandFailed(format!("Failed reading git status stdout: {e}"))
+            })?;
             if n == 0 {
                 break;
             }
@@ -2386,7 +2421,7 @@ async fn run_git_status_porcelain_z(workdir: &Path) -> Result<(Vec<u8>, bool), S
                 break;
             }
         }
-        Ok::<(Vec<u8>, bool), String>((buf, stdout_truncated))
+        Ok::<(Vec<u8>, bool), PinnedGitError>((buf, stdout_truncated))
     };
 
     let (mut buf, stdout_truncated) = match tokio::time::timeout(GIT_STATUS_TIMEOUT, read_fut).await
@@ -2395,7 +2430,9 @@ async fn run_git_status_porcelain_z(workdir: &Path) -> Result<(Vec<u8>, bool), S
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            return Err("git status timed out".to_string());
+            return Err(PinnedGitError::CommandFailed(
+                "git status timed out".to_string(),
+            ));
         }
     };
 
@@ -2403,6 +2440,7 @@ async fn run_git_status_porcelain_z(workdir: &Path) -> Result<(Vec<u8>, bool), S
         drop(stdout);
         let _ = child.kill().await;
         let _ = child.wait().await;
+        boundary.verify().await?;
         if let Some(last_nul) = buf.iter().rposition(|&b| b == 0) {
             buf.truncate(last_nul + 1);
         } else {
@@ -2413,19 +2451,28 @@ async fn run_git_status_porcelain_z(workdir: &Path) -> Result<(Vec<u8>, bool), S
 
     let status = match tokio::time::timeout(GIT_STATUS_TIMEOUT, child.wait()).await {
         Ok(Ok(st)) => st,
-        Ok(Err(e)) => return Err(format!("Failed waiting for git status: {e}")),
+        Ok(Err(e)) => {
+            return Err(PinnedGitError::CommandFailed(format!(
+                "Failed waiting for git status: {e}"
+            )));
+        }
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            return Err("git status timed out".to_string());
+            return Err(PinnedGitError::CommandFailed(
+                "git status timed out".to_string(),
+            ));
         }
     };
+    boundary.verify().await?;
     if !status.success() {
         let stderr_bytes = match stderr_handle {
             Some(h) => h.await.unwrap_or_default(),
             None => Vec::new(),
         };
-        return Err(String::from_utf8_lossy(&stderr_bytes).into_owned());
+        return Err(PinnedGitError::CommandFailed(
+            String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        ));
     }
     Ok((buf, false))
 }
@@ -2477,14 +2524,16 @@ fn unescape_git_c_quoted_path(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-fn strip_diff_header_prefix_and_unescape(raw: &str, prefix: &str) -> Option<String> {
-    let trimmed = raw.strip_suffix('\t').unwrap_or(raw);
-    if let Some(rest) = trimmed.strip_prefix(prefix) {
+fn strip_diff_header_prefix_and_unescape(raw: &str, marker: &str, side: &str) -> Option<String> {
+    let after_marker = raw.strip_prefix(marker)?;
+    let trimmed = after_marker.strip_suffix('\t').unwrap_or(after_marker);
+    if let Some(rest) = trimmed.strip_prefix(side) {
         return Some(unescape_git_c_quoted_path(rest));
     }
-    if trimmed.starts_with('"')
+    if trimmed.len() >= 2
+        && trimmed.starts_with('"')
         && trimmed.ends_with('"')
-        && let Some(inner) = unescape_git_c_quoted_path(trimmed).strip_prefix(prefix)
+        && let Some(inner) = unescape_git_c_quoted_path(trimmed).strip_prefix(side)
     {
         return Some(inner.to_string());
     }
@@ -2524,12 +2573,18 @@ fn split_unified_diff_by_file(raw: &str) -> Vec<(String, String, &str)> {
         let section = &raw[*start..end];
         let header = section.lines().next().unwrap_or("");
         let mut path = parse_diff_git_header_b_path(header);
-        for line in section.lines().skip(1).take(6) {
-            if let Some(p) = strip_diff_header_prefix_and_unescape(line, "+++ b/") {
+        for line in section.lines().skip(1) {
+            if line.starts_with("@@")
+                || line == "GIT binary patch"
+                || line.starts_with("Binary files ")
+            {
+                break;
+            }
+            if let Some(p) = strip_diff_header_prefix_and_unescape(line, "+++ ", "b/") {
                 path = p;
                 break;
             }
-            if let Some(p) = strip_diff_header_prefix_and_unescape(line, "--- a/")
+            if let Some(p) = strip_diff_header_prefix_and_unescape(line, "--- ", "a/")
                 && path.is_empty()
             {
                 path = p;
@@ -2764,29 +2819,41 @@ fn applied_diff_file(record: &Value) -> Option<Value> {
 }
 
 async fn append_untracked_files_to_diff(
-    workdir: &Path,
-    workdir_handle: &af_skill_bundle::fs_no_follow::PinnedDirHandle,
-    repo_prefix: &str,
+    boundary: &PinnedGitBoundary,
+    use_toplevel: bool,
     diff_text: &mut String,
     files: &mut Vec<Value>,
     track_policy_truncation: bool,
     omit_oversized: bool,
     patch_budget_used: &mut usize,
-) -> (bool, bool) {
-    let Ok(out) = run_git_readonly(
-        workdir,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )
-    .await
-    else {
-        return (false, false);
+) -> Result<(bool, bool), PinnedGitError> {
+    let (scan_dir, root_handle, repo_prefix) = if use_toplevel {
+        (
+            boundary.toplevel.as_path(),
+            boundary.try_clone_toplevel_handle()?,
+            "",
+        )
+    } else {
+        (
+            boundary.workdir.as_path(),
+            boundary.try_clone_workdir_handle()?,
+            boundary.repo_prefix.as_str(),
+        )
+    };
+    let out = match boundary
+        .run_readonly_in(
+            scan_dir,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )
+        .await
+    {
+        Ok(out) => out,
+        Err(err @ PinnedGitError::Changed(_)) => return Err(err),
+        Err(PinnedGitError::CommandFailed(_)) => return Ok((false, false)),
     };
     if !out.status.success() {
-        return (false, false);
+        return Ok((false, false));
     }
-    let Ok(root_handle) = workdir_handle.try_clone_cloexec() else {
-        return (false, false);
-    };
     let existing_paths: std::collections::HashSet<String> = files
         .iter()
         .filter_map(|f| {
@@ -2929,7 +2996,7 @@ async fn append_untracked_files_to_diff(
         })
         .await
     else {
-        return (false, false);
+        return Ok((false, false));
     };
     *patch_budget_used = new_count;
     if !extra_diff.is_empty() {
@@ -2939,7 +3006,7 @@ async fn append_untracked_files_to_diff(
         diff_text.push_str(&extra_diff);
     }
     files.extend(extra_files);
-    (policy_truncated, any_truncated)
+    Ok((policy_truncated, any_truncated))
 }
 
 fn load_diff_turns(
@@ -3144,14 +3211,14 @@ async fn belongs_to_allowed_project(
 async fn load_phone_project_paths(
     ctx: &Batch3Context<'_>,
     project_id: &str,
-) -> Result<Option<Vec<(PathBuf, bool)>>, Response<Full<Bytes>>> {
+) -> Result<Option<Vec<(PathBuf, bool)>>, Box<Response<Full<Bytes>>>> {
     if !crate::http_primitives::is_valid_mobile_scope(ctx.actor) {
         return Ok(None);
     }
     let scope = match ctx.as_batch1().recall_scope {
         Ok(RecallProjectScope::Unrestricted) => return Ok(None),
         Ok(scope) => scope,
-        Err(err) => return Err(err.into_response(ctx.csp_host, ctx.skip_csp)),
+        Err(err) => return Err(Box::new(err.into_response(ctx.csp_host, ctx.skip_csp))),
     };
     let id = project_id.to_string();
     let projects = match run_db(ctx.db, move |db| {
@@ -3171,7 +3238,7 @@ async fn load_phone_project_paths(
     .await
     {
         Ok(found) => found,
-        Err(err) => return Err(db_error_response(err, &ctx.as_batch1())),
+        Err(err) => return Err(Box::new(db_error_response(err, &ctx.as_batch1()))),
     };
     Ok(Some(projects))
 }
@@ -3236,7 +3303,7 @@ async fn refuse_scoped_diff_monorepo_escape(
     let projects = match load_phone_project_paths(ctx, project_id).await {
         Ok(Some(found)) => found,
         Ok(None) => return None,
-        Err(resp) => return Some(resp),
+        Err(resp) => return Some(*resp),
     };
     match within_allowed_monorepo_prefix(workdir, workdir_prefix, projects).await {
         Ok(true) => None,
@@ -3261,7 +3328,7 @@ async fn refuse_phone_outside_folder(
     let projects = match load_phone_project_paths(ctx, project_id).await {
         Ok(Some(found)) => found,
         Ok(None) => return None,
-        Err(resp) => return Some(resp),
+        Err(resp) => return Some(*resp),
     };
     match belongs_to_allowed_project(workdir, projects).await {
         Ok(true) => None,
@@ -3316,7 +3383,7 @@ async fn resolve_compare_target_session(
         af_desk_db::models::SessionRecord,
         Vec<af_desk_db::derived_sessions::CheckpointRecord>,
     ),
-    Response<Full<Bytes>>,
+    Box<Response<Full<Bytes>>>,
 > {
     let Some(other_id) = body
         .get("sessionId")
@@ -3325,11 +3392,11 @@ async fn resolve_compare_target_session(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
     else {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "비교할 대화를 지정해 주세요.",
-        ));
+        )));
     };
     let scope = crate::routes_batch3::request_read_scope(ctx);
     let is_restricted = scope.is_restricted();
@@ -3350,12 +3417,474 @@ async fn resolve_compare_target_session(
     .await;
     match lookup {
         Ok(Some(found)) => Ok(found),
-        Ok(None) => Err(ctx.err(
+        Ok(None) => Err(Box::new(ctx.err(
             StatusCode::NOT_FOUND,
             "session_not_found",
             &format!("No such session {other_id}"),
-        )),
-        Err(err) => Err(db_error_response(err, &ctx.as_batch1())),
+        ))),
+        Err(err) => Err(Box::new(db_error_response(err, &ctx.as_batch1()))),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DotGitEntry {
+    Dir(af_skill_bundle::fs_no_follow::DirIdentity),
+    GitFile {
+        id: af_skill_bundle::fs_no_follow::DirIdentity,
+        target: PathBuf,
+    },
+}
+
+#[derive(Debug)]
+enum PinnedGitError {
+    Changed(String),
+    CommandFailed(String),
+}
+
+impl PinnedGitError {
+    fn into_diff_response(self, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+        match self {
+            Self::Changed(msg) => ctx.err(StatusCode::FORBIDDEN, "project_forbidden", &msg),
+            Self::CommandFailed(msg) => {
+                ctx.err(StatusCode::INTERNAL_SERVER_ERROR, "git_diff_failed", &msg)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PinnedGitInitError {
+    NotARepo,
+    Changed(String),
+}
+
+#[derive(Debug, Clone)]
+struct PinnedGitSnapshot {
+    workdir: PathBuf,
+    workdir_id: af_skill_bundle::fs_no_follow::DirIdentity,
+    toplevel: PathBuf,
+    toplevel_id: af_skill_bundle::fs_no_follow::DirIdentity,
+    git_dir: PathBuf,
+    git_dir_id: af_skill_bundle::fs_no_follow::DirIdentity,
+    git_common_dir: PathBuf,
+    git_common_dir_id: af_skill_bundle::fs_no_follow::DirIdentity,
+    dot_git: DotGitEntry,
+    repo_prefix: String,
+}
+
+struct PinnedGitBoundary {
+    workdir: PathBuf,
+    workdir_id: af_skill_bundle::fs_no_follow::DirIdentity,
+    workdir_handle: af_skill_bundle::fs_no_follow::PinnedDirHandle,
+    toplevel: PathBuf,
+    toplevel_id: af_skill_bundle::fs_no_follow::DirIdentity,
+    toplevel_handle: af_skill_bundle::fs_no_follow::PinnedDirHandle,
+    git_dir: PathBuf,
+    git_dir_id: af_skill_bundle::fs_no_follow::DirIdentity,
+    _git_dir_handle: af_skill_bundle::fs_no_follow::PinnedDirHandle,
+    git_common_dir: PathBuf,
+    git_common_dir_id: af_skill_bundle::fs_no_follow::DirIdentity,
+    _git_common_dir_handle: af_skill_bundle::fs_no_follow::PinnedDirHandle,
+    dot_git: DotGitEntry,
+    repo_prefix: String,
+    git_dir_arg: String,
+    work_tree_arg: String,
+}
+
+fn file_identity_from_metadata(meta: &fs::Metadata) -> af_skill_bundle::fs_no_follow::DirIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        af_skill_bundle::fs_no_follow::DirIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        af_skill_bundle::fs_no_follow::DirIdentity { dev: 0, ino: 0 }
+    }
+}
+
+fn inspect_dot_git_entry(
+    toplevel: &Path,
+    toplevel_handle: &af_skill_bundle::fs_no_follow::PinnedDirHandle,
+    expected_git_dir_id: af_skill_bundle::fs_no_follow::DirIdentity,
+) -> Option<DotGitEntry> {
+    if let Ok(dot_git_dir) = toplevel_handle.open_child_dir_no_follow(".git") {
+        let id = dot_git_dir.identity().ok()?;
+        return (id == expected_git_dir_id).then_some(DotGitEntry::Dir(id));
+    }
+    let (mut file, meta) = toplevel_handle
+        .open_child_regular_file_no_follow(".git")
+        .ok()?;
+    const MAX_GITFILE_BYTES: u64 = 4096;
+    if meta.len() > MAX_GITFILE_BYTES {
+        return None;
+    }
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    (&mut file)
+        .take(MAX_GITFILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_GITFILE_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let raw_target = text
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("gitdir: ")?;
+    if raw_target.is_empty() || raw_target.contains('\0') {
+        return None;
+    }
+    let target_path = Path::new(raw_target);
+    let candidate = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        let joined = toplevel.join(target_path);
+        fs::canonicalize(&joined).ok()?
+    };
+    let (target_handle, resolved) =
+        af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&candidate).ok()?;
+    let resolved_id = target_handle.identity().ok()?;
+    if resolved_id != expected_git_dir_id {
+        return None;
+    }
+    Some(DotGitEntry::GitFile {
+        id: file_identity_from_metadata(&meta),
+        target: resolved,
+    })
+}
+
+fn verify_pinned_git_snapshot(snapshot: &PinnedGitSnapshot) -> bool {
+    if !verify_pinned_dir_identity(&snapshot.workdir, snapshot.workdir_id)
+        || !verify_pinned_dir_identity(&snapshot.toplevel, snapshot.toplevel_id)
+        || !verify_pinned_dir_identity(&snapshot.git_dir, snapshot.git_dir_id)
+        || !verify_pinned_dir_identity(&snapshot.git_common_dir, snapshot.git_common_dir_id)
+    {
+        return false;
+    }
+    let Ok((toplevel_reopened, _)) =
+        af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&snapshot.toplevel)
+    else {
+        return false;
+    };
+    if inspect_dot_git_entry(&snapshot.toplevel, &toplevel_reopened, snapshot.git_dir_id).as_ref()
+        != Some(&snapshot.dot_git)
+    {
+        return false;
+    }
+    if !snapshot.repo_prefix.is_empty()
+        && !verify_pinned_dir_identity(
+            &snapshot.toplevel.join(&snapshot.repo_prefix),
+            snapshot.workdir_id,
+        )
+    {
+        return false;
+    }
+    true
+}
+
+impl PinnedGitBoundary {
+    fn snapshot(&self) -> PinnedGitSnapshot {
+        PinnedGitSnapshot {
+            workdir: self.workdir.clone(),
+            workdir_id: self.workdir_id,
+            toplevel: self.toplevel.clone(),
+            toplevel_id: self.toplevel_id,
+            git_dir: self.git_dir.clone(),
+            git_dir_id: self.git_dir_id,
+            git_common_dir: self.git_common_dir.clone(),
+            git_common_dir_id: self.git_common_dir_id,
+            dot_git: self.dot_git.clone(),
+            repo_prefix: self.repo_prefix.clone(),
+        }
+    }
+
+    fn try_clone_workdir_handle(
+        &self,
+    ) -> Result<af_skill_bundle::fs_no_follow::PinnedDirHandle, PinnedGitError> {
+        self.workdir_handle.try_clone_cloexec().map_err(|_| {
+            PinnedGitError::Changed("Session working directory could not be verified.".to_string())
+        })
+    }
+
+    fn try_clone_toplevel_handle(
+        &self,
+    ) -> Result<af_skill_bundle::fs_no_follow::PinnedDirHandle, PinnedGitError> {
+        self.toplevel_handle.try_clone_cloexec().map_err(|_| {
+            PinnedGitError::Changed("Session working directory could not be verified.".to_string())
+        })
+    }
+
+    async fn verify(&self) -> Result<(), PinnedGitError> {
+        let snapshot = self.snapshot();
+        let unchanged = tokio::task::spawn_blocking(move || verify_pinned_git_snapshot(&snapshot))
+            .await
+            .unwrap_or(false);
+        if unchanged {
+            Ok(())
+        } else {
+            Err(PinnedGitError::Changed(
+                "Session working directory changed during request.".to_string(),
+            ))
+        }
+    }
+
+    async fn open_and_verify(
+        workdir: PathBuf,
+        workdir_handle: af_skill_bundle::fs_no_follow::PinnedDirHandle,
+    ) -> Result<Self, PinnedGitInitError> {
+        let workdir_id = workdir_handle.identity().map_err(|_| {
+            PinnedGitInitError::Changed(
+                "Session working directory could not be verified.".to_string(),
+            )
+        })?;
+        let pre_path = workdir.clone();
+        if !tokio::task::spawn_blocking(move || verify_pinned_dir_identity(&pre_path, workdir_id))
+            .await
+            .unwrap_or(false)
+        {
+            return Err(PinnedGitInitError::Changed(
+                "Session working directory changed during request.".to_string(),
+            ));
+        }
+        let rev_out = run_git_readonly(
+            &workdir,
+            &[
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "rev-parse",
+                "--is-inside-work-tree",
+                "--show-toplevel",
+                "--show-prefix",
+                "--path-format=absolute",
+                "--git-dir",
+                "--git-common-dir",
+            ],
+        )
+        .await;
+        let post_path = workdir.clone();
+        if !tokio::task::spawn_blocking(move || verify_pinned_dir_identity(&post_path, workdir_id))
+            .await
+            .unwrap_or(false)
+        {
+            return Err(PinnedGitInitError::Changed(
+                "Session working directory changed during request.".to_string(),
+            ));
+        }
+        let out = match rev_out {
+            Ok(o) if o.status.success() => o,
+            _ => return Err(PinnedGitInitError::NotARepo),
+        };
+        let stdout = String::from_utf8(out.stdout).map_err(|_| PinnedGitInitError::NotARepo)?;
+        let mut lines = stdout.lines();
+        let Some("true") = lines.next() else {
+            return Err(PinnedGitInitError::NotARepo);
+        };
+        let Some(toplevel_raw) = lines.next() else {
+            return Err(PinnedGitInitError::NotARepo);
+        };
+        let Some(prefix_raw) = lines.next() else {
+            return Err(PinnedGitInitError::NotARepo);
+        };
+        let Some(git_dir_raw) = lines.next() else {
+            return Err(PinnedGitInitError::NotARepo);
+        };
+        let Some(git_common_dir_raw) = lines.next() else {
+            return Err(PinnedGitInitError::NotARepo);
+        };
+        let repo_prefix = prefix_raw.to_string();
+        let toplevel_path = PathBuf::from(toplevel_raw);
+        let git_dir_path = PathBuf::from(git_dir_raw);
+        let git_common_dir_path = PathBuf::from(git_common_dir_raw);
+        if !toplevel_path.is_absolute()
+            || !git_dir_path.is_absolute()
+            || !git_common_dir_path.is_absolute()
+        {
+            return Err(PinnedGitInitError::Changed(
+                "Session git boundary could not be verified.".to_string(),
+            ));
+        }
+        let prefix_for_verify = repo_prefix.clone();
+        let pinned_handles = tokio::task::spawn_blocking(move || {
+            let (toplevel_handle, toplevel) =
+                af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&toplevel_path)
+                    .ok()?;
+            let toplevel_id = toplevel_handle.identity().ok()?;
+            let (git_dir_handle, git_dir) =
+                af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&git_dir_path)
+                    .ok()?;
+            let git_dir_id = git_dir_handle.identity().ok()?;
+            let (git_common_dir_handle, git_common_dir) =
+                af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(
+                    &git_common_dir_path,
+                )
+                .ok()?;
+            let git_common_dir_id = git_common_dir_handle.identity().ok()?;
+            let dot_git = inspect_dot_git_entry(&toplevel, &toplevel_handle, git_dir_id)?;
+            if prefix_for_verify.is_empty() {
+                if toplevel_id != workdir_id {
+                    return None;
+                }
+            } else if !verify_pinned_dir_identity(&toplevel.join(&prefix_for_verify), workdir_id) {
+                return None;
+            }
+            let git_dir_str = git_dir.to_str()?.to_string();
+            let toplevel_str = toplevel.to_str()?.to_string();
+            Some((
+                toplevel,
+                toplevel_id,
+                toplevel_handle,
+                git_dir,
+                git_dir_id,
+                git_dir_handle,
+                git_common_dir,
+                git_common_dir_id,
+                git_common_dir_handle,
+                dot_git,
+                format!("--git-dir={git_dir_str}"),
+                format!("--work-tree={toplevel_str}"),
+            ))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some((
+            toplevel,
+            toplevel_id,
+            toplevel_handle,
+            git_dir,
+            git_dir_id,
+            git_dir_handle,
+            git_common_dir,
+            git_common_dir_id,
+            git_common_dir_handle,
+            dot_git,
+            git_dir_arg,
+            work_tree_arg,
+        )) = pinned_handles
+        else {
+            return Err(PinnedGitInitError::Changed(
+                "Session git boundary could not be verified.".to_string(),
+            ));
+        };
+        Ok(Self {
+            workdir,
+            workdir_id,
+            workdir_handle,
+            toplevel,
+            toplevel_id,
+            toplevel_handle,
+            git_dir,
+            git_dir_id,
+            _git_dir_handle: git_dir_handle,
+            git_common_dir,
+            git_common_dir_id,
+            _git_common_dir_handle: git_common_dir_handle,
+            dot_git,
+            repo_prefix,
+            git_dir_arg,
+            work_tree_arg,
+        })
+    }
+
+    fn build_repo_args<'a>(&'a self, args: &'a [&'a str]) -> Vec<&'a str> {
+        let mut full = Vec::with_capacity(args.len() + 6);
+        full.push(self.git_dir_arg.as_str());
+        full.push(self.work_tree_arg.as_str());
+        full.push("-c");
+        full.push("core.fsmonitor=false");
+        full.push("-c");
+        full.push("core.hooksPath=/dev/null");
+        full.extend_from_slice(args);
+        full
+    }
+
+    async fn run_readonly(&self, args: &[&str]) -> Result<std::process::Output, PinnedGitError> {
+        self.run_readonly_in(&self.workdir, args).await
+    }
+
+    async fn run_readonly_in(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+    ) -> Result<std::process::Output, PinnedGitError> {
+        self.verify().await?;
+        let full_args = self.build_repo_args(args);
+        let result = run_git_readonly(cwd, &full_args)
+            .await
+            .map_err(PinnedGitError::CommandFailed);
+        self.verify().await?;
+        result
+    }
+
+    async fn run_readonly_capped(
+        &self,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        max_stdout_bytes: usize,
+    ) -> Result<CappedGitOutput, PinnedGitError> {
+        self.verify().await?;
+        let full_args = self.build_repo_args(args);
+        let result = run_git_readonly_capped(&self.workdir, &full_args, envs, max_stdout_bytes)
+            .await
+            .map_err(PinnedGitError::CommandFailed);
+        self.verify().await?;
+        result
+    }
+
+    async fn run_readonly_bounded_stdout(
+        &self,
+        args: &[&str],
+        max_stdout_bytes: usize,
+    ) -> Result<Option<std::process::Output>, PinnedGitError> {
+        self.verify().await?;
+        let full_args = self.build_repo_args(args);
+        let result = run_git_readonly_bounded_stdout(&self.workdir, &full_args, max_stdout_bytes)
+            .await
+            .map_err(PinnedGitError::CommandFailed);
+        self.verify().await?;
+        result
+    }
+
+    async fn run_stdin(
+        &self,
+        args: &[&str],
+        stdin_bytes: Vec<u8>,
+    ) -> Result<std::process::Output, PinnedGitError> {
+        self.verify().await?;
+        let full_args = self.build_repo_args(args);
+        let result = run_git_with_timeout_and_stdin(
+            &self.workdir,
+            &full_args,
+            true,
+            GIT_COMMAND_TIMEOUT,
+            Some(stdin_bytes),
+        )
+        .await
+        .map_err(PinnedGitError::CommandFailed);
+        self.verify().await?;
+        result
+    }
+
+    async fn run_no_index(&self, args: &[&str]) -> Result<std::process::Output, PinnedGitError> {
+        self.verify().await?;
+        let mut full_args = Vec::with_capacity(args.len() + 4);
+        full_args.push("-c");
+        full_args.push("core.fsmonitor=false");
+        full_args.push("-c");
+        full_args.push("core.hooksPath=/dev/null");
+        full_args.extend_from_slice(args);
+        let result = run_git_readonly(&self.workdir, &full_args)
+            .await
+            .map_err(PinnedGitError::CommandFailed);
+        self.verify().await?;
+        result
     }
 }
 
@@ -3370,52 +3899,31 @@ fn verify_pinned_dir_identity(
     reopened.identity().is_ok_and(|current| current == expected)
 }
 
-async fn ensure_pinned_dir_unchanged(
-    ctx: &Batch3Context<'_>,
-    workdir: &Path,
-    expected: af_skill_bundle::fs_no_follow::DirIdentity,
-) -> Result<(), Response<Full<Bytes>>> {
-    let path_owned = workdir.to_path_buf();
-    let unchanged =
-        tokio::task::spawn_blocking(move || verify_pinned_dir_identity(&path_owned, expected))
-            .await
-            .unwrap_or(false);
-    if unchanged {
-        Ok(())
-    } else {
-        Err(ctx.err(
-            StatusCode::FORBIDDEN,
-            "project_forbidden",
-            "Session working directory changed during request.",
-        ))
-    }
-}
-
 async fn resolve_compare_target_commit(
     ctx: &Batch3Context<'_>,
     session: &af_desk_db::models::SessionRecord,
-    workdir: &Path,
+    boundary: &PinnedGitBoundary,
     other: &af_desk_db::models::SessionRecord,
     checkpoints: &[af_desk_db::derived_sessions::CheckpointRecord],
-) -> Result<(String, Value), Response<Full<Bytes>>> {
+) -> Result<(String, Value), Box<Response<Full<Bytes>>>> {
     if session.project_id.is_none() || other.project_id != session.project_id {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::CONFLICT,
             "different_project",
             "같은 프로젝트의 대화와만 비교할 수 있습니다.",
-        ));
+        )));
     }
     if other.runner_id != session.runner_id {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::CONFLICT,
             "different_runner",
             "같은 실행기의 대화와만 비교할 수 있습니다.",
-        ));
+        )));
     }
     if crate::http_primitives::is_valid_mobile_scope(ctx.actor) {
         match ctx.as_batch1().recall_scope {
             Ok(RecallProjectScope::Unrestricted) => {}
-            Err(err) => return Err(err.into_response(ctx.csp_host, ctx.skip_csp)),
+            Err(err) => return Err(Box::new(err.into_response(ctx.csp_host, ctx.skip_csp))),
             Ok(_) => {
                 let other_raw = match crate::session_runner::resolve_effective_session_cwd(
                     ctx.db,
@@ -3426,42 +3934,41 @@ async fn resolve_compare_target_commit(
                 {
                     Ok(raw) => PathBuf::from(raw),
                     Err(_) => {
-                        return Err(ctx.err(
+                        return Err(Box::new(ctx.err(
                             StatusCode::FORBIDDEN,
                             "project_forbidden",
                             "비교할 대화의 작업 폴더를 확인할 수 없습니다.",
-                        ));
+                        )));
                     }
                 };
                 let other_canon = match tokio::fs::canonicalize(&other_raw).await {
                     Ok(canon) if canon.is_dir() => canon,
                     _ => {
-                        return Err(ctx.err(
+                        return Err(Box::new(ctx.err(
                             StatusCode::FORBIDDEN,
                             "project_forbidden",
                             "비교할 대화의 작업 폴더를 확인할 수 없습니다.",
-                        ));
+                        )));
                     }
                 };
                 let other_owned = other_canon.clone();
-                let (other_resolved, other_id) = match tokio::task::spawn_blocking(move || {
+                let (other_resolved, other_handle) = match tokio::task::spawn_blocking(move || {
                     let (handle, resolved) =
                         af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(
                             &other_owned,
                         )
                         .ok()?;
-                    let id = handle.identity().ok()?;
-                    Some((resolved, id))
+                    Some((resolved, handle))
                 })
                 .await
                 {
                     Ok(Some(pair)) => pair,
                     _ => {
-                        return Err(ctx.err(
+                        return Err(Box::new(ctx.err(
                             StatusCode::FORBIDDEN,
                             "project_forbidden",
                             "비교할 대화의 작업 폴더를 확인할 수 없습니다.",
-                        ));
+                        )));
                     }
                 };
                 if let Some(refusal) = refuse_phone_outside_folder(
@@ -3471,79 +3978,137 @@ async fn resolve_compare_target_commit(
                 )
                 .await
                 {
-                    return Err(refusal);
+                    return Err(Box::new(refusal));
                 }
-                ensure_pinned_dir_unchanged(ctx, &other_resolved, other_id).await?;
-                let other_prefix_out =
-                    run_git_readonly(&other_resolved, &["rev-parse", "--show-prefix"]).await;
-                ensure_pinned_dir_unchanged(ctx, &other_resolved, other_id).await?;
-                let (other_prefix, _) =
-                    match resolve_diff_repo_prefix_from_output(other_prefix_out, true) {
-                        Ok(resolved) => resolved,
-                        Err((status, code, msg)) => return Err(ctx.err(status, code, &msg)),
+                let other_boundary =
+                    match PinnedGitBoundary::open_and_verify(other_resolved, other_handle).await {
+                        Ok(b) => b,
+                        Err(PinnedGitInitError::NotARepo) => {
+                            return Err(Box::new(ctx.err(
+                                StatusCode::FORBIDDEN,
+                                "project_forbidden",
+                                "비교할 대화의 작업 폴더를 확인할 수 없습니다.",
+                            )));
+                        }
+                        Err(PinnedGitInitError::Changed(msg)) => {
+                            return Err(Box::new(ctx.err(
+                                StatusCode::FORBIDDEN,
+                                "project_forbidden",
+                                &msg,
+                            )));
+                        }
                     };
+                let (other_prefix, _) = match resolve_diff_repo_prefix_from_output(
+                    Ok(std::process::Output {
+                        status: {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::process::ExitStatusExt;
+                                std::process::ExitStatus::from_raw(0)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                return Err(Box::new(ctx.err(
+                                    StatusCode::FORBIDDEN,
+                                    "project_forbidden",
+                                    "비교할 대화의 작업 폴더를 확인할 수 없습니다.",
+                                )));
+                            }
+                        },
+                        stdout: other_boundary.repo_prefix.as_bytes().to_vec(),
+                        stderr: Vec::new(),
+                    }),
+                    true,
+                ) {
+                    Ok(resolved) => resolved,
+                    Err((status, code, msg)) => return Err(Box::new(ctx.err(status, code, &msg))),
+                };
                 if let Some(refusal) = refuse_scoped_diff_monorepo_escape(
                     ctx,
                     other.project_id.as_deref().unwrap_or_default(),
-                    &other_resolved,
+                    &other_boundary.workdir,
                     &other_prefix,
                 )
                 .await
                 {
-                    return Err(refusal);
+                    return Err(Box::new(refusal));
                 }
-                ensure_pinned_dir_unchanged(ctx, &other_resolved, other_id).await?;
+                if let Err(err) = other_boundary.verify().await {
+                    return Err(Box::new(err.into_diff_response(ctx)));
+                }
             }
         }
     }
     let Some(latest_cp) = checkpoints.last() else {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::CONFLICT,
             "no_checkpoints",
             "비교할 대화에 저장된 체크포인트가 없습니다.",
-        ));
+        )));
+    };
+    let resolve_pinned_commit = |rev: &str| {
+        let target = format!("{rev}^{{commit}}");
+        async move {
+            match boundary
+                .run_readonly(&["rev-parse", "--verify", "--quiet", &target])
+                .await
+            {
+                Ok(out) if out.status.success() => {
+                    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    Ok((!sha.is_empty()).then_some(sha))
+                }
+                Ok(_) => Ok(None),
+                Err(err @ PinnedGitError::Changed(_)) => Err(err),
+                Err(PinnedGitError::CommandFailed(_)) => Ok(None),
+            }
+        }
     };
     let stored_commit = latest_cp.commit.trim();
     let ref_sha = if is_safe_git_ref(&latest_cp.ref_name) {
-        crate::isolated_git::git_resolve_commit(workdir, &latest_cp.ref_name).await
+        match resolve_pinned_commit(&latest_cp.ref_name).await {
+            Ok(sha) => sha,
+            Err(err) => return Err(Box::new(err.into_diff_response(ctx))),
+        }
     } else {
         None
     };
     let commit_sha = if !stored_commit.is_empty() {
         if !is_safe_git_ref(stored_commit) {
-            return Err(ctx.err(
+            return Err(Box::new(ctx.err(
                 StatusCode::NOT_FOUND,
                 "checkpoint_not_found",
                 "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
-            ));
+            )));
         }
-        let Some(stored_sha) =
-            crate::isolated_git::git_resolve_commit(workdir, stored_commit).await
-        else {
-            return Err(ctx.err(
-                StatusCode::NOT_FOUND,
-                "checkpoint_not_found",
-                "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
-            ));
+        let stored_sha = match resolve_pinned_commit(stored_commit).await {
+            Ok(Some(sha)) => sha,
+            Ok(None) => {
+                return Err(Box::new(ctx.err(
+                    StatusCode::NOT_FOUND,
+                    "checkpoint_not_found",
+                    "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
+                )));
+            }
+            Err(err) => return Err(Box::new(err.into_diff_response(ctx))),
         };
         if let Some(resolved_ref_sha) = ref_sha
             && resolved_ref_sha != stored_sha
         {
-            return Err(ctx.err(
+            return Err(Box::new(ctx.err(
                 StatusCode::CONFLICT,
                 "checkpoint_ref_mismatch",
                 "체크포인트 참조가 저장된 커밋과 일치하지 않습니다.",
-            ));
+            )));
         }
         stored_sha
     } else if let Some(resolved_ref_sha) = ref_sha {
         resolved_ref_sha
     } else {
-        return Err(ctx.err(
+        return Err(Box::new(ctx.err(
             StatusCode::NOT_FOUND,
             "checkpoint_not_found",
             "비교할 대화의 체크포인트 커밋을 저장소에서 찾을 수 없습니다.",
-        ));
+        )));
     };
     let against = json!({
         "sessionId": other.id,
@@ -3557,7 +4122,7 @@ async fn is_allowed_scoped_from_ref(
     ctx: &Batch3Context<'_>,
     session_id: &str,
     from_ref: &str,
-) -> Result<bool, Response<Full<Bytes>>> {
+) -> Result<bool, Box<Response<Full<Bytes>>>> {
     if !crate::routes_batch3::request_read_scope(ctx).is_restricted() {
         return Ok(true);
     }
@@ -3576,7 +4141,7 @@ async fn is_allowed_scoped_from_ref(
     .await
     {
         Ok(allowed) => Ok(allowed),
-        Err(err) => Err(db_error_response(err, &ctx.as_batch1())),
+        Err(err) => Err(Box::new(db_error_response(err, &ctx.as_batch1()))),
     }
 }
 
@@ -3677,9 +4242,8 @@ enum LocalCompareRead {
 }
 
 struct CompareReconcileContext<'a> {
-    workdir: &'a Path,
-    workdir_handle: &'a af_skill_bundle::fs_no_follow::PinnedDirHandle,
-    repo_prefix: &'a str,
+    boundary: &'a PinnedGitBoundary,
+    use_toplevel: bool,
     target_ref: &'a str,
     track_policy_truncation: bool,
 }
@@ -3689,24 +4253,39 @@ async fn reconcile_compare_untracked_files(
     diff_text: &mut String,
     files: &mut Vec<Value>,
     patch_budget_used: &mut usize,
-) -> bool {
+) -> Result<bool, PinnedGitError> {
     let CompareReconcileContext {
-        workdir,
-        workdir_handle,
-        repo_prefix,
+        boundary,
+        use_toplevel,
         target_ref,
         track_policy_truncation,
     } = rc;
-    let Ok(untracked_out) = run_git_readonly(
-        workdir,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )
-    .await
-    else {
-        return false;
+    let (scan_dir, root_handle, repo_prefix) = if use_toplevel {
+        (
+            boundary.toplevel.as_path(),
+            boundary.try_clone_toplevel_handle()?,
+            "",
+        )
+    } else {
+        (
+            boundary.workdir.as_path(),
+            boundary.try_clone_workdir_handle()?,
+            boundary.repo_prefix.as_str(),
+        )
+    };
+    let untracked_out = match boundary
+        .run_readonly_in(
+            scan_dir,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )
+        .await
+    {
+        Ok(out) => out,
+        Err(err @ PinnedGitError::Changed(_)) => return Err(err),
+        Err(PinnedGitError::CommandFailed(_)) => return Ok(false),
     };
     if !untracked_out.status.success() {
-        return false;
+        return Ok(false);
     }
     let untracked: std::collections::HashMap<String, String> =
         parse_nul_utf8_paths(&untracked_out.stdout)
@@ -3714,7 +4293,7 @@ async fn reconcile_compare_untracked_files(
             .map(|local_rel| (format!("{repo_prefix}{local_rel}"), local_rel))
             .collect();
     if untracked.is_empty() {
-        return false;
+        return Ok(false);
     }
     let mut reconcile_entries: Vec<(String, String)> = files
         .iter()
@@ -3726,7 +4305,7 @@ async fn reconcile_compare_untracked_files(
         })
         .collect();
     if reconcile_entries.is_empty() {
-        return false;
+        return Ok(false);
     }
     let mut truncated = false;
     let mut updates: std::collections::HashMap<String, Option<Value>> =
@@ -3754,27 +4333,32 @@ async fn reconcile_compare_untracked_files(
             );
         }
     }
-    let Ok(tree_out) = run_git_readonly(
-        workdir,
-        &[
-            "ls-tree",
-            "-l",
-            "-r",
-            "-z",
-            "--full-name",
-            target_ref,
-            "--",
-            ".",
-        ],
-    )
-    .await
-    else {
-        apply_compare_updates(diff_text, files, &updates);
-        return truncated;
+    let tree_out = match boundary
+        .run_readonly_in(
+            scan_dir,
+            &[
+                "ls-tree",
+                "-l",
+                "-r",
+                "-z",
+                "--full-name",
+                target_ref,
+                "--",
+                ".",
+            ],
+        )
+        .await
+    {
+        Ok(out) => out,
+        Err(err @ PinnedGitError::Changed(_)) => return Err(err),
+        Err(PinnedGitError::CommandFailed(_)) => {
+            apply_compare_updates(diff_text, files, &updates);
+            return Ok(truncated);
+        }
     };
     if !tree_out.status.success() {
         apply_compare_updates(diff_text, files, &updates);
-        return truncated;
+        return Ok(truncated);
     }
     let tree_blobs = parse_ls_tree_blobs_z(&tree_out.stdout);
     let tmp_dir = crate::git_checkpoint::TempIndexDir::create("wb-compare").ok();
@@ -3782,7 +4366,7 @@ async fn reconcile_compare_untracked_files(
         let Some((cp_oid, cp_size)) = tree_blobs.get(&repo_rel) else {
             continue;
         };
-        let Ok(root_clone) = workdir_handle.try_clone_cloexec() else {
+        let Ok(root_clone) = root_handle.try_clone_cloexec() else {
             continue;
         };
         let cp_size_val = *cp_size;
@@ -3847,13 +4431,15 @@ async fn reconcile_compare_untracked_files(
             LocalCompareRead::Bytes(bytes) => bytes,
         };
         if new_bytes.len() as u64 == cp_size_val
-            && let Some(local_oid) = git_hash_blob_bytes(workdir, new_bytes.clone()).await
+            && let Some(local_oid) = git_hash_blob_bytes_pinned(boundary, new_bytes.clone()).await?
             && local_oid == *cp_oid
         {
             updates.insert(repo_rel, None);
             continue;
         }
-        let old_bytes = match git_show_blob_bytes(workdir, cp_oid, Some(cp_size_val)).await {
+        let old_bytes = match git_show_blob_bytes_pinned(boundary, cp_oid, Some(cp_size_val))
+            .await?
+        {
             BlobReadOutcome::Bytes(bytes) => bytes,
             BlobReadOutcome::Oversized => {
                 if is_policy_lang {
@@ -3927,9 +4513,8 @@ async fn reconcile_compare_untracked_files(
         let old_s = old_tmp.to_string_lossy().into_owned();
         let new_s = new_tmp.to_string_lossy().into_owned();
         let diff_res = if can_build_patch {
-            run_git_readonly(
-                workdir,
-                &[
+            boundary
+                .run_no_index(&[
                     "-c",
                     "core.quotepath=false",
                     "diff",
@@ -3939,13 +4524,11 @@ async fn reconcile_compare_untracked_files(
                     "--",
                     &old_s,
                     &new_s,
-                ],
-            )
-            .await
+                ])
+                .await
         } else {
-            run_git_readonly(
-                workdir,
-                &[
+            boundary
+                .run_no_index(&[
                     "-c",
                     "core.quotepath=false",
                     "diff",
@@ -3956,14 +4539,15 @@ async fn reconcile_compare_untracked_files(
                     "--",
                     &old_s,
                     &new_s,
-                ],
-            )
-            .await
+                ])
+                .await
         };
         let _ = tokio::fs::remove_file(&old_tmp).await;
         let _ = tokio::fs::remove_file(&new_tmp).await;
-        let Ok(diff_out) = diff_res else {
-            continue;
+        let diff_out = match diff_res {
+            Ok(out) => out,
+            Err(err @ PinnedGitError::Changed(_)) => return Err(err),
+            Err(PinnedGitError::CommandFailed(_)) => continue,
         };
         if diff_out.status.success() {
             updates.insert(repo_rel, None);
@@ -4008,7 +4592,7 @@ async fn reconcile_compare_untracked_files(
         }
     }
     apply_compare_updates(diff_text, files, &updates);
-    truncated
+    Ok(truncated)
 }
 
 fn apply_compare_updates(
@@ -4074,7 +4658,7 @@ async fn handle_workbench(
     {
         match resolve_compare_target_session(ctx, body).await {
             Ok(found) => Some(found),
-            Err(resp) => return Some(resp),
+            Err(resp) => return Some(*resp),
         }
     } else {
         None
@@ -4130,13 +4714,6 @@ async fn handle_workbench(
             "Session working directory does not exist",
         ));
     };
-    let Ok(workdir_id) = workdir_handle.identity() else {
-        return Some(ctx.err(
-            StatusCode::FORBIDDEN,
-            "project_forbidden",
-            "Session working directory could not be verified.",
-        ));
-    };
     if (changes_repository || reads_diff)
         && let Some(refusal) = refuse_phone_outside_folder(
             ctx,
@@ -4147,35 +4724,37 @@ async fn handle_workbench(
     {
         return Some(refusal);
     }
-    if reads_diff && let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
-        return Some(resp);
-    }
-    match run_git_readonly(&workdir, &["rev-parse", "--is-inside-work-tree"]).await {
-        Ok(out) if out.status.success() => {}
-        _ => {
-            return Some(ctx.err(
-                StatusCode::CONFLICT,
-                "not_a_repo",
-                "Session working directory is not a git repository",
-            ));
-        }
-    }
-    if reads_diff && let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
-        return Some(resp);
-    }
+    let git_boundary =
+        match PinnedGitBoundary::open_and_verify(workdir.clone(), workdir_handle).await {
+            Ok(b) => b,
+            Err(PinnedGitInitError::NotARepo) => {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "not_a_repo",
+                    "Session working directory is not a git repository",
+                ));
+            }
+            Err(PinnedGitInitError::Changed(msg)) => {
+                return Some(ctx.err(StatusCode::FORBIDDEN, "project_forbidden", &msg));
+            }
+        };
 
     match (method, sub) {
         (&Method::GET, "git/status") => {
-            let (raw_bytes, stdout_truncated) = match run_git_status_porcelain_z(&workdir).await {
-                Ok(res) => res,
-                Err(msg) => {
-                    return Some(ctx.err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "git_status_failed",
-                        &msg,
-                    ));
-                }
-            };
+            let (raw_bytes, stdout_truncated) =
+                match run_git_status_porcelain_z(&git_boundary).await {
+                    Ok(res) => res,
+                    Err(PinnedGitError::Changed(msg)) => {
+                        return Some(ctx.err(StatusCode::FORBIDDEN, "project_forbidden", &msg));
+                    }
+                    Err(PinnedGitError::CommandFailed(msg)) => {
+                        return Some(ctx.err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "git_status_failed",
+                            &msg,
+                        ));
+                    }
+                };
             let (branch, ahead, behind, files, entries_truncated) =
                 parse_git_status_output_z(&raw_bytes, MAX_GIT_STATUS_FILES);
             let truncated = stdout_truncated || entries_truncated;
@@ -4205,11 +4784,17 @@ async fn handle_workbench(
                 checkpoints,
             )) = compare_target
             {
-                match resolve_compare_target_commit(ctx, &session, &workdir, &other, &checkpoints)
-                    .await
+                match resolve_compare_target_commit(
+                    ctx,
+                    &session,
+                    &git_boundary,
+                    &other,
+                    &checkpoints,
+                )
+                .await
                 {
                     Ok((commit_sha, against)) => (Some(commit_sha), true, Some(against)),
-                    Err(resp) => return Some(resp),
+                    Err(resp) => return Some(*resp),
                 }
             } else {
                 let from_ref = body
@@ -4235,13 +4820,19 @@ async fn handle_workbench(
                                 "Project-scoped mobile sessions may only diff against HEAD or this session's own checkpoints.",
                             ));
                         }
-                        Err(resp) => return Some(resp),
+                        Err(resp) => return Some(*resp),
                     }
                 }
-                let has_head = matches!(
-                    run_git_readonly(&workdir, &["rev-parse", "--verify", "HEAD"]).await,
-                    Ok(o) if o.status.success()
-                );
+                let has_head = match git_boundary
+                    .run_readonly(&["rev-parse", "--verify", "HEAD"])
+                    .await
+                {
+                    Ok(o) => o.status.success(),
+                    Err(err @ PinnedGitError::Changed(_)) => {
+                        return Some(err.into_diff_response(ctx));
+                    }
+                    Err(PinnedGitError::CommandFailed(_)) => false,
+                };
                 let include_untracked = from_ref.is_none();
                 let target_ref = from_ref.or_else(|| has_head.then(|| "HEAD".to_string()));
                 (target_ref, include_untracked, None)
@@ -4255,23 +4846,13 @@ async fn handle_workbench(
             } else {
                 false
             };
-            if let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
-                return Some(resp);
-            }
-            let prefix_out = run_git_readonly(&workdir, &["rev-parse", "--show-prefix"]).await;
-            if let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
-                return Some(resp);
-            }
-            let (repo_prefix, scope_to_workdir) =
-                match resolve_diff_repo_prefix_from_output(prefix_out, is_scoped_mobile) {
-                    Ok(resolved) => resolved,
-                    Err((status, code, msg)) => return Some(ctx.err(status, code, &msg)),
-                };
+            let repo_prefix = git_boundary.repo_prefix.clone();
+            let scope_to_workdir = is_scoped_mobile && !repo_prefix.is_empty();
             if is_scoped_mobile
                 && let Some(refusal) = refuse_scoped_diff_monorepo_escape(
                     ctx,
                     session.project_id.as_deref().unwrap_or_default(),
-                    &workdir,
+                    &git_boundary.workdir,
                     &repo_prefix,
                 )
                 .await
@@ -4297,17 +4878,11 @@ async fn handle_workbench(
                 diff_args.push("--");
                 diff_args.push(".");
             }
-            if let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
-                return Some(resp);
-            }
             let (mut diff_text, diff_truncated) = if compare_against.is_some() {
-                let capped =
-                    run_git_readonly_capped(&workdir, &diff_args, &[], MAX_COMPARE_DIFF_BYTES)
-                        .await;
-                if let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
-                    return Some(resp);
-                }
-                match capped {
+                match git_boundary
+                    .run_readonly_capped(&diff_args, &[], MAX_COMPARE_DIFF_BYTES)
+                    .await
+                {
                     Ok(o) if o.success => {
                         let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
                         if o.truncated {
@@ -4322,20 +4897,10 @@ async fn handle_workbench(
                             &String::from_utf8_lossy(&o.stderr),
                         ));
                     }
-                    Err(msg) => {
-                        return Some(ctx.err(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "git_diff_failed",
-                            &msg,
-                        ));
-                    }
+                    Err(err) => return Some(err.into_diff_response(ctx)),
                 }
             } else {
-                let diff_out = run_git_readonly(&workdir, &diff_args).await;
-                if let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
-                    return Some(resp);
-                }
-                match diff_out {
+                match git_boundary.run_readonly(&diff_args).await {
                     Ok(o) if o.status.success() => {
                         (String::from_utf8_lossy(&o.stdout).into_owned(), false)
                     }
@@ -4346,13 +4911,7 @@ async fn handle_workbench(
                             &String::from_utf8_lossy(&o.stderr),
                         ));
                     }
-                    Err(msg) => {
-                        return Some(ctx.err(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "git_diff_failed",
-                            &msg,
-                        ));
-                    }
+                    Err(err) => return Some(err.into_diff_response(ctx)),
                 }
             };
             let mut stat_args = vec![
@@ -4371,7 +4930,8 @@ async fn handle_workbench(
                 stat_args.push(".");
             }
             let (mut files, stat_truncated) = if compare_against.is_some() {
-                match run_git_readonly_capped(&workdir, &stat_args, &[], MAX_COMPARE_NUMSTAT_BYTES)
+                match git_boundary
+                    .run_readonly_capped(&stat_args, &[], MAX_COMPARE_NUMSTAT_BYTES)
                     .await
                 {
                     Ok(o) if o.success => {
@@ -4385,16 +4945,21 @@ async fn handle_workbench(
                         }
                         (parse_numstat_files_z(&stat_bytes, &diff_text), o.truncated)
                     }
-                    _ => (Vec::new(), false),
+                    Ok(_) | Err(PinnedGitError::CommandFailed(_)) => (Vec::new(), false),
+                    Err(err @ PinnedGitError::Changed(_)) => {
+                        return Some(err.into_diff_response(ctx));
+                    }
                 }
             } else {
-                let files = run_git_readonly(&workdir, &stat_args)
-                    .await
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| parse_numstat_files_z(&o.stdout, &diff_text))
-                    .unwrap_or_default();
-                (files, false)
+                match git_boundary.run_readonly(&stat_args).await {
+                    Ok(o) if o.status.success() => {
+                        (parse_numstat_files_z(&o.stdout, &diff_text), false)
+                    }
+                    Ok(_) | Err(PinnedGitError::CommandFailed(_)) => (Vec::new(), false),
+                    Err(err @ PinnedGitError::Changed(_)) => {
+                        return Some(err.into_diff_response(ctx));
+                    }
+                }
             };
             let compare_truncated = diff_truncated || stat_truncated;
             let sid_for_diff = session.id.clone();
@@ -4410,81 +4975,29 @@ async fn handle_workbench(
             .await
             .unwrap_or((false, Vec::new()));
             let mut untracked_patch_count = 0usize;
+            let use_toplevel = !scope_to_workdir && !repo_prefix.is_empty();
             let (untracked_truncated, untracked_any_truncated) = if include_untracked {
-                let (untracked_dir, untracked_handle, untracked_prefix) =
-                    if !scope_to_workdir && !repo_prefix.is_empty() {
-                        match crate::git_checkpoint::git_top_level(&workdir).await {
-                            Ok(top) => {
-                                let top_owned = top.clone();
-                                match tokio::task::spawn_blocking(move || {
-                                    let canon = fs::canonicalize(&top_owned).ok()?;
-                                    let (handle, resolved) =
-                                        af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(
-                                            &canon,
-                                        )
-                                        .ok()?;
-                                    Some((resolved, handle))
-                                })
-                                .await
-                                {
-                                    Ok(Some((resolved, handle))) => {
-                                        (resolved, handle, String::new())
-                                    }
-                                    _ => {
-                                        return Some(ctx.err(
-                                            StatusCode::FORBIDDEN,
-                                            "project_forbidden",
-                                            "Session working directory could not be verified.",
-                                        ));
-                                    }
-                                }
-                            }
-                            Err(_) => (
-                                workdir.clone(),
-                                match workdir_handle.try_clone_cloexec() {
-                                    Ok(h) => h,
-                                    Err(_) => {
-                                        return Some(ctx.err(
-                                            StatusCode::FORBIDDEN,
-                                            "project_forbidden",
-                                            "Session working directory could not be verified.",
-                                        ));
-                                    }
-                                },
-                                repo_prefix.clone(),
-                            ),
-                        }
-                    } else {
-                        match workdir_handle.try_clone_cloexec() {
-                            Ok(h) => (workdir.clone(), h, repo_prefix.clone()),
-                            Err(_) => {
-                                return Some(ctx.err(
-                                    StatusCode::FORBIDDEN,
-                                    "project_forbidden",
-                                    "Session working directory could not be verified.",
-                                ));
-                            }
-                        }
-                    };
-                let (append_truncated, append_any_truncated) = append_untracked_files_to_diff(
-                    &untracked_dir,
-                    &untracked_handle,
-                    &untracked_prefix,
+                let (append_truncated, append_any_truncated) = match append_untracked_files_to_diff(
+                    &git_boundary,
+                    use_toplevel,
                     &mut diff_text,
                     &mut files,
                     no_comment_policy,
                     compare_against.is_some(),
                     &mut untracked_patch_count,
                 )
-                .await;
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(err) => return Some(err.into_diff_response(ctx)),
+                };
                 let reconcile_truncated = if compare_against.is_some()
                     && let Some(ref target) = target_ref
                 {
-                    reconcile_compare_untracked_files(
+                    match reconcile_compare_untracked_files(
                         CompareReconcileContext {
-                            workdir: &untracked_dir,
-                            workdir_handle: &untracked_handle,
-                            repo_prefix: &untracked_prefix,
+                            boundary: &git_boundary,
+                            use_toplevel,
                             target_ref: target,
                             track_policy_truncation: no_comment_policy,
                         },
@@ -4493,6 +5006,10 @@ async fn handle_workbench(
                         &mut untracked_patch_count,
                     )
                     .await
+                    {
+                        Ok(val) => val,
+                        Err(err) => return Some(err.into_diff_response(ctx)),
+                    }
                 } else {
                     false
                 };
@@ -4505,7 +5022,7 @@ async fn handle_workbench(
             };
             let comment_policy = if no_comment_policy {
                 crate::comment_policy::check_worktree_diff(
-                    &workdir,
+                    &git_boundary.workdir,
                     &diff_text,
                     untracked_truncated || compare_truncated,
                 )
@@ -4513,8 +5030,8 @@ async fn handle_workbench(
             } else {
                 None
             };
-            if let Err(resp) = ensure_pinned_dir_unchanged(ctx, &workdir, workdir_id).await {
-                return Some(resp);
+            if let Err(err) = git_boundary.verify().await {
+                return Some(err.into_diff_response(ctx));
             }
             let scope_resp = if let Some(ref against) = compare_against {
                 json!({ "kind": "compare", "sessionId": against["sessionId"] })
@@ -5809,9 +6326,11 @@ mod workbench_subpath_tests {
     use crate::routes_wave0::HostRuntimeState;
 
     use super::{
-        BlobReadOutcome, MAX_COMPARE_RECONCILE_FILES, MAX_UNTRACKED_DIFF_FILE_BYTES,
-        MAX_UNTRACKED_DIFF_FILES, git_show_blob_bytes, open_regular_under_root_no_follow,
-        parse_ls_tree_blobs_z, parse_numstat_files_z, resolve_diff_repo_prefix_from_output,
+        BlobReadOutcome, CompareReconcileContext, MAX_COMPARE_RECONCILE_FILES,
+        MAX_UNTRACKED_DIFF_FILE_BYTES, MAX_UNTRACKED_DIFF_FILES, PinnedGitBoundary, PinnedGitError,
+        git_show_blob_bytes, open_regular_under_root_no_follow, parse_ls_tree_blobs_z,
+        parse_numstat_files_z, reconcile_compare_untracked_files,
+        resolve_diff_repo_prefix_from_output, run_git_status_porcelain_z,
         split_unified_diff_by_file, verify_pinned_dir_identity,
     };
 
@@ -7104,6 +7623,283 @@ mod workbench_subpath_tests {
         fs::remove_dir_all(&target).expect("remove recreated target");
         std::os::unix::fs::symlink(&other, &target).expect("symlink target");
         assert!(!verify_pinned_dir_identity(&resolved, expected));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn split_unified_diff_by_file_parses_quoted_plus_header_and_stops_at_hunk_start() {
+        let diff_text = concat!(
+            "diff --git \"a/file with space.rs\" \"b/file with space.rs\"\n",
+            "index 1111111..2222222 100644\n",
+            "--- \"a/file with space.rs\"\n",
+            "+++ \"b/file with space.rs\"\n",
+            "@@ -1 +1 @@\n",
+            "+++ b/fake.rs\n",
+            "diff --git \"a/sp\\tname.rs\" \"b/sp\\tname.rs\"\n",
+            "index 1111111..2222222 100644\n",
+            "--- \"a/sp\\tname.rs\"\t\n",
+            "+++ \"b/sp\\tname.rs\"\t\n",
+            "@@ -1 +1 @@\n",
+            "+line\n",
+            "diff --git a/real.rs b/real.rs\n",
+            "index 1111111..2222222 100644\n",
+            "@@ -1 +1 @@\n",
+            "+++ b/hijack.rs\n",
+            "diff --git \"a/del space.rs\" \"b/del space.rs\"\n",
+            "deleted file mode 100644\n",
+            "index 1111111..0000000\n",
+            "--- \"a/del space.rs\"\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "+++ b/hijack.rs\n",
+            "diff --git \"a/src space.rs\" \"b/moved file.rs\"\n",
+            "similarity index 100%\n",
+            "rename from \"src space.rs\"\n",
+            "rename to \"moved file.rs\"\n",
+            "@@ -1 +1 @@\n",
+            "+++ b/hijack.rs\n",
+        );
+        let chunks = split_unified_diff_by_file(diff_text);
+        let paths: Vec<&str> = chunks.iter().map(|(p, _, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "file with space.rs",
+                "sp\tname.rs",
+                "real.rs",
+                "del space.rs",
+                "moved file.rs",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pinned_git_boundary_verifies_git_dir_symlink_and_worktree_gitfile_tamper() {
+        let base = std::env::temp_dir().join(format!("af-wb-pinned-git-{}", new_uuid()));
+        let repo = base.join("repo");
+        let wt = base.join("wt");
+        let dot_git_moved = base.join("dot-git-moved");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = crate::git_env::git_std_command()
+                .arg("-C")
+                .arg(cwd)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).expect("utf8")
+        };
+        run_git(&repo, &["init"]);
+        fs::write(repo.join("a.txt"), "one\n").expect("write a");
+        run_git(&repo, &["add", "a.txt"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        fs::write(repo.join("a.txt"), "two\n").expect("modify a");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-branch",
+                &wt.display().to_string(),
+                "HEAD",
+            ],
+        );
+
+        let (repo_handle, repo_resolved) =
+            af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&repo)
+                .expect("open repo");
+        let boundary = PinnedGitBoundary::open_and_verify(repo_resolved, repo_handle)
+            .await
+            .expect("open repo boundary");
+        assert!(run_git_status_porcelain_z(&boundary).await.is_ok());
+        assert!(
+            boundary
+                .run_readonly(&["diff", "--no-relative", "--numstat", "-z", "HEAD"])
+                .await
+                .is_ok()
+        );
+
+        let dot_git = boundary.toplevel.join(".git");
+        fs::rename(&dot_git, &dot_git_moved).expect("move .git");
+        std::os::unix::fs::symlink(&dot_git_moved, &dot_git).expect("symlink .git");
+        assert!(matches!(
+            boundary.verify().await,
+            Err(PinnedGitError::Changed(_))
+        ));
+        assert!(matches!(
+            boundary
+                .run_readonly(&["diff", "--no-relative", "--numstat", "-z", "HEAD"])
+                .await,
+            Err(PinnedGitError::Changed(_))
+        ));
+        fs::remove_file(&dot_git).expect("remove symlink .git");
+        fs::rename(&dot_git_moved, &dot_git).expect("restore .git");
+        assert!(boundary.verify().await.is_ok());
+
+        let (wt_handle, wt_resolved) =
+            af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&wt)
+                .expect("open wt");
+        let wt_boundary = PinnedGitBoundary::open_and_verify(wt_resolved, wt_handle)
+            .await
+            .expect("open wt boundary");
+        assert!(wt_boundary.verify().await.is_ok());
+        let wt_dot_git = wt_boundary.toplevel.join(".git");
+        let wt_gitfile_bytes = fs::read(&wt_dot_git).expect("read gitfile");
+        let wt_gitfile_tmp = base.join("wt-gitfile-copy");
+        fs::write(&wt_gitfile_tmp, &wt_gitfile_bytes).expect("write gitfile copy");
+        fs::rename(&wt_gitfile_tmp, &wt_dot_git).expect("replace gitfile inode");
+        assert!(matches!(
+            wt_boundary.verify().await,
+            Err(PinnedGitError::Changed(_))
+        ));
+        let wt_gitfile_link = base.join("wt-gitfile-target");
+        fs::write(&wt_gitfile_link, &wt_gitfile_bytes).expect("write gitfile target");
+        fs::remove_file(&wt_dot_git).expect("remove gitfile");
+        std::os::unix::fs::symlink(&wt_gitfile_link, &wt_dot_git).expect("symlink gitfile");
+        assert!(matches!(
+            wt_boundary.verify().await,
+            Err(PinnedGitError::Changed(_))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn reconcile_compare_untracked_files_propagates_truncated_independently_of_policy_check()
+    {
+        let base = std::env::temp_dir().join(format!("af-wb-reconcile-trunc-{}", new_uuid()));
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        let run_git = |args: &[&str]| {
+            let out = crate::git_env::git_std_command()
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).expect("utf8")
+        };
+        run_git(&["init"]);
+        fs::write(repo.join("mod.rs"), "fn old_fn() {}\n").expect("write mod.rs");
+        fs::write(repo.join("note.txt"), "old text\n").expect("write note.txt");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "cp"]);
+        let sha_cp = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+        run_git(&["rm", "--cached", "mod.rs", "note.txt"]);
+        run_git(&["commit", "-m", "drop"]);
+        fs::write(repo.join("mod.rs"), "fn new_fn() {}\n").expect("rewrite mod.rs");
+        fs::write(repo.join("note.txt"), "new text\n").expect("rewrite note.txt");
+
+        let (handle, resolved) =
+            af_skill_bundle::fs_no_follow::PinnedDirHandle::open_trusted_root(&repo)
+                .expect("open repo");
+        let boundary = PinnedGitBoundary::open_and_verify(resolved, handle)
+            .await
+            .expect("open boundary");
+
+        let rs_diff_seed = "diff --git a/mod.rs b/mod.rs\ndeleted file mode 100644\n--- a/mod.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-fn old_fn() {}\n";
+        let mut diff_text = rs_diff_seed.to_string();
+        let mut files = vec![serde_json::json!({
+            "path": "mod.rs",
+            "change": "delete",
+            "additions": 0,
+            "deletions": 1,
+            "binary": false,
+            "patch": rs_diff_seed,
+        })];
+        let mut budget_used = MAX_UNTRACKED_DIFF_FILES;
+        let truncated_on = reconcile_compare_untracked_files(
+            CompareReconcileContext {
+                boundary: &boundary,
+                use_toplevel: false,
+                target_ref: &sha_cp,
+                track_policy_truncation: true,
+            },
+            &mut diff_text,
+            &mut files,
+            &mut budget_used,
+        )
+        .await
+        .expect("reconcile rs policy on");
+        assert!(truncated_on);
+        assert_eq!(files[0]["change"], "modify");
+        assert_eq!(files[0]["patch"], "");
+
+        let mut diff_text_off = rs_diff_seed.to_string();
+        let mut files_off = vec![serde_json::json!({
+            "path": "mod.rs",
+            "change": "delete",
+            "additions": 0,
+            "deletions": 1,
+            "binary": false,
+            "patch": rs_diff_seed,
+        })];
+        let mut budget_off = MAX_UNTRACKED_DIFF_FILES;
+        let truncated_off = reconcile_compare_untracked_files(
+            CompareReconcileContext {
+                boundary: &boundary,
+                use_toplevel: false,
+                target_ref: &sha_cp,
+                track_policy_truncation: false,
+            },
+            &mut diff_text_off,
+            &mut files_off,
+            &mut budget_off,
+        )
+        .await
+        .expect("reconcile rs policy off");
+        assert!(!truncated_off);
+
+        let txt_diff_seed = "diff --git a/note.txt b/note.txt\ndeleted file mode 100644\n--- a/note.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-old text\n";
+        let mut diff_text_txt = txt_diff_seed.to_string();
+        let mut files_txt = vec![serde_json::json!({
+            "path": "note.txt",
+            "change": "delete",
+            "additions": 0,
+            "deletions": 1,
+            "binary": false,
+            "patch": txt_diff_seed,
+        })];
+        let mut budget_txt = MAX_UNTRACKED_DIFF_FILES;
+        let truncated_txt = reconcile_compare_untracked_files(
+            CompareReconcileContext {
+                boundary: &boundary,
+                use_toplevel: false,
+                target_ref: &sha_cp,
+                track_policy_truncation: true,
+            },
+            &mut diff_text_txt,
+            &mut files_txt,
+            &mut budget_txt,
+        )
+        .await
+        .expect("reconcile txt policy on");
+        assert!(!truncated_txt);
 
         let _ = fs::remove_dir_all(&base);
     }
