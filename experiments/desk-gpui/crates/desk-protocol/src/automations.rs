@@ -22,8 +22,6 @@ pub const AUTOMATION_EVENT_KINDS: &[&str] = &[
 
 pub const DEFAULT_AUTOMATION_EVENT: &str = "pr.checks_failed";
 
-pub const AUTOMATION_ACTION_KINDS: &[&str] = &["prompt", "start_session", "message_pm", "triage"];
-
 pub const AUTOMATION_OVERLAP_POLICIES: &[&str] = &["skip-if-running", "queue", "run-anyway"];
 
 pub fn canonical_automation_event_name(event: &str) -> &str {
@@ -127,6 +125,8 @@ impl AutomationEventFilter {
                 } else {
                     filter_obj.insert(key.to_string(), json!(items));
                 }
+            } else {
+                filter_obj.remove(key);
             }
         }
         if filter_obj.is_empty() {
@@ -300,6 +300,11 @@ impl AutomationGuardsConfig {
         {
             return Err("동시 실행 상한은 1 이상이어야 합니다.".to_string());
         }
+        if let Some(n) = self.max_per_day
+            && n < 1
+        {
+            return Err("하루 최대 실행 수는 1 이상이어야 합니다.".to_string());
+        }
         if let Some(ref q) = self.quiet_hours
             && (!is_valid_hhmm(&q.start) || !is_valid_hhmm(&q.end))
         {
@@ -312,8 +317,13 @@ impl AutomationGuardsConfig {
         let mut obj = base.as_object().cloned().unwrap_or_else(Map::new);
         obj.insert("overlapPolicy".to_string(), json!(self.overlap_policy));
         if include_extended {
-            if let Some(n) = self.max_concurrent {
-                obj.insert("maxConcurrent".to_string(), json!(n));
+            match self.max_concurrent {
+                Some(n) => {
+                    obj.insert("maxConcurrent".to_string(), json!(n));
+                }
+                None => {
+                    obj.remove("maxConcurrent");
+                }
             }
             match self.max_per_day {
                 Some(n) => {
@@ -327,7 +337,11 @@ impl AutomationGuardsConfig {
             }
             match &self.quiet_hours {
                 Some(q) => {
-                    let mut qobj = Map::new();
+                    let mut qobj = obj
+                        .get("quietHours")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_else(Map::new);
                     qobj.insert("start".to_string(), json!(q.start.trim()));
                     qobj.insert("end".to_string(), json!(q.end.trim()));
                     if let Some(ref tz) = q.timezone {
@@ -512,6 +526,17 @@ mod tests {
         let bare = json!({ "type": "event", "event": "issue.opened" });
         let without_filter = cleared.apply_to_trigger(&bare, "issue.opened");
         assert!(without_filter.get("filter").is_none());
+
+        let switched_issue = parsed.apply_to_trigger(&base, "issue.opened");
+        assert!(switched_issue["filter"].get("branches").is_none());
+        assert_eq!(switched_issue["filter"]["labels"], json!(["ci"]));
+        assert_eq!(switched_issue["filter"]["customKey"], json!(["keep"]));
+
+        let switched_session = parsed.apply_to_trigger(&base, "session.finished");
+        assert!(switched_session["filter"].get("branches").is_none());
+        assert!(switched_session["filter"].get("labels").is_none());
+        assert!(switched_session["filter"].get("authors").is_none());
+        assert_eq!(switched_session["filter"]["customKey"], json!(["keep"]));
     }
 
     #[test]
@@ -565,11 +590,33 @@ mod tests {
         bad.max_concurrent = Some(0);
         assert!(bad.validate().is_err());
         bad.max_concurrent = Some(1);
+        bad.max_per_day = Some(0);
+        assert!(bad.validate().is_err());
+        bad.max_per_day = Some(1);
         bad.quiet_hours = Some(AutomationQuietHours {
             start: "25:00".to_string(),
             end: "07:00".to_string(),
             timezone: None,
         });
         assert!(bad.validate().is_err());
+
+        let cleared_mc = AutomationGuardsConfig {
+            max_concurrent: None,
+            quiet_hours: Some(AutomationQuietHours {
+                start: "23:00".to_string(),
+                end: "06:00".to_string(),
+                timezone: Some("UTC".to_string()),
+            }),
+            ..guards.clone()
+        };
+        let with_nested = json!({
+            "overlapPolicy": "queue",
+            "maxConcurrent": 2,
+            "quietHours": { "start": "22:00", "end": "07:00", "timezone": "UTC", "futureQuiet": true }
+        });
+        let updated = cleared_mc.apply_to_value(&with_nested, true);
+        assert!(updated.get("maxConcurrent").is_none());
+        assert_eq!(updated["quietHours"]["futureQuiet"], json!(true));
+        assert_eq!(updated["quietHours"]["start"], json!("23:00"));
     }
 }

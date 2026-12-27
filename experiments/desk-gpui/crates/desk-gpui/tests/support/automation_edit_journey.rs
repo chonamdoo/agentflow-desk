@@ -11,7 +11,7 @@ use gpui::{AnyWindowHandle, AsyncApp, Context, Entity, Keystroke, Modifiers, Win
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
-use crate::automations_pane::{AutoField, AutomationsPane, TriggerKindFilter};
+use crate::automations_pane::{ActionKind, AutoField, AutomationsPane, TriggerKindFilter};
 use crate::ui_components::ChildLayoutProbe;
 use crate::{CenterMode, DeskApp};
 
@@ -491,11 +491,27 @@ async fn trigger_changes_only_when_its_kind_is_picked(screen: &Screen<'_>, cx: &
     screen.act(cx, |pane, _, cx| {
         pane.pick_trigger(TriggerKindFilter::Manual, cx)
     });
+    screen.act(cx, |pane, _, cx| pane.save_editor(cx));
+    screen.check(cx, "triage with manual trigger must be refused", |pane| {
+        pane.editor_open && notice(pane).is_some_and(|text| text.contains("이벤트 조건에서만"))
+    });
+    screen.expect_saved(seeded.clone());
+    screen.act(cx, |pane, _, _| pane.close_editor());
+    screen.remove(&seeded.id);
+
+    let msg_seeded = screen.seed(
+        json!({ "type": "event", "event": "pr.merged", "filter": { "authors": ["me"] } }),
+        json!({ "type": "message_pm", "message": "notify pm" }),
+    );
+    screen.open(cx, &msg_seeded.id).await;
+    screen.act(cx, |pane, _, cx| {
+        pane.pick_trigger(TriggerKindFilter::Manual, cx)
+    });
     screen.save(cx).await;
-    let mut expected = seeded.clone();
+    let mut expected = msg_seeded.clone();
     expected.trigger = json!({ "type": "manual" });
     screen.expect_saved(expected);
-    screen.remove(&seeded.id);
+    screen.remove(&msg_seeded.id);
 }
 
 async fn edits_from_elsewhere_survive(screen: &Screen<'_>, cx: &mut AsyncApp) {
@@ -1123,6 +1139,128 @@ async fn create_toggle_and_delete_still_work(screen: &Screen<'_>, cx: &mut Async
     );
 }
 
+async fn event_triggers_filters_actions_and_guards_journey(screen: &Screen<'_>, cx: &mut AsyncApp) {
+    let ext_caps = Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items: [(
+            CapabilityId::AutomationsExtendedGuards.id().to_string(),
+            CapabilityState::Available,
+        )]
+        .into(),
+        ..Default::default()
+    };
+    screen.act(cx, |pane, _, cx| {
+        pane.set_capabilities(Some(ext_caps.clone()), cx);
+        pane.open_create_editor(cx);
+        pane.pick_trigger(TriggerKindFilter::Event, cx);
+        pane.pick_event("pr.checks_failed", cx);
+        pane.pick_action(ActionKind::MessagePm, cx);
+        pane.pick_overlap_policy("queue", cx);
+        pane.flip_quiet_hours(cx);
+        pane.flip_catch_up(cx);
+    });
+    screen.retype(cx, AutoField::Name, "", "r2 journey");
+    screen.retype(cx, AutoField::FilterBranches, "", "main, release");
+    screen.retype(cx, AutoField::FilterLabels, "", "ci");
+    screen.retype(cx, AutoField::FilterAuthors, "", "alice");
+    screen.retype(cx, AutoField::Message, "", "checks failed");
+    screen.retype(cx, AutoField::GuardMaxConcurrent, "", "2");
+    screen.retype(cx, AutoField::GuardMaxPerDay, "", "5");
+    screen.save(cx).await;
+    screen
+        .wait(cx, "the r2 automation in the list", |pane| {
+            pane.automations
+                .iter()
+                .any(|auto| auto.name == "r2 journey")
+        })
+        .await;
+    let id = screen
+        .pane
+        .read_with(cx, |pane, _| {
+            pane.automations
+                .iter()
+                .find(|auto| auto.name == "r2 journey")
+                .expect("created r2 automation")
+                .id
+                .clone()
+        })
+        .expect("read r2 automation id");
+    let created = screen.read(&id);
+    assert_eq!(created.trigger["event"], "pr.checks_failed");
+    assert_eq!(
+        created.trigger["filter"]["branches"],
+        json!(["main", "release"])
+    );
+    assert_eq!(created.trigger["filter"]["labels"], json!(["ci"]));
+    assert_eq!(created.trigger["filter"]["authors"], json!(["alice"]));
+    assert_eq!(
+        created.action,
+        json!({ "type": "message_pm", "message": "checks failed" })
+    );
+    assert_eq!(created.guards["overlapPolicy"], "queue");
+    assert_eq!(created.guards["maxConcurrent"], 2);
+    assert_eq!(created.guards["maxPerDay"], 5);
+    assert_eq!(
+        created.guards["quietHours"],
+        json!({ "start": "22:00", "end": "07:00" })
+    );
+    assert_eq!(created.guards["catchUpMissed"], true);
+
+    screen.open(cx, &id).await;
+    screen.act(cx, |pane, _, cx| {
+        pane.pick_event("issue.opened", cx);
+        pane.pick_action(ActionKind::Triage, cx);
+        pane.flip_triage_flag("comment", cx);
+        pane.flip_triage_flag("closeRejected", cx);
+        pane.flip_triage_flag("autoStart", cx);
+    });
+    screen.retype(cx, AutoField::Instructions, "checks failed", "triage now");
+    screen.retype(cx, AutoField::GuardMaxConcurrent, "2", "");
+    screen.save(cx).await;
+    let updated = screen.read(&id);
+    assert_eq!(updated.trigger["event"], "issue.opened");
+    assert!(updated.trigger["filter"].get("branches").is_none());
+    assert_eq!(updated.trigger["filter"]["labels"], json!(["ci"]));
+    assert_eq!(updated.trigger["filter"]["authors"], json!(["alice"]));
+    assert_eq!(updated.action["type"], "triage");
+    assert_eq!(updated.action["instructions"], "triage now");
+    assert_eq!(
+        updated.action["policy"],
+        json!({ "comment": false, "closeRejected": true, "autoStart": true })
+    );
+    assert!(updated.guards.get("maxConcurrent").is_none());
+    assert_eq!(updated.guards["maxPerDay"], 5);
+
+    screen.act(cx, |pane, _, cx| pane.set_capabilities(None, cx));
+    screen.open(cx, &id).await;
+    screen.act(cx, |pane, window, cx| {
+        pane.focus_field(AutoField::GuardMaxConcurrent, window, cx);
+        pane.paste("99", cx);
+        pane.pick_overlap_policy("run-anyway", cx);
+    });
+    screen.save(cx).await;
+    let after_cap_off = screen.read(&id);
+    assert_eq!(after_cap_off.guards["overlapPolicy"], "run-anyway");
+    assert!(after_cap_off.guards.get("maxConcurrent").is_none());
+    assert_eq!(after_cap_off.guards["maxPerDay"], 5);
+    assert_eq!(after_cap_off.guards["catchUpMissed"], true);
+    assert_eq!(
+        after_cap_off.guards["quietHours"],
+        json!({ "start": "22:00", "end": "07:00" })
+    );
+
+    screen.remove(&id);
+    screen.act(cx, |pane, _, cx| {
+        pane.set_capabilities(Some(ext_caps), cx);
+        pane.press_refresh(cx);
+    });
+    screen
+        .wait(cx, "the r2 automation removal", |pane| {
+            !pane.loading && pane.automations.iter().all(|auto| auto.id != id)
+        })
+        .await;
+}
+
 pub(super) async fn verify(
     cx: &mut AsyncApp,
     app: &Entity<DeskApp>,
@@ -1174,5 +1312,6 @@ pub(super) async fn verify(
     a_warning_lives_as_long_as_its_editor(&screen, cx).await;
     nothing_to_keep_shows_no_box(&screen, cx).await;
     create_toggle_and_delete_still_work(&screen, cx).await;
+    event_triggers_filters_actions_and_guards_journey(&screen, cx).await;
     println!("automation_edit_journey: PASSED");
 }

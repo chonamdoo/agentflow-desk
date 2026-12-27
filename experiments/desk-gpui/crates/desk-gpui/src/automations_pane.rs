@@ -690,11 +690,13 @@ impl AutomationDraft {
             cfg.max_per_day = if max_day.is_empty() {
                 None
             } else {
-                Some(
-                    max_day
-                        .parse::<u64>()
-                        .map_err(|_| "하루 최대 실행 수는 0 이상의 정수여야 합니다.".to_string())?,
-                )
+                let n = max_day
+                    .parse::<u64>()
+                    .map_err(|_| "하루 최대 실행 수는 1 이상의 정수여야 합니다.".to_string())?;
+                if n < 1 {
+                    return Err("하루 최대 실행 수는 1 이상의 정수여야 합니다.".to_string());
+                }
+                Some(n)
             };
             cfg.quiet_hours = if self.guard_quiet_enabled {
                 let start = self.guard_quiet_start.trim();
@@ -789,11 +791,9 @@ impl AutomationDraft {
             .is_none_or(|b| self.kind != b.kind || self.action_kind != b.action_kind);
         if trigger_or_action_changed
             && self.action_kind == Some(ActionKind::Triage)
-            && self.kind == Some(TriggerKindFilter::Cron)
+            && self.kind != Some(TriggerKindFilter::Event)
         {
-            return Err(
-                "분류(triage) 동작은 이벤트 또는 수동 조건에서만 사용할 수 있습니다.".to_string(),
-            );
+            return Err("분류(triage) 동작은 이벤트 조건에서만 사용할 수 있습니다.".to_string());
         }
         let msg_changed = before.as_ref().is_none_or(|b| {
             self.action_kind != b.action_kind || was_typed(&self.message, &b.message)
@@ -1045,7 +1045,7 @@ impl AutomationDraft {
             || self.triage_auto_start != before.triage_auto_start;
         if action_kind_edited {
             if latest.action != base.action {
-                clashes.push(ACTION_KIND);
+                clashes.push("동작");
             }
         } else if !prompt_edited && !msg_edited && !instr_edited && !policy_edited {
             next.action_kind = now.action_kind;
@@ -1056,14 +1056,38 @@ impl AutomationDraft {
             next.triage_close_rejected = now.triage_close_rejected;
             next.triage_auto_start = now.triage_auto_start;
         } else if prompt_edited && !takes_prompt(&latest.action) {
+            next.action_kind = now.action_kind;
+            next.message = now.message;
+            next.instructions = now.instructions;
+            next.triage_comment = now.triage_comment;
+            next.triage_close_rejected = now.triage_close_rejected;
+            next.triage_auto_start = now.triage_auto_start;
             if takes_prompt(&base.action) {
                 clashes.push(ACTION_KIND);
             }
         } else if (msg_edited && now.action_kind != Some(ActionKind::MessagePm))
             || ((instr_edited || policy_edited) && now.action_kind != Some(ActionKind::Triage))
         {
-            clashes.push(ACTION_KIND);
+            next.action_kind = now.action_kind;
+            next.prompt = now.prompt;
+            if !msg_edited {
+                next.message = now.message;
+            }
+            if !instr_edited {
+                next.instructions = now.instructions;
+            }
+            if self.triage_comment == before.triage_comment {
+                next.triage_comment = now.triage_comment;
+            }
+            if self.triage_close_rejected == before.triage_close_rejected {
+                next.triage_close_rejected = now.triage_close_rejected;
+            }
+            if self.triage_auto_start == before.triage_auto_start {
+                next.triage_auto_start = now.triage_auto_start;
+            }
+            clashes.push("동작");
         } else {
+            next.action_kind = now.action_kind;
             if prompt_edited {
                 next.prompt = pick(
                     &self.prompt,
@@ -1090,26 +1114,30 @@ impl AutomationDraft {
             }
             if instr_edited || policy_edited {
                 let mut triage_clash = false;
-                if instr_edited
-                    && now.instructions != before.instructions
+                if !instr_edited {
+                    next.instructions = now.instructions;
+                } else if now.instructions != before.instructions
                     && now.instructions != self.instructions
                 {
                     triage_clash = true;
                 }
-                if self.triage_comment != before.triage_comment
-                    && now.triage_comment != before.triage_comment
+                if self.triage_comment == before.triage_comment {
+                    next.triage_comment = now.triage_comment;
+                } else if now.triage_comment != before.triage_comment
                     && now.triage_comment != self.triage_comment
                 {
                     triage_clash = true;
                 }
-                if self.triage_close_rejected != before.triage_close_rejected
-                    && now.triage_close_rejected != before.triage_close_rejected
+                if self.triage_close_rejected == before.triage_close_rejected {
+                    next.triage_close_rejected = now.triage_close_rejected;
+                } else if now.triage_close_rejected != before.triage_close_rejected
                     && now.triage_close_rejected != self.triage_close_rejected
                 {
                     triage_clash = true;
                 }
-                if self.triage_auto_start != before.triage_auto_start
-                    && now.triage_auto_start != before.triage_auto_start
+                if self.triage_auto_start == before.triage_auto_start {
+                    next.triage_auto_start = now.triage_auto_start;
+                } else if now.triage_auto_start != before.triage_auto_start
                     && now.triage_auto_start != self.triage_auto_start
                 {
                     triage_clash = true;
@@ -1134,21 +1162,25 @@ impl AutomationDraft {
             next.guard_catch_up_missed = now.guard_catch_up_missed;
         } else {
             let mut guard_clash = false;
-            if self.overlap_policy != before.overlap_policy
-                && now.overlap_policy != before.overlap_policy
+            if self.overlap_policy == before.overlap_policy {
+                next.overlap_policy = now.overlap_policy;
+            } else if now.overlap_policy != before.overlap_policy
                 && now.overlap_policy != self.overlap_policy
             {
                 guard_clash = true;
             }
             if extended_guards {
-                if self.guard_quiet_enabled != before.guard_quiet_enabled
-                    && now.guard_quiet_enabled != before.guard_quiet_enabled
+                let quiet_toggle_edited = self.guard_quiet_enabled != before.guard_quiet_enabled;
+                if !quiet_toggle_edited {
+                    next.guard_quiet_enabled = now.guard_quiet_enabled;
+                } else if now.guard_quiet_enabled != before.guard_quiet_enabled
                     && now.guard_quiet_enabled != self.guard_quiet_enabled
                 {
                     guard_clash = true;
                 }
-                if self.guard_catch_up_missed != before.guard_catch_up_missed
-                    && now.guard_catch_up_missed != before.guard_catch_up_missed
+                if self.guard_catch_up_missed == before.guard_catch_up_missed {
+                    next.guard_catch_up_missed = now.guard_catch_up_missed;
+                } else if now.guard_catch_up_missed != before.guard_catch_up_missed
                     && now.guard_catch_up_missed != self.guard_catch_up_missed
                 {
                     guard_clash = true;
@@ -1174,20 +1206,34 @@ impl AutomationDraft {
                     &now.guard_max_per_day,
                     was_typed(&self.guard_max_per_day, &before.guard_max_per_day),
                 );
-                if self.guard_quiet_enabled {
+                if next.guard_quiet_enabled {
+                    let quiet_start_edited = self.guard_quiet_enabled
+                        && was_typed(&self.guard_quiet_start, &before.guard_quiet_start);
+                    let quiet_end_edited = self.guard_quiet_enabled
+                        && was_typed(&self.guard_quiet_end, &before.guard_quiet_end);
                     next.guard_quiet_start = check(
                         &self.guard_quiet_start,
                         &before.guard_quiet_start,
                         &now.guard_quiet_start,
-                        was_typed(&self.guard_quiet_start, &before.guard_quiet_start),
+                        quiet_start_edited,
                     );
                     next.guard_quiet_end = check(
                         &self.guard_quiet_end,
                         &before.guard_quiet_end,
                         &now.guard_quiet_end,
-                        was_typed(&self.guard_quiet_end, &before.guard_quiet_end),
+                        quiet_end_edited,
                     );
+                } else {
+                    next.guard_quiet_start = now.guard_quiet_start;
+                    next.guard_quiet_end = now.guard_quiet_end;
                 }
+            } else {
+                next.guard_max_concurrent = now.guard_max_concurrent;
+                next.guard_max_per_day = now.guard_max_per_day;
+                next.guard_quiet_enabled = now.guard_quiet_enabled;
+                next.guard_quiet_start = now.guard_quiet_start;
+                next.guard_quiet_end = now.guard_quiet_end;
+                next.guard_catch_up_missed = now.guard_catch_up_missed;
             }
             if guard_clash {
                 clashes.push("보호 설정");
@@ -3566,7 +3612,7 @@ impl AutomationsPane {
                 .child(self.render_input_box(
                     "auto-field-guard-max-per-day",
                     AutoField::GuardMaxPerDay,
-                    "하루 최대 실행 수 (정수 ≥ 0, 비우면 무제한)",
+                    "하루 최대 실행 수 (정수 ≥ 1, 비우면 무제한)",
                     window,
                     palette,
                     cx,
@@ -5091,6 +5137,10 @@ mod tests {
         };
         assert!(base_create.validate_for_save(None, true).is_err());
 
+        let mut manual_triage = base_create.clone();
+        manual_triage.kind = Some(TriggerKindFilter::Manual);
+        assert!(manual_triage.validate_for_save(None, true).is_err());
+
         let mut msg_draft = base_create.clone();
         msg_draft.kind = Some(TriggerKindFilter::Event);
         msg_draft.action_kind = Some(ActionKind::MessagePm);
@@ -5112,6 +5162,9 @@ mod tests {
         msg_draft.guard_max_concurrent = "0".to_string();
         assert!(msg_draft.validate_for_save(None, true).is_err());
         msg_draft.guard_max_concurrent = "2".to_string();
+        msg_draft.guard_max_per_day = "0".to_string();
+        assert!(msg_draft.validate_for_save(None, true).is_err());
+        msg_draft.guard_max_per_day = "5".to_string();
         msg_draft.guard_quiet_enabled = true;
         msg_draft.guard_quiet_start = "bad".to_string();
         assert!(msg_draft.validate_for_save(None, true).is_err());
@@ -5159,5 +5212,101 @@ mod tests {
         let (_, clashes) = mine.rebase(&base, &latest, true);
         assert!(clashes.contains(&"조건"));
         assert!(clashes.contains(&"보호 설정"));
+    }
+
+    #[test]
+    fn rebase_preserves_remote_action_kind_and_merges_triage_and_guards_per_field() {
+        let base_session = AutomationRecord {
+            id: "a-kind".to_string(),
+            name: "before".to_string(),
+            trigger: json!({ "type": "cron", "expression": "0 9 * * 1" }),
+            action: json!({ "type": "start_session", "prompt": "ask" }),
+            guards: json!({}),
+            ..Default::default()
+        };
+        let mut remote_triage = base_session.clone();
+        remote_triage.action = json!({ "type": "triage", "instructions": "theirs" });
+
+        let mut mine = AutomationDraft::of(&base_session);
+        mine.name = "after".to_string();
+        mine.prompt = "mine".to_string();
+        let (rebased, clashes) = mine.rebase(&base_session, &remote_triage, true);
+        assert_eq!(clashes, vec![ACTION_KIND]);
+        assert_eq!(rebased.action_kind, Some(ActionKind::Triage));
+        assert_eq!(rebased.instructions, "theirs");
+        assert_eq!(rebased.prompt, "mine");
+        let second_edits = rebased.edits(&remote_triage, true);
+        assert_eq!(second_edits.name.as_deref(), Some("after"));
+        assert!(second_edits.action.is_none());
+
+        let mut user_switched = AutomationDraft::of(&base_session);
+        user_switched.action_kind = Some(ActionKind::MessagePm);
+        user_switched.message = "hi".to_string();
+        let (_, switch_clashes) = user_switched.rebase(&base_session, &remote_triage, true);
+        assert_eq!(switch_clashes, vec!["동작"]);
+
+        let mut remote_prompt_kind = base_session.clone();
+        remote_prompt_kind.action = json!({ "type": "prompt", "prompt": "ask" });
+        let mut mine_prompt = AutomationDraft::of(&base_session);
+        mine_prompt.prompt = "updated".to_string();
+        let (merged_kind, kind_clashes) =
+            mine_prompt.rebase(&base_session, &remote_prompt_kind, true);
+        assert!(kind_clashes.is_empty());
+        assert_eq!(merged_kind.action_kind, Some(ActionKind::Prompt));
+        assert_eq!(merged_kind.prompt, "updated");
+
+        let base_triage = AutomationRecord {
+            id: "a-triage".to_string(),
+            name: "Triage".to_string(),
+            trigger: json!({ "type": "event", "event": "issue.opened" }),
+            action: json!({
+                "type": "triage",
+                "instructions": "old",
+                "policy": { "comment": true, "closeRejected": false, "autoStart": false }
+            }),
+            guards: json!({
+                "overlapPolicy": "skip-if-running",
+                "maxConcurrent": 1,
+                "maxPerDay": 5,
+                "quietHours": null,
+                "catchUpMissed": false
+            }),
+            ..Default::default()
+        };
+        let mut remote_fields = base_triage.clone();
+        remote_fields.action["instructions"] = json!("remote instructions");
+        remote_fields.action["policy"]["autoStart"] = json!(true);
+        remote_fields.guards["maxConcurrent"] = json!(3);
+        remote_fields.guards["maxPerDay"] = json!(10);
+        remote_fields.guards["quietHours"] = json!({ "start": "01:00", "end": "05:00" });
+        remote_fields.guards["catchUpMissed"] = json!(true);
+
+        let mut local_fields = AutomationDraft::of(&base_triage);
+        local_fields.triage_comment = false;
+        local_fields.overlap_policy = "queue".to_string();
+        let (merged, merged_clashes) = local_fields.rebase(&base_triage, &remote_fields, true);
+        assert!(merged_clashes.is_empty());
+        assert!(!merged.triage_comment);
+        assert!(merged.triage_auto_start);
+        assert_eq!(merged.instructions, "remote instructions");
+        assert_eq!(merged.overlap_policy, "queue");
+        assert_eq!(merged.guard_max_concurrent, "3");
+        assert_eq!(merged.guard_max_per_day, "10");
+        assert!(merged.guard_quiet_enabled);
+        assert_eq!(merged.guard_quiet_start, "01:00");
+        assert_eq!(merged.guard_quiet_end, "05:00");
+        assert!(merged.guard_catch_up_missed);
+
+        let patch = merged.edits(&remote_fields, true);
+        let act = patch.action.unwrap();
+        assert_eq!(act["instructions"], json!("remote instructions"));
+        assert_eq!(act["policy"]["comment"], json!(false));
+        assert_eq!(act["policy"]["autoStart"], json!(true));
+        let guards = patch.guards.unwrap();
+        assert_eq!(guards["overlapPolicy"], json!("queue"));
+        assert_eq!(guards["maxConcurrent"], json!(3));
+        assert_eq!(guards["maxPerDay"], json!(10));
+        assert_eq!(guards["quietHours"]["start"], json!("01:00"));
+        assert_eq!(guards["catchUpMissed"], json!(true));
     }
 }
