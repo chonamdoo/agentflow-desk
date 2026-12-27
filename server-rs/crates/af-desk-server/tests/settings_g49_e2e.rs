@@ -2643,6 +2643,9 @@ async fn desktop_keep_awake_live_settings_patch_toggles_active_turn_hold() {
     assert_eq!(fake.stats().active_holds, 0);
     assert_eq!(fake.stats().total_holds_released, 2);
 
+    let live_guard = srv
+        .power_gate()
+        .hold_for_active_turn("concurrent-patch", true);
     let (r1, r2, r3, r4) = tokio::join!(
         http_req(
             port,
@@ -2678,6 +2681,9 @@ async fn desktop_keep_awake_live_settings_patch_toggles_active_turn_hold() {
         .as_bool()
         .expect("desktop.keepAwake bool");
     assert_eq!(srv.power_gate().is_keep_awake_enabled(), disk_keep_awake);
+    assert_eq!(fake.stats().active_holds, usize::from(disk_keep_awake));
+    drop(live_guard);
+    assert_eq!(fake.stats().active_holds, 0);
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

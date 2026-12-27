@@ -992,22 +992,23 @@ impl PowerGate {
         enabled
     }
 
-    pub fn hold_for_active_turn(&self, reason: &str, setting_enabled: bool) -> AwakeHoldGuard {
+    fn register_turn_hold_locked(&self, reason: &str, setting_enabled: bool) -> TurnCountRollback {
         let state = Arc::clone(&self.turn_keep_awake);
-        let _tx = lock_unpoisoned(&state.transition_lock);
         let should_hold = {
             let mut inner = lock_unpoisoned(&state.inner);
             inner.active_turns = inner.active_turns.saturating_add(1);
             inner.enabled && setting_enabled
         };
-        let mut rollback = TurnCountRollback {
+        let rollback = TurnCountRollback {
             state: Some(Arc::clone(&state)),
         };
         if should_hold {
             self.ensure_hold_locked(reason);
         }
-        rollback.disarm();
-        drop(_tx);
+        rollback
+    }
+
+    fn finish_turn_hold_guard(state: Arc<TurnKeepAwake>) -> AwakeHoldGuard {
         AwakeHoldGuard::new(move || {
             let _tx = lock_unpoisoned(&state.transition_lock);
             let dropped = {
@@ -1021,14 +1022,34 @@ impl PowerGate {
         })
     }
 
+    pub fn hold_for_active_turn(&self, reason: &str, setting_enabled: bool) -> AwakeHoldGuard {
+        let state = Arc::clone(&self.turn_keep_awake);
+        let tx = lock_unpoisoned(&state.transition_lock);
+        let mut rollback = self.register_turn_hold_locked(reason, setting_enabled);
+        rollback.disarm();
+        drop(tx);
+        Self::finish_turn_hold_guard(state)
+    }
+
     pub fn hold_for_active_turn_with_settings(
         &self,
         reason: &str,
         data_dir: &std::path::Path,
     ) -> AwakeHoldGuard {
-        let setting_enabled =
+        let state = Arc::clone(&self.turn_keep_awake);
+        let tx = lock_unpoisoned(&state.transition_lock);
+        let enabled =
             af_desk_db::read_desktop_keep_awake(&af_desk_db::read_settings_json(data_dir));
-        self.hold_for_active_turn(reason, setting_enabled)
+        let dropped = {
+            let mut inner = lock_unpoisoned(&state.inner);
+            inner.enabled = enabled;
+            (!enabled).then(|| inner.hold.take()).flatten()
+        };
+        drop(dropped);
+        let mut rollback = self.register_turn_hold_locked(reason, enabled);
+        rollback.disarm();
+        drop(tx);
+        Self::finish_turn_hold_guard(state)
     }
 
     pub fn active_provider(&self) -> Arc<dyn PowerStateProvider> {
@@ -2378,5 +2399,67 @@ mod tests {
         assert_eq!(prov.active_holds.load(Ordering::SeqCst), 1);
         drop(recovered);
         assert_eq!(gate.active_turn_keep_awake_count(), 0);
+    }
+
+    #[test]
+    fn hold_for_active_turn_with_settings_reads_inside_transition_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-ka-lock-read-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"desktop":{"keepAwake":false}}"#,
+        )
+        .expect("write false");
+
+        let fake = FakePowerStateProvider::new(false, true, 1);
+        let gate = Arc::new(PowerGate::from_provider(
+            Arc::clone(&fake) as Arc<dyn PowerStateProvider>
+        ));
+        gate.set_keep_awake_enabled(false);
+
+        let tx_guard = lock_unpoisoned(&gate.turn_keep_awake.transition_lock);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate_thread = Arc::clone(&gate);
+        let dir_thread = dir.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            let guard = gate_thread.hold_for_active_turn_with_settings("race-turn", &dir_thread);
+            let _ = acquired_tx.send(());
+            let _ = release_rx.recv();
+            drop(guard);
+        });
+
+        entered_rx.recv().expect("thread started");
+        assert_eq!(fake.stats().active_holds, 0);
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"desktop":{"keepAwake":true}}"#,
+        )
+        .expect("write true");
+        gate.apply_keep_awake_enabled_locked(true);
+        assert_eq!(gate.active_turn_keep_awake_count(), 0);
+        assert_eq!(fake.stats().active_holds, 0);
+        drop(tx_guard);
+
+        acquired_rx.recv().expect("turn acquired hold");
+        assert_eq!(gate.active_turn_keep_awake_count(), 1);
+        assert!(gate.is_keep_awake_enabled());
+        assert_eq!(fake.stats().active_holds, 1);
+        assert_eq!(fake.stats().total_holds_acquired, 1);
+
+        let _ = release_tx.send(());
+        handle.join().expect("join thread");
+        assert_eq!(gate.active_turn_keep_awake_count(), 0);
+        assert_eq!(fake.stats().active_holds, 0);
+        assert_eq!(fake.stats().total_holds_released, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
