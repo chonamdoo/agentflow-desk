@@ -148,6 +148,14 @@ fn build_file_patch_entries<'a>(
     entries
 }
 
+pub fn file_patch_identities(rows: &[VirtualDiffRow], files: &[String]) -> Vec<FilePatchIdentity> {
+    build_file_patch_entries(rows, files)
+        .into_iter()
+        .map(|(_, _, id)| id)
+        .collect()
+}
+
+#[cfg(test)]
 pub fn file_patch_identity(
     rows: &[VirtualDiffRow],
     files: &[String],
@@ -842,7 +850,7 @@ impl DiffReviewState {
                     None
                 }
             });
-            let Some((file_rows, _)) = matched else {
+            let Some((file_rows, identity)) = matched else {
                 comment.moved = None;
                 comment.outdated = true;
                 continue;
@@ -850,6 +858,7 @@ impl DiffReviewState {
             match relocate_range(file_rows, comment.current_range(), &comment.quote) {
                 Some(next) => {
                     comment.outdated = false;
+                    comment.file_entry = Some(*identity);
                     comment.moved = (next != comment.range).then_some(next);
                 }
                 None => {
@@ -1567,5 +1576,96 @@ mod tests {
         state.finish_send("sess-1", send2.request_id, Ok(()));
         assert_eq!(state.saved_count(), 0);
         assert!(state.editing_id.is_none());
+    }
+
+    #[test]
+    fn reanchor_updates_file_entry_so_badge_count_and_shift_extend_survive_refresh() {
+        let initial_rows = vec![VirtualDiffRow::Line {
+            file_index: 0,
+            hunk_index: 0,
+            line_index: 0,
+            kind: DiffLineKind::Addition,
+            old_line: None,
+            new_line: Some(10),
+            content: "let target = 1;".into(),
+        }];
+        let files = vec!["src/lib.rs".into()];
+        let initial_ids = file_patch_identities(&initial_rows, &files);
+        assert_eq!(initial_ids.len(), 1);
+
+        let mut state = DiffReviewState::default();
+        state.set_session_context(Some("sess-1"), Some("proj-1"));
+        let (cid, _) = state
+            .start_or_update_comment(
+                "src/lib.rs".into(),
+                "session".into(),
+                ReviewRange {
+                    start: 10,
+                    side: DiffSide::Additions,
+                    end: 10,
+                    end_side: DiffSide::Additions,
+                },
+                vec!["+let target = 1;".into()],
+                Some(initial_ids[0]),
+                false,
+            )
+            .expect("comment id");
+        state.set_draft(&cid, "Check this line".into());
+
+        let refreshed_rows = vec![
+            VirtualDiffRow::Line {
+                file_index: 0,
+                hunk_index: 0,
+                line_index: 0,
+                kind: DiffLineKind::Addition,
+                old_line: None,
+                new_line: Some(9),
+                content: "let preamble = 0;".into(),
+            },
+            VirtualDiffRow::Line {
+                file_index: 0,
+                hunk_index: 0,
+                line_index: 1,
+                kind: DiffLineKind::Addition,
+                old_line: None,
+                new_line: Some(10),
+                content: "let target = 1;".into(),
+            },
+        ];
+        let refreshed_ids = file_patch_identities(&refreshed_rows, &files);
+        assert_ne!(initial_ids[0].signature, refreshed_ids[0].signature);
+
+        state.reanchor_for_rows("session", &refreshed_rows, &files);
+        assert_eq!(
+            state.line_comment_count(
+                "src/lib.rs",
+                DiffSide::Additions,
+                10,
+                "session",
+                Some(refreshed_ids[0]),
+            ),
+            1
+        );
+        let (extended_id, kept) = state
+            .start_or_update_comment(
+                "src/lib.rs".into(),
+                "session".into(),
+                ReviewRange {
+                    start: 9,
+                    side: DiffSide::Additions,
+                    end: 10,
+                    end_side: DiffSide::Additions,
+                },
+                vec!["+let preamble = 0;".into(), "+let target = 1;".into()],
+                Some(refreshed_ids[0]),
+                true,
+            )
+            .expect("extended comment");
+        assert!(kept);
+        assert_eq!(extended_id, cid);
+        let editing = state.editing_comment().expect("editing");
+        assert_eq!(editing.draft.as_deref(), Some("Check this line"));
+        assert_eq!(editing.file_entry, Some(refreshed_ids[0]));
+        assert_eq!(editing.range.start, 9);
     }
 }

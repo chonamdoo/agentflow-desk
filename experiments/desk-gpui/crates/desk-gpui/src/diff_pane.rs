@@ -713,9 +713,7 @@ impl DiffPane {
             self.sync_review_composer_from_draft(restored_draft);
         }
         let file_paths: Vec<String> = self.files.iter().map(|f| f.path.clone()).collect();
-        self.file_patch_identities = (0..file_paths.len())
-            .filter_map(|ix| diff_review::file_patch_identity(&self.rows, &file_paths, ix))
-            .collect();
+        self.file_patch_identities = diff_review::file_patch_identities(&self.rows, &file_paths);
         let scope_key = diff_review::diff_scope_key(self.scope, self.selected_turn_id.as_deref());
         self.review
             .reanchor_for_rows(&scope_key, &self.rows, &file_paths);
@@ -953,7 +951,14 @@ impl DiffPane {
         archived: bool,
         read_only: bool,
         turn_running: bool,
-    ) {
+    ) -> bool {
+        let prev_confirm = self.restore.confirm.clone();
+        let prev_notice = self.restore.notice.clone();
+        let changed = self.connection_generation != connection_generation
+            || self.session_connected != connected
+            || self.session_archived != archived
+            || self.session_read_only != read_only
+            || self.session_turn_running != turn_running;
         self.connection_generation = connection_generation;
         self.session_connected = connected;
         self.session_archived = archived;
@@ -965,6 +970,7 @@ impl DiffPane {
         let mut restore = std::mem::take(&mut self.restore);
         restore.revalidate_confirm(sid.as_deref(), connection_generation, &ctx);
         self.restore = restore;
+        changed || self.restore.confirm != prev_confirm || self.restore.notice != prev_notice
     }
 
     fn sync_review_composer_from_draft(&mut self, draft: Option<String>) {
@@ -1114,9 +1120,7 @@ impl DiffPane {
         };
         let path = file.path.clone();
         let scope_key = diff_review::diff_scope_key(self.scope, self.selected_turn_id.as_deref());
-        let file_paths: Vec<String> = self.files.iter().map(|f| f.path.clone()).collect();
-        let file_entry =
-            diff_review::file_patch_identity(&self.rows, &file_paths, anchor.file_index);
+        let file_entry = self.file_patch_identities.get(anchor.file_index).copied();
         let selection = if extend_range
             && let Some(existing) = self.review.selection
             && existing.file_index == anchor.file_index

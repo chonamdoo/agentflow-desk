@@ -8730,14 +8730,15 @@ impl DeskApp {
             )
         };
         self.diff_pane.update(cx, |pane, cx| {
-            pane.set_session_guard_context(
+            if pane.set_session_guard_context(
                 connection_generation,
                 connected,
                 archived,
                 read_only,
                 turn_running,
-            );
-            cx.notify();
+            ) {
+                cx.notify();
+            }
         });
     }
 

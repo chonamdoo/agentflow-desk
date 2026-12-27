@@ -362,32 +362,47 @@ fn run_review_send_journey(
         "review message format mismatch",
     )?;
 
-    let bad_client = DeskConfig::new(base_url, "invalid-token-for-failure")
-        .and_then(DeskClient::new)
-        .map_err(|err| err.to_string())?;
-    let fail_res = runtime.block_on(bad_client.send_session_message_with_client_id(
-        session_id,
-        &first_send.message,
-        WhenBusy::Queue,
-        &first_send.client_message_id,
-    ));
-    check(fail_res.is_err(), "invalid token send must fail")?;
     review.finish_send(
         session_id,
         first_send.request_id,
-        Err("unauthorized".into()),
+        Err("transport timeout".into()),
     );
     check(
         review.saved_count() == 1,
-        "failed review send must preserve saved comment",
+        "transient failure must preserve saved comment",
+    )?;
+    let same_key_retry = review
+        .begin_send()
+        .ok_or_else(|| "same-key retry begin_send returned None".to_string())?;
+    check(
+        same_key_retry.client_message_id == first_send.client_message_id,
+        "transient retry must reuse the exact same clientMessageId",
+    )?;
+
+    let bad_client = DeskConfig::new(base_url, "invalid-token-for-failure")
+        .and_then(DeskClient::new)
+        .map_err(|err| err.to_string())?;
+    let fail_err = runtime
+        .block_on(bad_client.send_session_message_with_client_id(
+            session_id,
+            &same_key_retry.message,
+            WhenBusy::Queue,
+            &same_key_retry.client_message_id,
+        ))
+        .expect_err("invalid token send must fail")
+        .to_string();
+    review.finish_send(session_id, same_key_retry.request_id, Err(fail_err));
+    check(
+        review.saved_count() == 1,
+        "401 failure must preserve saved comment",
     )?;
 
     let retry = review
         .begin_send()
         .ok_or_else(|| "retry begin_send returned None".to_string())?;
     check(
-        retry.client_message_id == first_send.client_message_id,
-        "retry must reuse the exact same clientMessageId",
+        retry.client_message_id != first_send.client_message_id,
+        "401 failure must drop pending clientMessageId so retry mints a fresh id",
     )?;
 
     let sent = runtime
