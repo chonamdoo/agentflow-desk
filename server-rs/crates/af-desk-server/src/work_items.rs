@@ -44,9 +44,11 @@ pub const AUTO_COMPACT_MIN_PREV_TOKENS: i64 = 10_000;
 pub const AUTO_COMPACT_DROP_PERCENT_CEILING: i64 = 65;
 
 pub use crate::mcp_contract::{
-    MCP_TOOL_WORK_ITEMS_LIST, MCP_TOOL_WORK_ITEMS_TRANSITION, MCP_TOOL_WORK_ITEMS_UPSERT,
-    SESSION_WORK_ITEMS_MCP_SERVER_NAME, SESSION_WORK_ITEMS_MCP_TOOLS,
-    SESSION_WORK_ITEMS_TOKEN_ENV_VAR,
+    MCP_TOOL_DELIVER_TO_PARENT, MCP_TOOL_WORK_ITEMS_LIST, MCP_TOOL_WORK_ITEMS_TRANSITION,
+    MCP_TOOL_WORK_ITEMS_UPSERT, SESSION_WORK_ITEMS_MCP_SERVER_NAME, SESSION_WORK_ITEMS_MCP_TOOLS,
+    SESSION_WORK_ITEMS_TOKEN_ENV_VAR, SIDE_CHAT_DELIVER_MCP_FILE_PREFIX,
+    SIDE_CHAT_DELIVER_MCP_SERVER_NAME, SIDE_CHAT_DELIVER_MCP_TOOLS, SIDE_CHAT_DELIVER_SCHEMA_ID,
+    SIDE_CHAT_DELIVER_TOKEN_ENV_VAR,
 };
 /// Temporary `0600` Claude `--mcp-config` filename prefix for session-scoped work items.
 pub const SESSION_WORK_ITEMS_MCP_FILE_PREFIX: &str = "afdesk-work-items-mcp";
@@ -105,6 +107,10 @@ pub fn cleanup_stale_session_work_items_mcp_files(data_dir: &Path) -> usize {
     cleanup_stale_tmp_mcp_files_with_prefix(data_dir, SESSION_WORK_ITEMS_MCP_FILE_PREFIX)
 }
 
+pub fn cleanup_stale_side_chat_deliver_mcp_files(data_dir: &Path) -> usize {
+    cleanup_stale_tmp_mcp_files_with_prefix(data_dir, SIDE_CHAT_DELIVER_MCP_FILE_PREFIX)
+}
+
 fn random_session_mcp_token() -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)?;
@@ -121,6 +127,7 @@ pub enum SessionMcpScope {
     Report,
     WorkItemsAndReport,
     WorkTask,
+    SideChatDeliver,
 }
 
 impl SessionMcpScope {
@@ -159,6 +166,7 @@ impl SessionMcpScope {
             Self::Report,
             Self::WorkItemsAndReport,
             Self::WorkTask,
+            Self::SideChatDeliver,
         ]
         .into_iter()
         .find(|scope| role.eq_ignore_ascii_case(scope.role()))
@@ -170,6 +178,7 @@ impl SessionMcpScope {
             Self::Report => "session_harness_report",
             Self::WorkItemsAndReport => "session_work_items_and_report",
             Self::WorkTask => "session_work_task",
+            Self::SideChatDeliver => "session_side_chat_deliver",
         }
     }
 
@@ -178,8 +187,12 @@ impl SessionMcpScope {
             Self::Report => Vec::new(),
             Self::WorkTask => crate::mcp_contract::SESSION_WORK_TASK_MCP_TOOLS.to_vec(),
             Self::WorkItems | Self::WorkItemsAndReport => SESSION_WORK_ITEMS_MCP_TOOLS.to_vec(),
+            Self::SideChatDeliver => SIDE_CHAT_DELIVER_MCP_TOOLS.to_vec(),
         };
-        if self != Self::WorkItems && !crate::mcp_schema_compat::is_class_b_off() {
+        if self != Self::WorkItems
+            && self != Self::SideChatDeliver
+            && !crate::mcp_schema_compat::is_class_b_off()
+        {
             names.push(crate::harness_issue_tool::REPORT_HARNESS_ISSUE);
         }
         names
@@ -201,13 +214,19 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
         return None;
     }
     let token = random_session_mcp_token().ok()?;
-    let (url, server_name, report_server) = match scope {
+    let (url, server_name, token_env_var, file_prefix, report_server) = match scope {
         SessionMcpScope::Report => {
             let host = Arc::clone(state.report_mcp_host.as_ref()?);
             let (url, server) = host
                 .start_report_server(Arc::clone(db), token.clone())
                 .await?;
-            (url, "afdesk_harness", Some(server))
+            (
+                url,
+                "afdesk_harness",
+                SESSION_WORK_ITEMS_TOKEN_ENV_VAR,
+                SESSION_WORK_ITEMS_MCP_FILE_PREFIX,
+                Some(server),
+            )
         }
         SessionMcpScope::WorkItems
         | SessionMcpScope::WorkItemsAndReport
@@ -217,7 +236,27 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
             if url.is_empty() {
                 return None;
             }
-            (url.to_string(), SESSION_WORK_ITEMS_MCP_SERVER_NAME, None)
+            (
+                url.to_string(),
+                SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+                SESSION_WORK_ITEMS_TOKEN_ENV_VAR,
+                SESSION_WORK_ITEMS_MCP_FILE_PREFIX,
+                None,
+            )
+        }
+        SessionMcpScope::SideChatDeliver => {
+            let endpoint = state.local_mcp_endpoint()?;
+            let url = endpoint.trim();
+            if url.is_empty() {
+                return None;
+            }
+            (
+                url.to_string(),
+                SIDE_CHAT_DELIVER_MCP_SERVER_NAME,
+                SIDE_CHAT_DELIVER_TOKEN_ENV_VAR,
+                SIDE_CHAT_DELIVER_MCP_FILE_PREFIX,
+                None,
+            )
         }
     };
     let tok_issue = token.clone();
@@ -237,7 +276,7 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
             let tmp_dir = data_dir.join("tmp");
             match TempMcpConfigFile::create_with_prefix(
                 &tmp_dir,
-                SESSION_WORK_ITEMS_MCP_FILE_PREFIX,
+                file_prefix,
                 server_name,
                 &url,
                 &token,
@@ -259,7 +298,7 @@ pub(crate) async fn maybe_prepare_session_work_items_mcp(
         url,
         token: token.clone(),
         server_name: server_name.to_owned(),
-        token_env_var: SESSION_WORK_ITEMS_TOKEN_ENV_VAR.to_string(),
+        token_env_var: token_env_var.to_string(),
         allowed_tool_names: scope
             .tools()
             .iter()
@@ -3016,5 +3055,144 @@ mod tests {
             locked_batch_err,
             DbError::Forbidden { code, .. } if code == af_desk_db::ERR_MCP_TERMINAL_STATUS_LOCKED
         ));
+    }
+
+    #[tokio::test]
+    async fn side_chat_deliver_mcp_injects_across_all_providers_in_readonly_mode() {
+        use crate::providers::{
+            AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider,
+            TurnInstructions, TurnRequest, TurnTransport,
+        };
+        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+
+        let dir = std::env::temp_dir().join(format!("af-sc-mcp-launch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let db = std::sync::Arc::new(
+            DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+        );
+        let (sess, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent", "autonomy": "read_only", "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("create session");
+        let state = std::sync::Arc::new(crate::session_state::SessionRuntimeState::new(
+            std::sync::Arc::new(crate::runtime_state::BotRuntimeState::new(
+                std::sync::Arc::new(crate::runtime_state::ExecEnvState::default()),
+            )),
+        ));
+        state.set_local_mcp_endpoint(Some("http://127.0.0.1:45123/mcp".to_string()));
+        let instructions = TurnInstructions::empty();
+        let account_env = AccountRuntimeEnv::default();
+        let readonly_perm = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"providers":{"agyReadOnlySandbox":true}}"#,
+        )
+        .expect("write settings");
+        for provider in SupportedProvider::ALL {
+            let active = super::maybe_prepare_session_work_items_mcp(
+                &db,
+                &dir,
+                &state,
+                &sess.id,
+                None,
+                provider,
+                super::SessionMcpScope::SideChatDeliver,
+            )
+            .await
+            .expect("side chat active mcp");
+            assert_eq!(
+                active.attachment.server_name,
+                super::SIDE_CHAT_DELIVER_MCP_SERVER_NAME
+            );
+            assert_eq!(
+                active.attachment.token_env_var,
+                super::SIDE_CHAT_DELIVER_TOKEN_ENV_VAR
+            );
+            assert_eq!(
+                active.attachment.allowed_tool_names,
+                vec![super::MCP_TOOL_DELIVER_TO_PARENT.to_string()]
+            );
+            let req = TurnRequest {
+                prompt: "deliver approval",
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &instructions,
+                handoff_context: None,
+                permission: readonly_perm,
+                isolation: IsolationScope::Session,
+                account_env: &account_env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: Some(active.attachment.clone()),
+                lsp_bridge_mcp: None,
+                inline_report_mcp: None,
+                skill_mcp: None,
+                external_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
+            };
+            let transport = match provider.try_launch_in(Some(&dir), &req) {
+                Ok(t) => t,
+                Err(crate::providers::ProviderError::CapabilityUnavailable { .. }) => {
+                    provider.launch(&req)
+                }
+                Err(err) => panic!("unexpected launch error for {}: {err:?}", provider.id()),
+            };
+            match transport {
+                TurnTransport::OneShotCli { spawn, .. } => {
+                    let debug = format!("{spawn:?}");
+                    assert!(
+                        !debug.contains(&active.attachment.token),
+                        "token must be redacted"
+                    );
+                    let joined = spawn.args.join(" ");
+                    assert!(
+                        joined.contains(super::SIDE_CHAT_DELIVER_MCP_SERVER_NAME),
+                        "provider {} args missing side chat MCP: {joined}",
+                        provider.id()
+                    );
+                    assert!(
+                        joined.contains(super::MCP_TOOL_DELIVER_TO_PARENT),
+                        "provider {} args missing deliver_to_parent: {joined}",
+                        provider.id()
+                    );
+                }
+                TurnTransport::AcpSession { plan, .. } => {
+                    let attached = plan
+                        .session_work_items_mcp
+                        .expect("ACP plan must carry side chat MCP");
+                    assert_eq!(
+                        attached.server_name,
+                        super::SIDE_CHAT_DELIVER_MCP_SERVER_NAME
+                    );
+                    assert_eq!(
+                        attached.allowed_tool_names,
+                        vec![super::MCP_TOOL_DELIVER_TO_PARENT.to_string()]
+                    );
+                }
+            }
+            active.close().await;
+        }
+
+        let tmp_dir = dir.join("tmp");
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
+        let stale = tmp_dir.join(format!(
+            "{}-stale.json",
+            super::SIDE_CHAT_DELIVER_MCP_FILE_PREFIX
+        ));
+        std::fs::write(&stale, "{}").expect("write stale");
+        assert_eq!(super::cleanup_stale_side_chat_deliver_mcp_files(&dir), 1);
+        assert!(!stale.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

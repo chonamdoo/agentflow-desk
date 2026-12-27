@@ -946,6 +946,15 @@ type SessionTurnInnerContext<'a, 'b, 'c, 'd> = (
     Option<&'a str>,
 );
 
+type SessionTurnMeta<'a> = (
+    (
+        TurnOrigin,
+        bool,
+        Option<&'a crate::held_queue::VerifiedSenderDevice>,
+    ),
+    (Option<&'a LastTurnProvenanceWrite<'a>>, Option<&'a Value>),
+);
+
 fn narrow_prior_flag_on_tx(tx: &Connection, prior: &PriorFlagNarrow<'_>) -> Result<(), DbError> {
     let previous: Option<String> = tx
         .query_row(
@@ -2146,11 +2155,12 @@ fn extract_message_attachments(body: &Value) -> Vec<Value> {
 }
 
 pub const RESERVED_PR_FEEDBACK_FIX_PREFIX: &str = "pr-feedback-fix:";
+pub const RESERVED_SIDE_CHAT_DELIVER_PREFIX: &str = "side-chat-deliver:";
 
 pub fn is_reserved_client_message_id(raw: &str) -> bool {
-    raw.trim()
-        .to_ascii_lowercase()
-        .starts_with(RESERVED_PR_FEEDBACK_FIX_PREFIX)
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with(RESERVED_PR_FEEDBACK_FIX_PREFIX)
+        || lower.starts_with(RESERVED_SIDE_CHAT_DELIVER_PREFIX)
 }
 
 pub fn reject_reserved_client_message_id(body: &Value) -> Result<(), DbError> {
@@ -3938,7 +3948,7 @@ impl DeskDb {
             (None, None, None, None, None, false, None),
             (
                 (origin, origin == TurnOrigin::Owner, None),
-                Some(last_turn_prov),
+                (Some(last_turn_prov), None),
             ),
         )
         .map(|(val, _)| val)
@@ -3959,7 +3969,7 @@ impl DeskDb {
             body,
             models,
             (role_guard, None, None, None, None, false, None),
-            ((origin, origin == TurnOrigin::Owner, None), None),
+            ((origin, origin == TurnOrigin::Owner, None), (None, None)),
         )
         .map(|(val, _)| val)
     }
@@ -3987,7 +3997,7 @@ impl DeskDb {
                 false,
                 None,
             ),
-            ((TurnOrigin::Owner, true, None), None),
+            ((TurnOrigin::Owner, true, None), (None, None)),
         )
         .map(|(val, _)| val)
     }
@@ -4015,7 +4025,10 @@ impl DeskDb {
                 false,
                 None,
             ),
-            ((TurnOrigin::Owner, true, None), Some(last_turn_prov)),
+            (
+                (TurnOrigin::Owner, true, None),
+                (Some(last_turn_prov), None),
+            ),
         )
         .map(|(val, _)| val)
     }
@@ -4047,7 +4060,29 @@ impl DeskDb {
                 calls_bot,
                 None,
             ),
-            (sender, None),
+            (sender, (None, None)),
+        )
+        .map(|(val, _)| val)
+    }
+
+    pub fn append_session_turn_from_side_chat(
+        &self,
+        session_id: &str,
+        body: &Value,
+        role_guard: Option<&crate::pm_swarm::RoleTurnGuard>,
+        prior: &PriorFlagNarrow<'_>,
+        side_chat_delivery: &Value,
+    ) -> Result<Value, DbError> {
+        self.append_session_turn_inner(
+            session_id,
+            "messages",
+            body,
+            (None, &TurnEffortPatch::Unchanged),
+            (role_guard, Some(prior), None, None, None, false, None),
+            (
+                (TurnOrigin::Host, false, None),
+                (None, Some(side_chat_delivery)),
+            ),
         )
         .map(|(val, _)| val)
     }
@@ -4085,7 +4120,7 @@ impl DeskDb {
                 calls_bot,
                 Some(message_id),
             ),
-            (sender, None),
+            (sender, (None, None)),
         )?;
         let (popped, remaining) = claimed.unwrap_or_default();
         Ok((val, popped, remaining))
@@ -4104,7 +4139,7 @@ impl DeskDb {
             body,
             (None, &TurnEffortPatch::Unchanged),
             (None, None, None, None, Some(failed_turn_id), false, None),
-            ((origin, origin == TurnOrigin::Owner, None), None),
+            ((origin, origin == TurnOrigin::Owner, None), (None, None)),
         )
         .map(|(val, _)| val)
     }
@@ -4116,14 +4151,9 @@ impl DeskDb {
         body: &Value,
         (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
         context: SessionTurnInnerContext<'_, '_, '_, '_>,
-        ((origin, is_owner, sender_device), last_turn_prov): (
-            (
-                TurnOrigin,
-                bool,
-                Option<&crate::held_queue::VerifiedSenderDevice>,
-            ),
-            Option<&LastTurnProvenanceWrite<'_>>,
-        ),
+        ((origin, is_owner, sender_device), (last_turn_prov, side_chat_delivery)): SessionTurnMeta<
+            '_,
+        >,
     ) -> Result<(Value, Option<ClaimedQueuedMessage>), DbError> {
         let (
             role_guard,
@@ -4683,6 +4713,9 @@ impl DeskDb {
                 }
                 if let Some(cmid) = client_message_id.as_deref() {
                     item_json["clientMessageId"] = Value::String(cmid.to_string());
+                }
+                if let Some(meta) = side_chat_delivery {
+                    item_json["sideChatDelivery"] = meta.clone();
                 }
                 if let Some(quote_refs) = payload.get("quoteRefs").and_then(Value::as_array)
                     && !quote_refs.is_empty()

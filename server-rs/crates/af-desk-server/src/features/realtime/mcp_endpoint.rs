@@ -501,6 +501,65 @@ fn require_full_desk_scope(caller: &McpCaller, tool: &str) -> Result<(), DbError
     })
 }
 
+pub fn side_chat_deliver_output_schema() -> Value {
+    crate::mcp_contract::envelope_output_schema(
+        crate::mcp_contract::SIDE_CHAT_DELIVER_SCHEMA_ID,
+        json!({
+            "type": "object",
+            "properties": {
+                "parentSessionId": { "type": "string", "minLength": 1 },
+                "sideChatSessionId": { "type": "string", "minLength": 1 },
+                "turnId": { "type": "string", "minLength": 1 },
+                "itemId": { "type": "string", "minLength": 1 },
+                "deliveryStatus": {
+                    "type": "string",
+                    "enum": ["started", "queued", "completed", "interrupted", "failed"]
+                },
+                "duplicate": { "type": "boolean" },
+                "clientMessageId": { "type": "string", "minLength": 1 }
+            },
+            "required": [
+                "parentSessionId",
+                "sideChatSessionId",
+                "turnId",
+                "itemId",
+                "deliveryStatus",
+                "duplicate",
+                "clientMessageId"
+            ],
+            "additionalProperties": false
+        }),
+    )
+}
+
+pub fn side_chat_deliver_tool_descriptors() -> Vec<Value> {
+    vec![json!({
+        "name": crate::mcp_contract::MCP_TOOL_DELIVER_TO_PARENT,
+        "description": "Deliver a message from this read-only side chat to its parent conversation. Only the verified parent session in the same project can receive it. If the parent is busy, the message queues; if idle, a new turn starts immediately. Retries with the same message or idempotencyKey deliver at most once. Report the returned deliveryStatus to the user.",
+        "annotations": crate::mcp_contract::ToolAnnotations::local_write(true).to_json(),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 16000,
+                    "description": "Concise message to deliver to the parent conversation."
+                },
+                "idempotencyKey": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Optional key ensuring retries deliver this message at most once."
+                }
+            },
+            "required": ["message"],
+            "additionalProperties": false
+        },
+        "outputSchema": side_chat_deliver_output_schema()
+    })]
+}
+
 /// Returns the `tools/list` payload filtered to the tools permitted for `caller`.
 pub fn mcp_tools_list_payload_for_caller(caller: &McpCaller) -> Value {
     let mut payload = mcp_tools_list_payload();
@@ -509,6 +568,8 @@ pub fn mcp_tools_list_payload_for_caller(caller: &McpCaller) -> Value {
         if let Some(tools) = payload["tools"].as_array_mut() {
             if scope == crate::work_items::SessionMcpScope::WorkTask {
                 tools.extend(crate::orchestration::pm_work_tools::work_task_tool_descriptors());
+            } else if scope == crate::work_items::SessionMcpScope::SideChatDeliver {
+                tools.extend(side_chat_deliver_tool_descriptors());
             }
             tools.retain(|entry| {
                 entry["name"]
@@ -1677,7 +1738,120 @@ async fn handle_tool_call(
         "qa_mobile_screenshot" => execute_qa_mobile_screenshot(&args, caller, ctx).await,
         "qa_mobile_boot" => execute_qa_mobile_boot(&args, caller, ctx).await,
         _ => {
-            if let McpCaller::ScopedToken { session_id, .. } = caller
+            if tool == crate::mcp_contract::MCP_TOOL_DELIVER_TO_PARENT {
+                let Some((role, session_id)) = (match caller {
+                    McpCaller::ScopedToken { role, session_id } => Some((role, session_id)),
+                    McpCaller::HostInstallToken => None,
+                }) else {
+                    return jsonrpc_ok(
+                        id,
+                        crate::mcp_contract::err_tool_call_result(
+                            crate::mcp_contract::SIDE_CHAT_DELIVER_SCHEMA_ID,
+                            "mcp_tool_not_allowed_for_scope",
+                            "Only a side chat scoped MCP token can call deliver_to_parent",
+                        ),
+                        ctx,
+                    );
+                };
+                if crate::work_items::SessionMcpScope::from_role(role)
+                    != Some(crate::work_items::SessionMcpScope::SideChatDeliver)
+                {
+                    return jsonrpc_ok(
+                        id,
+                        crate::mcp_contract::err_tool_call_result(
+                            crate::mcp_contract::SIDE_CHAT_DELIVER_SCHEMA_ID,
+                            "mcp_tool_not_allowed_for_scope",
+                            "Only a side chat scoped MCP token can call deliver_to_parent",
+                        ),
+                        ctx,
+                    );
+                }
+                let Some(data_dir) = ctx.data_dir else {
+                    return jsonrpc_ok(
+                        id,
+                        crate::mcp_contract::err_tool_call_result(
+                            crate::mcp_contract::SIDE_CHAT_DELIVER_SCHEMA_ID,
+                            "server_unavailable",
+                            "Server data directory is unavailable",
+                        ),
+                        ctx,
+                    );
+                };
+                let Some(args_obj) = args.as_object() else {
+                    return jsonrpc_ok(
+                        id,
+                        crate::mcp_contract::err_tool_call_result(
+                            crate::mcp_contract::SIDE_CHAT_DELIVER_SCHEMA_ID,
+                            "invalid_params",
+                            "Arguments must be a JSON object",
+                        ),
+                        ctx,
+                    );
+                };
+                if let Some(unknown) = args_obj
+                    .keys()
+                    .find(|k| !matches!(k.as_str(), "message" | "idempotencyKey"))
+                {
+                    return jsonrpc_ok(
+                        id,
+                        crate::mcp_contract::err_tool_call_result(
+                            crate::mcp_contract::SIDE_CHAT_DELIVER_SCHEMA_ID,
+                            "invalid_params",
+                            &format!("Unknown argument `{unknown}`"),
+                        ),
+                        ctx,
+                    );
+                }
+                let Some(message) = args_obj.get("message").and_then(Value::as_str) else {
+                    return jsonrpc_ok(
+                        id,
+                        crate::mcp_contract::err_tool_call_result(
+                            crate::mcp_contract::SIDE_CHAT_DELIVER_SCHEMA_ID,
+                            "invalid_params",
+                            "`message` must be a non-empty string",
+                        ),
+                        ctx,
+                    );
+                };
+                let idempotency_key = match args_obj.get("idempotencyKey") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    Some(_) => {
+                        return jsonrpc_ok(
+                            id,
+                            crate::mcp_contract::err_tool_call_result(
+                                crate::mcp_contract::SIDE_CHAT_DELIVER_SCHEMA_ID,
+                                "invalid_params",
+                                "`idempotencyKey` must be a string",
+                            ),
+                            ctx,
+                        );
+                    }
+                };
+                let res =
+                    crate::routes_batch3::sessions_inbox_orch::deliver_side_chat_message_to_parent(
+                        ctx.db,
+                        ctx.batch3,
+                        ctx.realtime,
+                        data_dir,
+                        session_id,
+                        message,
+                        idempotency_key,
+                    )
+                    .await;
+                let tool_result = match res {
+                    Ok(data) => crate::mcp_contract::ok_tool_call_result(
+                        crate::mcp_contract::SIDE_CHAT_DELIVER_SCHEMA_ID,
+                        data,
+                    ),
+                    Err((code, msg)) => crate::mcp_contract::err_tool_call_result(
+                        crate::mcp_contract::SIDE_CHAT_DELIVER_SCHEMA_ID,
+                        &code,
+                        &msg,
+                    ),
+                };
+                return jsonrpc_ok(id, tool_result, ctx);
+            } else if let McpCaller::ScopedToken { session_id, .. } = caller
                 && session_tool_scope(caller) == Some(crate::work_items::SessionMcpScope::WorkTask)
                 && crate::orchestration::pm_work_tools::WORK_TASK_TOOLS.contains(&tool)
             {
@@ -1779,6 +1953,7 @@ mod tests {
             realtime,
             computer_use,
             batch3: &batch3,
+            data_dir: None,
             install_token,
             version: "0.2.0-test",
             csp_host: None,
@@ -2966,6 +3141,629 @@ mod tests {
             cross_resp["error"]["data"]["code"],
             "mcp_session_scope_mismatch"
         );
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    async fn call_mcp_with_data_dir(
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        computer_use: &Arc<ComputerUseManager>,
+        batch3: &crate::routes_batch3::Batch3State,
+        data_dir: &std::path::Path,
+        bearer: &str,
+        payload: Value,
+    ) -> (StatusCode, Value) {
+        let install_token = "mcp-qa-test-token";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            format!("Bearer {bearer}").parse().expect("auth header"),
+        );
+        let body = serde_json::to_vec(&payload).expect("encode body");
+        let ctx = Batch4HttpContext {
+            db,
+            realtime,
+            computer_use,
+            batch3,
+            data_dir: Some(data_dir),
+            install_token,
+            version: "0.2.0-test",
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            headers: &headers,
+            body: &body,
+        };
+        let resp = handle(&Method::POST, &ctx).await;
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let parsed: Value = serde_json::from_slice(&bytes).expect("parse json");
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn side_chat_deliver_to_parent_enforces_scope_idempotency_queue_and_policy() {
+        let temp = unique_temp_dir("side-chat-deliver");
+        let db = Arc::new(
+            DeskDb::open(&temp.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+        );
+        let realtime = Arc::new(Batch4State::default());
+        let computer_use = Arc::new(ComputerUseManager::new());
+        let batch3 = crate::routes_batch3::Batch3State::default();
+        batch3.env.set_host_mode(Some(
+            crate::routes_wave0::HostRuntimeState::new(af_protocol::host_mode::HostMode::Normal)
+                .mode_handle(),
+        ));
+        let schema = super::side_chat_deliver_output_schema();
+        for desc in super::side_chat_deliver_tool_descriptors() {
+            crate::mcp_contract::validate_codemode_tool_descriptor(&desc, "deliver_to_parent")
+                .expect("valid codemode descriptor");
+        }
+        assert!(af_desk_db::write_sessions::is_reserved_client_message_id(
+            "side-chat-deliver:abc"
+        ));
+
+        let (proj_a, _) = db
+            .create_project(
+                &json!({ "name": "ProjA", "path": temp.join("proj-a").to_string_lossy() }),
+            )
+            .expect("proj a");
+        let (proj_b, _) = db
+            .create_project(
+                &json!({ "name": "ProjB", "path": temp.join("proj-b").to_string_lossy() }),
+            )
+            .expect("proj b");
+        fs::create_dir_all(temp.join("proj-a")).expect("mkdir a");
+        fs::create_dir_all(temp.join("proj-b")).expect("mkdir b");
+
+        let (parent, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj_a.id,
+                    "provider": "claude",
+                    "role": "agent",
+                    "autonomy": "full",
+                    "cwd": temp.join("proj-a").to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("parent");
+        let (side_chat, _) = db
+            .create_side_chat_session(
+                &parent.id,
+                &json!({ "question": "Check the fix plan" }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("side chat");
+        db.set_policy_flag(
+            &crate::policy_shadow::last_turn_provenance_key(&parent.id),
+            &crate::policy_shadow::TurnProvenance::for_actor("owner").encode(),
+        )
+        .expect("parent owner provenance");
+        db.set_policy_flag(
+            &crate::policy_shadow::last_turn_provenance_key(&side_chat.id),
+            &crate::policy_shadow::TurnProvenance::for_actor("owner").encode(),
+        )
+        .expect("side chat owner provenance");
+
+        db.issue_mcp_token(
+            "tok-side-chat",
+            "session_side_chat_deliver",
+            &side_chat.id,
+            Some(&proj_a.id),
+        )
+        .expect("issue side chat token");
+        db.issue_mcp_token(
+            "tok-work-items",
+            "session_work_items",
+            &parent.id,
+            Some(&proj_a.id),
+        )
+        .expect("issue wi token");
+        db.issue_mcp_token(
+            "tok-forged-non-side-chat",
+            "session_side_chat_deliver",
+            &parent.id,
+            Some(&proj_a.id),
+        )
+        .expect("issue forged token");
+
+        let (_, list_side) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-side-chat",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        let side_names: Vec<&str> = list_side["result"]["tools"]
+            .as_array()
+            .expect("side tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(side_names, vec!["deliver_to_parent"]);
+
+        let (_, list_host) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "mcp-qa-test-token",
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert!(
+            !list_host["result"]["tools"]
+                .as_array()
+                .expect("host tools")
+                .iter()
+                .any(|t| t["name"] == "deliver_to_parent")
+        );
+
+        let (_, host_call_resp) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "mcp-qa-test-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": { "message": "should fail" }
+                }
+            }),
+        )
+        .await;
+        crate::mcp_contract::validate_tool_call_result_envelope(
+            &host_call_resp["result"],
+            &schema,
+            "install token",
+        )
+        .expect("valid error envelope");
+        assert_eq!(
+            host_call_resp["result"]["structuredContent"]["error"]["code"],
+            "mcp_tool_not_allowed_for_scope",
+            "install token: {host_call_resp}"
+        );
+
+        let (_, wi_call_resp) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-work-items",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": { "message": "should fail" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(wi_call_resp["error"]["code"], -32003, "{wi_call_resp}");
+        assert_eq!(
+            wi_call_resp["error"]["data"]["code"], "mcp_tool_not_allowed_for_scope",
+            "{wi_call_resp}"
+        );
+
+        let (_, spoof_resp) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-side-chat",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": { "message": "hello", "sessionId": proj_b.id }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            spoof_resp["result"]["structuredContent"]["error"]["code"],
+            "invalid_params"
+        );
+
+        let (_, secret_resp) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-side-chat",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": { "message": "use sk-proj-abcdefghijklmnopqrstuvwxyz123456" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            secret_resp["result"]["structuredContent"]["error"]["code"],
+            "secret_in_content"
+        );
+
+        let (_, non_side_resp) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-forged-non-side-chat",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": { "message": "forged caller" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            non_side_resp["result"]["structuredContent"]["error"]["code"],
+            "not_side_chat"
+        );
+
+        let (cross_parent, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj_b.id,
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": temp.join("proj-b").to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("cross parent");
+        let (cross_side, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj_a.id,
+                    "provider": "claude",
+                    "role": "agent",
+                    "autonomy": "read_only",
+                    "parentSessionId": cross_parent.id,
+                    "forkedFrom": { "sessionId": cross_parent.id, "kind": "side_chat" },
+                    "cwd": temp.join("proj-a").to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("cross side");
+        db.issue_mcp_token(
+            "tok-cross-side",
+            "session_side_chat_deliver",
+            &cross_side.id,
+            Some(&proj_a.id),
+        )
+        .expect("issue cross token");
+        let (_, cross_resp) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-cross-side",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": { "message": "cross project" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            cross_resp["result"]["structuredContent"]["error"]["code"],
+            "cross_project_parent_forbidden"
+        );
+
+        db.append_session_turn_guarded(
+            &parent.id,
+            "messages",
+            &json!({ "input": { "text": "parent active work" } }),
+            (
+                None,
+                &af_desk_db::write_sessions::TurnEffortPatch::Unchanged,
+            ),
+            None,
+            af_desk_db::write_sessions::TurnOrigin::Owner,
+        )
+        .expect("active parent turn");
+
+        let (_, queued_first) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-side-chat",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": {
+                        "message": "Approved, proceed with the fix",
+                        "idempotencyKey": "k-1"
+                    }
+                }
+            }),
+        )
+        .await;
+        crate::mcp_contract::validate_tool_call_result_envelope(
+            &queued_first["result"],
+            &schema,
+            "queued_first",
+        )
+        .expect("valid ok envelope");
+        let first_data = &queued_first["result"]["structuredContent"]["data"];
+        assert_eq!(first_data["deliveryStatus"], "queued");
+        assert_eq!(first_data["duplicate"], false);
+        assert_eq!(first_data["parentSessionId"], parent.id);
+        assert_eq!(first_data["sideChatSessionId"], side_chat.id);
+        assert!(
+            first_data["clientMessageId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("side-chat-deliver:"))
+        );
+
+        let (_, queued_dup) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-side-chat",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": {
+                        "message": "Approved, proceed with the fix",
+                        "idempotencyKey": "k-1"
+                    }
+                }
+            }),
+        )
+        .await;
+        crate::mcp_contract::validate_tool_call_result_envelope(
+            &queued_dup["result"],
+            &schema,
+            "queued_dup",
+        )
+        .expect("valid dup envelope");
+        let dup_data = &queued_dup["result"]["structuredContent"]["data"];
+        assert_eq!(dup_data["duplicate"], true);
+        assert_eq!(dup_data["turnId"], first_data["turnId"]);
+        assert_eq!(dup_data["itemId"], first_data["itemId"]);
+
+        let parent_turns = db.list_turns(&parent.id).expect("parent turns");
+        assert_eq!(parent_turns.len(), 2, "must not duplicate queued turn");
+        let parent_items = db.list_items(&parent.id).expect("parent items");
+        let delivered_item = parent_items
+            .iter()
+            .find(|i| i.item["id"] == first_data["itemId"].as_str().expect("item id"))
+            .expect("delivered item");
+        assert_eq!(
+            delivered_item.item["sideChatDelivery"]["sessionId"],
+            side_chat.id
+        );
+        let delivered_text = delivered_item.item["input"]["text"]
+            .as_str()
+            .expect("delivered text");
+        let short_id: String = side_chat.id.chars().take(8).collect();
+        assert!(delivered_text.starts_with(&format!("[From side chat {short_id}]")));
+
+        let (_, conflict_key) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-side-chat",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": {
+                        "message": "Different payload same key",
+                        "idempotencyKey": "k-1"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            conflict_key["result"]["structuredContent"]["error"]["code"],
+            "idempotency_key_conflict"
+        );
+
+        db.set_estop(true).expect("enable estop");
+        let (_, estop_resp) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-side-chat",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": { "message": "blocked by estop" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            estop_resp["result"]["structuredContent"]["error"]["code"],
+            "estop_active"
+        );
+        db.set_estop(false).expect("disable estop");
+
+        let (arch_parent, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj_a.id,
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": temp.join("proj-a").to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("arch parent");
+        let (arch_side, _) = db
+            .create_side_chat_session(
+                &arch_parent.id,
+                &json!({ "question": "Check archive" }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("arch side");
+        db.issue_mcp_token(
+            "tok-arch-side",
+            "session_side_chat_deliver",
+            &arch_side.id,
+            Some(&proj_a.id),
+        )
+        .expect("issue arch side token");
+        db.set_session_archived(&arch_parent.id, true)
+            .expect("archive parent");
+        let (_, arch_resp) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-arch-side",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": { "message": "to archived parent" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            arch_resp["result"]["structuredContent"]["error"]["code"],
+            "session_archived"
+        );
+
+        let (idle_parent, _) = db
+            .create_session(
+                &json!({
+                    "projectId": proj_a.id,
+                    "provider": "claude",
+                    "role": "agent",
+                    "autonomy": "full",
+                    "cwd": temp.join("proj-a").to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("idle parent");
+        let (idle_side, _) = db
+            .create_side_chat_session(
+                &idle_parent.id,
+                &json!({ "question": "Ready to send" }),
+                af_desk_db::UsageInitiatorKind::Owner,
+            )
+            .expect("idle side");
+        db.set_policy_flag(
+            &crate::policy_shadow::last_turn_provenance_key(&idle_parent.id),
+            &crate::policy_shadow::TurnProvenance::for_actor("owner").encode(),
+        )
+        .expect("idle parent owner prov");
+        db.set_policy_flag(
+            &crate::policy_shadow::last_turn_provenance_key(&idle_side.id),
+            &crate::policy_shadow::TurnProvenance::for_actor("owner").encode(),
+        )
+        .expect("idle side owner prov");
+        db.issue_mcp_token(
+            "tok-idle-side",
+            "session_side_chat_deliver",
+            &idle_side.id,
+            Some(&proj_a.id),
+        )
+        .expect("issue idle side token");
+        let (_, started_resp) = call_mcp_with_data_dir(
+            &db,
+            &realtime,
+            &computer_use,
+            &batch3,
+            &temp,
+            "tok-idle-side",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_to_parent",
+                    "arguments": { "message": "Start now" }
+                }
+            }),
+        )
+        .await;
+        crate::mcp_contract::validate_tool_call_result_envelope(
+            &started_resp["result"],
+            &schema,
+            "started",
+        )
+        .expect("valid started envelope");
+        assert_eq!(
+            started_resp["result"]["structuredContent"]["data"]["deliveryStatus"],
+            "started"
+        );
+        let narrowed_prov = crate::policy_shadow::get_last_turn_provenance_db(&db, &idle_parent.id)
+            .expect("narrowed provenance");
+        assert!(!narrowed_prov.attended);
+        assert_ne!(
+            narrowed_prov.grant,
+            af_protocol::policy::ElevationGrant::Owner
+        );
+        let _ = crate::session_runner::cancel_active_turn(&batch3.session, &idle_parent.id);
+
+        let _ = db.revoke_all_session_work_items_tokens().expect("revoke");
+        assert_eq!(db.verify_mcp_token("tok-side-chat").expect("verify"), None);
 
         let _ = fs::remove_dir_all(&temp);
     }

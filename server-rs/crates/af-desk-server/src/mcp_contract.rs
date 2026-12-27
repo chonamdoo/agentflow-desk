@@ -689,6 +689,12 @@ pub const INLINE_REPORT_TOKEN_ENV_VAR: &str = "AFDESK_REPORT_TOKEN";
 pub const INLINE_REPORT_MCP_FILE_PREFIX: &str = "afdesk-report-mcp";
 pub const MCP_TOOL_RENDER_REPORT: &str = "render_report";
 pub const INLINE_REPORT_MCP_TOOLS: [&str; 1] = [MCP_TOOL_RENDER_REPORT];
+pub const SIDE_CHAT_DELIVER_MCP_SERVER_NAME: &str = "afdesk_side_chat";
+pub const SIDE_CHAT_DELIVER_TOKEN_ENV_VAR: &str = "AFDESK_SIDE_CHAT_TOKEN";
+pub const SIDE_CHAT_DELIVER_MCP_FILE_PREFIX: &str = "afdesk-side-chat-mcp";
+pub const MCP_TOOL_DELIVER_TO_PARENT: &str = "deliver_to_parent";
+pub const SIDE_CHAT_DELIVER_MCP_TOOLS: [&str; 1] = [MCP_TOOL_DELIVER_TO_PARENT];
+pub const SIDE_CHAT_DELIVER_SCHEMA_ID: &str = "afdesk.side-chat-deliver/1";
 
 #[cfg(test)]
 mod tests {

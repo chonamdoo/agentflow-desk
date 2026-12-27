@@ -88,6 +88,7 @@ impl ReportMcpServer {
                         realtime: &turn.host.realtime,
                         computer_use: &turn.host.realtime.computer_use,
                         batch3: &turn.batch3,
+                        data_dir: None,
                         install_token: &turn.host.install_token,
                         version: &turn.host.version,
                         csp_host: None,
