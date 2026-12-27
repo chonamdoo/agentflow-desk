@@ -132,25 +132,16 @@ pub async fn serve_workbench_browser_ws(
     };
     let mut rx = slot.subscribe();
 
-    if open_on_connect {
-        let lock = session_locker(&viewer.session_id);
-        let _guard = lock.lock().await;
-        if slot.active_cdp().await.is_none() {
-            match super::session_allows_browser_open(&db, &viewer.session_id, &project_scope).await
-            {
-                Ok(()) => {
-                    if let Err(err) = manager
-                        .open_workbench_session(&viewer.session_id, None)
-                        .await
-                    {
-                        let _ = send_error(ws, err.code, &err.message).await;
-                    }
-                }
-                Err((code, message)) => {
-                    let _ = send_error(ws, code, message).await;
-                }
-            }
-        }
+    let open_ctx = BrowserOpenContext {
+        db: &db,
+        project_scope: &project_scope,
+        session_locker: &session_locker,
+    };
+    if open_on_connect
+        && let Err((code, message)) =
+            open_workbench_locked(&open_ctx, &manager, &slot, &viewer.session_id, None, true).await
+    {
+        let _ = send_error(ws, code, &message).await;
     }
 
     if send_initial_snapshot(ws, &slot, &mut viewer).await.is_err() {
@@ -209,8 +200,8 @@ pub async fn serve_workbench_browser_ws(
     slot.unregister_viewer(&viewer.viewer_id).await;
 }
 
-async fn send_initial_snapshot(
-    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+async fn send_initial_snapshot<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
     slot: &WorkbenchSessionSlot,
     viewer: &mut ViewerLoopState,
 ) -> Result<(), ()> {
@@ -236,8 +227,8 @@ fn should_restart_screencast(
     wants_watch && (sync_watch || !watching || !screencast_active)
 }
 
-async fn send_snapshot(
-    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+async fn send_snapshot<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
     slot: &WorkbenchSessionSlot,
     viewer: &mut ViewerLoopState,
     sync_watch: bool,
@@ -338,8 +329,33 @@ struct BrowserOpenContext<'a> {
     session_locker: &'a super::SessionLocker,
 }
 
-async fn handle_client_message(
-    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+async fn open_workbench_locked(
+    open_ctx: &BrowserOpenContext<'_>,
+    manager: &LiveBrowserManager,
+    slot: &WorkbenchSessionSlot,
+    session_id: &str,
+    url: Option<&str>,
+    only_if_closed: bool,
+) -> Result<(), (&'static str, String)> {
+    let lock = (open_ctx.session_locker)(session_id);
+    let _guard = lock.lock().await;
+    if only_if_closed && slot.active_cdp().await.is_some() {
+        return Ok(());
+    }
+    if let Err((code, message)) =
+        super::session_allows_browser_open(open_ctx.db, session_id, open_ctx.project_scope).await
+    {
+        return Err((code, message.to_string()));
+    }
+    manager
+        .open_workbench_session(session_id, url)
+        .await
+        .map(|_| ())
+        .map_err(|err| (err.code, err.message))
+}
+
+async fn handle_client_message<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
     open_ctx: &BrowserOpenContext<'_>,
     manager: &LiveBrowserManager,
     slot: &WorkbenchSessionSlot,
@@ -380,28 +396,16 @@ async fn handle_client_message(
             }
         }
         "open" => {
-            let lock = (open_ctx.session_locker)(&viewer.session_id);
-            let _guard = lock.lock().await;
-            if let Err((code, message)) = super::session_allows_browser_open(
-                open_ctx.db,
-                &viewer.session_id,
-                open_ctx.project_scope,
-            )
-            .await
-            {
-                return send_error(ws, code, message).await;
-            }
             let url = msg
                 .get("url")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            match manager
-                .open_workbench_session(&viewer.session_id, url)
+            match open_workbench_locked(open_ctx, manager, slot, &viewer.session_id, url, false)
                 .await
             {
-                Ok(_) => send_initial_snapshot(ws, slot, viewer).await,
-                Err(err) => send_error(ws, err.code, &err.message).await,
+                Ok(()) => send_initial_snapshot(ws, slot, viewer).await,
+                Err((code, message)) => send_error(ws, code, &message).await,
             }
         }
         "watch" => {
@@ -629,8 +633,8 @@ async fn send_frame<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     send_json(ws, &payload).await
 }
 
-async fn send_error(
-    ws: &mut WebSocketStream<TokioIo<Upgraded>>,
+async fn send_error<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
     code: &str,
     message: &str,
 ) -> Result<(), ()> {
@@ -737,5 +741,122 @@ mod tests {
 
         slot.clear_latest_frame().await;
         assert!(slot.latest_frame().await.is_none());
+    }
+
+    struct NotifyPendingWriteStream {
+        inner: tokio::io::DuplexStream,
+        write_pending: Arc<tokio::sync::Notify>,
+    }
+
+    impl tokio::io::AsyncRead for NotifyPendingWriteStream {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for NotifyPendingWriteStream {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            if matches!(res, std::task::Poll::Pending) {
+                self.write_pending.notify_one();
+            }
+            res
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn open_workbench_releases_session_lock_before_ws_send() {
+        let root = std::env::temp_dir().join(format!("af-wb-ws-lock-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let db = Arc::new(DeskDb::open(&root.join("desk.db"), None).expect("open db"));
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let manager = LiveBrowserManager::start(&root, shutdown_rx).expect("browser manager");
+        let session_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let locker_ref = Arc::clone(&session_lock);
+        let session_locker: crate::features::browser_live::SessionLocker =
+            Arc::new(move |_| Arc::clone(&locker_ref));
+        let project_scope = crate::approved_recall::RecallProjectScope::Unrestricted;
+        let open_ctx = BrowserOpenContext {
+            db: &db,
+            project_scope: &project_scope,
+            session_locker: &session_locker,
+        };
+        let slot = WorkbenchSessionSlot::new();
+        let mut viewer = ViewerLoopState {
+            owner: true,
+            round: Default::default(),
+            previous: None,
+            observation: None,
+            session_id: "missing-session".to_string(),
+            viewer_id: format!("ui-{}", Uuid::new_v4()),
+            wants_watch: false,
+            watching: false,
+            settings: ViewerSettings {
+                quality: DEFAULT_QUALITY,
+                max_width: DEFAULT_MAX_WIDTH,
+                max_height: DEFAULT_MAX_HEIGHT,
+                max_fps: DEFAULT_MAX_FPS,
+            },
+        };
+
+        let (server_io, _client_io) = tokio::io::duplex(1);
+        let write_pending = Arc::new(tokio::sync::Notify::new());
+        let server_io = NotifyPendingWriteStream {
+            inner: server_io,
+            write_pending: Arc::clone(&write_pending),
+        };
+        let mut server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let open_msg = json!({ "type": "open" });
+        {
+            let msg_fut = handle_client_message(
+                &mut server_ws,
+                &open_ctx,
+                &manager,
+                &slot,
+                &mut viewer,
+                &open_msg,
+            );
+            tokio::pin!(msg_fut);
+            tokio::select! {
+                res = &mut msg_fut => {
+                    panic!("expected handle_client_message WS send to block on backpressure, got {res:?}");
+                }
+                res = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    write_pending.notified(),
+                ) => {
+                    res.expect("timed out waiting for AsyncWrite::poll_write to return Pending");
+                }
+            }
+            assert!(
+                session_lock.try_lock().is_ok(),
+                "session lock must be free while handle_client_message waits on stalled WS send"
+            );
+        }
+
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

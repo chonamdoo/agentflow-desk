@@ -42,35 +42,41 @@ pub trait ProjectArchiveCleanup: Send + Sync {
 pub async fn archive_project_and_cleanup(
     db: &Arc<DeskDb>,
     project_id: &str,
-    cleanup: Option<&dyn ProjectArchiveCleanup>,
+    cleanup: Option<Arc<dyn ProjectArchiveCleanup>>,
     on_archived: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<(), af_desk_db::DbError> {
-    let pid_pre = project_id.to_owned();
-    let pre_sids = match crate::http_primitives::run_db(db, move |db| {
-        Ok(db
-            .list_sessions(Some(&pid_pre), None, None, true)?
-            .into_iter()
-            .map(|s| s.id)
-            .collect::<Vec<_>>())
-    })
-    .await
-    {
-        Ok(ids) => ids,
-        Err(err) => {
-            eprintln!("project archive: failed to pre-list sessions for {project_id}: {err}");
-            Vec::new()
+    let db = Arc::clone(db);
+    let project_id = project_id.to_owned();
+    let work = tokio::spawn(async move {
+        let pid_pre = project_id.clone();
+        let pre_sids = match crate::http_primitives::run_db(&db, move |db| {
+            Ok(db
+                .list_sessions(Some(&pid_pre), None, None, true)?
+                .into_iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>())
+        })
+        .await
+        {
+            Ok(ids) => ids,
+            Err(err) => {
+                eprintln!("project archive: failed to pre-list sessions for {project_id}: {err}");
+                Vec::new()
+            }
+        };
+        let pid_arch = project_id.clone();
+        crate::http_primitives::run_db(&db, move |db| db.archive_project(&pid_arch)).await?;
+        if let Some(cb) = on_archived {
+            cb();
         }
-    };
-    let pid_arch = project_id.to_owned();
-    crate::http_primitives::run_db(db, move |db| db.archive_project(&pid_arch)).await?;
-    if let Some(cb) = on_archived {
-        cb();
-    }
-    if let Some(hook) = cleanup {
-        hook.cleanup_archived_project(Arc::clone(db), project_id.to_owned(), pre_sids)
-            .await;
-    }
-    Ok(())
+        if let Some(hook) = cleanup {
+            hook.cleanup_archived_project(Arc::clone(&db), project_id, pre_sids)
+                .await;
+        }
+        Ok(())
+    });
+    work.await
+        .map_err(|err| af_desk_db::DbError::Io(std::io::Error::other(err.to_string())))?
 }
 
 #[derive(Default)]

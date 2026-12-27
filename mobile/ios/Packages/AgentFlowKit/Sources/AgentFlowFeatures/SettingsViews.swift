@@ -365,7 +365,12 @@ public struct SettingsView: View {
                     SettingsPersonalDeviceGate(connection: connection, estopActive: estopActive)
                 }
                 if page == .flow, let controls {
-                    WorkflowDirectory(connection: connection, bots: bots?.state.bots ?? [], router: controls.router) {
+                    WorkflowDirectory(
+                        connection: connection,
+                        bots: bots?.state.bots ?? [],
+                        projects: projects?.state.projects ?? [],
+                        router: controls.router
+                    ) {
                         controls.onSelectPage?(.connectors)
                     }.id(DirectoryScope(connection.state))
                     HarnessProgressSectionView(connection: connection).id(DirectoryScope(connection.state))

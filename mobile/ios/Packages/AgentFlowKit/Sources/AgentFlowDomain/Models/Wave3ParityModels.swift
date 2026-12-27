@@ -734,6 +734,60 @@ public struct SessionWorktreeOutcome: Sendable, Equatable {
         self.reason = reason
         self.message = message
     }
+
+    public var isFailure: Bool {
+        status == .failed
+    }
+
+    public var noticeKo: String? {
+        guard status.requiresNotice else { return nil }
+        let cleanReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyReason = (cleanReason?.isEmpty == false) ? cleanReason : nil
+        let cleanMessage = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyMessage = (cleanMessage?.isEmpty == false) ? cleanMessage : nil
+        let explainedByMessage: Set<String> = ["unsafe_worktree", "inspection_failed", "open_handles", "cleanup_busy"]
+        let known = nonEmptyReason.flatMap(Self.reasonKo)
+        let detail: String?
+        if let known {
+            if let nonEmptyReason, explainedByMessage.contains(nonEmptyReason), let nonEmptyMessage {
+                detail = "\(known)\n\(nonEmptyMessage)"
+            } else {
+                detail = known
+            }
+        } else if let nonEmptyMessage {
+            detail = nonEmptyMessage
+        } else if let nonEmptyReason {
+            detail = "까닭 코드: \(nonEmptyReason)"
+        } else {
+            switch status {
+            case .keptChanges: detail = Self.reasonKo("dirty_files")
+            case .skippedExternal: detail = Self.reasonKo("external_origin")
+            default: detail = nil
+            }
+        }
+        return [status.localizedLabelKo, detail].compactMap { $0 }.joined(separator: "\n")
+    }
+
+    private static func reasonKo(_ reason: String) -> String? {
+        switch reason {
+        case "external_origin": return "외부에서 등록한 폴더를 보존했습니다."
+        case "unknown_origin": return "생성 출처를 확인할 수 없어 폴더를 보존했습니다."
+        case "unapproved_repository", "unsafe_worktree": return "안전상 워크트리 폴더를 보존했습니다."
+        case "identity_unavailable": return "등록 지문을 확인할 수 없어 폴더를 보존했습니다."
+        case "identity_mismatch", "path_changed": return "경로나 워크트리가 바뀌어 폴더를 보존했습니다."
+        case "active_session": return "이 경로를 사용하는 실행 중인 세션이나 턴이 있어 폴더를 보존했습니다."
+        case "open_terminal": return "터미널이 열려 있어 폴더를 보존했습니다."
+        case "dirty_files": return "커밋되지 않은 변경이나 추적되지 않은 파일이 있어 폴더를 보존했습니다."
+        case "ignored_files": return "Git이 무시하는 파일이 있어 폴더를 보존했습니다."
+        case "git_locked", "cleanup_busy": return "Git 잠금 또는 다른 정리 작업이 진행 중이어서 폴더를 보존했습니다."
+        case "open_handles": return "폴더를 사용 중인 프로그램이 있어 폴더를 보존했습니다."
+        case "missing": return "등록된 워크트리 폴더를 찾을 수 없습니다."
+        case "inspection_failed": return "워크트리 안전 검사를 완료할 수 없어 폴더를 보존했습니다."
+        case "session_unarchived": return "보관이 해제되어 폴더를 보존했습니다."
+        case "already_removed": return "이미 삭제가 완료된 워크트리입니다."
+        default: return nil
+        }
+    }
 }
 
 public struct SessionArchiveOutcome: Sendable, Equatable {

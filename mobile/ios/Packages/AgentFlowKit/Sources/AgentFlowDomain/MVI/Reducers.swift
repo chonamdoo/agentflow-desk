@@ -3159,6 +3159,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var activeTodoPlan: ActiveTodoPlan? = nil
     public var supplements: SessionDetailSupplements? = nil
     public var observedSubagents: [SessionObservedSubagent]
+    public var activityCards: [SessionActivityCard] = []
     public var completionChecks: [CompletionCheck]
     public var automaticReturns: [AutomaticReturn]
     public var subagentStopPhases: [String: SubagentStopPhase]
@@ -3226,6 +3227,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         reportedTodoLists: [SessionReportedTodoList] = [],
         activeTodoPlan: ActiveTodoPlan? = nil,
         observedSubagents: [SessionObservedSubagent] = [],
+        activityCards: [SessionActivityCard] = [],
         completionChecks: [CompletionCheck] = [],
         automaticReturns: [AutomaticReturn] = [],
         subagentStopPhases: [String: SubagentStopPhase] = [:],
@@ -3273,6 +3275,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.reportedTodoLists = reportedTodoLists
         self.activeTodoPlan = activeTodoPlan
         self.observedSubagents = observedSubagents
+        self.activityCards = activityCards
         self.completionChecks = completionChecks
         self.automaticReturns = automaticReturns
         self.subagentStopPhases = subagentStopPhases
@@ -3611,6 +3614,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.supplements = nil
                 next.activeTodoPlan = nil
                 next.observedSubagents = []
+                next.activityCards = []
                 next.completionChecks = []
                 next.automaticReturns = []
                 next.subagentStopPhases = [:]
@@ -3744,6 +3748,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.followups = detail.followups
             next.activeTodoPlan = detail.activeTodoPlan
             next.supplements = detail.supplements
+            next.activityCards = detail.activityCards
             next.replaceQuestions(with: detail.userQuestions)
             next.completionChecks = detail.completionChecks
             next.automaticReturns = detail.automaticReturns

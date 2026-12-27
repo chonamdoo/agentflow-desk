@@ -5415,175 +5415,194 @@ pub async fn handle(
                 };
                 let terminal_was_open =
                     archive && ctx.realtime.pty_sessions.has_live_terminal(&sid);
-                let sid_c = sid.clone();
                 let data_dir_archive = ctx.data_dir.to_path_buf();
                 let checks_enabled =
                     crate::completion_checks::is_feature_enabled(&ctx.state.session);
-                let archive_commit = run_db(ctx.db, move |db| {
-                    let had_open_turn = archive && db.has_active_session_turn(&sid_c)?;
-                    let non_held_ids = if archive {
-                        db.list_non_held_queued_turn_ids(&sid_c)?
-                    } else {
-                        Vec::new()
-                    };
-                    let (session, seq) = db.set_session_archived(&sid_c, archive)?;
-                    Ok((session, seq, had_open_turn, non_held_ids))
-                })
-                .await;
-                let (mut session, seq, had_open_turn, non_held_ids) = match archive_commit {
-                    Ok(tuple) => tuple,
-                    Err(err) => {
-                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                        return Some(db_error_response(err, &b1));
-                    }
-                };
-                if archive {
-                    cancel_active_turn(&ctx.state.session, &sid);
-                    ctx.realtime.pty_sessions.kill_for_session(&sid).await;
-                    let db_sr = Arc::clone(ctx.db);
-                    let sid_sr = sid.clone();
-                    let vault_sr = ctx.state.vault();
-                    let broker_sr = Arc::clone(&ctx.state.session.secret_requests);
-                    let rt_sr = Arc::clone(ctx.realtime);
-                    let _ = broker_sr
-                        .cancel_pending_for_session(&db_sr, &rt_sr, &sid_sr, "session_archived")
-                        .await;
-                    let _ = run_db(&db_sr, move |db| {
-                        let _ = crate::secret_requests::cleanup_session_secret_requests(
-                            db,
-                            vault_sr.as_deref(),
-                            &sid_sr,
-                        );
-                        Ok(())
+                let db_task = Arc::clone(ctx.db);
+                let state_task = Arc::clone(ctx.state);
+                let realtime_task = Arc::clone(ctx.realtime);
+                let sid_task = sid.clone();
+                let archive_task = tokio::spawn(async move {
+                    let sid_c = sid_task.clone();
+                    let archive_commit = run_db(&db_task, move |db| {
+                        let had_open_turn = archive && db.has_active_session_turn(&sid_c)?;
+                        let non_held_ids = if archive {
+                            db.list_non_held_queued_turn_ids(&sid_c)?
+                        } else {
+                            Vec::new()
+                        };
+                        let (session, seq) = db.set_session_archived(&sid_c, archive)?;
+                        Ok((session, seq, had_open_turn, non_held_ids))
                     })
                     .await;
-                    super::live_surface::cleanup_session_detached(
-                        ctx.state,
-                        &sid,
-                        "session_archived",
-                        "Session archived; live surface closed.",
-                    )
-                    .await;
-                    crate::held_queue::remove_queued_turn_wakes(
-                        &ctx.state.session,
-                        &sid,
-                        &non_held_ids,
-                    );
-                    crate::completion_checks::abort_running_checks_if_stopped(
-                        ctx.db,
-                        &ctx.state.session,
-                    )
-                    .await;
-                }
-                let sid_post = sid.clone();
-                let non_held_post = non_held_ids;
-                let session_post = session.clone();
-                let res = run_db(ctx.db, move |db| {
-                    if archive {
-                        crate::held_queue::clear_provenance_for_turn_ids(
-                            db,
-                            &sid_post,
-                            &non_held_post,
-                        )?;
-                    }
-                    let session = crate::completion_checks::show_approved_commands_on_db(
-                        db,
-                        checks_enabled,
-                        &data_dir_archive,
-                        session_post,
-                    );
-                    let approved_repo = session
-                        .project_id
-                        .as_deref()
-                        .and_then(|pid| db.get_project(pid).ok())
-                        .map(|project| PathBuf::from(project.path));
-                    let worktree = match session
-                        .worktree_path
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| archive && !s.is_empty())
-                    {
-                        Some(_) if session.worktree_removed_at.is_some() => ArchivedWorktree::None,
-                        Some(_) if session.is_af_bound() => ArchivedWorktree::Skipped {
-                            reason: "unapproved_repository",
-                            message: "af-bound session worktrees are managed by af gc and were kept.",
-                        },
-                        Some(p) => match db.get_session_worktree_origin(&sid_post)? {
-                            WorktreeOrigin::DeskCreated => ArchivedWorktree::DeskCreated {
-                                path: p.to_string(),
-                                probe: WorktreeIdentity::capture(Path::new(p)),
-                            },
-                            WorktreeOrigin::External => ArchivedWorktree::Skipped {
-                                reason: "external_origin",
-                                message: "This worktree was registered externally and was kept.",
-                            },
-                            WorktreeOrigin::Unknown => ArchivedWorktree::Skipped {
-                                reason: "unknown_origin",
-                                message: "This worktree was kept because its origin is unknown.",
-                            },
-                        },
-                        None => ArchivedWorktree::None,
+                    let (mut session, seq, had_open_turn, non_held_ids) = match archive_commit {
+                        Ok(tuple) => tuple,
+                        Err(err) => {
+                            sync_db_events_and_notify(&db_task, &realtime_task).await;
+                            return Err(err);
+                        }
                     };
-                    Ok((session, approved_repo, worktree))
-                })
-                .await;
-                let (updated_session, approved_repo, worktree) = match res {
-                    Ok(tuple) => tuple,
-                    Err(err) => {
-                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                        return Some(db_error_response(err, &b1));
-                    }
-                };
-                session = updated_session;
-                let worktree_result = match worktree {
-                    ArchivedWorktree::None => WorktreeRemovalOutcome::none(),
-                    ArchivedWorktree::Skipped { reason, message } => {
-                        WorktreeRemovalOutcome::skipped_with_reason(reason, message)
-                    }
-                    ArchivedWorktree::DeskCreated { .. } if terminal_was_open => {
-                        WorktreeRemovalOutcome::kept_with_reason(
-                            "open_terminal",
-                            "A terminal was open when archiving started, so the worktree was kept",
+                    if archive {
+                        cancel_active_turn(&state_task.session, &sid_task);
+                        realtime_task.pty_sessions.kill_for_session(&sid_task).await;
+                        let db_sr = Arc::clone(&db_task);
+                        let sid_sr = sid_task.clone();
+                        let vault_sr = state_task.vault();
+                        let broker_sr = Arc::clone(&state_task.session.secret_requests);
+                        let rt_sr = Arc::clone(&realtime_task);
+                        let _ = broker_sr
+                            .cancel_pending_for_session(&db_sr, &rt_sr, &sid_sr, "session_archived")
+                            .await;
+                        let _ = run_db(&db_sr, move |db| {
+                            let _ = crate::secret_requests::cleanup_session_secret_requests(
+                                db,
+                                vault_sr.as_deref(),
+                                &sid_sr,
+                            );
+                            Ok(())
+                        })
+                        .await;
+                        super::live_surface::cleanup_session_detached(
+                            &state_task,
+                            &sid_task,
+                            "session_archived",
+                            "Session archived; live surface closed.",
                         )
-                    }
-                    ArchivedWorktree::DeskCreated {
-                        probe: WorktreeProbe::Present(identity),
-                        ..
-                    } if had_open_turn && !identity.is_displaced() => {
-                        WorktreeRemovalOutcome::kept_with_reason(
-                            "active_session",
-                            "Session or turn is still active",
+                        .await;
+                        crate::held_queue::remove_queued_turn_wakes(
+                            &state_task.session,
+                            &sid_task,
+                            &non_held_ids,
+                        );
+                        crate::completion_checks::abort_running_checks_if_stopped(
+                            &db_task,
+                            &state_task.session,
                         )
+                        .await;
                     }
-                    ArchivedWorktree::DeskCreated { path, probe } => {
-                        let cleanup = SessionWorktreeCleanup {
-                            db: Arc::clone(ctx.db),
-                            realtime: Some(Arc::clone(ctx.realtime)),
-                            session_id: sid.clone(),
-                            worktree_path: path,
-                            intent: SessionCleanupIntent::Archive,
-                            retirement: WorktreeRetirement {
-                                approved_repo_root: approved_repo,
-                                probe,
-                                lsp_manager: ctx.state.lsp_manager(),
-                            },
+                    let sid_post = sid_task.clone();
+                    let non_held_post = non_held_ids;
+                    let session_post = session.clone();
+                    let res = run_db(&db_task, move |db| {
+                        if archive {
+                            crate::held_queue::clear_provenance_for_turn_ids(
+                                db,
+                                &sid_post,
+                                &non_held_post,
+                            )?;
                         }
-                        .begin(Some(session_lease));
-                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                        match cleanup.await {
-                            Ok(result) => {
-                                if let Some(updated) = result.session {
-                                    session = updated;
-                                }
-                                result.outcome
+                        let session = crate::completion_checks::show_approved_commands_on_db(
+                            db,
+                            checks_enabled,
+                            &data_dir_archive,
+                            session_post,
+                        );
+                        let approved_repo = session
+                            .project_id
+                            .as_deref()
+                            .and_then(|pid| db.get_project(pid).ok())
+                            .map(|project| PathBuf::from(project.path));
+                        let worktree = match session
+                            .worktree_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| archive && !s.is_empty())
+                        {
+                            Some(_) if session.worktree_removed_at.is_some() => {
+                                ArchivedWorktree::None
                             }
-                            Err(err) => WorktreeRemovalOutcome::failed(format!(
-                                "Worktree cleanup task stopped: {err}"
-                            )),
+                            Some(_) if session.is_af_bound() => ArchivedWorktree::Skipped {
+                                reason: "unapproved_repository",
+                                message: "af-bound session worktrees are managed by af gc and were kept.",
+                            },
+                            Some(p) => match db.get_session_worktree_origin(&sid_post)? {
+                                WorktreeOrigin::DeskCreated => ArchivedWorktree::DeskCreated {
+                                    path: p.to_string(),
+                                    probe: WorktreeIdentity::capture(Path::new(p)),
+                                },
+                                WorktreeOrigin::External => ArchivedWorktree::Skipped {
+                                    reason: "external_origin",
+                                    message: "This worktree was registered externally and was kept.",
+                                },
+                                WorktreeOrigin::Unknown => ArchivedWorktree::Skipped {
+                                    reason: "unknown_origin",
+                                    message: "This worktree was kept because its origin is unknown.",
+                                },
+                            },
+                            None => ArchivedWorktree::None,
+                        };
+                        Ok((session, approved_repo, worktree))
+                    })
+                    .await;
+                    let (updated_session, approved_repo, worktree) = match res {
+                        Ok(tuple) => tuple,
+                        Err(err) => {
+                            sync_db_events_and_notify(&db_task, &realtime_task).await;
+                            return Err(err);
                         }
+                    };
+                    session = updated_session;
+                    let worktree_result = match worktree {
+                        ArchivedWorktree::None => WorktreeRemovalOutcome::none(),
+                        ArchivedWorktree::Skipped { reason, message } => {
+                            WorktreeRemovalOutcome::skipped_with_reason(reason, message)
+                        }
+                        ArchivedWorktree::DeskCreated { .. } if terminal_was_open => {
+                            WorktreeRemovalOutcome::kept_with_reason(
+                                "open_terminal",
+                                "A terminal was open when archiving started, so the worktree was kept",
+                            )
+                        }
+                        ArchivedWorktree::DeskCreated {
+                            probe: WorktreeProbe::Present(identity),
+                            ..
+                        } if had_open_turn && !identity.is_displaced() => {
+                            WorktreeRemovalOutcome::kept_with_reason(
+                                "active_session",
+                                "Session or turn is still active",
+                            )
+                        }
+                        ArchivedWorktree::DeskCreated { path, probe } => {
+                            let cleanup = SessionWorktreeCleanup {
+                                db: Arc::clone(&db_task),
+                                realtime: Some(Arc::clone(&realtime_task)),
+                                session_id: sid_task,
+                                worktree_path: path,
+                                intent: SessionCleanupIntent::Archive,
+                                retirement: WorktreeRetirement {
+                                    approved_repo_root: approved_repo,
+                                    probe,
+                                    lsp_manager: state_task.lsp_manager(),
+                                },
+                            }
+                            .begin(Some(session_lease));
+                            sync_db_events_and_notify(&db_task, &realtime_task).await;
+                            match cleanup.await {
+                                Ok(result) => {
+                                    if let Some(updated) = result.session {
+                                        session = updated;
+                                    }
+                                    result.outcome
+                                }
+                                Err(err) => WorktreeRemovalOutcome::failed(format!(
+                                    "Worktree cleanup task stopped: {err}"
+                                )),
+                            }
+                        }
+                    };
+                    sync_db_events_and_notify(&db_task, &realtime_task).await;
+                    Ok::<_, DbError>((session, seq, worktree_result))
+                });
+                let (mut session, seq, worktree_result) = match archive_task.await {
+                    Ok(Ok(tuple)) => tuple,
+                    Ok(Err(err)) => return Some(db_error_response(err, &b1)),
+                    Err(err) => {
+                        return Some(db_error_response(
+                            DbError::Io(std::io::Error::other(err.to_string())),
+                            &b1,
+                        ));
                     }
                 };
-                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                 if session.effective_autonomy.is_none() {
                     refresh_session_effective_autonomy(ctx, &mut session).await;
                 }
