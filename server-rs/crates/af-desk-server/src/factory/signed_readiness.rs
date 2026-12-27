@@ -843,10 +843,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn resolve_git_merge_base(repo: &Path, base: &str, head: &str) -> Result<String, &'static str> {
-    if !is_hex40(base) || !is_hex40(head) {
-        return Err("invalid_target");
-    }
+fn git_merge_base_once(repo: &Path, base: &str, head: &str) -> Result<String, &'static str> {
     let mut cmd = crate::git_env::git_std_command();
     crate::publish_credential::strip_publish_credential_std_env(&mut cmd);
     let out = cmd
@@ -868,6 +865,89 @@ fn resolve_git_merge_base(repo: &Path, base: &str, head: &str) -> Result<String,
         return Err("merge_base_unavailable");
     }
     Ok(sha)
+}
+
+fn git_commit_exists(repo: &Path, sha: &str) -> bool {
+    let mut cmd = crate::git_env::git_std_command();
+    crate::publish_credential::strip_publish_credential_std_env(&mut cmd);
+    cmd.arg("--no-pager")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn git_has_origin_remote(repo: &Path) -> bool {
+    let mut cmd = crate::git_env::git_std_command();
+    crate::publish_credential::strip_publish_credential_std_env(&mut cmd);
+    cmd.arg("--no-pager")
+        .arg("-C")
+        .arg(repo)
+        .args(["remote", "get-url", "origin"])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success() && !out.stdout.iter().all(u8::is_ascii_whitespace))
+}
+
+fn git_fetch_commit_from_origin(repo: &Path, sha: &str) -> bool {
+    let mut cmd = crate::git_env::git_std_command();
+    crate::publish_credential::strip_publish_credential_std_env(&mut cmd);
+    let Ok(mut child) = cmd
+        .arg("--no-pager")
+        .arg("-C")
+        .arg(repo)
+        .args(["fetch", "--no-tags", "origin", sha])
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn resolve_git_merge_base(repo: &Path, base: &str, head: &str) -> Result<String, &'static str> {
+    if !is_hex40(base) || !is_hex40(head) {
+        return Err("invalid_target");
+    }
+    if let Ok(sha) = git_merge_base_once(repo, base, head) {
+        return Ok(sha);
+    }
+    if !git_commit_exists(repo, base)
+        && git_has_origin_remote(repo)
+        && git_fetch_commit_from_origin(repo, base)
+    {
+        return git_merge_base_once(repo, base, head);
+    }
+    Err("merge_base_unavailable")
 }
 
 fn sanitize_finding_fragment(raw: &str) -> String {
@@ -3440,5 +3520,88 @@ mod tests {
             assert!(!item.contains("</review_findings>"));
             assert!(!item.contains('\n'));
         }
+    }
+
+    #[test]
+    fn resolve_git_merge_base_fetches_missing_base_from_origin_once() {
+        let root = std::env::temp_dir().join(format!(
+            "af-merge-base-fetch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let origin = root.join("origin.git");
+        let seed = root.join("seed");
+        let local = root.join("local");
+        let other = root.join("other");
+        std::fs::create_dir_all(&seed).unwrap();
+        let run = |cwd: &Path, args: &[&str]| -> String {
+            let out = crate::git_env::git_std_command()
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert!(
+            crate::git_env::git_std_command()
+                .args(["init", "--bare"])
+                .arg(&origin)
+                .status()
+                .unwrap()
+                .success()
+        );
+        run(&seed, &["init", "-b", "main"]);
+        std::fs::write(seed.join("f.txt"), "base\n").unwrap();
+        run(&seed, &["add", "."]);
+        run(&seed, &["commit", "-m", "base"]);
+        let c0 = run(&seed, &["rev-parse", "HEAD"]);
+        run(
+            &seed,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        run(&seed, &["push", "-u", "origin", "main"]);
+        assert!(
+            crate::git_env::git_std_command()
+                .args(["clone", origin.to_str().unwrap(), local.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        run(&local, &["checkout", "-b", "feature"]);
+        std::fs::write(local.join("feat.txt"), "feat\n").unwrap();
+        run(&local, &["add", "."]);
+        run(&local, &["commit", "-m", "feat"]);
+        let head = run(&local, &["rev-parse", "HEAD"]);
+        assert!(
+            crate::git_env::git_std_command()
+                .args(["clone", origin.to_str().unwrap(), other.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(other.join("main.txt"), "moved\n").unwrap();
+        run(&other, &["add", "."]);
+        run(&other, &["commit", "-m", "moved-base"]);
+        let moved_base = run(&other, &["rev-parse", "HEAD"]);
+        run(&other, &["push", "origin", "main"]);
+        assert!(!git_commit_exists(&local, &moved_base));
+        let resolved = resolve_git_merge_base(&local, &moved_base, &head).unwrap();
+        assert_eq!(resolved, c0);
+        assert!(git_commit_exists(&local, &moved_base));
+        assert_eq!(
+            resolve_git_merge_base(&local, "not-a-sha", &head),
+            Err("invalid_target")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

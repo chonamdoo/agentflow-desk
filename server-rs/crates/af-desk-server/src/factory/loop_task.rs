@@ -361,6 +361,7 @@ struct PassWorkCtx<'a> {
     gh_repo: GhRepoState<'a>,
     observed_issues: &'a BTreeMap<u64, IssueSnapshot>,
     observed_prs: &'a BTreeMap<u64, PrSnapshot>,
+    closed_prs: &'a HashSet<u64>,
     awaiting_merge_commit: &'a HashSet<String>,
     loop_state: &'a mut LoopState,
     progress: &'a mut PassProgress,
@@ -378,6 +379,24 @@ struct MidPassStopArgs<'a> {
     progress: PassProgress,
     loop_state: &'a mut LoopState,
     resume: &'a mut ResumeCursor,
+}
+
+struct RunSpendArgs<'a> {
+    project_id: &'a str,
+    project_ref: &'a ProjectRef,
+    entry: &'a ProjectWorkerHandle,
+    worker: &'a FactoryWorkerStatus,
+    limits: &'a FactoryLimits,
+    now_rfc3339: &'a str,
+    progress: PassProgress,
+    loop_state: &'a mut LoopState,
+    resume: &'a mut ResumeCursor,
+    last_error: &'a mut Option<String>,
+}
+
+enum CumulativeSpendOutcome {
+    Stopped(PassReport),
+    Spend(Option<f64>),
 }
 
 enum StartCallResult {
@@ -466,6 +485,7 @@ struct ProjectWorkerHandle {
     pass_lock: Arc<tokio::sync::Mutex<()>>,
     worker_status: Arc<Mutex<Option<FactoryWorkerStatus>>>,
     publish_failures: Mutex<HashMap<String, u8>>,
+    closed_prs: Mutex<HashSet<u64>>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -481,8 +501,30 @@ impl ProjectWorkerHandle {
             pass_lock: Arc::new(tokio::sync::Mutex::new(())),
             worker_status: Arc::new(Mutex::new(None)),
             publish_failures: Mutex::new(HashMap::new()),
+            closed_prs: Mutex::new(HashSet::new()),
             task: Mutex::new(None),
         }
+    }
+
+    fn known_closed_prs(&self) -> HashSet<u64> {
+        self.closed_prs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn record_closed_pr(&self, pr_number: u64) {
+        self.closed_prs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(pr_number);
+    }
+
+    fn remove_closed_pr(&self, pr_number: u64) {
+        self.closed_prs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&pr_number);
     }
 
     fn record_publish_failure(&self, item_id: &str) -> u8 {
@@ -1208,6 +1250,7 @@ impl FactorySupervisor {
             ) {
                 let empty_issues = BTreeMap::new();
                 let empty_prs = BTreeMap::new();
+                let empty_closed = HashSet::new();
                 let no_merge_wait = HashSet::new();
                 let mut err_slot = None;
                 let mut dirty = false;
@@ -1224,6 +1267,7 @@ impl FactorySupervisor {
                     gh_repo: GhRepoState::Unconfigured,
                     observed_issues: &empty_issues,
                     observed_prs: &empty_prs,
+                    closed_prs: &empty_closed,
                     awaiting_merge_commit: &no_merge_wait,
                     loop_state: &mut loop_state,
                     progress: &mut progress,
@@ -1318,6 +1362,7 @@ impl FactorySupervisor {
                     .map_or(GhRepoState::Unconfigured, GhRepoState::Ready),
                 observed_issues: &BTreeMap::new(),
                 observed_prs: &BTreeMap::new(),
+                closed_prs: &HashSet::new(),
                 awaiting_merge_commit: &HashSet::new(),
                 loop_state: &mut loop_state,
                 progress: &mut progress,
@@ -1433,6 +1478,7 @@ impl FactorySupervisor {
         };
 
         let mut observed_prs: BTreeMap<u64, PrSnapshot> = BTreeMap::new();
+        let mut closed_prs = entry.known_closed_prs();
         let mut observed_issues: BTreeMap<u64, IssueSnapshot> = BTreeMap::new();
         let mut listed_issues: Option<Vec<IssueSnapshot>> = None;
 
@@ -1449,7 +1495,7 @@ impl FactorySupervisor {
                     pr_numbers.push(pr.number);
                 }
                 for prev in &row.state.previous_prs {
-                    if !pr_numbers.contains(&prev.number) {
+                    if !closed_prs.contains(&prev.number) && !pr_numbers.contains(&prev.number) {
                         pr_numbers.push(prev.number);
                     }
                 }
@@ -1478,6 +1524,16 @@ impl FactorySupervisor {
                         .await?
                     {
                         Ok(snap) => {
+                            match snap.state {
+                                PrState::Closed | PrState::Merged => {
+                                    entry.record_closed_pr(pr_number);
+                                    closed_prs.insert(pr_number);
+                                }
+                                PrState::Open => {
+                                    entry.remove_closed_pr(pr_number);
+                                    closed_prs.remove(&pr_number);
+                                }
+                            }
                             observed_prs.insert(pr_number, snap);
                         }
                         Err(err @ (PortError::GhUnauthenticated(..) | PortError::GhNotFound)) => {
@@ -2005,59 +2061,26 @@ impl FactorySupervisor {
                     if all_runs.is_empty() {
                         continue;
                     }
-                    let mut cumulative_spent = 0.0_f64;
-                    let mut saw_any_cost = false;
-                    for run_id in &all_runs {
-                        let today_spent = cost_snap
-                            .as_ref()
-                            .and_then(|snap| snap.run_known_spend_usd(run_id));
-                        let mut run_spent = today_spent;
-                        if let Some(report) = self
-                            .check_mid_pass_or_stop(MidPassStopArgs {
-                                project_id,
-                                entry: &entry,
-                                worker: &worker,
-                                limits: &limits,
-                                now_rfc3339: &now_rfc3339,
-                                progress,
-                                loop_state: &mut loop_state,
-                                resume: &mut resume,
-                            })
-                            .await?
-                        {
-                            return Ok(report);
-                        }
-                        match self
-                            .await_cancellable(
-                                &entry,
-                                self.ports
-                                    .af
-                                    .cost_run(&project_ref, &RunId::new(run_id.clone())),
-                            )
-                            .await?
-                        {
-                            Ok(run_snap) => {
-                                let lifetime_spent = max_finite_opt(
-                                    run_snap.run_known_spend_usd(run_id),
-                                    run_snap
-                                        .known_total_usd()
-                                        .or(run_snap.total_known_floor_usd),
-                                );
-                                run_spent = max_finite_opt(today_spent, lifetime_spent);
-                            }
-                            Err(err) => {
-                                record_error(&mut last_gh_error, err.to_string());
-                            }
-                        }
-                        if let Some(usd) = run_spent.filter(|v| v.is_finite() && *v >= 0.0) {
-                            cumulative_spent += usd;
-                            saw_any_cost = true;
-                        }
-                    }
-                    if !saw_any_cost {
-                        continue;
-                    }
-                    let spent_usd = cumulative_spent;
+                    let mut spend_args = RunSpendArgs {
+                        project_id,
+                        project_ref: &project_ref,
+                        entry: &entry,
+                        worker: &worker,
+                        limits: &limits,
+                        now_rfc3339: &now_rfc3339,
+                        progress,
+                        loop_state: &mut loop_state,
+                        resume: &mut resume,
+                        last_error: &mut last_gh_error,
+                    };
+                    let spent_usd = match self
+                        .sum_item_runs_spend_usd(&mut spend_args, &all_runs, cost_snap.as_ref())
+                        .await?
+                    {
+                        CumulativeSpendOutcome::Stopped(report) => return Ok(report),
+                        CumulativeSpendOutcome::Spend(Some(usd)) => usd,
+                        CumulativeSpendOutcome::Spend(None) => continue,
+                    };
                     if !limits.is_item_budget_exceeded(spent_usd) {
                         continue;
                     }
@@ -2104,6 +2127,7 @@ impl FactorySupervisor {
             &items,
             &awaiting_merge_commit,
             Some(&observed_prs),
+            Some(&closed_prs),
         );
         let mut board_dirty = false;
         let mut start_throttled = cost_unverified_throttle.is_some();
@@ -2128,6 +2152,7 @@ impl FactorySupervisor {
                 gh_repo,
                 observed_issues: &observed_issues,
                 observed_prs: &observed_prs,
+                closed_prs: &closed_prs,
                 awaiting_merge_commit: &awaiting_merge_commit,
                 loop_state: &mut loop_state,
                 progress: &mut progress,
@@ -2241,6 +2266,7 @@ impl FactorySupervisor {
             &items,
             &awaiting_merge_commit,
             Some(&observed_prs),
+            Some(&closed_prs),
         );
 
         {
@@ -2257,6 +2283,7 @@ impl FactorySupervisor {
                 gh_repo,
                 observed_issues: &observed_issues,
                 observed_prs: &observed_prs,
+                closed_prs: &closed_prs,
                 awaiting_merge_commit: &awaiting_merge_commit,
                 loop_state: &mut loop_state,
                 progress: &mut progress,
@@ -2316,6 +2343,7 @@ impl FactorySupervisor {
             &items,
             &awaiting_merge_commit,
             Some(&observed_prs),
+            Some(&closed_prs),
         );
         let (inbox_raised, inbox_resolved, inbox_err) = self
             .reconcile_inboxes(project_id, &items, &loop_state, &limits, now)
@@ -2621,6 +2649,7 @@ impl FactorySupervisor {
                     items,
                     ctx.awaiting_merge_commit,
                     Some(ctx.observed_prs),
+                    Some(ctx.closed_prs),
                 );
             }
         }
@@ -2643,6 +2672,7 @@ impl FactorySupervisor {
                     items,
                     ctx.awaiting_merge_commit,
                     Some(ctx.observed_prs),
+                    Some(ctx.closed_prs),
                 );
             }
         }
@@ -2659,6 +2689,7 @@ impl FactorySupervisor {
                     items,
                     ctx.awaiting_merge_commit,
                     Some(ctx.observed_prs),
+                    Some(ctx.closed_prs),
                 );
             }
         }
@@ -2689,6 +2720,7 @@ impl FactorySupervisor {
                     items,
                     ctx.awaiting_merge_commit,
                     Some(ctx.observed_prs),
+                    Some(ctx.closed_prs),
                 );
             }
         }
@@ -2735,6 +2767,7 @@ impl FactorySupervisor {
                     items,
                     ctx.awaiting_merge_commit,
                     Some(ctx.observed_prs),
+                    Some(ctx.closed_prs),
                 );
             }
         }
@@ -2758,6 +2791,7 @@ impl FactorySupervisor {
                     items,
                     ctx.awaiting_merge_commit,
                     Some(ctx.observed_prs),
+                    Some(ctx.closed_prs),
                 );
             }
         }
@@ -2781,6 +2815,7 @@ impl FactorySupervisor {
                     items,
                     ctx.awaiting_merge_commit,
                     Some(ctx.observed_prs),
+                    Some(ctx.closed_prs),
                 );
             }
         }
@@ -3015,6 +3050,64 @@ impl FactorySupervisor {
         .map_err(|_| "readiness_worker_error")?
     }
 
+    async fn sum_item_runs_spend_usd(
+        &self,
+        args: &mut RunSpendArgs<'_>,
+        all_runs: &[String],
+        cost_snap: Option<&crate::factory::ports::CostSnapshot>,
+    ) -> Result<CumulativeSpendOutcome, String> {
+        let mut cumulative_spent = 0.0_f64;
+        let mut saw_any_cost = false;
+        for run_id in all_runs {
+            let today_spent = cost_snap.and_then(|snap| snap.run_known_spend_usd(run_id));
+            let mut run_spent = today_spent;
+            if let Some(report) = self
+                .check_mid_pass_or_stop(MidPassStopArgs {
+                    project_id: args.project_id,
+                    entry: args.entry,
+                    worker: args.worker,
+                    limits: args.limits,
+                    now_rfc3339: args.now_rfc3339,
+                    progress: args.progress,
+                    loop_state: args.loop_state,
+                    resume: args.resume,
+                })
+                .await?
+            {
+                return Ok(CumulativeSpendOutcome::Stopped(report));
+            }
+            match self
+                .await_cancellable(
+                    args.entry,
+                    self.ports
+                        .af
+                        .cost_run(args.project_ref, &RunId::new(run_id.clone())),
+                )
+                .await?
+            {
+                Ok(run_snap) => {
+                    let lifetime_spent = max_finite_opt(
+                        run_snap.run_known_spend_usd(run_id),
+                        run_snap
+                            .known_total_usd()
+                            .or(run_snap.total_known_floor_usd),
+                    );
+                    run_spent = max_finite_opt(today_spent, lifetime_spent);
+                }
+                Err(err) => {
+                    record_error(args.last_error, err.to_string());
+                }
+            }
+            if let Some(usd) = run_spent.filter(|v| v.is_finite() && *v >= 0.0) {
+                cumulative_spent += usd;
+                saw_any_cost = true;
+            }
+        }
+        Ok(CumulativeSpendOutcome::Spend(
+            saw_any_cost.then_some(cumulative_spent),
+        ))
+    }
+
     async fn check_cumulative_item_budget(
         &self,
         ctx: &mut PassWorkCtx<'_>,
@@ -3035,41 +3128,27 @@ impl FactorySupervisor {
             )
             .await?
             .ok();
-        let mut cumulative_spent = 0.0_f64;
-        let mut saw_any_cost = false;
-        for run_id in &all_runs {
-            let today_spent = cost_snap
-                .as_ref()
-                .and_then(|snap| snap.run_known_spend_usd(run_id));
-            let mut run_spent = today_spent;
-            match self
-                .await_cancellable(
-                    ctx.entry,
-                    self.ports
-                        .af
-                        .cost_run(ctx.project_ref, &RunId::new(run_id.clone())),
-                )
-                .await?
-            {
-                Ok(run_snap) => {
-                    let lifetime_spent = max_finite_opt(
-                        run_snap.run_known_spend_usd(run_id),
-                        run_snap
-                            .known_total_usd()
-                            .or(run_snap.total_known_floor_usd),
-                    );
-                    run_spent = max_finite_opt(today_spent, lifetime_spent);
-                }
-                Err(err) => {
-                    record_error(ctx.last_error, err.to_string());
-                }
-            }
-            if let Some(usd) = run_spent.filter(|v| v.is_finite() && *v >= 0.0) {
-                cumulative_spent += usd;
-                saw_any_cost = true;
-            }
-        }
-        if !saw_any_cost || !ctx.limits.is_item_budget_exceeded(cumulative_spent) {
+        let mut spend_args = RunSpendArgs {
+            project_id: ctx.project_id,
+            project_ref: ctx.project_ref,
+            entry: ctx.entry,
+            worker: ctx.worker,
+            limits: ctx.limits,
+            now_rfc3339: ctx.now_rfc3339,
+            progress: *ctx.progress,
+            loop_state: ctx.loop_state,
+            resume: ctx.resume,
+            last_error: ctx.last_error,
+        };
+        let cumulative_spent = match self
+            .sum_item_runs_spend_usd(&mut spend_args, &all_runs, cost_snap.as_ref())
+            .await?
+        {
+            CumulativeSpendOutcome::Stopped(report) => return Ok((true, Some(report))),
+            CumulativeSpendOutcome::Spend(Some(usd)) => usd,
+            CumulativeSpendOutcome::Spend(None) => return Ok((false, None)),
+        };
+        if !ctx.limits.is_item_budget_exceeded(cumulative_spent) {
             return Ok((false, None));
         }
         if let Some(report) = self.mid_pass_stop(ctx).await? {
@@ -3241,6 +3320,7 @@ impl FactorySupervisor {
             scoped.symlink_metadata(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
         );
+        let mut stale_rejection_error = false;
         if enabled && pr_snap.head_sha == head_sha {
             let obs = super::signed_readiness::Observation {
                 repo: match ctx.gh_repo {
@@ -3279,6 +3359,13 @@ impl FactorySupervisor {
                     }
                 }
                 Ok(None) | Err("missing_history" | "missing_policy") => {}
+                Err("stale_review_rejection") => {
+                    record_error(
+                        ctx.last_error,
+                        format!("factory_readiness: PR {pr_number} stale_review_rejection"),
+                    );
+                    stale_rejection_error = true;
+                }
                 Err(reason) => {
                     record_error(
                         ctx.last_error,
@@ -3289,6 +3376,9 @@ impl FactorySupervisor {
             }
         }
         if status == CiStatus::Pending {
+            return Ok(None);
+        }
+        if matches!(status, CiStatus::Green | CiStatus::NoneAfterGrace) && stale_rejection_error {
             return Ok(None);
         }
         if matches!(status, CiStatus::Green | CiStatus::NoneAfterGrace)
@@ -3445,10 +3535,21 @@ impl FactorySupervisor {
                     }
                     Ok(None) | Err("missing_history" | "missing_policy") => {}
                     Err(reason) => {
+                        if let Some(report) = self.mid_pass_stop(ctx).await? {
+                            return Ok(Some(report));
+                        }
                         record_error(
                             ctx.last_error,
                             format!("factory_readiness: PR {pr_number} {reason}"),
                         );
+                        self.apply_row_event(
+                            ctx,
+                            row,
+                            ItemEvent::Rereview {
+                                board_check: af_factory_core::BoardRunCheck::Unchecked,
+                            },
+                        )
+                        .await?;
                         return Ok(None);
                     }
                 }
@@ -3486,13 +3587,6 @@ impl FactorySupervisor {
                 hook("readiness");
             }
             if let Err(reason) = check {
-                if matches!(reason, "changes_requested" | "human_review_required") {
-                    record_error(
-                        ctx.last_error,
-                        format!("factory_readiness: PR {pr_number} {reason}"),
-                    );
-                    return Ok(None);
-                }
                 if let Some(report) = self.mid_pass_stop(ctx).await? {
                     return Ok(Some(report));
                 }
@@ -4508,6 +4602,7 @@ impl FactorySupervisor {
                             items,
                             ctx.awaiting_merge_commit,
                             Some(ctx.observed_prs),
+                            Some(ctx.closed_prs),
                         );
                     }
                     continue;
@@ -4527,6 +4622,7 @@ impl FactorySupervisor {
                 items,
                 ctx.awaiting_merge_commit,
                 Some(ctx.observed_prs),
+                Some(ctx.closed_prs),
             );
         }
         Ok(None)
@@ -4569,6 +4665,7 @@ impl FactorySupervisor {
                         let project_ref = ProjectRef::new(&project.id, &project.path);
                         let empty_issues = BTreeMap::new();
                         let empty_prs = BTreeMap::new();
+                        let empty_closed = HashSet::new();
                         let no_merge_wait = HashSet::new();
                         let mut err_slot = None;
                         let mut dirty = false;
@@ -4586,6 +4683,7 @@ impl FactorySupervisor {
                             gh_repo: GhRepoState::Unconfigured,
                             observed_issues: &empty_issues,
                             observed_prs: &empty_prs,
+                            closed_prs: &empty_closed,
                             awaiting_merge_commit: &no_merge_wait,
                             loop_state: &mut abort_loop_state,
                             progress: &mut args.progress,
@@ -5310,9 +5408,9 @@ fn format_timestamp_rfc3339(ts: Timestamp) -> String {
 
 fn has_own_open_previous_pr(state: &ItemState, observed_prs: &BTreeMap<u64, PrSnapshot>) -> bool {
     state.previous_prs.iter().any(|prev| {
-        !matches!(
+        matches!(
             observed_prs.get(&prev.number).map(|snap| snap.state),
-            Some(PrState::Closed | PrState::Merged)
+            Some(PrState::Open)
         )
     })
 }
@@ -5441,7 +5539,7 @@ fn recompute_loop_counts(
     items: &[FactoryItemStateRow],
     awaiting_merge_commit: &HashSet<String>,
 ) {
-    recompute_loop_counts_with_prs(loop_state, items, awaiting_merge_commit, None);
+    recompute_loop_counts_with_prs(loop_state, items, awaiting_merge_commit, None, None);
 }
 
 fn recompute_loop_counts_with_prs(
@@ -5449,11 +5547,12 @@ fn recompute_loop_counts_with_prs(
     items: &[FactoryItemStateRow],
     awaiting_merge_commit: &HashSet<String>,
     observed_prs: Option<&BTreeMap<u64, PrSnapshot>>,
+    closed_prs: Option<&HashSet<u64>>,
 ) {
     let mut core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
     loop_state.active_builds = count_active_builds(&core_items);
     core_items.retain(|item| !awaiting_merge_commit.contains(&item.id));
-    loop_state.open_prs = count_open_prs(&core_items, observed_prs);
+    loop_state.open_prs = count_open_prs(&core_items, observed_prs, closed_prs);
 }
 
 fn count_active_builds(items: &[ItemState]) -> u32 {
@@ -5464,7 +5563,11 @@ fn count_active_builds(items: &[ItemState]) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-fn count_open_prs(items: &[ItemState], observed_prs: Option<&BTreeMap<u64, PrSnapshot>>) -> u32 {
+fn count_open_prs(
+    items: &[ItemState],
+    observed_prs: Option<&BTreeMap<u64, PrSnapshot>>,
+    closed_prs: Option<&HashSet<u64>>,
+) -> u32 {
     let mut seen_prs = HashSet::new();
     let mut unnumbered = 0usize;
     for item in items {
@@ -5476,9 +5579,11 @@ fn count_open_prs(items: &[ItemState], observed_prs: Option<&BTreeMap<u64, PrSna
             }
         }
         for prev in &item.previous_prs {
-            let closed_or_merged = observed_prs
-                .and_then(|map| map.get(&prev.number))
-                .is_some_and(|snap| matches!(snap.state, PrState::Closed | PrState::Merged));
+            let known_closed = closed_prs.is_some_and(|set| set.contains(&prev.number));
+            let closed_or_merged = known_closed
+                || observed_prs
+                    .and_then(|map| map.get(&prev.number))
+                    .is_some_and(|snap| matches!(snap.state, PrState::Closed | PrState::Merged));
             if !closed_or_merged {
                 seen_prs.insert(prev.number);
             }
@@ -5530,7 +5635,7 @@ fn build_loop_state(
         spend_today_usd,
         consecutive_failures,
         active_builds: count_active_builds(&core_items),
-        open_prs: count_open_prs(&core_items, None),
+        open_prs: count_open_prs(&core_items, None, None),
     }
 }
 
@@ -11948,7 +12053,7 @@ mod tests {
                 .expect("start called");
         assert_eq!(start_req.revise_feedback.as_ref(), Some(fb));
         assert_eq!(
-            count_open_prs(std::slice::from_ref(&row.state), None),
+            count_open_prs(std::slice::from_ref(&row.state), None, None),
             1,
             "previous open PR remains counted against maxOpenPrs"
         );
@@ -11957,7 +12062,7 @@ mod tests {
             reason: af_factory_core::RejectedReason::Dismissed,
         };
         assert_eq!(
-            count_open_prs(std::slice::from_ref(&terminal_with_open_prev), None),
+            count_open_prs(std::slice::from_ref(&terminal_with_open_prev), None, None),
             1,
             "terminal item with still-open previous PR must remain counted"
         );
@@ -11976,13 +12081,14 @@ mod tests {
             },
         );
         assert_eq!(
-            count_open_prs(std::slice::from_ref(&row.state), Some(&closed_map)),
+            count_open_prs(std::slice::from_ref(&row.state), Some(&closed_map), None),
             0
         );
         assert_eq!(
             count_open_prs(
                 std::slice::from_ref(&terminal_with_open_prev),
-                Some(&closed_map)
+                Some(&closed_map),
+                None,
             ),
             0
         );
@@ -12472,6 +12578,365 @@ mod tests {
         assert_eq!(prow.state.stage(), ItemStage::Verifying);
         assert_eq!(prow.state.fix_attempts, 0);
         let _ = fs::remove_dir_all(&hp.root);
+
+        let (hr, supr, _txr, r_signer, r_dir, r_hist) = setup_env(
+            "r3-ready-stale-demote",
+            json!({
+                "dailyBudgetUsd": 25.0,
+                "trustedAuthors": ["teammate"],
+                "maxFixAttempts": 2
+            }),
+        );
+        let r_repo = PathBuf::from(hr.db.get_project(&hr.project_id).unwrap().path);
+        let (r_base0, r_base_tip, r_head1, r_head2, _) = init_revise_git_repo(&r_repo);
+        let r_slug = format!("{}/{}", hr.repo_ref.owner, hr.repo_ref.name);
+        let r_item = ItemState {
+            id: "r3-815".to_string(),
+            issue: sample_issue(815, "maintainer", "ReadyStale", base_ts)
+                .to_issue_ref(&hr.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-815-0".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: vec![PrRef {
+                number: 815,
+                url: "https://github.com/acme/demo/pull/815".to_string(),
+                head_sha: r_head1.clone(),
+            }],
+            previous_runs: vec![],
+            spec_approval: None,
+            provider: Some(provider_id.to_string()),
+            post_merge: None,
+            data: StageData::Ready {
+                run: "run-815-0".to_string(),
+                done_sha: r_head2.clone(),
+                pr: PrRef {
+                    number: 815,
+                    url: "https://github.com/acme/demo/pull/815".to_string(),
+                    head_sha: r_head2.clone(),
+                },
+                head_sha: r_head2.clone(),
+            },
+        };
+        assert!(!has_own_open_previous_pr(&r_item, &BTreeMap::new()));
+        hr.db
+            .insert_factory_item_from_issue(
+                &hr.project_id,
+                &r_item,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-815-0".to_string()),
+                },
+                "2025-12-05T00:00:00Z",
+            )
+            .unwrap();
+        hr.gh.upsert_pr(
+            &hr.repo_ref,
+            PrSnapshot {
+                base: Some(("main".to_string(), r_base_tip.clone())),
+                number: 815,
+                url: "https://github.com/acme/demo/pull/815".to_string(),
+                state: PrState::Open,
+                head_sha: r_head2.clone(),
+                merge_sha: None,
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+        let r_stale = make_v2_round(
+            1,
+            &r_head1,
+            &r_base0,
+            &manifest_sha,
+            "changes_requested",
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &r_head1,
+                    &r_base0,
+                    &manifest_sha,
+                    "request_changes",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &r_head1,
+                    &r_base0,
+                    &manifest_sha,
+                    "approve",
+                )],
+            ],
+        );
+        write_v2_history_and_checkpoint(
+            &r_signer,
+            (&r_dir, &r_hist),
+            &hr.project_id,
+            &r_slug,
+            815,
+            1,
+            vec![r_stale],
+        );
+        let rp = supr
+            .run_pass(&hr.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        assert_eq!(rp.builds_started, 0);
+        let rrow = hr
+            .db
+            .get_factory_item_state(&hr.project_id, "r3-815")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rrow.state.stage(), ItemStage::Verifying);
+        assert_eq!(rrow.state.fix_attempts, 0);
+        let rstate = hr.db.get_factory_project_state(&hr.project_id).unwrap();
+        assert!(
+            rstate["loop"]["loop"]["lastError"]
+                .as_str()
+                .is_some_and(|e| e.contains("stale_review_rejection")),
+            "{}",
+            rstate["loop"]["loop"]
+        );
+        let _ = fs::remove_dir_all(&hr.root);
+
+        let (hc, supc, _txc, _, _, _) = setup_env(
+            "r3-closed-prev-pr-no-repoll",
+            json!({
+                "dailyBudgetUsd": 25.0,
+                "trustedAuthors": ["teammate"],
+                "maxFixAttempts": 2
+            }),
+        );
+        let c_head = "a".repeat(40);
+        let c_item = ItemState {
+            id: "r3-816".to_string(),
+            issue: sample_issue(816, "maintainer", "ClosedPrev", base_ts)
+                .to_issue_ref(&hc.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-816-0".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            fix_attempts: 1,
+            revise_feedback: None,
+            previous_prs: vec![PrRef {
+                number: 816,
+                url: "https://github.com/acme/demo/pull/816".to_string(),
+                head_sha: c_head.clone(),
+            }],
+            previous_runs: vec!["run-816-0".to_string()],
+            spec_approval: None,
+            provider: Some(provider_id.to_string()),
+            post_merge: None,
+            data: StageData::Rejected {
+                reason: af_factory_core::RejectedReason::Dismissed,
+            },
+        };
+        hc.db
+            .insert_factory_item_from_issue(
+                &hc.project_id,
+                &c_item,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-816-0".to_string()),
+                },
+                "2025-12-05T00:00:00Z",
+            )
+            .unwrap();
+        hc.gh.upsert_pr(
+            &hc.repo_ref,
+            PrSnapshot {
+                base: Some(("main".to_string(), "b".repeat(40))),
+                number: 816,
+                url: "https://github.com/acme/demo/pull/816".to_string(),
+                state: PrState::Closed,
+                head_sha: c_head,
+                merge_sha: None,
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+        hc.gh.clear_calls();
+        let _ = supc
+            .run_pass(&hc.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        let pass1_polls = hc
+            .gh
+            .calls()
+            .into_iter()
+            .filter(|c| matches!(c, GithubCall::PrStatus { number: 816, .. }))
+            .count();
+        assert_eq!(pass1_polls, 1);
+        hc.gh.clear_calls();
+        let _ = supc
+            .run_pass(&hc.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        let pass2_polls = hc
+            .gh
+            .calls()
+            .into_iter()
+            .filter(|c| matches!(c, GithubCall::PrStatus { number: 816, .. }))
+            .count();
+        assert_eq!(pass2_polls, 0);
+        let closed_cache = supc
+            .projects
+            .lock()
+            .unwrap()
+            .get(&hc.project_id)
+            .expect("worker handle")
+            .known_closed_prs();
+        assert!(closed_cache.contains(&816));
+        assert_eq!(
+            count_open_prs(std::slice::from_ref(&c_item), None, Some(&closed_cache)),
+            0
+        );
+        let _ = fs::remove_dir_all(&hc.root);
+
+        let (hv, supv, _txv, v_signer, v_dir, v_hist) = setup_env(
+            "r3-verifying-stale-ci-fail",
+            json!({
+                "dailyBudgetUsd": 25.0,
+                "trustedAuthors": ["teammate"],
+                "maxFixAttempts": 2
+            }),
+        );
+        let v_repo = PathBuf::from(hv.db.get_project(&hv.project_id).unwrap().path);
+        let (v_base0, v_base_tip, v_head1, v_head2, _) = init_revise_git_repo(&v_repo);
+        let v_slug = format!("{}/{}", hv.repo_ref.owner, hv.repo_ref.name);
+        let v_item = ItemState {
+            id: "r3-817".to_string(),
+            issue: sample_issue(817, "maintainer", "StaleCiFail", base_ts)
+                .to_issue_ref(&hv.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-817-0".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: vec![],
+            previous_runs: vec![],
+            spec_approval: None,
+            provider: Some(provider_id.to_string()),
+            post_merge: None,
+            data: StageData::Verifying {
+                substage: VerifySubstage::Ci,
+                run: "run-817-0".to_string(),
+                done_sha: v_head2.clone(),
+                pr: Some(PrRef {
+                    number: 817,
+                    url: "https://github.com/acme/demo/pull/817".to_string(),
+                    head_sha: v_head2.clone(),
+                }),
+                gates: Some(GateReport {
+                    passed: true,
+                    head_sha: v_head2.clone(),
+                    reviewable_lines: 2,
+                    reviewable_files: 1,
+                    protected_paths: vec![],
+                    diff_integrity: DiffIntegrity::Complete,
+                    failure_reason: None,
+                    comment_policy_violations: 0,
+                    comment_policy_summary: Vec::new(),
+                }),
+                ci_wait_since: Some(base_ts),
+            },
+        };
+        hv.db
+            .insert_factory_item_from_issue(
+                &hv.project_id,
+                &v_item,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-817-0".to_string()),
+                },
+                "2025-12-05T00:00:00Z",
+            )
+            .unwrap();
+        hv.gh.upsert_pr(
+            &hv.repo_ref,
+            PrSnapshot {
+                base: Some(("main".to_string(), v_base_tip)),
+                number: 817,
+                url: "https://github.com/acme/demo/pull/817".to_string(),
+                state: PrState::Open,
+                head_sha: v_head2,
+                merge_sha: None,
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: CiSnapshot {
+                    checks: vec![af_factory_core::CiCheckRun {
+                        name: "ci".to_string(),
+                        conclusion: af_factory_core::CiCheckConclusion::Failure,
+                    }],
+                },
+            },
+        );
+        let v_stale = make_v2_round(
+            1,
+            &v_head1,
+            &v_base0,
+            &manifest_sha,
+            "changes_requested",
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &v_head1,
+                    &v_base0,
+                    &manifest_sha,
+                    "request_changes",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &v_head1,
+                    &v_base0,
+                    &manifest_sha,
+                    "approve",
+                )],
+            ],
+        );
+        write_v2_history_and_checkpoint(
+            &v_signer,
+            (&v_dir, &v_hist),
+            &hv.project_id,
+            &v_slug,
+            817,
+            1,
+            vec![v_stale],
+        );
+        let _ = supv
+            .run_pass(&hv.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        let vrow = hv
+            .db
+            .get_factory_item_state(&hv.project_id, "r3-817")
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                vrow.state.data,
+                StageData::Held {
+                    reason: HeldReason::CiRed,
+                    ..
+                }
+            ),
+            "unexpected data={:?}",
+            vrow.state.data
+        );
+        assert_eq!(vrow.state.fix_attempts, 0);
+        let _ = fs::remove_dir_all(&hv.root);
 
         let _ = (head2, base_tip);
     }

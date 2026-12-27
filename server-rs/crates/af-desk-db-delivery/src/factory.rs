@@ -209,6 +209,7 @@ fn spot_check_summary_on_conn(
     conn: &Connection,
     project_id: &str,
     now: DateTime<Utc>,
+    max_fix_attempts: u32,
 ) -> Result<Value, DbError> {
     let mut stmt = conn.prepare(
         "SELECT id, stage, work_key, item, created_at, updated_at FROM factory_items \
@@ -234,7 +235,7 @@ fn spot_check_summary_on_conn(
         let Ok(mut item) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        prepare_item_for_api(&mut item);
+        prepare_item_for_api_with_meta(&mut item, &stage, max_fix_attempts);
         let spot = &item["spotCheck"];
         let sampled =
             decidable_spot_check_sample(spot).and_then(|at| DateTime::parse_from_rfc3339(at).ok());
@@ -2126,7 +2127,8 @@ impl crate::DeliveryDb<'_> {
                 })
             });
             let worker = extract_worker_status(loop_val.as_ref().and_then(|v| v.get("loop")));
-            let spot_check_summary = spot_check_summary_on_conn(conn, &pid, Utc::now())?;
+            let spot_check_summary =
+                spot_check_summary_on_conn(conn, &pid, Utc::now(), max_fix_attempts)?;
             Ok(json!({
                 "projectId": pid,
                 "loop": loop_val,

@@ -822,6 +822,18 @@ fn handle_run_done(state: &ItemState, sha: &str) -> Result<ItemState, Rejected> 
     Ok(next_state)
 }
 
+fn push_previous_run(state: &mut ItemState, run_id: Option<&str>) {
+    if let Some(prev_run) = run_id
+        && !prev_run.is_empty()
+        && !state
+            .previous_runs
+            .iter()
+            .any(|existing| existing == prev_run)
+    {
+        state.previous_runs.push(prev_run.to_string());
+    }
+}
+
 fn handle_run_ended(
     state: &ItemState,
     outcome: RunEndOutcome,
@@ -844,6 +856,7 @@ fn handle_run_ended(
             RunEndOutcome::Failed => "run_failed".to_string(),
         });
     let mut next_state = state.clone();
+    push_previous_run(&mut next_state, state.active_run());
     next_state.data = StageData::Failed {
         code: resolved_code,
         aborted_by_human: outcome == RunEndOutcome::Aborted,
@@ -1466,15 +1479,7 @@ fn handle_retry(
         return Err(Rejected::DuplicateRequestId);
     }
     let mut next_state = state.clone();
-    if let Some(prev_run) = state.active_run()
-        && !prev_run.is_empty()
-        && !next_state
-            .previous_runs
-            .iter()
-            .any(|existing| existing == prev_run)
-    {
-        next_state.previous_runs.push(prev_run.to_string());
-    }
+    push_previous_run(&mut next_state, state.active_run());
     if let Some(prev_pr) = state.attached_pr() {
         if let Some(existing) = next_state
             .previous_prs

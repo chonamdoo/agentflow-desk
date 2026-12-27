@@ -3127,3 +3127,64 @@ fn auto_revise_tracks_fix_attempts_separately_and_enforces_hard_cap() {
     assert!(!manual_retry.previous_runs.is_empty());
     assert!(!manual_retry.previous_prs.is_empty());
 }
+
+#[test]
+fn run_ended_preserves_failed_run_id_for_retry_cumulative_budget() {
+    let base = ItemState::candidate("failed-run-cost", sample_issue(91, "maintainer", 100));
+    let queued = next(
+        &base,
+        ItemEvent::IssueSeen {
+            trusted: true,
+            work_type: WorkType::Bug,
+            request_id: Some("req-fail-1".to_string()),
+        },
+    )
+    .expect("issue seen");
+    let building = next(&queued, ItemEvent::StartInitiated).expect("start initiated");
+    let attached = next(
+        &building,
+        ItemEvent::StartAccepted {
+            run: "run-failed-1".to_string(),
+        },
+    )
+    .expect("start accepted");
+    let failed = next(
+        &attached,
+        ItemEvent::RunEnded {
+            outcome: RunEndOutcome::Failed,
+            code: Some("boom".to_string()),
+        },
+    )
+    .expect("run ended");
+    assert_eq!(failed.previous_runs, vec!["run-failed-1".to_string()]);
+    assert_eq!(failed.all_run_ids(), vec!["run-failed-1".to_string()]);
+    let retried = next(
+        &failed,
+        ItemEvent::Retry {
+            new_request_id: "req-fail-2".to_string(),
+            board_check: BoardRunCheck::Unchecked,
+        },
+    )
+    .expect("retry after failed run");
+    assert_eq!(retried.previous_runs, vec!["run-failed-1".to_string()]);
+    assert_eq!(retried.all_run_ids(), vec!["run-failed-1".to_string()]);
+
+    let mut held_building = attached.clone();
+    held_building.data = StageData::Held {
+        reason: HeldReason::NeedsHuman,
+        previous: Box::new(HeldPreviousStage::Building {
+            request_id: "req-fail-1".to_string(),
+            run: Some("run-failed-1".to_string()),
+            run_confirmed_absent: false,
+        }),
+    };
+    let held_failed = next(
+        &held_building,
+        ItemEvent::RunEnded {
+            outcome: RunEndOutcome::Failed,
+            code: None,
+        },
+    )
+    .expect("held run ended");
+    assert_eq!(held_failed.previous_runs, vec!["run-failed-1".to_string()]);
+}
