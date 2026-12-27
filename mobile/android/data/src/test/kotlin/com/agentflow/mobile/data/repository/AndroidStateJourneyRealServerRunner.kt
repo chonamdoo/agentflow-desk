@@ -810,7 +810,12 @@ object AndroidStateJourneyRealServerRunner {
                 screenB.hostRepo.pairFromPayload(issuePairPayload(adminHttp, server, MobileScope.MOBILE_STANDARD.wire), "Android-893-ScreenB").getOrThrow()
                 readonlyStack.hostRepo.pairFromPayload(issuePairPayload(adminHttp, server, MobileScope.MOBILE_READONLY.wire), "Android-893-RO").getOrThrow()
 
-                for ((offset, provider) in AndroidJourneyProvider.entries.withIndex()) {
+                val testProviders = listOf(
+                    AndroidJourneyProvider("claude"),
+                    AndroidJourneyProvider("codex"),
+                    AndroidJourneyProvider("agy"),
+                )
+                for ((offset, provider) in testProviders.withIndex()) {
                     val generated = AndroidJourneyGenerator.generate(
                         seed = 0x8930UL + offset.toULong(),
                         provider = provider,
@@ -856,12 +861,12 @@ object AndroidStateJourneyRealServerRunner {
 
                 val controlSequence = listOf(
                     AndroidJourneyCommand.ConfigChangeProcessRestoreAndDeepLink("afdesk-pair://v1?code=secret-token-893"),
-                    AndroidJourneyCommand.AttemptReadonlyMutation("create_bot", AndroidJourneyProvider.CLAUDE),
-                    AndroidJourneyCommand.AttemptReadonlyMutation("patch_settings", AndroidJourneyProvider.CODEX),
-                    AndroidJourneyCommand.AttemptReadonlyMutation("read_secrets", AndroidJourneyProvider.AGY),
+                    AndroidJourneyCommand.AttemptReadonlyMutation("create_bot", AndroidJourneyProvider("claude")),
+                    AndroidJourneyCommand.AttemptReadonlyMutation("patch_settings", AndroidJourneyProvider("codex")),
+                    AndroidJourneyCommand.AttemptReadonlyMutation("read_secrets", AndroidJourneyProvider("agy")),
                     AndroidJourneyCommand.CompeteApprovalRace("apr-mut-secret", AndroidJourneyApprovalAction.DENY, AndroidJourneyApprovalAction.APPROVE),
-                    AndroidJourneyCommand.SendDisconnectAndCancel(AndroidJourneyProvider.CODEX, "turn-mut-secret", AndroidJourneyActor.MOBILE_STANDARD),
-                    AndroidJourneyCommand.DisconnectDuplicateOutOfOrderReconcile(AndroidJourneyProvider.AGY, "seq-mut-secret"),
+                    AndroidJourneyCommand.SendDisconnectAndCancel(AndroidJourneyProvider("codex"), "turn-mut-secret", AndroidJourneyActor.MOBILE_STANDARD),
+                    AndroidJourneyCommand.DisconnectDuplicateOutOfOrderReconcile(AndroidJourneyProvider("agy"), "seq-mut-secret"),
                     AndroidJourneyCommand.RevokeAndAttemptStaleCredential(MobileScope.MOBILE_STANDARD.wire, attemptWrite = true),
                 )
                 val signingKey = AndroidJourneySigningKey("android-893-ephemeral", UUID.randomUUID().toString().toByteArray())
@@ -889,7 +894,7 @@ object AndroidStateJourneyRealServerRunner {
 
                     val artifact = AndroidCounterexampleArtifact.create(
                         seed = 0x893L,
-                        provider = AndroidJourneyProvider.CLAUDE,
+                        provider = AndroidJourneyProvider("claude"),
                         buildId = "real-srv-${server.serverBinSha256.take(12)}",
                         commitSha = commitSha,
                         serverBinSha256 = server.serverBinSha256,

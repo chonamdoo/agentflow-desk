@@ -57,6 +57,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.domain.repository.QueuedSummary
 import com.agentflow.mobile.domain.repository.TranscriptHit
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import com.agentflow.mobile.domain.repository.WorkspacePage
@@ -737,8 +738,9 @@ internal fun ArchiveList(
                 workspace.apply(host, WorkspaceEdit.Archive(session.sessionId, restore = true))
                     .onSuccess {
                         rows = rows.filterNot { row -> row.sessionId == session.sessionId }
-                        unarchiveNotice = "${session.title} 대화의 보관을 해제했어요."
                         onUnarchived()
+                        val queued = workspace.queuedSummary(host, session.sessionId)
+                        unarchiveNotice = unarchiveNoticeText(session.title, queued)
                     }
                     .onFailure { failure ->
                         unarchiveError = session.sessionId to (failure.message ?: "보관을 해제하지 못했어요.")
@@ -763,6 +765,24 @@ internal fun ArchiveList(
         onLoadMore = { cursor = next },
     )
 }
+
+internal fun unarchiveNoticeText(title: String, queued: Result<QueuedSummary>): String =
+    queued.fold(
+        onSuccess = { summary ->
+            when {
+                summary.total <= 0 -> "$title 대화의 보관을 해제했어요."
+                summary.held >= summary.total ->
+                    "$title 대화의 보관을 해제했어요. 기다리는 말 ${summary.total}개는 휴대폰 권한이 바뀌어 멈춰 있어요. 컴퓨터에서 보내거나 지워 주세요."
+                summary.held > 0 ->
+                    "$title 대화의 보관을 해제했어요. 기다리는 말 ${summary.total}개는 자동으로 보내지 않아요. 이 중 ${summary.held}개는 휴대폰 권한이 바뀌어 멈춰 있어 컴퓨터에서 보내거나 지워 주세요."
+                else ->
+                    "$title 대화의 보관을 해제했어요. 기다리는 말 ${summary.total}개는 자동으로 보내지 않아요. 대화에서 하나씩 보내거나 취소할 수 있어요."
+            }
+        },
+        onFailure = {
+            "$title 대화의 보관을 해제했어요. 기다리는 말이 있는지 확인하지 못했어요."
+        },
+    )
 
 @Composable
 internal fun ArchiveListContent(

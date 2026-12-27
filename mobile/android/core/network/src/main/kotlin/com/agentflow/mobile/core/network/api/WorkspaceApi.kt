@@ -6,6 +6,7 @@ import com.agentflow.mobile.core.network.dto.ProjectDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountEnvelopeDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
+import com.agentflow.mobile.core.network.dto.SessionQueueResponseDto
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -228,6 +229,9 @@ interface WorkspaceApi {
 
     @POST("/api/sessions/{id}/unarchive")
     suspend fun restoreSession(@Tag host: HostBinding, @Path("id") id: String): Response<SessionResultDto>
+
+    @GET("/api/sessions/{id}/queue")
+    suspend fun sessionQueue(@Tag host: HostBinding, @Path("id") id: String): Response<SessionQueueResponseDto>
 
     @POST("/api/providers/{providerId}/refresh-models")
     suspend fun refreshProviderModels(

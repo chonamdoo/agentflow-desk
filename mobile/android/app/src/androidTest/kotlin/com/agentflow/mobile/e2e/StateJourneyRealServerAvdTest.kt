@@ -721,7 +721,12 @@ class StateJourneyRealServerAvdTest {
 
             verifyRealServerC03SlowTurnInterruptConvergence(args)
 
-        for ((offset, provider) in AndroidJourneyProvider.entries.withIndex()) {
+        val testProviders = listOf(
+            AndroidJourneyProvider("claude"),
+            AndroidJourneyProvider("codex"),
+            AndroidJourneyProvider("agy"),
+        )
+        for ((offset, provider) in testProviders.withIndex()) {
             val seed = 0x893A_0000UL + offset.toULong()
             val generated = AndroidJourneyGenerator.generate(seed = seed, provider = provider, length = 8)
             val generatedAgain = AndroidJourneyGenerator.generate(seed = seed, provider = provider, length = 8)
@@ -741,12 +746,12 @@ class StateJourneyRealServerAvdTest {
 
         val controlSequence = listOf(
             AndroidJourneyCommand.ConfigChangeProcessRestoreAndDeepLink("afdesk-pair://v1?code=secret-avd-893"),
-            AndroidJourneyCommand.AttemptReadonlyMutation("create_bot", AndroidJourneyProvider.CLAUDE),
-            AndroidJourneyCommand.AttemptReadonlyMutation("patch_settings", AndroidJourneyProvider.CODEX),
-            AndroidJourneyCommand.AttemptReadonlyMutation("read_secrets", AndroidJourneyProvider.AGY),
+            AndroidJourneyCommand.AttemptReadonlyMutation("create_bot", AndroidJourneyProvider("claude")),
+            AndroidJourneyCommand.AttemptReadonlyMutation("patch_settings", AndroidJourneyProvider("codex")),
+            AndroidJourneyCommand.AttemptReadonlyMutation("read_secrets", AndroidJourneyProvider("agy")),
             AndroidJourneyCommand.CompeteApprovalRace("apr-avd-secret", AndroidJourneyApprovalAction.DENY, AndroidJourneyApprovalAction.APPROVE),
-            AndroidJourneyCommand.SendDisconnectAndCancel(AndroidJourneyProvider.CODEX, "turn-avd-secret", AndroidJourneyActor.MOBILE_STANDARD),
-            AndroidJourneyCommand.DisconnectDuplicateOutOfOrderReconcile(AndroidJourneyProvider.AGY, "seq-avd-secret"),
+            AndroidJourneyCommand.SendDisconnectAndCancel(AndroidJourneyProvider("codex"), "turn-avd-secret", AndroidJourneyActor.MOBILE_STANDARD),
+            AndroidJourneyCommand.DisconnectDuplicateOutOfOrderReconcile(AndroidJourneyProvider("agy"), "seq-avd-secret"),
             AndroidJourneyCommand.RevokeAndAttemptStaleCredential(MobileScope.MOBILE_STANDARD.wire, attemptWrite = true),
         )
         assertNull(
@@ -830,7 +835,7 @@ class StateJourneyRealServerAvdTest {
 
             val artifact = AndroidCounterexampleArtifact.create(
                 seed = 893L,
-                provider = AndroidJourneyProvider.CLAUDE,
+                provider = AndroidJourneyProvider("claude"),
                 buildId = "avd-${args.serverBinSha256.take(12)}",
                 commitSha = args.commitSha,
                 serverBinSha256 = args.serverBinSha256,

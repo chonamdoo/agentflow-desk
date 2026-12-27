@@ -384,7 +384,12 @@ class AndroidStateJourneyContractTest {
 
     @Test
     fun deterministicGenerationSeparatesAllThreeProvidersAndPassesAndroidModel() {
-        for ((offset, provider) in AndroidJourneyProvider.entries.withIndex()) {
+        val testProviders = listOf(
+            AndroidJourneyProvider("claude"),
+            AndroidJourneyProvider("codex"),
+            AndroidJourneyProvider("agy"),
+        )
+        for ((offset, provider) in testProviders.withIndex()) {
             val seed = 0x893A_1042UL + offset.toULong()
             val seqA = AndroidJourneyGenerator.generate(seed = seed, provider = provider, length = 12)
             val seqB = AndroidJourneyGenerator.generate(seed = seed, provider = provider, length = 12)
@@ -419,7 +424,7 @@ class AndroidStateJourneyContractTest {
 
         val secretTarget = AndroidJourneyCommand.AttemptReadonlyMutation(
             target = "Bearer_secret_api_key_xyz",
-            provider = AndroidJourneyProvider.CLAUDE,
+            provider = AndroidJourneyProvider("claude"),
         )
         val targetJson = json.encodeToString<AndroidJourneyCommand>(AndroidJourneyRedactor.redactCommand(secretTarget))
         assertFalse(targetJson.contains("Bearer_secret_api_key_xyz"))
@@ -435,10 +440,10 @@ class AndroidStateJourneyContractTest {
         )
 
         val allowedTarget = AndroidJourneyRedactor.redactCommand(
-            AndroidJourneyCommand.AttemptReadonlyMutation(target = "patch_settings", provider = AndroidJourneyProvider.CODEX),
+            AndroidJourneyCommand.AttemptReadonlyMutation(target = "patch_settings", provider = AndroidJourneyProvider("codex")),
         )
         assertEquals(
-            AndroidJourneyCommand.AttemptReadonlyMutation(target = "patch_settings", provider = AndroidJourneyProvider.CODEX),
+            AndroidJourneyCommand.AttemptReadonlyMutation(target = "patch_settings", provider = AndroidJourneyProvider("codex")),
             allowedTarget,
         )
     }
@@ -448,12 +453,12 @@ class AndroidStateJourneyContractTest {
         val baseSequence = listOf(
             AndroidJourneyCommand.ConfigChangeProcessRestoreAndDeepLink(route = "tab:home"),
             AndroidJourneyCommand.SendDisconnectAndCancel(
-                provider = AndroidJourneyProvider.CLAUDE,
+                provider = AndroidJourneyProvider("claude"),
                 turnKey = "secret-prompt-token-xyz",
                 actor = AndroidJourneyActor.MOBILE_READONLY,
             ),
             AndroidJourneyCommand.SendDisconnectAndCancel(
-                provider = AndroidJourneyProvider.CLAUDE,
+                provider = AndroidJourneyProvider("claude"),
                 turnKey = "secret-prompt-token-std",
                 actor = AndroidJourneyActor.MOBILE_STANDARD,
             ),
@@ -463,7 +468,7 @@ class AndroidStateJourneyContractTest {
                 second = AndroidJourneyApprovalAction.APPROVE,
             ),
             AndroidJourneyCommand.DisconnectDuplicateOutOfOrderReconcile(
-                provider = AndroidJourneyProvider.CODEX,
+                provider = AndroidJourneyProvider("codex"),
                 sequenceKey = "seq-ooo-1",
             ),
             AndroidJourneyCommand.RevokeAndAttemptStaleCredential(
@@ -472,15 +477,15 @@ class AndroidStateJourneyContractTest {
             ),
             AndroidJourneyCommand.AttemptReadonlyMutation(
                 target = "create_bot",
-                provider = AndroidJourneyProvider.AGY,
+                provider = AndroidJourneyProvider("agy"),
             ),
             AndroidJourneyCommand.AttemptReadonlyMutation(
                 target = "patch_settings",
-                provider = AndroidJourneyProvider.CLAUDE,
+                provider = AndroidJourneyProvider("claude"),
             ),
             AndroidJourneyCommand.AttemptReadonlyMutation(
                 target = "read_secrets",
-                provider = AndroidJourneyProvider.CODEX,
+                provider = AndroidJourneyProvider("codex"),
             ),
             AndroidJourneyCommand.ConfigChangeProcessRestoreAndDeepLink(route = "afdesk-pair://v1?code=secret"),
             AndroidJourneyCommand.RestartAndVerifyConvergence,
@@ -508,7 +513,7 @@ class AndroidStateJourneyContractTest {
 
             val artifact = AndroidCounterexampleArtifact.create(
                 seed = 893L,
-                provider = AndroidJourneyProvider.CLAUDE,
+                provider = AndroidJourneyProvider("claude"),
                 buildId = "android-893-unit",
                 commitSha = "unit-fixture-head",
                 serverBinSha256 = "a".repeat(64),
@@ -554,7 +559,7 @@ class AndroidStateJourneyContractTest {
         )
         val recorded = AndroidCounterexampleArtifact.create(
             seed = 893L,
-            provider = AndroidJourneyProvider.CLAUDE,
+            provider = AndroidJourneyProvider("claude"),
             buildId = "b1",
             commitSha = "abc1234",
             serverBinSha256 = "1".repeat(64),

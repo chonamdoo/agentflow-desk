@@ -146,6 +146,8 @@ sealed interface ProjectQuery {
     data class Session(val id: String, val git: Boolean) : ProjectQuery
 }
 
+data class QueuedSummary(val total: Int = 0, val held: Int = 0)
+
 interface Workspace {
     suspend fun codingFlows(host: HostProfile, project: String): Result<List<CodingFlow>> =
         Result.failure(UnsupportedOperationException())
@@ -194,6 +196,8 @@ interface Workspace {
     suspend fun edit(host: HostProfile, change: WorkspaceEdit): Result<String>
     suspend fun archiveSession(host: HostProfile, session: String): Result<SessionArchive> =
         edit(host, WorkspaceEdit.Archive(session, restore = false)).map { SessionArchive(it, null) }
+    suspend fun queuedSummary(host: HostProfile, session: String): Result<QueuedSummary> =
+        Result.success(QueuedSummary())
     suspend fun refreshProviderModels(host: HostProfile, providerId: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("모델 목록 새로 받기를 지원하지 않습니다."))
 }
