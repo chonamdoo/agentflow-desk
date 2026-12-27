@@ -142,6 +142,7 @@ pub struct SocketContext {
     pub personal: Option<crate::personal_access::PersonalSocket>,
     pub subagent_control: Option<Arc<crate::subagent_control::WsSubagentControl>>,
     pub project_scope: crate::approved_recall::RecallProjectScope,
+    pub(crate) viewer: crate::mobile_project_scope::WsEventViewer,
 }
 
 pub async fn serve_socket(
@@ -171,6 +172,7 @@ struct DrainWsContext<'a> {
     data_dir: Option<&'a PathBuf>,
     subagent_control: Option<&'a Arc<crate::subagent_control::WsSubagentControl>>,
     project_scope: &'a crate::approved_recall::RecallProjectScope,
+    viewer: crate::mobile_project_scope::WsEventViewer,
 }
 
 async fn drain_ws_events_to_head(
@@ -230,17 +232,19 @@ async fn drain_ws_events_to_head(
         let drain_data_dir = ctx.data_dir.cloned();
         let drain_subagent_control = ctx.subagent_control.cloned();
         let drain_scope = ctx.project_scope.clone();
+        let drain_viewer = ctx.viewer;
         let (events, last_raw_seq, page_len) = match run_db(ctx.db, move |d| {
             let mut events = d.list_events_in_range(since, target, EVENT_DRAIN_PAGE_SIZE)?;
             let page_len = events.len();
             let last_raw_seq = events.last().map(|ev| ev.seq);
             let aliases = crate::features::read_api::registry::Registry::aliases(d)?;
-            if drain_scope.is_restricted() {
+            if drain_viewer.needs_event_filter(&drain_scope) {
                 events.retain_mut(|ev| {
-                    crate::mobile_project_scope::filter_persisted_ws_event(
+                    crate::mobile_project_scope::filter_persisted_ws_event_for_viewer(
                         d,
                         &aliases,
                         &drain_scope,
+                        drain_viewer,
                         ev,
                     )
                 });
@@ -364,6 +368,7 @@ async fn run_main_ws(
         mut personal,
         subagent_control,
         project_scope,
+        viewer,
     } = socket;
     let mut db_rx = realtime.db_notify_tx.subscribe();
     let mut ephemeral_rx = realtime.subscribe_ephemeral();
@@ -406,6 +411,7 @@ async fn run_main_ws(
         data_dir: data_dir.as_ref(),
         subagent_control: subagent_control.as_ref(),
         project_scope: &project_scope,
+        viewer,
     };
 
     loop {
@@ -534,9 +540,10 @@ async fn run_main_ws(
                         if progress_gate.should_drop_ephemeral(&ev.event_type, &ev.payload) {
                             continue;
                         }
-                        if !crate::mobile_project_scope::filter_ephemeral_event_in_scope(
+                        if !crate::mobile_project_scope::filter_ephemeral_event_in_scope_for_viewer(
                             &db,
                             &project_scope,
+                            viewer,
                             &mut ev,
                         )
                         .await

@@ -609,3 +609,488 @@ fn late_cancel_preserves_finished_automation_runs_while_cancelling_open_runs() {
     assert_eq!(with_error.status, "failed");
     assert_eq!(with_error.error, Some(error));
 }
+
+#[test]
+fn approved_realtime_db_writes_emit_exact_events_only_on_success() {
+    use std::collections::BTreeSet;
+
+    use af_desk_db::approved_recall::ApproveRecallMemoryInput;
+    use af_desk_db::conversation_recall::{QuoteRef, compute_content_sha256};
+    use af_desk_db::write::sha256_lower_hex;
+    use af_desk_db::write_sessions::TurnOrigin;
+    use af_desk_db::{
+        ConfirmChannelPairingInput, CreateChannelPairingRequestInput, UsageInitiatorKind,
+    };
+
+    let dir = temp_dir("approved-realtime-events");
+    let repo_dir = dir.join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open");
+
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "Demo",
+            "path": repo_dir.to_string_lossy()
+        }))
+        .expect("create project");
+    let bot = db
+        .create_bot_with_actor(
+            &json!({ "name": "Ops Bot", "projectId": proj.id }),
+            "desktop_owner:local-human",
+        )
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+    let connector = db
+        .upsert_connector_with_vault_meta(
+            &json!({
+                "id": "conn-slack",
+                "kind": "slack",
+                "label": "Slack"
+            }),
+            None,
+            None,
+            None,
+        )
+        .expect("upsert connector");
+    let connector_id = connector.id;
+
+    let (sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "cwd": repo_dir.to_string_lossy()
+            }),
+            UsageInitiatorKind::Unknown,
+        )
+        .expect("create session");
+    let secret_text = "private memory text should never enter realtime events";
+    let turn = db
+        .append_session_turn_message(
+            &sess.id,
+            "messages",
+            &json!({ "text": secret_text }),
+            TurnOrigin::Owner,
+        )
+        .expect("owner message");
+    let item_id = turn["itemId"].as_str().expect("itemId").to_string();
+
+    let drain_since = |after: i64| {
+        let head = db.head_seq().expect("head_seq");
+        db.list_events_in_range(after, head, 100)
+            .expect("list events")
+    };
+    let keys = |v: &serde_json::Value| -> BTreeSet<String> {
+        v.as_object().expect("object").keys().cloned().collect()
+    };
+
+    let mut cursor = db.head_seq().expect("cursor");
+    assert!(
+        db.record_created_github_issue(&proj.id, &json!({ "title": "bad" }))
+            .is_err()
+    );
+    assert!(db.mark_github_pr_merged(&proj.id, 999).is_err());
+    db.upsert_github_issue(
+        &proj.id,
+        &json!({
+            "number": 10,
+            "title": "Read refresh only",
+            "url": "https://github.com/acme/demo/issues/10"
+        }),
+    )
+    .expect("read refresh");
+    assert!(drain_since(cursor).is_empty());
+
+    db.sync_github_cache(
+        &proj.id,
+        &[],
+        &[json!({
+            "number": 7,
+            "title": "Secret PR title",
+            "state": "open",
+            "url": "https://github.com/acme/demo/pull/7",
+            "headBranch": "feat/x",
+            "baseBranch": "main"
+        })],
+    )
+    .expect("sync");
+    db.record_created_github_issue(
+        &proj.id,
+        &json!({
+            "number": 11,
+            "title": "Secret issue title",
+            "url": "https://github.com/acme/demo/issues/11"
+        }),
+    )
+    .expect("issue created");
+    db.mark_github_pr_merged(&proj.id, 7).expect("pr merged");
+    db.upsert_github_prs_reconciled(
+        &proj.id,
+        &[json!({
+            "number": 7,
+            "title": "Secret PR title",
+            "state": "merged",
+            "url": "https://github.com/acme/demo/pull/7",
+            "headBranch": "feat/x",
+            "baseBranch": "main"
+        })],
+        Some(7),
+    )
+    .expect("pr reconciled");
+    let gh_events = drain_since(cursor);
+    let gh_summary: Vec<(&str, &str, Option<i64>)> = gh_events
+        .iter()
+        .map(|ev| {
+            assert_eq!(
+                keys(&ev.payload),
+                BTreeSet::from([
+                    "projectId".to_string(),
+                    "kind".to_string(),
+                    "number".to_string()
+                ])
+            );
+            assert_eq!(ev.payload["projectId"], proj.id);
+            (
+                ev.event_type.as_str(),
+                ev.payload["kind"].as_str().unwrap_or(""),
+                ev.payload["number"].as_i64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        gh_summary,
+        vec![
+            ("github.updated", "sync", None),
+            ("github.updated", "issue_created", Some(11)),
+            ("github.updated", "pr_merged", Some(7)),
+            ("github.updated", "pr_reconciled", Some(7)),
+        ]
+    );
+
+    cursor = db.head_seq().expect("cursor");
+    assert!(
+        db.record_bot_dashboard_metrics("missing-bot", &json!({ "metrics": [] }), 100)
+            .is_err()
+    );
+    assert!(
+        db.upsert_bot_dashboard_decisions("missing-bot", &json!({ "decisionItems": [] }), "owner")
+            .is_err()
+    );
+    assert!(drain_since(cursor).is_empty());
+
+    db.record_bot_dashboard_metrics(
+        &bot_id,
+        &json!({ "metrics": [{ "metricId": "m1", "label": "M1", "value": 1 }] }),
+        1234,
+    )
+    .expect("metrics");
+    db.upsert_bot_dashboard_decisions(
+        &bot_id,
+        &json!({ "decisionItems": [{ "title": "Ship" }] }),
+        "owner",
+    )
+    .expect("decisions");
+    let dash_events = drain_since(cursor);
+    assert_eq!(dash_events.len(), 2);
+    for (ev, section) in dash_events.iter().zip(["metrics", "decisions"]) {
+        assert_eq!(ev.event_type, "bot.dashboard.updated");
+        assert_eq!(
+            keys(&ev.payload),
+            BTreeSet::from([
+                "botId".to_string(),
+                "section".to_string(),
+                "updatedAt".to_string()
+            ])
+        );
+        assert_eq!(ev.payload["botId"], bot_id);
+        assert_eq!(ev.payload["section"], section);
+        assert!(ev.payload["updatedAt"].as_i64().is_some());
+    }
+
+    cursor = db.head_seq().expect("cursor");
+    let code_hash = sha256_lower_hex(b"CODE1234");
+    let wrong_hash = sha256_lower_hex(b"WRONG999");
+    let tok_hash = sha256_lower_hex(b"secret-channel-token");
+    assert!(
+        !db.revoke_channel_pairing("missing-pair")
+            .expect("missing revoke")
+    );
+    assert!(
+        db.upsert_bot_channel_binding_atomic(
+            "missing-bot",
+            &connector_id,
+            "owner_chat",
+            true,
+            &json!({})
+        )
+        .is_err()
+    );
+    assert!(drain_since(cursor).is_empty());
+
+    let pending = db
+        .create_channel_pairing_request(&CreateChannelPairingRequestInput {
+            provider: "slack".to_string(),
+            sender_id: "U123".to_string(),
+            display_name: "Alice".to_string(),
+            requested_scopes: vec!["board:read".to_string()],
+            allowed_projects: Some(vec![proj.id.clone()]),
+            confirmation_code_hash: code_hash.clone(),
+            ttl_ms: None,
+        })
+        .expect("request pairing");
+    let after_req = db.head_seq().expect("after req");
+    assert!(
+        db.confirm_channel_pairing(&ConfirmChannelPairingInput {
+            pairing_id: pending.pairing_id.clone(),
+            candidate_code_hash: wrong_hash,
+            granted_scopes: None,
+            granted_projects: None,
+            is_owner: false,
+            token_hash: tok_hash.clone(),
+            ttl_ms: None,
+        })
+        .is_err()
+    );
+    assert!(drain_since(after_req).is_empty());
+
+    let paired = db
+        .confirm_channel_pairing(&ConfirmChannelPairingInput {
+            pairing_id: pending.pairing_id.clone(),
+            candidate_code_hash: code_hash,
+            granted_scopes: None,
+            granted_projects: None,
+            is_owner: false,
+            token_hash: tok_hash,
+            ttl_ms: None,
+        })
+        .expect("confirm pairing");
+    assert!(
+        db.revoke_channel_pairing(&paired.id)
+            .expect("revoke pairing")
+    );
+    db.upsert_bot_channel_binding_atomic(&bot_id, &connector_id, "owner_chat", true, &json!({}))
+        .expect("upsert binding");
+    let pair_events = drain_since(cursor);
+    assert_eq!(pair_events.len(), 4);
+    for (ev, (etype, expected_id, status)) in pair_events[..3].iter().zip([
+        (
+            "channel_pairing.requested",
+            pending.pairing_id.as_str(),
+            "pending",
+        ),
+        ("channel_pairing.confirmed", paired.id.as_str(), "confirmed"),
+        ("channel_pairing.revoked", paired.id.as_str(), "revoked"),
+    ]) {
+        assert_eq!(ev.event_type, etype);
+        assert_eq!(
+            keys(&ev.payload),
+            BTreeSet::from([
+                "id".to_string(),
+                "provider".to_string(),
+                "status".to_string()
+            ])
+        );
+        assert_eq!(ev.payload["id"], expected_id);
+        assert_eq!(ev.payload["provider"], "slack");
+        assert_eq!(ev.payload["status"], status);
+    }
+    assert_eq!(pair_events[3].event_type, "bot.channel_binding.updated");
+    assert_eq!(
+        keys(&pair_events[3].payload),
+        BTreeSet::from([
+            "botId".to_string(),
+            "connectorId".to_string(),
+            "mode".to_string()
+        ])
+    );
+    assert_eq!(pair_events[3].payload["botId"], bot_id);
+    assert_eq!(pair_events[3].payload["connectorId"], connector_id);
+    assert_eq!(pair_events[3].payload["mode"], "owner_chat");
+
+    cursor = db.head_seq().expect("cursor");
+    let bad_ref = QuoteRef {
+        session_id: sess.id.clone(),
+        item_id: item_id.clone(),
+        content_revision: 99,
+        content_sha256: compute_content_sha256(secret_text),
+    };
+    assert!(
+        db.approve_recall_memory(&ApproveRecallMemoryInput {
+            actor: "desktop_owner:local-human",
+            source: &bad_ref,
+            pinned: false,
+            supersedes_id: None,
+        })
+        .is_err()
+    );
+    assert!(db.revoke_recall_memory("missing-memory").is_err());
+    assert!(drain_since(cursor).is_empty());
+
+    let good_ref = QuoteRef {
+        session_id: sess.id.clone(),
+        item_id,
+        content_revision: 1,
+        content_sha256: compute_content_sha256(secret_text),
+    };
+    let approved = db
+        .approve_recall_memory(&ApproveRecallMemoryInput {
+            actor: "desktop_owner:local-human",
+            source: &good_ref,
+            pinned: false,
+            supersedes_id: None,
+        })
+        .expect("approve recall");
+    let dup = db
+        .approve_recall_memory(&ApproveRecallMemoryInput {
+            actor: "desktop_owner:local-human",
+            source: &good_ref,
+            pinned: false,
+            supersedes_id: None,
+        })
+        .expect("dup approve");
+    assert!(dup.duplicate);
+    db.revoke_recall_memory(&approved.memory.memory_id)
+        .expect("revoke recall");
+    let already = db
+        .revoke_recall_memory(&approved.memory.memory_id)
+        .expect("repeat revoke");
+    assert!(already.already_revoked);
+    let recall_events = drain_since(cursor);
+    assert_eq!(recall_events.len(), 2);
+    for (ev, (etype, status)) in recall_events.iter().zip([
+        ("recall.memory.approved", "active"),
+        ("recall.memory.revoked", "revoked"),
+    ]) {
+        assert_eq!(ev.event_type, etype);
+        assert_eq!(
+            keys(&ev.payload),
+            BTreeSet::from([
+                "memoryId".to_string(),
+                "projectId".to_string(),
+                "status".to_string(),
+                "updatedAt".to_string()
+            ])
+        );
+        assert_eq!(ev.payload["memoryId"], approved.memory.memory_id);
+        assert_eq!(ev.payload["projectId"], proj.id);
+        assert_eq!(ev.payload["status"], status);
+        assert!(!ev.payload.to_string().contains(secret_text));
+    }
+
+    db.close().expect("close");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn github_write_readback_failures_roll_back_github_updated_events() {
+    let dir = temp_dir("github-readback-rollback");
+    let repo_dir = dir.join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open");
+
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "Demo",
+            "path": repo_dir.to_string_lossy()
+        }))
+        .expect("create project");
+    let cursor = db.head_seq().expect("cursor");
+
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER drop_inserted_issue AFTER INSERT ON github_issues
+             BEGIN DELETE FROM github_issues WHERE project_id = NEW.project_id AND number = NEW.number; END;",
+        )?;
+        Ok(())
+    })
+    .expect("install issue trigger");
+    assert!(
+        db.record_created_github_issue(
+            &proj.id,
+            &json!({
+                "number": 41,
+                "title": "Should roll back",
+                "url": "https://github.com/acme/demo/issues/41"
+            }),
+        )
+        .is_err()
+    );
+    assert_eq!(db.head_seq().expect("head"), cursor);
+    assert!(
+        db.list_github_issues(&proj.id)
+            .expect("list issues")
+            .is_empty()
+    );
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER drop_inserted_issue;")?;
+        Ok(())
+    })
+    .expect("drop issue trigger");
+
+    db.sync_github_cache(
+        &proj.id,
+        &[],
+        &[json!({
+            "number": 42,
+            "title": "Merge rollback",
+            "state": "open",
+            "url": "https://github.com/acme/demo/pull/42",
+            "headBranch": "feat/rb",
+            "baseBranch": "main"
+        })],
+    )
+    .expect("seed pr");
+    let after_seed = db.head_seq().expect("after_seed");
+    assert_eq!(after_seed, cursor + 1);
+
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER drop_merged_pr AFTER UPDATE ON github_prs
+             BEGIN DELETE FROM github_prs WHERE project_id = NEW.project_id AND number = NEW.number; END;",
+        )?;
+        Ok(())
+    })
+    .expect("install pr trigger");
+    assert!(db.mark_github_pr_merged(&proj.id, 42).is_err());
+    assert_eq!(db.head_seq().expect("head"), after_seed);
+    let pr = db
+        .find_github_pr("42", Some(&proj.id))
+        .expect("pr still present");
+    assert_eq!(pr["state"], "open");
+    db.with_conn(|conn| {
+        conn.execute_batch("DROP TRIGGER drop_merged_pr;")?;
+        Ok(())
+    })
+    .expect("drop pr trigger");
+
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER corrupt_issue_on_sync AFTER INSERT ON github_sync_state
+             BEGIN UPDATE github_issues SET comments = 'bad-int' WHERE project_id = NEW.project_id; END;
+             CREATE TRIGGER corrupt_issue_on_sync_upd AFTER UPDATE ON github_sync_state
+             BEGIN UPDATE github_issues SET comments = 'bad-int' WHERE project_id = NEW.project_id; END;",
+        )?;
+        Ok(())
+    })
+    .expect("install sync trigger");
+    assert!(
+        db.sync_github_cache(
+            &proj.id,
+            &[json!({
+                "number": 43,
+                "title": "Sync rollback",
+                "url": "https://github.com/acme/demo/issues/43"
+            })],
+            &[],
+        )
+        .is_err()
+    );
+    assert_eq!(db.head_seq().expect("head"), after_seed);
+    assert!(
+        db.list_github_issues(&proj.id)
+            .expect("list issues after rollback")
+            .is_empty()
+    );
+
+    db.close().expect("close");
+    let _ = fs::remove_dir_all(&dir);
+}

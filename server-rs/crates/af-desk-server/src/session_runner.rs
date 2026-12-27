@@ -11218,6 +11218,7 @@ pub fn spawn_session_turn_with_provenance(
                             crate::session_pr_feedback::spawn_post_turn_pr_ownership_reconcile(
                                 Arc::clone(&db),
                                 Arc::clone(&state),
+                                Arc::clone(&realtime),
                                 data_dir.clone(),
                                 session.id.clone(),
                                 session.project_id.clone(),

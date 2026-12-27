@@ -744,6 +744,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **보관된 대화의 복원과 정리 (`#3382`).** `POST /api/sessions/:id/unarchive`는 역할 대화면 `409 role_session_archived`, 보관된 프로젝트면 `409 project_archived`이고 쓰기 0이다. 보관된 역할 대화에서도 중단과 줄 비우기는 된다.
 - **세션 커밋과 푸시(#2777).** `POST /api/sessions/:id/git/commit`과 `POST /api/sessions/:id/git/push`는 소유자(`desktop_owner` 또는 `ssh_attach`)와 표준 휴대폰(`mobile:standard`)이 부를 수 있다. 기본 브랜치에도 추가 인증 없이 푸시한다. 프로젝트가 제한된 휴대폰은 허용된 프로젝트의 세션만 쓴다. 세션의 작업 폴더와 그 git 저장소도 허용된 프로젝트의 것이어야 한다. 아니면 커밋하거나 푸시하기 전에 `403 project_forbidden`으로 거절한다. 저장소를 함께 쓰는 프로젝트가 등록돼 있으면 그 프로젝트가 저장소의 주인이다. 허용된 프로젝트의 worktree는 다른 프로젝트의 폴더 안에 있어도 쓸 수 있다. 휴대폰은 저장소에 등록된 원격에만 푸시한다. 아니면 `400 unregistered_remote`로 거절한다. 휴대폰이 `branch`를 빼면 서버가 지금 브랜치를 같은 이름으로 푸시한다.
 - **휴대폰의 줄 선 말(#2817).** `mobile:standard`는 허용된 프로젝트의 일반 대화와 PM 대화에서 사람이 보낸 줄 선 말을 지우고(`DELETE /api/sessions/:id/queue/:messageId`) 보낼(`POST /api/sessions/:id/queue/:messageId/send-now`) 수 있다. 어느 기기에서 보낸 말인지는 가리지 않는다. 입력창에서 온 줄 선 말의 내용은 소유자만 고친다(`403 owner_required`). 보낸 말은 처음 보낸 쪽과 보내기를 누른 쪽 중 낮은 권한으로 실행한다. `mobile:readonly`는 `403 forbidden`이다. 허용되지 않은 프로젝트의 대화는 없는 대화와 똑같이 `404 session_not_found`로 답한다.
+- **새 실시간 이벤트 (`#3383`, `#3381`).** `network.devices.updated`(`action`, `deviceId`)와 `network.tailscale.updated`(`enabled`)는 저장하지 않고 소유자 소켓에만 보낸다. `git.updated`(`projectId`, `sessionId`, `action`, `branch`, `commitSha`)와 `github.updated`(`projectId`, `kind`, `number`)는 프로젝트 범위로 거른다. `bot.dashboard.updated`(`botId`, `section`, `updatedAt`)와 `bot.channel_binding.updated`(`botId`, `connectorId`, `mode`)는 봇 범위로 거른다. `channel_pairing.requested`·`channel_pairing.confirmed`·`channel_pairing.revoked`(`id`, `provider`, `status`)는 소유자 소켓에만 보낸다. `recall.memory.approved`·`recall.memory.revoked`(`memoryId`, `projectId`, `status`, `updatedAt`)는 프로젝트 범위로 거르고 `mobile:readonly`에는 보내지 않는다. 바꾸기가 실패하면 보내지 않는다.
 - **읽기 전용 휴대폰의 알림 등록 (`#3382`).** `mobile:readonly`는 자기 기기의 푸시 등록과 해제(`POST`·`DELETE /api/mobile/push-token`)를 할 수 있다. 다른 기기의 것은 바꿀 수 없다.
 - **승인한 메시지 보내기(#2877).** `mobile:standard`는 이미 승인된 외부 전송 한 건을 내보내는 `POST /api/connectors/:id/send-execute`만 호출할 수 있다. 서버는 승인, 내용, 받는 곳, 정책 번호를 다시 검사하고, 프로젝트가 제한된 세션은 다른 프로젝트의 봇을 보낼 수 없다. `mobile:readonly`와 그 밖의 `/api/connectors` 쓰기는 `403`으로 거절한다. 실패하거나 같은 승인으로 다시 부르면 응답의 `delivery.state`가 `sent`, `not_sent`, `unknown` 가운데 하나를 알린다. 서버는 스스로 다시 보내지 않으며, `requestAgainOnFailure`는 나가지 않은 것이 확실할 때만 같은 내용의 새 승인을 만든다. 비상 정지 중이거나 봇이 멈췄으면 만들지 않는다.
 - `/ws/pty`는 모바일 세션(`mobile:standard`·`mobile:readonly`, 프로젝트 제한 여부와 무관)이 열 수 없다. 서버는 연결을 올리기 전에 `403 forbidden`으로 거절하고 셸을 시작하지 않는다. 소유자 연결과 SSH 연결의 권한은 바꾸지 않는다.
@@ -4928,6 +4929,10 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 ### 2026-12-26 · #38 PR 병합 시 `sha`/`headSha` 필수화
 
 `§11`에 `POST /api/prs/:id/merge`의 `sha`/`headSha` 필수 계약을 추가했다. 프로젝트 권한·PR 조회 뒤 두 값이 모두 없거나 `null`·빈 문자열·공백이면 `gh`를 호출하지 않고 `400 missing_head_sha`로 거절한다. 권한 없는 호출자의 `403 project_forbidden`, 불일치·형식 오류의 `400 invalid_request`, 오래된 head SHA의 `409 head_sha_mismatch`는 유지한다. 소유자 승인("전체다 하자")을 받았다. 영향 범위는 `af-desk-server`, `app/packages/contracts`, `app/apps/web`이다.
+
+### 2026-12-25 · #3381, #3383 새 실시간 이벤트 (`§7.6`)
+
+소유자 승인(2026-12-25)에 따라 기기 연결, Tailscale, Git, GitHub, 봇 목표·결정, 채널 짝짓기, 승인 기억이 바뀔 때 이벤트를 보낸다. 앱이 주기적으로 다시 읽어야만 알 수 있었기 때문이다. 모르는 앱은 전과 같다. 적용 대상은 `af-desk-db`, `af-desk-server`다.
 
 ### 2026-12-25 · #3381 봇이 목표·결정을 읽는 길 (`§30.5`)
 

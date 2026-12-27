@@ -686,6 +686,7 @@ const NAMES_THAT_ARE_NOT_EVENTS: &[&str] = &[
     "bots.kind",
     "bots.slug",
     "connector.ops.read",
+    "github.com",
     "personal_assist.access_revoked",
     "personal_assist.connector_read",
     "personal_assist.persisted_credentials",
@@ -9961,5 +9962,182 @@ async fn d23_s2a2_session_todos_mobile_scope_and_realtime_ws_e2e() {
         }
     }
 
+    fx.stop().await;
+}
+
+#[tokio::test]
+async fn approved_realtime_events_respect_owner_and_project_ws_boundaries() {
+    let fx = start_scope_fixture("approved-rt-events").await;
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let mut sockets = Vec::new();
+    for token in [
+        TEST_TOKEN,
+        UNRESTRICTED_PHONE,
+        "cds_2616_alpha_std",
+        "cds_2616_alpha_ro",
+    ] {
+        let mut ws = connect_ws(&format!("ws://127.0.0.1:{}/ws", fx.port), Some(token)).await;
+        let hello = ws.next().await.expect("hello").expect("hello frame");
+        assert!(hello.to_text().expect("text").contains("hello"));
+        sockets.push((token, ws));
+    }
+
+    let before_seq = db.head_seq().expect("before_seq");
+    fx.state.batch4_state.publish_ephemeral_event(
+        "network.devices.updated",
+        None,
+        None,
+        json!({ "action": "paired", "deviceId": "dev-owner-only" }),
+    );
+    fx.state.batch4_state.publish_ephemeral_event(
+        "network.tailscale.updated",
+        None,
+        None,
+        json!({ "enabled": true }),
+    );
+    let after_ephemeral_seq = db.head_seq().expect("after_ephemeral_seq");
+    assert_eq!(
+        after_ephemeral_seq, before_seq,
+        "network ephemeral events must not write to SQLite events"
+    );
+
+    let persisted = [
+        (
+            "channel_pairing.requested",
+            None,
+            json!({ "id": "pair-owner-only", "provider": "slack", "status": "pending" }),
+        ),
+        (
+            "git.updated",
+            Some(fx.alpha_session.as_str()),
+            json!({
+                "projectId": "proj-alpha",
+                "sessionId": fx.alpha_session,
+                "action": "commit",
+                "branch": "main",
+                "commitSha": "sha-alpha-1"
+            }),
+        ),
+        (
+            "git.updated",
+            Some(fx.bravo_session.as_str()),
+            json!({
+                "projectId": "proj-bravosecret",
+                "sessionId": fx.bravo_session,
+                "action": "push",
+                "branch": "main",
+                "commitSha": "sha-bravo-1"
+            }),
+        ),
+        (
+            "github.updated",
+            None,
+            json!({ "projectId": "proj-alpha", "kind": "sync", "number": Value::Null }),
+        ),
+        (
+            "github.updated",
+            None,
+            json!({ "projectId": "proj-bravosecret", "kind": "pr_merged", "number": 99 }),
+        ),
+        (
+            "bot.dashboard.updated",
+            None,
+            json!({ "botId": "bot-alpha", "section": "metrics", "updatedAt": 1001 }),
+        ),
+        (
+            "bot.dashboard.updated",
+            None,
+            json!({ "botId": "bot-bravosecret", "section": "decisions", "updatedAt": 1002 }),
+        ),
+        (
+            "bot.channel_binding.updated",
+            None,
+            json!({ "botId": "bot-alpha", "connectorId": "conn-a", "mode": "owner_chat" }),
+        ),
+        (
+            "bot.channel_binding.updated",
+            None,
+            json!({ "botId": "bot-bravosecret", "connectorId": "conn-b", "mode": "read_only" }),
+        ),
+        (
+            "recall.memory.approved",
+            None,
+            json!({
+                "memoryId": "mem-alpha-approved",
+                "projectId": "proj-alpha",
+                "status": "active",
+                "updatedAt": "2026-12-25T00:00:00Z"
+            }),
+        ),
+        (
+            "recall.memory.revoked",
+            None,
+            json!({
+                "memoryId": "mem-bravo-revoked",
+                "projectId": "proj-bravosecret",
+                "status": "revoked",
+                "updatedAt": "2026-12-25T00:00:01Z"
+            }),
+        ),
+        (
+            "unregistered.future.event",
+            None,
+            json!({ "marker": "UNREGISTERED_EVENT" }),
+        ),
+    ];
+    for (event_type, sid, payload) in persisted {
+        db.append_event(sid, event_type, &payload)
+            .expect("append event");
+    }
+    db.append_event(
+        Some(&fx.alpha_session),
+        "session.updated",
+        &json!({ "sessionId": fx.alpha_session, "note": "APPROVED_RT_END_STORED" }),
+    )
+    .expect("append sentinel");
+    af_desk_server::event_hub::sync_db_events_and_notify(&db, &fx.state.batch4_state).await;
+    fx.state.batch4_state.publish_ephemeral_event(
+        "agent.turn.progress",
+        None,
+        Some(fx.alpha_session.clone()),
+        json!({ "sessionId": fx.alpha_session, "turnId": "end", "note": "APPROVED_RT_END_LIVE" }),
+    );
+
+    for (token, ws) in &mut sockets {
+        let mut seen = read_ws_until(ws, "APPROVED_RT_END_STORED").await.join("\n");
+        if !seen.contains("APPROVED_RT_END_LIVE") {
+            seen.push_str(&read_ws_until(ws, "APPROVED_RT_END_LIVE").await.join("\n"));
+        }
+        let is_owner = *token == TEST_TOKEN;
+        let is_restricted = matches!(*token, "cds_2616_alpha_std" | "cds_2616_alpha_ro");
+        let is_readonly = *token == "cds_2616_alpha_ro";
+
+        assert_eq!(seen.contains("dev-owner-only"), is_owner, "{token}");
+        assert_eq!(
+            seen.contains("network.tailscale.updated"),
+            is_owner,
+            "{token}"
+        );
+        assert_eq!(seen.contains("pair-owner-only"), is_owner, "{token}");
+        assert_eq!(
+            seen.contains("UNREGISTERED_EVENT"),
+            !is_restricted,
+            "{token}"
+        );
+
+        assert!(seen.contains("sha-alpha-1"), "{token}");
+        assert!(seen.contains("bot-alpha"), "{token}");
+        assert!(seen.contains("conn-a"), "{token}");
+        assert_eq!(seen.contains("sha-bravo-1"), !is_restricted, "{token}");
+        assert_eq!(seen.contains("bot-bravosecret"), !is_restricted, "{token}");
+        assert_eq!(seen.contains("conn-b"), !is_restricted, "{token}");
+
+        assert_eq!(seen.contains("mem-alpha-approved"), !is_readonly, "{token}");
+        assert_eq!(
+            seen.contains("mem-bravo-revoked"),
+            !is_restricted && !is_readonly,
+            "{token}"
+        );
+    }
     fx.stop().await;
 }

@@ -4416,7 +4416,9 @@ async fn handle_http_request(
                 None => None,
             }
         };
-        let ws_project_scope = if let Some(ref ls_ticket) = live_surface_verified {
+        let (ws_project_scope, ws_mobile_readonly) = if let Some(ref ls_ticket) =
+            live_surface_verified
+        {
             if let Some(mobile_sid) = ls_ticket.mobile_session_id.as_deref() {
                 let Some(verified) = state.batch2_state.verified_mobile_session_by_id(mobile_sid)
                 else {
@@ -4425,9 +4427,13 @@ async fn handle_http_request(
                         is_head,
                     ));
                 };
-                verified.project_scope()
+                let readonly = verified.scope == crate::http_primitives::SCOPE_MOBILE_READONLY;
+                (verified.project_scope(), readonly)
             } else {
-                crate::approved_recall::RecallProjectScope::Unrestricted
+                (
+                    crate::approved_recall::RecallProjectScope::Unrestricted,
+                    false,
+                )
             }
         } else if let Some(session_id) = mobile_ticket.as_deref() {
             let Some(verified) = state.batch2_state.verified_mobile_session_by_id(session_id)
@@ -4437,14 +4443,18 @@ async fn handle_http_request(
                     is_head,
                 ));
             };
-            verified.project_scope()
+            let readonly = verified.scope == crate::http_primitives::SCOPE_MOBILE_READONLY;
+            (verified.project_scope(), readonly)
         } else {
             match crate::mobile_project_guard::mobile_session_scope(
                 &auth_parts.actor,
                 bearer_token(&parts),
                 |token| state.batch2_state.verify_cds_token(token),
             ) {
-                Ok(scope) => scope,
+                Ok(scope) => (
+                    scope,
+                    auth_parts.actor == crate::http_primitives::SCOPE_MOBILE_READONLY,
+                ),
                 Err(_) => {
                     return Ok(ws_rejected_response(
                         empty_status_response(StatusCode::UNAUTHORIZED),
@@ -4453,6 +4463,11 @@ async fn handle_http_request(
                 }
             }
         };
+        let ws_owner = crate::oncall_repro::is_owner_approval_actor(&auth_parts.actor)
+            || (matches!(ingress_mode, IngressMode::Local)
+                && auth_parts.actor == "ws_ticket:authenticated"
+                && mobile_ticket.is_none()
+                && live_surface_verified.is_none());
         if !auth_parts.proxy_only
             && state.db.is_some()
             && let Some(resp) = capability::gate(
@@ -4496,6 +4511,10 @@ async fn handle_http_request(
                     })
                     .flatten(),
                 owner: crate::oncall_repro::is_owner_approval_actor(&auth_parts.actor),
+                viewer: crate::mobile_project_scope::WsEventViewer {
+                    owner: ws_owner,
+                    mobile_readonly: ws_mobile_readonly,
+                },
                 parts: &parts,
                 decoded_path: &auth_parts.decoded_path,
                 set_cookie: auth_parts.set_cookie.as_deref(),
