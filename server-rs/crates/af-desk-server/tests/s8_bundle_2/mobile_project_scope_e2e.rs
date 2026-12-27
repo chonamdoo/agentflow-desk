@@ -19,6 +19,10 @@ use af_desk_server::mobile_project_scope::{
     REALTIME_EVENT_PREFIX_POLICIES, classify_mobile_read_route, realtime_event_policy,
     realtime_frame_policy,
 };
+use af_desk_server::mobile_project_writes::{
+    MOBILE_WRITE_ROUTE_POLICIES, MobileWriteScopePolicy, classify_mobile_write_route,
+    is_denied_when_project_scoped,
+};
 use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
 use futures_util::{SinkExt, StreamExt, future::join_all};
 use http::{HeaderMap, Method, StatusCode};
@@ -1158,6 +1162,264 @@ fn exhaustive_mobile_read_routes_declare_project_scope_policy() {
         unclassified_server_reads.is_empty(),
         "server read routes missing MOBILE_READ_ROUTE_POLICIES entry: {unclassified_server_reads:?}"
     );
+}
+
+#[test]
+fn exhaustive_mobile_write_routes_declare_project_scope_policy() {
+    let calls = cached_all_repo_calls();
+    let mut seen_patterns = BTreeSet::new();
+    for entry in MOBILE_WRITE_ROUTE_POLICIES {
+        assert!(
+            seen_patterns.insert(entry.pattern),
+            "duplicate pattern in MOBILE_WRITE_ROUTE_POLICIES: {}",
+            entry.pattern
+        );
+        match entry.policy {
+            MobileWriteScopePolicy::DeniedForMobile => {
+                for scope in ["mobile:standard", "mobile:readonly"] {
+                    assert!(
+                        is_cds_denied_path(&Method::POST, entry.sample_path, scope),
+                        "DeniedForMobile write route {} (sample {}) must be denied by is_cds_denied_path for {scope}",
+                        entry.pattern,
+                        entry.sample_path
+                    );
+                }
+            }
+            MobileWriteScopePolicy::DeniedWhenProjectScoped => {
+                assert!(
+                    !is_cds_denied_path(&Method::POST, entry.sample_path, "mobile:standard"),
+                    "{} must stay open to unrestricted mobile:standard",
+                    entry.pattern
+                );
+                assert!(
+                    is_denied_when_project_scoped(&Method::POST, entry.sample_path),
+                    "{} must be denied when project-scoped",
+                    entry.pattern
+                );
+            }
+            MobileWriteScopePolicy::OwnerOnlyInHandler
+            | MobileWriteScopePolicy::ProjectScopedGuard
+            | MobileWriteScopePolicy::GlobalSafeNoProjectData => {}
+        }
+    }
+
+    let mut unclassified_client_writes = BTreeSet::new();
+    for call in calls {
+        if !matches!(call.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+            continue;
+        }
+        let concrete = materialize_route_pattern(&call.path);
+        if !concrete.starts_with("/api/") {
+            continue;
+        }
+        if classify_mobile_write_route(&concrete).is_none() {
+            unclassified_client_writes
+                .insert(format!("{} {} ({})", call.client, call.path, concrete));
+        }
+    }
+    assert!(
+        unclassified_client_writes.is_empty(),
+        "client write routes missing MOBILE_WRITE_ROUTE_POLICIES entry: {unclassified_client_writes:?}"
+    );
+
+    let mut unclassified_cap_writes = BTreeSet::new();
+    for row in capability_rows() {
+        for route in row.routes {
+            if matches!(route.verb, Verb::Get) {
+                continue;
+            }
+            let concrete = materialize_route_pattern(route.pattern);
+            if !concrete.starts_with("/api/") {
+                continue;
+            }
+            if classify_mobile_write_route(&concrete).is_none() {
+                unclassified_cap_writes.insert(format!("{} -> {}", route.pattern, concrete));
+            }
+        }
+    }
+    assert!(
+        unclassified_cap_writes.is_empty(),
+        "capability write routes missing MOBILE_WRITE_ROUTE_POLICIES entry: {unclassified_cap_writes:?}"
+    );
+}
+
+#[tokio::test]
+async fn issue_2777_approval_deny_ticket_dispatch_and_kill_switch_scope_guards() {
+    let mut fx = start_scope_fixture("2777-guards").await;
+    seed_scoped_rows(&fx);
+    seed_child_rows(&mut fx);
+    let db = Arc::clone(fx.state.db.as_ref().expect("db"));
+    let foreign_approval = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT approval_id FROM bot_approvals WHERE bot_id = 'bot-bravosecret'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .expect("foreign approval");
+
+    let (mismatch_st, mismatch_body, mismatch_raw) = send_json(
+        fx.port,
+        TEST_TOKEN,
+        "POST",
+        &format!("/api/bots/bot-alpha/approvals/{foreign_approval}/deny"),
+        Some(&json!({})),
+    )
+    .await;
+    let (missing_st, _, missing_raw) = send_json(
+        fx.port,
+        TEST_TOKEN,
+        "POST",
+        "/api/bots/bot-alpha/approvals/nonexistent-2777/deny",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(mismatch_st, StatusCode::NOT_FOUND, "{mismatch_raw}");
+    assert_eq!(mismatch_st, missing_st, "{mismatch_raw} / {missing_raw}");
+    assert_eq!(mismatch_body["error"]["code"], "approval_not_found");
+    assert_eq!(
+        mismatch_raw, missing_raw,
+        "deny must not leak approval existence"
+    );
+
+    for token in STANDARD_PHONES {
+        let (sc_mismatch_st, _, sc_mismatch_raw) = send_json(
+            fx.port,
+            token,
+            "POST",
+            &format!("/api/bots/bot-alpha/approvals/{foreign_approval}/deny"),
+            Some(&json!({})),
+        )
+        .await;
+        let (sc_missing_st, _, sc_missing_raw) = send_json(
+            fx.port,
+            token,
+            "POST",
+            "/api/bots/bot-alpha/approvals/nonexistent-2777/deny",
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(
+            sc_mismatch_st,
+            StatusCode::NOT_FOUND,
+            "{token}: {sc_mismatch_raw}"
+        );
+        assert_eq!(sc_mismatch_st, sc_missing_st);
+        assert_eq!(sc_mismatch_raw, sc_missing_raw, "{token}");
+
+        let (disp_foreign_st, disp_foreign_body, disp_foreign_raw) = send_json(
+            fx.port,
+            token,
+            "POST",
+            "/api/bots/tickets/dispatch",
+            Some(&json!({
+                "kind": "answer",
+                "botId": "bot-alpha",
+                "runId": "run-missing-2777",
+                "approvalId": foreign_approval,
+                "selectedOption": "continue"
+            })),
+        )
+        .await;
+        assert_eq!(
+            disp_foreign_st,
+            StatusCode::CONFLICT,
+            "{token}: {disp_foreign_raw}"
+        );
+        assert_eq!(
+            disp_foreign_body["error"]["code"], "resume_approval_not_found",
+            "{token}: {disp_foreign_raw}"
+        );
+
+        let (ks_st, ks_body, ks_raw) = send_json(
+            fx.port,
+            token,
+            "POST",
+            "/api/factory/kill-switch",
+            Some(&json!({ "active": true })),
+        )
+        .await;
+        assert_eq!(ks_st, StatusCode::FORBIDDEN, "{token}: {ks_raw}");
+        assert_eq!(ks_body["error"]["code"], "forbidden", "{token}: {ks_raw}");
+    }
+
+    let (unrest_ks_st, unrest_ks_body, unrest_ks_raw) = send_json(
+        fx.port,
+        UNRESTRICTED_PHONE,
+        "POST",
+        "/api/factory/kill-switch",
+        Some(&json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(unrest_ks_st, StatusCode::OK, "{unrest_ks_raw}");
+    let rev = unrest_ks_body["revision"].as_u64().expect("revision");
+    let (resume_st, _, resume_raw) = send_json(
+        fx.port,
+        UNRESTRICTED_PHONE,
+        "POST",
+        "/api/factory/kill-switch",
+        Some(&json!({ "active": false, "expectedRevision": rev })),
+    )
+    .await;
+    assert_eq!(resume_st, StatusCode::OK, "{resume_raw}");
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_runs (run_id, bot_id, domain, chain_id, root_principal, taint, \
+             authority_ceiling, policy_epoch, state, token_budget, created_at, updated_at) \
+             VALUES ('run-2777', 'bot-bravosecret', 'custom', 'run-2777', 'owner', 0, 1, 1, \
+             'NEEDS_YOU', 1000, 1, 1)",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO bot_pending_actions (action_id, approval_id, bot_id, run_id, tool_name, \
+             action_class, target_kind, target_value, args_json, payload_sha256, policy_epoch, \
+             status, created_at, updated_at) \
+             VALUES ('act-2777', ?1, 'bot-bravosecret', 'run-2777', 'ask', 'resume_run', \
+             'bot', 'bot-bravosecret', '{\"questionOptions\":[\"secret_opt\"]}', \
+             'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 'waiting', 1, 1)",
+            [&foreign_approval],
+        )?;
+        Ok(())
+    })
+    .expect("seed foreign approval options");
+    let (opt_mismatch_st, opt_mismatch_body, opt_mismatch_raw) = send_json(
+        fx.port,
+        TEST_TOKEN,
+        "POST",
+        &format!("/api/bots/bot-alpha/approvals/{foreign_approval}/answer"),
+        Some(&json!({
+            "runId": "run-2777",
+            "selectedOption": "secret_opt"
+        })),
+    )
+    .await;
+    assert_eq!(
+        opt_mismatch_st,
+        StatusCode::BAD_REQUEST,
+        "{opt_mismatch_raw}"
+    );
+    assert_eq!(opt_mismatch_body["error"]["code"], "invalid_answer_option");
+
+    let (sc_opt_st, sc_opt_body, sc_opt_raw) = send_json(
+        fx.port,
+        STANDARD_PHONES[0],
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(&json!({
+            "kind": "answer",
+            "botId": "bot-alpha",
+            "runId": "run-2777",
+            "approvalId": foreign_approval,
+            "selectedOption": "secret_opt"
+        })),
+    )
+    .await;
+    assert_eq!(sc_opt_st, StatusCode::CONFLICT, "{sc_opt_raw}");
+    assert_eq!(sc_opt_body["error"]["code"], "resume_approval_not_found");
+
+    fx.stop().await;
 }
 
 #[tokio::test]

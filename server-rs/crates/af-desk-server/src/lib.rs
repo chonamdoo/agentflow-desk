@@ -73,6 +73,7 @@ pub use af_desk_routes::mcp_schema_compat;
 pub mod mobile_oauth_callback_relay;
 use af_desk_routes::mobile_project_guard;
 pub use af_desk_routes::mobile_project_scope;
+pub use af_desk_routes::mobile_project_writes;
 pub use af_desk_routes::model_discovery;
 pub(crate) use af_desk_routes::network_config_file;
 pub mod oncall_repro;

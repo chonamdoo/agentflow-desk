@@ -15,6 +15,454 @@ use crate::mobile_project_scope::{
 };
 use crate::phone_send::is_send_execute;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobileWriteScopePolicy {
+    DeniedForMobile,
+    DeniedWhenProjectScoped,
+    OwnerOnlyInHandler,
+    ProjectScopedGuard,
+    GlobalSafeNoProjectData,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MobileWriteRoutePolicy {
+    pub pattern: &'static str,
+    pub sample_path: &'static str,
+    pub policy: MobileWriteScopePolicy,
+}
+
+const fn write_policy(
+    pattern: &'static str,
+    sample_path: &'static str,
+    policy: MobileWriteScopePolicy,
+) -> MobileWriteRoutePolicy {
+    MobileWriteRoutePolicy {
+        pattern,
+        sample_path,
+        policy,
+    }
+}
+
+pub const MOBILE_WRITE_ROUTE_POLICIES: &[MobileWriteRoutePolicy] = &[
+    write_policy(
+        "/api/factory/kill-switch",
+        "/api/factory/kill-switch",
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
+    ),
+    write_policy(
+        "/api/host/resume",
+        "/api/host/resume",
+        MobileWriteScopePolicy::DeniedWhenProjectScoped,
+    ),
+    write_policy(
+        "/api/conflicts/**",
+        "/api/conflicts/sample-id/resolve",
+        MobileWriteScopePolicy::OwnerOnlyInHandler,
+    ),
+    write_policy(
+        "/api/remote-image",
+        "/api/remote-image",
+        MobileWriteScopePolicy::GlobalSafeNoProjectData,
+    ),
+    write_policy(
+        "/api/projects",
+        "/api/projects",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/projects/**",
+        "/api/projects/proj-alpha/factory/items",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/sessions",
+        "/api/sessions",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/sessions/**",
+        "/api/sessions/sess-alpha/messages",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/rooms",
+        "/api/rooms",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/rooms/**",
+        "/api/rooms/room-alpha",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/bots/backups",
+        "/api/bots/backups",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/bots/backups/**",
+        "/api/bots/backups/restore",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/bots/import/**",
+        "/api/bots/import/sample/preview",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/bots/packs",
+        "/api/bots/packs",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/bots/packs/**",
+        "/api/bots/packs/sample",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/bots/templates/**",
+        "/api/bots/templates/sample/preview",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/bots",
+        "/api/bots",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/bots/**",
+        "/api/bots/tickets/issue",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/tool-approvals/**",
+        "/api/tool-approvals/approval-1/decision",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/automations",
+        "/api/automations",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/automations/**",
+        "/api/automations/auto-1/run",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/inbox",
+        "/api/inbox",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/inbox/**",
+        "/api/inbox/item-1/resolve",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/orchestration/**",
+        "/api/orchestration/home/project-request",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/prs/**",
+        "/api/prs/owner/repo/1/merge",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/qa/**",
+        "/api/qa/requests",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/qa-node/**",
+        "/api/qa-node/register",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/qa-evidence",
+        "/api/qa-evidence",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/qa-evidence/**",
+        "/api/qa-evidence/sample",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/af/**",
+        "/api/af/gc",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/recall/memories",
+        "/api/recall/memories",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/recall/memories/**",
+        "/api/recall/memories/mem-1",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/connectors/*/send-execute",
+        "/api/connectors/slack-1/send-execute",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/connectors/**",
+        "/api/connectors/slack-1/test",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/channels/**",
+        "/api/channels/inbound",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/webhooks/**",
+        "/api/webhooks/sample",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/webhooks*/**",
+        "/api/webhooks/sample",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/mcp-marketplace/**",
+        "/api/mcp-marketplace/preview",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/lsp/**",
+        "/api/lsp/query",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/network/**",
+        "/api/network/password",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/secrets/**",
+        "/api/secrets/key",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/shutdown",
+        "/api/shutdown",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/files/**",
+        "/api/files/read",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/directories/**",
+        "/api/directories/list",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/fs/**",
+        "/api/fs/list",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/agent-config/**",
+        "/api/agent-config/save",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/skills/sync/trust-key",
+        "/api/skills/sync/trust-key",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/providers/*/update*",
+        "/api/providers/claude/update",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/providers/*/history/hide",
+        "/api/providers/claude/history/hide",
+        MobileWriteScopePolicy::OwnerOnlyInHandler,
+    ),
+    write_policy(
+        "/api/providers/**",
+        "/api/providers/claude/test",
+        MobileWriteScopePolicy::OwnerOnlyInHandler,
+    ),
+    write_policy(
+        "/api/provider-accounts",
+        "/api/provider-accounts",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/provider-accounts/**",
+        "/api/provider-accounts/acc-1",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/studios/backup/**",
+        "/api/studios/backup/verify",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/studios/**",
+        "/api/studios/bot/command",
+        MobileWriteScopePolicy::OwnerOnlyInHandler,
+    ),
+    write_policy(
+        "/api/updates/deployment",
+        "/api/updates/deployment",
+        MobileWriteScopePolicy::DeniedForMobile,
+    ),
+    write_policy(
+        "/api/updates/**",
+        "/api/updates/install",
+        MobileWriteScopePolicy::OwnerOnlyInHandler,
+    ),
+    write_policy(
+        "/api/settings",
+        "/api/settings",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/settings/**",
+        "/api/settings/mobile",
+        MobileWriteScopePolicy::OwnerOnlyInHandler,
+    ),
+    write_policy(
+        "/api/usage/**",
+        "/api/usage/settings",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/personal-connections/**",
+        "/api/personal-connections/read",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/personal-assist/**",
+        "/api/personal-assist/settings",
+        MobileWriteScopePolicy::OwnerOnlyInHandler,
+    ),
+    write_policy(
+        "/api/computer/**",
+        "/api/computer/permissions/open",
+        MobileWriteScopePolicy::OwnerOnlyInHandler,
+    ),
+    write_policy(
+        "/api/setup/**",
+        "/api/setup/claude-sdk/install",
+        MobileWriteScopePolicy::OwnerOnlyInHandler,
+    ),
+    write_policy(
+        "/api/oncall/**",
+        "/api/oncall/repro",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/live-surfaces/**",
+        "/api/live-surfaces/surf-1/ticket",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/browser/**",
+        "/api/browser/session",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/mobile/push-token",
+        "/api/mobile/push-token",
+        MobileWriteScopePolicy::GlobalSafeNoProjectData,
+    ),
+    write_policy(
+        "/api/mobile/devices/**",
+        "/api/mobile/devices/current",
+        MobileWriteScopePolicy::GlobalSafeNoProjectData,
+    ),
+    write_policy(
+        "/api/auth/**",
+        "/api/auth/ws-ticket",
+        MobileWriteScopePolicy::GlobalSafeNoProjectData,
+    ),
+    write_policy(
+        "/api/policy/evaluate",
+        "/api/policy/evaluate",
+        MobileWriteScopePolicy::GlobalSafeNoProjectData,
+    ),
+    write_policy(
+        "/api/images/**",
+        "/api/images/test",
+        MobileWriteScopePolicy::OwnerOnlyInHandler,
+    ),
+    write_policy(
+        "/api/schedules/**",
+        "/api/schedules/parse",
+        MobileWriteScopePolicy::GlobalSafeNoProjectData,
+    ),
+    write_policy(
+        "/api/stt",
+        "/api/stt",
+        MobileWriteScopePolicy::GlobalSafeNoProjectData,
+    ),
+    write_policy(
+        "/api/tts",
+        "/api/tts",
+        MobileWriteScopePolicy::GlobalSafeNoProjectData,
+    ),
+    write_policy(
+        "/api/utility/**",
+        "/api/utility/speech-summary",
+        MobileWriteScopePolicy::GlobalSafeNoProjectData,
+    ),
+    write_policy(
+        "/api/voice/**",
+        "/api/voice/local",
+        MobileWriteScopePolicy::GlobalSafeNoProjectData,
+    ),
+    write_policy(
+        "/api/ag-ui/**",
+        "/api/ag-ui/bots/bot-alpha/run",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/factory/**",
+        "/api/factory/status",
+        MobileWriteScopePolicy::ProjectScopedGuard,
+    ),
+    write_policy(
+        "/api/notifications/**",
+        "/api/notifications/test",
+        MobileWriteScopePolicy::OwnerOnlyInHandler,
+    ),
+    write_policy(
+        "/api/mcp/**",
+        "/api/mcp/servers",
+        MobileWriteScopePolicy::OwnerOnlyInHandler,
+    ),
+    write_policy(
+        "/api/skills/**",
+        "/api/skills/sync",
+        MobileWriteScopePolicy::OwnerOnlyInHandler,
+    ),
+];
+
+pub fn classify_mobile_write_route(path: &str) -> Option<&'static MobileWriteRoutePolicy> {
+    MOBILE_WRITE_ROUTE_POLICIES
+        .iter()
+        .find(|entry| crate::capability::path_matches(entry.pattern, path))
+}
+
+pub fn is_denied_when_project_scoped(method: &Method, path: &str) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD)
+        && classify_mobile_write_route(path)
+            .is_some_and(|entry| entry.policy == MobileWriteScopePolicy::DeniedWhenProjectScoped)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub status: StatusCode,
@@ -153,7 +601,7 @@ impl NamedItem {
                 Item::BotOwned(BotOwned::Approval),
                 id,
                 "approval_not_found",
-                format!("Approval {id} not found"),
+                "Approval not found".to_string(),
             ),
             ["bots", "workflows", run, "handoffs", id, ..] => Self::new(
                 Item::BotOwned(BotOwned::WorkflowRun),
@@ -208,17 +656,31 @@ impl NamedItem {
                 })
                 .into_iter()
                 .collect(),
-            "/api/bots/tickets/dispatch" => named("/ticket/ticketId")
-                .map(|id| {
-                    Self::new(
-                        Item::Ticket,
-                        id,
-                        "ticket_not_found",
-                        "Action ticket not found".to_string(),
-                    )
-                })
-                .into_iter()
-                .collect(),
+            "/api/bots/tickets/dispatch" => {
+                let mut items: Vec<Self> = named("/ticket/ticketId")
+                    .map(|id| {
+                        Self::new(
+                            Item::Ticket,
+                            id,
+                            "ticket_not_found",
+                            "Action ticket not found".to_string(),
+                        )
+                    })
+                    .into_iter()
+                    .collect();
+                if let Some(id) = named("/approvalId") {
+                    items.push(Self {
+                        item: Item::BotOwned(BotOwned::Approval),
+                        id: id.to_string(),
+                        refusal: Refusal {
+                            status: StatusCode::CONFLICT,
+                            code: "resume_approval_not_found",
+                            message: "Matching resume_run approval not found".to_string(),
+                        },
+                    });
+                }
+                items
+            }
             _ => Vec::new(),
         }
     }

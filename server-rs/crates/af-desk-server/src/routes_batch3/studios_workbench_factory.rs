@@ -2329,7 +2329,7 @@ fn parse_git_status_output_z(
             None => (head, None),
         };
         let b = b_raw.trim();
-        if !b.is_empty() {
+        if !b.is_empty() && !matches!(b, "HEAD (no branch)" | "HEAD" | "(no branch)") {
             branch = Some(b.to_string());
         }
         if let Some(track) = tracking {
@@ -2373,7 +2373,8 @@ async fn run_git_status_porcelain_z(
     boundary.verify().await?;
     let mut cmd = crate::git_env::git_tokio_command();
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
-    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+    cmd.env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_COMMON_DIR", boundary.git_common_dir_env.as_str())
         .args([
             boundary.git_dir_arg.as_str(),
@@ -5958,6 +5959,20 @@ fn should_set_push_upstream(branch: Option<&str>) -> bool {
     }
 }
 
+fn normalize_push_refspec(raw: &str) -> (String, String) {
+    if !raw.contains(':')
+        && !raw.starts_with('+')
+        && !raw.starts_with("refs/")
+        && !raw.contains('*')
+        && raw != "HEAD"
+    {
+        let full_ref = format!("refs/heads/{raw}");
+        (format!("{full_ref}:{full_ref}"), full_ref)
+    } else {
+        (raw.to_string(), raw.to_string())
+    }
+}
+
 async fn workbench_git_push(
     ctx: &Batch3Context<'_>,
     session_id: &str,
@@ -6008,9 +6023,11 @@ async fn workbench_git_push(
     }
     let upstream_candidate = should_set_push_upstream(branch.as_deref());
     args.push(remote.clone());
-    if let Some(ref b) = branch {
-        args.push(b.clone());
-    }
+    let initial_push_source = branch.as_deref().map(|raw| {
+        let (refspec, source_ref) = normalize_push_refspec(raw);
+        args.push(refspec);
+        source_ref
+    });
 
     let db = std::sync::Arc::clone(ctx.db);
     let sid_lease = session_id.to_string();
@@ -6029,16 +6046,16 @@ async fn workbench_git_push(
             {
                 return Err((StatusCode::CONFLICT, "worktree_retiring", err.to_string()));
             }
-            let mut push_source_ref = branch.clone();
+            let mut push_source_ref = initial_push_source;
             if from_phone {
                 require_registered_remote(&workdir, &remote).await?;
-                if branch.is_none() {
-                    let current = current_branch(&workdir).await?;
-                    let full_ref = format!("refs/heads/{current}");
-                    args.push(format!("{full_ref}:{full_ref}"));
-                    push_source_ref = Some(full_ref);
-                    branch = Some(current);
-                }
+            }
+            if branch.is_none() {
+                let current = current_branch(&workdir).await?;
+                let full_ref = format!("refs/heads/{current}");
+                args.push(format!("{full_ref}:{full_ref}"));
+                push_source_ref = Some(full_ref);
+                branch = Some(current);
             }
             if upstream_candidate && is_configured_git_remote(&workdir, &remote).await {
                 let insert_at = if force_with_lease { 2 } else { 1 };
@@ -9525,6 +9542,148 @@ mod workbench_subpath_tests {
         assert_eq!(events[0].payload["branch"], "same-name");
         assert_eq!(events[0].payload["commitSha"], branch_sha);
         assert_ne!(events[0].payload["commitSha"], tag_sha);
+
+        let explicit_body = serde_json::to_vec(&serde_json::json!({
+            "remote": "origin",
+            "branch": "same-name"
+        }))
+        .unwrap();
+        for (label, actor, bearer) in [
+            (
+                "mobile",
+                crate::http_primitives::SCOPE_MOBILE_STANDARD,
+                Some(mobile_token),
+            ),
+            ("desktop", "desktop_owner:local-human", None),
+        ] {
+            let push_ctx = Batch3Context {
+                model_discovery: &model_discovery,
+                db: &db,
+                b2: &b2,
+                state: &b3,
+                realtime: &b4,
+                data_dir: &base,
+                host_state: &host_state,
+                ingress_mode: &ingress,
+                actor,
+                install_token: "tok",
+                version: "0.1.0",
+                port: 0,
+                csp_host: None,
+                skip_csp: true,
+                bearer_token: bearer,
+                raw_query: None,
+                body: &explicit_body,
+            };
+            let explicit_cursor = db.head_seq().expect("head");
+            let explicit_resp = try_handle_batch3(&Method::POST, &push_path, &push_ctx)
+                .await
+                .expect("handled");
+            assert_eq!(explicit_resp.status(), StatusCode::OK, "{label}");
+            let explicit_json: Value = serde_json::from_slice(
+                &explicit_resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("collect")
+                    .to_bytes(),
+            )
+            .expect("json");
+            assert_eq!(explicit_json["branch"], "same-name", "{label}");
+            let explicit_events = db
+                .list_events_in_range(explicit_cursor, db.head_seq().expect("head"), 50)
+                .expect("events");
+            assert_eq!(explicit_events.len(), 1, "{label}");
+            assert_eq!(explicit_events[0].payload["branch"], "same-name", "{label}");
+            assert_eq!(
+                explicit_events[0].payload["commitSha"], branch_sha,
+                "{label}"
+            );
+            assert_ne!(explicit_events[0].payload["commitSha"], tag_sha, "{label}");
+        }
+
+        let (detached_branch, _, _, _, _) =
+            super::parse_git_status_output_z(b"## HEAD (no branch)\0", 10);
+        assert_eq!(detached_branch, None);
+
+        git_in(&repo, &["checkout", "--detach", "HEAD"]);
+        let status_path = format!("/api/sessions/{}/git/status", sess.id);
+        let status_ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &base,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "desktop_owner:local-human",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            bearer_token: None,
+            raw_query: None,
+            body: &[],
+        };
+        let status_resp = try_handle_batch3(&Method::GET, &status_path, &status_ctx)
+            .await
+            .expect("handled");
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json: Value = serde_json::from_slice(
+            &status_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(status_json["branch"], Value::Null, "{status_json}");
+
+        for (label, actor, bearer) in [
+            (
+                "mobile",
+                crate::http_primitives::SCOPE_MOBILE_STANDARD,
+                Some(mobile_token),
+            ),
+            ("desktop", "desktop_owner:local-human", None),
+        ] {
+            let push_ctx = Batch3Context {
+                model_discovery: &model_discovery,
+                db: &db,
+                b2: &b2,
+                state: &b3,
+                realtime: &b4,
+                data_dir: &base,
+                host_state: &host_state,
+                ingress_mode: &ingress,
+                actor,
+                install_token: "tok",
+                version: "0.1.0",
+                port: 0,
+                csp_host: None,
+                skip_csp: true,
+                bearer_token: bearer,
+                raw_query: None,
+                body: &body,
+            };
+            let detached_push = try_handle_batch3(&Method::POST, &push_path, &push_ctx)
+                .await
+                .expect("handled");
+            assert_eq!(detached_push.status(), StatusCode::CONFLICT, "{label}");
+            let detached_json: Value = serde_json::from_slice(
+                &detached_push
+                    .into_body()
+                    .collect()
+                    .await
+                    .expect("collect")
+                    .to_bytes(),
+            )
+            .expect("json");
+            assert_eq!(detached_json["error"]["code"], "detached_head", "{label}");
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

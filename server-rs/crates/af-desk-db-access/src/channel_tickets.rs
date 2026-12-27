@@ -1700,6 +1700,16 @@ impl crate::AccessDb<'_> {
                 .filter(|s| !s.is_empty())
             {
                 self.with_conn(|conn| {
+                    let owner_bot: Option<String> = conn
+                        .query_row(
+                            "SELECT bot_id FROM bot_approvals WHERE approval_id = ?1 LIMIT 1",
+                            [aid],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if owner_bot.as_deref() != Some(input.bot_id.trim()) {
+                        return Ok(false);
+                    }
                     let opts = lookup_options(conn, aid)?;
                     Ok(opts.iter().any(|opt| opt == selected))
                 })?

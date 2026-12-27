@@ -142,13 +142,18 @@ pub async fn authorize(req: GuardedRequest<'_>) -> Result<Authorized, Box<Respon
     }
     let is_read = matches!(req.parts.method, Method::GET | Method::HEAD);
     let policy = classify_mobile_read_route(req.path).map(|entry| entry.policy);
-    let denied = match policy {
-        Some(MobileReadScopePolicy::DeniedWhenProjectScoped) => {
-            is_read || !req.path.starts_with("/api/af/")
-        }
-        Some(MobileReadScopePolicy::DeniedForMobile) | None => is_read,
-        Some(_) => false,
-    };
+    let denied = (!is_read
+        && crate::mobile_project_writes::is_denied_when_project_scoped(
+            &req.parts.method,
+            req.path,
+        ))
+        || match policy {
+            Some(MobileReadScopePolicy::DeniedWhenProjectScoped) => {
+                is_read || !req.path.starts_with("/api/af/")
+            }
+            Some(MobileReadScopePolicy::DeniedForMobile) | None => is_read,
+            Some(_) => false,
+        };
     if denied {
         return Err(req.deny(&Refusal {
             status: StatusCode::FORBIDDEN,
