@@ -3939,10 +3939,7 @@ impl DeskDb {
     }
 }
 
-pub(crate) fn get_inbox_item_on_conn(
-    conn: &Connection,
-    id: &str,
-) -> Result<InboxItemRecord, DbError> {
+pub fn get_inbox_item_on_conn(conn: &Connection, id: &str) -> Result<InboxItemRecord, DbError> {
     let mut item = conn
         .query_row(
             "SELECT id, kind, status, priority, notify, title, body, project_id, session_id, thread_id, item_id, request_id, issue, pr, automation_run_id, attempts, created_at, updated_at, resolved_at, resolution
