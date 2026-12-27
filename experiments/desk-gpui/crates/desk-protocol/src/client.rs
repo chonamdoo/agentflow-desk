@@ -37,8 +37,9 @@ use crate::transcript::{
 };
 use crate::types::{
     ArchivedSession, DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse,
-    Session, SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse,
-    SlashCommand, Snapshot, StartSideChatRequest, StartSideChatResponse,
+    RestoreFilesRequest, RestoreFilesResponse, Session, SessionFileContentResponse,
+    SessionFileListResponse, SessionGitStatusResponse, SlashCommand, Snapshot,
+    StartSideChatRequest, StartSideChatResponse,
 };
 
 #[derive(Serialize)]
@@ -992,6 +993,25 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
 
         decode_json_response(response).await
+    }
+
+    pub async fn post_session_restore(
+        &self,
+        session_id: &str,
+        req: &RestoreFilesRequest,
+    ) -> Result<RestoreFilesResponse, DeskError> {
+        if session_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "session_id must not be empty".to_string(),
+            ));
+        }
+        if !req.is_valid() {
+            return Err(DeskError::InvalidConfig(
+                "restore request must specify exactly one of turn_id or index".to_string(),
+            ));
+        }
+        let url = self.session_url(session_id, "restore")?;
+        self.post_url_json(url, req).await
     }
 
     pub async fn list_session_files(

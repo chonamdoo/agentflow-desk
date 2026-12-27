@@ -37,26 +37,26 @@ use desk_protocol::{
     PatchBotWorkflowRequest, ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker,
     ProjectSettingsPatch, ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse,
     QaPlatform, QaRequest, QueuedMessageRecord, RateLimitsResponse, RealtimeClient, RealtimeHandle,
-    RealtimeNotice, RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse,
-    RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage,
-    RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
-    SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
-    SendExecuteRequest, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
-    SessionSnapshot, SessionStatus, SessionToolApprovalRecord, SessionTranscriptExport,
-    SessionWorkItem, SessionWorkItemHistoryEntry, SetNetworkPasswordRequest,
-    SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse,
-    SetupStatusResponse, SlashCommand, StartSessionOutcome, StartSessionRequest,
-    StartSideChatRequest, TailscalePairRequest, TailscalePairResponse, TailscaleStatus,
-    TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
-    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
-    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
-    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
-    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
-    UsageReportResponse, UsageSessionSummary, UsageSettingsResponse, VoiceInventoryResponse,
-    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
-    WorktreeCleanupOutcome, classify_project_remove_blocker, classify_project_remove_op,
-    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
+    RealtimeNotice, RefreshProviderModelsResponse, RestoreFilesRequest, RestoreFilesResponse,
+    ResumableSessionEntry, ResumeRecoveryResponse, RoomCardCommitResult, RoomDetail, RoomMemberRef,
+    RoomMessage, RoomMessagesPage, RoomProgressEvent, RoomSummary, RuntimeResponse,
+    ScheduleCalendarResponse, SecretsListResponse, SelfImprovementProjectState,
+    SelfImprovementProposalExport, SelfImprovementSettings, SendExecuteRequest,
+    ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus,
+    SessionToolApprovalRecord, SessionTranscriptExport, SessionWorkItem,
+    SessionWorkItemHistoryEntry, SetNetworkPasswordRequest, SetNetworkPasswordResponse,
+    SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse, SetupStatusResponse,
+    SlashCommand, StartSessionOutcome, StartSessionRequest, StartSideChatRequest,
+    TailscalePairRequest, TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe,
+    ToolCallItemFields, ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse,
+    UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
+    UpdateStatusResponse, UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest,
+    UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse,
+    UsageProjectSummary, UsageReportQuery, UsageReportResponse, UsageSessionSummary,
+    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
+    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse, WorktreeCleanupOutcome,
+    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
+    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -734,6 +734,17 @@ pub enum BackendMsg {
         session_id: String,
         generation: u64,
         result: Result<DiffResult, String>,
+    },
+    DiffReviewSent {
+        session_id: String,
+        result: Result<(), String>,
+    },
+    SessionFilesRestored {
+        session_id: String,
+        result: Result<RestoreFilesResponse, String>,
+    },
+    OpenRestoreConfirm {
+        session_id: String,
     },
     SessionFilesLoaded {
         session_id: String,
@@ -3383,6 +3394,56 @@ impl BackendController {
                     generation,
                     result: res,
                 })
+                .await;
+        });
+    }
+
+    pub fn send_diff_review(&self, session_id: String, text: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::DiffReviewSent {
+                session_id,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = match client
+                .send_session_message(&session_id, &text, desk_protocol::WhenBusy::Queue)
+                .await
+            {
+                Ok(resp) => match resp.status {
+                    desk_protocol::SendMessageStatus::Sent
+                    | desk_protocol::SendMessageStatus::Steered
+                    | desk_protocol::SendMessageStatus::Queued => Ok(()),
+                    desk_protocol::SendMessageStatus::Unknown => {
+                        Err("전송 결과를 확인할 수 없습니다.".to_string())
+                    }
+                },
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::DiffReviewSent { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn restore_session_files(&self, session_id: String, req: RestoreFilesRequest) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::SessionFilesRestored {
+                session_id,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .post_session_restore(&session_id, &req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::SessionFilesRestored { session_id, result })
                 .await;
         });
     }

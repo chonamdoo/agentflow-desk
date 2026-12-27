@@ -1277,6 +1277,52 @@ pub struct DiffResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RestoreFilesRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub paths: Vec<String>,
+}
+
+impl RestoreFilesRequest {
+    pub fn for_session_baseline(paths: Vec<String>) -> Self {
+        Self {
+            turn_id: None,
+            index: Some(0),
+            paths,
+        }
+    }
+
+    pub fn for_turn(turn_id: String, paths: Vec<String>) -> Self {
+        Self {
+            turn_id: Some(turn_id),
+            index: None,
+            paths,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.turn_id.is_some() != self.index.is_some()
+            && self.paths.iter().all(|p| !p.trim().is_empty())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreFilesResponse {
+    pub index: u64,
+    #[serde(default)]
+    pub restored: Vec<String>,
+    #[serde(default)]
+    pub deleted: Vec<String>,
+    #[serde(default)]
+    pub lesson_capture_failed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionFileEntry {
     pub path: String,
     pub kind: String,

@@ -471,10 +471,11 @@ pub use types::{
     HostResourcesChangedPayload, HostResourcesSnapshot, HostResumeResponse, HostServerSource,
     HostStatusResponse, IngressKind, LiveStreamSupport, ModelRefreshDto, Project,
     ProviderCapabilitiesDto, ProviderDescriptorDto, ProviderInfo, ProviderRegistry,
-    RawEventEnvelope, ResyncReason, RunnerConnectionStatus, RunnerRecord, RunnerState,
-    ServerErrorInfo, Session, SessionScope, SessionStatus, SlashCommand, SlashCommandKind,
-    Snapshot, SnapshotFeatures, StartSideChatRequest, StartSideChatResponse, WsClientMessage,
-    WsServerMessage, filter_af_efforts, is_capability_available, resolve_capability_state,
+    RawEventEnvelope, RestoreFilesRequest, RestoreFilesResponse, ResyncReason,
+    RunnerConnectionStatus, RunnerRecord, RunnerState, ServerErrorInfo, Session, SessionScope,
+    SessionStatus, SlashCommand, SlashCommandKind, Snapshot, SnapshotFeatures,
+    StartSideChatRequest, StartSideChatResponse, WsClientMessage, WsServerMessage,
+    filter_af_efforts, is_capability_available, resolve_capability_state,
 };
 pub use usage::{
     AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, ServerTranscriptSearchHit,
