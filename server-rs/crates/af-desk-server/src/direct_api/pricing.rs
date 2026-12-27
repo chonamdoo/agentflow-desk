@@ -108,18 +108,6 @@ impl StaticDirectApiPricingCatalog {
                 },
             ),
             (
-                DirectApiRuntime::OpenaiResponses,
-                "gpt-5.4".to_string(),
-                DirectApiTokenRates {
-                    rate_revision: 1,
-                    input_micro_usd_per_m: 2_500_000,
-                    cache_read_micro_usd_per_m: 250_000,
-                    cache_write_micro_usd_per_m: 2_500_000,
-                    output_micro_usd_per_m: 15_000_000,
-                    reasoning_micro_usd_per_m: 15_000_000,
-                },
-            ),
-            (
                 DirectApiRuntime::GoogleGenerateContent,
                 "gemini-2.5-flash".to_string(),
                 DirectApiTokenRates {

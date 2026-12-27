@@ -1666,6 +1666,12 @@ fn default_verified_drops_unsourced_and_tiered_models_and_covers_upper_bounds() 
             .is_none(),
         "gpt-4.1 has no pricing source in the repo and must be excluded"
     );
+    assert!(
+        catalog
+            .lookup_rates(DirectApiRuntime::OpenaiResponses, "gpt-5.4")
+            .is_none(),
+        "gpt-5.4 has tiered >272k pricing and must be excluded from the flat-rate catalog"
+    );
     for runtime in [
         DirectApiRuntime::AnthropicMessages,
         DirectApiRuntime::OpenaiResponses,
@@ -1742,14 +1748,6 @@ fn default_verified_drops_unsourced_and_tiered_models_and_covers_upper_bounds() 
             4_500_000,
         ),
         (
-            DirectApiRuntime::OpenaiResponses,
-            "gpt-5.4",
-            2_500_000,
-            250_000,
-            2_500_000,
-            15_000_000,
-        ),
-        (
             DirectApiRuntime::GoogleGenerateContent,
             "gemini-2.5-flash",
             300_000,
@@ -1792,6 +1790,7 @@ fn lookup_verified_rates_rejects_missing_blank_and_invalid_rates() {
         (DirectApiRuntime::AnthropicMessages, "claude-sonnet-4-5"),
         (DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-pro"),
         (DirectApiRuntime::OpenaiResponses, "gpt-4.1"),
+        (DirectApiRuntime::OpenaiResponses, "gpt-5.4"),
         (DirectApiRuntime::AnthropicMessages, "claude-unpriced-model"),
         (DirectApiRuntime::AnthropicMessages, "   "),
     ] {
