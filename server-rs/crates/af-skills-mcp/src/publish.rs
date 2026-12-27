@@ -1,7 +1,9 @@
 use std::net::SocketAddr;
 use std::path::{self, PathBuf};
 
-use af_skill_bundle::materialize::{ClientTarget, McpConfigFormat, builtin_client_targets};
+use af_skill_bundle::materialize::{
+    ClientTarget, McpConfigFormat, builtin_client_targets, validate_client_id,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -39,18 +41,8 @@ impl ClientConfigTarget {
     }
 
     pub fn parse_with_format(raw: &str, format: McpConfigFormat) -> Result<Self, String> {
-        let trimmed = raw.trim().to_ascii_lowercase();
-        if trimmed.is_empty()
-            || !trimmed
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
-        {
-            return Err(format!("Unsupported client config target '{raw}'"));
-        }
-        Ok(Self {
-            id: trimmed,
-            format,
-        })
+        let id = validate_client_id(raw).map_err(|err| err.to_string())?;
+        Ok(Self { id, format })
     }
 
     pub fn id(&self) -> &str {

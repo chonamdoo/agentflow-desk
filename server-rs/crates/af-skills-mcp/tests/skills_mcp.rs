@@ -1470,4 +1470,18 @@ fn print_config_supports_builtin_aliases_and_custom_clients_via_format() {
         &custom_toml_reversed,
     );
     assert!(rendered_toml.contains("[mcp_servers.desk-skills]"));
+
+    let overlong_id = "a".repeat(65);
+    for invalid_id in ["-leading-dash", "_leading_underscore", overlong_id.as_str()] {
+        assert!(
+            parse_cli_args(&[
+                "--print-config".to_string(),
+                invalid_id.to_string(),
+                "--config-format".to_string(),
+                "json".to_string(),
+            ])
+            .is_err(),
+            "{invalid_id}"
+        );
+    }
 }

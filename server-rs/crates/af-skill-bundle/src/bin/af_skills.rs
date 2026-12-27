@@ -73,29 +73,31 @@ fn run_verify(args: &[String]) -> Result<String, String> {
         i += 1;
     }
 
-    if materialized {
-        let raw_client =
-            client_raw.ok_or_else(|| "--client is required with --materialized".to_string())?;
+    if let Some(ref raw_client) = client_raw {
         let client_val = ClientTarget::parse_or_override(
-            &raw_client,
+            raw_client,
             project_skills_dir.as_deref(),
             &project_shadow_dirs,
             &user_shadow_dirs,
             None,
         )
         .map_err(|e| e.to_string())?;
-        let cwd_val = cwd.ok_or_else(|| "--cwd is required with --materialized".to_string())?;
-        let home_dir = env::var_os("HOME").map(PathBuf::from);
-        let report = verify_materialized(
-            client_val,
-            &client_version,
-            &cwd_val,
-            home_dir.as_deref(),
-            &skill_id,
-            &version,
-        )
-        .map_err(|e| e.to_string())?;
-        return serde_json::to_string_pretty(&report).map_err(|e| e.to_string());
+        if materialized {
+            let cwd_val = cwd.ok_or_else(|| "--cwd is required with --materialized".to_string())?;
+            let home_dir = env::var_os("HOME").map(PathBuf::from);
+            let report = verify_materialized(
+                client_val,
+                &client_version,
+                &cwd_val,
+                home_dir.as_deref(),
+                &skill_id,
+                &version,
+            )
+            .map_err(|e| e.to_string())?;
+            return serde_json::to_string_pretty(&report).map_err(|e| e.to_string());
+        }
+    } else if materialized {
+        return Err("--client is required with --materialized".to_string());
     }
 
     let lock = read_skill_lock_file(&lock_path).map_err(|e| e.to_string())?;

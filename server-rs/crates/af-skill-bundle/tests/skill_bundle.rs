@@ -1335,7 +1335,16 @@ fn client_targets_support_builtins_aliases_custom_descriptors_and_reject_invalid
         "skill_shadowed"
     );
 
-    for bad_dir in ["", "/abs/skills", "../escape/skills", "a\\b/skills", "a\0b"] {
+    for bad_dir in [
+        "",
+        "/abs/skills",
+        "../escape/skills",
+        "a\\b/skills",
+        "a\0b",
+        "C:/skills",
+        "C:skills",
+        "skills/sub:dir",
+    ] {
         let err = ClientTarget::from_spec(ClientTargetSpec {
             id: "badcli".to_string(),
             aliases: Vec::new(),
@@ -1392,6 +1401,129 @@ fn client_targets_support_builtins_aliases_custom_descriptors_and_reject_invalid
         cli_cwd
             .join(".customcli/skills/qa-summary/SKILL.md")
             .is_file()
+    );
+
+    let override_target =
+        ClientTarget::parse_or_override("codex", Some(".custom/skills"), &[], &[], None)
+            .expect("override codex project dir");
+    assert!(
+        override_target
+            .project_shadow_dirs()
+            .iter()
+            .any(|dir| dir == ".custom/skills")
+    );
+    let custom_shadow_cwd = tmp.join("override-work/sub");
+    fs::create_dir_all(&custom_shadow_cwd).expect("override cwd");
+    let custom_dest = materialize_release(
+        override_target.clone(),
+        &custom_shadow_cwd,
+        "qa-summary",
+        "1.0.0",
+    )
+    .expect("materialize override");
+    assert!(custom_dest.ends_with(".custom/skills/qa-summary/SKILL.md"));
+    let ancestor_custom_shadow = tmp.join("override-work/.custom/skills/qa-summary");
+    fs::create_dir_all(&ancestor_custom_shadow).expect("ancestor custom shadow");
+    fs::write(ancestor_custom_shadow.join("SKILL.md"), "shadow").expect("write shadow");
+    assert_eq!(
+        verify_materialized(
+            override_target,
+            "1.0.0",
+            &custom_shadow_cwd,
+            Some(&home),
+            "qa-summary",
+            "1.0.0"
+        )
+        .unwrap_err()
+        .code(),
+        "skill_shadowed"
+    );
+
+    let custom_with_alt = ClientTarget::from_spec(ClientTargetSpec {
+        id: "newcli".to_string(),
+        aliases: Vec::new(),
+        project_dir: ".newcli/skills".to_string(),
+        project_shadow_dirs: vec![".alt/skills".to_string()],
+        user_shadow_dirs: Vec::new(),
+        mcp_config_format: McpConfigFormat::JsonMcpServers,
+    })
+    .expect("custom with alt shadow");
+    assert!(
+        custom_with_alt
+            .project_shadow_dirs()
+            .iter()
+            .any(|dir| dir == ".newcli/skills")
+    );
+    let alt_cwd = tmp.join("alt-work/sub");
+    fs::create_dir_all(&alt_cwd).expect("alt cwd");
+    let _ = materialize_release(custom_with_alt.clone(), &alt_cwd, "qa-summary", "1.0.0")
+        .expect("materialize alt");
+    let ancestor_newcli_shadow = tmp.join("alt-work/.newcli/skills/qa-summary");
+    fs::create_dir_all(&ancestor_newcli_shadow).expect("ancestor newcli shadow");
+    fs::write(ancestor_newcli_shadow.join("SKILL.md"), "shadow").expect("write shadow");
+    assert_eq!(
+        verify_materialized(
+            custom_with_alt,
+            "1.0.0",
+            &alt_cwd,
+            Some(&home),
+            "qa-summary",
+            "1.0.0"
+        )
+        .unwrap_err()
+        .code(),
+        "skill_shadowed"
+    );
+
+    let duplicate_alias_specs = vec![
+        ClientTargetSpec {
+            id: "alpha".to_string(),
+            aliases: vec!["shared".to_string()],
+            project_dir: ".alpha/skills".to_string(),
+            project_shadow_dirs: Vec::new(),
+            user_shadow_dirs: Vec::new(),
+            mcp_config_format: McpConfigFormat::JsonMcpServers,
+        },
+        ClientTargetSpec {
+            id: "beta".to_string(),
+            aliases: vec!["SHARED".to_string()],
+            project_dir: ".beta/skills".to_string(),
+            project_shadow_dirs: Vec::new(),
+            user_shadow_dirs: Vec::new(),
+            mcp_config_format: McpConfigFormat::JsonMcpServers,
+        },
+    ];
+    assert_eq!(
+        ClientTarget::parse_with_specs("alpha", &duplicate_alias_specs)
+            .unwrap_err()
+            .code(),
+        "duplicate_client_id"
+    );
+
+    let self_alias_collision = vec![ClientTargetSpec {
+        id: "alpha".to_string(),
+        aliases: vec!["ALPHA".to_string()],
+        project_dir: ".alpha/skills".to_string(),
+        project_shadow_dirs: Vec::new(),
+        user_shadow_dirs: Vec::new(),
+        mcp_config_format: McpConfigFormat::JsonMcpServers,
+    }];
+    assert_eq!(
+        ClientTarget::parse_with_specs("alpha", &self_alias_collision)
+            .unwrap_err()
+            .code(),
+        "duplicate_client_id"
+    );
+
+    let verify_unknown = std::process::Command::new(bin)
+        .args(["verify", "--client", "unknown-cli"])
+        .output()
+        .expect("run af-skills verify unknown");
+    assert!(!verify_unknown.status.success());
+    assert!(
+        String::from_utf8_lossy(&verify_unknown.stderr).contains("invalid_client"),
+        "{}",
+        String::from_utf8_lossy(&verify_unknown.stderr)
     );
 
     let _ = fs::remove_dir_all(&tmp);

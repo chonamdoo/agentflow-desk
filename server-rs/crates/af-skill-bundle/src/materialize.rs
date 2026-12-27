@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -55,7 +55,7 @@ pub struct ClientTargetSpec {
     pub mcp_config_format: McpConfigFormat,
 }
 
-fn validate_client_id(raw: &str) -> Result<String, SkillBundleError> {
+pub fn validate_client_id(raw: &str) -> Result<String, SkillBundleError> {
     let normalized = raw.trim().to_ascii_lowercase();
     let bytes = normalized.as_bytes();
     if bytes.is_empty()
@@ -81,7 +81,7 @@ fn validate_rel_skill_dir(raw: &str) -> Result<String, SkillBundleError> {
         || trimmed.contains('\0')
         || trimmed
             .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains(':'))
     {
         return Err(SkillBundleError::rejected(
             "invalid_client_dir",
@@ -100,14 +100,14 @@ impl ClientTargetSpec {
             .map(|alias| validate_client_id(&alias))
             .collect::<Result<Vec<_>, _>>()?;
         let project_dir = validate_rel_skill_dir(&self.project_dir)?;
-        let project_shadow_dirs = if self.project_shadow_dirs.is_empty() {
-            vec![project_dir.clone()]
-        } else {
-            self.project_shadow_dirs
-                .into_iter()
-                .map(|dir| validate_rel_skill_dir(&dir))
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        let mut project_shadow_dirs = self
+            .project_shadow_dirs
+            .into_iter()
+            .map(|dir| validate_rel_skill_dir(&dir))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !project_shadow_dirs.iter().any(|dir| dir == &project_dir) {
+            project_shadow_dirs.push(project_dir.clone());
+        }
         let user_shadow_dirs = if self.user_shadow_dirs.is_empty() {
             vec![project_dir.clone()]
         } else {
@@ -136,16 +136,39 @@ impl ClientTargetSpec {
     }
 }
 
+pub fn validate_client_target_specs(
+    specs: &[ClientTargetSpec],
+) -> Result<Vec<ClientTargetSpec>, SkillBundleError> {
+    let mut seen_names = HashSet::new();
+    let mut validated = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let item = spec.clone().validate()?;
+        if !seen_names.insert(item.id.clone()) {
+            return Err(SkillBundleError::rejected(
+                "duplicate_client_id",
+                format!("Duplicate client target id or alias '{}'", item.id),
+            ));
+        }
+        for alias in &item.aliases {
+            if !seen_names.insert(alias.clone()) {
+                return Err(SkillBundleError::rejected(
+                    "duplicate_client_id",
+                    format!("Duplicate client target id or alias '{alias}'"),
+                ));
+            }
+        }
+        validated.push(item);
+    }
+    Ok(validated)
+}
+
 pub fn builtin_client_targets() -> &'static [ClientTargetSpec] {
     static TARGETS: OnceLock<Vec<ClientTargetSpec>> = OnceLock::new();
     TARGETS
         .get_or_init(|| {
             let parsed: Vec<ClientTargetSpec> =
                 serde_json::from_str(EMBEDDED_CLIENT_TARGETS).expect("valid client-targets.json");
-            parsed
-                .into_iter()
-                .map(|spec| spec.validate().expect("valid builtin client target"))
-                .collect()
+            validate_client_target_specs(&parsed).expect("valid builtin client targets")
         })
         .as_slice()
 }
@@ -180,14 +203,15 @@ impl ClientTarget {
         raw: &str,
         specs: &[ClientTargetSpec],
     ) -> Result<Self, SkillBundleError> {
+        let validated = validate_client_target_specs(specs)?;
         let key = raw.trim().to_ascii_lowercase();
-        let Some(spec) = specs.iter().find(|spec| spec.matches(&key)) else {
+        let Some(spec) = validated.into_iter().find(|spec| spec.matches(&key)) else {
             return Err(SkillBundleError::rejected(
                 "invalid_client",
                 format!("Unsupported client '{key}'"),
             ));
         };
-        Self::from_spec(spec.clone())
+        Ok(Self { spec })
     }
 
     pub fn parse(raw: &str) -> Result<Self, SkillBundleError> {
