@@ -45,6 +45,7 @@ fn task(slice_ref: &str, completion: WorkCompletion) -> PmWorkTask {
         result: None,
         accepted_at: None,
         failure_code: None,
+        failure_seen: None,
         plan_approved: true,
         started_at: Some(AT.to_string()),
         turn: None,

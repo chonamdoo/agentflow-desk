@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use af_desk_db::DeskDb;
+use af_desk_db::{DeskDb, PmWorkParentTarget};
 use af_factory_core::WaitingKind;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -179,8 +179,13 @@ pub fn project_snapshot_from_board(
         .filter(|req| req.state == "queued")
         .count();
     let mut exceptions = Vec::new();
+    let mut run_identities: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     for run in &board.runs {
         let run_id = run.run.0.as_str();
+        run_identities.insert(
+            run_id.to_string(),
+            (run.origin.clone(), run.request_id.clone()),
+        );
         if run.is_unfinished() && run.waiting == WaitingKind::Human {
             exceptions.push(exception(
                 TriageCategory::NeedsYou,
@@ -211,6 +216,10 @@ pub fn project_snapshot_from_board(
         }
     }
     for req in &board.requests {
+        run_identities.insert(
+            req.request_id.clone(),
+            (req.origin.clone(), Some(req.request_id.clone())),
+        );
         if req.state == "queued"
             && let Some(refused) = &req.refused
         {
@@ -227,6 +236,7 @@ pub fn project_snapshot_from_board(
         queued_runs,
         live_run_refs,
         exceptions,
+        run_identities,
     }
 }
 
@@ -362,6 +372,11 @@ impl TransitionDetector {
             .into_iter()
             .filter(|(key, _)| !previous.contains(key))
             .filter_map(|((category, run_id), item)| {
+                let (origin, request_id) = snapshot
+                    .run_identities
+                    .get(&run_id)
+                    .cloned()
+                    .unwrap_or((None, None));
                 Some(CoalesceRequest {
                     project_id: snapshot.project_id.clone(),
                     provenance: CoalesceProvenance::TransitionNotice,
@@ -371,6 +386,8 @@ impl TransitionDetector {
                         to_state: notice_category(category)?.to_string(),
                         detail: item.summary.clone(),
                         observed_at: now,
+                        origin,
+                        request_id,
                     }),
                     user_message_id: None,
                     received_at: now,
@@ -449,17 +466,18 @@ fn format_recipient_group_summary(group: &RecipientNoticeGroup) -> String {
 fn plan_notice_deliveries(
     wake: CoalescedWake,
     active_pm: &str,
-    parents: &BTreeMap<String, String>,
+    parents: &BTreeMap<String, PmWorkParentTarget>,
 ) -> Vec<(Option<String>, String)> {
     if parents.is_empty() {
         return vec![(None, wake.summary)];
     }
     let mut grouped: BTreeMap<String, RecipientNoticeGroup> = BTreeMap::new();
     for event in wake.latest_events {
-        let recipient = parents
-            .get(&event.run_id)
-            .cloned()
-            .unwrap_or_else(|| active_pm.to_string());
+        let recipient = match parents.get(&event.run_id) {
+            Some(PmWorkParentTarget::Live(parent)) => parent.clone(),
+            Some(PmWorkParentTarget::Archived) => continue,
+            None => active_pm.to_string(),
+        };
         let count = wake
             .run_event_counts
             .get(&event.run_id)
@@ -470,17 +488,15 @@ fn plan_notice_deliveries(
         group.events.push(event);
     }
     for run_id in wake.overflow_runs {
-        let recipient = parents
-            .get(&run_id)
-            .cloned()
-            .unwrap_or_else(|| active_pm.to_string());
+        let recipient = match parents.get(&run_id) {
+            Some(PmWorkParentTarget::Live(parent)) => parent.clone(),
+            Some(PmWorkParentTarget::Archived) => continue,
+            None => active_pm.to_string(),
+        };
         let count = wake.run_event_counts.get(&run_id).copied().unwrap_or(1);
         let group = grouped.entry(recipient).or_default();
         group.transition_count = group.transition_count.saturating_add(count);
         group.overflow_runs.push(run_id);
-    }
-    if grouped.is_empty() {
-        return vec![(None, wake.summary)];
     }
     grouped
         .into_iter()
@@ -500,14 +516,29 @@ where
     let mut delivered = 0;
     for wake in wakes {
         let project_id = wake.project_id.clone();
-        let run_ids: Vec<String> = wake
-            .latest_events
-            .iter()
-            .map(|event| event.run_id.clone())
-            .chain(wake.overflow_runs.iter().cloned())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let mut keys_by_run: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+        for event in &wake.latest_events {
+            let fallback = wake
+                .run_identities
+                .get(&event.run_id)
+                .cloned()
+                .unwrap_or((None, None));
+            keys_by_run.insert(
+                event.run_id.clone(),
+                (
+                    event.origin.clone().or(fallback.0),
+                    event.request_id.clone().or(fallback.1),
+                ),
+            );
+        }
+        for run_id in &wake.overflow_runs {
+            let identity = wake
+                .run_identities
+                .get(run_id)
+                .cloned()
+                .unwrap_or((None, None));
+            keys_by_run.entry(run_id.clone()).or_insert(identity);
+        }
         let Ok(Some((active_pm, parents))) = run_db(db, move |db| {
             let work_tasks_enabled =
                 crate::capability::pm_work_tasks_enabled_for_data_dir(db.data_dir());
@@ -516,8 +547,13 @@ where
             };
             let mut parents = BTreeMap::new();
             if work_tasks_enabled {
-                for run_id in run_ids {
-                    if let Some(parent) = db.live_pm_work_parent_for_run(&project_id, &run_id)? {
+                for (run_id, (origin, request_id)) in keys_by_run {
+                    if let Some(parent) = db.pm_work_parent_for_run(
+                        &project_id,
+                        &run_id,
+                        origin.as_deref(),
+                        request_id.as_deref(),
+                    )? {
                         parents.insert(run_id, parent);
                     }
                 }
@@ -541,9 +577,13 @@ where
             };
             match wake_role(port, db, request).await {
                 Ok(_) => delivered += 1,
-                Err(err) => eprintln!(
-                    "transition notice for project {project_id} was not delivered: {err:?}"
-                ),
+                Err(err) => {
+                    if !P::is_role_session_archived_error(&err) {
+                        eprintln!(
+                            "transition notice for project {project_id} was not delivered: {err:?}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -838,6 +878,7 @@ mod tests {
                         .iter()
                         .map(|(category, run)| exception(*category, run, "summary"))
                         .collect(),
+                    run_identities: BTreeMap::new(),
                 }),
                 now,
             );
@@ -908,6 +949,16 @@ mod tests {
 
     impl RoleWakePort for RecordingPort {
         type Error = DbError;
+
+        fn is_role_session_archived_error(err: &Self::Error) -> bool {
+            matches!(
+                err,
+                DbError::Conflict {
+                    code: "role_session_archived",
+                    ..
+                }
+            )
+        }
 
         fn ensure_role_session(
             &self,
@@ -982,6 +1033,7 @@ mod tests {
             latest_events: Vec::new(),
             overflow_runs: Vec::new(),
             run_event_counts: BTreeMap::new(),
+            run_identities: BTreeMap::new(),
             summary: "r-1 -> conflict".to_string(),
             first_observed_at: now,
             last_observed_at: now,
@@ -1117,6 +1169,8 @@ mod tests {
                 to_state: (*to_state).to_string(),
                 detail: (*to_state).to_string(),
                 observed_at: now,
+                origin: None,
+                request_id: None,
             })
             .collect();
         let mut latest_by_run: BTreeMap<String, TransitionEvent> = BTreeMap::new();
@@ -1138,6 +1192,7 @@ mod tests {
             latest_events,
             overflow_runs: Vec::new(),
             run_event_counts,
+            run_identities: BTreeMap::new(),
             summary,
             first_observed_at: now,
             last_observed_at: now,
@@ -1237,14 +1292,12 @@ mod tests {
             )],
         )
         .await;
-        assert_eq!(delivered_archived, 1);
+        assert_eq!(delivered_archived, 0);
 
         let deliveries = port.deliveries.lock().unwrap().clone();
-        assert_eq!(deliveries.len(), 2);
+        assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].0, pm_new);
         assert!(deliveries[0].3.contains("r-untracked"));
-        assert_eq!(deliveries[1].0, pm_new);
-        assert!(deliveries[1].3.contains("r-owned"));
 
         let err = wake_role(
             &port,
@@ -1448,12 +1501,11 @@ mod tests {
             "{old_text}"
         );
         let new_text = by_session.get(&pm_new).expect("pm_new notice");
+        assert!(new_text.contains("r-orphan"), "{new_text}");
         assert!(
-            new_text.contains("r-arch") && new_text.contains("r-orphan"),
-            "{new_text}"
-        );
-        assert!(
-            !new_text.contains("r-old-1") && !new_text.contains("r-old-2"),
+            !new_text.contains("r-arch")
+                && !new_text.contains("r-old-1")
+                && !new_text.contains("r-old-2"),
             "{new_text}"
         );
 
@@ -1517,6 +1569,8 @@ mod tests {
                     to_state: "b".to_string(),
                     detail: "b".to_string(),
                     observed_at: now,
+                    origin: None,
+                    request_id: None,
                 }),
                 user_message_id: None,
                 received_at: now,
@@ -1531,6 +1585,8 @@ mod tests {
                 to_state: "b".to_string(),
                 detail: "b".to_string(),
                 observed_at: now,
+                origin: None,
+                request_id: None,
             }),
             user_message_id: None,
             received_at: now,
@@ -1544,6 +1600,8 @@ mod tests {
                 to_state: "c".to_string(),
                 detail: "c".to_string(),
                 observed_at: now,
+                origin: None,
+                request_id: None,
             }),
             user_message_id: None,
             received_at: now,
@@ -1624,6 +1682,8 @@ mod tests {
                     to_state: "b".to_string(),
                     detail: "b".to_string(),
                     observed_at: now,
+                    origin: None,
+                    request_id: None,
                 }),
                 user_message_id: None,
                 received_at: now,
@@ -1638,6 +1698,8 @@ mod tests {
                 to_state: "b".to_string(),
                 detail: "b".to_string(),
                 observed_at: now,
+                origin: None,
+                request_id: None,
             }),
             user_message_id: None,
             received_at: now,
@@ -1722,6 +1784,8 @@ mod tests {
                     to_state: to_state.to_string(),
                     detail: to_state.to_string(),
                     observed_at: now,
+                    origin: None,
+                    request_id: None,
                 }),
                 user_message_id: None,
                 received_at: now,
@@ -1829,6 +1893,7 @@ mod tests {
                         })
                         .collect(),
                     exceptions: Vec::new(),
+                    run_identities: BTreeMap::new(),
                 }),
                 now,
             );
@@ -2003,5 +2068,132 @@ mod tests {
                 "unchanged active E-STOP must re-apply as Pause after Cancel hold clears"
             );
         });
+    }
+
+    #[tokio::test]
+    async fn unknown_slice_without_af_run_id_routes_or_suppresses_by_board_origin_and_request_id() {
+        let (db, project_id, pm_a) = db_with_pm("notice-unknown-id");
+        let dir = db.data_dir().map(std::path::Path::to_path_buf);
+        let (pm_old, pm_new) = two_pms(&db, &project_id, pm_a);
+        let (pm_arch_rec, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": project_id,
+                    "role": "pm",
+                    "provider": "claude",
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("arch pm");
+        let pm_arch = pm_arch_rec.id;
+        set_pm_work_tasks_flag(&db, true);
+
+        seed_parent_work_runs(
+            &db,
+            &project_id,
+            &pm_old,
+            "plan-live",
+            &[("slice-lost-live", None), ("slice-live-pad", None)],
+        );
+        seed_parent_work_runs(
+            &db,
+            &project_id,
+            &pm_arch,
+            "plan-arch",
+            &[("slice-lost-arch", None), ("slice-arch-pad", None)],
+        );
+        let arch_req_id = db
+            .get_pm_work_task("slice-lost-arch")
+            .expect("get arch slice")
+            .expect("arch slice")
+            .slice
+            .request_id;
+        for sid in ["slice-lost-live", "slice-lost-arch"] {
+            db.transition_pm_swarm_slice(
+                sid,
+                af_desk_db::SliceState::Submitting,
+                af_desk_db::SliceState::Unknown,
+            )
+            .expect("to unknown");
+        }
+        db.set_session_archived(&pm_arch, true)
+            .expect("archive pm_arch");
+
+        let baseline_json = serde_json::json!({
+            "schema": "af-board/1",
+            "runs": [],
+            "requests": [],
+            "prs": []
+        })
+        .to_string();
+        let next_json = serde_json::json!({
+            "schema": "af-board/1",
+            "runs": [
+                {
+                    "run": "r-lost-live",
+                    "origin": "card:slice-lost-live",
+                    "desired": "live",
+                    "waiting": { "kind": "none" },
+                    "card_state": "BLOCKED"
+                },
+                {
+                    "run": "r-lost-arch",
+                    "request_id": arch_req_id,
+                    "desired": "live",
+                    "waiting": { "kind": "none" },
+                    "card_state": "FAILED"
+                },
+                {
+                    "run": "r-orphan",
+                    "desired": "live",
+                    "waiting": { "kind": "none" },
+                    "card_state": "CONFLICT"
+                }
+            ],
+            "requests": [],
+            "prs": []
+        })
+        .to_string();
+        let baseline = parse_project_board(&project_id, &baseline_json).expect("baseline");
+        let next = parse_project_board(&project_id, &next_json).expect("next");
+        let now = Instant::now();
+        let mut detector = TransitionDetector::default();
+        assert!(detector.observe(&baseline, now).is_empty());
+        let requests = detector.observe(&next, now);
+        let mut coalescer = super::super::wake_coalesce::WakeCoalescer::new(WakeCoalesceConfig {
+            window: Duration::from_secs(30),
+            ..WakeCoalesceConfig::default()
+        });
+        for req in requests {
+            coalescer.submit(req);
+        }
+        let wakes = coalescer.flush_all();
+        let port = RecordingPort::new(pm_new.clone());
+        let delivered = deliver_transition_notices(&port, &db, wakes).await;
+        assert_eq!(delivered, 2);
+        let by_session: BTreeMap<String, String> = port
+            .deliveries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(sid, _, _, text)| (sid.clone(), text.clone()))
+            .collect();
+        let old_text = by_session.get(&pm_old).expect("pm_old notice");
+        assert!(old_text.contains("r-lost-live"), "{old_text}");
+        assert!(
+            !old_text.contains("r-lost-arch") && !old_text.contains("r-orphan"),
+            "{old_text}"
+        );
+        let new_text = by_session.get(&pm_new).expect("pm_new notice");
+        assert!(new_text.contains("r-orphan"), "{new_text}");
+        assert!(
+            !new_text.contains("r-lost-live") && !new_text.contains("r-lost-arch"),
+            "{new_text}"
+        );
+
+        drop(db);
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

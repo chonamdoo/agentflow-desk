@@ -418,6 +418,8 @@ pub struct ProjectBoardSnapshot {
     pub live_run_refs: Vec<LiveRunRef>,
     /// Exception items observed in this project's board snapshot.
     pub exceptions: Vec<ProjectExceptionItem>,
+    #[serde(default, skip_serializing)]
+    pub run_identities: BTreeMap<String, (Option<String>, Option<String>)>,
 }
 
 impl ProjectBoardSnapshot {
@@ -1703,6 +1705,7 @@ mod tests {
                     queued_runs: 0,
                     live_run_refs: Vec::new(),
                     exceptions: Vec::new(),
+                    run_identities: BTreeMap::new(),
                 })
             })
         }
@@ -1892,6 +1895,7 @@ mod tests {
                     run_id: "r1".to_string(),
                     summary: "old conflict".to_string(),
                 }],
+                run_identities: BTreeMap::new(),
             }),
             t0,
         );
@@ -1910,6 +1914,7 @@ mod tests {
                 queued_runs: 0,
                 live_run_refs: Vec::new(),
                 exceptions: Vec::new(),
+                run_identities: BTreeMap::new(),
             }),
             t0 + Duration::from_secs(5),
         );
@@ -1958,6 +1963,7 @@ mod tests {
                         summary: "third".to_string(),
                     },
                 ],
+                run_identities: BTreeMap::new(),
             }),
             now,
         );
@@ -2001,6 +2007,7 @@ mod tests {
                         summary: "third".to_string(),
                     },
                 ],
+                run_identities: BTreeMap::new(),
             }),
             now + Duration::from_secs(5),
         );
@@ -2102,6 +2109,7 @@ mod tests {
                 queued_runs: 0,
                 live_run_refs: Vec::new(),
                 exceptions: Vec::new(),
+                run_identities: BTreeMap::new(),
             }),
             now + Duration::from_secs(10),
         );
@@ -2240,6 +2248,7 @@ mod tests {
                         summary: "path overlap".to_string(),
                     },
                 ],
+                run_identities: BTreeMap::new(),
             }),
             now,
         );
@@ -2305,6 +2314,7 @@ mod tests {
                 queued_runs: 0,
                 live_run_refs: Vec::new(),
                 exceptions: items,
+                run_identities: BTreeMap::new(),
             }),
             now,
         );
@@ -2395,6 +2405,7 @@ mod tests {
                         summary: "short follow-up".to_string(),
                     },
                 ],
+                run_identities: BTreeMap::new(),
             }),
             now,
         );
@@ -2451,6 +2462,7 @@ mod tests {
                 queued_runs: 0,
                 live_run_refs: Vec::new(),
                 exceptions,
+                run_identities: BTreeMap::new(),
             }),
             now,
         );
@@ -2500,6 +2512,7 @@ mod tests {
                         summary: "충돌 2".to_string(),
                     },
                 ],
+                run_identities: BTreeMap::new(),
             }),
             now,
         );
@@ -2515,6 +2528,7 @@ mod tests {
                     run_id: "작업-3🚀".to_string(),
                     summary: "충돌 3".to_string(),
                 }],
+                run_identities: BTreeMap::new(),
             }),
             now,
         );

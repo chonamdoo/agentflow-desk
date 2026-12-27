@@ -1987,6 +1987,16 @@ struct RouteRoleWakePort<'a, 'b> {
 impl RoleWakePort for RouteRoleWakePort<'_, '_> {
     type Error = SessionTurnDispatchError;
 
+    fn is_role_session_archived_error(err: &Self::Error) -> bool {
+        matches!(
+            err,
+            SessionTurnDispatchError::Db(DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            })
+        )
+    }
+
     fn ensure_role_session(
         &self,
         target: &RoleTarget,
@@ -2141,6 +2151,16 @@ pub fn start_boxed_pm_turn<'a>(
 
 impl RoleWakePort for EnvRoleWakePort {
     type Error = SessionTurnDispatchError;
+
+    fn is_role_session_archived_error(err: &Self::Error) -> bool {
+        matches!(
+            err,
+            SessionTurnDispatchError::Db(DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            })
+        )
+    }
 
     fn host_mode(&self) -> af_protocol::host_mode::HostMode {
         self.state.current_host_mode()
@@ -5437,7 +5457,21 @@ pub async fn handle(
                 }
             }
             let dismiss = rest == "dismiss";
-            let (ids, skipped_af_ids) = split_af_inbox_ids(ids);
+            let work_tasks_enabled =
+                crate::capability::pm_work_tasks_enabled_for_data_dir(Some(ctx.data_dir));
+            let mut work_ids = Vec::new();
+            let mut other_ids = Vec::with_capacity(ids.len());
+            for id in ids {
+                if work_tasks_enabled
+                    && let Some((project_id, task_id)) =
+                        af_desk_db::parse_work_run_failed_inbox_id(&id)
+                {
+                    work_ids.push((id.clone(), project_id.to_string(), task_id.to_string()));
+                } else {
+                    other_ids.push(id);
+                }
+            }
+            let (ids, mut skipped_af_ids) = split_af_inbox_ids(other_ids);
             let (mut ids, held_ids) = crate::held_queue::split_held_inbox_ids(ids);
             if !held_ids.is_empty() {
                 if crate::http_primitives::is_owner_approval_actor(ctx.actor) {
@@ -5452,22 +5486,61 @@ pub async fn handle(
                     ));
                 }
             }
+            let board_json = if work_ids.is_empty() {
+                None
+            } else {
+                af_desk_db::ProjectionReader::for_data_dir(ctx.data_dir).work_board_snapshot_json()
+            };
             let res = run_db(ctx.db, move |db| {
                 let allowed = scope.owned_in(db)?;
-                if dismiss {
-                    db.dismiss_open_inbox_items(&ids, allowed.as_deref())
+                let mut updated = if ids.is_empty() {
+                    0
+                } else if dismiss {
+                    db.dismiss_open_inbox_items(&ids, allowed.as_deref())?
                 } else {
-                    db.reopen_dismissed_inbox_items(&ids, allowed.as_deref())
+                    db.reopen_dismissed_inbox_items(&ids, allowed.as_deref())?
+                };
+                let mut work_updated = 0;
+                let mut work_skipped = Vec::new();
+                if !work_ids.is_empty() {
+                    let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
+                    let targets: Vec<af_desk_db::WorkRunFailedTarget> = work_ids
+                        .into_iter()
+                        .map(|(raw_id, mut project_id, task_id)| {
+                            aliases.storage_id(&mut project_id);
+                            af_desk_db::WorkRunFailedTarget {
+                                raw_id,
+                                project_id,
+                                task_id,
+                            }
+                        })
+                        .collect();
+                    let (changed, skipped) = db.set_pm_work_failure_seen(
+                        &targets,
+                        dismiss,
+                        allowed.as_deref(),
+                        board_json.as_ref(),
+                    )?;
+                    work_updated = changed;
+                    work_skipped = skipped;
+                    updated += changed;
                 }
+                Ok::<_, af_desk_db::DbError>((updated, work_updated, work_skipped))
             })
             .await;
             return Some(match res {
-                Ok(updated) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": true, "updated": updated, "skippedAfIds": skipped_af_ids }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok((updated, work_updated, work_skipped)) => {
+                    if work_updated > 0 {
+                        ctx.realtime.notify_db_changed();
+                    }
+                    skipped_af_ids.extend(work_skipped);
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "ok": true, "updated": updated, "skippedAfIds": skipped_af_ids }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
