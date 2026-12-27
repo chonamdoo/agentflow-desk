@@ -2494,14 +2494,21 @@ fn redact_exact_secrets(text: &str, secrets: &[String]) -> String {
     let mut i = 0usize;
     while i < text.len() {
         let rest = &text[i..];
-        if rest.starts_with(SENTINEL) {
+        let matched = ordered
+            .iter()
+            .copied()
+            .find(|needle| rest.starts_with(*needle));
+        let at_sentinel = rest.starts_with(SENTINEL);
+        if let Some(needle) = matched
+            && (!at_sentinel || needle.len() >= SENTINEL.len())
+        {
             out.push_str(SENTINEL);
-            i += SENTINEL.len();
+            i += needle.len();
             continue;
         }
-        if let Some(matched) = ordered.iter().find(|needle| rest.starts_with(**needle)) {
+        if at_sentinel {
             out.push_str(SENTINEL);
-            i += matched.len();
+            i += SENTINEL.len();
             continue;
         }
         let Some(ch) = rest.chars().next() else {
@@ -5028,6 +5035,12 @@ mod tests {
         let twice = redact_exact_secrets(&once, &red_secret);
         assert_eq!(once, "val=[REDACTED]");
         assert_eq!(twice, "val=[REDACTED]");
+
+        let prefixed_secret = vec!["[REDACTED]abc123".to_string(), "RED".to_string()];
+        assert_eq!(
+            redact_exact_secrets("v=[REDACTED]abc123 keep=[REDACTED]", &prefixed_secret),
+            "v=[REDACTED] keep=[REDACTED]"
+        );
 
         let escaped_secret = r#"pa"ss\word-9f3k"#;
         let mut secret_map = BTreeMap::new();
