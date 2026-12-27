@@ -116,7 +116,6 @@ pub mod state_journey_contract;
 pub mod state_journey_real_server;
 #[path = "../ui_layout_audit.rs"]
 pub mod ui_layout_audit;
-#[cfg(unix)]
 #[path = "../ux_reliability_layout.rs"]
 pub mod ux_reliability_layout;
 #[cfg(all(unix, feature = "gallery-observe"))]

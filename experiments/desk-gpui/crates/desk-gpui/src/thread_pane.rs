@@ -1709,6 +1709,46 @@ struct WorkItemMenuTarget {
 
 type WorkItemsApply = (WorkItemsOrderMarker, Option<Vec<SessionWorkItem>>);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkItemsErrorUpdate {
+    Keep,
+    Set {
+        message: String,
+        item_id: Option<String>,
+    },
+    ClearForItem(Option<String>),
+    ClearAll,
+}
+
+fn apply_work_items_error_update(
+    current_error: &mut Option<String>,
+    current_item_id: &mut Option<String>,
+    update: WorkItemsErrorUpdate,
+) {
+    match update {
+        WorkItemsErrorUpdate::Keep => {}
+        WorkItemsErrorUpdate::Set { message, item_id } => {
+            *current_error = Some(message);
+            *current_item_id = item_id;
+        }
+        WorkItemsErrorUpdate::ClearForItem(item_id) => {
+            let matches = match (current_item_id.as_deref(), item_id.as_deref()) {
+                (None, _) => true,
+                (Some(err_id), Some(target_id)) => err_id == target_id,
+                (Some(_), None) => false,
+            };
+            if matches {
+                *current_error = None;
+                *current_item_id = None;
+            }
+        }
+        WorkItemsErrorUpdate::ClearAll => {
+            *current_error = None;
+            *current_item_id = None;
+        }
+    }
+}
+
 struct WorkItemsUpdateEffect {
     needs_conflict_refresh: bool,
     applied: bool,
@@ -1716,7 +1756,7 @@ struct WorkItemsUpdateEffect {
     clear_create_key: bool,
     clear_create_in_flight: bool,
     create_error: Option<String>,
-    work_items_error: Option<Option<String>>,
+    work_items_error: WorkItemsErrorUpdate,
     lock_device_read_only: bool,
     close_menu: bool,
     remove_pending_id: Option<String>,
@@ -1768,6 +1808,18 @@ fn evaluate_work_items_update(
             } else {
                 None
             };
+            let work_items_error = if !applied || kind == WorkItemsUpdateKind::ConflictRefresh {
+                WorkItemsErrorUpdate::Keep
+            } else {
+                match kind {
+                    WorkItemsUpdateKind::Load => WorkItemsErrorUpdate::ClearAll,
+                    WorkItemsUpdateKind::Transition => {
+                        WorkItemsErrorUpdate::ClearForItem(target_item_id.map(ToString::to_string))
+                    }
+                    WorkItemsUpdateKind::Create => WorkItemsErrorUpdate::ClearForItem(None),
+                    WorkItemsUpdateKind::ConflictRefresh => WorkItemsErrorUpdate::Keep,
+                }
+            };
             let effect = WorkItemsUpdateEffect {
                 needs_conflict_refresh: false,
                 applied,
@@ -1775,8 +1827,7 @@ fn evaluate_work_items_update(
                 clear_create_key: matches_in_flight_create,
                 clear_create_in_flight: matches_in_flight_create,
                 create_error: None,
-                work_items_error: (applied && kind != WorkItemsUpdateKind::ConflictRefresh)
-                    .then_some(None),
+                work_items_error,
                 lock_device_read_only: false,
                 close_menu: applied
                     && matches!(
@@ -1793,7 +1844,14 @@ fn evaluate_work_items_update(
                 let clear_create_key = matches_in_flight_create
                     && err.code.as_deref() == Some("work_item_idempotency_conflict");
                 let lock_ro = matches_in_flight_create && err.is_read_only_device;
-                let work_items_error = lock_ro.then(|| Some(err.message.clone()));
+                let work_items_error = if lock_ro {
+                    WorkItemsErrorUpdate::Set {
+                        message: err.message.clone(),
+                        item_id: None,
+                    }
+                } else {
+                    WorkItemsErrorUpdate::Keep
+                };
                 let effect = WorkItemsUpdateEffect {
                     needs_conflict_refresh: false,
                     applied: false,
@@ -1838,6 +1896,14 @@ fn evaluate_work_items_update(
             } else {
                 None
             };
+            let work_items_error = if accepts_error {
+                WorkItemsErrorUpdate::Set {
+                    message: err.message,
+                    item_id: target_item_id.map(ToString::to_string),
+                }
+            } else {
+                WorkItemsErrorUpdate::Keep
+            };
             let effect = WorkItemsUpdateEffect {
                 needs_conflict_refresh: accepts_error && err.is_revision_conflict,
                 applied: false,
@@ -1845,7 +1911,7 @@ fn evaluate_work_items_update(
                 clear_create_key: false,
                 clear_create_in_flight: false,
                 create_error: None,
-                work_items_error: accepts_error.then_some(Some(err.message)),
+                work_items_error,
                 lock_device_read_only: err.is_read_only_device,
                 close_menu: err.is_read_only_device,
                 remove_pending_id,
@@ -2024,10 +2090,7 @@ struct WorkItemsOrderMarker {
     request_seq: Option<u64>,
 }
 
-fn incoming_work_items_regress_revisions(
-    current: &[SessionWorkItem],
-    incoming: &[SessionWorkItem],
-) -> bool {
+fn incoming_work_items_regress(current: &[SessionWorkItem], incoming: &[SessionWorkItem]) -> bool {
     let incoming_by_id: HashMap<&str, i64> = incoming
         .iter()
         .map(|item| (item.id.as_str(), item.revision))
@@ -2035,7 +2098,7 @@ fn incoming_work_items_regress_revisions(
     current.iter().any(|cur| {
         incoming_by_id
             .get(cur.id.as_str())
-            .is_some_and(|next_rev| *next_rev < cur.revision)
+            .is_none_or(|next_rev| *next_rev < cur.revision)
     })
 }
 
@@ -2048,10 +2111,7 @@ fn should_apply_work_items_update_with_items(
     if !should_apply_work_items_update(last, incoming) {
         return false;
     }
-    if incoming.ledger_seq.is_none()
-        && last.is_some_and(|prev| prev.ledger_seq.is_some())
-        && incoming_work_items_regress_revisions(current_items, incoming_items)
-    {
+    if incoming.ledger_seq.is_none() && incoming_work_items_regress(current_items, incoming_items) {
         return false;
     }
     true
@@ -2519,6 +2579,7 @@ pub struct ThreadPane {
     pub(crate) work_items_connection_writable: bool,
     pub(crate) work_items_device_read_only: bool,
     pub work_items_error: Option<String>,
+    work_items_error_item_id: Option<String>,
     pub work_item_add_open: bool,
     work_item_title_composer: ComposerBuffer,
     work_item_constraint_composer: ComposerBuffer,
@@ -2751,6 +2812,7 @@ impl ThreadPane {
             work_items_connection_writable: true,
             work_items_device_read_only: false,
             work_items_error: None,
+            work_items_error_item_id: None,
             work_item_add_open: false,
             work_item_title_composer: ComposerBuffer::new(),
             work_item_constraint_composer: ComposerBuffer::new(),
@@ -2926,6 +2988,7 @@ impl ThreadPane {
         self.work_items_expanded = false;
         self.work_items_show_closed = false;
         self.work_items_error = None;
+        self.work_items_error_item_id = None;
         self.work_item_add_open = false;
         self.work_item_title_composer.clear();
         self.work_item_constraint_composer.clear();
@@ -3114,9 +3177,11 @@ impl ThreadPane {
                 self.set_work_items(session_id, items);
             }
         }
-        if let Some(next_err) = effect.work_items_error {
-            self.work_items_error = next_err;
-        }
+        apply_work_items_error_update(
+            &mut self.work_items_error,
+            &mut self.work_items_error_item_id,
+            effect.work_items_error,
+        );
         let _ = effect.applied;
         effect.needs_conflict_refresh
     }
@@ -3228,6 +3293,7 @@ impl ThreadPane {
         if !self.can_mutate_work_items() {
             self.work_items_error =
                 Some("보관한 대화나 읽기 전용 연결에서는 할 일을 바꿀 수 없어요.".to_string());
+            self.work_items_error_item_id = None;
             return;
         }
         if self.work_item_pending_ids.contains(&item_id) {
@@ -3238,7 +3304,12 @@ impl ThreadPane {
         };
         if let Some(cb) = &self.on_transition_work_item {
             self.work_item_pending_ids.insert(item_id.clone());
-            self.work_items_error = None;
+            if self.work_items_error_item_id.is_none()
+                || self.work_items_error_item_id.as_deref() == Some(item_id.as_str())
+            {
+                self.work_items_error = None;
+                self.work_items_error_item_id = None;
+            }
             cb(
                 sid,
                 item_id,
@@ -3647,6 +3718,7 @@ impl ThreadPane {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.work_items_error = None;
+                                this.work_items_error_item_id = None;
                                 cx.notify();
                             }))
                             .child("닫기"),
@@ -15929,13 +16001,12 @@ mod tests {
         assert!(conflict_effect.needs_conflict_refresh);
         assert!(!conflict_effect.applied);
         assert_eq!(conflict_effect.remove_pending_id.as_deref(), Some("wi-1"));
-        assert!(
-            conflict_effect
-                .work_items_error
-                .as_ref()
-                .and_then(|e| e.as_deref())
-                .is_some_and(|msg| msg.contains("다른 기기나 AI가 먼저"))
-        );
+        assert!(matches!(
+            &conflict_effect.work_items_error,
+            WorkItemsErrorUpdate::Set { message, item_id }
+                if message.contains("다른 기기나 AI가 먼저")
+                    && item_id.as_deref() == Some("wi-1")
+        ));
         assert!(conflict_order.is_none());
         assert_eq!(
             conflict_effect
@@ -15972,7 +16043,7 @@ mod tests {
         });
         assert!(!refresh_effect.needs_conflict_refresh);
         assert!(refresh_effect.applied);
-        assert!(refresh_effect.work_items_error.is_none());
+        assert_eq!(refresh_effect.work_items_error, WorkItemsErrorUpdate::Keep);
         let (after_refresh_marker, maybe_items) = refresh_order.expect("fresh order applied");
         let refreshed_items = maybe_items.expect("fresh items applied");
         assert_eq!(refreshed_items[0].status, "blocked");
@@ -15997,13 +16068,11 @@ mod tests {
         assert!(create_ro_effect.lock_device_read_only);
         assert!(create_ro_effect.clear_create_in_flight);
         assert!(!create_ro_effect.clear_create_draft);
-        assert!(
-            create_ro_effect
-                .work_items_error
-                .as_ref()
-                .and_then(|e| e.as_deref())
-                .is_some_and(|msg| msg.contains("읽기 전용"))
-        );
+        assert!(matches!(
+            &create_ro_effect.work_items_error,
+            WorkItemsErrorUpdate::Set { message, item_id }
+                if message.contains("읽기 전용") && item_id.is_none()
+        ));
     }
 
     #[test]
@@ -16144,11 +16213,11 @@ mod tests {
         });
         assert!(cross_item_conflict.needs_conflict_refresh);
         assert_eq!(
-            cross_item_conflict
-                .work_items_error
-                .as_ref()
-                .and_then(|e| e.as_deref()),
-            Some("item A conflict")
+            cross_item_conflict.work_items_error,
+            WorkItemsErrorUpdate::Set {
+                message: "item A conflict".to_string(),
+                item_id: Some("wi-a".to_string()),
+            }
         );
         assert_eq!(
             cross_item_conflict
@@ -16175,7 +16244,10 @@ mod tests {
             }),
         });
         assert!(!stale_same_item_err.needs_conflict_refresh);
-        assert!(stale_same_item_err.work_items_error.is_none());
+        assert_eq!(
+            stale_same_item_err.work_items_error,
+            WorkItemsErrorUpdate::Keep
+        );
         assert_eq!(
             stale_same_item_err.remove_pending_id.as_deref(),
             Some("wi-a")
@@ -16261,6 +16333,180 @@ mod tests {
             &current_items,
             &current_items,
         ));
+        let mut created_item = current_items[0].clone();
+        created_item.id = "wi-new".to_string();
+        created_item.revision = 1;
+        let with_created = vec![current_items[0].clone(), created_item];
+        let no_ledger_marker = WorkItemsOrderMarker {
+            ledger_seq: None,
+            request_seq: Some(4),
+        };
+        assert!(!should_apply_work_items_update_with_items(
+            Some(no_ledger_marker),
+            WorkItemsOrderMarker {
+                ledger_seq: None,
+                request_seq: Some(5),
+            },
+            &with_created,
+            &current_items,
+        ));
+        let mut regressed_no_ledger = current_items[0].clone();
+        regressed_no_ledger.revision = 2;
+        assert!(!should_apply_work_items_update_with_items(
+            Some(no_ledger_marker),
+            WorkItemsOrderMarker {
+                ledger_seq: None,
+                request_seq: Some(5),
+            },
+            &current_items,
+            &[regressed_no_ledger],
+        ));
+    }
+
+    #[test]
+    fn work_items_error_banner_scoped_to_item_and_cleared_only_on_matching_success_or_load() {
+        let wi_a = SessionWorkItem {
+            id: "wi-a".to_string(),
+            session_id: "s-err".to_string(),
+            project_id: None,
+            origin_turn_seq: 1,
+            title: "항목 A".to_string(),
+            verbatim_constraint: None,
+            status: "open".to_string(),
+            evidence_ref: None,
+            done_report: None,
+            revision: 1,
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            updated_at: "2026-12-27T00:00:00Z".to_string(),
+        };
+        let mut wi_b = wi_a.clone();
+        wi_b.id = "wi-b".to_string();
+        wi_b.title = "항목 B".to_string();
+        let initial = vec![wi_a.clone(), wi_b.clone()];
+        let mut wi_b_done = wi_b.clone();
+        wi_b_done.status = "verified_done".to_string();
+        wi_b_done.revision = 2;
+        let mut wi_a_retry_ok = wi_a.clone();
+        wi_a_retry_ok.status = "in_progress".to_string();
+        wi_a_retry_ok.revision = 2;
+
+        let mut cur_err = None;
+        let mut cur_item = None;
+        let (err_a, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(WorkItemsOrderMarker {
+                ledger_seq: Some(1),
+                request_seq: Some(1),
+            }),
+            current_items: &initial,
+            prev_item_req_seq: None,
+            in_flight_create_key: None,
+            kind: WorkItemsUpdateKind::Transition,
+            request_seq: 2,
+            target_item_id: Some("wi-a"),
+            idempotency_key: None,
+            result: Err(WorkItemOpError {
+                message: "항목 A 409 충돌".to_string(),
+                code: Some("work_item_revision_conflict".to_string()),
+                is_revision_conflict: true,
+                is_read_only_device: false,
+            }),
+        });
+        apply_work_items_error_update(&mut cur_err, &mut cur_item, err_a.work_items_error);
+        assert_eq!(cur_err.as_deref(), Some("항목 A 409 충돌"));
+        assert_eq!(cur_item.as_deref(), Some("wi-a"));
+
+        let (ok_b, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(WorkItemsOrderMarker {
+                ledger_seq: Some(1),
+                request_seq: Some(2),
+            }),
+            current_items: &initial,
+            prev_item_req_seq: None,
+            in_flight_create_key: None,
+            kind: WorkItemsUpdateKind::Transition,
+            request_seq: 3,
+            target_item_id: Some("wi-b"),
+            idempotency_key: None,
+            result: Ok((vec![wi_a.clone(), wi_b_done.clone()], Some(2))),
+        });
+        apply_work_items_error_update(&mut cur_err, &mut cur_item, ok_b.work_items_error);
+        assert_eq!(cur_err.as_deref(), Some("항목 A 409 충돌"));
+        assert_eq!(cur_item.as_deref(), Some("wi-a"));
+
+        let (ok_create, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(WorkItemsOrderMarker {
+                ledger_seq: Some(2),
+                request_seq: Some(3),
+            }),
+            current_items: &[wi_a.clone(), wi_b_done.clone()],
+            prev_item_req_seq: None,
+            in_flight_create_key: Some("k-c"),
+            kind: WorkItemsUpdateKind::Create,
+            request_seq: 4,
+            target_item_id: None,
+            idempotency_key: Some("k-c"),
+            result: Ok((vec![wi_a.clone(), wi_b_done.clone()], Some(3))),
+        });
+        apply_work_items_error_update(&mut cur_err, &mut cur_item, ok_create.work_items_error);
+        assert_eq!(cur_err.as_deref(), Some("항목 A 409 충돌"));
+
+        let (ok_a, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(WorkItemsOrderMarker {
+                ledger_seq: Some(3),
+                request_seq: Some(4),
+            }),
+            current_items: &[wi_a.clone(), wi_b_done.clone()],
+            prev_item_req_seq: Some(2),
+            in_flight_create_key: None,
+            kind: WorkItemsUpdateKind::Transition,
+            request_seq: 5,
+            target_item_id: Some("wi-a"),
+            idempotency_key: None,
+            result: Ok((vec![wi_a_retry_ok.clone(), wi_b_done.clone()], Some(4))),
+        });
+        apply_work_items_error_update(&mut cur_err, &mut cur_item, ok_a.work_items_error);
+        assert!(cur_err.is_none());
+        assert!(cur_item.is_none());
+
+        let (err_a2, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(WorkItemsOrderMarker {
+                ledger_seq: Some(4),
+                request_seq: Some(5),
+            }),
+            current_items: &[wi_a_retry_ok.clone(), wi_b_done.clone()],
+            prev_item_req_seq: Some(5),
+            in_flight_create_key: None,
+            kind: WorkItemsUpdateKind::Transition,
+            request_seq: 6,
+            target_item_id: Some("wi-a"),
+            idempotency_key: None,
+            result: Err(WorkItemOpError {
+                message: "항목 A 재충돌".to_string(),
+                code: Some("work_item_revision_conflict".to_string()),
+                is_revision_conflict: true,
+                is_read_only_device: false,
+            }),
+        });
+        apply_work_items_error_update(&mut cur_err, &mut cur_item, err_a2.work_items_error);
+        assert_eq!(cur_err.as_deref(), Some("항목 A 재충돌"));
+
+        let (ok_load, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(WorkItemsOrderMarker {
+                ledger_seq: Some(4),
+                request_seq: Some(6),
+            }),
+            current_items: &[wi_a_retry_ok.clone(), wi_b_done.clone()],
+            prev_item_req_seq: None,
+            in_flight_create_key: None,
+            kind: WorkItemsUpdateKind::Load,
+            request_seq: 7,
+            target_item_id: None,
+            idempotency_key: None,
+            result: Ok((vec![wi_a_retry_ok, wi_b_done], Some(5))),
+        });
+        apply_work_items_error_update(&mut cur_err, &mut cur_item, ok_load.work_items_error);
+        assert!(cur_err.is_none());
+        assert!(cur_item.is_none());
     }
 
     fn draft_file(name: &str) -> ComposerAttachment {
