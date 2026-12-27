@@ -851,6 +851,38 @@ public enum QueuedMessageBlock: Sendable, Equatable {
     }
 }
 
+public enum QueuedMessageUnarchiveNotice {
+    public static func messageKo(
+        for messages: [QueuedSessionMessage],
+        sessionTitle: String? = nil
+    ) -> String? {
+        let total = messages.count
+        guard total > 0 else { return nil }
+        let held = messages.filter(\.isParkedByHost).count
+        let prefix = sessionTitle.map { "\($0) 대화의 보관을 해제했어요." } ?? "보관을 해제했어요."
+        if held >= total {
+            return "\(prefix) 기다리는 말 \(total)개는 휴대폰 권한이 바뀌어 멈춰 있어요. 컴퓨터에서 보내거나 지워 주세요."
+        }
+        if held > 0 {
+            return "\(prefix) 기다리는 말 \(total)개는 자동으로 보내지 않아요. 이 중 \(held)개는 휴대폰 권한이 바뀌어 멈춰 있어 컴퓨터에서 보내거나 지워 주세요."
+        }
+        return "\(prefix) 기다리는 말 \(total)개는 자동으로 보내지 않아요. 하나씩 보내거나 지울 수 있어요."
+    }
+
+    public static func archiveBannerKo(
+        sessionTitle: String,
+        messages: [QueuedSessionMessage]?
+    ) -> String {
+        guard let messages else {
+            return "\(sessionTitle) 대화의 보관을 해제했어요. 기다리는 말이 있는지 확인하지 못했어요."
+        }
+        if let queued = messageKo(for: messages, sessionTitle: sessionTitle) {
+            return queued
+        }
+        return "\(sessionTitle) 대화의 보관을 해제했어요."
+    }
+}
+
 public enum SessionAccessState: Sendable, Equatable {
     case accessible
     case unavailable(statusCode: Int?, code: String?)

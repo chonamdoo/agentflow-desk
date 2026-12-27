@@ -63,6 +63,7 @@ final class ProjectNotes {
 struct ProjectWorkspaceTools: View {
     let project: ProjectSummary
     let connection: ConnectionStore
+    var projectsStore: ProjectsStore? = nil
     @Environment(ProjectNotes.self) private var notes
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.naraSheetCoordinator) private var sheetCoordinator
@@ -148,8 +149,7 @@ struct ProjectWorkspaceTools: View {
                         note: initial,
                         draft: initial,
                         isExpired: connection.state.requiresRepair,
-                        connection: connection,
-                        promotableSessions: project.sessions.filter { $0.isEverydayMode && !$0.isArchived }
+                        connection: connection
                     ) { text in
                         guard !connection.state.requiresRepair,
                               opened.scope == HostDraftScope(connection.state) else { return }
@@ -157,10 +157,22 @@ struct ProjectWorkspaceTools: View {
                     }
                 }
             case .inspection:
-                ProjectSessionInspector(project: project, connection: connection)
+                ProjectSessionInspector(project: project, connection: connection, projectsStore: projectsStore)
             }
         }
     }
+}
+
+private enum PromoteLoadState: Equatable {
+    case loading
+    case ready(capabilities: PhaseBServerCapabilities, sessions: [ProjectSessionSummary])
+    case failed(String)
+}
+
+private enum CheckpointsLoadState: Equatable {
+    case loading
+    case ready([SessionCheckpoint])
+    case failed(String)
 }
 
 private struct ProjectScratchpad: View {
@@ -168,27 +180,22 @@ private struct ProjectScratchpad: View {
     @State var draft: String
     let isExpired: Bool
     let connection: ConnectionStore
-    let promotableSessions: [ProjectSessionSummary]
     let save: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedSessionId: String?
-    @State private var capabilities: PhaseBServerCapabilities?
-    @State private var promoteBusy = false
+    @State private var loadState: PromoteLoadState = .loading
+    @State private var activePromoteTarget: SessionPromoteTarget?
+    @State private var promoteGeneration = 0
     @State private var promoteNoticeTitle: String?
     @State private var promoteNoticeDetail: String?
     @State private var promoteFailed = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let selectedSession = promotableSessions.first { $0.id == selectedSessionId } ?? promotableSessions.first
         let isDisconnected = isExpired || connection.state.activeProfile == nil || connection.state.health?.ok == false
-        let blockReason = SessionPromoteGate.blockReasonKo(
-            scope: connection.state.activeProfile?.scope,
-            capabilities: capabilities,
-            isDisconnected: isDisconnected,
-            session: selectedSession
-        )
+        let requestScope = HostDraftScope(connection.state)
+        let taskKey = "\(connection.state.activeProfile?.id ?? "")|\(connection.state.pairedGeneration)|\(isDisconnected)"
         NaraSheet(
             title: "생각 정리",
             onClose: { dismiss() },
@@ -218,33 +225,76 @@ private struct ProjectScratchpad: View {
                     .accessibilityLabel("다음에 살펴볼 내용")
                     .agentFlowCard()
                 SectionHeading(text: "서버로 승격")
-                if let blockReason {
-                    NaraNote(message: blockReason, tone: .neutral)
+                switch loadState {
+                case .loading:
+                    if isDisconnected {
+                        NaraNote(
+                            message: SessionPromoteGate.blockReasonKo(
+                                scope: connection.state.activeProfile?.scope,
+                                capabilities: nil,
+                                isDisconnected: true,
+                                session: nil
+                            ) ?? "서버 연결이 끊겨 메모를 저장할 수 없어요.",
+                            tone: .offline
+                        )
                         .accessibilityIdentifier("project-promote-blocked-note")
-                } else if let selectedSession {
-                    if promotableSessions.count > 1 {
-                        NaraFormRow(label: "대화") {
-                            Picker("대화", selection: Binding(get: { selectedSession.id }, set: { selectedSessionId = $0 })) {
-                                ForEach(promotableSessions) { Text($0.title).tag($0.id) }
-                            }
-                            .pickerStyle(.menu)
-                            .accessibilityIdentifier("project-promote-session-picker")
-                        }
+                    } else {
+                        ProgressView("승격 가능한 일상 대화 확인 중")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityIdentifier("project-promote-loading")
                     }
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        Button(promoteBusy ? "저장 중…" : "노트로 저장") {
-                            promote(session: selectedSession, target: .note, isDisconnected: isDisconnected)
+                case .failed(let reason):
+                    NaraNote(message: "승격 정보를 불러오지 못했어요", reason: reason, tone: .failed)
+                        .accessibilityIdentifier("project-promote-load-failed")
+                case let .ready(capabilities, sessions):
+                    let selectedSession = sessions.first { $0.id == selectedSessionId } ?? sessions.first
+                    let blockReason = SessionPromoteGate.blockReasonKo(
+                        scope: connection.state.activeProfile?.scope,
+                        capabilities: capabilities,
+                        isDisconnected: isDisconnected,
+                        session: selectedSession
+                    )
+                    if let blockReason {
+                        NaraNote(message: blockReason, tone: .neutral)
+                            .accessibilityIdentifier("project-promote-blocked-note")
+                    } else if let selectedSession {
+                        if sessions.count > 1 {
+                            NaraFormRow(label: "대화") {
+                                Picker("대화", selection: Binding(get: { selectedSession.id }, set: { selectedSessionId = $0 })) {
+                                    ForEach(sessions) { Text($0.title).tag($0.id) }
+                                }
+                                .pickerStyle(.menu)
+                                .disabled(activePromoteTarget != nil)
+                                .accessibilityIdentifier("project-promote-session-picker")
+                            }
                         }
-                        .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
-                        .disabled(promoteBusy)
-                        .accessibilityIdentifier("project-promote-note-button")
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            Button(activePromoteTarget == .note ? "저장 중…" : "노트로 저장") {
+                                promote(
+                                    session: selectedSession,
+                                    target: .note,
+                                    capabilities: capabilities,
+                                    scope: requestScope,
+                                    isDisconnected: isDisconnected
+                                )
+                            }
+                            .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                            .disabled(activePromoteTarget != nil)
+                            .accessibilityIdentifier("project-promote-note-button")
 
-                        Button("PRD로 저장") {
-                            promote(session: selectedSession, target: .prd, isDisconnected: isDisconnected)
+                            Button(activePromoteTarget == .prd ? "저장 중…" : "PRD로 저장") {
+                                promote(
+                                    session: selectedSession,
+                                    target: .prd,
+                                    capabilities: capabilities,
+                                    scope: requestScope,
+                                    isDisconnected: isDisconnected
+                                )
+                            }
+                            .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                            .disabled(activePromoteTarget != nil)
+                            .accessibilityIdentifier("project-promote-prd-button")
                         }
-                        .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
-                        .disabled(promoteBusy)
-                        .accessibilityIdentifier("project-promote-prd-button")
                     }
                 }
                 if let promoteNoticeTitle {
@@ -263,16 +313,33 @@ private struct ProjectScratchpad: View {
             }
         }
         .interactiveDismissDisabled(note != draft)
-        .task(id: connection.state.activeProfile?.id) {
-            guard !isExpired, let client = connection.state.workspace else {
-                capabilities = nil
-                return
+        .task(id: taskKey) {
+            promoteGeneration &+= 1
+            activePromoteTarget = nil
+            loadState = .loading
+            selectedSessionId = nil
+            guard !isDisconnected, let client = connection.state.workspace else { return }
+            let capturedScope = HostDraftScope(connection.state)
+            do {
+                let context = try await client.sessionPromoteContext()
+                guard !Task.isCancelled, capturedScope == HostDraftScope(connection.state) else { return }
+                loadState = .ready(capabilities: context.capabilities, sessions: context.everydaySessions)
+                selectedSessionId = context.everydaySessions.first?.id
+            } catch {
+                guard !Task.isCancelled, capturedScope == HostDraftScope(connection.state) else { return }
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                loadState = .failed(SessionPromoteGate.errorMessageKo(for: error))
             }
-            capabilities = try? await client.sessionCapabilities()
         }
     }
 
-    private func promote(session: ProjectSessionSummary, target: SessionPromoteTarget, isDisconnected: Bool) {
+    private func promote(
+        session: ProjectSessionSummary,
+        target: SessionPromoteTarget,
+        capabilities: PhaseBServerCapabilities,
+        scope: HostDraftScope,
+        isDisconnected: Bool
+    ) {
         if let reason = SessionPromoteGate.blockReasonKo(
             scope: connection.state.activeProfile?.scope,
             capabilities: capabilities,
@@ -284,22 +351,37 @@ private struct ProjectScratchpad: View {
             promoteNoticeDetail = reason
             return
         }
-        promoteBusy = true
+        promoteGeneration &+= 1
+        let capturedGeneration = promoteGeneration
+        let capturedProfileId = connection.state.activeProfile?.id
+        activePromoteTarget = target
         promoteNoticeTitle = nil
         promoteNoticeDetail = nil
         Task {
-            defer { promoteBusy = false }
+            defer {
+                if promoteGeneration == capturedGeneration {
+                    activePromoteTarget = nil
+                }
+            }
             do {
                 guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
                 let outcome = try await client.promoteSession(
                     sessionId: session.id,
                     request: SessionPromoteRequest(target: target)
                 )
+                guard !Task.isCancelled,
+                      promoteGeneration == capturedGeneration,
+                      scope == HostDraftScope(connection.state),
+                      capturedProfileId == connection.state.activeProfile?.id else { return }
                 let summary = SessionPromoteGate.successMessageKo(for: outcome)
                 promoteFailed = false
                 promoteNoticeTitle = summary.title
                 promoteNoticeDetail = summary.detail
             } catch {
+                guard !Task.isCancelled,
+                      promoteGeneration == capturedGeneration,
+                      scope == HostDraftScope(connection.state),
+                      capturedProfileId == connection.state.activeProfile?.id else { return }
                 promoteFailed = true
                 promoteNoticeTitle = "저장하지 못했어요"
                 promoteNoticeDetail = SessionPromoteGate.errorMessageKo(for: error)
@@ -355,6 +437,7 @@ extension WorkspaceClient.ProjectInspection.Changes {
 private struct ProjectSessionInspector: View {
     let project: ProjectSummary
     let connection: ConnectionStore
+    var projectsStore: ProjectsStore? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var selected: String?
@@ -364,6 +447,7 @@ private struct ProjectSessionInspector: View {
     @State private var stageAll = true
     @State private var gitBusy = false
     @State private var gitNotice: String?
+    @State private var gitNoticeTitle: String?
     @State private var gitIsFailure = false
     @State private var linkedPr: GitHubPrSummary?
     @State private var projectPrs: [GitHubPrSummary] = []
@@ -373,8 +457,10 @@ private struct ProjectSessionInspector: View {
     @State private var prDiffLoading = false
     @State private var pendingMergePr: GitHubPrSummary?
     @State private var sessionCapabilities: PhaseBServerCapabilities?
-    @State private var checkpoints: [SessionCheckpoint] = []
+    @State private var capabilitiesFailed = false
+    @State private var checkpointsState: CheckpointsLoadState = .loading
     @State private var pendingRestoreCheckpoint: SessionCheckpoint?
+    @State private var restoreGeneration = 0
 
     var body: some View {
         let sessions = project.sessions.filter { $0.projectId == project.id && !$0.isArchived }
@@ -394,6 +480,7 @@ private struct ProjectSessionInspector: View {
                             ForEach(sessions) { Text($0.title).tag($0.id) }
                         }
                         .pickerStyle(.menu)
+                        .disabled(gitBusy)
                         .accessibilityIdentifier("project-inspection-session")
                     }
                     if !request.active || request.scope.profile == nil {
@@ -442,11 +529,14 @@ private struct ProjectSessionInspector: View {
                             }
                             if let gitNotice {
                                 NaraNote(
-                                    message: gitIsFailure ? "Git 오류" : "Git 완료",
+                                    message: gitNoticeTitle ?? (gitIsFailure ? "Git 오류" : "Git 완료"),
                                     reason: gitNotice,
                                     tone: gitIsFailure ? .failed : .neutral,
                                     actionTitle: "닫기",
-                                    onAction: { self.gitNotice = nil }
+                                    onAction: {
+                                        self.gitNotice = nil
+                                        self.gitNoticeTitle = nil
+                                    }
                                 )
                                 .accessibilityIdentifier("project-git-notice")
                             }
@@ -486,28 +576,56 @@ private struct ProjectSessionInspector: View {
             state.begin(request)
             linkedPr = nil
             projectPrs = []
+            pendingRestoreCheckpoint = nil
             sessionCapabilities = nil
-            checkpoints = []
+            capabilitiesFailed = false
+            checkpointsState = .loading
+            restoreGeneration &+= 1
             guard request.active, let session, let client = connection.state.workspace,
                   request.scope == DirectoryScope(connection.state) else { return }
             do {
                 let value = try await client.projectInspection(projectID: request.projectID, session: session)
-                guard request.scope == DirectoryScope(connection.state) else { return }
+                guard !Task.isCancelled, request.scope == DirectoryScope(connection.state) else { return }
                 state.finish(.ready(value), for: request)
-                if let caps = try? await client.sessionCapabilities(),
-                   request.scope == DirectoryScope(connection.state) {
-                    sessionCapabilities = caps
+                let resolvedCaps: PhaseBServerCapabilities
+                if let cached = projectsStore?.state.serverCapabilities,
+                   cached.schema == PhaseBCapabilityContract.schemaVersion {
+                    resolvedCaps = cached
+                } else {
+                    do {
+                        resolvedCaps = try await client.sessionCapabilities()
+                    } catch {
+                        guard !Task.isCancelled, request.scope == DirectoryScope(connection.state) else { return }
+                        if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                        capabilitiesFailed = true
+                        checkpointsState = .failed(SessionRestoreGate.errorMessageKo(for: error))
+                        resolvedCaps = .unavailable
+                    }
                 }
-                if sessionCapabilities?.supportsCheckpoints == true,
-                   let loadedCheckpoints = try? await client.fetchSessionCheckpoints(sessionId: session.id),
-                   request.scope == DirectoryScope(connection.state) {
-                    checkpoints = loadedCheckpoints
+                guard !Task.isCancelled, request.scope == DirectoryScope(connection.state) else { return }
+                if !capabilitiesFailed {
+                    sessionCapabilities = resolvedCaps
+                    if resolvedCaps.supportsCheckpoints {
+                        do {
+                            let loadedCheckpoints = try await client.fetchSessionCheckpoints(sessionId: session.id)
+                            guard !Task.isCancelled, request.scope == DirectoryScope(connection.state) else { return }
+                            checkpointsState = .ready(loadedCheckpoints)
+                        } catch {
+                            guard !Task.isCancelled, request.scope == DirectoryScope(connection.state) else { return }
+                            if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+                            checkpointsState = .failed(SessionRestoreGate.errorMessageKo(for: error))
+                        }
+                    } else {
+                        checkpointsState = .ready([])
+                    }
                 }
                 if let links = try? await client.fetchSessionGitHubLinks(sessionId: session.id, projectId: request.projectID),
+                   !Task.isCancelled,
                    request.scope == DirectoryScope(connection.state) {
                     linkedPr = links.linkedPr
                 }
                 if let prs = try? await client.fetchProjectGitHubPrs(projectId: request.projectID),
+                   !Task.isCancelled,
                    request.scope == DirectoryScope(connection.state) {
                     projectPrs = prs
                 }
@@ -590,9 +708,14 @@ private struct ProjectSessionInspector: View {
         ) { checkpoint in
             Button("되돌리기", role: .destructive) {
                 pendingRestoreCheckpoint = nil
-                if let session {
-                    restoreCheckpoint(checkpoint, session: session, scope: scope, isDisconnected: !request.active || request.scope.profile == nil)
-                }
+                restoreCheckpoint(
+                    checkpoint,
+                    sessions: sessions,
+                    activeSessionId: session?.id,
+                    requestScope: request.scope,
+                    scope: scope,
+                    isDisconnected: !request.active || request.scope.profile == nil
+                )
             }
             Button("취소", role: .cancel) {
                 pendingRestoreCheckpoint = nil
@@ -608,40 +731,63 @@ private struct ProjectSessionInspector: View {
         scope: MobileScope?,
         isDisconnected: Bool
     ) -> some View {
-        let blockReason = SessionRestoreGate.blockReasonKo(
-            scope: scope,
-            capabilities: sessionCapabilities,
-            isDisconnected: isDisconnected,
-            session: session
-        )
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             SectionHeading(text: "체크포인트 되돌리기")
-            if let blockReason {
+            if capabilitiesFailed {
+                if case .failed(let reason) = checkpointsState {
+                    NaraNote(message: "체크포인트 지원 여부를 확인하지 못했어요", reason: reason, tone: .failed)
+                        .accessibilityIdentifier("project-restore-failed-note")
+                } else {
+                    NaraNote(message: "체크포인트 지원 여부를 확인하지 못했어요", tone: .failed)
+                        .accessibilityIdentifier("project-restore-failed-note")
+                }
+            } else if sessionCapabilities == nil {
+                ProgressView("체크포인트 확인 중")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("project-restore-loading")
+            } else if let blockReason = SessionRestoreGate.blockReasonKo(
+                scope: scope,
+                capabilities: sessionCapabilities,
+                isDisconnected: isDisconnected,
+                session: session
+            ) {
                 NaraNote(message: blockReason, tone: .neutral)
                     .accessibilityIdentifier("project-restore-blocked-note")
-            } else if checkpoints.isEmpty {
-                NaraNote(message: "되돌릴 체크포인트가 아직 없어요.", tone: .neutral)
-                    .accessibilityIdentifier("project-restore-empty-note")
             } else {
-                ForEach(checkpoints.sorted(by: { $0.index > $1.index })) { checkpoint in
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                            Text("체크포인트 #\(checkpoint.index)")
-                                .font(AgentFlowFont.ui.weight(.semibold))
-                            Text(checkpoint.shortCommit)
-                                .font(AgentFlowFont.xxs.monospaced())
+                switch checkpointsState {
+                case .loading:
+                    ProgressView("체크포인트 목록 불러오는 중")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("project-restore-loading")
+                case .failed(let reason):
+                    NaraNote(message: "체크포인트 목록을 불러오지 못했어요", reason: reason, tone: .failed)
+                        .accessibilityIdentifier("project-restore-failed-note")
+                case .ready(let checkpoints):
+                    if checkpoints.isEmpty {
+                        NaraNote(message: "되돌릴 체크포인트가 아직 없어요.", tone: .neutral)
+                            .accessibilityIdentifier("project-restore-empty-note")
+                    } else {
+                        ForEach(checkpoints.sorted(by: { $0.index > $1.index })) { checkpoint in
+                            HStack(spacing: AgentFlowSpace.u2) {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                                    Text("체크포인트 #\(checkpoint.index)")
+                                        .font(AgentFlowFont.ui.weight(.semibold))
+                                    Text(checkpoint.shortCommit)
+                                        .font(AgentFlowFont.xxs.monospaced())
+                                }
+                                Spacer(minLength: 0)
+                                Button("되돌리기") {
+                                    pendingRestoreCheckpoint = checkpoint
+                                }
+                                .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                                .disabled(gitBusy)
+                                .accessibilityIdentifier("project-restore-checkpoint-\(checkpoint.index)")
+                            }
+                            .padding(AgentFlowSpace.u3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .agentFlowCard()
                         }
-                        Spacer(minLength: 0)
-                        Button("되돌리기") {
-                            pendingRestoreCheckpoint = checkpoint
-                        }
-                        .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
-                        .disabled(gitBusy)
-                        .accessibilityIdentifier("project-restore-checkpoint-\(checkpoint.index)")
                     }
-                    .padding(AgentFlowSpace.u3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .agentFlowCard()
                 }
             }
         }
@@ -649,35 +795,62 @@ private struct ProjectSessionInspector: View {
 
     private func restoreCheckpoint(
         _ checkpoint: SessionCheckpoint,
-        session: ProjectSessionSummary,
+        sessions: [ProjectSessionSummary],
+        activeSessionId: String?,
+        requestScope: DirectoryScope,
         scope: MobileScope?,
         isDisconnected: Bool
     ) {
+        guard checkpoint.sessionId == activeSessionId,
+              let targetSession = sessions.first(where: { $0.id == checkpoint.sessionId }) else {
+            gitIsFailure = true
+            gitNoticeTitle = "복구 오류"
+            gitNotice = "선택한 대화가 바뀌어 되돌리기를 취소했어요. 다시 확인해 주세요."
+            return
+        }
         if let refusal = SessionRestoreGate.blockReasonKo(
             scope: scope,
             capabilities: sessionCapabilities,
             isDisconnected: isDisconnected,
-            session: session
+            session: targetSession
         ) {
             gitIsFailure = true
+            gitNoticeTitle = "복구 오류"
             gitNotice = refusal
             return
         }
+        restoreGeneration &+= 1
+        let capturedGeneration = restoreGeneration
+        let capturedSessionId = checkpoint.sessionId
         gitBusy = true
         gitNotice = nil
+        gitNoticeTitle = nil
         Task {
-            defer { gitBusy = false }
+            defer {
+                if restoreGeneration == capturedGeneration {
+                    gitBusy = false
+                }
+            }
             do {
                 guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
                 let outcome = try await client.restoreSessionFiles(
-                    sessionId: session.id,
+                    sessionId: capturedSessionId,
                     request: SessionRestoreRequest(index: checkpoint.index)
                 )
+                guard !Task.isCancelled,
+                      restoreGeneration == capturedGeneration,
+                      requestScope == DirectoryScope(connection.state),
+                      (selected ?? sessions.first?.id) == capturedSessionId else { return }
                 gitIsFailure = false
+                gitNoticeTitle = "복구 완료"
                 gitNotice = SessionRestoreGate.successMessageKo(for: outcome)
                 revision += 1
             } catch {
+                guard !Task.isCancelled,
+                      restoreGeneration == capturedGeneration,
+                      requestScope == DirectoryScope(connection.state) else { return }
                 gitIsFailure = true
+                gitNoticeTitle = "복구 오류"
                 gitNotice = SessionRestoreGate.errorMessageKo(for: error)
                 if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
             }

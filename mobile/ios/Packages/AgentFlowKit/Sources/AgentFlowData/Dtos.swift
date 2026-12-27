@@ -2211,6 +2211,27 @@ extension DtoMapper {
         return (byRun, byProject)
     }
 
+    static func mapEverydaySessions(_ snapshot: SnapshotResponseDTO) -> [ProjectSessionSummary] {
+        let afRunCardStates = mapAfRunStates(snapshot.af).byRun
+        return (snapshot.sessions ?? []).compactMap { dto in
+            let archived = (dto.archivedAt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let projectId = (dto.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard archived.isEmpty,
+                  dto.status?.lowercased() != "archived",
+                  projectId.isEmpty,
+                  !dto.isSideChat else {
+                return nil
+            }
+            let session = mapProjectSession(dto, afRunCardStates: afRunCardStates)
+            return session.isEverydayMode ? session : nil
+        }.sorted { lhs, rhs in
+            let lDate = lhs.updatedAt ?? .distantPast
+            let rDate = rhs.updatedAt ?? .distantPast
+            if lDate != rDate { return lDate > rDate }
+            return lhs.id < rhs.id
+        }
+    }
+
     static func mapRegisteredProjects(_ snapshot: SnapshotResponseDTO) -> [ProjectSummary] {
         let afRunStates = mapAfRunStates(snapshot.af)
         let afRunCardStates = afRunStates.byRun

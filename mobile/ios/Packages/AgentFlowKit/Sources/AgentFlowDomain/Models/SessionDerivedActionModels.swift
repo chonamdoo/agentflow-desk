@@ -60,14 +60,6 @@ public struct SessionPromoteOutcome: Sendable, Equatable {
         self.prdMarkdown = prdMarkdown
         self.prdPath = prdPath
     }
-
-    public var displayFileName: String? {
-        fileName ?? title
-    }
-
-    public var displayPath: String? {
-        path ?? prdPath
-    }
 }
 
 public enum SessionPromoteGate {
@@ -138,15 +130,15 @@ public enum SessionPromoteGate {
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             switch code {
             case "mobile_readonly", "readonly_forbidden", "mobile_scope_denied", "forbidden", "owner_required":
-                return trimmed.isEmpty ? "보기 전용 연결에서는 생각 메모를 서버에 저장할 수 없어요." : trimmed
+                return "보기 전용 연결에서는 생각 메모를 서버에 저장할 수 없어요."
             case "af_session_unsupported":
-                return trimmed.isEmpty ? "실행 관리 대화는 노트로 저장할 수 없어요." : trimmed
+                return "실행 관리 대화는 노트로 저장할 수 없어요."
             case "invalid_session_mode":
-                return trimmed.isEmpty ? "일반·아이디어·문서 대화만 서버 노트나 PRD로 저장할 수 있어요." : trimmed
+                return "일반·아이디어·문서 대화만 서버 노트나 PRD로 저장할 수 있어요."
             case "file_already_exists":
-                return trimmed.isEmpty ? "같은 이름의 파일이 이미 있어요." : trimmed
+                return "같은 이름의 파일이 이미 있어요."
             case "project_archived":
-                return trimmed.isEmpty ? "보관된 프로젝트에는 저장할 수 없어요." : trimmed
+                return "보관된 프로젝트에는 저장할 수 없어요."
             default:
                 return trimmed.isEmpty ? "서버에 저장하지 못했어요." : trimmed
             }
@@ -266,6 +258,15 @@ public enum SessionRestoreGate {
         guard let session else {
             return "확인할 대화를 선택하세요."
         }
+        if session.isEverydayMode {
+            return "Git 저장소가 없는 대화라 파일을 되돌릴 수 없어요."
+        }
+        if session.afRun != nil {
+            return "실행 관리 대화는 직접 되돌릴 수 없어요."
+        }
+        if session.isSideChat {
+            return "곁가지 대화에서는 파일을 되돌릴 수 없어요."
+        }
         if session.isArchived {
             return "보관된 대화에서는 파일을 되돌릴 수 없어요."
         }
@@ -304,25 +305,25 @@ public enum SessionRestoreGate {
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             switch code {
             case "mobile_readonly", "readonly_forbidden", "forbidden", "owner_required":
-                return trimmed.isEmpty ? "보기 전용 연결에서는 파일을 되돌릴 수 없어요." : trimmed
+                return "보기 전용 연결에서는 파일을 되돌릴 수 없어요."
             case "session_read_only":
-                return trimmed.isEmpty ? "읽기 전용 대화에서는 파일을 되돌릴 수 없어요." : trimmed
+                return "읽기 전용 대화에서는 파일을 되돌릴 수 없어요."
             case "session_archived":
-                return trimmed.isEmpty ? "보관된 대화에서는 파일을 되돌릴 수 없어요." : trimmed
+                return "보관된 대화에서는 파일을 되돌릴 수 없어요."
             case "turn_running":
-                return trimmed.isEmpty ? "답변이 진행 중이에요. 멈추거나 끝난 뒤에 되돌리세요." : trimmed
+                return "답변이 진행 중이에요. 멈추거나 끝난 뒤에 되돌리세요."
             case "af_session_unsupported":
-                return trimmed.isEmpty ? "실행 관리 대화는 직접 되돌릴 수 없어요." : trimmed
+                return "실행 관리 대화는 직접 되돌릴 수 없어요."
             case "everyday_session_no_git", "not_a_git_repo":
-                return trimmed.isEmpty ? "Git 저장소가 없는 대화라 파일을 되돌릴 수 없어요." : trimmed
+                return "Git 저장소가 없는 대화라 파일을 되돌릴 수 없어요."
             case "worktree_removed":
-                return trimmed.isEmpty ? "작업 폴더가 삭제되어 되돌릴 수 없어요." : trimmed
+                return "작업 폴더가 삭제되어 되돌릴 수 없어요."
             case "checkpoint_not_found":
-                return trimmed.isEmpty ? "선택한 체크포인트를 찾지 못했어요." : trimmed
+                return "선택한 체크포인트를 찾지 못했어요."
             case "no_baseline":
-                return trimmed.isEmpty ? "이 답변 이전의 기준 시점이 없어요." : trimmed
+                return "이 답변 이전의 기준 시점이 없어요."
             case "invalid_path", "invalid_request":
-                return trimmed.isEmpty ? "되돌릴 경로 또는 요청을 확인하세요." : trimmed
+                return "되돌릴 경로 또는 요청을 확인하세요."
             case "restore_failed":
                 return trimmed.isEmpty ? "되돌리기 실패" : "되돌리기 실패: \(trimmed)"
             default:

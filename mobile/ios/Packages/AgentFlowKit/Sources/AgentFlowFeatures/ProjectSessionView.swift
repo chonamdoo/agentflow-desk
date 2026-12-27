@@ -1531,18 +1531,20 @@ public struct ProjectSessionView: View {
                         .buttonStyle(.plain)
                         .disabled(!canAct)
                         .accessibilityIdentifier("session-queue-send-now")
-                        Button {
-                            store.send(.holdQueuedMessage(messageId: messageId))
-                        } label: {
-                            Text("끝난 뒤")
-                                .font(AgentFlowFont.xxs.weight(isHeld ? .semibold : .regular))
-                                .foregroundStyle(isHeld ? palette.fg : palette.fg2)
-                                .frame(minHeight: AgentFlowComponentSize.controlMd)
-                                .contentShape(Rectangle())
+                        if isSessionActive {
+                            Button {
+                                store.send(.holdQueuedMessage(messageId: messageId))
+                            } label: {
+                                Text("끝난 뒤")
+                                    .font(AgentFlowFont.xxs.weight(isHeld ? .semibold : .regular))
+                                    .foregroundStyle(isHeld ? palette.fg : palette.fg2)
+                                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!canAct)
+                            .accessibilityIdentifier("session-queue-hold")
                         }
-                        .buttonStyle(.plain)
-                        .disabled(!canAct)
-                        .accessibilityIdentifier("session-queue-hold")
                     }
                     Button {
                         store.send(.cancelQueuedMessage(messageId: messageId))

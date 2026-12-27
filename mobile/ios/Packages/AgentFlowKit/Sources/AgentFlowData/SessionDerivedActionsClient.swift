@@ -2,6 +2,34 @@ import AgentFlowDomain
 import Foundation
 
 extension WorkspaceClient {
+    package struct SessionPromoteContext: Sendable {
+        package let capabilities: PhaseBServerCapabilities
+        package let everydaySessions: [ProjectSessionSummary]
+
+        package init(
+            capabilities: PhaseBServerCapabilities,
+            everydaySessions: [ProjectSessionSummary]
+        ) {
+            self.capabilities = capabilities
+            self.everydaySessions = everydaySessions
+        }
+    }
+
+    package func sessionPromoteContext() async throws -> SessionPromoteContext {
+        try await execute { context in
+            let snapshot: SnapshotResponseDTO = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/snapshot",
+                bearerToken: context.token,
+                cachePolicy: .reloadIgnoringLocalCacheData
+            )
+            return SessionPromoteContext(
+                capabilities: DtoMapper.mapPhaseBCapabilities(snapshot.capabilities),
+                everydaySessions: DtoMapper.mapEverydaySessions(snapshot)
+            )
+        }
+    }
+
     package func sessionCapabilities() async throws -> PhaseBServerCapabilities {
         try await execute { context in
             struct Envelope: Decodable, Sendable {
@@ -14,6 +42,24 @@ extension WorkspaceClient {
                 cachePolicy: .reloadIgnoringLocalCacheData
             )
             return DtoMapper.mapPhaseBCapabilities(envelope.capabilities)
+        }
+    }
+
+    package func fetchSessionQueuedMessages(sessionId: String) async throws -> [QueuedSessionMessage] {
+        try await execute { context in
+            let encodedId = try segment(sessionId)
+            let data = try await api.getData(
+                baseURL: context.profile.baseURL,
+                path: "/api/sessions/\(encodedId)",
+                bearerToken: context.token,
+                accept: "application/json"
+            ).data
+            let detail = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: data) {
+                try api.decode(SessionDetailResponseDTO.self, from: $0)
+            }
+            return (detail.queuedMessages ?? []).map {
+                DtoMapper.mapQueuedMessage($0, fallbackSessionId: sessionId)
+            }
         }
     }
 
