@@ -105,6 +105,28 @@ impl DbHandle {
         }
         Ok(conn)
     }
+
+    #[cfg(feature = "test-support")]
+    pub fn set_select_counter(
+        &self,
+        counter: Option<Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Result<(), DbError> {
+        let guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        match counter {
+            Some(counter) => {
+                guard.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                    if matches!(ctx.action, rusqlite::hooks::AuthAction::Select) {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    rusqlite::hooks::Authorization::Allow
+                }))?
+            }
+            None => guard.authorizer(
+                None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+            )?,
+        }
+        Ok(())
+    }
 }
 
 pub fn with_write_tx<T>(

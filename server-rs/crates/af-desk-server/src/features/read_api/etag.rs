@@ -10,12 +10,40 @@ use crate::http1::{BoxBody, boxed_response, empty_body};
 struct ReadEtag {
     weak: bool,
     volatile: Vec<String>,
+    scope_salt: Option<String>,
+    precomputed_opaque: Option<String>,
 }
 
 pub(crate) fn mark<B>(response: &mut Response<B>, weak: bool, volatile: Vec<String>) {
-    response
-        .extensions_mut()
-        .insert(ReadEtag { weak, volatile });
+    response.extensions_mut().insert(ReadEtag {
+        weak,
+        volatile,
+        scope_salt: None,
+        precomputed_opaque: None,
+    });
+}
+
+pub(crate) fn mark_scoped<B>(
+    response: &mut Response<B>,
+    weak: bool,
+    volatile: Vec<String>,
+    scope_salt: String,
+) {
+    response.extensions_mut().insert(ReadEtag {
+        weak,
+        volatile,
+        scope_salt: Some(scope_salt),
+        precomputed_opaque: None,
+    });
+}
+
+pub(crate) fn mark_precomputed<B>(response: &mut Response<B>, weak: bool, opaque: String) {
+    response.extensions_mut().insert(ReadEtag {
+        weak,
+        volatile: Vec::new(),
+        scope_salt: None,
+        precomputed_opaque: Some(opaque),
+    });
 }
 
 pub(crate) fn presented(headers: &HeaderMap) -> Vec<HeaderValue> {
@@ -41,7 +69,10 @@ pub(crate) async fn revalidate(
         .await
         .map_err(std::io::Error::other)?
         .to_bytes();
-    let opaque = opaque_tag(&bytes, &marked.volatile);
+    let opaque = match marked.precomputed_opaque {
+        Some(tag) => tag,
+        None => opaque_tag_with_salt(&bytes, &marked.volatile, marked.scope_salt.as_deref()),
+    };
     let weak = if marked.weak { "W/" } else { "" };
     let tag =
         HeaderValue::from_str(&format!("{weak}\"{opaque}\"")).map_err(std::io::Error::other)?;
@@ -68,7 +99,7 @@ fn has_no_store(headers: &HeaderMap) -> bool {
         .any(|tok| tok.trim().eq_ignore_ascii_case("no-store"))
 }
 
-fn ensure_cache_headers(headers: &mut HeaderMap) {
+pub(crate) fn ensure_cache_headers(headers: &mut HeaderMap) {
     if !headers.contains_key(CACHE_CONTROL) {
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
@@ -109,7 +140,11 @@ fn ensure_cache_headers(headers: &mut HeaderMap) {
     }
 }
 
-fn opaque_tag(body: &[u8], volatile: &[String]) -> String {
+pub(crate) fn opaque_tag(body: &[u8], volatile: &[String]) -> String {
+    opaque_tag_with_salt(body, volatile, None)
+}
+
+fn opaque_tag_with_salt(body: &[u8], volatile: &[String], scope_salt: Option<&str>) -> String {
     let mut skipped: Vec<std::ops::Range<usize>> = volatile
         .iter()
         .filter(|part| !part.is_empty())
@@ -122,6 +157,11 @@ fn opaque_tag(body: &[u8], volatile: &[String]) -> String {
         .collect();
     skipped.sort_unstable_by_key(|range| range.start);
     let mut hash = Sha256::new();
+    if let Some(salt) = scope_salt {
+        hash.update((salt.len() as u64).to_le_bytes());
+        hash.update(salt.as_bytes());
+        hash.update([0xff]);
+    }
     let mut cursor = 0usize;
     for range in skipped {
         if range.start < cursor {
@@ -136,7 +176,7 @@ fn opaque_tag(body: &[u8], volatile: &[String]) -> String {
     format!("{:x}", hash.finalize())
 }
 
-fn if_none_match_hits(presented: &[HeaderValue], current: &[u8]) -> bool {
+pub(crate) fn if_none_match_hits(presented: &[HeaderValue], current: &[u8]) -> bool {
     if let [only] = presented
         && only.as_bytes().trim_ascii() == b"*"
     {

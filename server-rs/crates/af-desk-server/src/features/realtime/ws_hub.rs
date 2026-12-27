@@ -1,6 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use af_desk_db::{DeskDb, EventRecord, normalize_provider_id};
@@ -181,10 +182,17 @@ async fn drain_ws_events_to_head(
     cursor_seq: &mut i64,
     progress_gate: &mut TerminalProgressGate,
     is_replay: bool,
+    window_hint: Option<(i64, Option<i64>)>,
 ) -> Result<(), ()> {
-    let Ok((target, min_seq)) = run_db(ctx.db, |d| Ok((d.head_seq()?, d.min_event_seq()?))).await
-    else {
-        return Ok(());
+    let (target, min_seq) = if let Some((hint_target, hint_min)) = window_hint
+        && hint_target >= *cursor_seq
+    {
+        (hint_target, hint_min)
+    } else {
+        let Ok(pair) = run_db(ctx.db, |d| Ok((d.head_seq()?, d.min_event_seq()?))).await else {
+            return Ok(());
+        };
+        pair
     };
 
     if *cursor_seq > target {
@@ -409,9 +417,9 @@ async fn run_main_ws(
 
     let mut cursor_seq = head_seq;
     let mut progress_gate = TerminalProgressGate::default();
-    let reconcile_interval = realtime
-        .ws_reconcile_interval()
-        .unwrap_or(WS_RECONCILE_INTERVAL);
+    let explicit_reconcile_interval = realtime.ws_reconcile_interval();
+    let explicit_reconcile = explicit_reconcile_interval.is_some();
+    let reconcile_interval = explicit_reconcile_interval.unwrap_or(WS_RECONCILE_INTERVAL);
     let mut reconcile_ticker = tokio::time::interval(reconcile_interval);
     reconcile_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     reconcile_ticker.tick().await;
@@ -495,6 +503,7 @@ async fn run_main_ws(
                                 &mut cursor_seq,
                                 &mut progress_gate,
                                 true,
+                                None,
                             )
                             .await
                             .is_err()
@@ -522,12 +531,16 @@ async fn run_main_ws(
             ev = db_rx.recv() => {
                 match ev {
                     Ok(()) | Err(RecvError::Lagged(_)) => {
+                        let hint = realtime
+                            .last_event_window()
+                            .filter(|(target, _)| *target > cursor_seq);
                         if drain_ws_events_to_head(
                             ws,
                             &drain_ctx,
                             &mut cursor_seq,
                             &mut progress_gate,
                             false,
+                            hint,
                         )
                         .await
                         .is_err()
@@ -581,6 +594,7 @@ async fn run_main_ws(
                             &mut cursor_seq,
                             &mut progress_gate,
                             true,
+                            None,
                         )
                         .await
                         .is_err()
@@ -633,17 +647,28 @@ async fn run_main_ws(
                 }
             }
             _ = reconcile_ticker.tick() => {
-                if drain_ws_events_to_head(
-                    ws,
-                    &drain_ctx,
-                    &mut cursor_seq,
-                    &mut progress_gate,
-                    false,
-                )
-                .await
-                .is_err()
-                {
-                    break;
+                let known_ahead = realtime.last_broadcast_seq.load(Ordering::Acquire) > cursor_seq;
+                if explicit_reconcile || known_ahead {
+                    let hint = if explicit_reconcile {
+                        None
+                    } else {
+                        realtime
+                            .last_event_window()
+                            .filter(|(target, _)| *target > cursor_seq)
+                    };
+                    if drain_ws_events_to_head(
+                        ws,
+                        &drain_ctx,
+                        &mut cursor_seq,
+                        &mut progress_gate,
+                        false,
+                        hint,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
                 }
             }
         }

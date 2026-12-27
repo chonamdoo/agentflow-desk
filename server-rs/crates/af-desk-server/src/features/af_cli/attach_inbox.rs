@@ -682,6 +682,39 @@ impl AfAttachReadView for AfAttachRead {
             &self.pr_notices,
         )
     }
+
+    fn snapshot_state_digest(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        let attach = attach_contract_json(self.supervisor.as_deref());
+        if let Ok(encoded) = serde_json::to_vec(&attach) {
+            hasher.update((encoded.len() as u64).to_le_bytes());
+            hasher.update(&encoded);
+        } else {
+            return None;
+        }
+        if let Some(supervisor) = self.supervisor.as_deref() {
+            hasher.update([u8::from(supervisor.is_class_b_off())]);
+            let conflicts = supervisor.conflicts().items();
+            if let Ok(encoded) = serde_json::to_vec(&conflicts) {
+                hasher.update((encoded.len() as u64).to_le_bytes());
+                hasher.update(&encoded);
+            } else {
+                return None;
+            }
+        } else {
+            hasher.update([2u8]);
+        }
+        let notices = self.pr_notices.borrow();
+        if let Ok(encoded) = serde_json::to_vec(&*notices) {
+            hasher.update((encoded.len() as u64).to_le_bytes());
+            hasher.update(&encoded);
+        } else {
+            return None;
+        }
+        Some(format!("{:x}", hasher.finalize()))
+    }
 }
 
 const DB_NOTIFY_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(150);

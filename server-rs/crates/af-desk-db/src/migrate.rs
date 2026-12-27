@@ -144,6 +144,14 @@ impl DeskDb {
         self.handle.with_conn(f)
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn set_test_select_counter(
+        &self,
+        counter: Option<Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Result<(), DbError> {
+        self.handle.set_select_counter(counter)
+    }
+
     pub(crate) fn with_search_conn<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, DbError>,

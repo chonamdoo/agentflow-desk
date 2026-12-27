@@ -2104,6 +2104,11 @@ impl RunningServer {
         self.state.batch4_state.set_ws_reconcile_interval(interval);
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_db(&self) -> Option<Arc<DeskDb>> {
+        self.state.db.clone()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_delegation_poll_interval(&self, interval: Option<Duration>) {
         self.state
@@ -5000,13 +5005,37 @@ async fn dispatch_authenticated(
             let missing = authorized
                 .missing_answer(args.csp_host.as_deref(), args.skip_csp)
                 .map(|answer| attach_cookie(answer, args.set_cookie.clone()));
+            let is_head = args.parts.method == Method::HEAD;
+            let is_mutation = !matches!(
+                args.parts.method,
+                Method::GET | Method::HEAD | Method::OPTIONS
+            );
+            let accept_encoding: Vec<HeaderValue> = args
+                .parts
+                .headers
+                .get_all(http::header::ACCEPT_ENCODING)
+                .iter()
+                .cloned()
+                .collect();
             let revalidation = (args.parts.method == Method::GET)
                 .then(|| crate::features::read_api::etag::presented(&args.parts.headers));
+            let snapshot_ctx = crate::features::read_api::snapshot::SnapshotRevalidateCtx {
+                presented: revalidation.clone().unwrap_or_default(),
+                cache: Arc::clone(&state.batch4_state.snapshot_etag_cache),
+                snapshot_revision: state.batch4_state.snapshot_revision(),
+                allow_fast_304: revalidation.is_some() && !authorized.strip_foreign_items,
+            };
             let response = crate::mobile_project_guard::with_request_scope(
                 authorized.scope.clone(),
-                Box::pin(dispatch_in_request_scope(args, state)),
+                crate::features::read_api::snapshot::with_revalidate_ctx(
+                    snapshot_ctx,
+                    Box::pin(dispatch_in_request_scope(args, state)),
+                ),
             )
             .await?;
+            if is_mutation {
+                state.batch4_state.bump_snapshot_revision();
+            }
             let is_refused =
                 response.status().is_client_error() || response.status().is_server_error();
             if let Some(missing) = missing.filter(|_| is_refused) {
@@ -5022,12 +5051,18 @@ async fn dispatch_authenticated(
             } else {
                 response
             };
-            match revalidation {
+            let response = match revalidation {
                 Some(presented) => {
-                    crate::features::read_api::etag::revalidate(&presented, response).await
+                    crate::features::read_api::etag::revalidate(&presented, response).await?
                 }
-                None => Ok(response),
-            }
+                None => response,
+            };
+            crate::features::read_api::http_compress::maybe_gzip_response(
+                &accept_encoding,
+                response,
+                is_head,
+            )
+            .await
         }
         Err(denial) => Ok(finalize_local_response(
             attach_cookie(*denial, args.set_cookie),
@@ -5080,6 +5115,7 @@ async fn dispatch_in_request_scope(
 
     if !proxy_only
         && state.db.is_some()
+        && capability::match_route(&parts.method, &decoded_path).is_some()
         && let Some(resp) = capability::gate(
             &parts.method,
             &decoded_path,

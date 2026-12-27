@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
@@ -31,6 +31,50 @@ pub struct RealtimeEvent {
     pub payload: Value,
 }
 
+const SNAPSHOT_ETAG_CACHE_MAX_ENTRIES: usize = 32;
+
+#[derive(Debug, Clone)]
+pub struct CachedSnapshotEtag {
+    pub rev_key: [u8; 32],
+    pub etag_opaque: String,
+    pub locale: &'static str,
+    pub expires_at_ms: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct SnapshotEtagCache {
+    entries: std::sync::Mutex<Vec<CachedSnapshotEtag>>,
+}
+
+impl SnapshotEtagCache {
+    pub fn lookup(&self, rev_key: &[u8; 32], now_ms: u64) -> Option<CachedSnapshotEtag> {
+        let guard = self.entries.lock().ok()?;
+        guard
+            .iter()
+            .find(|entry| {
+                entry.rev_key == *rev_key && entry.expires_at_ms.is_none_or(|exp| now_ms < exp)
+            })
+            .cloned()
+    }
+
+    pub fn insert(&self, entry: CachedSnapshotEtag) {
+        let Ok(mut guard) = self.entries.lock() else {
+            return;
+        };
+        if let Some(pos) = guard
+            .iter()
+            .position(|existing| existing.rev_key == entry.rev_key)
+        {
+            guard.remove(pos);
+        }
+        guard.push(entry);
+        if guard.len() > SNAPSHOT_ETAG_CACHE_MAX_ENTRIES {
+            let overflow = guard.len() - SNAPSHOT_ETAG_CACHE_MAX_ENTRIES;
+            guard.drain(0..overflow);
+        }
+    }
+}
+
 pub struct Batch4State {
     pub events_tx: broadcast::Sender<RealtimeEvent>,
     pub ephemeral_tx: broadcast::Sender<EphemeralEvent>,
@@ -39,6 +83,9 @@ pub struct Batch4State {
     pub db_notify_tx: broadcast::Sender<()>,
     pub personal_capability_tx: broadcast::Sender<()>,
     pub last_broadcast_seq: AtomicI64,
+    last_event_window: std::sync::Mutex<Option<(i64, Option<i64>)>>,
+    pub snapshot_revision: AtomicU64,
+    pub snapshot_etag_cache: Arc<SnapshotEtagCache>,
     pub computer_use: Arc<ComputerUseManager>,
     pub pty_sessions: Arc<PtySessionRegistry>,
     publish_lock: Mutex<()>,
@@ -69,6 +116,9 @@ impl Default for Batch4State {
             db_notify_tx,
             personal_capability_tx,
             last_broadcast_seq: AtomicI64::new(0),
+            last_event_window: std::sync::Mutex::new(None),
+            snapshot_revision: AtomicU64::new(1),
+            snapshot_etag_cache: Arc::new(SnapshotEtagCache::default()),
             computer_use: Arc::new(ComputerUseManager::new()),
             pty_sessions: Arc::new(PtySessionRegistry::new()),
             publish_lock: Mutex::new(()),
@@ -118,6 +168,7 @@ impl Batch4State {
     }
 
     pub fn invalidate_provider_login_status(&self, provider_id: &str) {
+        self.bump_snapshot_revision();
         let cache = self
             .setup_status_cache
             .lock()
@@ -129,8 +180,27 @@ impl Batch4State {
     }
 
     pub fn set_host_mode(&self, handle: Option<crate::routes_wave0::HostModeHandle>) {
+        self.bump_snapshot_revision();
         if let Ok(mut guard) = self.host_mode.lock() {
             *guard = handle;
+        }
+    }
+
+    pub fn bump_snapshot_revision(&self) -> u64 {
+        self.snapshot_revision.fetch_add(1, Ordering::Release) + 1
+    }
+
+    pub fn snapshot_revision(&self) -> u64 {
+        self.snapshot_revision.load(Ordering::Acquire)
+    }
+
+    pub fn last_event_window(&self) -> Option<(i64, Option<i64>)> {
+        self.last_event_window.lock().ok().and_then(|guard| *guard)
+    }
+
+    fn set_last_event_window(&self, window: Option<(i64, Option<i64>)>) {
+        if let Ok(mut guard) = self.last_event_window.lock() {
+            *guard = window;
         }
     }
 
@@ -188,6 +258,7 @@ impl Batch4State {
     }
 
     pub fn publish_computed_af_inbox(&self, items: Vec<af_desk_db::InboxItemRecord>) {
+        self.bump_snapshot_revision();
         let _ = self.af_inbox_tx.send(items);
     }
 
@@ -198,6 +269,7 @@ impl Batch4State {
     }
 
     pub fn publish_personal_capability_changed(&self) {
+        self.bump_snapshot_revision();
         let _ = self.personal_capability_tx.send(());
     }
 
@@ -206,6 +278,7 @@ impl Batch4State {
     }
 
     pub fn notify_db_changed(&self) {
+        self.bump_snapshot_revision();
         let _ = self.db_notify_tx.send(());
     }
 
@@ -227,7 +300,9 @@ impl Batch4State {
 /// under a single-publisher lock, broadcasting every page in strict `seq` order.
 pub async fn sync_db_events_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4State>) {
     let _guard = realtime.publish_lock.lock().await;
-    let Ok(target) = run_db(db, |d| d.head_seq()).await else {
+    let Ok((target, min_seq)) = run_db(db, |d| Ok((d.head_seq()?, d.min_event_seq()?))).await
+    else {
+        realtime.set_last_event_window(None);
         realtime.notify_db_changed();
         return;
     };
@@ -275,6 +350,7 @@ pub async fn sync_db_events_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4St
     }
 
     let published_seq = realtime.last_broadcast_seq.load(Ordering::Acquire);
+    realtime.set_last_event_window(Some((target.max(published_seq), min_seq)));
     if published_seq > 0 {
         let _ = run_db(db, move |d| {
             d.record_projection_mark("realtime_hub", published_seq)

@@ -216,6 +216,7 @@ pub struct ModelDiscoveryCache {
     home_override: Option<PathBuf>,
     path_override: Option<String>,
     live_discovery_disabled: AtomicBool,
+    revision: std::sync::atomic::AtomicU64,
     on_updated: Mutex<Option<ProvidersUpdatedNotifier>>,
 }
 
@@ -254,6 +255,7 @@ impl ModelDiscoveryCache {
             home_override,
             path_override,
             live_discovery_disabled: AtomicBool::new(live_discovery_disabled),
+            revision: std::sync::atomic::AtomicU64::new(1),
             on_updated: Mutex::new(None),
         }
     }
@@ -337,9 +339,14 @@ impl ModelDiscoveryCache {
             .is_some_and(|last| now_instant.saturating_duration_since(last) < FAILED_RETRY_COOLDOWN)
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     fn upsert_and_persist(&self, data_dir: &Path, entry: CachedProviderModels) {
         let snapshot = if let Ok(mut guard) = self.entries.lock() {
             guard.insert(entry.provider.clone(), entry);
+            self.revision.fetch_add(1, Ordering::Release);
             guard.clone()
         } else {
             return;
@@ -883,6 +890,7 @@ impl ModelDiscoveryCache {
             .await;
             if let Ok(mut entries) = self.account_models.lock() {
                 entries.insert(account_id.to_owned(), entry.clone());
+                self.revision.fetch_add(1, Ordering::Release);
             }
             entry
         };
