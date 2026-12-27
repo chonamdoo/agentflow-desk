@@ -556,63 +556,6 @@ pub struct StartSideChatResponse {
     pub session_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompletionCheckCommand {
-    pub command: String,
-    #[serde(default)]
-    pub timeout_sec: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionChecksConfig {
-    #[serde(default)]
-    pub commands: Vec<CompletionCheckCommand>,
-    #[serde(default)]
-    pub until_pass: Option<bool>,
-    #[serde(default)]
-    pub max_rounds: Option<u32>,
-}
-
-fn deserialize_optional_session_checks<'de, D>(
-    deserializer: D,
-) -> Result<Option<SessionChecksConfig>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw = Option::<Value>::deserialize(deserializer)?;
-    let Some(Value::Object(obj)) = raw else {
-        return Ok(None);
-    };
-    let commands = obj
-        .get("commands")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|entry| {
-                    let item = entry.as_object()?;
-                    let command = item.get("command").and_then(Value::as_str)?.trim();
-                    (!command.is_empty()).then(|| CompletionCheckCommand {
-                        command: command.to_string(),
-                        timeout_sec: item.get("timeoutSec").and_then(Value::as_u64),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let until_pass = obj.get("untilPass").and_then(Value::as_bool);
-    let max_rounds = obj
-        .get("maxRounds")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok());
-    Ok(Some(SessionChecksConfig {
-        commands,
-        until_pass,
-        max_rounds,
-    }))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompletionCheckTone {
@@ -668,6 +611,8 @@ pub struct CompletionCheckItem {
     #[serde(default)]
     pub updated_at: Option<String>,
 }
+
+const KNOWN_COMPLETION_CHECK_STATUSES: &[&str] = &["passed", "failed", "not_run"];
 
 const KNOWN_COMPLETION_CHECK_REASONS: &[&str] = &[
     "limit_reached",
@@ -771,6 +716,13 @@ impl CompletionCheckItem {
 
     pub fn tone(&self) -> CompletionCheckTone {
         if self
+            .status
+            .as_deref()
+            .is_some_and(|s| !KNOWN_COMPLETION_CHECK_STATUSES.contains(&s))
+        {
+            return CompletionCheckTone::NotRun;
+        }
+        if self
             .reason
             .as_deref()
             .is_some_and(|r| !KNOWN_COMPLETION_CHECK_REASONS.contains(&r))
@@ -848,12 +800,6 @@ pub struct Session {
     pub archived_at: Option<String>,
     #[serde(default)]
     pub af_run: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_optional_session_checks",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub checks: Option<SessionChecksConfig>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -2040,10 +1986,23 @@ mod tests {
             json!({ "kind": "completion_check", "chainId": "cc-u2", "state": "reported", "status": "future_status" }),
             json!({ "kind": "completion_check", "chainId": "cc-u3", "state": "reported", "status": "passed", "reason": "future_reason" }),
             json!({ "kind": "completion_check", "chainId": "cc-u4", "state": "reported", "status": "failed", "reason": "stopped", "stoppedBy": "future_stop" }),
+            json!({ "kind": "completion_check", "chainId": "cc-u5", "state": "check_running", "status": "future_status" }),
+            json!({ "kind": "completion_check", "chainId": "cc-u6", "state": "check_pending", "status": "future_status" }),
+            json!({ "kind": "completion_check", "chainId": "cc-u7", "state": "retry_queued", "status": "future_status" }),
+            json!({ "kind": "completion_check", "chainId": "cc-u8", "state": "retry_running", "status": "future_status" }),
         ] {
             let item = CompletionCheckItem::from_value(&unknown).expect("unknown degrades");
             assert_eq!(item.tone(), CompletionCheckTone::NotRun, "{unknown}");
         }
+
+        let active = CompletionCheckItem::from_value(&json!({
+            "kind": "completion_check",
+            "chainId": "cc-active",
+            "state": "check_running",
+            "status": null
+        }))
+        .expect("active item");
+        assert_eq!(active.tone(), CompletionCheckTone::Active);
 
         assert_eq!(
             CompletionCheckItem::from_value(&json!({ "kind": "todo_list", "id": "t-1" })),
@@ -2053,42 +2012,5 @@ mod tests {
             CompletionCheckItem::from_value(&json!({ "kind": "completion_check" })),
             None
         );
-    }
-
-    #[test]
-    fn session_checks_decode_leniently_for_present_absent_null_and_unknown_shapes() {
-        let present: Session = serde_json::from_value(json!({
-            "id": "s-cc-1",
-            "projectId": "p-1",
-            "role": "agent",
-            "status": "idle",
-            "checks": {
-                "commands": [
-                    { "command": "cargo test", "timeoutSec": 120, "extra": 1 },
-                    { "command": "  " },
-                    42
-                ],
-                "untilPass": true,
-                "maxRounds": 2,
-                "futureKey": true
-            }
-        }))
-        .expect("session with checks");
-        let checks = present.checks.expect("checks config");
-        assert_eq!(checks.commands.len(), 1);
-        assert_eq!(checks.commands[0].command, "cargo test");
-        assert_eq!(checks.commands[0].timeout_sec, Some(120));
-        assert_eq!(checks.until_pass, Some(true));
-        assert_eq!(checks.max_rounds, Some(2));
-
-        for raw in [
-            json!({ "id": "s-a", "status": "idle" }),
-            json!({ "id": "s-b", "status": "idle", "checks": null }),
-            json!({ "id": "s-c", "status": "idle", "checks": [] }),
-            json!({ "id": "s-d", "status": "idle", "checks": "bad" }),
-        ] {
-            let session: Session = serde_json::from_value(raw).expect("lenient session checks");
-            assert_eq!(session.checks, None);
-        }
     }
 }

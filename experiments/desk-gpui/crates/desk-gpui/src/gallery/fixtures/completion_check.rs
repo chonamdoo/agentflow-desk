@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use desk_protocol::{SessionCheckUsageSummary, TokenCountsSummary};
+use desk_protocol::SessionCheckUsageSummary;
 use gpui::{AppContext, IntoElement};
 use serde_json::{Value, json};
 
@@ -85,10 +85,7 @@ fn failed(fx: &mut FixtureCx) -> GalleryView {
             turns: 3,
             unknown_turns: 0,
             usage_status: "observed".to_string(),
-            totals: Some(TokenCountsSummary {
-                total_tokens: 12345,
-                ..Default::default()
-            }),
+            total_tokens: Some(12345),
         }),
     )
 }

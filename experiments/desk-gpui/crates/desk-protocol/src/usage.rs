@@ -484,7 +484,7 @@ pub struct SessionCheckUsageSummary {
     #[serde(default, deserialize_with = "null_to_default")]
     pub usage_status: String,
     #[serde(default)]
-    pub totals: Option<TokenCountsSummary>,
+    pub total_tokens: Option<u64>,
 }
 
 fn deserialize_optional_completion_check_usage<'de, D>(
@@ -514,15 +514,16 @@ where
         .map(str::trim)
         .unwrap_or("unknown")
         .to_string();
-    let totals = obj
+    let total_tokens = obj
         .get("totals")
-        .filter(|v| v.is_object())
-        .and_then(|v| serde_json::from_value::<TokenCountsSummary>(v.clone()).ok());
+        .and_then(serde_json::Value::as_object)
+        .and_then(|totals| totals.get("totalTokens"))
+        .and_then(serde_json::Value::as_u64);
     Ok(Some(SessionCheckUsageSummary {
         turns,
         unknown_turns,
         usage_status,
-        totals,
+        total_tokens,
     }))
 }
 
@@ -1727,7 +1728,7 @@ mod tests {
         assert_eq!(cc.turns, 2);
         assert_eq!(cc.unknown_turns, 0);
         assert_eq!(cc.usage_status, "observed");
-        assert_eq!(cc.totals.expect("totals").total_tokens, 1200);
+        assert_eq!(cc.total_tokens, Some(1200));
 
         let partial: UsageSessionSummary = serde_json::from_value(serde_json::json!({
             "sessionId": "s-2",
@@ -1739,9 +1740,53 @@ mod tests {
             }
         }))
         .expect("partial");
+        let cc = partial.completion_checks.expect("partial");
+        assert_eq!(cc.usage_status, "partial");
+        assert_eq!(cc.total_tokens, Some(500));
+
+        let partial_missing_total: UsageSessionSummary =
+            serde_json::from_value(serde_json::json!({
+                "sessionId": "s-2b",
+                "completionChecks": {
+                    "turns": 2,
+                    "unknownTurns": 1,
+                    "usageStatus": "partial",
+                    "totals": { "turns": 1 }
+                }
+            }))
+            .expect("partial missing totalTokens");
+        let cc = partial_missing_total.completion_checks.expect("partial");
+        assert_eq!(cc.usage_status, "partial");
+        assert_eq!(cc.total_tokens, None);
+
+        let null_total: UsageSessionSummary = serde_json::from_value(serde_json::json!({
+            "sessionId": "s-2c",
+            "completionChecks": {
+                "turns": 1,
+                "unknownTurns": 0,
+                "usageStatus": "observed",
+                "totals": { "turns": 1, "totalTokens": null }
+            }
+        }))
+        .expect("null totalTokens");
         assert_eq!(
-            partial.completion_checks.expect("partial").usage_status,
-            "partial"
+            null_total.completion_checks.expect("null").total_tokens,
+            None
+        );
+
+        let zero_total: UsageSessionSummary = serde_json::from_value(serde_json::json!({
+            "sessionId": "s-2d",
+            "completionChecks": {
+                "turns": 1,
+                "unknownTurns": 0,
+                "usageStatus": "observed",
+                "totals": { "turns": 1, "totalTokens": 0 }
+            }
+        }))
+        .expect("zero totalTokens");
+        assert_eq!(
+            zero_total.completion_checks.expect("zero").total_tokens,
+            Some(0)
         );
 
         let unknown: UsageSessionSummary = serde_json::from_value(serde_json::json!({
@@ -1756,7 +1801,7 @@ mod tests {
         .expect("unknown");
         let cc = unknown.completion_checks.expect("unknown");
         assert_eq!(cc.usage_status, "unknown");
-        assert_eq!(cc.totals, None);
+        assert_eq!(cc.total_tokens, None);
 
         for raw in [
             serde_json::json!({ "sessionId": "s-a" }),

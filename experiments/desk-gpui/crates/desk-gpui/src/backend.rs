@@ -15286,9 +15286,8 @@ fn format_other_item(
             genui_blocks: None,
         });
     }
-    if lower_kind == "completion_check"
-        && let Some(check) = completion_check::from_item(v)
-    {
+    if lower_kind == "completion_check" {
+        let check = completion_check::from_item(v)?;
         let lang = crate::ui_components::nara::NaraDisplayLang::Ko;
         return Some(ThreadItemView {
             id,
@@ -16880,7 +16879,6 @@ mod tests {
             forked_from: None,
             archived_at: None,
             af_run: None,
-            checks: None,
             created_at: "2026-11-26T20:00:00Z".to_string(),
             updated_at: "2026-11-26T20:00:00Z".to_string(),
             ended_at: None,
@@ -21699,6 +21697,37 @@ Idle: 2
             assert_eq!(shown[0].1.failures.len(), 1, "{provider}");
             assert!(checks_for(provider, vec![reply()]).is_empty(), "{provider}");
         }
+    }
+
+    #[test]
+    fn malformed_completion_check_never_falls_through_to_other_item() {
+        let malformed = make_record(
+            "t1",
+            2,
+            serde_json::from_value(serde_json::json!({
+                "kind": "completion_check",
+                "summary": "should stay gated",
+                "message": "should not leak",
+                "text": "should return none"
+            }))
+            .expect("malformed completion_check"),
+        );
+        let mut dated_user_days = HashSet::new();
+        assert!(item_to_view(&malformed, None, &mut dated_user_days).is_none());
+
+        let shown = build_thread_items(&SessionSnapshot {
+            seq: 1,
+            session: sample_session(),
+            project_archived: false,
+            threads: vec![],
+            turns: vec![],
+            items: vec![malformed],
+            work_items: vec![],
+            earlier_turns: 0,
+            has_more_turns: None,
+            focused: None,
+        });
+        assert!(shown.is_empty());
     }
 
     #[test]

@@ -147,12 +147,13 @@ pub fn find_jump_anchor_row_index(
     item_thread_ids: &HashMap<String, String>,
     target_thread_id: &str,
     target_item_id: &str,
+    show_completion_checks: bool,
 ) -> Option<(usize, String)> {
     let tid = target_thread_id.trim();
     let iid = target_item_id.trim();
     let visible: Vec<(usize, &ThreadItemView)> = items
         .iter()
-        .filter(|item| is_visible_thread_item(item))
+        .filter(|item| is_visible_thread_item_for(item, show_completion_checks))
         .enumerate()
         .collect();
     if !iid.is_empty() {
@@ -5932,6 +5933,7 @@ impl ThreadPane {
         self.session_provider = None;
         self.session_autonomy = None;
         self.session_context_usage = None;
+        self.session_completion_check_usage = None;
         self.close_composer_tools();
         self.context_panel_expanded = false;
         self.compaction_policy_pending = false;
@@ -6457,6 +6459,7 @@ impl ThreadPane {
             self.work_items_session_id = None;
             self.reset_work_items_session_ui_state();
             self.session_context_usage = None;
+            self.session_completion_check_usage = None;
             self.context_panel_expanded = false;
             self.compaction_policy_pending = false;
             self.compaction_threshold_draft_percent = None;
@@ -6661,6 +6664,7 @@ impl ThreadPane {
                     &items,
                     self.search_composer.text(),
                     self.completion_checks_available,
+                    self.display_lang,
                 );
                 update_thread_list(
                     state,
@@ -6789,6 +6793,7 @@ impl ThreadPane {
             &self.item_thread_ids,
             &anchor.thread_id,
             &anchor.anchor_item_id,
+            self.completion_checks_available,
         )?;
         if self.search_open {
             self.reset_transcript_search();
@@ -6924,6 +6929,7 @@ impl ThreadPane {
             &self.items,
             query,
             self.completion_checks_available,
+            self.display_lang,
         );
         let count = self.search_match_indices.len();
         if let Some(state) = &self.search_list_state {
@@ -7057,28 +7063,11 @@ impl ThreadPane {
     }
 
     fn format_transcript(&self) -> String {
-        let mut lines = Vec::new();
-        for item in &self.items {
-            if item.role_kind == ThreadRoleKind::HookSummary {
-                continue;
-            }
-            if matches!(item.role_kind, ThreadRoleKind::CompletionCheck(_))
-                && !self.completion_checks_available
-            {
-                continue;
-            }
-            let body = item.body.trim();
-            if body.is_empty() {
-                continue;
-            }
-            let speaker = match item.role_kind {
-                ThreadRoleKind::User => "나",
-                ThreadRoleKind::Assistant => "에이전트",
-                _ => item.badge.as_str(),
-            };
-            lines.push(format!("[{speaker}]\n{body}"));
-        }
-        lines.join("\n\n")
+        format_transcript_items(
+            &self.items,
+            self.completion_checks_available,
+            self.display_lang,
+        )
     }
 
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -12670,6 +12659,39 @@ fn render_assistant_message(
     .into_any_element()
 }
 
+fn format_transcript_items(
+    items: &[ThreadItemView],
+    completion_checks_available: bool,
+    display_lang: crate::ui_components::nara::NaraDisplayLang,
+) -> String {
+    let mut lines = Vec::new();
+    for item in items {
+        if item.role_kind == ThreadRoleKind::HookSummary {
+            continue;
+        }
+        if let ThreadRoleKind::CompletionCheck(check) = &item.role_kind {
+            if !completion_checks_available {
+                continue;
+            }
+            let speaker = completion_check::title(check, display_lang);
+            let body = completion_check::plain_text(check, display_lang);
+            lines.push(format!("[{speaker}]\n{body}"));
+            continue;
+        }
+        let body = item.body.trim();
+        if body.is_empty() {
+            continue;
+        }
+        let speaker = match item.role_kind {
+            ThreadRoleKind::User => "나",
+            ThreadRoleKind::Assistant => "에이전트",
+            _ => item.badge.as_str(),
+        };
+        lines.push(format!("[{speaker}]\n{body}"));
+    }
+    lines.join("\n\n")
+}
+
 fn is_visible_thread_item(item: &ThreadItemView) -> bool {
     is_visible_thread_item_for(item, false)
 }
@@ -12716,13 +12738,19 @@ fn visible_thread_item_at_for(
 
 #[cfg(test)]
 fn search_matching_thread_indices(items: &[ThreadItemView], query: &str) -> Vec<usize> {
-    search_matching_thread_indices_for(items, query, false)
+    search_matching_thread_indices_for(
+        items,
+        query,
+        false,
+        crate::ui_components::nara::NaraDisplayLang::Ko,
+    )
 }
 
 fn search_matching_thread_indices_for(
     items: &[ThreadItemView],
     query: &str,
     show_completion_checks: bool,
+    lang: crate::ui_components::nara::NaraDisplayLang,
 ) -> Vec<usize> {
     if query.trim().is_empty() {
         return Vec::new();
@@ -12731,9 +12759,19 @@ fn search_matching_thread_indices_for(
         .iter()
         .enumerate()
         .filter(|(_, item)| {
-            is_visible_thread_item_for(item, show_completion_checks)
-                && (matches_chat_search(query, &item.body)
-                    || matches_chat_search(query, &item.badge))
+            if !is_visible_thread_item_for(item, show_completion_checks) {
+                return false;
+            }
+            match &item.role_kind {
+                ThreadRoleKind::CompletionCheck(check) => {
+                    matches_chat_search(query, completion_check::title(check, lang))
+                        || matches_chat_search(query, &completion_check::plain_text(check, lang))
+                }
+                _ => {
+                    matches_chat_search(query, &item.body)
+                        || matches_chat_search(query, &item.badge)
+                }
+            }
         })
         .map(|(ix, _)| ix)
         .collect()
@@ -17867,20 +17905,51 @@ mod tests {
         thread_ids.insert("item-3".to_string(), "thr-b".to_string());
 
         assert_eq!(
-            find_jump_anchor_row_index(&items, &thread_ids, "thr-b", "item-3"),
+            find_jump_anchor_row_index(&items, &thread_ids, "thr-b", "item-3", false),
             Some((2, "item-3".to_string()))
         );
         assert_eq!(
-            find_jump_anchor_row_index(&items, &thread_ids, "", "item-2"),
+            find_jump_anchor_row_index(&items, &thread_ids, "", "item-2", false),
             Some((1, "item-2".to_string()))
         );
         assert_eq!(
-            find_jump_anchor_row_index(&items, &thread_ids, "thr-b", "hidden-item"),
+            find_jump_anchor_row_index(&items, &thread_ids, "thr-b", "hidden-item", false),
             Some((2, "item-3".to_string()))
         );
         assert_eq!(
-            find_jump_anchor_row_index(&items, &thread_ids, "thr-missing", "missing"),
+            find_jump_anchor_row_index(&items, &thread_ids, "thr-missing", "missing", false),
             None
+        );
+
+        let check = completion_check::from_item(&serde_json::json!({
+            "kind": "completion_check",
+            "chainId": "cc-above",
+            "state": "reported",
+            "status": "passed",
+            "returnedCount": 0,
+            "maxReturns": 3
+        }))
+        .expect("check above target");
+        let mut with_check = vec![ThreadItemView {
+            id: "cc-above".to_string(),
+            badge: "검사 통과".to_string(),
+            role_kind: ThreadRoleKind::CompletionCheck(Arc::new(check)),
+            body: "검사 통과 — 자동 반환 0/3회".to_string(),
+            meta: None,
+            error_summary: None,
+            file_evidence: None,
+            genui_blocks: None,
+        }];
+        with_check.extend(items);
+        thread_ids.insert("cc-above".to_string(), "thr-a".to_string());
+
+        assert_eq!(
+            find_jump_anchor_row_index(&with_check, &thread_ids, "thr-b", "item-3", false),
+            Some((2, "item-3".to_string()))
+        );
+        assert_eq!(
+            find_jump_anchor_row_index(&with_check, &thread_ids, "thr-b", "item-3", true),
+            Some((3, "item-3".to_string()))
         );
     }
 
@@ -19138,10 +19207,56 @@ mod tests {
             visible_thread_item_at_for(&items, 1, true).map(|(_, it)| it.id.as_str()),
             Some("cc-gate")
         );
-        assert!(search_matching_thread_indices_for(&items, "검사", false).is_empty());
+        assert!(
+            search_matching_thread_indices_for(
+                &items,
+                "검사",
+                false,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .is_empty()
+        );
         assert_eq!(
-            search_matching_thread_indices_for(&items, "검사", true),
+            search_matching_thread_indices_for(
+                &items,
+                "검사",
+                true,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            ),
             vec![1]
+        );
+        assert_eq!(
+            search_matching_thread_indices_for(
+                &items,
+                "Checks passed",
+                true,
+                crate::ui_components::nara::NaraDisplayLang::En
+            ),
+            vec![1]
+        );
+        assert!(
+            !format_transcript_items(
+                &items,
+                false,
+                crate::ui_components::nara::NaraDisplayLang::En
+            )
+            .contains("Checks passed")
+        );
+        assert!(
+            format_transcript_items(
+                &items,
+                true,
+                crate::ui_components::nara::NaraDisplayLang::En
+            )
+            .contains("[Checks passed]\nChecks passed — Auto-returns 0/3 · Auto-turns 0")
+        );
+        assert!(
+            format_transcript_items(
+                &items,
+                true,
+                crate::ui_components::nara::NaraDisplayLang::Ko
+            )
+            .contains("[검사 통과]\n검사 통과 — 자동 반환 0/3회 · 자동 턴 0회")
         );
     }
 }

@@ -29034,7 +29034,6 @@ mod tests {
                 forked_from: None,
                 archived_at: archived.then(|| "2026-11-27T00:00:00Z".to_string()),
                 af_run: None,
-                checks: None,
                 created_at: updated_at.to_string(),
                 updated_at: updated_at.to_string(),
                 ended_at: None,

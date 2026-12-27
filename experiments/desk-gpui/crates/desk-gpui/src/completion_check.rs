@@ -7,6 +7,127 @@ use crate::theme::{
 };
 use crate::ui_components::nara::NaraDisplayLang;
 
+const MAX_DISPLAY_TEXT_CHARS: usize = 280;
+const REDACTED_MARKER: &str = "[REDACTED]";
+const SECRET_FLAG_MARKERS: [&str; 12] = [
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "authorization",
+    "auth",
+    "credential",
+    "cookie",
+    "private_key",
+    "access_key",
+];
+
+fn normalize_secret_key(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '-'))
+        .replace('-', "_")
+        .to_ascii_lowercase()
+}
+
+fn is_secret_flag_key(raw: &str) -> bool {
+    let key = normalize_secret_key(raw);
+    SECRET_FLAG_MARKERS
+        .iter()
+        .any(|marker| key.contains(marker))
+}
+
+fn ends_quote(token: &str, quote: char) -> bool {
+    token.ends_with(quote) && !token.ends_with(&format!("\\{quote}"))
+}
+
+fn scrub_space_separated_secrets(input: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    let mut after_auth_colon = false;
+    let mut pending_quote: Option<char> = None;
+
+    for token in input.split_whitespace() {
+        if let Some(quote) = pending_quote {
+            if ends_quote(token, quote) {
+                pending_quote = None;
+            }
+            continue;
+        }
+        if redact_next {
+            redact_next = false;
+            if let Some(quote) = token.chars().next().filter(|c| *c == '"' || *c == '\'')
+                && !(token.len() > 1 && ends_quote(token, quote))
+            {
+                pending_quote = Some(quote);
+            }
+            out.push(REDACTED_MARKER.to_string());
+            continue;
+        }
+        let unquoted_lower = token
+            .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'))
+            .to_ascii_lowercase();
+        if after_auth_colon {
+            after_auth_colon = false;
+            if unquoted_lower == "bearer" || unquoted_lower == "basic" {
+                out.push(token.to_string());
+                redact_next = true;
+                continue;
+            }
+            out.push(REDACTED_MARKER.to_string());
+            continue;
+        }
+        if let Some((key, _val)) = token.split_once('=')
+            && is_secret_flag_key(key)
+        {
+            out.push(format!("{key}={REDACTED_MARKER}"));
+            continue;
+        }
+        if let Some((key, val)) = token.split_once(':')
+            && is_secret_flag_key(key)
+            && !token.contains("://")
+        {
+            if val.is_empty() && normalize_secret_key(key) == "authorization" {
+                out.push(token.to_string());
+                after_auth_colon = true;
+            } else {
+                out.push(format!("{key}:{REDACTED_MARKER}"));
+            }
+            continue;
+        }
+        if unquoted_lower == "bearer" || unquoted_lower == "basic" {
+            out.push(token.to_string());
+            redact_next = true;
+            continue;
+        }
+        if token.starts_with('-') && is_secret_flag_key(token) {
+            out.push(token.to_string());
+            redact_next = true;
+            continue;
+        }
+        out.push(token.to_string());
+    }
+    out.join(" ")
+}
+
+fn truncate_chars_ellipsis(input: &str, max_chars: usize) -> String {
+    if let Some((idx, _)) = input.char_indices().nth(max_chars) {
+        return format!("{}…", &input[..idx]);
+    }
+    input.to_string()
+}
+
+pub fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let scrubbed = scrub_space_separated_secrets(&collapsed);
+    let sanitized = desk_protocol::mcp::sanitize_mcp_error_message(&scrubbed);
+    truncate_chars_ellipsis(&sanitized, max_chars)
+}
+
 pub fn from_item(value: &Value) -> Option<CompletionCheckItem> {
     CompletionCheckItem::from_value(value)
 }
@@ -85,25 +206,34 @@ pub fn reason_text(item: &CompletionCheckItem, lang: NaraDisplayLang) -> Option<
     if let Some(reason) = item.reason.as_deref() {
         let label = match reason_label(reason, lang) {
             Some(known) => known.to_string(),
-            None => match lang {
-                NaraDisplayLang::Ko => format!("사유 확인 불가 ({reason})"),
-                NaraDisplayLang::En => format!("Unknown reason ({reason})"),
-            },
+            None => {
+                let safe = sanitize_display_text(reason, MAX_DISPLAY_TEXT_CHARS);
+                match lang {
+                    NaraDisplayLang::Ko => format!("사유 확인 불가 ({safe})"),
+                    NaraDisplayLang::En => format!("Unknown reason ({safe})"),
+                }
+            }
         };
         parts.push(label);
     }
     if let Some(stopped_by) = item.stopped_by.as_deref() {
         let label = match stopped_by_label(stopped_by, lang) {
             Some(known) => known.to_string(),
-            None => match lang {
-                NaraDisplayLang::Ko => format!("중단 사유 확인 불가 ({stopped_by})"),
-                NaraDisplayLang::En => format!("Unknown stop ({stopped_by})"),
-            },
+            None => {
+                let safe = sanitize_display_text(stopped_by, MAX_DISPLAY_TEXT_CHARS);
+                match lang {
+                    NaraDisplayLang::Ko => format!("중단 사유 확인 불가 ({safe})"),
+                    NaraDisplayLang::En => format!("Unknown stop ({safe})"),
+                }
+            }
         };
         parts.push(label);
     }
     if let Some(detail) = item.stop_detail.as_deref() {
-        parts.push(detail.to_string());
+        let safe = sanitize_display_text(detail, MAX_DISPLAY_TEXT_CHARS);
+        if !safe.is_empty() {
+            parts.push(safe);
+        }
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -135,8 +265,8 @@ pub fn returns_summary(item: &CompletionCheckItem, lang: NaraDisplayLang) -> Str
     }
 }
 
-fn format_with_commas(value: i64) -> String {
-    let digits = value.max(0).to_string();
+fn format_with_commas(value: u64) -> String {
+    let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (idx, ch) in digits.chars().rev().enumerate() {
         if idx > 0 && idx % 3 == 0 {
@@ -155,47 +285,53 @@ pub fn usage_text(
     if item.auto_turn_ids.is_empty() {
         return None;
     }
+    let unknown_line = || {
+        lang.text(
+            "이 대화의 자동 턴 전체 사용량: 모름",
+            "Auto-turn usage (whole session): Unknown",
+        )
+        .to_string()
+    };
     let Some(usage) = usage else {
-        return Some(
-            lang.text(
-                "이 대화의 자동 턴 전체 사용량: 모름",
-                "Auto-turn usage (whole session): Unknown",
-            )
-            .to_string(),
-        );
+        return Some(unknown_line());
     };
-    let Some(totals) = usage.totals.as_ref() else {
-        return Some(
-            lang.text(
-                "이 대화의 자동 턴 전체 사용량: 모름",
-                "Auto-turn usage (whole session): Unknown",
-            )
-            .to_string(),
-        );
-    };
-    let tokens = format_with_commas(totals.total_tokens.max(0));
     match usage.usage_status.as_str() {
-        "observed" => Some(match lang {
-            NaraDisplayLang::Ko => format!("이 대화의 자동 턴 전체 사용량: {tokens} tok"),
-            NaraDisplayLang::En => format!("Auto-turn usage (whole session): {tokens} tok"),
-        }),
-        "partial" => Some(match lang {
-            NaraDisplayLang::Ko => format!(
-                "이 대화의 자동 턴 전체 사용량: {tokens} tok (일부 모름 · {}턴 미집계)",
-                usage.unknown_turns
-            ),
-            NaraDisplayLang::En => format!(
-                "Auto-turn usage (whole session): {tokens} tok (partial · {} unknown)",
-                usage.unknown_turns
-            ),
-        }),
-        _ => Some(
-            lang.text(
-                "이 대화의 자동 턴 전체 사용량: 모름",
-                "Auto-turn usage (whole session): Unknown",
-            )
-            .to_string(),
-        ),
+        "observed" => {
+            let Some(raw_tokens) = usage.total_tokens else {
+                return Some(unknown_line());
+            };
+            let tokens = format_with_commas(raw_tokens);
+            Some(match lang {
+                NaraDisplayLang::Ko => format!("이 대화의 자동 턴 전체 사용량: {tokens} tok"),
+                NaraDisplayLang::En => format!("Auto-turn usage (whole session): {tokens} tok"),
+            })
+        }
+        "partial" => match usage.total_tokens {
+            Some(raw_tokens) => {
+                let tokens = format_with_commas(raw_tokens);
+                Some(match lang {
+                    NaraDisplayLang::Ko => format!(
+                        "이 대화의 자동 턴 전체 사용량: {tokens} tok (일부 모름 · {}턴 미집계)",
+                        usage.unknown_turns
+                    ),
+                    NaraDisplayLang::En => format!(
+                        "Auto-turn usage (whole session): {tokens} tok (partial · {} unknown)",
+                        usage.unknown_turns
+                    ),
+                })
+            }
+            None => Some(match lang {
+                NaraDisplayLang::Ko => format!(
+                    "이 대화의 자동 턴 전체 사용량: 일부 모름 · {}턴 미집계",
+                    usage.unknown_turns
+                ),
+                NaraDisplayLang::En => format!(
+                    "Auto-turn usage (whole session): partial · {} unknown",
+                    usage.unknown_turns
+                ),
+            }),
+        },
+        _ => Some(unknown_line()),
     }
 }
 
@@ -219,7 +355,10 @@ pub fn plain_text(item: &CompletionCheckItem, lang: NaraDisplayLang) -> String {
         } else {
             lang.text("실패", "Failed").to_string()
         };
-        lines.push(format!("- {} ({outcome})", failure.command));
+        lines.push(format!(
+            "- {} ({outcome})",
+            sanitize_display_text(&failure.command, MAX_DISPLAY_TEXT_CHARS)
+        ));
     }
     lines.join("\n")
 }
@@ -339,7 +478,10 @@ pub fn render_card(
                                     .text_size(px(type_scale::XS2))
                                     .line_height(px(type_scale::LH_XS2))
                                     .text_color(rgb(palette.fg))
-                                    .child(failure.command.clone()),
+                                    .child(sanitize_display_text(
+                                        &failure.command,
+                                        MAX_DISPLAY_TEXT_CHARS,
+                                    )),
                             )
                             .child(
                                 div()
@@ -370,7 +512,6 @@ pub fn render_card(
 
 #[cfg(test)]
 mod tests {
-    use desk_protocol::TokenCountsSummary;
     use serde_json::json;
 
     use super::*;
@@ -413,10 +554,7 @@ mod tests {
             turns: 3,
             unknown_turns: 0,
             usage_status: "observed".to_string(),
-            totals: Some(TokenCountsSummary {
-                total_tokens: 12345,
-                ..Default::default()
-            }),
+            total_tokens: Some(12345),
         };
         assert_eq!(
             usage_text(&failed, Some(&observed), NaraDisplayLang::Ko).as_deref(),
@@ -426,18 +564,49 @@ mod tests {
             usage_text(&failed, Some(&observed), NaraDisplayLang::En).as_deref(),
             Some("Auto-turn usage (whole session): 12,345 tok")
         );
+        let zero_observed = SessionCheckUsageSummary {
+            turns: 1,
+            unknown_turns: 0,
+            usage_status: "observed".to_string(),
+            total_tokens: Some(0),
+        };
+        assert_eq!(
+            usage_text(&failed, Some(&zero_observed), NaraDisplayLang::En).as_deref(),
+            Some("Auto-turn usage (whole session): 0 tok")
+        );
+        let missing_observed = SessionCheckUsageSummary {
+            turns: 1,
+            unknown_turns: 0,
+            usage_status: "observed".to_string(),
+            total_tokens: None,
+        };
+        assert_eq!(
+            usage_text(&failed, Some(&missing_observed), NaraDisplayLang::En).as_deref(),
+            Some("Auto-turn usage (whole session): Unknown")
+        );
         let partial = SessionCheckUsageSummary {
             turns: 3,
             unknown_turns: 1,
             usage_status: "partial".to_string(),
-            totals: Some(TokenCountsSummary {
-                total_tokens: 800,
-                ..Default::default()
-            }),
+            total_tokens: Some(800),
         };
         assert_eq!(
             usage_text(&failed, Some(&partial), NaraDisplayLang::En).as_deref(),
             Some("Auto-turn usage (whole session): 800 tok (partial · 1 unknown)")
+        );
+        let partial_no_total = SessionCheckUsageSummary {
+            turns: 3,
+            unknown_turns: 1,
+            usage_status: "partial".to_string(),
+            total_tokens: None,
+        };
+        assert_eq!(
+            usage_text(&failed, Some(&partial_no_total), NaraDisplayLang::Ko).as_deref(),
+            Some("이 대화의 자동 턴 전체 사용량: 일부 모름 · 1턴 미집계")
+        );
+        assert_eq!(
+            usage_text(&failed, Some(&partial_no_total), NaraDisplayLang::En).as_deref(),
+            Some("Auto-turn usage (whole session): partial · 1 unknown")
         );
         assert_eq!(
             usage_text(&failed, None, NaraDisplayLang::Ko).as_deref(),
@@ -463,5 +632,62 @@ mod tests {
             web_approval_hint(&approval, NaraDisplayLang::En),
             Some("Command approval is available in Web project settings only.")
         );
+    }
+
+    #[test]
+    fn sanitize_display_text_redacts_secrets_flattens_newlines_and_caps_length() {
+        let cmd = "curl\n--password hunter2\t--token tok_abc --api-key key_xyz --secret top_secret\n-H \"Authorization: Bearer jwt_secret_999\" https://u:p@example.com/hook?api_key=qsecret";
+        let sanitized = sanitize_display_text(cmd, MAX_DISPLAY_TEXT_CHARS);
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\t'));
+        for secret in [
+            "hunter2",
+            "tok_abc",
+            "key_xyz",
+            "top_secret",
+            "jwt_secret_999",
+            "u:p@",
+            "qsecret",
+        ] {
+            assert!(
+                !sanitized.contains(secret),
+                "{secret} leaked in {sanitized}"
+            );
+        }
+        assert!(sanitized.contains("[REDACTED]"));
+
+        let quoted = sanitize_display_text(
+            "cli --password \"multi word secret\" --ok yes",
+            MAX_DISPLAY_TEXT_CHARS,
+        );
+        assert!(!quoted.contains("multi word secret"));
+        assert!(quoted.contains("--ok yes"));
+
+        let long_raw = format!("run {}", "a".repeat(400));
+        let truncated = sanitize_display_text(&long_raw, MAX_DISPLAY_TEXT_CHARS);
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated.chars().count(), MAX_DISPLAY_TEXT_CHARS + 1);
+
+        let item = from_item(&json!({
+            "kind": "completion_check",
+            "chainId": "cc-sec",
+            "state": "reported",
+            "status": "failed",
+            "reason": "custom_reason\n--token leak_reason",
+            "stopDetail": "detail\n--secret leak_detail",
+            "failures": [
+                { "index": 0, "command": format!("deploy --password leak_cmd\n{}", "x".repeat(350)), "exitCode": 1 }
+            ]
+        }))
+        .expect("secret item");
+        let reason = reason_text(&item, NaraDisplayLang::En).expect("reason");
+        let text = plain_text(&item, NaraDisplayLang::En);
+        assert!(!reason.contains("leak_reason"));
+        assert!(!reason.contains("leak_detail"));
+        assert!(!reason.contains('\n'));
+        assert!(!text.contains("leak_cmd"));
+        assert!(!text.contains("leak_reason"));
+        assert!(!text.contains("leak_detail"));
+        assert!(text.contains('…'));
     }
 }
