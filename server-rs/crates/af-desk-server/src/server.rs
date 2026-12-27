@@ -250,6 +250,7 @@ impl ServerState {
     pub fn af_attach_read_view(&self) -> Arc<dyn AfAttachReadView> {
         Arc::new(AfAttachRead::new(
             self.af_attach.clone(),
+            self.db.clone(),
             self.data_dir.clone(),
             self.pr_notices.subscribe(),
         ))

@@ -556,11 +556,31 @@ async fn turn_results_end_to_end() {
     names.sort_unstable();
     assert_eq!(names, vec!["chart.png", "report.md", "table.csv"]);
 
+    let (st_snap, sess_snap) = harness
+        .call_as(
+            TEST_TOKEN,
+            Method::GET,
+            &format!("/api/sessions/{alpha_sid}/snapshot"),
+            None,
+        )
+        .await;
+    assert_eq!(st_snap, StatusCode::OK, "{sess_snap}");
+    let items = sess_snap["items"].as_array().expect("session items");
+
     for art in &alpha_list {
         assert_eq!(art["sessionId"], alpha_sid);
         assert_eq!(art["projectId"], alpha_id);
-        assert!(art["threadId"].as_str().is_some_and(|s| !s.is_empty()));
-        assert!(art["itemId"].as_str().is_some_and(|s| !s.is_empty()));
+        let thread_id = art["threadId"].as_str().expect("threadId");
+        assert!(!thread_id.is_empty());
+        let expected_item_id = items
+            .iter()
+            .rev()
+            .find(|entry| {
+                entry["item"]["kind"] == "assistant_message" && entry["threadId"] == thread_id
+            })
+            .and_then(|entry| entry["item"]["id"].as_str())
+            .unwrap_or_else(|| panic!("assistant_message item for thread {thread_id}: {items:?}"));
+        assert_eq!(art["itemId"], expected_item_id, "{art:?}");
         let expected_kind = if art["name"] == "chart.png" {
             "image"
         } else {

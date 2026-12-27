@@ -948,6 +948,7 @@ fn passwords_and_keys_in_notes_and_urls_are_refused_and_stored_ones_stay_hidden(
         "password: correcthorse opens the review account",
         "api_key=hunter2-review",
         "비밀번호: hunter2-review",
+        "비밀번호＝hunter2-review",
         "심사 계정 비번 = hunter2-review",
         "암호：hunter2-review",
         github_key.as_str(),

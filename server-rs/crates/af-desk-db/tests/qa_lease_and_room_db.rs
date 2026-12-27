@@ -1712,3 +1712,201 @@ fn list_qa_requests_matching_filters_rows_and_preserves_hydrated_json() {
     }));
     assert_eq!(filtered, expected);
 }
+
+#[test]
+fn qa_request_after_git_rechecks_archive_path_and_projection_transition_atomically() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("af-qa-after-git-{}-{nanos}", std::process::id()));
+    let data_dir = root.join("data");
+    let arch_dir = root.join("arch-repo");
+    let moved_dir = root.join("moved-repo");
+    let ok_dir = root.join("ok-repo");
+    let race_dir = root.join("race-repo");
+    let other_dir = root.join("other-repo");
+    for d in [
+        &data_dir, &arch_dir, &moved_dir, &ok_dir, &race_dir, &other_dir,
+    ] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+    let db = open_mem();
+
+    let git_head_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let proj_pr_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let pid_arch = db
+        .create_project(&json!({ "name": "ArchAfterGit", "path": arch_dir.display().to_string() }))
+        .expect("create arch project")
+        .0
+        .id;
+    db.archive_project(&pid_arch).expect("archive project");
+    let err = db
+        .create_or_group_qa_request_with_projection_after_git(
+            &json!({
+                "requestId": "req-after-git-archived",
+                "projectId": pid_arch,
+                "afRun": "run-archived",
+                "requiredPlatforms": ["android"]
+            }),
+            &data_dir,
+            arch_dir.to_str().expect("utf8"),
+            git_head_sha,
+        )
+        .expect_err("archived project must be refused at write time");
+    assert!(
+        matches!(
+            err,
+            DbError::Conflict {
+                code: "project_archived",
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    let pid_moved = db
+        .create_project(
+            &json!({ "name": "MovedAfterGit", "path": moved_dir.display().to_string() }),
+        )
+        .expect("create moved project")
+        .0
+        .id;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE projects SET path = ?1 WHERE id = ?2",
+            rusqlite::params![other_dir.display().to_string(), pid_moved],
+        )?;
+        Ok(())
+    })
+    .expect("update project path");
+    let err = db
+        .create_or_group_qa_request_with_projection_after_git(
+            &json!({
+                "requestId": "req-after-git-moved",
+                "projectId": pid_moved,
+                "afRun": "run-moved",
+                "requiredPlatforms": ["android"]
+            }),
+            &data_dir,
+            moved_dir.to_str().expect("utf8"),
+            git_head_sha,
+        )
+        .expect_err("moved project path must reject stale git sha");
+    assert!(
+        matches!(
+            err,
+            DbError::Conflict {
+                code: "commit_sha_unavailable",
+                ..
+            }
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    let pid_ok = db
+        .create_project(&json!({ "name": "OkAfterGit", "path": ok_dir.display().to_string() }))
+        .expect("create ok project")
+        .0
+        .id;
+    let created = db
+        .create_or_group_qa_request_with_projection_after_git(
+            &json!({
+                "requestId": "req-after-git-ok",
+                "projectId": pid_ok,
+                "afRun": "run-ok",
+                "requiredPlatforms": ["android"]
+            }),
+            &data_dir,
+            ok_dir.to_str().expect("utf8"),
+            git_head_sha,
+        )
+        .expect("untracked unarchived matching path succeeds");
+    match created {
+        af_desk_db::CreateQaRequestOutcome::Created(val) => {
+            assert_eq!(val["commitSha"], git_head_sha);
+        }
+        other => panic!("expected Created, got {other:?}"),
+    }
+
+    let proj_db = data_dir.join("projection.db");
+    let conn = rusqlite::Connection::open(&proj_db).expect("open projection.db");
+    conn.execute_batch(
+        "CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT NOT NULL);
+         CREATE TABLE runs (project TEXT NOT NULL, run TEXT NOT NULL, PRIMARY KEY (project, run));
+         CREATE TABLE cards (project TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (project, key));
+         CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+    )
+    .expect("init projection schema");
+    conn.execute(
+        "INSERT INTO projects (id, path) VALUES (?1, ?2)",
+        rusqlite::params!["af-race-proj", race_dir.display().to_string()],
+    )
+    .expect("insert project");
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES (?1, ?2)",
+        rusqlite::params![
+            "project_board:af-race-proj",
+            json!({ "prs": [{ "run": "run-with-pr", "sha": proj_pr_sha }] }).to_string()
+        ],
+    )
+    .expect("insert board");
+    drop(conn);
+
+    let pid_race = db
+        .create_project(&json!({ "name": "RaceAfterGit", "path": race_dir.display().to_string() }))
+        .expect("create race project")
+        .0
+        .id;
+    let tracked_ok = db
+        .create_or_group_qa_request_with_projection_after_git(
+            &json!({
+                "requestId": "req-after-git-tracked-pr",
+                "projectId": pid_race,
+                "afRun": "run-with-pr",
+                "requiredPlatforms": ["android"]
+            }),
+            &data_dir,
+            race_dir.to_str().expect("utf8"),
+            git_head_sha,
+        )
+        .expect("projection transition must use pr sha instead of mismatch");
+    match tracked_ok {
+        af_desk_db::CreateQaRequestOutcome::Created(val) => {
+            assert_eq!(val["commitSha"], proj_pr_sha);
+        }
+        other => panic!("expected Created, got {other:?}"),
+    }
+
+    let tracked_no_pr = db
+        .create_or_group_qa_request_with_projection_after_git(
+            &json!({
+                "requestId": "req-after-git-tracked-nopr",
+                "projectId": pid_race,
+                "afRun": "run-no-pr",
+                "requiredPlatforms": ["android"]
+            }),
+            &data_dir,
+            race_dir.to_str().expect("utf8"),
+            git_head_sha,
+        )
+        .expect_err("projection transition without pr must return pr_required");
+    assert!(
+        matches!(
+            tracked_no_pr,
+            DbError::Conflict {
+                code: "pr_required",
+                ..
+            }
+        ),
+        "unexpected error: {tracked_no_pr:?}"
+    );
+
+    let persisted = db.list_qa_requests().expect("list qa requests");
+    assert_eq!(
+        persisted.len(),
+        2,
+        "only valid requests must persist: {persisted:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

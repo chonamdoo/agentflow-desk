@@ -252,15 +252,51 @@ pub async fn start_turn(start: TurnResultsStart<'_>) -> TurnResultsGuard {
     }))
 }
 
+pub struct PendingTurnResults {
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    session_id: String,
+    thread_id: String,
+    turn_id: String,
+    batch: Option<CopyBatchResult>,
+}
+
+impl PendingTurnResults {
+    pub async fn commit(mut self) {
+        if let Some(batch) = self.batch.take() {
+            persist_batch(
+                &self.db,
+                &self.realtime,
+                &self.session_id,
+                &self.thread_id,
+                &self.turn_id,
+                batch,
+            )
+            .await;
+        }
+    }
+}
+
+impl Drop for PendingTurnResults {
+    fn drop(&mut self) {
+        if let Some(batch) = self.batch.take() {
+            cleanup_newly_created_files(batch.results_dir.as_deref(), &batch.copied);
+        }
+    }
+}
+
 impl TurnResultsGuard {
+    pub async fn stage(&mut self) -> Option<PendingTurnResults> {
+        let run = self.0.take()?;
+        let needs_scan = !is_class_b_off() && run.before.is_some();
+        let release_guard =
+            OverlapTracker::global().prepare_settle(&run.key, run.token, needs_scan)?;
+        stage_turn(run, release_guard).await
+    }
+
     pub async fn finish(&mut self) {
-        if let Some(run) = self.0.take() {
-            let needs_scan = !is_class_b_off() && run.before.is_some();
-            if let Some(release_guard) =
-                OverlapTracker::global().prepare_settle(&run.key, run.token, needs_scan)
-            {
-                settle_turn(run, release_guard).await;
-            }
+        if let Some(pending) = self.stage().await {
+            pending.commit().await;
         }
     }
 }
@@ -273,7 +309,11 @@ impl Drop for TurnResultsGuard {
                 OverlapTracker::global().prepare_settle(&run.key, run.token, needs_scan)
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
-                handle.spawn(settle_turn(run, release_guard));
+                handle.spawn(async move {
+                    if let Some(pending) = stage_turn(run, release_guard).await {
+                        pending.commit().await;
+                    }
+                });
             }
         }
     }
@@ -302,13 +342,14 @@ impl Drop for CancelOnDrop {
     }
 }
 
-async fn settle_turn(run: TurnResultsRun, release_guard: TrackerReleaseGuard) {
+async fn stage_turn(
+    run: TurnResultsRun,
+    release_guard: TrackerReleaseGuard,
+) -> Option<PendingTurnResults> {
     if is_class_b_off() {
-        return;
+        return None;
     }
-    let Some(before) = run.before else {
-        return;
-    };
+    let before = run.before?;
     let (after, changes) = match capture_changed_files_async(before, run.data_dir.clone()).await {
         Ok(pair) => pair,
         Err(err) => {
@@ -316,14 +357,14 @@ async fn settle_turn(run: TurnResultsRun, release_guard: TrackerReleaseGuard) {
                 "turn_results end snapshot failed for {}:{}: {err}",
                 run.session_id, run.turn_id
             );
-            return;
+            return None;
         }
     };
     if changes.is_empty() {
-        return;
+        return None;
     }
     if is_class_b_off() || OverlapTracker::global().is_tainted(&run.key, run.token) {
-        return;
+        return None;
     }
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
@@ -344,25 +385,24 @@ async fn settle_turn(run: TurnResultsRun, release_guard: TrackerReleaseGuard) {
                 "turn_results copy failed for {}:{}: {err}",
                 run.session_id, run.turn_id
             );
-            return;
+            return None;
         }
     };
     if is_class_b_off() || OverlapTracker::global().is_tainted(&run.key, run.token) {
         drop(staged);
-        return;
+        return None;
     }
     cancel_guard.disarm();
     let batch = staged.disarm();
     drop(release_guard);
-    persist_batch(
-        &run.db,
-        &run.realtime,
-        &run.session_id,
-        &run.thread_id,
-        &run.turn_id,
-        batch,
-    )
-    .await;
+    Some(PendingTurnResults {
+        db: run.db,
+        realtime: run.realtime,
+        session_id: run.session_id,
+        thread_id: run.thread_id,
+        turn_id: run.turn_id,
+        batch: Some(batch),
+    })
 }
 
 async fn persist_batch(

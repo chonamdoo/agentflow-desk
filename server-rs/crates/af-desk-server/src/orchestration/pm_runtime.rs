@@ -1037,17 +1037,17 @@ pub async fn read_run_facts(
                     None
                 }
             });
+            let refused = start_was_refused(&board, project_id, slice);
             let facts = RunFacts {
                 status: match status {
                     "done" | "merged" => RunStatus::Done,
                     "failed" => RunStatus::Failed,
-                    "cancelled" if start_was_refused(&board, project_id, slice) => {
-                        RunStatus::Refused
-                    }
+                    "cancelled" if refused => RunStatus::Refused,
                     "cancelled" => RunStatus::Cancelled,
-                    "unknown" => RunStatus::Unknown,
                     _ if is_blocked => RunStatus::Blocked,
                     _ if waits_for_person => RunStatus::NeedsYou,
+                    _ if run.is_none() && refused => RunStatus::Refused,
+                    "unknown" => RunStatus::Unknown,
                     _ => RunStatus::Running,
                 },
                 board_paused,
@@ -3547,6 +3547,7 @@ mod tests {
                     queued_runs: 0,
                     live_run_refs: live_refs(live_runs),
                     exceptions: Vec::new(),
+                    run_identities: BTreeMap::new(),
                 }),
                 Instant::now(),
             );
@@ -3663,6 +3664,7 @@ mod tests {
                 })
                 .collect(),
             exceptions: Vec::new(),
+            run_identities: BTreeMap::new(),
         }
     }
 
@@ -3755,6 +3757,7 @@ mod tests {
                             waiting,
                         }],
                         exceptions: Vec::new(),
+                        run_identities: BTreeMap::new(),
                     }),
                     Instant::now(),
                 );

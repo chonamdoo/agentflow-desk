@@ -711,6 +711,7 @@ esac
                         queued_runs: 0,
                         live_run_refs: Vec::new(),
                         exceptions: Vec::new(),
+                        run_identities: std::collections::BTreeMap::new(),
                     }),
                     Instant::now(),
                 );

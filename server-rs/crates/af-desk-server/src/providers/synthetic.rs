@@ -166,6 +166,7 @@ impl ProviderAdapter for SyntheticAdapter {
         login_dir_rule: LoginDirRule::NoFileTools,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::Custom("SYNTHETIC_HOME"),
+            isolated_extra_env: &[],
             subscription_env_removals: &[],
             isolated_only_subscription_removals: &[],
             subscription_guard: SubscriptionGuard::Off,
@@ -382,6 +383,7 @@ impl ProviderAdapter for SyntheticLocalAdapter {
         login_store: None,
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::Custom(""),
+            isolated_extra_env: &[],
             subscription_env_removals: &[],
             isolated_only_subscription_removals: &[],
             subscription_guard: SubscriptionGuard::Off,

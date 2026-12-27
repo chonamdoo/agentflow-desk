@@ -3842,6 +3842,7 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let current = get_session_on_conn(tx, &sid)?;
                 let wire_role = current.validate_wire_role()?;
+                let was_archived = current.archived_at.is_some() || current.status == "archived";
                 let archived_val = archived.then(|| now.clone());
                 let ended_val = archived.then(|| now.clone());
                 let status = if archived { "archived" } else { "idle" };
@@ -3901,6 +3902,19 @@ impl DeskDb {
                     crate::archived_turns::end_running_turns_on_conn(tx, &sid, &now)?;
                     crate::held_queue::park_queued_for_archive_on_tx(tx, &sid, &now)?;
                     close_limit_resume_on_conn(tx, &sid, LimitResumeReason::Stopped)?;
+                    if !was_archived {
+                        let board_json = if af_desk_db_sessions::pm_swarm::work::has_unfinished_checks_for_parent_on_conn(tx, &sid)? {
+                            self.data_dir()
+                                .and_then(|dir| crate::ProjectionReader::for_data_dir(dir).work_board_snapshot_json())
+                        } else {
+                            None
+                        };
+                        af_desk_db_sessions::pm_swarm::work::mark_archived_parent_failures_seen_on_conn(
+                            tx,
+                            &sid,
+                            board_json.as_ref(),
+                        )?;
+                    }
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
                 let updated_val = serialize_session_record_value(&updated)?;
@@ -5775,6 +5789,24 @@ impl DeskDb {
                         }
                     }),
                 )?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "session.finished",
+                    &json!({
+                        "sessionId": sid,
+                        "projectId": updated.project_id,
+                        "turnId": trid,
+                        "dedupKey": format!("session.finished:{sid}:{trid}"),
+                        "session": {
+                            "id": sid,
+                            "purpose": updated.purpose,
+                            "workKey": updated.work_key,
+                            "summary": Value::Null,
+                            "outcome": "completed"
+                        }
+                    }),
+                )?;
                 let updated_val = serialize_session_record_value(&updated)?;
                 let seq = append_event_on_conn(
                     tx,
@@ -6006,6 +6038,24 @@ impl DeskDb {
                         "threadId": tid,
                         "turnId": trid,
                         "error": error_val
+                    }),
+                )?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "session.failed",
+                    &json!({
+                        "sessionId": sid,
+                        "projectId": updated.project_id,
+                        "turnId": trid,
+                        "dedupKey": format!("session.failed:{sid}:{trid}"),
+                        "error": error_val,
+                        "session": {
+                            "id": sid,
+                            "purpose": updated.purpose,
+                            "workKey": updated.work_key,
+                            "outcome": "failed"
+                        }
                     }),
                 )?;
                 let updated_val = serialize_session_record_value(&updated)?;
@@ -7926,6 +7976,18 @@ impl DeskDb {
                     crate::archived_turns::end_running_turns_on_conn(tx, sid, &now)?;
                     crate::held_queue::park_queued_for_archive_on_tx(tx, sid, &now)?;
                     close_limit_resume_on_conn(tx, sid, LimitResumeReason::Stopped)?;
+                    let board_json = if af_desk_db_sessions::pm_swarm::work::has_unfinished_checks_for_parent_on_conn(tx, sid)? {
+                        data_dir
+                            .as_deref()
+                            .and_then(|dir| crate::ProjectionReader::for_data_dir(dir).work_board_snapshot_json())
+                    } else {
+                        None
+                    };
+                    af_desk_db_sessions::pm_swarm::work::mark_archived_parent_failures_seen_on_conn(
+                        tx,
+                        sid,
+                        board_json.as_ref(),
+                    )?;
                     let updated = get_session_on_conn(tx, sid)?;
                     let updated_val = serialize_session_record_value(&updated)?;
                     append_event_on_conn(

@@ -644,6 +644,35 @@ impl DeskDb {
             .upsert_bot_watch_cursor_with_owner(body, is_owner)
     }
 
+    pub fn upsert_bot_watch_cursor_with_access(
+        &self,
+        body: &Value,
+        is_owner: bool,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Value, DbError> {
+        self.bots()
+            .upsert_bot_watch_cursor_with_access(body, is_owner, allowed_project_ids)
+    }
+
+    pub fn record_bot_watch_poll_success(
+        &self,
+        watch_id: &str,
+        expected_prev_digest: Option<&str>,
+        new_digest: &str,
+        now_ms: i64,
+    ) -> Result<bool, DbError> {
+        self.bots().record_bot_watch_poll_success(
+            watch_id,
+            expected_prev_digest,
+            new_digest,
+            now_ms,
+        )
+    }
+
+    pub fn record_bot_watch_poll_error(&self, watch_id: &str) -> Result<(), DbError> {
+        self.bots().record_bot_watch_poll_error(watch_id)
+    }
+
     pub fn delete_bot_channel_binding(
         &self,
         bot_id: &str,

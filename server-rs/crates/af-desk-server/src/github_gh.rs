@@ -115,13 +115,19 @@ fn normalize_issue_json(item: &Value) -> Option<Value> {
         .and_then(|c| c.as_i64().or_else(|| c.as_array().map(|a| a.len() as i64)))
         .unwrap_or(0)
         .max(0);
-    Some(serde_json::json!({
+    let mut out = serde_json::json!({
         "number": number, "title": title, "state": state, "url": url, "labels": labels,
         "author": author_login(item), "body": item["body"].as_str(), "comments": comments,
         "createdAt": item["createdAt"].as_str(), "updatedAt": item["updatedAt"].as_str(),
         "closedAt": item["closedAt"].as_str(),
         "stateReason": normalize_github_issue_state_reason(item["stateReason"].as_str()),
-    }))
+    });
+    if let Some(assoc) = normalize_author_association(item)
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("authorAssociation".into(), Value::String(assoc));
+    }
+    Some(out)
 }
 
 pub fn normalize_author_association(raw: &Value) -> Option<String> {
@@ -261,7 +267,37 @@ fn normalize_pr_json(item: &Value) -> Option<Value> {
     {
         obj.insert("authorAssociation".into(), Value::String(assoc));
     }
+    if let Some(req_arr) = item
+        .get("reviewRequests")
+        .or_else(|| item.get("requestedReviewers"))
+        .and_then(Value::as_array)
+        && let Some(obj) = pr.as_object_mut()
+    {
+        let mut reviewers = Vec::new();
+        for req in req_arr {
+            let name = req
+                .as_str()
+                .or_else(|| req.get("login").and_then(Value::as_str))
+                .or_else(|| req.get("slug").and_then(Value::as_str))
+                .or_else(|| req.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(n) = name
+                && !reviewers
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(n))
+            {
+                reviewers.push(n.to_string());
+            }
+        }
+        obj.insert("requestedReviewers".into(), serde_json::json!(reviewers));
+    }
     Some(pr)
+}
+
+pub fn is_self_posted_comment_body(body: &str) -> bool {
+    let lc = body.to_ascii_lowercase();
+    lc.contains("<!-- afdesk-") || lc.contains("<!-- af-desk-") || lc.contains("<!-- agentflow-")
 }
 
 fn parse_issue_comments_with_mode(
@@ -310,6 +346,7 @@ fn parse_issue_comments_with_mode(
                 "body": body,
                 "createdAt": created_at,
                 "url": url,
+                "fromSelf": is_self_posted_comment_body(body),
             });
             if let Some(a) = assoc {
                 obj["authorAssociation"] = Value::String(a);
@@ -558,17 +595,86 @@ impl GhCli {
         Ok(arr.iter().filter_map(map).collect())
     }
 
+    async fn fetch_author_associations(
+        &self,
+        repo: &RepoRef,
+        endpoint: &str,
+    ) -> std::collections::HashMap<i64, String> {
+        if repo.validate().is_err() {
+            return std::collections::HashMap::new();
+        }
+        if endpoint == "issues" {
+            let query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){issues(first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number authorAssociation}}}}";
+            let q_arg = format!("query={query}");
+            let o_arg = format!("owner={}", repo.owner);
+            let n_arg = format!("name={}", repo.name);
+            if let Ok(raw) = self
+                .run_gh_json(
+                    &["api", "graphql", "-f", &q_arg, "-f", &o_arg, "-f", &n_arg],
+                    "gh api graphql",
+                )
+                .await
+                && let Some(nodes) = raw
+                    .pointer("/data/repository/issues/nodes")
+                    .and_then(Value::as_array)
+            {
+                let mut out = std::collections::HashMap::new();
+                for item in nodes {
+                    if let (Some(num), Some(assoc)) = (
+                        item.get("number").and_then(Value::as_i64),
+                        normalize_author_association(item),
+                    ) {
+                        out.insert(num, assoc);
+                    }
+                }
+                return out;
+            }
+        }
+        let path = format!("repos/{}/{endpoint}?state=all&per_page=100", repo.slug());
+        let Ok(raw) = self.run_gh_json(&["api", &path], "gh api").await else {
+            return std::collections::HashMap::new();
+        };
+        let Some(arr) = raw.as_array() else {
+            return std::collections::HashMap::new();
+        };
+        let mut out = std::collections::HashMap::new();
+        for item in arr {
+            if endpoint == "issues" && item.get("pull_request").is_some() {
+                continue;
+            }
+            if let (Some(num), Some(assoc)) = (
+                item.get("number").and_then(Value::as_i64),
+                normalize_author_association(item),
+            ) {
+                out.insert(num, assoc);
+            }
+        }
+        out
+    }
+
     pub async fn sync_project_issues(&self, repo: &RepoRef) -> Result<Vec<Value>, PortError> {
         let slug = repo.slug();
         let f = "number,title,state,url,labels,author,body,comments,createdAt,updatedAt,closedAt,stateReason";
-        self.run_gh_list(
-            &[
-                "issue", "list", "--repo", &slug, "--state", "all", "--limit", "100", "--json", f,
-            ],
-            "gh issue list",
-            normalize_issue_json,
-        )
-        .await
+        let mut issues = self
+            .run_gh_list(
+                &[
+                    "issue", "list", "--repo", &slug, "--state", "all", "--limit", "100", "--json",
+                    f,
+                ],
+                "gh issue list",
+                normalize_issue_json,
+            )
+            .await?;
+        let assocs = self.fetch_author_associations(repo, "issues").await;
+        for issue in &mut issues {
+            if let Some(num) = issue.get("number").and_then(Value::as_i64)
+                && let Some(assoc) = assocs.get(&num)
+                && let Some(obj) = issue.as_object_mut()
+            {
+                obj.insert("authorAssociation".into(), Value::String(assoc.clone()));
+            }
+        }
+        Ok(issues)
     }
 
     pub async fn view_issue_details(
@@ -593,15 +699,26 @@ impl GhCli {
 
     pub async fn sync_project_prs(&self, repo: &RepoRef) -> Result<Vec<Value>, PortError> {
         let slug = repo.slug();
-        let f = "number,title,state,isDraft,url,headRefName,baseRefName,headRefOid,headRepository,headRepositoryOwner,statusCheckRollup,author,reviewDecision,mergeable,createdAt,updatedAt,mergedAt,closedAt";
-        self.run_gh_list(
-            &[
-                "pr", "list", "--repo", &slug, "--state", "all", "--limit", "100", "--json", f,
-            ],
-            "gh pr list",
-            normalize_pr_json,
-        )
-        .await
+        let f = "number,title,state,isDraft,url,headRefName,baseRefName,headRefOid,headRepository,headRepositoryOwner,statusCheckRollup,author,reviewRequests,reviewDecision,mergeable,createdAt,updatedAt,mergedAt,closedAt";
+        let mut prs = self
+            .run_gh_list(
+                &[
+                    "pr", "list", "--repo", &slug, "--state", "all", "--limit", "100", "--json", f,
+                ],
+                "gh pr list",
+                normalize_pr_json,
+            )
+            .await?;
+        let assocs = self.fetch_author_associations(repo, "pulls").await;
+        for pr in &mut prs {
+            if let Some(num) = pr.get("number").and_then(Value::as_i64)
+                && let Some(assoc) = assocs.get(&num)
+                && let Some(obj) = pr.as_object_mut()
+            {
+                obj.insert("authorAssociation".into(), Value::String(assoc.clone()));
+            }
+        }
+        Ok(prs)
     }
 
     pub async fn pull_request_heads(

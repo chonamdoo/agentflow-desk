@@ -994,6 +994,11 @@ fn normalize_provider_record(
     replacements.push((root.display().to_string(), "<ROOT>".to_string()));
     replacements.push((format!("127.0.0.1:{port}"), "127.0.0.1:<PORT>".to_string()));
     replacements.push((session_id.to_string(), "<SESSION_ID>".to_string()));
+    let session_hash = sha256_lower_hex(session_id.as_bytes());
+    replacements.push((
+        format!("sessions-v2/{session_hash}"),
+        "sessions-v2/<SESSION_ID_HASH>".to_string(),
+    ));
     let raw = record.to_string();
     for token in bearer_tokens(&raw) {
         replacements.push((token, "<TOKEN>".to_string()));

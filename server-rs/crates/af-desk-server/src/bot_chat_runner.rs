@@ -1599,6 +1599,7 @@ impl fmt::Debug for PendingResumeRotation {
 
 struct BotTurnPassResult {
     text: String,
+    final_answer: String,
     resume_rotation: Option<PendingResumeRotation>,
 }
 
@@ -1606,6 +1607,7 @@ async fn publish_done_and_rotate_resume(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     content: String,
+    final_answer: String,
     tool_events: Vec<Value>,
     rotation: Option<PendingResumeRotation>,
 ) -> Result<(), CliTurnError> {
@@ -1630,7 +1632,160 @@ async fn publish_done_and_rotate_resume(
     .await
     .map_err(bot_db_error)?;
     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+    if matches!(turn.origin, BotChatOrigin::Direct)
+        && crate::session_genui::has_target_fence_open(&final_answer)
+    {
+        persist_direct_bot_genui_blocks(runtime, turn, &final_answer).await;
+    }
     Ok(())
+}
+
+async fn persist_direct_bot_genui_blocks(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    content: &str,
+) {
+    let bot_id = turn.bot_id().to_owned();
+    let conversation_id = turn.conversation_id.clone();
+    let data_dir = runtime.data_dir.clone();
+    let root = run_db(&runtime.db, {
+        let bot_id = bot_id.clone();
+        move |db| {
+            Ok(db
+                .resolve_bot_project_dir(&bot_id)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    Some(crate::workspace_isolation::planned_bot_workspace_dir(
+                        &data_dir, &bot_id,
+                    ))
+                }))
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    let genui = crate::session_genui::build_session_genui_blocks_in(
+        content,
+        root,
+        crate::conversation_grounding::ConversationScope::bot(
+            Arc::clone(&runtime.db),
+            &bot_id,
+            Some(&conversation_id),
+        ),
+    )
+    .await;
+    if genui.entries.is_empty() {
+        return;
+    }
+    let metrics_enabled = crate::decision_metrics::is_enabled();
+    for (idx, mut block) in genui.entries.into_iter().enumerate() {
+        if !block.is_object()
+            || af_protocol::a2ui_templates::has_forbidden_trust_field_key_in_value(&block)
+            || crate::session_genui::has_unredacted_secret_object_key(&block)
+        {
+            continue;
+        }
+        let block_id = block
+            .get("blockId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(af_desk_db::write::new_uuid);
+        if let Some(obj) = block.as_object_mut() {
+            if let Some(inner_kind) = obj
+                .get("block")
+                .and_then(|b| b.get("kind"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            {
+                obj.entry("kind").or_insert(Value::String(inner_kind));
+            }
+            if let Some(inner_title) = obj
+                .get("block")
+                .and_then(|b| b.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            {
+                obj.entry("title").or_insert(Value::String(inner_title));
+            }
+            obj.insert("blockId".into(), Value::String(block_id.clone()));
+            obj.insert("botId".into(), Value::String(bot_id.clone()));
+            obj.insert(
+                "conversationId".into(),
+                Value::String(conversation_id.clone()),
+            );
+            obj.insert("runId".into(), Value::String(turn.message_id.clone()));
+            obj.entry("status").or_insert_with(|| json!("open"));
+        }
+        crate::session_genui::redact_block_strings(&mut block);
+        let metrics = metrics_enabled
+            .then(|| {
+                genui.stats.get(idx).and_then(|stats| {
+                    crate::decision_metrics::CardMetrics::from_block(
+                        &block,
+                        &stats.normalization,
+                        &stats.grounding,
+                    )
+                })
+            })
+            .flatten();
+        let bid = bot_id.clone();
+        let block_to_store = block.clone();
+        let expected_estop_epoch = turn.estop_epoch;
+        let stored = run_db(&runtime.db, move |db| {
+            let stored = match db.create_bot_genui_block_with_estop_epoch(
+                &bid,
+                &block_to_store,
+                expected_estop_epoch,
+            ) {
+                Ok(stored) => stored,
+                Err(DbError::Forbidden { .. }) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            if let Some(metrics) = metrics
+                && let Some(stored_id) = stored.get("blockId").and_then(Value::as_str)
+            {
+                crate::decision_metrics::record_card_created(
+                    db,
+                    metrics_enabled,
+                    crate::decision_metrics::SURFACE_BOT,
+                    &bid,
+                    stored_id,
+                    metrics,
+                );
+            }
+            Ok(Some(stored))
+        })
+        .await;
+        if let Ok(Some(stored)) = stored {
+            let ws_content = crate::session_genui::build_genui_ws_content(&stored);
+            let mut ws_payload = json!({
+                "blockId": stored.get("blockId").and_then(Value::as_str).unwrap_or(&block_id),
+                "botId": bot_id,
+                "runId": stored["runId"],
+                "status": stored["status"].as_str().unwrap_or("open"),
+                "content": ws_content,
+                "updatedAt": chrono::Utc::now().to_rfc3339(),
+            });
+            if let Some(pid) = crate::session_genui::genui_block_project_id(&stored)
+                && let Some(obj) = ws_payload.as_object_mut()
+            {
+                obj.insert("projectId".to_string(), Value::String(pid));
+            }
+            runtime.realtime.publish_ephemeral_event(
+                "bot.genui_block",
+                Some(bot_id.clone()),
+                None,
+                ws_payload,
+            );
+        }
+    }
 }
 
 async fn check_bots_active(
@@ -6879,6 +7034,7 @@ async fn run_direct_api_turn(
         if matches!(next_step, DirectApiNextStep::Answer) {
             let final_text = scrub_direct_api_text(&response.text, &extra_secrets);
             return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
+                final_answer: final_text.clone(),
                 text: final_text,
                 resume_rotation: None,
             }));
@@ -7066,6 +7222,9 @@ async fn run_direct_api_turn(
                     .get("reasonCode")
                     .and_then(Value::as_str)
                     .unwrap_or("tool_action_denied");
+                if matches!(reason, "bot_paused" | "scope_paused" | "estop_active") {
+                    check_bot_active(runtime, turn).await?;
+                }
                 return Err(CliTurnError::new(
                     "tool_action_denied",
                     format!("Direct API tool call denied: {reason}"),
@@ -7495,6 +7654,7 @@ async fn run_bot_passes(
             ))
             .await?;
             return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
+                final_answer: text.clone(),
                 text,
                 resume_rotation: None,
             }));
@@ -7530,6 +7690,7 @@ async fn run_bot_passes(
             _ => None,
         };
         return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
+            final_answer: text.clone(),
             text,
             resume_rotation,
         }));
@@ -7654,12 +7815,14 @@ async fn run_bot_passes(
         .await?;
         return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
             text: combine_passes(analysis, &synthesized),
+            final_answer: synthesized,
             resume_rotation: None,
         }));
     }
     let answer = direct_pass_answer(&pass2_out, &pool.slots, tool_events, &display_name)?;
     Ok(BotPassesOutcome::Completed(BotTurnPassResult {
         text: combine_passes(analysis, &answer),
+        final_answer: answer,
         resume_rotation: None,
     }))
 }
@@ -7917,6 +8080,7 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
             runtime,
             turn,
             pass_result.text.clone(),
+            pass_result.final_answer,
             tool_events.clone(),
             pass_result.resume_rotation,
         )
