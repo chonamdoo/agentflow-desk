@@ -18,6 +18,22 @@ struct ReadyLine {
     port: u16,
 }
 
+#[cfg(feature = "test-support")]
+fn read_test_bot_fixture_ports() -> Result<Vec<u16>, String> {
+    match std::env::var_os(af_desk_server::server::TEST_BOT_FIXTURE_PORTS_ENV) {
+        None => Ok(Vec::new()),
+        Some(raw) => {
+            let text = raw.into_string().map_err(|_| {
+                format!(
+                    "{} must be valid UTF-8",
+                    af_desk_server::server::TEST_BOT_FIXTURE_PORTS_ENV
+                )
+            })?;
+            af_desk_server::server::parse_test_bot_fixture_ports(&text)
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     if let Some(status) = af_desk_server::qa_mcp::stdio_entry().await {
@@ -25,6 +41,15 @@ async fn main() -> ExitCode {
     }
     let config = match Config::from_args(std::env::args()) {
         Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("af-desk-server: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    #[cfg(feature = "test-support")]
+    let test_bot_fixture_ports = match read_test_bot_fixture_ports() {
+        Ok(ports) => ports,
         Err(err) => {
             eprintln!("af-desk-server: {err}");
             return ExitCode::from(2);
@@ -71,6 +96,11 @@ async fn main() -> ExitCode {
             });
         }
     };
+
+    #[cfg(feature = "test-support")]
+    for port in test_bot_fixture_ports {
+        state.allow_test_bot_fixture_port(port);
+    }
 
     if let Err(err) = ServerState::start_ingresses(&state).await {
         eprintln!("af-desk-server: failed to start ingresses: {err}");

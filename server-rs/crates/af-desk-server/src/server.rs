@@ -189,10 +189,47 @@ pub struct ServerState {
     pub resume_deadline_tx: watch::Sender<Option<tokio::time::Instant>>,
 }
 
+#[cfg(feature = "test-support")]
+pub const TEST_BOT_FIXTURE_PORTS_ENV: &str = "AF_TEST_BOT_FIXTURE_PORTS";
+
+#[cfg(feature = "test-support")]
+pub fn parse_test_bot_fixture_ports(raw: &str) -> Result<Vec<u16>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{TEST_BOT_FIXTURE_PORTS_ENV} must not be empty"));
+    }
+    let mut ports = std::collections::BTreeSet::new();
+    for entry in trimmed.split(',') {
+        let item = entry.trim();
+        if item.is_empty() || !item.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "invalid port entry {item:?} in {TEST_BOT_FIXTURE_PORTS_ENV}"
+            ));
+        }
+        let port = item
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port {item:?} in {TEST_BOT_FIXTURE_PORTS_ENV}"))?;
+        if port == 0 {
+            return Err(format!(
+                "port 0 is not allowed in {TEST_BOT_FIXTURE_PORTS_ENV}"
+            ));
+        }
+        ports.insert(port);
+    }
+    Ok(ports.into_iter().collect())
+}
+
 impl ServerState {
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
         if let Some(manager) = &self.qa_browser {
             manager.set_test_binary(bin).await;
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn allow_test_bot_fixture_port(&self, port: u16) {
+        if let Some(manager) = &self.live_browser {
+            manager.allow_fixture_port(port);
         }
     }
 
@@ -2079,9 +2116,7 @@ impl RunningServer {
 
     #[cfg(feature = "test-support")]
     pub fn allow_test_bot_fixture_port(&self, port: u16) {
-        if let Some(manager) = &self.state.live_browser {
-            manager.allow_fixture_port(port);
-        }
+        self.state.allow_test_bot_fixture_port(port);
     }
 
     #[cfg(feature = "test-support")]
@@ -5612,6 +5647,155 @@ mod tests {
         assert!(keep_file.exists());
 
         state.release_lock();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn parse_test_bot_fixture_ports_accepts_valid_lists_and_rejects_invalid_entries() {
+        assert_eq!(parse_test_bot_fixture_ports("8080"), Ok(vec![8080]));
+        assert_eq!(
+            parse_test_bot_fixture_ports(" 9090 , 8080, 9090 "),
+            Ok(vec![8080, 9090])
+        );
+        assert_eq!(parse_test_bot_fixture_ports("1,65535"), Ok(vec![1, 65535]));
+        for invalid in [
+            "",
+            "   ",
+            "0",
+            "8080,0",
+            "8080,",
+            ",8080",
+            "8080,,9090",
+            "abc",
+            "65536",
+            "-1",
+            "+80",
+        ] {
+            assert!(
+                parse_test_bot_fixture_ports(invalid).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn allow_test_bot_fixture_port_allows_only_listed_loopback_port() {
+        let root =
+            std::env::temp_dir().join(format!("af-desk-fixture-port-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let lock_home = root.join("lock");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&lock_home).expect("mkdir lock");
+
+        let token = "fixture-port-test-token-0123456789abcdef";
+        let cfg = Config {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            attach_port: None,
+            token: token.to_string(),
+            version: "0.0.0-test".to_string(),
+            instance_id: "fixture-port-test".to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            resume_cmd: None,
+            lock_home,
+            data_dir: Some(data_dir),
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+            web_dir: None,
+            host_mode: HostMode::Normal,
+            headless_host: false,
+        };
+        let fake_browser = root.join("fake-browser");
+        fs::write(&fake_browser, "#!/bin/sh\nexit 1\n").expect("write fake browser");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_browser, fs::Permissions::from_mode(0o755))
+                .expect("chmod fake browser");
+        }
+        let server = spawn_server(cfg, None).await.expect("spawn server");
+        server.set_test_live_browser_bin(Some(fake_browser)).await;
+
+        let allowed_port = 45123u16;
+        let blocked_port = 45124u16;
+        for port in parse_test_bot_fixture_ports(&format!("{allowed_port}")).expect("parse port") {
+            server.allow_test_bot_fixture_port(port);
+        }
+
+        let allowed_origin = format!("http://127.0.0.1:{allowed_port}");
+        let blocked_origin = format!("http://127.0.0.1:{blocked_port}");
+        let base = server.url();
+        let client = reqwest::Client::new();
+
+        let create_resp = client
+            .post(format!("{base}/api/bots"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "slug": "fixture-port-bot",
+                "displayName": "Fixture Port Bot",
+                "kind": "specialist",
+                "role": "ops"
+            }))
+            .send()
+            .await
+            .expect("create bot");
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let create_body: serde_json::Value = create_resp.json().await.expect("bot json");
+        let bot_id = create_body["bot"]["botId"]
+            .as_str()
+            .expect("botId")
+            .to_string();
+
+        let cap_resp = client
+            .put(format!("{base}/api/bots/{bot_id}/capabilities"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "capability": "browser.read",
+                "scope": {
+                    "enabled": true,
+                    "allowedOrigins": [allowed_origin, blocked_origin]
+                }
+            }))
+            .send()
+            .await
+            .expect("grant capability");
+        assert_eq!(cap_resp.status(), StatusCode::OK);
+
+        let blocked_resp = client
+            .post(format!("{base}/api/bots/{bot_id}/browser/action"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "tool": "browser_open",
+                "url": format!("{blocked_origin}/login")
+            }))
+            .send()
+            .await
+            .expect("blocked request");
+        assert_eq!(blocked_resp.status(), StatusCode::FORBIDDEN);
+        let blocked_body: serde_json::Value = blocked_resp.json().await.expect("blocked json");
+        assert_eq!(blocked_body["error"]["code"], "blocked_ssrf_destination");
+
+        let allowed_resp = client
+            .post(format!("{base}/api/bots/{bot_id}/browser/action"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "tool": "browser_open",
+                "url": format!("{allowed_origin}/login")
+            }))
+            .send()
+            .await
+            .expect("allowed request");
+        assert_eq!(allowed_resp.status(), StatusCode::BAD_GATEWAY);
+        let allowed_body: serde_json::Value = allowed_resp.json().await.expect("allowed json");
+        assert_eq!(
+            allowed_body["error"]["code"], "browser_operation_failed",
+            "{allowed_body}"
+        );
+
+        server.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }
 }
