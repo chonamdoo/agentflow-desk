@@ -1572,6 +1572,7 @@ impl AgentConfigPane {
             },
             |view, result, cx| {
                 view.busy = false;
+                view.notify_mcp_changed();
                 match result {
                     Ok(_) => {
                         view.mcp_servers.clear();

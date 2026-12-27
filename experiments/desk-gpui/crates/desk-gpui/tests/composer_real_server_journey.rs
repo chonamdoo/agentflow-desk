@@ -3071,9 +3071,6 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
     }
 
     while ui_rx.try_recv().is_ok() {}
-    let (queue_seq_before, approvals_seq_before) = desk_app.read_with(cx, |app, _| {
-        (app.queue_load_seq, app.pending_tool_approvals_seq)
-    });
     desk_app.update(cx, |app, cx| {
         app.handle_backend_msg(
             crate::backend::BackendMsg::RealtimeConnectionChanged(
@@ -3082,6 +3079,12 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
             &app_session_slot,
             cx,
         );
+    });
+    let (queue_seq_after_disconnect, approvals_seq_after_disconnect) = desk_app
+        .read_with(cx, |app, _| {
+            (app.queue_load_seq, app.pending_tool_approvals_seq)
+        });
+    desk_app.update(cx, |app, cx| {
         app.handle_backend_msg(
             crate::backend::BackendMsg::RealtimeConnectionChanged(
                 desk_protocol::ConnectionState::Open,
@@ -3090,10 +3093,12 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
             cx,
         );
     });
-    let (queue_seq_after, approvals_seq_after) = desk_app.read_with(cx, |app, _| {
+    let (queue_seq_after_open, approvals_seq_after_open) = desk_app.read_with(cx, |app, _| {
         (app.queue_load_seq, app.pending_tool_approvals_seq)
     });
-    if queue_seq_after <= queue_seq_before || approvals_seq_after <= approvals_seq_before {
+    if queue_seq_after_open <= queue_seq_after_disconnect
+        || approvals_seq_after_open <= approvals_seq_after_disconnect
+    {
         failures.push(
             "issue3309: clean Disconnected->Open did not restore session queue and approvals"
                 .to_string(),

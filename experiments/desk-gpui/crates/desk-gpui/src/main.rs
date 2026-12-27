@@ -2937,10 +2937,11 @@ struct ReconnectRestorePlan {
     refresh_rooms: bool,
     refresh_bots_surface: bool,
     reload_open_tab: bool,
+    refresh_diff_inspector: bool,
 }
 
 impl ReconnectRestorePlan {
-    fn for_clean_reconnect(has_active_session: bool) -> Self {
+    fn for_clean_reconnect(has_active_session: bool, diff_open: bool) -> Self {
         Self {
             refresh_snapshot: false,
             refresh_resolved_inbox: true,
@@ -2949,6 +2950,7 @@ impl ReconnectRestorePlan {
             refresh_rooms: true,
             refresh_bots_surface: true,
             reload_open_tab: true,
+            refresh_diff_inspector: has_active_session && diff_open,
         }
     }
 }
@@ -11647,6 +11649,7 @@ impl DeskApp {
                         if was_disconnected {
                             let plan = ReconnectRestorePlan::for_clean_reconnect(
                                 self.active_session_id.is_some(),
+                                self.right_panel.diff_open,
                             );
                             let ready_client = self.backend.current_desk_client();
                             let pid = self.active_project_id.clone();
@@ -11740,7 +11743,10 @@ impl DeskApp {
                                         || is_active_turn_status(&pane.session_status)
                                 };
                                 if self.last_active_session_was_running || pane_active {
-                                    self.request_thread_tracked(active_sid);
+                                    self.request_thread_tracked(active_sid.clone());
+                                }
+                                if plan.refresh_diff_inspector {
+                                    self.refresh_active_workspace_inspector(&active_sid, cx);
                                 }
                             }
                             if let Some(active_rid) =
@@ -37447,18 +37453,23 @@ mod tests {
 
     #[test]
     fn g2_clean_reconnect_restore_plan_recovers_state_without_snapshot() {
-        let with_session = ReconnectRestorePlan::for_clean_reconnect(true);
-        assert!(!with_session.refresh_snapshot);
-        assert!(with_session.refresh_resolved_inbox);
-        assert!(with_session.reload_pending_tool_approvals);
-        assert!(with_session.reload_session_queue);
-        assert!(with_session.refresh_rooms);
-        assert!(with_session.refresh_bots_surface);
-        assert!(with_session.reload_open_tab);
+        let with_session_diff = ReconnectRestorePlan::for_clean_reconnect(true, true);
+        assert!(!with_session_diff.refresh_snapshot);
+        assert!(with_session_diff.refresh_resolved_inbox);
+        assert!(with_session_diff.reload_pending_tool_approvals);
+        assert!(with_session_diff.reload_session_queue);
+        assert!(with_session_diff.refresh_rooms);
+        assert!(with_session_diff.refresh_bots_surface);
+        assert!(with_session_diff.reload_open_tab);
+        assert!(with_session_diff.refresh_diff_inspector);
 
-        let without_session = ReconnectRestorePlan::for_clean_reconnect(false);
+        let with_session_no_diff = ReconnectRestorePlan::for_clean_reconnect(true, false);
+        assert!(!with_session_no_diff.refresh_diff_inspector);
+
+        let without_session = ReconnectRestorePlan::for_clean_reconnect(false, true);
         assert!(!without_session.refresh_snapshot);
         assert!(!without_session.reload_session_queue);
+        assert!(!without_session.refresh_diff_inspector);
         assert!(without_session.refresh_rooms);
     }
 

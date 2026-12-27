@@ -6299,19 +6299,6 @@ impl BackendController {
     }
 
     pub fn refresh_mcp_preview(&self, project_id: Option<String>, bot_id: Option<String>) {
-        self.refresh_mcp_preview_inner(project_id, bot_id, false);
-    }
-
-    pub fn refresh_mcp_preview_force(&self, project_id: Option<String>, bot_id: Option<String>) {
-        self.refresh_mcp_preview_inner(project_id, bot_id, true);
-    }
-
-    fn refresh_mcp_preview_inner(
-        &self,
-        project_id: Option<String>,
-        bot_id: Option<String>,
-        force: bool,
-    ) {
         let (client, expected_gen) = {
             let slot = self.client_slot.lock().expect("client");
             let Some(client) = slot.clone() else {
@@ -6320,11 +6307,11 @@ impl BackendController {
             (client, self.connection_generation())
         };
         let key = (expected_gen, project_id.clone(), bot_id.clone());
-        let epoch = match self
+        let mut epoch = match self
             .mcp_preview_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .begin(key.clone(), force, Instant::now())
+            .begin(key.clone(), false, Instant::now())
         {
             McpPreviewFetchStart::Hit(servers) => {
                 let _ = self.ui_tx.try_send(BackendMsg::McpPreviewLoaded {
@@ -6341,27 +6328,56 @@ impl BackendController {
         let cache = self.mcp_preview_cache.clone();
         let rt_gen = self.realtime_gen.clone();
         self.runtime.spawn(async move {
-            let fetched = client
-                .preview_mcp_servers(project_id.as_deref(), bot_id.as_deref())
-                .await
-                .map(|r| r.servers)
-                .ok();
-            let still_current = rt_gen.load(Ordering::Acquire) == expected_gen;
-            let accept = cache.lock().unwrap_or_else(PoisonError::into_inner).finish(
-                epoch,
-                &key,
-                fetched.clone(),
-                still_current,
-                Instant::now(),
-            );
-            if accept {
-                let _ = tx
-                    .send(BackendMsg::McpPreviewLoaded {
-                        project_id,
-                        bot_id,
-                        servers: fetched.unwrap_or_default(),
-                    })
-                    .await;
+            let mut retried = false;
+            loop {
+                let fetched = client
+                    .preview_mcp_servers(project_id.as_deref(), bot_id.as_deref())
+                    .await
+                    .map(|r| r.servers)
+                    .ok();
+                let still_current = rt_gen.load(Ordering::Acquire) == expected_gen;
+                let accept = cache.lock().unwrap_or_else(PoisonError::into_inner).finish(
+                    epoch,
+                    &key,
+                    fetched.clone(),
+                    still_current,
+                    Instant::now(),
+                );
+                if accept {
+                    let _ = tx
+                        .send(BackendMsg::McpPreviewLoaded {
+                            project_id,
+                            bot_id,
+                            servers: fetched.unwrap_or_default(),
+                        })
+                        .await;
+                    break;
+                }
+                if !still_current || retried {
+                    break;
+                }
+                retried = true;
+                let next = cache.lock().unwrap_or_else(PoisonError::into_inner).begin(
+                    key.clone(),
+                    false,
+                    Instant::now(),
+                );
+                match next {
+                    McpPreviewFetchStart::Hit(servers) => {
+                        let _ = tx
+                            .send(BackendMsg::McpPreviewLoaded {
+                                project_id,
+                                bot_id,
+                                servers,
+                            })
+                            .await;
+                        break;
+                    }
+                    McpPreviewFetchStart::Coalesced => break,
+                    McpPreviewFetchStart::Fetch { epoch: next_epoch } => {
+                        epoch = next_epoch;
+                    }
+                }
             }
         });
     }
@@ -26396,5 +26412,92 @@ Idle: 2
             cache.begin(key, false, t0 + Duration::from_secs(62)),
             McpPreviewFetchStart::Fetch { .. }
         ));
+    }
+
+    #[test]
+    fn g3_in_flight_invalidation_retries_once_and_emits_fresh_preview() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let first_started_srv = Arc::clone(&first_started);
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let release_first_srv = Arc::clone(&release_first);
+
+        let (addr, server) = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 2048];
+                    if stream.read(&mut buf).await.unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let n = hits_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    if n == 1 {
+                        first_started_srv.notify_one();
+                        release_first_srv.notified().await;
+                    }
+                    let body = serde_json::json!({
+                        "servers": [{
+                            "id": format!("inst-{n}"),
+                            "name": "테스트",
+                            "transport": "stdio",
+                            "status": "ready"
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+            (addr, server)
+        });
+
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&rt), tx);
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "t".repeat(32)).expect("c"))
+                .expect("client");
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+
+        rt.block_on(async {
+            backend.refresh_mcp_preview(Some("proj-retry".into()), None);
+            tokio::time::timeout(Duration::from_secs(3), first_started.notified())
+                .await
+                .expect("first started");
+            backend.invalidate_mcp_preview_cache();
+            release_first.notify_one();
+
+            let msg = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("fresh preview timeout")
+                .expect("fresh preview msg");
+            assert!(matches!(
+                &msg,
+                BackendMsg::McpPreviewLoaded { servers, .. }
+                    if servers.first().map(|s| s.id.as_str()) == Some("inst-2")
+            ));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(hits.load(Ordering::Acquire), 2);
+        });
+
+        server.abort();
+        drop(backend);
     }
 }
