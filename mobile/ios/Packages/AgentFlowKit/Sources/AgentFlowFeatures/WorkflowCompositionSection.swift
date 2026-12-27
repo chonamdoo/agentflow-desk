@@ -28,7 +28,7 @@ struct WorkflowCompositionSection: View {
     @State private var selectedProjectId = ""
     @State private var startTitle = ""
     @State private var startTask = ""
-    @State private var pendingRequestId = UUID().uuidString.lowercased()
+    @State private var requestIdTracker = AfStartRequestIdTracker()
     @State private var list: AfCompositionList?
     @State private var isLoading = false
     @State private var loadError: String?
@@ -86,12 +86,6 @@ struct WorkflowCompositionSection: View {
                             .textFieldStyle(.roundedBorder)
                             .lineLimit(2...4)
                             .accessibilityIdentifier("workflow-start-task")
-                    }
-                    .onChange(of: startTitle) { _, _ in
-                        pendingRequestId = UUID().uuidString.lowercased()
-                    }
-                    .onChange(of: startTask) { _, _ in
-                        pendingRequestId = UUID().uuidString.lowercased()
                     }
                 }
 
@@ -372,7 +366,13 @@ struct WorkflowCompositionSection: View {
         }
         startingId = trackingId
         actionNotice = nil
-        let requestId = pendingRequestId
+        let key = AfStartRequestKey(
+            projectId: projectId,
+            composition: composition,
+            title: trimmedTitle,
+            task: trimmedTask
+        )
+        let requestId = requestIdTracker.requestId(for: key)
         Task {
             defer { startingId = nil }
             do {
@@ -387,7 +387,7 @@ struct WorkflowCompositionSection: View {
                     requestId: requestId,
                     managed: false
                 )
-                pendingRequestId = UUID().uuidString.lowercased()
+                requestIdTracker.finishSuccess()
                 startTitle = ""
                 startTask = ""
                 actionIsFailure = false
@@ -398,9 +398,14 @@ struct WorkflowCompositionSection: View {
                 }
                 revision += 1
             } catch DomainError.serverRefused(let code, let message) {
+                requestIdTracker.finishFailure(DomainError.serverRefused(code: code, message: message))
                 actionIsFailure = true
-                actionNotice = AfCompositionStartGate.refusalMessageKo(code: code, fallback: message)
+                let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                actionNotice = trimmedMessage.isEmpty
+                    ? AfCompositionStartGate.refusalMessageKo(code: code, fallback: "")
+                    : trimmedMessage
             } catch {
+                requestIdTracker.finishFailure(error)
                 actionIsFailure = true
                 actionNotice = (error as? DomainError)?.userFacingMessageKo ?? "작업 흐름을 시작하지 못했습니다."
             }

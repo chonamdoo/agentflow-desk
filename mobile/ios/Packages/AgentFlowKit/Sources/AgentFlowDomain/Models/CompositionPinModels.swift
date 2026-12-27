@@ -419,3 +419,70 @@ public enum AfCompositionStartGate {
         }
     }
 }
+
+public struct AfStartRequestKey: Sendable, Equatable {
+    public let projectId: String
+    public let composition: String?
+    public let title: String
+    public let task: String
+
+    public init(projectId: String, composition: String?, title: String, task: String) {
+        let trimmedComp = composition?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.projectId = projectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.composition = (trimmedComp?.isEmpty == false) ? trimmedComp : nil
+        self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.task = task.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+public struct AfStartRequestIdTracker: Sendable, Equatable {
+    private static let transientRefusalCodes: Set<String> = [
+        "busy",
+        "on_hold",
+        "at_capacity",
+        "gateway_timeout",
+        "timeout",
+        "504"
+    ]
+
+    private var currentKey: AfStartRequestKey?
+    private var currentRequestId: String?
+
+    public init() {}
+
+    public mutating func requestId(for key: AfStartRequestKey, makeId: () -> String = { UUID().uuidString.lowercased() }) -> String {
+        if currentKey == key, let existing = currentRequestId {
+            return existing
+        }
+        let next = makeId()
+        currentKey = key
+        currentRequestId = next
+        return next
+    }
+
+    public mutating func finishSuccess() {
+        currentKey = nil
+        currentRequestId = nil
+    }
+
+    public mutating func finishFailure(_ error: Error) {
+        if !Self.shouldPreserveRequestId(after: error) {
+            currentKey = nil
+            currentRequestId = nil
+        }
+    }
+
+    public static func shouldPreserveRequestId(after error: Error) -> Bool {
+        switch error {
+        case DomainError.transportFailure, DomainError.networkFailure:
+            return true
+        case DomainError.serverRefused(let code, _):
+            let normalized = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return transientRefusalCodes.contains(normalized)
+        case is URLError:
+            return true
+        default:
+            return false
+        }
+    }
+}

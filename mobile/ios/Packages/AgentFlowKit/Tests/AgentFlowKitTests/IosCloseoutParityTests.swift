@@ -139,6 +139,8 @@ final class IosCloseoutParityTests: XCTestCase {
             }
             XCTAssertEqual(code, "composition_invalid")
             XCTAssertTrue(message.contains("rounds_max out of range"))
+            let prefix = "작업 흐름 정의가 올바르지 않습니다:"
+            XCTAssertEqual(message.components(separatedBy: prefix).count - 1, 1)
         }
 
         let pin409 = Data(#"{"error":{"code":"composition_conflicts_team_pin","message":"conflict"}}"#.utf8)
@@ -320,6 +322,44 @@ final class IosCloseoutParityTests: XCTestCase {
                 isArchived: false
             )
         )
+    }
+
+    func testStartRequestIdRotationAndRedactionEdgeCases() {
+        var tracker = AfStartRequestIdTracker()
+        var seq = 0
+        let nextId = { () -> String in
+            seq += 1
+            return "req-\(seq)"
+        }
+        let keyA = AfStartRequestKey(projectId: "p1", composition: "core-stage1", title: "T", task: "Do")
+        let keyB = AfStartRequestKey(projectId: "p1", composition: "bugfix", title: "T", task: "Do")
+        let keyC = AfStartRequestKey(projectId: "p2", composition: "core-stage1", title: "T", task: "Do")
+
+        XCTAssertEqual(tracker.requestId(for: keyA, makeId: nextId), "req-1")
+        XCTAssertEqual(tracker.requestId(for: keyA, makeId: nextId), "req-1")
+        tracker.finishFailure(DomainError.transportFailure(.timedOut, "timeout"))
+        XCTAssertEqual(tracker.requestId(for: keyA, makeId: nextId), "req-1")
+        tracker.finishFailure(DomainError.serverRefused(code: "at_capacity", message: "busy"))
+        XCTAssertEqual(tracker.requestId(for: keyA, makeId: nextId), "req-1")
+        tracker.finishFailure(DomainError.serverRefused(code: "dirty_leader", message: "dirty"))
+        XCTAssertEqual(tracker.requestId(for: keyA, makeId: nextId), "req-2")
+        XCTAssertEqual(tracker.requestId(for: keyB, makeId: nextId), "req-3")
+        XCTAssertEqual(tracker.requestId(for: keyC, makeId: nextId), "req-4")
+        tracker.finishFailure(DomainError.serverRefused(code: "composition_invalid", message: "bad"))
+        XCTAssertEqual(tracker.requestId(for: keyC, makeId: nextId), "req-5")
+
+        let spaced = SecretRedactionMask.mask(#"password="correct horse battery""#)
+        XCTAssertTrue(spaced.containsRedaction)
+        XCTAssertEqual(spaced.text, #"password="[REDACTED]""#)
+
+        let truncated = SecretRedactionMask.mask(#"api_key="supersecret_trunc"#)
+        XCTAssertTrue(truncated.containsRedaction)
+        XCTAssertEqual(truncated.text, #"api_key="[REDACTED]"#)
+
+        let serverMarker = #"api_key=[REDACTED sha256:0123456789ab]"#
+        let preserved = SecretRedactionMask.mask(serverMarker)
+        XCTAssertTrue(preserved.containsRedaction)
+        XCTAssertEqual(preserved.text, serverMarker)
     }
 
     func testArchiveWorktreeFailureNoticePreservesFailureToneAndDetail() throws {

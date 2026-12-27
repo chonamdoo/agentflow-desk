@@ -8,33 +8,77 @@ public enum SecretRedactionMask {
         pattern: #"\[REDACTED sha256:[0-9a-fA-F]{12}\]"#
     )
 
-    private static let patterns: [NSRegularExpression] = {
-        let specs = [
-            #"(?i)bearer\s+[A-Za-z0-9._\-+=/]{8,}"#,
-            #"\bsk-[A-Za-z0-9_\-]{12,}"#,
-            #"\bgh[pousr]_[A-Za-z0-9]{12,}"#,
-            #"\bgithub_pat_[A-Za-z0-9_]{16,}"#,
-            #"\bAKIA[0-9A-Z]{16}\b"#,
-            #"\bAIza[0-9A-Za-z_\-]{20,}"#,
-            #"(?i)(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|secret)["']?\s*([=:])\s*)(['"]?)([^\s'",;}]{6,})\3"#,
-            #"<redacted>"#
+    private static let keyValueRegex = try? NSRegularExpression(
+        pattern: #"(?i)(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|secret)["']?\s*[=:]\s*)("(?:[^"\\]|\\.)*"|"(?:[^"\\]|\\.)*$|'(?:[^'\\]|\\.)*'|'(?:[^'\\]|\\.)*$|\[REDACTED sha256:[0-9a-fA-F]{12}\]|\[REDACTED\]|[^\s'",;}]{6,})"#
+    )
+
+    private static let tokenPatterns: [(regex: NSRegularExpression, replacement: String)] = {
+        let specs: [(String, String)] = [
+            (#"(?i)bearer\s+[A-Za-z0-9._\-+=/]{8,}"#, "Bearer [REDACTED]"),
+            (#"\bsk-[A-Za-z0-9_\-]{12,}"#, "[REDACTED]"),
+            (#"\bgh[pousr]_[A-Za-z0-9]{12,}"#, "[REDACTED]"),
+            (#"\bgithub_pat_[A-Za-z0-9_]{16,}"#, "[REDACTED]"),
+            (#"\bAKIA[0-9A-Z]{16}\b"#, "[REDACTED]"),
+            (#"\bAIza[0-9A-Za-z_\-]{20,}"#, "[REDACTED]"),
+            (#"<redacted>"#, "[REDACTED]")
         ]
-        return specs.compactMap { try? NSRegularExpression(pattern: $0) }
+        return specs.compactMap { pattern, replacement in
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+            return (regex, replacement)
+        }
     }()
 
     public static func mask(_ raw: String) -> (text: String, containsRedaction: Bool) {
         var result = raw
-        for (index, regex) in patterns.enumerated() {
-            let nsRange = NSRange(result.startIndex..<result.endIndex, in: result)
-            if index == 0 {
-                result = regex.stringByReplacingMatches(in: result, options: [], range: nsRange, withTemplate: "Bearer \(token)")
-            } else if index == 6 {
-                result = regex.stringByReplacingMatches(in: result, options: [], range: nsRange, withTemplate: "$1$3\(token)$3")
-            } else {
-                result = regex.stringByReplacingMatches(in: result, options: [], range: nsRange, withTemplate: token)
+        for entry in tokenPatterns {
+            let range = NSRange(result.startIndex..<result.endIndex, in: result)
+            result = entry.regex.stringByReplacingMatches(
+                in: result,
+                options: [],
+                range: range,
+                withTemplate: entry.replacement
+            )
+        }
+        if let keyValueRegex {
+            let nsString = result as NSString
+            let fullRange = NSRange(location: 0, length: nsString.length)
+            let matches = keyValueRegex.matches(in: result, options: [], range: fullRange)
+            if !matches.isEmpty {
+                let mutable = NSMutableString(string: result)
+                for match in matches.reversed() {
+                    let prefixRange = match.range(at: 1)
+                    let valueRange = match.range(at: 2)
+                    guard prefixRange.location != NSNotFound, valueRange.location != NSNotFound else { continue }
+                    let rawValue = nsString.substring(with: valueRange)
+                    if isPreservedRedactedMarker(rawValue) {
+                        continue
+                    }
+                    let maskedValue: String
+                    if rawValue.hasPrefix("\"") {
+                        maskedValue = rawValue.count >= 2 && rawValue.hasSuffix("\"") ? "\"\(token)\"" : "\"\(token)"
+                    } else if rawValue.hasPrefix("'") {
+                        maskedValue = rawValue.count >= 2 && rawValue.hasSuffix("'") ? "'\(token)'" : "'\(token)"
+                    } else {
+                        maskedValue = token
+                    }
+                    mutable.replaceCharacters(in: valueRange, with: maskedValue)
+                }
+                result = mutable as String
             }
         }
         return (result, containsMarker(result))
+    }
+
+    private static func isPreservedRedactedMarker(_ value: String) -> Bool {
+        if value == token {
+            return true
+        }
+        guard let serverMarkerRegex else { return false }
+        let range = NSRange(value.startIndex..<value.endIndex, in: value)
+        guard let match = serverMarkerRegex.firstMatch(in: value, options: [], range: range) else {
+            return false
+        }
+        return match.range.location == 0 && match.range.length == range.length
     }
 
     public static func containsMarker(_ raw: String) -> Bool {
