@@ -68,6 +68,25 @@ describe("ModelPicker", () => {
     // The picker closes for the handoff dialog.
     await waitFor(() => expect(screen.queryByTestId("model-picker")).toBeNull());
   });
+
+  it("locks a provider that can't enforce read-only for a read-only role, and says why", async () => {
+    const { trigger, onPick } = await setup({
+      initial: { provider: "claude", model: "claude-fable-5-2", effort: null },
+      providers: providers.map((p) =>
+        p.id === "codex" ? { ...p, capabilities: { ...p.capabilities, readOnly: false } } : p,
+      ),
+      requireReadOnly: true,
+    });
+    const picker = await openPicker(trigger);
+    const locked = within(picker).getByRole("button", {
+      name: /Codex: (can't enforce read-only|읽기 전용을 보장할 수 없어)/,
+    });
+    expect(locked.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(locked);
+    expect(within(picker).getByTestId("model-picker-blocked").textContent).toContain("Codex");
+    expect(within(picker).queryByText("GPT-6 Nova")).toBeNull();
+    expect(onPick).not.toHaveBeenCalled();
+  });
 });
 
 describe("ModelPicker provider connect shortcuts", () => {

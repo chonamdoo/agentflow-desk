@@ -280,4 +280,33 @@ describe("queue with the mock client", () => {
       stop();
     }
   });
+
+  it.each([
+    ["owner", { deviceName: "Hall phone" }],
+    ["phone", {}],
+  ])("lets only the owner send or cancel a held message (%s)", async (viewer, device) => {
+    const items = [
+      { ...queued("a", "from the phone"), state: "held", ...device },
+      queued("b", "typed later"),
+    ];
+    renderWithClient(
+      <QueuedMessages session={session()} running={false} />,
+      withQueue({ list: async () => items }),
+    );
+    const rows = await screen.findAllByTestId("queued-message");
+    expect(rows).toHaveLength(2);
+    const [held, behind] = rows as [HTMLElement, HTMLElement];
+    const owner = viewer === "owner";
+    expect(within(held).queryAllByTestId("queued-send-now-btn")).toHaveLength(owner ? 1 : 0);
+    expect(within(held).queryAllByTestId("queued-cancel-btn")).toHaveLength(owner ? 1 : 0);
+    expect(within(held).queryByTestId("queued-after-turn-btn")).toBeNull();
+    expect(within(behind).queryAllByTestId("queued-send-now-btn")).toHaveLength(owner ? 1 : 0);
+    expect(within(behind).getByTestId("queued-cancel-btn")).toBeTruthy();
+    expect(within(behind).getByTestId("queued-status").textContent).toMatch(
+      /Waits behind a held message|앞의 멈춘 말/,
+    );
+    expect(within(held).getByTestId("queued-status").textContent).toMatch(
+      owner ? /Hall phone/ : /Only the owner|소유자만/,
+    );
+  });
 });
