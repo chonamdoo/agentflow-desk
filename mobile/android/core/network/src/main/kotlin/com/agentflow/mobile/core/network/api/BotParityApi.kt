@@ -205,7 +205,7 @@ interface BotParityApi {
     suspend fun compactSession(
         @Tag host: HostBinding,
         @Path("sessionId") sessionId: String,
-        @Body request: EmptyJsonBodyDto = EmptyJsonBodyDto(),
+        @Body request: JsonObject,
     ): Response<CompactReceiptDto>
 
     @PATCH("/api/sessions/{sessionId}")

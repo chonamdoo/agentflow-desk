@@ -20,6 +20,11 @@ import com.agentflow.mobile.core.model.*
 
 val LocalAccountFailoverComposeObserver = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
+data class AccountManagementEntry(
+    val onManage: (ProviderFailoverSlice, ProviderAccountItem) -> Unit,
+    val onAdd: (ProviderFailoverSlice) -> Unit,
+)
+
 @Composable
 fun AccountFailoverSectionPanel(
     stateProvider: () -> AccountFailoverUiState,
@@ -29,6 +34,8 @@ fun AccountFailoverSectionPanel(
     onSelectConversationAccount: ((ProviderAccountItem) -> Unit)? = null,
     canStartCliLogin: Boolean = ProviderLoginMobileBoundary.CAN_START_CLI_LOGIN,
     modifier: Modifier = Modifier,
+    management: AccountManagementEntry? = null,
+    managementBlockedReason: String? = null,
 ) {
     val state = stateProvider()
     val tokens = AgentFlowTokens.colors
@@ -59,7 +66,13 @@ fun AccountFailoverSectionPanel(
             if (recovery != null) {
                 add("${recovery.title}: ${recovery.detail}")
             }
-            add("${displayHost}의 설정 → 모델 · 계정에서 공식 로그인, 별칭 변경, 로그아웃 및 프로젝트 기본값을 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다.")
+            add(
+                if (management != null) {
+                    "프로젝트 기본값은 ${displayHost}의 설정에서 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다."
+                } else {
+                    "${displayHost}의 설정 → 모델 · 계정에서 공식 로그인, 별칭 변경, 로그아웃 및 프로젝트 기본값을 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다."
+                },
+            )
         }.joinToString("\n")
         return NaraAlertSpec(
             title = "${account.providerName} · ${account.displayLabel}",
@@ -114,6 +127,8 @@ fun AccountFailoverSectionPanel(
             hostName = hostName,
             canSwitchConversationAccount = effectiveSwitchEnabled,
             canStartCliLogin = canStartCliLogin,
+            managementEnabled = management != null,
+            managementBlockedReason = managementBlockedReason,
             onOpenTroubleshoot = {
                 if (sheetController != null) {
                     sheetController.openAlert(troubleshootAlertSpec())
@@ -134,6 +149,7 @@ fun AccountFailoverSectionPanel(
                 ProviderConnectedAccountsCard(
                     slice = slice,
                     selectedAccountId = state.selectedNewChatAccounts[slice.provider],
+                    management = management,
                     onSelectAccount = { account ->
                         if (sheetController != null) {
                             sheetController.openAlert(accountAlertSpec(account))
@@ -174,6 +190,8 @@ fun AccountFailoverHeader(
     canStartCliLogin: Boolean = ProviderLoginMobileBoundary.CAN_START_CLI_LOGIN,
     onOpenTroubleshoot: () -> Unit = {},
     modifier: Modifier = Modifier,
+    managementEnabled: Boolean = false,
+    managementBlockedReason: String? = null,
 ) {
     val observer = LocalAccountFailoverComposeObserver.current
     if (observer != null) SideEffect { observer("header") }
@@ -195,12 +213,25 @@ fun AccountFailoverHeader(
         } else {
             FailoverNoticeCopy.HOST_MANAGED_BODY
         }
-        NoticeBox(
-            title = noticeTitle,
-            body = noticeBody,
-            icon = DsIcons.Info,
-            modifier = if (!canStartCliLogin) Modifier.testTag("mobile-login-boundary-notice") else Modifier,
-        )
+        if (managementEnabled) {
+            NoticeBox(
+                title = "$displayHost · ${AccountManagementCopy.ENABLED_TITLE}",
+                body = AccountManagementCopy.ENABLED_BODY,
+                icon = DsIcons.Info,
+                modifier = Modifier.testTag("mobile-account-management-enabled"),
+            )
+        } else {
+            NoticeBox(
+                title = noticeTitle,
+                body = managementBlockedReason?.let { "${FailoverNoticeCopy.HOST_MANAGED_BODY}\n$it" } ?: noticeBody,
+                icon = DsIcons.Info,
+                modifier = when {
+                    managementBlockedReason != null -> Modifier.testTag("mobile-account-management-blocked")
+                    !canStartCliLogin -> Modifier.testTag("mobile-login-boundary-notice")
+                    else -> Modifier
+                },
+            )
+        }
     }
 }
 
@@ -210,6 +241,7 @@ private fun ProviderConnectedAccountsCard(
     selectedAccountId: String?,
     onSelectAccount: (ProviderAccountItem) -> Unit,
     modifier: Modifier = Modifier,
+    management: AccountManagementEntry? = null,
 ) {
     val observer = LocalAccountFailoverComposeObserver.current
     if (observer != null) SideEffect { observer("provider:${slice.provider.wire}") }
@@ -217,6 +249,9 @@ private fun ProviderConnectedAccountsCard(
     val accounts = slice.allAccounts
     DsCard(modifier = modifier.testTag("connected-accounts-card-${slice.provider.wire}")) {
         val capabilitySubtitle = when {
+            management != null && slice.accountCapabilities.supportsMultiAccount -> "다중 계정 지원 · 휴대폰에서 로그인·관리"
+            management != null && slice.accountCapabilities.officialLogin -> "단일 로그인 · 휴대폰에서 로그인·관리"
+
             slice.accountCapabilities.supportsMultiAccount -> "다중 계정 지원 · 호스트에서 로그인·등록"
             slice.accountCapabilities.officialLogin -> "단일 로그인 · 호스트에서 로그인·등록"
             else -> "호스트 연결 안내 · 모바일에서 등록/로그아웃 불가"
@@ -266,9 +301,21 @@ private fun ProviderConnectedAccountsCard(
                             onClick = { onSelectAccount(account) },
                             modifier = Modifier.testTag("connected-account-detail-${account.provider.wire}-${account.id}"),
                         ) { Text("상세") }
+                        if (management != null && account.isSubscriptionCli) {
+                            TextButton(
+                                onClick = { management.onManage(slice, account) },
+                                modifier = Modifier.testTag("connected-account-manage-${account.provider.wire}-${account.id}"),
+                            ) { Text(AccountManagementCopy.MANAGE) }
+                        }
                     }
                 }
             }
+        }
+        if (management != null && slice.usesLogin && slice.accountCapabilities.supportsMultiAccount) {
+            TextButton(
+                onClick = { management.onAdd(slice) },
+                modifier = Modifier.testTag("connected-account-add-${slice.provider.wire}"),
+            ) { Text(AccountManagementCopy.ADD) }
         }
     }
 }
