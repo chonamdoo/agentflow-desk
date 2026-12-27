@@ -3639,8 +3639,10 @@ done
 
     for bad_patch in [
         json!({ "enabled": "false" }),
+        json!({ "targetProviders": null }),
         json!({ "targetProviders": "not-an-array" }),
         json!({ "targetProviders": ["nonexistent-provider"] }),
+        json!({ "targetBotIds": null }),
         json!({ "targetBotIds": [42] }),
     ] {
         let (st_bad, bad_resp) = srv

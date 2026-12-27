@@ -574,6 +574,37 @@ pub fn is_everyday_session_record(session: &SessionRecord) -> bool {
         .is_some_and(|(mode, _)| mode.is_some_and(SessionModeKind::is_everyday))
 }
 
+pub fn verified_side_chat_parent_id(session: &SessionRecord) -> Option<&str> {
+    let forked = session.forked_from.as_ref()?;
+    if forked.get("kind").and_then(Value::as_str) != Some("side_chat") {
+        return None;
+    }
+    let forked_parent = forked
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let parent_id = session
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    (parent_id == forked_parent).then_some(forked_parent)
+}
+
+fn should_attach_side_chat_deliver_mcp(
+    session: &SessionRecord,
+    permission: ResolvedPermission,
+    attended: bool,
+) -> bool {
+    verified_side_chat_parent_id(session).is_some()
+        && !session.is_af_bound()
+        && session.archived_at.is_none()
+        && session.status != "archived"
+        && attended
+        && permission.allows_session_work_items_mcp()
+}
+
 fn should_attach_session_work_items_mcp(
     session: &SessionRecord,
     permission: ResolvedPermission,
@@ -10912,16 +10943,26 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let session_work_items_mcp = if let Some(scope) =
-            crate::work_items::SessionMcpScope::for_session(
-                &db,
-                &data_dir,
-                &session.id,
-                should_attach_session_work_items_mcp(&session, permission),
-                !session_autonomy_input.attended,
-            )
-            .await
-        {
+        let side_chat_scope = should_attach_side_chat_deliver_mcp(
+            &session,
+            permission,
+            session_autonomy_input.attended,
+        )
+        .then_some(crate::work_items::SessionMcpScope::SideChatDeliver);
+        let scope = match side_chat_scope {
+            Some(s) => Some(s),
+            None => {
+                crate::work_items::SessionMcpScope::for_session(
+                    &db,
+                    &data_dir,
+                    &session.id,
+                    should_attach_session_work_items_mcp(&session, permission),
+                    !session_autonomy_input.attended,
+                )
+                .await
+            }
+        };
+        let session_work_items_mcp = if let Some(scope) = scope {
             crate::work_items::maybe_prepare_session_work_items_mcp(
                 &db,
                 &data_dir,

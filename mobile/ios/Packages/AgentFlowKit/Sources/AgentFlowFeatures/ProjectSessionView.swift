@@ -160,26 +160,30 @@ public struct ProjectSessionView: View {
         writable: Bool,
         hasProjectRepository: Bool,
         session: ProjectSessionSummary?,
-        capabilities: PhaseBServerCapabilities?
+        capabilities: PhaseBServerCapabilities?,
+        providers: ProviderDirectory
     ) -> Bool {
         writable
             && hasProjectRepository
             && session != nil
             && session?.isSideChat != true
             && capabilities?.supportsSideChat == true
+            && providers.entry(session?.provider)?.supportsReadOnly == true
     }
 
     nonisolated public static func sideChatUnavailableReason(
         writable: Bool,
         hasProjectRepository: Bool,
         session: ProjectSessionSummary?,
-        capabilities: PhaseBServerCapabilities?
+        capabilities: PhaseBServerCapabilities?,
+        providers: ProviderDirectory
     ) -> String? {
         if canOpenSideChat(
             writable: writable,
             hasProjectRepository: hasProjectRepository,
             session: session,
-            capabilities: capabilities
+            capabilities: capabilities,
+            providers: providers
         ) {
             return nil
         }
@@ -189,7 +193,25 @@ public struct ProjectSessionView: View {
         if capabilities?.supportsSideChat != true {
             return "현재 연결된 서버에서 곁가지 질문 기능을 사용할 수 없어요."
         }
+        if let reason = sideChatReadOnlyBlockReason(session: session, providers: providers) {
+            return reason
+        }
         return "지금 연결 상태나 권한에서는 곁가지 질문을 시작할 수 없어요."
+    }
+
+    nonisolated public static func sideChatReadOnlyBlockReason(
+        session: ProjectSessionSummary?,
+        providers: ProviderDirectory
+    ) -> String? {
+        let entry = providers.entry(session?.provider)
+        switch entry?.supportsReadOnly {
+        case true?:
+            return nil
+        case false?:
+            return "\(providers.name(for: session?.provider))에서는 읽기 전용 실행을 쓸 수 없어 곁가지 질문을 시작할 수 없어요."
+        case nil:
+            return "읽기 전용 실행을 지원하는지 확인하지 못해 곁가지 질문을 시작할 수 없어요."
+        }
     }
 
     nonisolated public static func sideChatBanner(
@@ -1369,38 +1391,45 @@ public struct ProjectSessionView: View {
         showStatusLabel: Bool,
         palette: AgentFlowPalette
     ) -> some View {
-        if !isReadonlyScope {
+        let block = QueuedMessageBlock.resolve(messageId, in: store.state.queuedMessages)
+        if block == .parked {
+            if showStatusLabel {
+                queuedBlockLabel(block, palette: palette)
+            }
+        } else if !isReadonlyScope {
             VStack(alignment: .trailing, spacing: AgentFlowSpace.u1) {
                 HStack(spacing: AgentFlowSpace.u2) {
-                    if showStatusLabel {
+                    if showStatusLabel, block == .open {
                         Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
                             .font(AgentFlowFont.xxxs)
                             .foregroundStyle(palette.fg3)
                     }
-                    Button {
-                        store.send(.sendQueuedMessageNow(messageId: messageId))
-                    } label: {
-                        Text("지금 보내기")
-                            .font(AgentFlowFont.xxs.weight(.semibold))
-                            .foregroundStyle(palette.fg)
-                            .frame(minHeight: AgentFlowComponentSize.controlMd)
-                            .contentShape(Rectangle())
+                    if block == .open {
+                        Button {
+                            store.send(.sendQueuedMessageNow(messageId: messageId))
+                        } label: {
+                            Text("지금 보내기")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                                .foregroundStyle(palette.fg)
+                                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canAct)
+                        .accessibilityIdentifier("session-queue-send-now")
+                        Button {
+                            store.send(.holdQueuedMessage(messageId: messageId))
+                        } label: {
+                            Text("끝난 뒤")
+                                .font(AgentFlowFont.xxs.weight(isHeld ? .semibold : .regular))
+                                .foregroundStyle(isHeld ? palette.fg : palette.fg2)
+                                .frame(minHeight: AgentFlowComponentSize.controlMd)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canAct)
+                        .accessibilityIdentifier("session-queue-hold")
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!canAct)
-                    .accessibilityIdentifier("session-queue-send-now")
-                    Button {
-                        store.send(.holdQueuedMessage(messageId: messageId))
-                    } label: {
-                        Text("끝난 뒤")
-                            .font(AgentFlowFont.xxs.weight(isHeld ? .semibold : .regular))
-                            .foregroundStyle(isHeld ? palette.fg : palette.fg2)
-                            .frame(minHeight: AgentFlowComponentSize.controlMd)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canAct)
-                    .accessibilityIdentifier("session-queue-hold")
                     Button {
                         store.send(.cancelQueuedMessage(messageId: messageId))
                     } label: {
@@ -1414,16 +1443,33 @@ public struct ProjectSessionView: View {
                     .disabled(!canAct)
                     .accessibilityIdentifier("session-queue-cancel")
                 }
-                Text(SessionQueueSheet.stopWarning)
-                    .font(AgentFlowFont.xxxs)
-                    .foregroundStyle(palette.fg3)
-                    .accessibilityIdentifier("session-queue-stop-warning")
+                if block == .open {
+                    Text(SessionQueueSheet.stopWarning)
+                        .font(AgentFlowFont.xxxs)
+                        .foregroundStyle(palette.fg3)
+                        .accessibilityIdentifier("session-queue-stop-warning")
+                } else if showStatusLabel {
+                    queuedBlockLabel(block, palette: palette)
+                }
             }
         } else if showStatusLabel {
-            Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
-                .font(AgentFlowFont.xxxs)
-                .foregroundStyle(palette.fg3)
+            if block == .open {
+                Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+            } else {
+                queuedBlockLabel(block, palette: palette)
+            }
         }
+    }
+
+    private func queuedBlockLabel(_ block: QueuedMessageBlock, palette: AgentFlowPalette) -> some View {
+        Text(block.statusKo ?? "")
+            .font(AgentFlowFont.xxxs)
+            .foregroundStyle(palette.fg3)
+            .multilineTextAlignment(.trailing)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("session-queue-blocked")
     }
 
     private func canActOnQueue(state: ProjectSessionState, session: ProjectSessionSummary?, disconnected: Bool) -> Bool {
@@ -1475,6 +1521,10 @@ public struct ProjectSessionView: View {
             let queued = Self.visibleQueuedMessages(queuedMessages: state.queuedMessages, messages: state.messages)
             SessionQueueSheet(
                 messages: queued,
+                blocks: Dictionary(
+                    queued.map { ($0.id, QueuedMessageBlock.resolve($0.id, in: state.queuedMessages)) },
+                    uniquingKeysWith: { first, _ in first }
+                ),
                 showsActions: !isReadonlyScope,
                 canAct: canActOnQueue(
                     state: state,
@@ -1584,7 +1634,9 @@ public struct ProjectSessionView: View {
                             RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
                                 .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                         )
-                    if let caption = Self.turnStateCaption(for: message, isSessionActive: isSessionActive) {
+                    if let caption = matchedQueuedMessage.flatMap({
+                        QueuedMessageBlock.resolve($0.id, in: store.state.queuedMessages).statusKo
+                    }) ?? Self.turnStateCaption(for: message, isSessionActive: isSessionActive) {
                         Text(caption)
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
@@ -1696,7 +1748,8 @@ public struct ProjectSessionView: View {
             writable: writable,
             hasProjectRepository: projectRepository != nil,
             session: session,
-            capabilities: projectsStore?.state.serverCapabilities
+            capabilities: projectsStore?.state.serverCapabilities,
+            providers: providers
         )
         let canTellPm = writable
             && projectRepository != nil
@@ -1721,6 +1774,15 @@ public struct ProjectSessionView: View {
                         sideChatTarget = SideChatTarget(turnId: message.turnId)
                     } label: {
                         Label("곁가지 질문", systemImage: "arrow.branch")
+                    }
+                } else if session?.isSideChat != true,
+                          projectsStore?.state.serverCapabilities.supportsSideChat == true,
+                          let reason = Self.sideChatReadOnlyBlockReason(session: session, providers: providers) {
+                    Section(reason) {
+                        Button {} label: {
+                            Label("곁가지 질문", systemImage: "arrow.branch")
+                        }
+                        .disabled(true)
                     }
                 }
                 if let resolvedProjectId = sessionProjectId, canTellPm {
@@ -1782,7 +1844,8 @@ public struct ProjectSessionView: View {
             writable: writable,
             hasProjectRepository: projectRepository != nil,
             session: session,
-            capabilities: capabilities
+            capabilities: capabilities,
+            providers: providers
         )
         let unavailableMessage = sideChatAllowed
             ? nil
@@ -1790,7 +1853,8 @@ public struct ProjectSessionView: View {
                 writable: writable,
                 hasProjectRepository: projectRepository != nil,
                 session: session,
-                capabilities: capabilities
+                capabilities: capabilities,
+                providers: providers
             )
         return NavigationStack {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -1837,13 +1901,15 @@ public struct ProjectSessionView: View {
                         writable: liveWritable,
                         hasProjectRepository: projectRepository != nil,
                         session: liveSession,
-                        capabilities: liveCapabilities
+                        capabilities: liveCapabilities,
+                        providers: providers
                     ), let projectRepository else {
                         sideChatError = Self.sideChatUnavailableReason(
                             writable: liveWritable,
                             hasProjectRepository: projectRepository != nil,
                             session: liveSession,
-                            capabilities: liveCapabilities
+                            capabilities: liveCapabilities,
+                            providers: providers
                         )
                         return
                     }
