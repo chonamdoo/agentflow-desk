@@ -4,10 +4,12 @@ import SwiftUI
 
 struct SessionQueueSheet: View {
     static let stopWarning = "지금 보내면 하던 답을 멈춰요"
+    static let idleHint = "하나씩 보내거나 지울 수 있어요"
 
     @Environment(\.colorScheme) private var colorScheme
     let messages: [QueuedSessionMessage]
     var blocks: [String: QueuedMessageBlock] = [:]
+    var isSessionActive: Bool = true
     let showsActions: Bool
     let canAct: Bool
     let onSendNow: (String) -> Void
@@ -19,7 +21,7 @@ struct SessionQueueSheet: View {
         NaraSheet(title: "기다리는 말 \(messages.count)", onClose: onClose) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if showsActions {
-                    Text(Self.stopWarning)
+                    Text(isSessionActive ? Self.stopWarning : Self.idleHint)
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                         .accessibilityIdentifier("session-queue-sheet-warning")

@@ -832,6 +832,127 @@ final class SessionQueuedCancelledTests: XCTestCase {
         XCTAssertNotNil(paused.element("session-card-deck"))
         XCTAssertTrue(paused.texts().contains { $0.contains("40초 · 하위 작업 1") })
         XCTAssertFalse(paused.press("session-card-deck-summary"))
+
+        let idleSheet = HostedScreen(
+            SessionQueueSheet(
+                messages: state.queuedMessages,
+                isSessionActive: false,
+                showsActions: true,
+                canAct: true,
+                onSendNow: { _ in },
+                onCancel: { _ in },
+                onClose: {}
+            )
+        )
+        defer { idleSheet.close() }
+        XCTAssertEqual(idleSheet.texts().filter { $0 == SessionQueueSheet.idleHint }.count, 1)
+        XCTAssertFalse(idleSheet.texts().contains(SessionQueueSheet.stopWarning))
     }
     #endif
+
+    func testUnarchiveWithQueuedMessagesSetsIdleNoticeAndNeverAutoSends() {
+        let reducer = ProjectSessionReducer()
+        let archived = ProjectSessionSummary(
+            id: "s-unarch",
+            projectId: "p-1",
+            title: "보관됨",
+            status: "idle",
+            archivedAt: "2026-12-27T00:00:00Z"
+        )
+        let unarchived = ProjectSessionSummary(
+            id: "s-unarch",
+            projectId: "p-1",
+            title: "보관됨",
+            status: "idle",
+            archivedAt: nil
+        )
+        let openQueue = [QueuedSessionMessage(id: "q-open", sessionId: "s-unarch", text: "남은 말")]
+        var state = ProjectSessionState(sessionId: "s-unarch", projectName: "P", session: archived, loadGeneration: 2)
+        state.isFetching = true
+
+        let openResult = reducer.reduce(
+            state: state,
+            intent: .loaded(ProjectSessionDetail(session: unarchived, queuedMessages: openQueue), generation: 2)
+        )
+        XCTAssertTrue(openResult.effects.isEmpty)
+        XCTAssertEqual(
+            openResult.state.queueNotice,
+            "보관을 해제했어요. 기다리는 말은 자동으로 보내지 않아요. 하나씩 보내거나 지울 수 있어요."
+        )
+
+        let parkedQueue = [QueuedSessionMessage(id: "q-held", sessionId: "s-unarch", text: "멈춘 말", state: "held")]
+        let parkedResult = reducer.reduce(
+            state: state,
+            intent: .loaded(ProjectSessionDetail(session: unarchived, queuedMessages: parkedQueue), generation: 2)
+        )
+        XCTAssertTrue(parkedResult.effects.isEmpty)
+        XCTAssertEqual(
+            parkedResult.state.queueNotice,
+            "보관을 해제했어요. 멈춘 말은 연결된 컴퓨터에서 보내거나 지울 수 있어요."
+        )
+
+        let sentIdle = reducer.reduce(
+            state: openResult.state,
+            intent: .queuedMessageSentNow(sessionId: "s-unarch", messageId: "q-open", remaining: [])
+        )
+        XCTAssertEqual(sentIdle.state.queueNotice, "지금 보냈어요")
+
+        var activeState = openResult.state
+        activeState.session = ProjectSessionSummary(id: "s-unarch", projectId: "p-1", title: "실행 중", status: "running")
+        let sentActive = reducer.reduce(
+            state: activeState,
+            intent: .queuedMessageSentNow(sessionId: "s-unarch", messageId: "q-open", remaining: [])
+        )
+        XCTAssertEqual(sentActive.state.queueNotice, "하던 답을 멈추고 보냈어요")
+    }
+
+    func testPromoteAndRestoreGatesEnforceCapabilitiesReadonlyAndMode() {
+        let caps = PhaseBServerCapabilities.allAvailable
+        let everyday = ProjectSessionSummary(
+            id: "s-ev",
+            projectId: "",
+            title: "생각",
+            status: "idle",
+            sessionMode: "ideation"
+        )
+        let projectSession = ProjectSessionSummary(
+            id: "s-proj",
+            projectId: "p-1",
+            title: "코딩",
+            status: "idle"
+        )
+        let runningSession = ProjectSessionSummary(
+            id: "s-run",
+            projectId: "p-1",
+            title: "실행 중",
+            status: "running"
+        )
+        let readOnlySession = ProjectSessionSummary(
+            id: "s-ro",
+            projectId: "p-1",
+            title: "읽기",
+            status: "idle",
+            autonomy: SessionAutonomy(requested: "read_only", effective: "read_only")
+        )
+
+        XCTAssertTrue(SessionPromoteGate.canPromote(scope: .standard, capabilities: caps, isDisconnected: false, session: everyday))
+        XCTAssertNotNil(SessionPromoteGate.blockReasonKo(scope: .readonly, capabilities: caps, isDisconnected: false, session: everyday))
+        XCTAssertNotNil(SessionPromoteGate.blockReasonKo(scope: .standard, capabilities: .unavailable, isDisconnected: false, session: everyday))
+        XCTAssertNotNil(SessionPromoteGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: true, session: everyday))
+        XCTAssertNotNil(SessionPromoteGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: false, session: projectSession))
+
+        XCTAssertNil(SessionRestoreGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: false, session: projectSession))
+        XCTAssertNotNil(SessionRestoreGate.blockReasonKo(scope: .readonly, capabilities: caps, isDisconnected: false, session: projectSession))
+        XCTAssertNotNil(SessionRestoreGate.blockReasonKo(scope: .standard, capabilities: .unavailable, isDisconnected: false, session: projectSession))
+        XCTAssertNotNil(SessionRestoreGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: true, session: projectSession))
+        XCTAssertNotNil(SessionRestoreGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: false, session: runningSession))
+        XCTAssertNotNil(SessionRestoreGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: false, session: readOnlySession))
+        XCTAssertTrue(SessionRestoreRequest(index: 0).isValid)
+        XCTAssertTrue(SessionRestoreRequest(turnId: "turn-1").isValid)
+        XCTAssertFalse(SessionRestoreRequest(index: -1).isValid)
+        XCTAssertEqual(
+            SessionRestoreGate.successMessageKo(for: SessionRestoreOutcome(index: 0, restored: ["a.txt"], deleted: ["b.txt"])),
+            "파일 2개를 되돌렸어요"
+        )
+    }
 }

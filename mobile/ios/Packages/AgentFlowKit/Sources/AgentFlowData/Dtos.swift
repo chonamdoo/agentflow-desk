@@ -529,6 +529,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
         public let autonomy: String?
         public let effectiveAutonomy: String?
         public let limitResume: JsonValue?
+        public let sessionMode: String?
 
         public var isSideChat: Bool {
             forkedFrom?.objectValue?["kind"]?.stringValue == "side_chat"
@@ -559,11 +560,13 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             forkedFrom: JsonValue? = nil,
             autonomy: String? = nil,
             effectiveAutonomy: String? = nil,
-            limitResume: JsonValue? = nil
+            limitResume: JsonValue? = nil,
+            sessionMode: String? = nil
         ) {
             self.autonomy = autonomy
             self.effectiveAutonomy = effectiveAutonomy
             self.limitResume = limitResume
+            self.sessionMode = sessionMode
             self.id = id
             self.projectId = projectId
             self.title = title
@@ -585,7 +588,7 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             case afRun
             case afRunSnake = "af_run"
             case forkedFrom
-            case autonomy, effectiveAutonomy, limitResume
+            case autonomy, effectiveAutonomy, limitResume, sessionMode
         }
     }
 
@@ -2179,7 +2182,8 @@ extension DtoMapper {
             createdAt: dto.createdAt?.text,
             isSideChat: dto.isSideChat,
             sideChatParentSessionId: dto.sideChatParentSessionId,
-            autonomy: ServerMetaMapper.autonomy(requested: dto.autonomy, effective: dto.effectiveAutonomy)
+            autonomy: ServerMetaMapper.autonomy(requested: dto.autonomy, effective: dto.effectiveAutonomy),
+            sessionMode: dto.sessionMode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? dto.sessionMode : nil
         )
     }
 

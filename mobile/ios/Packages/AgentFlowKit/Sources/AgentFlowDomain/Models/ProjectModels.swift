@@ -16,6 +16,14 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let isSideChat: Bool
     public let sideChatParentSessionId: String?
     public let autonomy: SessionAutonomy?
+    public let sessionMode: String?
+
+    public var isEverydayMode: Bool {
+        guard let normalized = sessionMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return normalized == "general" || normalized == "ideation" || normalized == "doc"
+    }
 
     public var isArchived: Bool {
         if archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { return true }
@@ -37,9 +45,11 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         createdAt: String? = nil,
         isSideChat: Bool = false,
         sideChatParentSessionId: String? = nil,
-        autonomy: SessionAutonomy? = nil
+        autonomy: SessionAutonomy? = nil,
+        sessionMode: String? = nil
     ) {
         self.autonomy = autonomy
+        self.sessionMode = sessionMode
         self.id = id
         self.projectId = projectId
         self.title = title
@@ -131,7 +141,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             createdAt: createdAt,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
-            autonomy: autonomy
+            autonomy: autonomy,
+            sessionMode: sessionMode
         )
     }
 
@@ -151,7 +162,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             createdAt: createdAt,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
-            autonomy: autonomy
+            autonomy: autonomy,
+            sessionMode: sessionMode
         )
     }
 
@@ -171,7 +183,8 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             createdAt: createdAt,
             isSideChat: isSideChat,
             sideChatParentSessionId: sideChatParentSessionId,
-            autonomy: autonomy
+            autonomy: autonomy,
+            sessionMode: sessionMode
         )
     }
 }

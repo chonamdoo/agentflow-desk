@@ -1500,6 +1500,7 @@ public struct ProjectSessionView: View {
     private func queuedActionControls(
         messageId: String,
         isHeld: Bool,
+        isSessionActive: Bool,
         canAct: Bool,
         showStatusLabel: Bool,
         palette: AgentFlowPalette
@@ -1513,7 +1514,7 @@ public struct ProjectSessionView: View {
             VStack(alignment: .trailing, spacing: AgentFlowSpace.u1) {
                 HStack(spacing: AgentFlowSpace.u2) {
                     if showStatusLabel, block == .open {
-                        Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
+                        Text(isHeld && isSessionActive ? "답이 끝나면 보내요" : "대기 중")
                             .font(AgentFlowFont.xxxs)
                             .foregroundStyle(palette.fg3)
                     }
@@ -1557,17 +1558,17 @@ public struct ProjectSessionView: View {
                     .accessibilityIdentifier("session-queue-cancel")
                 }
                 if block == .open {
-                    Text(SessionQueueSheet.stopWarning)
+                    Text(isSessionActive ? SessionQueueSheet.stopWarning : SessionQueueSheet.idleHint)
                         .font(AgentFlowFont.xxxs)
                         .foregroundStyle(palette.fg3)
-                        .accessibilityIdentifier("session-queue-stop-warning")
+                        .accessibilityIdentifier(isSessionActive ? "session-queue-stop-warning" : "session-queue-idle-hint")
                 } else if showStatusLabel {
                     queuedBlockLabel(block, palette: palette)
                 }
             }
         } else if showStatusLabel {
             if block == .open {
-                Text(isHeld ? "답이 끝나면 보내요" : "대기 중")
+                Text(isHeld && isSessionActive ? "답이 끝나면 보내요" : "대기 중")
                     .font(AgentFlowFont.xxxs)
                     .foregroundStyle(palette.fg3)
             } else {
@@ -1632,12 +1633,18 @@ public struct ProjectSessionView: View {
         switch sheet {
         case .queue:
             let queued = Self.visibleQueuedMessages(queuedMessages: state.queuedMessages, messages: state.messages)
+            let isSessionActive = Self.isSessionActiveForQueue(
+                state: state,
+                session: state.session,
+                cachedSession: cachedSession
+            )
             SessionQueueSheet(
                 messages: queued,
                 blocks: Dictionary(
                     queued.map { ($0.id, QueuedMessageBlock.resolve($0.id, in: state.queuedMessages)) },
                     uniquingKeysWith: { first, _ in first }
                 ),
+                isSessionActive: isSessionActive,
                 showsActions: !isReadonlyScope,
                 canAct: canActOnQueue(
                     state: state,
@@ -1679,6 +1686,11 @@ public struct ProjectSessionView: View {
         )
         if let latest = visibleQueued.last {
             let isHeld = state.heldQueuedMessageIds.contains(latest.id)
+            let isSessionActive = Self.isSessionActiveForQueue(
+                state: state,
+                session: session,
+                cachedSession: cachedSession
+            )
             let canAct = canActOnQueue(state: state, session: session, disconnected: disconnected)
             let bubbleShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
             VStack(alignment: .trailing, spacing: AgentFlowSpace.u1_5) {
@@ -1707,6 +1719,7 @@ public struct ProjectSessionView: View {
                     queuedActionControls(
                         messageId: latest.id,
                         isHeld: isHeld,
+                        isSessionActive: isSessionActive,
                         canAct: canAct,
                         showStatusLabel: true,
                         palette: palette
@@ -1777,6 +1790,7 @@ public struct ProjectSessionView: View {
                         queuedActionControls(
                             messageId: matchedQueuedMessage.id,
                             isHeld: isQueuedHeld,
+                            isSessionActive: isSessionActive,
                             canAct: canActOnQueued,
                             showStatusLabel: false,
                             palette: palette

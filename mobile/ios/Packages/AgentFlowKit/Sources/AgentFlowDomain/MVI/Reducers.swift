@@ -3716,12 +3716,19 @@ public struct ProjectSessionReducer: MviReducer {
             next.isDeleted = false
             next.accessState = .accessible
             next.errorMessage = nil
+            let previousSession = next.session
             next.queuedMessages = detail.queuedMessages
             next.heldQueuedMessageIds = next.heldQueuedMessageIds.intersection(Set(detail.queuedMessages.map(\.id)))
             if detail.queuedMessages.isEmpty {
                 next.queueNotice = nil
+            } else if previousSession?.isArchived == true,
+                      !detail.session.isArchived,
+                      !detail.session.isActiveTurn {
+                let hasParked = detail.queuedMessages.contains(where: \.isParkedByHost)
+                next.queueNotice = hasParked
+                    ? "보관을 해제했어요. 멈춘 말은 연결된 컴퓨터에서 보내거나 지울 수 있어요."
+                    : "보관을 해제했어요. 기다리는 말은 자동으로 보내지 않아요. 하나씩 보내거나 지울 수 있어요."
             }
-            let previousSession = next.session
             let sameAfRun = next.session?.afRun != nil && next.session?.afRun == detail.session.afRun
             let resolvedCardState: CardState?
             if detail.hasResolvedCardState || detail.session.linkedCardState != nil {
@@ -3893,6 +3900,7 @@ public struct ProjectSessionReducer: MviReducer {
             } else {
                 next.queuedMessages.removeAll { $0.id == messageId }
             }
+            let wasActive = next.session?.isActiveTurn == true || next.isAwaitingReply
             next.isAwaitingReply = true
             next.awaitingReplyBaselineCount = next.sentMessageCount
             next.awaitingReplyBaselineMessageId = next.lastSentMessage?.id
@@ -3903,7 +3911,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.subagentStopPhases = [:]
             next.expiredSubagentControlIds = []
             next.liveProgressLabel = nil
-            next.queueNotice = "하던 답을 멈추고 보냈어요"
+            next.queueNotice = wasActive ? "하던 답을 멈추고 보냈어요" : "지금 보냈어요"
             next.loadGeneration += 1
             next.isFetching = true
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: sid, generation: next.loadGeneration)])
