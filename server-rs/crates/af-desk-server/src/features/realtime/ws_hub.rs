@@ -708,20 +708,20 @@ pub(super) async fn resolve_pty_ready_payload(
     };
 
     let matched_account: Option<&Value> = if use_agy {
-        if requested_account_id.as_deref().is_some_and(|aid| {
-            agy_provider
-                .descriptor()
-                .setup
-                .matches_legacy_account_alias(aid)
-        }) {
-            None
-        } else if let Some(acc) = requested_exact
+        if let Some(acc) = requested_exact
             && acc
                 .get("providerKind")
                 .and_then(Value::as_str)
                 .is_some_and(is_agy_provider_str)
         {
             Some(acc)
+        } else if requested_account_id.as_deref().is_some_and(|aid| {
+            agy_provider
+                .descriptor()
+                .setup
+                .matches_legacy_account_alias(aid)
+        }) {
+            None
         } else {
             active_agy
         }

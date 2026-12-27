@@ -157,6 +157,8 @@ case "${1:-}" in
   status)
     if [ "${2:-}" = "--all" ] && [ -f "__ROOT__/board.json" ]; then
       cat "__ROOT__/board.json"
+    elif [ "${2:-}" = "--board" ] && [ -f "__ROOT__/project-board.json" ]; then
+      cat "__ROOT__/project-board.json"
     elif [ "${2:-}" = "--project" ] && [ "${4:-}" = "--board" ] && [ -f "__ROOT__/project-board.json" ]; then
       cat "__ROOT__/project-board.json"
       printf '%s\n' "$3" >> "__ROOT__/board-polled.log"
@@ -166,6 +168,37 @@ case "${1:-}" in
     ;;
   project)
     if [ "${2:-}" = "add" ]; then cat "__ROOT__/project-add.json"; fi
+    ;;
+  abort)
+    if [ "${2:-}" = "--request" ] && [ -n "${3:-}" ]; then
+      python3 - "__ROOT__" "$3" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+req_id = sys.argv[2]
+for name in ("project-board.json", "board.json"):
+    path = root / name
+    if not path.exists():
+        continue
+    data = json.loads(path.read_text())
+    def patch(reqs):
+        for r in reqs:
+            if r.get("request_id") == req_id:
+                r["state"] = "cancelled"
+    if isinstance(data.get("requests"), list):
+        patch(data["requests"])
+    for proj in data.get("projects", []):
+        if isinstance(proj.get("requests"), list):
+            patch(proj["requests"])
+        board = proj.get("board")
+        if isinstance(board, dict) and isinstance(board.get("requests"), list):
+            patch(board["requests"])
+    path.write_text(json.dumps(data))
+PY
+    fi
+    if [ -f "__ROOT__/timeout-abort-once" ]; then
+      rm -f "__ROOT__/timeout-abort-once"
+      exit 1
+    fi
     ;;
   --version) printf '%s\n' 'af 2.5.0' ;;
   decl)
@@ -2959,7 +2992,7 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
         flow_change("copy", "claude", json!({})),
         approval_task("after", json!({ "dependsOn": ["copy"] })),
     ]);
-    fx.run_shown_plan(&desk, slices).await;
+    let plan = fx.run_shown_plan(&desk, slices).await;
     fx.until_status(&desk, &[("copy", "needs_review", Some("start_unknown"))])
         .await;
     let starts = fx.af_calls("start");
@@ -2969,16 +3002,15 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
         let at = words.iter().position(|word| *word == flag).expect(flag);
         words[at + 1].to_string()
     };
+    let queued_req_id = value_of("--request-id");
 
     write_ad_flow(&desk, "id: ad-copy\nchanged: yes\n");
     fs::remove_file(fx.root.join("full")).expect("free a slot");
-    fx.write_board(json!([{
-        "id": desk.project_id,
-        "path": desk.dir.display().to_string(),
+    let queued_board = json!({
         "cards": [],
         "runs": [],
         "requests": [{
-            "request_id": value_of("--request-id"),
+            "request_id": queued_req_id,
             "origin": value_of("--origin"),
             "host": value_of("--host"),
             "start_args": ["--provider", "claude", "--composition", AD_FLOW, "copy 작업을 해요"],
@@ -2986,6 +3018,15 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
             "state": "queued",
             "refused": null,
         }],
+    });
+    fs::write(fx.root.join("project-board.json"), queued_board.to_string()).expect("project board");
+    fs::write(fx.root.join("timeout-abort-once"), "").expect("simulate abort failure once");
+    fx.write_board(json!([{
+        "id": desk.project_id,
+        "path": desk.dir.display().to_string(),
+        "cards": queued_board["cards"],
+        "runs": queued_board["runs"],
+        "requests": queued_board["requests"],
     }]));
     fx.until_status(
         &desk,
@@ -2997,6 +3038,45 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
     .await;
     let starts = fx.af_calls("start");
     assert_eq!(starts.len(), 1, "{starts:?}");
+    let aborts = fx.af_calls("abort");
+    assert_eq!(aborts.len(), 1, "{aborts:?}");
+    assert!(
+        aborts[0].starts_with(&format!("abort --request {queued_req_id} ")),
+        "{aborts:?}"
+    );
+
+    let after_abort: Value = serde_json::from_str(
+        &fs::read_to_string(fx.root.join("project-board.json")).expect("read project board"),
+    )
+    .expect("json");
+    assert_eq!(
+        after_abort["requests"][0]["state"], "cancelled",
+        "{after_abort}"
+    );
+    write_ad_flow(&desk, "id: ad-copy\n");
+    let retry = format!(
+        "/api/projects/{}/swarm/batches/{}/retry",
+        desk.project_id,
+        plan["data"]["plan_id"].as_str().expect("plan id")
+    );
+    let body = json!({ "planSha": plan["data"]["plan_sha"] });
+    fx.ok(Method::POST, &retry, Some(body)).await;
+    fx.until_status(
+        &desk,
+        &[
+            ("copy", "running", None),
+            ("after", "waiting", Some("dependency")),
+        ],
+    )
+    .await;
+    tokio::time::timeout(TIMEOUT, async {
+        while fx.af_calls("start").len() < 2 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the retried task calls af start once");
+    assert_eq!(fx.af_calls("start").len(), 2);
 }
 
 mod prior_attempt_readonly {

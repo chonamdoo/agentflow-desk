@@ -1058,8 +1058,24 @@ pub(crate) fn session_login_on_conn(
     session_id: &str,
     provider: &str,
 ) -> Result<Option<Option<String>>, DbError> {
-    Ok(recorded_session_login_on_conn(conn, session_id, provider)?
-        .map(|login| login.filter(|account| !account.starts_with("default:"))))
+    match recorded_session_login_on_conn(conn, session_id, provider)? {
+        None => Ok(None),
+        Some(None) => Ok(Some(None)),
+        Some(Some(account)) => {
+            if !af_protocol::providers::is_host_login_account_id(&account) {
+                return Ok(Some(Some(account)));
+            }
+            let exists = conn
+                .query_row(
+                    "SELECT 1 FROM provider_accounts WHERE id = ?1 LIMIT 1",
+                    [&account],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            Ok(Some(exists.then_some(account)))
+        }
+    }
 }
 
 fn recorded_session_login_on_conn(
@@ -8122,5 +8138,44 @@ mod tests {
             .unwrap();
         assert_eq!(ok["ok"], true);
         assert_eq!(called, 1);
+    }
+
+    #[test]
+    fn session_login_keeps_registered_colliding_account_and_filters_unstored_host_alias() {
+        let db = DeskDb::open_in_memory(None).expect("db");
+        let (project, _) = db
+            .create_project(&serde_json::json!({
+                "name": "p",
+                "path": "/tmp/p-login-source",
+            }))
+            .expect("project");
+        let (sess, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": project.id,
+                    "provider": "claude",
+                    "title": "t",
+                }),
+                crate::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        db.set_session_login_in_use(&sess.id, "claude", Some("default:claude"))
+            .expect("set host alias");
+        assert_eq!(
+            db.session_login_in_use(&sess.id, "claude").expect("read"),
+            Some(None)
+        );
+        db.create_provider_account(&serde_json::json!({
+            "id": "default:claude",
+            "providerKind": "claude",
+            "label": "Stored Legacy",
+            "authMode": "subscription_cli",
+            "profileIsolation": "host_default",
+        }))
+        .expect("insert legacy colliding row");
+        assert_eq!(
+            db.session_login_in_use(&sess.id, "claude").expect("read"),
+            Some(Some("default:claude".to_string()))
+        );
     }
 }

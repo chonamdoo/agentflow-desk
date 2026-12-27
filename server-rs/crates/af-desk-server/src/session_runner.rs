@@ -2450,14 +2450,35 @@ fn finish_active_turn_handle(
     cancelled
 }
 
-fn is_default_host_account_alias(req_id: &str) -> bool {
+fn is_default_host_account_alias(provider: SupportedProvider, req_id: &str) -> bool {
     let trimmed = req_id.trim();
-    trimmed.is_empty() || trimmed.starts_with("default:")
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(af_protocol::providers::HOST_DEFAULT_ACCOUNT_ID)
+    {
+        return true;
+    }
+    let provider_id = provider.id();
+    let lower = trimmed.to_ascii_lowercase();
+    af_protocol::providers::HOST_ACCOUNT_ID_PREFIXES
+        .iter()
+        .any(|prefix| lower.strip_prefix(prefix) == Some(provider_id))
+        || provider
+            .descriptor()
+            .setup
+            .matches_legacy_account_alias(trimmed)
 }
 
 fn names_host_login(provider: SupportedProvider, id: &str) -> bool {
-    is_default_host_account_alias(id)
-        || provider.descriptor().setup.matches_legacy_account_alias(id)
+    is_default_host_account_alias(provider, id)
+}
+
+fn has_registered_account(accounts: &[Value], id: &str) -> bool {
+    accounts.iter().any(|account| {
+        account.get("id").and_then(Value::as_str) == Some(id)
+            && !af_protocol::providers::account_source_is_host(
+                account.get("source").and_then(Value::as_str),
+            )
+    })
 }
 
 fn usable_account<'a>(
@@ -2618,59 +2639,54 @@ fn match_session_account(
     subscription_only: bool,
     login_in_use: Option<Option<String>>,
 ) -> Result<Option<Value>, CliTurnError> {
-    let explicit_id = account_id
-        .map(str::trim)
-        .filter(|s| subscription_only || !is_default_host_account_alias(s));
+    let requested = account_id.map(str::trim).filter(|s| !s.is_empty());
+    let requested_is_registered = requested.is_some_and(|id| has_registered_account(accounts, id));
+    let explicit_id = requested.filter(|s| {
+        subscription_only || requested_is_registered || !is_default_host_account_alias(provider, s)
+    });
     if let Some(req_id) = explicit_id {
-        if !subscription_only
-            && provider
-                .descriptor()
-                .setup
-                .matches_legacy_account_alias(req_id)
+        let Some(found) = accounts.iter().find(|a| {
+            a.get("id").and_then(Value::as_str) == Some(req_id)
+                && !af_protocol::providers::account_source_is_host(
+                    a.get("source").and_then(Value::as_str),
+                )
+        }) else {
+            return Err(CliTurnError::new(
+                "account_unavailable",
+                format!("선택한 계정({req_id})을 찾을 수 없습니다."),
+            ));
+        };
+        let enabled = found.get("enabled").and_then(Value::as_bool) == Some(true);
+        let archived = found.get("archivedAt").is_some_and(|v| !v.is_null());
+        let kind = found
+            .get("providerKind")
+            .and_then(Value::as_str)
+            .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
+            .unwrap_or_default();
+        if !enabled
+            || archived
+            || kind != provider.id()
+            || (subscription_only && found["authMode"] != "subscription_cli")
         {
-            Ok(None)
-        } else {
-            let Some(found) = accounts
-                .iter()
-                .find(|a| a.get("id").and_then(Value::as_str) == Some(req_id))
-            else {
-                return Err(CliTurnError::new(
-                    "account_unavailable",
-                    format!("선택한 계정({req_id})을 찾을 수 없습니다."),
-                ));
-            };
-            let enabled = found.get("enabled").and_then(Value::as_bool) == Some(true);
-            let archived = found.get("archivedAt").is_some_and(|v| !v.is_null());
-            let kind = found
-                .get("providerKind")
-                .and_then(Value::as_str)
-                .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
-                .unwrap_or_default();
-            if !enabled
-                || archived
-                || kind != provider.id()
-                || (subscription_only && found["authMode"] != "subscription_cli")
-            {
-                return Err(CliTurnError::new(
-                    "account_unavailable",
-                    format!("선택한 계정({req_id})을 사용할 수 없습니다."),
-                ));
-            }
-            Ok(Some(found.clone()))
+            return Err(CliTurnError::new(
+                "account_unavailable",
+                format!("선택한 계정({req_id})을 사용할 수 없습니다."),
+            ));
         }
+        Ok(Some(found.clone()))
     } else if subscription_only {
         Ok(None)
     } else {
-        let host_chosen = account_id
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .is_some_and(|id| names_host_login(provider, id));
+        let host_chosen =
+            requested.is_some_and(|id| !requested_is_registered && names_host_login(provider, id));
         let first_enabled = (!host_chosen)
             .then(|| select_active_account_for_provider(accounts, provider.id(), account_id))
             .flatten();
         Ok(match login_in_use.filter(|_| !host_chosen) {
             None => first_enabled,
-            Some(login) => match login.filter(|id| !names_host_login(provider, id)) {
+            Some(login) => match login.filter(|id| {
+                has_registered_account(accounts, id) || !names_host_login(provider, id)
+            }) {
                 None => None,
                 Some(used) => Some(
                     usable_account(accounts, provider, &used)
@@ -23002,5 +23018,100 @@ sys.stdout.flush()
             a.discard();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn match_session_account_separates_stored_colliding_account_from_host_login() {
+        for provider in crate::providers::SupportedProvider::ALL {
+            let mut colliding_ids = vec![
+                format!("default:{}", provider.id()),
+                format!("host:{}", provider.id()),
+            ];
+            for alias in provider.descriptor().setup.legacy_account_aliases {
+                colliding_ids.push((*alias).to_string());
+            }
+            for colliding_id in colliding_ids {
+                let stored = serde_json::json!({
+                    "id": colliding_id,
+                    "providerKind": provider.id(),
+                    "source": af_protocol::providers::AccountSource::Registered.as_str(),
+                    "authMode": "subscription_cli",
+                    "enabled": true,
+                    "archivedAt": null,
+                    "authGeneration": 2,
+                });
+                let host = serde_json::json!({
+                    "id": colliding_id,
+                    "providerKind": provider.id(),
+                    "source": af_protocol::providers::AccountSource::HostLogin.as_str(),
+                    "authMode": "subscription_cli",
+                    "enabled": true,
+                    "archivedAt": null,
+                    "authGeneration": 0,
+                });
+                let picked = super::match_session_account(
+                    provider,
+                    &[host.clone(), stored.clone()],
+                    Some(&colliding_id),
+                    false,
+                    None,
+                )
+                .expect("stored colliding account must resolve")
+                .expect("must not be downgraded to host login");
+                assert_eq!(
+                    picked["authGeneration"],
+                    2,
+                    "{} {colliding_id}",
+                    provider.id()
+                );
+
+                let only_host = super::match_session_account(
+                    provider,
+                    &[host],
+                    Some(&colliding_id),
+                    false,
+                    None,
+                )
+                .expect("host login alias resolves to host login");
+                assert!(only_host.is_none(), "{} {colliding_id}", provider.id());
+
+                let disabled_stored = serde_json::json!({
+                    "id": colliding_id,
+                    "providerKind": provider.id(),
+                    "source": af_protocol::providers::AccountSource::Registered.as_str(),
+                    "authMode": "subscription_cli",
+                    "enabled": false,
+                    "archivedAt": null,
+                    "authGeneration": 2,
+                });
+                let err = super::match_session_account(
+                    provider,
+                    &[disabled_stored],
+                    Some(&colliding_id),
+                    false,
+                    None,
+                )
+                .expect_err("disabled colliding stored account must not fall back to host login");
+                assert_eq!(err.code, "account_unavailable");
+            }
+        }
+        let foreign_err = super::match_session_account(
+            crate::providers::SupportedProvider::Claude,
+            &[],
+            Some("host:codex"),
+            false,
+            None,
+        )
+        .expect_err("foreign host alias must not fall back to Claude host login");
+        assert_eq!(foreign_err.code, "account_unavailable");
+        let legacy_foreign_err = super::match_session_account(
+            crate::providers::SupportedProvider::Claude,
+            &[],
+            Some("legacy:agy"),
+            false,
+            None,
+        )
+        .expect_err("foreign legacy alias must not fall back to Claude host login");
+        assert_eq!(legacy_foreign_err.code, "account_unavailable");
     }
 }

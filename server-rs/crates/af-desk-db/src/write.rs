@@ -4293,6 +4293,7 @@ fn row_to_provider_account_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value
         "defaultDisplayNumber": default_display_number,
         "displayAlias": display_alias,
         "authGeneration": auth_generation,
+        "source": af_protocol::providers::AccountSource::Registered.as_str(),
     }))
 }
 

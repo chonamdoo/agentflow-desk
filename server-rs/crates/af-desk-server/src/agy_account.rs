@@ -579,8 +579,7 @@ pub fn assess_agy_account_profile(
             capabilities: AGY_MULTI_ACCOUNT_CAPABILITIES,
         };
     }
-    let is_legacy = is_legacy_agy_alias(&account_id);
-    let is_isolated = !is_legacy
+    let is_isolated = !is_host_login_agy_account(account)
         && account.and_then(|acc| acc.get("profileIsolation").and_then(Value::as_str))
             == Some("isolated_dir");
     if is_isolated {
@@ -714,6 +713,15 @@ pub fn is_legacy_agy_alias(id: &str) -> bool {
     matches!(id.trim(), "default:agy" | "legacy:agy")
 }
 
+pub fn is_host_login_agy_account(account: Option<&Value>) -> bool {
+    match account {
+        None => true,
+        Some(acc) => af_protocol::providers::account_source_is_host(
+            acc.get("source").and_then(Value::as_str),
+        ),
+    }
+}
+
 pub enum AgyDir {
     Host,
     IsolatedProfile,
@@ -828,13 +836,11 @@ pub fn resolve_agy_account_env(
     env_agy_home: Option<&str>,
     account: Option<&Value>,
 ) -> AgyResolvedEnv {
-    let is_legacy_alias = account
-        .and_then(|acc| acc.get("id").and_then(Value::as_str))
-        .is_some_and(is_legacy_agy_alias);
-    let is_isolated = account.and_then(|acc| acc.get("profileIsolation").and_then(Value::as_str))
-        == Some("isolated_dir");
+    let is_isolated = !is_host_login_agy_account(account)
+        && account.and_then(|acc| acc.get("profileIsolation").and_then(Value::as_str))
+            == Some("isolated_dir");
 
-    if is_isolated && !is_legacy_alias {
+    if is_isolated {
         let isolated_path =
             resolve_isolated_profile_path(data_dir, account.unwrap_or(&Value::Null));
         return build_resolved(isolated_path, false, true);
@@ -1024,6 +1030,48 @@ mod tests {
         );
         assert_eq!(r4.agy_home, env_agy.display().to_string());
         assert!(!r4.legacy_fallback_used);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stored_colliding_isolated_agy_account_is_not_treated_as_host_login() {
+        let root = std::env::temp_dir().join(format!("af-agy-src-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+        let profile_dir = data_dir.join("profiles").join("default:agy");
+        let host_dir = home_dir.join(".gemini").join("antigravity-cli");
+        fs::create_dir_all(&profile_dir).expect("profile");
+        fs::create_dir_all(&host_dir).expect("host");
+        fs::write(host_dir.join("settings.json"), "{}").expect("host marker");
+
+        let stored = json!({
+            "id": "default:agy",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/default:agy",
+        });
+        let resolved_stored = resolve_agy_account_env(&data_dir, &home_dir, None, Some(&stored));
+        assert_eq!(resolved_stored.agy_home, profile_dir.display().to_string());
+        assert!(!resolved_stored.legacy_fallback_used);
+        let assessed_stored = assess_agy_account_profile(&data_dir, &home_dir, None, Some(&stored));
+        assert_eq!(
+            assessed_stored.profile_kind,
+            AgyProfileKind::IsolatedAcpProfile
+        );
+
+        let host = json!({
+            "id": "default:agy",
+            "source": af_protocol::providers::AccountSource::HostLogin.as_str(),
+            "profileIsolation": "isolated_dir",
+        });
+        let resolved_host = resolve_agy_account_env(&data_dir, &home_dir, None, Some(&host));
+        assert_eq!(resolved_host.agy_home, host_dir.display().to_string());
+        let assessed_host = assess_agy_account_profile(&data_dir, &home_dir, None, Some(&host));
+        assert_ne!(
+            assessed_host.profile_kind,
+            AgyProfileKind::IsolatedAcpProfile
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

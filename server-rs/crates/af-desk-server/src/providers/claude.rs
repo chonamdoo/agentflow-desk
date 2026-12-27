@@ -104,72 +104,29 @@ fn is_claude_af_bash_tool_spec(spec: &str) -> bool {
     matches!(inner.trim(), "*" | "af *" | "af:*")
 }
 
-fn read_claude_flag_value<'a>(
-    args: &'a [String],
-    index: usize,
-    names: &[&str],
-) -> Option<(&'a str, usize)> {
-    let token = args.get(index)?;
-    for name in names {
-        if token == name {
-            let value = args.get(index + 1)?;
-            return Some((value.as_str(), index + 1));
-        }
-        if let Some(rest) = token.strip_prefix(name)
-            && let Some(value) = rest.strip_prefix('=')
-        {
-            return Some((value, index));
-        }
-    }
-    None
-}
-
 pub fn claude_exec_args_non_interactive(exec_args: &[String]) -> bool {
     let mut permission_mode: Option<&str> = None;
     let mut dangerously_skip = false;
     let mut allows_bash_tool = false;
-    let mut i = 0usize;
-    while i < exec_args.len() {
-        let tok = exec_args[i].as_str();
-        if tok == "--dangerously-skip-permissions" {
+    for_each_claude_option_token(exec_args, |flag, values| {
+        if flag == "--dangerously-skip-permissions" && values.is_empty() {
             dangerously_skip = true;
-            i += 1;
-            continue;
-        }
-        if let Some((val, next)) = read_claude_flag_value(exec_args, i, &["--permission-mode"]) {
+        } else if flag == "--permission-mode"
+            && let Some(val) = values.first()
+        {
             permission_mode = Some(val.trim());
             dangerously_skip = false;
-            i = next + 1;
-            continue;
-        }
-        if tok == "--allowedTools" || tok == "--allowed-tools" {
-            i += 1;
-            while i < exec_args.len() && !exec_args[i].starts_with('-') {
-                if split_claude_tool_specs(&exec_args[i])
+        } else if matches!(flag, "--allowedTools" | "--allowed-tools") {
+            for val in values {
+                if split_claude_tool_specs(val)
                     .into_iter()
                     .any(is_claude_af_bash_tool_spec)
                 {
                     allows_bash_tool = true;
                 }
-                i += 1;
             }
-            continue;
         }
-        if let Some(val) = tok
-            .strip_prefix("--allowedTools=")
-            .or_else(|| tok.strip_prefix("--allowed-tools="))
-        {
-            if split_claude_tool_specs(val)
-                .into_iter()
-                .any(is_claude_af_bash_tool_spec)
-            {
-                allows_bash_tool = true;
-            }
-            i += 1;
-            continue;
-        }
-        i += 1;
-    }
+    });
     if dangerously_skip {
         return true;
     }
@@ -455,20 +412,19 @@ mod auto_mode_fallback {
             return None;
         };
         let mut args = spawn.args.clone();
-        let mut replaced = false;
-        let mut idx = 0;
-        while idx < args.len() {
-            if args[idx] == "--permission-mode" && idx + 1 < args.len() && args[idx + 1] == "auto" {
-                args[idx + 1] = "acceptEdits".to_string();
-                replaced = true;
-                idx += 2;
-            } else if args[idx] == "--permission-mode=auto" {
-                args[idx] = "--permission-mode=acceptEdits".to_string();
-                replaced = true;
-                idx += 1;
-            } else {
-                idx += 1;
+        let mut updates = Vec::new();
+        for_each_claude_option_value(&args, "--permission-mode", |found| match found {
+            ClaudeOptionValue::Separate(val_at) if args[val_at] == "auto" => {
+                updates.push((val_at, "acceptEdits".to_string()));
             }
+            ClaudeOptionValue::Inline(arg_at) if args[arg_at] == "--permission-mode=auto" => {
+                updates.push((arg_at, "--permission-mode=acceptEdits".to_string()));
+            }
+            ClaudeOptionValue::Separate(_) | ClaudeOptionValue::Inline(_) => {}
+        });
+        let replaced = !updates.is_empty();
+        for (idx, value) in updates {
+            args[idx] = value;
         }
         replaced.then(|| TurnTransport::OneShotCli {
             spawn: ProcessSpec {
@@ -1639,9 +1595,7 @@ impl ClaudeAdapter {
             }
             inner
         };
-        let has_mode = args
-            .iter()
-            .any(|arg| arg == "--permission-mode" || arg.starts_with("--permission-mode="));
+        let has_mode = has_claude_option(&args, "--permission-mode");
         let force_dont_ask = (permission.rejects_interactive_prompts()
             && permission.policy() != TurnPermissionPolicy::FullBypass)
             || (permission.profile() == ToolProfile::ReadOnlyExplorer
@@ -1665,19 +1619,140 @@ impl PermissionMapping for ClaudeAdapter {
     }
 }
 
-fn claude_option_value_at(args: &[String], option: &str) -> Option<usize> {
-    let mut at = 0;
-    while at + 1 < args.len() {
-        if args[at] == option {
-            return Some(at + 1);
-        }
-        let skips_value = matches!(
-            args[at].as_str(),
-            "--append-system-prompt" | "--resume" | "--model" | "--effort"
-        );
-        at += if skips_value { 2 } else { 1 };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeOptionValue {
+    Separate(usize),
+    Inline(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeFlagArity {
+    None,
+    Single,
+    Variadic,
+}
+
+fn claude_flag_arity(arg: &str) -> ClaudeFlagArity {
+    if matches!(
+        arg,
+        "--tools"
+            | "--allowedTools"
+            | "--allowed-tools"
+            | "--disallowedTools"
+            | "--disallowed-tools"
+            | "--add-dir"
+            | "--mcp-config"
+    ) {
+        ClaudeFlagArity::Variadic
+    } else if matches!(
+        arg,
+        "--append-system-prompt"
+            | "--system-prompt"
+            | "--resume"
+            | "--model"
+            | "--effort"
+            | "--output-format"
+            | "--input-format"
+            | "--permission-prompt-tool"
+            | "--settings"
+            | "--permission-mode"
+            | "--setting-sources"
+            | "--max-turns"
+    ) {
+        ClaudeFlagArity::Single
+    } else {
+        ClaudeFlagArity::None
     }
-    None
+}
+
+fn for_each_claude_option_raw<'a>(
+    args: &'a [String],
+    mut visit: impl FnMut(&'a str, usize, Option<&'a str>, &'a [String]),
+) {
+    let mut at = 0;
+    while at < args.len() {
+        let arg = args[at].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with('-')
+            && let Some((flag, value)) = arg.split_once('=')
+        {
+            visit(flag, at, Some(value), &[]);
+            at += 1;
+            continue;
+        }
+        match claude_flag_arity(arg) {
+            ClaudeFlagArity::Variadic => {
+                let start = (at + 1).min(args.len());
+                let mut end = (at + 2).min(args.len());
+                while end < args.len() && !args[end].starts_with('-') && args[end] != "--" {
+                    end += 1;
+                }
+                visit(arg, at, None, &args[start..end]);
+                at = end;
+            }
+            ClaudeFlagArity::Single => {
+                let end = (at + 2).min(args.len());
+                let start = (at + 1).min(args.len());
+                visit(arg, at, None, &args[start..end]);
+                at = end;
+            }
+            ClaudeFlagArity::None => {
+                visit(arg, at, None, &[]);
+                at += 1;
+            }
+        }
+    }
+}
+
+fn for_each_claude_option_token<'a>(
+    args: &'a [String],
+    mut visit: impl FnMut(&'a str, &[&'a str]),
+) {
+    for_each_claude_option_raw(args, |flag, _, inline, sep| {
+        if let Some(value) = inline {
+            visit(flag, &[value]);
+        } else {
+            let borrowed: Vec<&'a str> = sep.iter().map(String::as_str).collect();
+            visit(flag, &borrowed);
+        }
+    });
+}
+
+fn for_each_claude_option_value(
+    args: &[String],
+    option: &str,
+    mut visit: impl FnMut(ClaudeOptionValue),
+) {
+    for_each_claude_option_raw(args, |flag, at, inline, sep| {
+        if flag != option {
+            return;
+        }
+        if inline.is_some() {
+            visit(ClaudeOptionValue::Inline(at));
+        } else if !sep.is_empty() {
+            visit(ClaudeOptionValue::Separate(at + 1));
+        }
+    });
+}
+
+fn has_claude_option(args: &[String], option: &str) -> bool {
+    let mut found = false;
+    for_each_claude_option_value(args, option, |_| found = true);
+    found
+}
+
+fn claude_option_value_at(args: &[String], option: &str) -> Option<usize> {
+    let mut found = None;
+    for_each_claude_option_value(args, option, |match_pos| {
+        if found.is_none()
+            && let ClaudeOptionValue::Separate(at) = match_pos
+        {
+            found = Some(at);
+        }
+    });
+    found
 }
 
 fn append_claude_allowed_tools(args: &mut Vec<String>, extra_tools: &[String]) {
@@ -2112,14 +2187,9 @@ impl ClaudeAdapter {
                     append_claude_allowed_tools(&mut args, &bot_tools);
                     attached_bot_mcp = true;
                 }
-                if attached_bot_mcp {
-                    let has_mode = args.iter().any(|arg| {
-                        arg == "--permission-mode" || arg.starts_with("--permission-mode=")
-                    });
-                    if !has_mode {
-                        args.push("--permission-mode".to_string());
-                        args.push("dontAsk".to_string());
-                    }
+                if attached_bot_mcp && !has_claude_option(&args, "--permission-mode") {
+                    args.push("--permission-mode".to_string());
+                    args.push("dontAsk".to_string());
                 }
             }
         }
@@ -4866,5 +4936,235 @@ mod tests {
         assert!(super::is_claude_orchestration_alias("opus[1m]"));
         assert!(super::is_claude_orchestration_alias("default"));
         assert!(!super::is_claude_orchestration_alias("claude-opus-4-6"));
+    }
+
+    #[test]
+    fn accept_edits_retry_rewrites_the_permission_mode() {
+        let decoy_only = test_transport_with_args(vec![
+            "--system-prompt".to_string(),
+            "--permission-mode=auto".to_string(),
+            "--max-turns".to_string(),
+            "--permission-mode=auto".to_string(),
+            "--append-system-prompt".to_string(),
+            "--permission-mode auto".to_string(),
+            "--model".to_string(),
+            "--permission-mode=auto".to_string(),
+            "--settings".to_string(),
+            "{\"note\":\"--permission-mode\"}".to_string(),
+            "--".to_string(),
+            "--permission-mode".to_string(),
+            "auto".to_string(),
+        ]);
+        assert!(super::transport_with_claude_accept_edits_fallback(&decoy_only).is_none());
+
+        let after_variadic = test_transport_with_args(vec![
+            "--allowedTools".to_string(),
+            "Read".to_string(),
+            "Write".to_string(),
+            "--add-dir".to_string(),
+            "/tmp/a".to_string(),
+            "/tmp/b".to_string(),
+            "--permission-mode".to_string(),
+            "auto".to_string(),
+        ]);
+        let retried_variadic = super::transport_with_claude_accept_edits_fallback(&after_variadic)
+            .expect("flag after variadic options should be rewritten");
+        assert_eq!(
+            retried_variadic.spawn_spec().args,
+            vec![
+                "--allowedTools",
+                "Read",
+                "Write",
+                "--add-dir",
+                "/tmp/a",
+                "/tmp/b",
+                "--permission-mode",
+                "acceptEdits",
+            ]
+        );
+
+        let mixed_separate = test_transport_with_args(vec![
+            "--append-system-prompt".to_string(),
+            "--permission-mode".to_string(),
+            "auto".to_string(),
+            "--permission-mode".to_string(),
+            "auto".to_string(),
+            "--".to_string(),
+            "--permission-mode".to_string(),
+            "auto".to_string(),
+        ]);
+        let retried = super::transport_with_claude_accept_edits_fallback(&mixed_separate)
+            .expect("real separate flag should be rewritten");
+        assert_eq!(
+            retried.spawn_spec().args,
+            vec![
+                "--append-system-prompt",
+                "--permission-mode",
+                "auto",
+                "--permission-mode",
+                "acceptEdits",
+                "--",
+                "--permission-mode",
+                "auto",
+            ]
+        );
+
+        let mixed_inline = test_transport_with_args(vec![
+            "--model".to_string(),
+            "--permission-mode=auto".to_string(),
+            "--permission-mode=auto".to_string(),
+            "--".to_string(),
+            "--permission-mode=auto".to_string(),
+        ]);
+        let retried_inline = super::transport_with_claude_accept_edits_fallback(&mixed_inline)
+            .expect("real inline flag should be rewritten");
+        assert_eq!(
+            retried_inline.spawn_spec().args,
+            vec![
+                "--model",
+                "--permission-mode=auto",
+                "--permission-mode=acceptEdits",
+                "--",
+                "--permission-mode=auto",
+            ]
+        );
+    }
+
+    #[test]
+    fn bot_tool_turn_keeps_its_permission_mode() {
+        use crate::cli_turn_types::{ToolProfile, TurnPermissionPolicy};
+        use crate::providers::{
+            AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ReadOnlyMcpAttachment,
+            ResolvedPermission, SupportedProvider, TurnInstructions, TurnRequest,
+        };
+
+        let dir = std::env::temp_dir().join(format!("af-claude-bot-mode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let mcp_cfg = dir.join("mcp.json");
+        std::fs::write(&mcp_cfg, "{}").expect("mcp cfg");
+        let readonly_mcp = ReadOnlyMcpAttachment {
+            url: "http://127.0.0.1:1/mcp".to_string(),
+            token: "tok".to_string(),
+            server_name: "afdesk_ro".to_string(),
+            allowed_tool_names: vec!["list_items".to_string()],
+            mcp_config_path: Some(mcp_cfg),
+            pm_swarm: None,
+        };
+        let account_env = AccountRuntimeEnv::default();
+
+        let launch_args =
+            |instruction: &str, policy: TurnPermissionPolicy, profile: ToolProfile| {
+                let instructions = TurnInstructions::compose(
+                    Some(instruction.to_string()),
+                    EffectiveInstructions::empty_for_compat(),
+                );
+                SupportedProvider::Claude
+                    .launch(&TurnRequest {
+                        prompt: "check status",
+                        resume_token: None,
+                        model: Some("claude-opus-5-5"),
+                        effort: None,
+                        instructions: &instructions,
+                        handoff_context: None,
+                        permission: ResolvedPermission::from_parts(profile, policy, false),
+                        isolation: IsolationScope::Bot,
+                        account_env: &account_env,
+                        routing: None,
+                        readonly_mcp: Some(readonly_mcp.clone()),
+                        session_work_items_mcp: None,
+                        lsp_bridge_mcp: None,
+                        inline_report_mcp: None,
+                        skill_mcp: None,
+                        external_mcp: None,
+                        attachments: &[],
+                        extra_readable_dirs: &[],
+                        cwd: Some(&dir),
+                    })
+                    .spawn_spec()
+                    .args
+                    .clone()
+            };
+
+        let readonly_args = launch_args(
+            "--permission-mode",
+            TurnPermissionPolicy::ReadOnly,
+            ToolProfile::NoTools,
+        );
+        let mode_at = super::claude_option_value_at(&readonly_args, "--permission-mode")
+            .expect("decoy instruction must not suppress --permission-mode dontAsk");
+        assert_eq!(readonly_args[mode_at], "dontAsk");
+
+        let auto_args = launch_args(
+            "--permission-mode=dontAsk",
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            ToolProfile::WriteWorker,
+        );
+        let mut seen_modes = Vec::new();
+        super::for_each_claude_option_value(&auto_args, "--permission-mode", |pos| match pos {
+            super::ClaudeOptionValue::Separate(at) => seen_modes.push(auto_args[at].clone()),
+            super::ClaudeOptionValue::Inline(at) => seen_modes.push(auto_args[at].clone()),
+        });
+        assert_eq!(seen_modes, vec!["auto"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_exec_args_non_interactive_ignores_flag_values_and_post_separator_args() {
+        let args = |raw: &[&str]| -> Vec<String> { raw.iter().map(|s| (*s).to_string()).collect() };
+        assert!(!super::claude_exec_args_non_interactive(&args(&[
+            "--system-prompt",
+            "--permission-mode=auto",
+        ])));
+        assert!(!super::claude_exec_args_non_interactive(&args(&[
+            "--system-prompt",
+            "--dangerously-skip-permissions",
+        ])));
+        assert!(!super::claude_exec_args_non_interactive(&args(&[
+            "--",
+            "--dangerously-skip-permissions",
+        ])));
+        assert!(!super::claude_exec_args_non_interactive(&args(&[
+            "--",
+            "--permission-mode",
+            "auto",
+        ])));
+        assert!(super::claude_exec_args_non_interactive(&args(&[
+            "--system-prompt",
+            "decoy",
+            "--permission-mode",
+            "auto",
+        ])));
+        assert!(super::claude_exec_args_non_interactive(&args(&[
+            "--permission-mode",
+            "acceptEdits",
+            "--allowedTools",
+            "Read",
+            "Bash(af *)",
+        ])));
+        assert!(super::claude_exec_args_non_interactive(&args(&[
+            "--allowedTools=Bash",
+            "--permission-mode=dontAsk",
+        ])));
+        assert!(super::claude_exec_args_non_interactive(&args(&[
+            "--dangerously-skip-permissions",
+        ])));
+    }
+
+    fn test_transport_with_args(args: Vec<String>) -> crate::providers::TurnTransport {
+        use std::collections::BTreeMap;
+        crate::providers::TurnTransport::OneShotCli {
+            spawn: crate::providers::ProcessSpec {
+                input: Some(String::new()),
+                args,
+                env: BTreeMap::new(),
+                env_remove: Vec::new(),
+                login_guard: Default::default(),
+                settings_at: None,
+            },
+            dialect: crate::providers::StreamDialect::ClaudeStreamJson,
+            startup_timeout: crate::providers::StartupTimeout::Standard,
+            interactive_control: None,
+        }
     }
 }
