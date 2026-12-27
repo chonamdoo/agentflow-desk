@@ -1031,15 +1031,17 @@ impl PowerGate {
         Self::finish_turn_hold_guard(state)
     }
 
-    pub fn hold_for_active_turn_with_settings(
+    fn hold_for_active_turn_with_settings_with_reader<F>(
         &self,
         reason: &str,
-        data_dir: &std::path::Path,
-    ) -> AwakeHoldGuard {
+        read_setting: F,
+    ) -> AwakeHoldGuard
+    where
+        F: FnOnce() -> bool,
+    {
         let state = Arc::clone(&self.turn_keep_awake);
         let tx = lock_unpoisoned(&state.transition_lock);
-        let enabled =
-            af_desk_db::read_desktop_keep_awake(&af_desk_db::read_settings_json(data_dir));
+        let enabled = read_setting();
         let dropped = {
             let mut inner = lock_unpoisoned(&state.inner);
             inner.enabled = enabled;
@@ -1050,6 +1052,16 @@ impl PowerGate {
         rollback.disarm();
         drop(tx);
         Self::finish_turn_hold_guard(state)
+    }
+
+    pub fn hold_for_active_turn_with_settings(
+        &self,
+        reason: &str,
+        data_dir: &std::path::Path,
+    ) -> AwakeHoldGuard {
+        self.hold_for_active_turn_with_settings_with_reader(reason, || {
+            af_desk_db::read_desktop_keep_awake(&af_desk_db::read_settings_json(data_dir))
+        })
     }
 
     pub fn active_provider(&self) -> Arc<dyn PowerStateProvider> {
@@ -2427,11 +2439,34 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let observed_locked = Arc::new(AtomicBool::new(false));
+        let observed_enabled = Arc::new(AtomicBool::new(false));
+        let observed_locked_thread = Arc::clone(&observed_locked);
+        let observed_enabled_thread = Arc::clone(&observed_enabled);
         let gate_thread = Arc::clone(&gate);
         let dir_thread = dir.clone();
         let handle = std::thread::spawn(move || {
             let _ = entered_tx.send(());
-            let guard = gate_thread.hold_for_active_turn_with_settings("race-turn", &dir_thread);
+            let gate_reader = Arc::clone(&gate_thread);
+            let guard = gate_thread.hold_for_active_turn_with_settings_with_reader(
+                "race-turn",
+                move || {
+                    assert!(
+                        gate_reader
+                            .turn_keep_awake
+                            .transition_lock
+                            .try_lock()
+                            .is_err(),
+                        "settings.json must be read while transition_lock is held"
+                    );
+                    observed_locked_thread.store(true, Ordering::SeqCst);
+                    let enabled = af_desk_db::read_desktop_keep_awake(
+                        &af_desk_db::read_settings_json(&dir_thread),
+                    );
+                    observed_enabled_thread.store(enabled, Ordering::SeqCst);
+                    enabled
+                },
+            );
             let _ = acquired_tx.send(());
             let _ = release_rx.recv();
             drop(guard);
@@ -2439,6 +2474,7 @@ mod tests {
 
         entered_rx.recv().expect("thread started");
         assert_eq!(fake.stats().active_holds, 0);
+        assert!(!observed_locked.load(Ordering::SeqCst));
         std::fs::write(
             dir.join("settings.json"),
             r#"{"desktop":{"keepAwake":true}}"#,
@@ -2450,6 +2486,8 @@ mod tests {
         drop(tx_guard);
 
         acquired_rx.recv().expect("turn acquired hold");
+        assert!(observed_locked.load(Ordering::SeqCst));
+        assert!(observed_enabled.load(Ordering::SeqCst));
         assert_eq!(gate.active_turn_keep_awake_count(), 1);
         assert!(gate.is_keep_awake_enabled());
         assert_eq!(fake.stats().active_holds, 1);
