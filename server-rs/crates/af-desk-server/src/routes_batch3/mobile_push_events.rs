@@ -41,6 +41,7 @@ struct SeenAfKeys {
     keys: HashSet<String>,
     active: HashSet<String>,
     in_flight: HashSet<String>,
+    persisted: HashSet<String>,
     loaded: bool,
     generation: u64,
     persisted_generation: u64,
@@ -59,6 +60,7 @@ impl SeenAfKeys {
     fn merge_loaded(&mut self, loaded: Vec<String>) {
         let mut existing = VecDeque::new();
         for hash in loaded.into_iter().take(MAX_SEEN_AF_KEYS) {
+            self.persisted.insert(hash.clone());
             if self.keys.insert(hash.clone()) {
                 existing.push_back(hash);
             }
@@ -103,6 +105,9 @@ impl SeenAfKeys {
 
     fn release(&mut self, hash: &str) {
         self.in_flight.remove(hash);
+        if self.persisted.contains(hash) {
+            return;
+        }
         if self.keys.remove(hash)
             && let Some(pos) = self.order.iter().position(|entry| entry == hash)
         {
@@ -134,6 +139,7 @@ impl SeenAfKeys {
                 self.order.push_back(candidate);
             } else {
                 self.keys.remove(&candidate);
+                self.persisted.remove(&candidate);
             }
         }
     }
@@ -146,7 +152,7 @@ impl SeenAfKeys {
             .order
             .iter()
             .rev()
-            .filter(|hash| !self.in_flight.contains(*hash))
+            .filter(|hash| !self.in_flight.contains(*hash) || self.persisted.contains(*hash))
             .take(MAX_SEEN_AF_KEYS)
             .cloned()
             .collect();
@@ -154,7 +160,10 @@ impl SeenAfKeys {
         Some((self.generation, ordered))
     }
 
-    fn mark_persisted(&mut self, generation: u64) {
+    fn mark_persisted(&mut self, generation: u64, written: &[String]) {
+        for hash in written {
+            self.persisted.insert(hash.clone());
+        }
         if generation > self.persisted_generation {
             self.persisted_generation = generation;
         }
@@ -170,7 +179,9 @@ fn load_seen_af_keys(db: &DeskDb) -> Result<Vec<String>, DbError> {
         let Some(raw) = raw else {
             return Ok(Vec::new());
         };
-        let parsed: Vec<String> = serde_json::from_str(&raw)?;
+        let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) else {
+            return Ok(Vec::new());
+        };
         Ok(parsed
             .into_iter()
             .filter(|entry| {
@@ -228,7 +239,7 @@ async fn persist_seen_af_keys(
         seen_af
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mark_persisted(generation);
+            .mark_persisted(generation, &keys);
     }
 }
 
@@ -2953,5 +2964,84 @@ mod tests {
         let persisted = load_seen_af_keys(&db).expect("reload persisted keys");
         assert!(persisted.contains(&existing_hash.to_string()));
         assert!(persisted.contains(&new_hash.to_string()));
+    }
+
+    #[tokio::test]
+    async fn desk_flags_recovery_preserves_in_flight_persisted_hash_and_heals_corrupt_json() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
+        let hash_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let hash_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let hash_c = "cccccccccccccccccccccccccccccccc";
+        let initial_payload = serde_json::to_string(&vec![hash_a]).expect("json");
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, 1)",
+                af_desk_db::rusqlite::params![SEEN_AF_KEYS_FLAG, initial_payload],
+            )?;
+            Ok(())
+        })
+        .expect("seed hash_a");
+
+        db.with_conn(|conn| {
+            conn.execute_batch("ALTER TABLE desk_flags RENAME TO desk_flags_temp_hidden;")?;
+            Ok(())
+        })
+        .expect("hide desk_flags");
+        let failed_load = load_seen_af_keys(&db);
+        assert!(failed_load.is_err());
+
+        let seen_af = Arc::new(Mutex::new(SeenAfKeys::from_load_result(failed_load)));
+        let persist_lock = Arc::new(tokio::sync::Mutex::new(()));
+        {
+            let mut guard = seen_af
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(guard.claim(hash_a.to_string()));
+            assert!(guard.claim(hash_b.to_string()));
+            assert!(guard.finish_success(hash_b));
+        }
+
+        db.with_conn(|conn| {
+            conn.execute_batch("ALTER TABLE desk_flags_temp_hidden RENAME TO desk_flags;")?;
+            Ok(())
+        })
+        .expect("restore desk_flags");
+        persist_seen_af_keys(&db, &seen_af, &persist_lock).await;
+
+        let after_b = load_seen_af_keys(&db).expect("reload after B");
+        assert!(after_b.contains(&hash_a.to_string()), "{after_b:?}");
+        assert!(after_b.contains(&hash_b.to_string()), "{after_b:?}");
+
+        {
+            let mut guard = seen_af
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.release(hash_a);
+            assert!(guard.contains(hash_a));
+            assert!(guard.claim(hash_c.to_string()));
+            assert!(guard.finish_success(hash_c));
+        }
+        persist_seen_af_keys(&db, &seen_af, &persist_lock).await;
+
+        let after_c = load_seen_af_keys(&db).expect("reload after C");
+        assert!(after_c.contains(&hash_a.to_string()), "{after_c:?}");
+        assert!(after_c.contains(&hash_b.to_string()), "{after_c:?}");
+        assert!(after_c.contains(&hash_c.to_string()), "{after_c:?}");
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE desk_flags SET value = '{bad-json' WHERE key = ?1",
+                [SEEN_AF_KEYS_FLAG],
+            )?;
+            Ok(())
+        })
+        .expect("corrupt json");
+        let healed = load_seen_af_keys(&db).expect("corrupt json self-heals");
+        assert!(healed.is_empty());
+        let healed_seen = SeenAfKeys::from_load_result(Ok(healed));
+        assert!(healed_seen.loaded);
     }
 }
