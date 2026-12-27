@@ -429,7 +429,7 @@ async fn prepare_factory_throttle(client: &DeskClient, data_dir: &Path) {
         .await
         .expect("enable factory");
     client
-        .update_project_vision(pid, "# Vision\nTrack daily spend")
+        .update_project_vision(pid, "# Vision\nTrack daily spend", None)
         .await
         .expect("set vision");
     client

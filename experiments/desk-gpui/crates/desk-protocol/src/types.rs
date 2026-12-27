@@ -608,6 +608,21 @@ pub struct Session {
     pub ended_at: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedSession {
+    #[serde(flatten)]
+    pub session: Session,
+    #[serde(default)]
+    worktree_removed_at: Option<String>,
+}
+
+impl ArchivedSession {
+    pub fn worktree_removed(&self) -> bool {
+        self.worktree_removed_at.is_some()
+    }
+}
+
 /// Home runner connection state as reported by the Desk server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

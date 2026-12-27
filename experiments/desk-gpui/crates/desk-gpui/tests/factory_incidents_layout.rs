@@ -2834,7 +2834,11 @@ pub fn run() {
 
             rt_clone.block_on(async {
                 client_clone
-                    .update_project_vision(&scout_pid, "# 목표\n- Scout 실서버 검증\n# 원칙\n- 안전")
+                    .update_project_vision(
+                        &scout_pid,
+                        "# 목표\n- Scout 실서버 검증\n# 원칙\n- 안전",
+                        None,
+                    )
                     .await
                     .expect("set scout vision");
                 client_clone

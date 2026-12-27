@@ -468,6 +468,14 @@ pub struct ProjectVisionResponse {
     pub exists: Option<bool>,
     #[serde(default)]
     pub vision: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProjectVisionSave {
+    Saved(ProjectVisionResponse),
+    NotSaved(ProjectVisionResponse),
 }
 
 impl ProjectVisionResponse {
@@ -1591,13 +1599,46 @@ impl DeskClient {
         &self,
         project_id: &str,
         vision: &str,
+        expected_rev: Option<&str>,
     ) -> Result<ProjectVisionResponse, DeskError> {
         let pid = validate_segment(project_id, "project_id")?;
         let url = self
             .config()
             .http_url(&format!("api/projects/{pid}/vision"))?;
-        let body = json!({ "vision": vision });
+        let mut body = json!({ "vision": vision });
+        if let Some(rev) = expected_rev {
+            body["expectedRev"] = json!(rev);
+        }
         self.bots_send_json(Method::PUT, url, Some(&body)).await
+    }
+
+    pub async fn save_project_vision(
+        &self,
+        project_id: &str,
+        vision: &str,
+        read: Option<&ProjectVisionResponse>,
+    ) -> Result<ProjectVisionSave, DeskError> {
+        let mut read = read.cloned();
+        for _ in 0..2 {
+            let Some(seen) = read else {
+                break;
+            };
+            let saved = self
+                .update_project_vision(project_id, vision, seen.rev.as_deref())
+                .await;
+            match saved {
+                Err(err) if err.api_error_code().as_deref() == Some("vision_conflict") => {}
+                saved => return saved.map(ProjectVisionSave::Saved),
+            }
+            let latest = self.get_project_vision(project_id).await?;
+            if latest.vision_text() != seen.vision_text() {
+                return Ok(ProjectVisionSave::NotSaved(latest));
+            }
+            read = Some(latest);
+        }
+        self.get_project_vision(project_id)
+            .await
+            .map(ProjectVisionSave::NotSaved)
     }
 
     /// Fetches incidents store via `GET /api/af/incidents`.
@@ -1979,6 +2020,64 @@ mod tests {
             stream.write_all(resp.as_bytes()).await.unwrap();
         });
         format!("http://{addr}")
+    }
+
+    async fn vision_server(
+        current: &'static str,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut puts = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let put = req.starts_with("PUT ");
+                if put {
+                    puts.push(req.split_once("\r\n\r\n").unwrap().1.to_string());
+                }
+                let fresh = puts.last().is_some_and(|body| body.contains("rev-new"));
+                let (status, body) = if put && !fresh {
+                    (
+                        "409 Conflict",
+                        json!({"error": {"code": "vision_conflict", "message": "stale"}}),
+                    )
+                } else {
+                    ("200 OK", json!({"vision": current, "rev": "rev-new"}))
+                };
+                let body = body.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                if put && fresh || !put && current != "읽은 글" {
+                    return puts;
+                }
+            }
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    #[tokio::test]
+    async fn a_new_revision_of_the_same_vision_is_not_a_change_made_elsewhere() {
+        let read = ProjectVisionResponse {
+            vision: json!("읽은 글"),
+            rev: Some("rev-old".to_string()),
+            ..Default::default()
+        };
+        for (current, sent) in [("읽은 글", 2), ("다른 곳에서 고친 글", 1)] {
+            let (url, server) = vision_server(current).await;
+            let client = DeskClient::new(DeskConfig::new(url, "tok").unwrap()).unwrap();
+            let outcome = client
+                .save_project_vision("p1", "내 글", Some(&read))
+                .await
+                .unwrap();
+            assert_eq!(matches!(outcome, ProjectVisionSave::Saved(_)), sent == 2);
+            assert_eq!(server.await.unwrap().len(), sent);
+        }
     }
 
     #[tokio::test]

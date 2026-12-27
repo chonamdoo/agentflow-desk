@@ -49,7 +49,7 @@ use desk_protocol::{
     UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
     UpdateStatusResponse, UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest,
     UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse,
-    UsageProjectSummary, UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
+    UsageProjectSummary, UsageReportQuery, UsageReportResponse, UsageSessionSummary,
     UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
     WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse, WorktreeCleanupOutcome,
     classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
@@ -63,12 +63,14 @@ use crate::add_bot_modal::{
     PresetBotSpec, PresetRoomProvisionPlan, match_existing_bot_id, next_available_slug_from_strs,
 };
 use crate::bot_import_views::BotImportPreviewOutcome;
+use crate::bot_subagent_save::{BotPatch, PatchedBot};
 use crate::cli::Args;
 use crate::features::qa::browser_backend::BrowserUpdate;
 use crate::features::workflows::af_workflow_codec::{
     AfWorkflowModelDefault, build_workflow_default_settings_patch_with_registry,
 };
 use crate::features::workflows::af_workflow_modal::AfWorkflowSave;
+use crate::features::workflows::workflow_edit::{WorkflowEditOutcome, send_workflow_edits};
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::{NewSessionSubmit, StarterIssueRevalidationRequest};
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
@@ -614,6 +616,10 @@ pub enum BackendMsg {
         session_id: String,
         result: Result<WorktreeCleanupOutcome, String>,
     },
+    SessionUnarchived {
+        session_id: String,
+        result: Result<(), &'static str>,
+    },
     RequestRemoveProject(String),
     ProjectRemoved {
         project_id: String,
@@ -828,6 +834,10 @@ pub enum BackendMsg {
     },
     CloseWorkflowModal,
     WorkflowSaved(Result<String, String>),
+    WorkflowClashed {
+        latest: Box<WorkflowDefinitionRecord>,
+        labels: Vec<&'static str>,
+    },
     WorkflowDryRunResult(Result<WorkflowDryRunResponse, String>),
     WorkflowStepsLoaded {
         select_in_ui: bool,
@@ -1387,15 +1397,18 @@ impl BackendMsg {
                 | Self::WorkItemHistoryLoaded { .. }
                 | Self::HostResumeResult(_)
                 | Self::SubagentStopFailed(_)
+                | Self::SessionUnarchived { .. }
                 | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
                 | Self::BotCreated(_)
                 | Self::BotImportApprovalCreated { .. }
                 | Self::BotImportCommitted(_)
+                | Self::BotSettingsPatched { .. }
                 | Self::BotGenUiTriangulated { .. }
                 | Self::RoomCardTriangulated { .. }
                 | Self::RoutineSaved(_)
                 | Self::WorkflowSaved(_)
+                | Self::WorkflowClashed { .. }
                 | Self::BotScopeLoaded { .. }
                 | Self::BotMessagesLoaded { .. }
                 | Self::BotMessagesPageLoaded { .. }
@@ -1631,7 +1644,7 @@ impl ScopedTx {
         }
     }
 
-    fn connection(&self) -> u64 {
+    pub(crate) fn connection(&self) -> u64 {
         self.connection
     }
 
@@ -1711,10 +1724,11 @@ type QaScope = (Option<String>, Option<String>);
 
 #[derive(Default)]
 struct BotPatchQueueEntry {
+    connection: u64,
     latest_issued_gen: u64,
     latest_handled_gen: u64,
     last_completed_gen: u64,
-    tx: Option<tokio::sync::mpsc::UnboundedSender<(u64, DeskClient, BotPatchRequest)>>,
+    tx: Option<tokio::sync::mpsc::UnboundedSender<(u64, DeskClient, BotPatch)>>,
 }
 
 #[derive(Default)]
@@ -3022,6 +3036,7 @@ impl BackendController {
         self.network_status_gen.fetch_add(1, Ordering::AcqRel);
         self.host_status_epoch.fetch_add(1, Ordering::AcqRel);
         self.trigger_manual_reconnect_reset();
+        self.clear_all_bot_patch_state();
         let tx = self.ui_tx.clone();
         let _ = tx.try_send(BackendMsg::ConnectionGenerationChanged);
 
@@ -3064,6 +3079,7 @@ impl BackendController {
                 .lock()
                 .expect("connection mode slot") = None;
         }
+        self.clear_all_bot_patch_state();
         let tx = self.ui_tx.clone();
         let runtime_handle = self.runtime.handle().clone();
         let client_slot = self.client_slot.clone();
@@ -7312,8 +7328,12 @@ impl BackendController {
     }
 
     pub fn mark_bot_patch_handled(&self, bot_id: &str, patch_gen: u64) -> bool {
+        let current_conn = self.connection_generation();
         let mut queues = self.bot_patch_queues.lock().expect("bot patch queues");
-        let Some(entry) = queues.get_mut(bot_id) else {
+        let Some(entry) = queues
+            .get_mut(bot_id)
+            .filter(|entry| entry.connection == current_conn)
+        else {
             return true;
         };
         entry.latest_handled_gen = entry.latest_handled_gen.max(patch_gen);
@@ -7331,12 +7351,16 @@ impl BackendController {
     }
 
     pub fn has_in_flight_bot_metadata_patch(&self, bot_id: &str) -> bool {
+        let current_conn = self.connection_generation();
         let queue_in_flight = self
             .bot_patch_queues
             .lock()
             .expect("bot patch queues")
             .get(bot_id)
-            .is_some_and(|entry| entry.latest_issued_gen > entry.latest_handled_gen);
+            .is_some_and(|entry| {
+                entry.connection == current_conn
+                    && entry.latest_issued_gen > entry.latest_handled_gen
+            });
         let direct_in_flight = self
             .active_bot_patches
             .lock()
@@ -7423,53 +7447,77 @@ impl BackendController {
             .remove(bot_id);
     }
 
-    pub fn patch_bot_settings(&self, bot_id: String, patch: BotPatchRequest) -> u64 {
-        let client_opt = self.client_slot.lock().expect("client").clone();
+    pub(crate) fn clear_all_bot_patch_state(&self) {
+        self.bot_patch_queues
+            .lock()
+            .expect("bot patch queues")
+            .clear();
+        self.active_bot_patches
+            .lock()
+            .expect("bot metadata patches")
+            .clear();
+        self.active_bot_model_patches
+            .lock()
+            .expect("bot model patches")
+            .clear();
+        self.last_bot_patch_completed_at
+            .lock()
+            .expect("bot patch completed at")
+            .clear();
+        self.last_bot_model_patch_completed_at
+            .lock()
+            .expect("bot model patch completed at")
+            .clear();
+    }
+
+    pub fn patch_bot_settings(&self, bot_id: String, patch: impl Into<BotPatch>) -> u64 {
+        let patch = patch.into();
+        let seen_subagents = patch.seen_subagents();
+        let (client_opt, tx) = self.scoped_client();
+        let connection = tx.connection();
         let (patch_gen, tx_to_send) = {
             let mut queues = self.bot_patch_queues.lock().expect("bot patch queues");
             let entry = queues.entry(bot_id.clone()).or_default();
+            if entry.connection != connection {
+                *entry = BotPatchQueueEntry {
+                    connection,
+                    ..Default::default()
+                };
+            }
             entry.latest_issued_gen = entry.latest_issued_gen.wrapping_add(1).max(1);
             let patch_gen = entry.latest_issued_gen;
             let sender = if client_opt.is_some() {
                 let needs_worker = entry.tx.as_ref().is_none_or(|tx| tx.is_closed());
                 if needs_worker {
                     let (q_tx, mut q_rx) =
-                        tokio::sync::mpsc::unbounded_channel::<(u64, DeskClient, BotPatchRequest)>(
-                        );
+                        tokio::sync::mpsc::unbounded_channel::<(u64, DeskClient, BotPatch)>();
                     let bot_id_worker = bot_id.clone();
-                    let ui_tx = self.ui_tx.clone();
+                    let worker_tx = tx.clone();
                     let queues_ref = self.bot_patch_queues.clone();
                     let completed_ref = self.last_bot_patch_completed_at.clone();
+                    let rt_gen_ref = self.realtime_gen.clone();
                     self.runtime.spawn(async move {
                         while let Some((queued_gen, client, queued_patch)) = q_rx.recv().await {
-                            let mut saved_subagent = None;
-                            let result = match client.patch_bot(&bot_id_worker, &queued_patch).await
-                            {
-                                Ok(bot) => {
-                                    saved_subagent =
-                                        bot.subagent_config.or(queued_patch.subagent_config);
-                                    Ok(BotChatSettings {
-                                        execution_mode: bot.execution_mode,
-                                        instructions_md: queued_patch.instructions_md,
-                                    })
-                                }
-                                Err(err) => Err(err.to_string()),
-                            };
+                            let PatchedBot { result, subagents } =
+                                queued_patch.send(&client, &bot_id_worker).await;
                             let completed_at = Instant::now();
-                            if let Ok(mut queues) = queues_ref.lock()
+                            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+                            if same_connection
+                                && let Ok(mut queues) = queues_ref.lock()
                                 && let Some(entry) = queues.get_mut(&bot_id_worker)
+                                && entry.connection == connection
                             {
                                 entry.last_completed_gen = entry.last_completed_gen.max(queued_gen);
+                                if let Ok(mut completed) = completed_ref.lock() {
+                                    completed.insert(bot_id_worker.clone(), completed_at);
+                                }
                             }
-                            if let Ok(mut completed) = completed_ref.lock() {
-                                completed.insert(bot_id_worker.clone(), completed_at);
-                            }
-                            let _ = ui_tx
+                            let _ = worker_tx
                                 .send(BackendMsg::BotSettingsPatched {
                                     bot_id: bot_id_worker.clone(),
                                     patch_gen: queued_gen,
                                     result,
-                                    subagent_config: saved_subagent,
+                                    subagent_config: subagents,
                                 })
                                 .await;
                         }
@@ -7486,11 +7534,11 @@ impl BackendController {
         };
 
         let Some(client) = client_opt else {
-            let _ = self.ui_tx.try_send(BackendMsg::BotSettingsPatched {
+            let _ = tx.try_send(BackendMsg::BotSettingsPatched {
                 bot_id,
                 patch_gen,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
-                subagent_config: None,
+                subagent_config: seen_subagents,
             });
             return patch_gen;
         };
@@ -7498,11 +7546,11 @@ impl BackendController {
         if let Some(q_tx) = tx_to_send
             && let Err(err) = q_tx.send((patch_gen, client, patch))
         {
-            let _ = self.ui_tx.try_send(BackendMsg::BotSettingsPatched {
+            let _ = tx.try_send(BackendMsg::BotSettingsPatched {
                 bot_id,
                 patch_gen,
                 result: Err(err.to_string()),
-                subagent_config: None,
+                subagent_config: seen_subagents,
             });
         }
         patch_gen
@@ -7727,6 +7775,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let active_patches = self.active_bot_patches.clone();
@@ -7742,10 +7792,15 @@ impl BackendController {
                     },
                 )
                 .await;
-            decrement_bot_patch_counter(&active_patches, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_patches, &bot_id);
+            }
             let result = match patch_res {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -7838,6 +7893,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let active_ref = self.active_bot_patches.clone();
@@ -7860,10 +7917,15 @@ impl BackendController {
                 }
                 Err(err) => Err(err),
             };
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             let result = match patch_outcome {
                 Ok(()) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -7883,6 +7945,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_model_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_ref = self.active_bot_model_patches.clone();
         let completed_ref = self.last_bot_model_patch_completed_at.clone();
         let conv = self.active_bot_conversation(&bot_id);
@@ -7893,10 +7957,15 @@ impl BackendController {
                 ..Default::default()
             };
             let patch_outcome = client.patch_bot(&bot_id, &patch).await;
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             match patch_outcome {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     let result =
                         fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
@@ -7924,6 +7993,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let active_ref = self.active_bot_patches.clone();
@@ -7935,10 +8006,15 @@ impl BackendController {
                 ..Default::default()
             };
             let patch_outcome = client.patch_bot(&bot_id, &patch).await;
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             let result = match patch_outcome {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -7957,6 +8033,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let active_ref = self.active_bot_patches.clone();
@@ -7968,10 +8046,15 @@ impl BackendController {
                 ..Default::default()
             };
             let patch_outcome = client.patch_bot(&bot_id, &patch).await;
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             let result = match patch_outcome {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -8577,6 +8660,8 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let connection = tx.connection();
+        let rt_gen_ref = self.realtime_gen.clone();
         let active_ref = self.active_bot_patches.clone();
         let completed_ref = self.last_bot_patch_completed_at.clone();
         let conv = self.active_bot_conversation(&bot_id);
@@ -8618,10 +8703,15 @@ impl BackendController {
                 ..Default::default()
             };
             let patch_outcome = client.patch_bot(&bot_id, &patch).await;
-            decrement_bot_patch_counter(&active_ref, &bot_id);
+            let same_connection = rt_gen_ref.load(Ordering::Acquire) == connection;
+            if same_connection {
+                decrement_bot_patch_counter(&active_ref, &bot_id);
+            }
             let result = match patch_outcome {
                 Ok(_) => {
-                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    if same_connection {
+                        record_bot_patch_completed(&completed_ref, &bot_id);
+                    }
                     fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
                 }
                 Err(err) => Err(err.to_string()),
@@ -9480,35 +9570,6 @@ impl BackendController {
         });
     }
 
-    /// Persists usage settings via `PUT /api/usage/settings` and posts [`BackendMsg::UsageSettingsLoaded`].
-    pub fn save_usage_settings(&self, request_gen: u64, settings: UsageSettings) {
-        let connection = self.connection_generation();
-        let Some(client) = self.client_for_view(connection) else {
-            let _ = self.ui_tx.try_send(BackendMsg::UsageSettingsLoaded {
-                connection,
-                request_gen,
-                saved: true,
-                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
-            });
-            return;
-        };
-        let tx = self.ui_tx.clone();
-        self.runtime.spawn(async move {
-            let res = client
-                .put_usage_settings(&settings)
-                .await
-                .map_err(|err| err.to_string());
-            let _ = tx
-                .send(BackendMsg::UsageSettingsLoaded {
-                    connection,
-                    request_gen,
-                    saved: true,
-                    result: res,
-                })
-                .await;
-        });
-    }
-
     /// Queries `GET /api/usage/sessions/{id}` and posts [`BackendMsg::UsageSessionLoaded`].
     pub fn load_usage_session(
         &self,
@@ -9767,7 +9828,7 @@ impl BackendController {
     pub fn patch_bot_workflow(
         &self,
         bot_id: String,
-        workflow_id: String,
+        saved: Box<WorkflowDefinitionRecord>,
         patch: PatchBotWorkflowRequest,
     ) {
         let (client, tx) = self.scoped_client();
@@ -9779,11 +9840,14 @@ impl BackendController {
         };
         let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
-            let res = match client
-                .patch_bot_workflow(&bot_id, &workflow_id, &patch)
-                .await
-            {
-                Ok(saved) => {
+            let res = match send_workflow_edits(&client, &saved, &patch).await {
+                Ok(WorkflowEditOutcome::Clash { latest, labels }) => {
+                    let _ = tx
+                        .send(BackendMsg::WorkflowClashed { latest, labels })
+                        .await;
+                    return;
+                }
+                Ok(WorkflowEditOutcome::Saved) => {
                     let _ = fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     Ok(saved.workflow_id)
                 }
@@ -11721,6 +11785,7 @@ impl BackendController {
                 prev.clear_ws_connection_id();
             }
         }
+        self.clear_all_bot_patch_state();
         if let Some((_, _, handle)) = self
             .computer_stream_slot
             .lock()
@@ -13225,7 +13290,7 @@ async fn refresh_resolved_inbox_and_emit(
         .await;
 }
 
-async fn refresh_connection_snapshot(
+pub(crate) async fn refresh_connection_snapshot(
     client: &DeskClient,
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
@@ -18378,11 +18443,12 @@ Idle: 2
         backend.clear_bot_patch_state("bot-2");
         assert!(!backend.has_in_flight_bot_patch("bot-2"));
 
+        let connection = backend.connection_generation();
         let mut received_gens = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            if let BackendMsg::BotSettingsPatched {
+            if let Some(BackendMsg::BotSettingsPatched {
                 bot_id, patch_gen, ..
-            } = msg
+            }) = msg.for_connection(connection)
             {
                 received_gens.push((bot_id, patch_gen));
             }
@@ -19972,6 +20038,10 @@ Idle: 2
             BackendMsg::BotImportCommitted(old_result()),
             BackendMsg::RoutineSaved(old_result()),
             BackendMsg::WorkflowSaved(old_result()),
+            BackendMsg::WorkflowClashed {
+                latest: Box::default(),
+                labels: Vec::new(),
+            },
             BackendMsg::BotSkillsLoaded {
                 bot_id: "bot-1".to_string(),
                 skills: Vec::new(),
@@ -20188,7 +20258,7 @@ Idle: 2
         backend.create_bot_routine("bot-1".to_string(), CreateBotRoutineRequest::default());
         backend.patch_bot_workflow(
             "bot-1".to_string(),
-            "workflow-1".to_string(),
+            Box::default(),
             PatchBotWorkflowRequest::default(),
         );
         backend.run_bot_inline_prompt("bot-1".to_string(), "old choice".to_string());

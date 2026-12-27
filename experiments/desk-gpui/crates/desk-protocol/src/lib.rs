@@ -19,6 +19,7 @@ pub mod automations;
 pub mod bindings;
 pub mod bot_guard;
 pub mod bot_pages;
+pub mod bot_subagent_edit;
 pub mod bots;
 pub mod client;
 pub mod computer;
@@ -71,6 +72,7 @@ pub mod transcript;
 pub mod transcript_repair;
 pub mod types;
 pub mod usage;
+pub mod usage_edit;
 pub mod workflows;
 
 pub use a2ui::{
@@ -297,9 +299,9 @@ pub use ops_studios::{
     GitPushResponse, GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse,
     GithubPrRecord, GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse,
     IncidentRecordEntry, IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
-    ProjectVisionResponse, RunAutomationOutcome, ScorecardParticipantRow, SkippedAutomation,
-    StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord, StudioRecord,
-    UpdateAutomationRequest, UpsertGithubIssueRequest,
+    ProjectVisionResponse, ProjectVisionSave, RunAutomationOutcome, ScorecardParticipantRow,
+    SkippedAutomation, StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord,
+    StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest,
 };
 pub use orchestration::{
     ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestBody,
@@ -450,6 +452,7 @@ pub use transcript_repair::{
     merge_compact_summaries, repair_unanswered_tool_calls, unanswered_tool_calls,
     with_stored_answers, without_waiting_placeholders,
 };
+pub use types::ArchivedSession;
 pub use types::{
     AfAttachBlocked, AfAttachState, AfAttempt, AfBoardRunReview, AfBoardRunReviewSlot, AfCard,
     AfHoldState, AfPrRow, AfProjectState, AfRequestRow, AfRun, AfRunLock, AfRunWaiting, AfState,

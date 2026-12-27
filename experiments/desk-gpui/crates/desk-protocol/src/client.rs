@@ -32,9 +32,9 @@ use crate::sessions::{
 };
 use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
 use crate::types::{
-    DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse, Session,
-    SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse, SlashCommand,
-    Snapshot, StartSideChatRequest, StartSideChatResponse,
+    ArchivedSession, DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse,
+    Session, SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse,
+    SlashCommand, Snapshot, StartSideChatRequest, StartSideChatResponse,
 };
 
 #[derive(Serialize)]
@@ -1622,7 +1622,7 @@ impl DeskClient {
         &self,
         project_id: &str,
         cursor: Option<&str>,
-    ) -> Result<(Vec<Session>, Option<String>), DeskError> {
+    ) -> Result<(Vec<ArchivedSession>, Option<String>), DeskError> {
         let project_id = validate_orchestration_project_id(project_id)?;
         let mut url = self.config.http_url("api/projects")?;
         url.path_segments_mut()
@@ -1648,6 +1648,20 @@ impl DeskClient {
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
 
+        decode_json_response(response).await
+    }
+
+    pub async fn unarchive_session(
+        &self,
+        session_id: &str,
+    ) -> Result<ArchiveSessionResponse, DeskError> {
+        let url = self.session_url(session_id, "unarchive")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
         decode_json_response(response).await
     }
 
@@ -2177,12 +2191,12 @@ async fn response_bytes(response: reqwest::Response) -> Result<impl AsRef<[u8]>,
 fn parse_archived_sessions_page(
     mut page: serde_json::Value,
     project_id: &str,
-) -> Result<(Vec<Session>, Option<String>), DeskError> {
+) -> Result<(Vec<ArchivedSession>, Option<String>), DeskError> {
     let rows = page
         .get_mut("sessions")
         .ok_or_else(|| DeskError::Protocol("missing project archive sessions".into()))?;
-    let sessions: Vec<Session> = serde_json::from_value(rows.take())?;
-    if sessions.iter().any(|session| {
+    let sessions: Vec<ArchivedSession> = serde_json::from_value(rows.take())?;
+    if sessions.iter().any(|ArchivedSession { session, .. }| {
         session.project_id.as_deref() != Some(project_id)
             || session.archived_at.as_deref().is_none_or(str::is_empty)
     }) {
@@ -2993,12 +3007,14 @@ mod tests {
         let mut page = json!({
             "sessions": [{
                 "id": "old", "projectId": "p", "role": "pm", "status": "archived",
-                "archivedAt": "2026-12-04T00:00:00Z", "title": "오래된 대화"
+                "archivedAt": "2026-12-04T00:00:00Z", "title": "오래된 대화",
+                "worktreeRemovedAt": "2026-12-05T00:00:00Z"
             }],
             "nextCursor": "2026-12-04T00:00:00+00:00|old"
         });
         let (sessions, cursor) = parse_archived_sessions_page(page.clone(), "p").unwrap();
-        assert_eq!(sessions[0].id, "old");
+        assert_eq!(sessions[0].session.id, "old");
+        assert!(sessions[0].worktree_removed());
         assert_eq!(cursor.as_deref(), Some("2026-12-04T00:00:00+00:00|old"));
         assert!(parse_archived_sessions_page(page.clone(), "other").is_err());
         page["sessions"][0]["archivedAt"] = json!(null);

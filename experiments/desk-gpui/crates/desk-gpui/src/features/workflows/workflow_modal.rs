@@ -18,6 +18,7 @@ use gpui::{
 };
 use serde_json::Value;
 
+use super::workflow_edit::{NEW_BRANCH_GONE, check_branch_goals, keep_branch_goals, untouched};
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::theme::{
     ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius, space,
@@ -72,7 +73,7 @@ pub enum WorkflowSavePayload {
     },
     Patch {
         bot_id: String,
-        workflow_id: String,
+        saved: Box<WorkflowDefinitionRecord>,
         patch: PatchBotWorkflowRequest,
     },
 }
@@ -80,7 +81,7 @@ pub enum WorkflowSavePayload {
 #[derive(Debug, Clone)]
 pub struct WorkflowModalState {
     pub bot_id: String,
-    pub editing_workflow_id: Option<String>,
+    pub(crate) saved: Option<WorkflowDefinitionRecord>,
     pub name_composer: ComposerBuffer,
     pub desc_composer: ComposerBuffer,
     pub cron_composer: ComposerBuffer,
@@ -108,7 +109,7 @@ impl Default for WorkflowModalState {
         ];
         Self {
             bot_id: String::new(),
-            editing_workflow_id: None,
+            saved: None,
             name_composer: ComposerBuffer::new(),
             desc_composer: ComposerBuffer::new(),
             cron_composer,
@@ -185,7 +186,7 @@ impl WorkflowModalState {
         self.step_note_composer.clear();
 
         if let Some(record) = existing {
-            self.editing_workflow_id = Some(record.workflow_id.clone());
+            self.saved = Some(record.clone());
             self.name_composer.replace_text_in_range(None, &record.name);
             if !record.description.is_empty() {
                 self.desc_composer
@@ -220,7 +221,7 @@ impl WorkflowModalState {
                 }
             }
         } else {
-            self.editing_workflow_id = None;
+            self.saved = None;
             self.trigger_choice = WorkflowTriggerChoice::Manual;
             self.cron_composer
                 .replace_text_in_range(None, "0 9 * * 1-5");
@@ -251,6 +252,7 @@ impl WorkflowModalState {
             return;
         }
         if let Some(step) = self.steps.get_mut(self.selected_step_idx)
+            && !untouched(&self.step_note_composer, step_primary_text(step))
             && let Some(obj) = step.as_object_mut()
         {
             match obj.get("kind").and_then(Value::as_str) {
@@ -278,8 +280,15 @@ impl WorkflowModalState {
             return;
         }
         let next = kind.default_step_json(self.steps.len());
+        let before = self.steps.len();
         self.steps.push(next);
-        self.selected_step_idx = self.steps.len() - 1;
+        let must_run = matches!(kind, WorkflowStepKind::Check | WorkflowStepKind::DelegateAf);
+        let came_from: Vec<_> = (0..before)
+            .map(Some)
+            .chain([must_run.then_some(before)])
+            .collect();
+        keep_branch_goals(&mut self.steps, &came_from, before + usize::from(must_run));
+        self.selected_step_idx = before;
         self.sync_step_note_from_selected();
     }
 
@@ -289,7 +298,11 @@ impl WorkflowModalState {
             return;
         }
         let target_idx = target as usize;
+        let before = self.steps.len();
+        let mut came_from: Vec<_> = (0..before).map(Some).collect();
         self.steps.swap(idx, target_idx);
+        came_from.swap(idx, target_idx);
+        keep_branch_goals(&mut self.steps, &came_from, before);
         self.selected_step_idx = target_idx;
         self.sync_step_note_from_selected();
     }
@@ -298,7 +311,10 @@ impl WorkflowModalState {
         if self.steps.len() <= 1 || idx >= self.steps.len() {
             return;
         }
+        let before = self.steps.len();
         self.steps.remove(idx);
+        let came_from: Vec<_> = (0..before).filter(|at| *at != idx).map(Some).collect();
+        keep_branch_goals(&mut self.steps, &came_from, before);
         self.selected_step_idx = self.selected_step_idx.min(self.steps.len() - 1);
         self.sync_step_note_from_selected();
     }
@@ -349,27 +365,17 @@ impl WorkflowModalState {
         if self.steps.is_empty() {
             return Err("최소 1개 이상의 단계가 필요합니다.".to_string());
         }
+        if let Some(saved) = &self.saved {
+            return Ok(WorkflowSavePayload::Patch {
+                bot_id: self.bot_id.clone(),
+                patch: self.edits(saved)?,
+                saved: Box::new(saved.clone()),
+            });
+        }
+        check_branch_goals(&self.steps, NEW_BRANCH_GONE)?;
         let triggers_skills_enabled = self.triggers_skills_available();
         let trigger = if triggers_skills_enabled {
-            match self.trigger_choice {
-                WorkflowTriggerChoice::Manual => WorkflowTriggerSpec::Manual,
-                WorkflowTriggerChoice::Schedule => {
-                    let cron = self.cron_composer.text().trim().to_string();
-                    if cron.split_whitespace().count() != 5 {
-                        return Err("주기 Cron 식은 5개 필드로 입력해 주세요.".to_string());
-                    }
-                    WorkflowTriggerSpec::Schedule {
-                        cron,
-                        timezone: Some("Asia/Seoul".to_string()),
-                    }
-                }
-                WorkflowTriggerChoice::Watch => WorkflowTriggerSpec::Watch {
-                    watch_id: "watch_default".to_string(),
-                },
-                WorkflowTriggerChoice::Event => WorkflowTriggerSpec::Event {
-                    event: "manual.event".to_string(),
-                },
-            }
+            self.picked_trigger()?
         } else {
             WorkflowTriggerSpec::Manual
         };
@@ -377,37 +383,44 @@ impl WorkflowModalState {
         let effective_enabled =
             self.enabled && self.host_mode == HostMode::Normal && !self.estop_active;
 
-        if let Some(workflow_id) = &self.editing_workflow_id {
-            Ok(WorkflowSavePayload::Patch {
-                bot_id: self.bot_id.clone(),
-                workflow_id: workflow_id.clone(),
-                patch: PatchBotWorkflowRequest {
-                    name: Some(name),
-                    description: Some(description),
-                    enabled: Some(effective_enabled),
-                    trigger: triggers_skills_enabled.then_some(trigger),
-                    skill_ids: triggers_skills_enabled.then(|| self.skill_ids.clone()),
-                    steps: Some(self.steps.clone()),
+        Ok(WorkflowSavePayload::Create {
+            bot_id: self.bot_id.clone(),
+            request: CreateBotWorkflowRequest {
+                workflow_id: None,
+                name,
+                description: (!description.is_empty()).then_some(description),
+                enabled: Some(effective_enabled),
+                trigger,
+                skill_ids: if triggers_skills_enabled {
+                    self.skill_ids.clone()
+                } else {
+                    Vec::new()
                 },
-            })
-        } else {
-            Ok(WorkflowSavePayload::Create {
-                bot_id: self.bot_id.clone(),
-                request: CreateBotWorkflowRequest {
-                    workflow_id: None,
-                    name,
-                    description: (!description.is_empty()).then_some(description),
-                    enabled: Some(effective_enabled),
-                    trigger,
-                    skill_ids: if triggers_skills_enabled {
-                        self.skill_ids.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    steps: self.steps.clone(),
-                },
-            })
-        }
+                steps: self.steps.clone(),
+            },
+        })
+    }
+
+    pub(super) fn picked_trigger(&self) -> Result<WorkflowTriggerSpec, String> {
+        Ok(match self.trigger_choice {
+            WorkflowTriggerChoice::Manual => WorkflowTriggerSpec::Manual,
+            WorkflowTriggerChoice::Schedule => {
+                let cron = self.cron_composer.text().trim().to_string();
+                if cron.split_whitespace().count() != 5 {
+                    return Err("주기 Cron 식은 5개 필드로 입력해 주세요.".to_string());
+                }
+                WorkflowTriggerSpec::Schedule {
+                    cron,
+                    timezone: Some("Asia/Seoul".to_string()),
+                }
+            }
+            WorkflowTriggerChoice::Watch => WorkflowTriggerSpec::Watch {
+                watch_id: "watch_default".to_string(),
+            },
+            WorkflowTriggerChoice::Event => WorkflowTriggerSpec::Event {
+                event: "manual.event".to_string(),
+            },
+        })
     }
 }
 
@@ -492,7 +505,7 @@ impl WorkflowModal {
         cx.notify();
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn submit(&mut self, cx: &mut Context<Self>) {
         if self.state.submitting {
             return;
         }
@@ -964,7 +977,7 @@ impl Render for WorkflowModal {
         let (action_bg, action_fg) = primary_action_style(palette, !self.state.submitting);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
-        let is_editing = self.state.editing_workflow_id.is_some();
+        let is_editing = self.state.saved.is_some();
         let on_close_header = self.on_close.clone();
         let on_close_footer = self.on_close.clone();
 
@@ -1724,7 +1737,7 @@ mod tests {
             WorkflowSavePayload::Patch { patch, .. } => {
                 assert_eq!(patch.trigger, None);
                 assert_eq!(patch.skill_ids, None);
-                assert_eq!(patch.steps.as_ref(), Some(&original_steps));
+                assert_eq!(patch.steps, None);
             }
             WorkflowSavePayload::Create { .. } => panic!("expected patch"),
         }
@@ -1749,7 +1762,7 @@ mod tests {
             WorkflowSavePayload::Patch { patch, .. } => {
                 assert_eq!(patch.trigger, None);
                 assert_eq!(patch.skill_ids, None);
-                assert_eq!(patch.steps.as_ref(), Some(&original_steps));
+                assert_eq!(patch.steps, None);
             }
             WorkflowSavePayload::Create { .. } => panic!("expected patch"),
         }
@@ -1786,7 +1799,7 @@ mod tests {
             .expect("enabled caps preserve legacy ai and review steps");
         match patch_legacy {
             WorkflowSavePayload::Patch { patch, .. } => {
-                assert_eq!(patch.steps.as_ref(), Some(&original_steps));
+                assert_eq!(patch.steps, None);
             }
             WorkflowSavePayload::Create { .. } => panic!("expected patch"),
         }
