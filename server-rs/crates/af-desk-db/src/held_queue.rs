@@ -11,7 +11,9 @@ use crate::write::{append_event_on_conn, now_iso, set_policy_flag_on_tx, with_wr
 use crate::write_sessions::queued_owner_message_id;
 
 pub const HELD_STATE_HELD: &str = "held";
+pub const HELD_STATE_ARCHIVED_LEFTOVER: &str = "archived_leftover";
 pub const HELD_REASON_PHONE_ACCESS_CHANGED: &str = "phone_access_changed";
+pub const HELD_REASON_SESSION_ARCHIVED: &str = "session_archived";
 pub const HELD_MESSAGES_PENDING_CODE: &str = "held_messages_pending";
 pub const OWNER_REQUIRED_HELD_MESSAGE: &str = "멈춘 말은 소유자만 보내거나 지울 수 있어요.";
 pub const OWNER_REQUIRED_BEHIND_HELD_MESSAGE: &str =
@@ -791,12 +793,14 @@ fn collect_unheld_device_targets_on_tx(
          JOIN sessions s ON s.id = t.session_id AND s.deleted_at IS NULL
          WHERE ((?1 IS NULL AND t.sender_device_id IS NOT NULL) OR t.sender_device_id = ?1)
            AND t.status = 'queued'
-           AND t.held_state IS NULL
+           AND (t.held_state IS NULL OR t.held_state = ?2)
            AND COALESCE(t.kind, '') = 'messages'
          ORDER BY t.session_id ASC, t.started_at ASC, t.rowid ASC",
     )?;
     let turns = turn_stmt
-        .query_map([device_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![device_id, HELD_STATE_ARCHIVED_LEFTOVER], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(turn_stmt);
     let mut msg_stmt = tx.prepare(
@@ -804,13 +808,79 @@ fn collect_unheld_device_targets_on_tx(
          FROM queued_messages q
          JOIN sessions s ON s.id = q.session_id AND s.deleted_at IS NULL
          WHERE ((?1 IS NULL AND q.sender_device_id IS NOT NULL) OR q.sender_device_id = ?1)
-           AND q.held_state IS NULL
+           AND (q.held_state IS NULL OR q.held_state = ?2)
          ORDER BY q.session_id ASC, q.created_at ASC, q.rowid ASC",
     )?;
     let msgs = msg_stmt
-        .query_map([device_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![device_id, HELD_STATE_ARCHIVED_LEFTOVER], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok((turns, msgs))
+}
+
+pub(crate) fn park_queued_for_archive_on_tx(
+    tx: &Connection,
+    session_id: &str,
+) -> Result<(), DbError> {
+    tx.execute(
+        "UPDATE turns SET held_state = ?2, held_reason = ?3
+         WHERE session_id = ?1
+           AND status = 'queued'
+           AND held_state IS NULL
+           AND COALESCE(kind, '') <> ?4",
+        params![
+            session_id,
+            HELD_STATE_ARCHIVED_LEFTOVER,
+            HELD_REASON_SESSION_ARCHIVED,
+            COMPLETION_CHECK_TURN_KIND
+        ],
+    )?;
+    tx.execute(
+        "UPDATE queued_messages SET held_state = ?2, held_reason = ?3
+         WHERE session_id = ?1
+           AND held_state IS NULL",
+        params![
+            session_id,
+            HELD_STATE_ARCHIVED_LEFTOVER,
+            HELD_REASON_SESSION_ARCHIVED
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn park_queued_for_archive_in_project_on_tx(
+    tx: &Connection,
+    project_id: &str,
+) -> Result<(), DbError> {
+    tx.execute(
+        "UPDATE turns SET held_state = ?2, held_reason = ?3
+         WHERE session_id IN (
+             SELECT id FROM sessions WHERE project_id = ?1 AND deleted_at IS NULL
+         )
+           AND status = 'queued'
+           AND held_state IS NULL
+           AND COALESCE(kind, '') <> ?4",
+        params![
+            project_id,
+            HELD_STATE_ARCHIVED_LEFTOVER,
+            HELD_REASON_SESSION_ARCHIVED,
+            COMPLETION_CHECK_TURN_KIND
+        ],
+    )?;
+    tx.execute(
+        "UPDATE queued_messages SET held_state = ?2, held_reason = ?3
+         WHERE session_id IN (
+             SELECT id FROM sessions WHERE project_id = ?1 AND deleted_at IS NULL
+         )
+           AND held_state IS NULL",
+        params![
+            project_id,
+            HELD_STATE_ARCHIVED_LEFTOVER,
+            HELD_REASON_SESSION_ARCHIVED
+        ],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn hold_turns_and_messages_on_tx(
@@ -823,12 +893,14 @@ pub(crate) fn hold_turns_and_messages_on_tx(
     for (session_id, turn_id) in turn_targets {
         let changed = tx.execute(
             "UPDATE turns SET held_state = ?3, held_reason = ?4
-             WHERE session_id = ?1 AND id = ?2 AND status = 'queued' AND held_state IS NULL",
+             WHERE session_id = ?1 AND id = ?2 AND status = 'queued'
+               AND (held_state IS NULL OR held_state = ?5)",
             params![
                 session_id,
                 turn_id,
                 HELD_STATE_HELD,
-                HELD_REASON_PHONE_ACCESS_CHANGED
+                HELD_REASON_PHONE_ACCESS_CHANGED,
+                HELD_STATE_ARCHIVED_LEFTOVER
             ],
         )?;
         if changed > 0 {
@@ -839,12 +911,14 @@ pub(crate) fn hold_turns_and_messages_on_tx(
     for (session_id, message_id) in msg_targets {
         let changed = tx.execute(
             "UPDATE queued_messages SET held_state = ?3, held_reason = ?4
-             WHERE session_id = ?1 AND id = ?2 AND held_state IS NULL",
+             WHERE session_id = ?1 AND id = ?2
+               AND (held_state IS NULL OR held_state = ?5)",
             params![
                 session_id,
                 message_id,
                 HELD_STATE_HELD,
-                HELD_REASON_PHONE_ACCESS_CHANGED
+                HELD_REASON_PHONE_ACCESS_CHANGED,
+                HELD_STATE_ARCHIVED_LEFTOVER
             ],
         )?;
         if changed > 0 {
@@ -1114,10 +1188,29 @@ impl DeskDb {
 
     pub fn start_queued_session_turn_checked(
         &self,
+        target: (&str, &str, &str),
+        calls_bot: bool,
+        connected_standard_device_ids: &HashSet<String>,
+        allow_held: bool,
+        provenance: Option<&crate::write_sessions::QueuedTurnProvenanceMove<'_>>,
+    ) -> Result<(PreStartTurnOutcome, bool), DbError> {
+        self.start_queued_session_turn_checked_with_leftover(
+            target,
+            calls_bot,
+            connected_standard_device_ids,
+            allow_held,
+            false,
+            provenance,
+        )
+    }
+
+    pub fn start_queued_session_turn_checked_with_leftover(
+        &self,
         (session_id, thread_id, turn_id): (&str, &str, &str),
         calls_bot: bool,
         connected_standard_device_ids: &HashSet<String>,
         allow_held: bool,
+        allow_archived_leftover: bool,
         provenance: Option<&crate::write_sessions::QueuedTurnProvenanceMove<'_>>,
     ) -> Result<(PreStartTurnOutcome, bool), DbError> {
         let now = now_iso();
@@ -1161,6 +1254,11 @@ impl DeskDb {
                     if held_state.as_deref() == Some(HELD_STATE_HELD) {
                         return Ok((PreStartTurnOutcome::Held, false));
                     }
+                    if held_state.as_deref() == Some(HELD_STATE_ARCHIVED_LEFTOVER)
+                        && !allow_archived_leftover
+                    {
+                        return Ok((PreStartTurnOutcome::BlockedByHeld, false));
+                    }
                     if has_earlier_held_item_for_turn_on_conn(tx, session_id, &started_at, rowid)? {
                         return Ok((PreStartTurnOutcome::BlockedByHeld, false));
                     }
@@ -1183,7 +1281,17 @@ impl DeskDb {
                             return Ok((PreStartTurnOutcome::Held, changed));
                         }
                     }
-                } else if held_state.as_deref() == Some(HELD_STATE_HELD) {
+                    if held_state.as_deref() == Some(HELD_STATE_ARCHIVED_LEFTOVER) {
+                        tx.execute(
+                            "UPDATE turns SET held_state = NULL, held_reason = NULL
+                             WHERE session_id = ?1 AND id = ?2",
+                            params![session_id, turn_id],
+                        )?;
+                    }
+                } else if matches!(
+                    held_state.as_deref(),
+                    Some(HELD_STATE_HELD) | Some(HELD_STATE_ARCHIVED_LEFTOVER)
+                ) {
                     tx.execute(
                         "UPDATE turns SET held_state = NULL, held_reason = NULL
                          WHERE session_id = ?1 AND id = ?2",

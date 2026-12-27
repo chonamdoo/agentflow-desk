@@ -156,3 +156,304 @@ fn start_fresh_archives_nothing_when_an_open_session_is_not_held() {
         start_fresh(&[fresh.id]).expect("a held session that is already archived is fine");
     assert!(archived.is_empty());
 }
+
+fn held_state_of_turn(
+    db: &DeskDb,
+    session_id: &str,
+    turn_id: &str,
+) -> (Option<String>, Option<String>) {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT held_state, held_reason FROM turns WHERE session_id = ?1 AND id = ?2",
+            af_desk_db::rusqlite::params![session_id, turn_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })
+    .expect("turn held state")
+}
+
+fn held_state_of_queued_message(
+    db: &DeskDb,
+    session_id: &str,
+    msg_id: &str,
+) -> (Option<String>, Option<String>) {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT held_state, held_reason FROM queued_messages WHERE session_id = ?1 AND id = ?2",
+            af_desk_db::rusqlite::params![session_id, msg_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })
+    .expect("queued_message held state")
+}
+
+#[test]
+fn archiving_session_parks_queued_turns_and_messages_without_autodrain_on_unarchive() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    let (session, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "cwd": "/tmp", "role": "agent" }),
+            UsageInitiatorKind::Unknown,
+        )
+        .expect("create session");
+    let running = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "answering" }),
+            TurnOrigin::Owner,
+        )
+        .expect("running");
+    let leftover_turn = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "old queued turn" }),
+            TurnOrigin::Owner,
+        )
+        .expect("leftover turn");
+    let tid = running["threadId"].as_str().expect("thread").to_string();
+    let leftover_tid = leftover_turn["threadId"]
+        .as_str()
+        .expect("leftover thread")
+        .to_string();
+    let leftover_turn_id = leftover_turn["turnId"]
+        .as_str()
+        .expect("leftover turn id")
+        .to_string();
+    let (leftover_qm, _) = db
+        .enqueue_session_message_with_sender(
+            &session.id,
+            &json!({ "text": "old queued msg" }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .expect("leftover qm");
+
+    db.set_session_archived(&session.id, true).expect("archive");
+    assert_eq!(
+        held_state_of_turn(&db, &session.id, &leftover_turn_id),
+        (
+            Some(af_desk_db::HELD_STATE_ARCHIVED_LEFTOVER.to_string()),
+            Some(af_desk_db::HELD_REASON_SESSION_ARCHIVED.to_string()),
+        )
+    );
+    assert_eq!(
+        held_state_of_queued_message(&db, &session.id, &leftover_qm.id),
+        (
+            Some(af_desk_db::HELD_STATE_ARCHIVED_LEFTOVER.to_string()),
+            Some(af_desk_db::HELD_REASON_SESSION_ARCHIVED.to_string()),
+        )
+    );
+    let listed = db.list_queued_messages(&session.id).expect("list");
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|m| m.state.is_none()));
+
+    db.set_session_archived(&session.id, false)
+        .expect("unarchive");
+    assert!(
+        db.next_queued_session_turn_with_attachments(&session.id)
+            .expect("next turn")
+            .is_none()
+    );
+    assert!(matches!(
+        db.peek_next_queued_message_for_drain(&session.id)
+            .expect("peek qm"),
+        af_desk_db::write_sessions::PeekQueuedMessageOutcome::Empty
+    ));
+    assert_eq!(
+        db.start_queued_session_turn_checked(
+            (&session.id, &leftover_tid, &leftover_turn_id),
+            false,
+            &std::collections::HashSet::new(),
+            false,
+            None,
+        )
+        .expect("checked start")
+        .0,
+        af_desk_db::PreStartTurnOutcome::BlockedByHeld
+    );
+
+    let fresh = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "new after unarchive" }),
+            TurnOrigin::Owner,
+        )
+        .expect("new turn");
+    assert_eq!(fresh["status"], "running");
+    let fresh_turn_id = fresh["turnId"].as_str().expect("fresh id");
+    let queued_after = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "queued after unarchive" }),
+            TurnOrigin::Owner,
+        )
+        .expect("queued after");
+    assert_eq!(queued_after["status"], "queued");
+    let queued_after_id = queued_after["turnId"].as_str().expect("queued after id");
+    let (fresh_qm, _) = db
+        .enqueue_session_message_with_sender(
+            &session.id,
+            &json!({ "text": "new qm after unarchive" }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .expect("new qm");
+    db.complete_session_turn(&session.id, &tid, fresh_turn_id, "ok", None, None)
+        .expect("complete fresh");
+    assert_eq!(
+        db.next_queued_session_turn_with_attachments(&session.id)
+            .expect("next turn after")
+            .map(|(_, id, _, _)| id),
+        Some(queued_after_id.to_string())
+    );
+    assert!(matches!(
+        db.peek_next_queued_message_for_drain(&session.id)
+            .expect("peek qm while new queued turn is earlier"),
+        af_desk_db::write_sessions::PeekQueuedMessageOutcome::Empty
+    ));
+    db.start_queued_session_turn(&session.id, &tid, queued_after_id)
+        .expect("start queued after");
+    db.complete_session_turn(&session.id, &tid, queued_after_id, "ok-2", None, None)
+        .expect("complete queued after");
+    assert!(
+        db.next_queued_session_turn_with_attachments(&session.id)
+            .expect("no more unheld turns")
+            .is_none()
+    );
+    match db
+        .peek_next_queued_message_for_drain(&session.id)
+        .expect("peek qm after")
+    {
+        af_desk_db::write_sessions::PeekQueuedMessageOutcome::Ready(snap) => {
+            assert_eq!(snap.record.id, fresh_qm.id);
+        }
+        _ => panic!("expected fresh_qm to be ready while leftover_qm stays parked"),
+    }
+
+    assert_eq!(
+        db.start_queued_session_turn_checked_with_leftover(
+            (&session.id, &leftover_tid, &leftover_turn_id),
+            false,
+            &std::collections::HashSet::new(),
+            false,
+            true,
+            None,
+        )
+        .expect("explicit send-now leftover")
+        .0,
+        af_desk_db::PreStartTurnOutcome::Ready
+    );
+    assert_eq!(
+        held_state_of_turn(&db, &session.id, &leftover_turn_id),
+        (None, None)
+    );
+    assert_eq!(
+        held_state_of_queued_message(&db, &session.id, &leftover_qm.id),
+        (
+            Some(af_desk_db::HELD_STATE_ARCHIVED_LEFTOVER.to_string()),
+            Some(af_desk_db::HELD_REASON_SESSION_ARCHIVED.to_string()),
+        )
+    );
+}
+
+#[test]
+fn archiving_project_parks_queued_rows_and_phone_disconnect_upgrades_leftover_to_held() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
+    let (project, _) = db
+        .create_project(&json!({ "name": "ArchiveProj", "path": "/tmp/archive-proj" }))
+        .expect("project");
+    let (session, _) = db
+        .create_session(
+            &json!({ "projectId": project.id, "provider": "codex", "cwd": "/tmp/archive-proj", "role": "agent" }),
+            UsageInitiatorKind::Unknown,
+        )
+        .expect("session");
+    let device = af_desk_db::VerifiedSenderDevice {
+        device_id: "dev-phone-1".to_string(),
+        device_name: Some("Phone One".to_string()),
+    };
+    db.register_mobile_device_state(&device.device_id)
+        .expect("register device");
+    let _running = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "active" }),
+            TurnOrigin::Owner,
+        )
+        .expect("running");
+    let phone_turn = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({ "text": "from phone" }),
+            TurnOrigin::Owner,
+        )
+        .expect("phone turn");
+    let phone_turn_id = phone_turn["turnId"].as_str().expect("phone turn id");
+    db.with_conn(|conn| {
+        Ok(conn.execute(
+            "UPDATE turns SET sender_device_id = ?1, sender_device_name = ?2 WHERE session_id = ?3 AND id = ?4",
+            af_desk_db::rusqlite::params![
+                &device.device_id,
+                device.device_name.as_deref(),
+                &session.id,
+                phone_turn_id
+            ],
+        )?)
+    })
+    .expect("set sender device");
+    let (phone_qm, _) = db
+        .enqueue_session_message_with_sender(
+            &session.id,
+            &json!({ "text": "qm from phone" }),
+            Some("user"),
+            &[],
+            Some(&device),
+            None,
+        )
+        .expect("phone qm");
+
+    db.archive_project(&project.id).expect("archive project");
+    assert_eq!(
+        held_state_of_turn(&db, &session.id, phone_turn_id),
+        (
+            Some(af_desk_db::HELD_STATE_ARCHIVED_LEFTOVER.to_string()),
+            Some(af_desk_db::HELD_REASON_SESSION_ARCHIVED.to_string()),
+        )
+    );
+    assert_eq!(
+        held_state_of_queued_message(&db, &session.id, &phone_qm.id),
+        (
+            Some(af_desk_db::HELD_STATE_ARCHIVED_LEFTOVER.to_string()),
+            Some(af_desk_db::HELD_REASON_SESSION_ARCHIVED.to_string()),
+        )
+    );
+
+    assert!(
+        db.disconnect_mobile_devices_and_hold(std::slice::from_ref(&device.device_id))
+            .expect("disconnect")
+    );
+    assert_eq!(
+        held_state_of_turn(&db, &session.id, phone_turn_id),
+        (
+            Some(af_desk_db::HELD_STATE_HELD.to_string()),
+            Some(af_desk_db::HELD_REASON_PHONE_ACCESS_CHANGED.to_string()),
+        )
+    );
+    assert_eq!(
+        held_state_of_queued_message(&db, &session.id, &phone_qm.id),
+        (
+            Some(af_desk_db::HELD_STATE_HELD.to_string()),
+            Some(af_desk_db::HELD_REASON_PHONE_ACCESS_CHANGED.to_string()),
+        )
+    );
+}

@@ -389,6 +389,8 @@ pub(super) async fn send_now(
     });
     if is_owner {
         crate::held_queue::approve_owner_send_now(&sid, &turn_id);
+    } else {
+        crate::held_queue::approve_archived_leftover_send_now(&sid, &turn_id);
     }
     cancel_active_turn(&ctx.state.session, &sid);
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
@@ -482,6 +484,7 @@ pub(super) async fn change(
     let messages_json = crate::held_queue::shape_queued_messages_json(&messages, is_owner);
     let mut result = if *method == Method::DELETE {
         crate::held_queue::clear_owner_send_now(&sid, turn_id);
+        crate::held_queue::clear_archived_leftover_send_now(&sid, turn_id);
         ctx.state.take_queued_turn_wake(&sid, turn_id);
         json!({"ok":true})
     } else {

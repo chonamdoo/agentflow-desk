@@ -1589,9 +1589,10 @@ fn load_drainable_queued_message_row_on_conn(
                     sender_device_id, sender_device_name, rowid
              FROM queued_messages
              WHERE session_id = ?1
+               AND COALESCE(held_state, '') <> ?2
              ORDER BY created_at ASC, rowid ASC
              LIMIT 1",
-            [session_id],
+            params![session_id, crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -3855,6 +3856,7 @@ impl DeskDb {
                 )?;
                 if archived {
                     crate::archived_turns::end_running_turns_on_conn(tx, &sid, &now)?;
+                    crate::held_queue::park_queued_for_archive_on_tx(tx, &sid)?;
                     close_limit_resume_on_conn(tx, &sid, LimitResumeReason::Stopped)?;
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
@@ -4781,8 +4783,10 @@ impl DeskDb {
                             })?,
                         };
                         let has_active_turn: bool = tx.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued'))",
-                            [&sid],
+                            "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 \
+                             AND status IN ('running', 'starting', 'queued') \
+                             AND (status <> 'queued' OR COALESCE(held_state, '') <> ?2))",
+                            params![&sid, crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER],
                             |r| r.get(0),
                         )?;
                         match when_busy {
@@ -5151,13 +5155,15 @@ impl DeskDb {
                      FROM turns t \
                      WHERE t.session_id = ?1 AND t.status = 'queued' \
                      AND (?2 IS NULL OR t.id = ?2) \
+                     AND (?2 IS NOT NULL OR COALESCE(t.held_state, '') <> ?4) \
                      AND COALESCE(t.kind, '') <> ?3 \
                      ORDER BY t.started_at ASC, t.rowid ASC \
                      LIMIT 1",
                     params![
                         session_id,
                         only,
-                        crate::completion_checks::COMPLETION_CHECK_TURN_KIND
+                        crate::completion_checks::COMPLETION_CHECK_TURN_KIND,
+                        crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER
                     ],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
@@ -6450,9 +6456,10 @@ impl DeskDb {
                     .query_row(
                         "SELECT id FROM turns
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')
+                           AND (status <> 'queued' OR COALESCE(held_state, '') <> ?2)
                          ORDER BY started_at DESC, rowid DESC
                          LIMIT 1",
-                        [&sid],
+                        params![&sid, crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -7698,6 +7705,7 @@ impl DeskDb {
                         params![sid, now],
                     )?;
                     crate::archived_turns::end_running_turns_on_conn(tx, sid, &now)?;
+                    crate::held_queue::park_queued_for_archive_on_tx(tx, sid)?;
                     close_limit_resume_on_conn(tx, sid, LimitResumeReason::Stopped)?;
                     let updated = get_session_on_conn(tx, sid)?;
                     let updated_val = serialize_session_record_value(&updated)?;

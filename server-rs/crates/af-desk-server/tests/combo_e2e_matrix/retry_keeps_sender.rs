@@ -836,3 +836,167 @@ async fn a_phone_sends_what_the_computer_queued_in_a_pm_conversation() {
     }
     assert!(sent > 0);
 }
+
+#[tokio::test]
+async fn unarchived_leftover_queue_never_autodrains_while_new_messages_still_drain() {
+    let chat = Chat::open("no-autodrain-2817", SupportedProvider::ALL[0], Some("one")).await;
+    chat.queue(SANDBOX_TOKEN, "old-turn-a").await;
+    chat.queue(SANDBOX_TOKEN, "old-turn-b").await;
+    let (_, qm_created) = call_as(
+        &chat.harness,
+        SANDBOX_TOKEN,
+        Method::POST,
+        &format!("/api/sessions/{}/queue", chat.sid),
+        json!({ "text": "old-qm-c" }),
+    )
+    .await;
+    let old_qm_id = qm_created["message"]["id"]
+        .as_str()
+        .expect("old qm id")
+        .to_string();
+
+    for action in ["archive", "unarchive"] {
+        let path = format!("/api/sessions/{}/{action}", chat.sid);
+        chat.call(SANDBOX_TOKEN, Method::POST, &path, json!({}))
+            .await;
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let (_, queue_after_unarchive) = call_as(
+        &chat.harness,
+        SANDBOX_TOKEN,
+        Method::GET,
+        &format!("/api/sessions/{}/queue", chat.sid),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        queue_after_unarchive["messages"].as_array().map(Vec::len),
+        Some(3),
+        "{queue_after_unarchive}"
+    );
+    assert!(
+        queue_after_unarchive["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .all(|m| m.get("state").is_none()),
+        "{queue_after_unarchive}"
+    );
+
+    chat.hold(2);
+    chat.say(SANDBOX_TOKEN, json!({ "text": "new-1" })).await;
+    chat.until_held(2).await;
+    chat.queue(SANDBOX_TOKEN, "new-2").await;
+    chat.release(2);
+    assert_eq!(
+        chat.answers().await,
+        [
+            answer("one", "interrupted", ""),
+            answer("old-turn-a", "queued", ""),
+            answer("old-turn-b", "queued", ""),
+            answer("new-1", "completed", "reply-2"),
+            answer("new-2", "completed", "reply-3"),
+        ]
+    );
+    assert!(
+        chat.db
+            .session_snapshot(&chat.sid, None)
+            .expect("snapshot")
+            .turns
+            .iter()
+            .all(|t| t.status != "running")
+    );
+    let (_, queue_after_new) = call_as(
+        &chat.harness,
+        SANDBOX_TOKEN,
+        Method::GET,
+        &format!("/api/sessions/{}/queue", chat.sid),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        queue_after_new["messages"].as_array().map(Vec::len),
+        Some(3),
+        "{queue_after_new}"
+    );
+
+    let old_a = waiting_path(&chat.harness, &chat.sid, "old-turn-a").await;
+    let (patch_st, patch_err) = call_as(
+        &chat.harness,
+        &chat.phone,
+        Method::PATCH,
+        &old_a,
+        json!({ "text": "blocked" }),
+    )
+    .await;
+    assert_eq!(patch_st, StatusCode::FORBIDDEN, "{patch_err}");
+    assert_eq!(patch_err["error"]["code"], "owner_required", "{patch_err}");
+
+    let sent_a = chat
+        .call(
+            &chat.phone,
+            Method::POST,
+            &format!("{old_a}/send-now"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(sent_a["status"], "steered", "{sent_a}");
+    let answers_after_a = chat.answers().await;
+    assert!(
+        answers_after_a.contains(&answer("old-turn-a", "completed", "reply-4")),
+        "{answers_after_a:?}"
+    );
+    assert!(
+        answers_after_a.contains(&answer("old-turn-b", "queued", "")),
+        "{answers_after_a:?}"
+    );
+    let (_, queue_after_send_now) = call_as(
+        &chat.harness,
+        SANDBOX_TOKEN,
+        Method::GET,
+        &format!("/api/sessions/{}/queue", chat.sid),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        queue_after_send_now["messages"].as_array().map(Vec::len),
+        Some(2),
+        "{queue_after_send_now}"
+    );
+
+    let old_b = waiting_path(&chat.harness, &chat.sid, "old-turn-b").await;
+    let deleted_b = chat
+        .call(&chat.phone, Method::DELETE, &old_b, json!({}))
+        .await;
+    assert_eq!(
+        deleted_b["messages"].as_array().map(Vec::len),
+        Some(1),
+        "{deleted_b}"
+    );
+
+    let old_c = format!("/api/sessions/{}/queue/{old_qm_id}", chat.sid);
+    let sent_c = chat
+        .call(
+            SANDBOX_TOKEN,
+            Method::POST,
+            &format!("{old_c}/send-now"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(sent_c["status"], "steered", "{sent_c}");
+    assert_eq!(
+        chat.answers().await.last(),
+        Some(&answer("old-qm-c", "completed", "reply-5"))
+    );
+    let (_, queue_final) = call_as(
+        &chat.harness,
+        SANDBOX_TOKEN,
+        Method::GET,
+        &format!("/api/sessions/{}/queue", chat.sid),
+        json!({}),
+    )
+    .await;
+    assert_eq!(queue_final["messages"], json!([]), "{queue_final}");
+
+    chat.harness.shutdown().await;
+}

@@ -761,6 +761,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 crate::held_queue::ensure_project_archivable_no_held_on_tx(tx, &pid)?;
+                crate::held_queue::park_queued_for_archive_in_project_on_tx(tx, &pid)?;
                 tx.execute(
                     "UPDATE projects SET archived_at = COALESCE(archived_at, ?1), updated_at = ?1 WHERE id = ?2",
                     params![now, pid],
