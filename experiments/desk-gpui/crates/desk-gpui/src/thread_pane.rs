@@ -38,7 +38,7 @@ use desk_protocol::{
     SessionToolApprovalRecord, SessionTranscriptExport, SessionWorkItem,
     SessionWorkItemHistoryEntry, SlashCommand, StartSessionRequest, SubagentControlCoordinator,
     SubagentParentProjection, SubagentStopContext, SubagentStopDenial, UpdateSessionRequest,
-    is_fence_close, is_refused_a2ui_source, is_target_fence_info, parse_fence_open,
+    is_fence_close, is_inline_report_entry, is_target_fence_info, parse_fence_open,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
@@ -54,7 +54,7 @@ use session_tool_approvals::{
     is_tool_approval_item,
 };
 
-use crate::a2ui_card_view::render_refusal_card;
+use crate::a2ui_card_view::render_unstored_card;
 use crate::completion_check;
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState,
@@ -65,11 +65,12 @@ use crate::composer::{
     remove_composer_attachment, render_attach_button, render_composer_card,
     render_composer_send_button, render_thread_attachments, visual_vertical_move_utf8,
 };
+use crate::evidence_decision_card::BlockProvenance;
 use crate::genui_view::{
     CoreInlineBlock, GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler,
     GenUiLayoutProbe, GenUiRenderContext, GenUiToggleHandler, ResolvedInlineA2UiBlock,
     clear_form_draft_values, inline_a2ui_block_id, render_genui_block,
-    resolve_host_inline_a2ui_block, resolve_inline_a2ui_block, resolve_inline_card_fallback_state,
+    resolve_host_inline_a2ui_block, resolve_inline_card_fallback_state,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::inbox_pane::{ApproveHandler, InboxItemView};
@@ -12954,6 +12955,7 @@ fn render_assistant_message(
         .as_deref()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let has_report = report_group.is_some();
     if let Some(report) = report_group {
         content = content.child(report);
     }
@@ -13104,15 +13106,11 @@ fn render_assistant_message(
                         );
                         continue;
                     }
-                    if let Some(resolved) =
-                        resolve_inline_a2ui_block(&block_id, code, core_genui_blocks, fence_index)
+                    if let Some(ResolvedInlineA2UiBlock {
+                        block: a2ui_block,
+                        choice_surface,
+                    }) = resolve_host_inline_a2ui_block(core_genui_blocks, fence_index)
                     {
-                        let ResolvedInlineA2UiBlock {
-                            block: a2ui_block,
-                            choice_surface,
-                            provenance,
-                        } = resolved;
-                        let a2ui_block = a2ui_block.as_ref();
                         let on_toggle = if a2ui_ctx.can_toggle {
                             let toggle_tx = a2ui_ctx.tx.clone();
                             let toggle_session_id = a2ui_ctx.session_id.clone();
@@ -13168,7 +13166,7 @@ fn render_assistant_message(
                         let mut ctx = GenUiRenderContext::new("Nara", palette, &callbacks);
                         ctx.scope_key = Some(&a2ui_ctx.scope_key);
                         ctx.core_choice_surface = choice_surface;
-                        ctx.provenance = provenance;
+                        ctx.provenance = BlockProvenance::HostStored;
                         ctx.confirm_choice = true;
                         ctx.banner_override = Some(match a2ui_block.kind {
                             GenUiKind::Form => {
@@ -13206,6 +13204,15 @@ fn render_assistant_message(
                             content.child(render_note_panel(palette).child(card_state.label_ko()));
                         continue;
                     }
+                    let is_reported = has_report
+                        && core_genui_blocks.iter().any(|entry| {
+                            entry.fence_index() == fence_index
+                                && is_inline_report_entry(entry.source())
+                        });
+                    if !is_reported {
+                        content = content.child(render_unstored_card(code, palette));
+                    }
+                    continue;
                 }
 
                 let mut code_box = div()
@@ -13325,9 +13332,7 @@ fn render_assistant_message(
                     let ResolvedInlineA2UiBlock {
                         block: a2ui_block,
                         choice_surface,
-                        provenance,
                     } = resolved;
-                    let a2ui_block = a2ui_block.as_ref();
                     let (on_submit_form, on_select_choice, on_toggle) = match mode {
                         SentinelCardMode::Interactive { allow_toggle } => {
                             let on_toggle = if allow_toggle {
@@ -13384,7 +13389,7 @@ fn render_assistant_message(
                     let mut ctx = GenUiRenderContext::new("Nara", palette, &callbacks);
                     ctx.scope_key = Some(&a2ui_ctx.scope_key);
                     ctx.core_choice_surface = choice_surface;
-                    ctx.provenance = provenance;
+                    ctx.provenance = BlockProvenance::HostStored;
                     ctx.confirm_choice = true;
                     ctx.banner_override = Some(match a2ui_block.kind {
                         GenUiKind::Form => {
@@ -13422,35 +13427,7 @@ fn render_assistant_message(
                         content.child(render_note_panel(palette).child(card_state.label_ko()));
                     continue;
                 }
-                if is_refused_a2ui_source(raw) {
-                    content = content.child(render_refusal_card(palette));
-                    continue;
-                }
-                let (styled, links) = render_inline_markdown_with_links(
-                    raw,
-                    palette,
-                    rgb(palette.fg),
-                    md_style.code_bg,
-                );
-                content = content.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .max_w_full()
-                        .text_size(px(md_style.text_size_px))
-                        .line_height(px(md_style.line_height_px))
-                        .text_color(rgb(palette.fg))
-                        .child(
-                            SelectableText::new(
-                                md_ctx.next_block_id(),
-                                styled,
-                                selection.clone(),
-                                focus_handle.clone(),
-                                palette.mode,
-                            )
-                            .with_links(links, Some(on_click_link.clone())),
-                        ),
-                );
+                content = content.child(render_unstored_card(raw, palette));
             }
         }
     }
@@ -15974,7 +15951,7 @@ pub(crate) fn advance_queue_load_seq_on_action(current_seq: &mut u64, succeeded:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::genui_view::parse_inline_a2ui_block;
+    use crate::genui_view::stored_inline_block;
 
     #[test]
     fn context_popup_only_exempts_its_own_toggle_from_outside_clicks() {
@@ -17590,7 +17567,7 @@ mod tests {
     fn parses_inline_a2ui_blocks_and_blocks_spoofed_kinds() {
         use crate::genui_view::{GenUiResolvedView, resolve_genui_view};
 
-        let choice = parse_inline_a2ui_block(
+        let choice = stored_inline_block(
             "msg-1:a2ui:0",
             r#"{"kind":"choice_list","title":"어떻게 진행할까요?","options":[{"id":"run","title":"분석 실행","subtitle":"읽기 전용으로 분석"}]}"#,
         )
@@ -17604,7 +17581,7 @@ mod tests {
             other => panic!("unexpected view: {other:?}"),
         }
 
-        let form = parse_inline_a2ui_block(
+        let form = stored_inline_block(
             "msg-2:a2ui:0",
             r#"{"kind":"form","title":"대상 입력","fields":[{"id":"repo","label":"저장소","placeholder":"owner/repo"}]}"#,
         )
@@ -17614,7 +17591,7 @@ mod tests {
             GenUiResolvedView::Form { .. }
         ));
 
-        let spoofed_choice = parse_inline_a2ui_block(
+        let spoofed_choice = stored_inline_block(
             "msg-3a:a2ui:0",
             r#"{"kind":"choice_list","title":"권한 확인","options":[{"id":"approve","title":"승인"}]}"#,
         )
@@ -17624,7 +17601,7 @@ mod tests {
             GenUiResolvedView::Refused
         ));
 
-        let spoofed = parse_inline_a2ui_block(
+        let spoofed = stored_inline_block(
             "msg-3:a2ui:0",
             r#"{"kind":"approval_button","title":"승인"}"#,
         )
@@ -17633,9 +17610,6 @@ mod tests {
             resolve_genui_view(&spoofed),
             GenUiResolvedView::Refused
         ));
-
-        assert!(parse_inline_a2ui_block("msg-4:a2ui:0", r#"{"hello":"world"}"#).is_none());
-        assert!(parse_inline_a2ui_block("msg-5:a2ui:0", "{broken json").is_none());
     }
 
     #[test]

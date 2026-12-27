@@ -2,22 +2,25 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use af_protocol::a2ui_express::{
-    A2UI_CATALOG_ID, A2UI_REFUSAL_MESSAGE, A2UI_WIRE_VERSION, A2UiCardResolution,
-    A2UiCatalogProfile, A2UiCompileOptions, A2UiFallbackKind, A2UiReplayMode,
-    is_allowed_model_reply_action, is_forbidden_trust_field_key, resolve_a2ui_express_card,
-    resolve_a2ui_wire_card,
+    A2UI_REFUSAL_MESSAGE, A2UI_WIRE_VERSION, A2UiCardResolution, A2UiCatalogProfile,
+    A2UiCompileOptions, A2UiFallbackKind, A2UiReplayMode, is_allowed_model_reply_action,
+    is_forbidden_trust_field_key, resolve_a2ui_express_card, resolve_a2ui_wire_card,
 };
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::{Map, Value, json};
 
 use crate::a2ui::{
-    A2UI_SPEC_VERSION, A2UiComponentNode, A2UiRejectionCode, A2UiSurface, coerce_a2ui_string,
-    evaluate_a2ui_checks, evaluate_a2ui_expression, extract_a2ui_surface, is_a2ui_path_binding,
-    sanitize_a2ui_live_text, set_json_pointer, validate_and_classify_a2ui_surface,
+    A2UI_SPEC_VERSION, A2UiComponentNode, A2UiRejectionCode, A2UiSurface, A2UiValidatedBlock,
+    breakdown_of, coerce_a2ui_string, evaluate_a2ui_checks, evaluate_a2ui_expression,
+    is_a2ui_path_binding, sanitize_a2ui_live_text, set_json_pointer,
+    validate_and_classify_a2ui_surface,
 };
 use crate::genui::{
-    GenUiKind, is_forbidden_submit_label, is_forbidden_title, is_secret_field_hint,
+    GenUiKind, is_decision_title, is_forbidden_submit_label, is_forbidden_title,
+    is_secret_field_hint,
 };
+use crate::mcp::redact_secrets_in_text;
+
 pub const A2UI_REFUSAL_LINE: &str = A2UI_REFUSAL_MESSAGE;
 
 pub(crate) const A2UI_REFUSED_CODES: [A2UiRejectionCode; 3] = [
@@ -31,6 +34,23 @@ const INPUTS_PER_PAGE: usize = 4;
 const FOLD_LINE_CHARS: usize = 40;
 const FOLD_MAX_LINES: usize = 3;
 const MAX_CARD_DEPTH: usize = 16;
+const WIRE_OPERATIONS: [&str; 7] = [
+    "createSurface",
+    "beginRendering",
+    "updateComponents",
+    "surfaceUpdate",
+    "updateDataModel",
+    "dataModelUpdate",
+    "deleteSurface",
+];
+const SURFACE_FIELDS: [&str; 6] = [
+    "surfaceId",
+    "catalogId",
+    "root",
+    "rootId",
+    "components",
+    "dataModel",
+];
 const REQUIRED_MESSAGE: &str = "필수 입력 항목입니다.";
 const CHECK_FALLBACK_MESSAGE: &str = "입력값을 확인해 주세요.";
 const DATE_MESSAGE: &str = "날짜를 2026-12-30처럼 적어 주세요.";
@@ -50,10 +70,13 @@ impl A2UiCardView {
         if resolution.kind == A2UiFallbackKind::Refused {
             return Some(Self::Refused);
         }
+        if resolution.kind == A2UiFallbackKind::MalformedPlainText {
+            return Some(Self::from_resolution(resolution));
+        }
         let legacy = validate_and_classify_a2ui_surface(raw);
         match &legacy {
             Err(err) if A2UI_REFUSED_CODES.contains(&err.code) => return Some(Self::Refused),
-            Ok((surface, block)) if !legacy_would_drop(surface, &block.kind) => return None,
+            Ok((surface, block)) if !legacy_would_drop(surface, block) => return None,
             _ => {}
         }
         Some(Self::from_resolution(resolution))
@@ -61,6 +84,14 @@ impl A2UiCardView {
 
     pub fn from_source(raw: &str) -> Self {
         Self::from_resolution(resolve_source(raw))
+    }
+
+    pub fn words_from_source(raw: &str) -> Self {
+        match Self::from_source(raw) {
+            Self::Composed(card) if card.state(&HashMap::new()).is_refused() => Self::Refused,
+            Self::Composed(card) => Self::text_only(card.words()),
+            other => other,
+        }
     }
 
     fn from_resolution(resolution: A2UiCardResolution) -> Self {
@@ -150,23 +181,7 @@ impl A2UiCardView {
     }
     pub fn plain_text(&self) -> String {
         match self {
-            Self::Composed(card) => {
-                let drafts = HashMap::new();
-                let state = card.state(&drafts);
-                card.surface
-                    .components
-                    .iter()
-                    .filter_map(|node| {
-                        let text = match node.component.as_str() {
-                            "Text" => state.prop_text(node, "text"),
-                            "Button" => state.button_label(node),
-                            _ => state.prop_text(node, "label"),
-                        };
-                        (!text.is_empty()).then_some(text)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
+            Self::Composed(card) => card.words(),
             Self::Refused => A2UI_REFUSAL_LINE.to_string(),
             Self::TextOnly(text) => text.clone(),
         }
@@ -195,61 +210,41 @@ fn card_options() -> A2UiCompileOptions {
     }
 }
 
-fn surface_message(fields: Map<String, Value>) -> Value {
-    json!({ "version": A2UI_WIRE_VERSION, "createSurface": fields })
-}
-
-fn normalized_message(surface: &A2UiSurface) -> Value {
-    let components: Vec<Value> = surface
-        .components
+fn surface_message(document: &Map<String, Value>) -> Value {
+    let fields: Map<String, Value> = SURFACE_FIELDS
         .iter()
-        .map(|node| {
-            let mut flat = node.props.clone();
-            flat.insert("id".into(), json!(node.id));
-            flat.insert("component".into(), json!(node.component));
-            if let Some(child) = &node.child {
-                flat.insert("child".into(), json!(child));
-            }
-            if !node.children.is_empty() {
-                flat.insert("children".into(), json!(node.children));
-            }
-            Value::Object(flat)
+        .filter_map(|key| {
+            let value = document.get(*key).filter(|value| !value.is_null())?;
+            Some((key.to_string(), value.clone()))
         })
         .collect();
-    let mut fields = Map::new();
-    fields.insert("surfaceId".into(), json!(SURFACE_ID));
-    fields.insert("catalogId".into(), json!(A2UI_CATALOG_ID));
-    fields.insert("root".into(), json!(surface.root));
-    fields.insert("components".into(), Value::Array(components));
-    fields.insert("dataModel".into(), surface.data_model.clone());
-    surface_message(fields)
+    json!({
+        "version": document.get("version").cloned().unwrap_or_else(|| json!(A2UI_WIRE_VERSION)),
+        "createSurface": fields,
+    })
 }
 
 fn resolve_surface(raw: &Value) -> Option<A2UiCardResolution> {
-    let options = card_options();
-    let live =
-        |messages: &[Value]| resolve_a2ui_wire_card(messages, &options, A2UiReplayMode::Live);
-    let messages = raw
-        .as_array()
-        .or_else(|| raw.get("messages").and_then(Value::as_array));
-    let direct = messages.map(|list| live(list));
-    let forged = raw
-        .as_object()
-        .is_some_and(|map| map.keys().any(|key| is_forbidden_trust_field_key(key)));
-    if forged
-        || direct
-            .as_ref()
-            .is_some_and(|found| found.kind == A2UiFallbackKind::Refused)
-    {
+    let live = |messages: &[Value]| {
+        resolve_a2ui_wire_card(messages, &card_options(), A2UiReplayMode::Live)
+    };
+    if let Some(messages) = raw.as_array() {
+        return Some(live(messages));
+    }
+    let document = raw.as_object()?;
+    if document.keys().any(|key| is_forbidden_trust_field_key(key)) {
         return Some(refused());
     }
-    if let Some(found) = direct
-        && found.kind != A2UiFallbackKind::MalformedPlainText
-    {
-        return Some(found);
+    if let Some(messages) = document.get("messages").and_then(Value::as_array) {
+        return Some(live(messages));
     }
-    let surface = extract_a2ui_surface(raw).filter(|surface| !surface.components.is_empty())?;
-    Some(live(&[normalized_message(&surface)]))
+    if WIRE_OPERATIONS.iter().any(|op| document.contains_key(*op)) {
+        return Some(live(std::slice::from_ref(raw)));
+    }
+    document
+        .get("components")
+        .is_some_and(Value::is_array)
+        .then(|| live(&[surface_message(document)]))
 }
 
 fn refused() -> A2UiCardResolution {
@@ -263,7 +258,7 @@ fn refused() -> A2UiCardResolution {
     }
 }
 
-fn legacy_would_drop(surface: &A2UiSurface, kind: &GenUiKind) -> bool {
+fn legacy_would_drop(surface: &A2UiSurface, block: &A2UiValidatedBlock) -> bool {
     let count = |wanted: fn(&str) -> bool| {
         surface
             .components
@@ -272,11 +267,17 @@ fn legacy_would_drop(surface: &A2UiSurface, kind: &GenUiKind) -> bool {
             .count()
     };
     let buttons = count(|name| name == "Button");
-    match kind {
+    match block.kind {
+        GenUiKind::ChoiceList => is_decision_title(&block.title),
         GenUiKind::ToggleGroup => buttons > 0,
         GenUiKind::PreviewCard => {
-            buttons > 0 || count(|name| A2UiMediaKind::from_component(name).is_some()) > 1
+            buttons > 0
+                || count(|name| name == "Text") > 2
+                || count(|name| name == "Code") > 1
+                || count(|name| name == "Markdown") > 1
+                || count(|name| A2UiMediaKind::from_component(name).is_some()) > 1
         }
+        GenUiKind::Breakdown => count(|name| name == "Text") > 2 + buttons,
         _ => false,
     }
 }
@@ -321,6 +322,13 @@ pub struct A2UiFold {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct A2UiBreakdownRow {
+    pub label: String,
+    pub amount: String,
+    pub share: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct A2UiButtonState {
     pub label: String,
@@ -352,35 +360,67 @@ impl A2UiComposedCard {
             .filter_map(|id| self.node(id))
             .collect()
     }
+    pub fn reachable(&self) -> Vec<&A2UiComponentNode> {
+        self.node(&self.surface.root)
+            .map(|root| self.descendants(root))
+            .unwrap_or_default()
+    }
+
+    fn words(&self) -> String {
+        let drafts = HashMap::new();
+        let state = self.state(&drafts);
+        self.reachable()
+            .into_iter()
+            .map(|node| state.words(node))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub fn asks(&self) -> bool {
-        self.surface
-            .components
+        self.reachable()
             .iter()
             .any(|node| is_input(&node.component) || node.component == "Button")
+    }
+
+    fn opens(&self, node: &A2UiComponentNode, free_buttons: bool) -> bool {
+        match node.component.as_str() {
+            "Card" | "Column" => true,
+            "Row" | "List" => {
+                let inputs = self.count_inside(node, is_input);
+                inputs > INPUTS_PER_PAGE
+                    || self.count_inside(node, |name| name == "ChoicePicker") > 1
+                    || (free_buttons
+                        && inputs > 0
+                        && self.count_inside(node, |name| name == "Button") > 0)
+            }
+            _ => false,
+        }
     }
 
     fn flatten<'a>(
         &'a self,
         node: &'a A2UiComponentNode,
+        free_buttons: bool,
         seen: &mut HashSet<&'a str>,
         out: &mut Vec<&'a A2UiComponentNode>,
     ) {
         if !seen.insert(&node.id) {
             return;
         }
-        if !matches!(node.component.as_str(), "Card" | "Column") {
+        if !self.opens(node, free_buttons) {
             out.push(node);
             return;
         }
         for child in self.children(node) {
-            self.flatten(child, seen, out);
+            self.flatten(child, free_buttons, seen, out);
         }
     }
 
-    fn blocks(&self) -> Vec<&A2UiComponentNode> {
+    fn blocks(&self, free_buttons: bool) -> Vec<&A2UiComponentNode> {
         let mut out = Vec::new();
         if let Some(root) = self.node(&self.surface.root) {
-            self.flatten(root, &mut HashSet::new(), &mut out);
+            self.flatten(root, free_buttons, &mut HashSet::new(), &mut out);
         }
         out
     }
@@ -406,7 +446,16 @@ impl A2UiComposedCard {
             .count()
     }
     pub fn pages(&self) -> Vec<Vec<&A2UiComponentNode>> {
-        let (buttons, content): (Vec<_>, Vec<_>) = self.blocks().into_iter().partition(|block| {
+        let pages = self.paginate(self.blocks(false));
+        if pages.len() > 1 {
+            self.paginate(self.blocks(true))
+        } else {
+            pages
+        }
+    }
+
+    fn paginate<'a>(&self, blocks: Vec<&'a A2UiComponentNode>) -> Vec<Vec<&'a A2UiComponentNode>> {
+        let (buttons, content): (Vec<_>, Vec<_>) = blocks.into_iter().partition(|block| {
             self.count_inside(block, |name| name == "Button") > 0
                 && self.count_inside(block, is_input) == 0
         });
@@ -440,7 +489,7 @@ impl A2UiComposedCard {
     }
     pub fn state<'a>(&'a self, drafts: &'a HashMap<String, String>) -> A2UiCardState<'a> {
         let mut model = self.surface.data_model.clone();
-        for node in &self.surface.components {
+        for node in self.reachable() {
             let key = Self::draft_key(node);
             if is_input(&node.component)
                 && key != node.id
@@ -507,7 +556,7 @@ pub struct A2UiCardState<'a> {
     model: Value,
 }
 
-impl A2UiCardState<'_> {
+impl<'a> A2UiCardState<'a> {
     fn resolve(&self, raw: Option<&Value>) -> Value {
         raw.and_then(|bound| evaluate_a2ui_expression(bound, &self.model).ok())
             .unwrap_or(Value::Null)
@@ -520,6 +569,91 @@ impl A2UiCardState<'_> {
             .join("\n")
             .trim()
             .to_string()
+    }
+
+    pub fn source_text(&self, node: &A2UiComponentNode) -> String {
+        let own = if node.component == "Code" {
+            "code"
+        } else {
+            "markdown"
+        };
+        [own, "text", "content"]
+            .into_iter()
+            .map(|key| display(&self.resolve(node.props.get(key))))
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or_default()
+            .lines()
+            .map(source_line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn breakdown(
+        &self,
+        node: &A2UiComponentNode,
+    ) -> (Vec<A2UiBreakdownRow>, Option<(String, String)>) {
+        let model = breakdown_of(node, &self.model);
+        let items = self.resolve(node.props.get("items"));
+        let rows: Vec<A2UiBreakdownRow> = items
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| {
+                let pick = |keys: [&str; 2]| {
+                    let found = keys.iter().find_map(|key| item.get(key));
+                    self.resolve(found)
+                };
+                let raw = pick(["amount", "value"]);
+                let number = as_number(&raw).filter(|number| *number >= 0.0);
+                let label = if item.is_object() {
+                    display(&pick(["label", "title"]))
+                } else {
+                    display(item)
+                };
+                A2UiBreakdownRow {
+                    label: sanitize_a2ui_live_text(&label),
+                    amount: number.map_or_else(
+                        || sanitize_a2ui_live_text(&display(&raw)),
+                        |number| model.format_amount(number),
+                    ),
+                    share: model.share_for(number.unwrap_or_default()),
+                }
+            })
+            .filter(|row| !row.label.is_empty() || !row.amount.is_empty())
+            .collect();
+        let total = (model.total() > 0.0).then(|| {
+            (
+                sanitize_a2ui_live_text(model.effective_total_label()),
+                model.format_amount(model.total()),
+            )
+        });
+        (rows, total)
+    }
+
+    fn words(&self, node: &A2UiComponentNode) -> String {
+        match node.component.as_str() {
+            "Text" => self.prop_text(node, "text"),
+            "Button" => self.button_label(node),
+            "Code" | "Markdown" => self.source_text(node),
+            "Breakdown" => {
+                let (rows, total) = self.breakdown(node);
+                rows.into_iter()
+                    .map(|row| (row.label, row.amount))
+                    .chain(total)
+                    .map(|(label, amount)| format!("{label} {amount}").trim().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            "ChoicePicker" => std::iter::once(self.prop_text(node, "label"))
+                .chain(self.options(node).into_iter().map(|(_, label)| label))
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            name => match A2UiMediaKind::from_component(name) {
+                Some(kind) => self.media(node, kind).0,
+                None => self.prop_text(node, "label"),
+            },
+        }
     }
 
     pub fn prop_number(&self, node: &A2UiComponentNode, key: &str) -> Option<f64> {
@@ -557,12 +691,16 @@ impl A2UiCardState<'_> {
             .filter_map(|item| {
                 let pick = |keys: [&str; 2]| {
                     let found = keys.iter().find_map(|key| item.get(key));
-                    sanitize_a2ui_live_text(&display(&self.resolve(found)))
+                    display(&self.resolve(found))
                 };
                 let id = pick(["id", "value"]);
-                let label = pick(["label", "title"]);
-                (!id.is_empty()).then(|| {
-                    let shown = if label.is_empty() { id.clone() } else { label };
+                let label = sanitize_a2ui_live_text(&pick(["label", "title"]));
+                (!id.trim().is_empty()).then(|| {
+                    let shown = if label.is_empty() {
+                        sanitize_a2ui_live_text(&id)
+                    } else {
+                        label
+                    };
                     (id, shown)
                 })
             })
@@ -631,7 +769,11 @@ impl A2UiCardState<'_> {
         let url = display(&self.resolve(node.props.get("url")));
         let safe = url::Url::parse(url.trim())
             .ok()
-            .filter(|parsed| matches!(parsed.scheme(), "https" | "http"))
+            .filter(|parsed| {
+                parsed.scheme() == "https"
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none()
+            })
             .map(|parsed| parsed.to_string());
         (name, safe)
     }
@@ -742,12 +884,12 @@ impl A2UiCardState<'_> {
             })
     }
 
-    fn has_input_errors(&self) -> bool {
+    pub fn unanswered(&self) -> Vec<&'a A2UiComponentNode> {
         self.card
-            .surface
-            .components
-            .iter()
-            .any(|node| !self.input_errors(node).is_empty())
+            .reachable()
+            .into_iter()
+            .filter(|node| !self.input_errors(node).is_empty())
+            .collect()
     }
 
     pub fn button(&self, node: &A2UiComponentNode) -> A2UiButtonState {
@@ -755,7 +897,7 @@ impl A2UiCardState<'_> {
         let enabled = self.prop_bool(node, "enabled").unwrap_or(true)
             && messages.is_empty()
             && action_name(node).is_some_and(is_allowed_model_reply_action)
-            && !self.has_input_errors()
+            && self.unanswered().is_empty()
             && !self.is_refused();
         A2UiButtonState {
             label: self.button_label(node),
@@ -766,7 +908,7 @@ impl A2UiCardState<'_> {
 
     pub fn title(&self) -> Option<String> {
         self.card
-            .blocks()
+            .blocks(false)
             .into_iter()
             .find(|node| node.component == "Text")
             .map(|node| self.prop_text(node, "text"))
@@ -793,6 +935,55 @@ impl A2UiCardState<'_> {
             _ => self.value_text(node).trim().to_string(),
         }
     }
+    fn answer_key(&self, node: &A2UiComponentNode) -> String {
+        let name = self.prop_text(node, "name");
+        match A2UiComposedCard::draft_key(node) {
+            pointer if pointer != node.id => pointer.trim_start_matches('/').to_string(),
+            _ if !name.is_empty() => name,
+            _ => node.id.clone(),
+        }
+    }
+
+    pub fn submitted_drafts(&self, values: &Value) -> HashMap<String, String> {
+        let reachable = self.card.reachable();
+        let sent_as = |node: &A2UiComponentNode| {
+            let pointer = A2UiComposedCard::draft_key(node);
+            let renamed = reachable
+                .iter()
+                .filter_map(|button| action_context(button))
+                .flatten()
+                .find(|(_, bound)| is_a2ui_path_binding(bound) == Some(pointer))
+                .and_then(|(key, _)| values.get(key));
+            renamed.or_else(|| values.get(self.answer_key(node)))
+        };
+        reachable
+            .iter()
+            .filter(|node| is_input(&node.component))
+            .filter_map(|node| {
+                let sent = sent_as(node)?;
+                let raw = match node.component.as_str() {
+                    "ChoicePicker" if self.is_multiple(node) => self.sent_options(node, sent),
+                    _ => display(sent),
+                };
+                Some((A2UiComposedCard::draft_key(node).to_string(), raw))
+            })
+            .collect()
+    }
+
+    fn sent_options(&self, node: &A2UiComponentNode, sent: &Value) -> String {
+        if sent.is_array() {
+            return sent.to_string();
+        }
+        let sent = format!(", {}, ", display(sent));
+        let picked: Vec<String> = self
+            .options(node)
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| sent.contains(&format!(", {id}, ")))
+            .collect();
+        json!(picked).to_string()
+    }
+
     pub fn reply(&self, button: &A2UiComponentNode) -> Option<A2UiCardReply> {
         let state = self.button(button);
         if !state.enabled {
@@ -800,19 +991,12 @@ impl A2UiCardState<'_> {
         }
         let mut inputs = BTreeMap::new();
         let mut lines: Vec<String> = Vec::new();
-        for node in &self.card.surface.components {
-            if !is_input(&node.component) {
-                continue;
-            }
+        let reachable = self.card.reachable();
+        for node in reachable.iter().filter(|node| is_input(&node.component)) {
             let name = self.prop_text(node, "name");
             let raw = self.value_text(node);
             if !raw.is_empty() {
-                let key = match A2UiComposedCard::draft_key(node) {
-                    pointer if pointer != node.id => pointer.trim_start_matches('/').to_string(),
-                    _ if !name.is_empty() => name.clone(),
-                    _ => node.id.clone(),
-                };
-                inputs.insert(key, raw);
+                inputs.insert(self.answer_key(node), raw);
             }
             let label = Some(self.prop_text(node, "label"))
                 .filter(|text| !text.is_empty())
@@ -842,10 +1026,7 @@ impl A2UiCardState<'_> {
         let text = if lines.is_empty() {
             state.label
         } else {
-            let buttons = self
-                .card
-                .surface
-                .components
+            let buttons = reachable
                 .iter()
                 .filter(|node| node.component == "Button")
                 .count();
@@ -876,8 +1057,8 @@ impl A2UiCardState<'_> {
                 .iter()
                 .flat_map(|block| self.card.descendants(block))
                 .map(|node| match node.component.as_str() {
-                    "Text" => self
-                        .prop_text(node, "text")
+                    "Text" | "Code" | "Markdown" | "Breakdown" => self
+                        .words(node)
                         .lines()
                         .map(|line| line.chars().count().div_ceil(FOLD_LINE_CHARS).max(1))
                         .sum::<usize>()
@@ -931,6 +1112,18 @@ impl A2UiCardState<'_> {
         }
         self.card.children(node)
     }
+}
+
+fn source_line(line: &str) -> String {
+    let redacted = redact_secrets_in_text(line);
+    let unchanged = line.split_whitespace().eq(redacted.split_whitespace());
+    let kept = if unchanged {
+        line.trim_end().to_string()
+    } else {
+        let indent = line.len() - line.trim_start().len();
+        format!("{}{redacted}", &line[..indent])
+    };
+    kept.replace('\t', "    ").replace(char::is_control, " ")
 }
 
 fn action_name(node: &A2UiComponentNode) -> Option<&str> {

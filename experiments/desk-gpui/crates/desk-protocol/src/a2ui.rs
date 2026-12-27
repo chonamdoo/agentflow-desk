@@ -353,7 +353,7 @@ impl A2UiValidatedBlock {
 }
 
 pub fn sanitize_a2ui_live_text(raw: &str) -> String {
-    crate::mcp::sanitize_mcp_error_message(raw)
+    crate::mcp::redact_secrets_in_text(raw)
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect::<String>()
@@ -465,21 +465,36 @@ pub fn set_json_pointer(data_model: &Value, pointer: &str, new_value: Value) -> 
             data_model.clone()
         };
     }
-    set_segments(data_model, &segments, new_value)
+    let mut updated = data_model.clone();
+    match write_segments(&mut updated, &segments, new_value) {
+        Some(()) => updated,
+        None => data_model.clone(),
+    }
 }
 
-fn set_segments(current: &Value, segments: &[String], new_value: Value) -> Value {
+fn canonical_array_index(segment: &str) -> Option<usize> {
+    let canonical = segment == "0" || !segment.starts_with('0');
+    (canonical && segment.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| segment.parse().ok())
+        .flatten()
+}
+
+fn write_segments(current: &mut Value, segments: &[String], new_value: Value) -> Option<()> {
     let Some((head, tail)) = segments.split_first() else {
-        return new_value;
+        *current = new_value;
+        return Some(());
     };
-    let mut map = current.as_object().cloned().unwrap_or_default();
-    if tail.is_empty() {
-        map.insert(head.clone(), new_value);
-    } else {
-        let next = map.get(head).cloned().unwrap_or(Value::Object(Map::new()));
-        map.insert(head.clone(), set_segments(&next, tail, new_value));
+    if current.is_null() {
+        *current = Value::Object(Map::new());
     }
-    Value::Object(map)
+    let slot = match current {
+        Value::Array(items) => items.get_mut(canonical_array_index(head)?)?,
+        Value::Object(map) => map
+            .entry(head.clone())
+            .or_insert_with(|| Value::Object(Map::new())),
+        _ => return None,
+    };
+    write_segments(slot, tail, new_value)
 }
 
 /// Resolves either a `{ "@path": "/..." }` binding or a literal JSON value against `data_model`.
@@ -2061,6 +2076,20 @@ fn parse_breakdown_items_from_prop(
     items
 }
 
+pub(crate) fn breakdown_of(node: &A2UiComponentNode, data_model: &Value) -> GenUiBreakdown {
+    let text = |key: &str| {
+        let found = resolve_bound_string(node.props.get(key), data_model);
+        (!found.is_empty()).then_some(found)
+    };
+    GenUiBreakdown {
+        items: parse_breakdown_items_from_prop(node.props.get("items"), data_model),
+        currency: text("currency"),
+        unit: text("unit"),
+        total_label: text("totalLabel"),
+        max: resolve_bound_f64(node.props.get("max"), data_model).filter(|max| *max > 0.0),
+    }
+}
+
 fn classify_breakdown_node(
     bd_node: &A2UiComponentNode,
     heading_title: Option<String>,
@@ -2070,7 +2099,13 @@ fn classify_breakdown_node(
     data_model: &Value,
     fallback_text: &str,
 ) -> Option<Result<A2UiValidatedBlock, A2UiValidationError>> {
-    let mut items = parse_breakdown_items_from_prop(bd_node.props.get("items"), data_model);
+    let GenUiBreakdown {
+        mut items,
+        currency,
+        unit,
+        total_label,
+        max,
+    } = breakdown_of(bd_node, data_model);
     if items.is_empty() {
         for (idx, row) in resolve_children(bd_node, by_id).into_iter().enumerate() {
             if row.component != "Row" {
@@ -2132,21 +2167,6 @@ fn classify_breakdown_node(
     let subtitle = heading_subtitle
         .filter(|s| !s.is_empty())
         .or_else(|| (!node_subtitle.is_empty()).then_some(node_subtitle));
-
-    let currency = {
-        let s = resolve_bound_string(bd_node.props.get("currency"), data_model);
-        (!s.is_empty()).then_some(s)
-    };
-    let unit = {
-        let s = resolve_bound_string(bd_node.props.get("unit"), data_model);
-        (!s.is_empty()).then_some(s)
-    };
-    let total_label = {
-        let s = resolve_bound_string(bd_node.props.get("totalLabel"), data_model);
-        (!s.is_empty()).then_some(s)
-    };
-    let max = resolve_bound_f64(bd_node.props.get("max"), data_model)
-        .filter(|v| v.is_finite() && *v > 0.0);
 
     let mut submit_label = None;
     let mut action_name = None;

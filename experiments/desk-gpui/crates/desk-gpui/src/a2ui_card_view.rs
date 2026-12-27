@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use desk_protocol::{
-    A2UI_REFUSAL_LINE, A2UiCardReply, A2UiCardState, A2UiComponentNode, A2UiComposedCard,
-    A2UiMediaKind,
+    A2UI_REFUSAL_LINE, A2UiCardReply, A2UiCardState, A2UiCardView, A2UiComponentNode,
+    A2UiComposedCard, A2UiMediaKind,
 };
 use gpui::{
     AnyElement, Div, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
@@ -10,13 +10,13 @@ use gpui::{
 };
 
 use crate::genui_view::{
-    CardTextField, GenUiClickAction, GenUiRenderContext, get_form_draft_values,
-    render_card_text_field, set_form_draft_field,
+    CardTextField, GenUiClickAction, GenUiRenderContext, SUBMITTED_NOTICE, get_form_draft_values,
+    render_card_text_field, render_markdown_preview_lines, set_form_draft_field,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    ThemePalette, border, component_size, genui, nara_layout, opacity, primary_action_style,
-    radius, space, type_scale,
+    MONO_FONT_FAMILY, ThemePalette, border, component_size, genui, nara_layout, opacity,
+    primary_action_style, radius, space, type_scale,
 };
 use crate::ui_components::{render_row_between, render_wrap_row};
 
@@ -37,6 +37,7 @@ pub(crate) struct ComposedCardSpec<'a> {
     pub scope_key: &'a str,
     pub is_open: bool,
     pub is_submitted: bool,
+    pub submitted_values: Option<&'a serde_json::Value>,
 }
 
 pub(crate) fn render_refusal_card(palette: &ThemePalette) -> Div {
@@ -67,6 +68,13 @@ pub(crate) fn render_text_only_card(text: &str, palette: &ThemePalette) -> Div {
     body
 }
 
+pub(crate) fn render_unstored_card(source: &str, palette: &ThemePalette) -> Div {
+    match A2UiCardView::words_from_source(source) {
+        A2UiCardView::TextOnly(text) => render_text_only_card(&text, palette),
+        A2UiCardView::Composed(_) | A2UiCardView::Refused => render_refusal_card(palette),
+    }
+}
+
 fn reply_sink(spec: &ComposedCardSpec<'_>, ctx: &GenUiRenderContext<'_>) -> Option<ReplySink> {
     if !spec.is_open {
         return None;
@@ -87,7 +95,13 @@ pub(crate) fn render_composed_card(
     spec: ComposedCardSpec<'_>,
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
-    let drafts = get_form_draft_values(spec.scope_key, spec.block_id);
+    let mut drafts = get_form_draft_values(spec.scope_key, spec.block_id);
+    if spec.is_submitted
+        && let Some(values) = spec.submitted_values
+    {
+        let sent = spec.card.state(&drafts).submitted_drafts(values);
+        drafts.extend(sent);
+    }
     let state = spec.card.state(&drafts);
     if state.is_refused() {
         return render_refusal_card(ctx.palette);
@@ -108,6 +122,7 @@ pub(crate) fn render_composed_card(
         ctx,
         state: &state,
         sink,
+        is_last: current == last,
     };
 
     let mut body = column(space::S3U);
@@ -125,7 +140,7 @@ pub(crate) fn render_composed_card(
     if last > 0 {
         body = body.child(view.page_row(current, last));
     }
-    if let Some(note) = view.footer_note(current == last) {
+    if let Some(note) = view.footer_note() {
         body = body.child(caption(note, ctx.palette));
     }
     body
@@ -195,6 +210,7 @@ struct CardView<'a> {
     ctx: &'a GenUiRenderContext<'a>,
     state: &'a A2UiCardState<'a>,
     sink: Option<ReplySink>,
+    is_last: bool,
 }
 
 impl CardView<'_> {
@@ -328,6 +344,16 @@ impl CardView<'_> {
             "Slider" => self.slider(node),
             "ChoicePicker" => self.picker(node),
             "Button" => self.button(node),
+            "Code" => self.code(node),
+            "Markdown" => div()
+                .w_full()
+                .rounded(px(radius::MD))
+                .overflow_hidden()
+                .child(render_markdown_preview_lines(
+                    &self.state.source_text(node),
+                    palette,
+                )),
+            "Breakdown" => self.breakdown(node, depth),
             name => self.media(node, A2UiMediaKind::from_component(name)?),
         };
         Some(element.into_any_element())
@@ -347,6 +373,47 @@ impl CardView<'_> {
             "caption" => caption(text, palette),
             _ => body_text(text, palette.fg2),
         }
+    }
+
+    fn code(&self, node: &A2UiComponentNode) -> Div {
+        let palette = self.palette();
+        let language = self.state.prop_text(node, "language");
+        column(space::S1U)
+            .px(px(space::S2_5U))
+            .py(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .when(!language.is_empty(), |block| {
+                block.child(caption(language, palette))
+            })
+            .child(
+                body_text(self.state.source_text(node), palette.fg2)
+                    .w_full()
+                    .font_family(MONO_FONT_FAMILY),
+            )
+    }
+
+    fn breakdown(&self, node: &A2UiComponentNode, depth: usize) -> Div {
+        let palette = self.palette();
+        let (rows, total) = self.state.breakdown(node);
+        if rows.is_empty() {
+            return column(space::S2U).children(self.children(node, depth));
+        }
+        let line = |label: String, amount: String, color: u32| {
+            render_row_between()
+                .gap(px(space::S2U))
+                .child(filling(body_text(label, color)))
+                .child(body_text(amount, color).flex_shrink_0().whitespace_nowrap())
+        };
+        column(space::S2U)
+            .children(rows.into_iter().map(|row| {
+                column(space::S1U)
+                    .child(line(row.label, row.amount, palette.fg2))
+                    .child(self.bar(row.share as f32))
+            }))
+            .children(total.map(|(label, amount)| {
+                line(label, amount, palette.fg).font_weight(FontWeight::MEDIUM)
+            }))
     }
 
     fn progress(&self, node: &A2UiComponentNode) -> Div {
@@ -581,13 +648,12 @@ impl CardView<'_> {
     fn button(&self, node: &A2UiComponentNode) -> Div {
         let palette = self.palette();
         let state = self.state.button(node);
-        let sink = self.sink.clone().filter(|_| state.enabled);
+        let sink = self.sink.clone().filter(|_| state.enabled && self.is_last);
         let leads = self
             .spec
             .card
-            .surface()
-            .components
-            .iter()
+            .reachable()
+            .into_iter()
             .find(|other| other.component == "Button")
             .is_some_and(|first| first.id == node.id);
         let (bg, fg) = if leads || sink.is_none() {
@@ -705,31 +771,28 @@ impl CardView<'_> {
             ))
     }
 
-    fn footer_note(&self, is_last: bool) -> Option<String> {
+    fn footer_note(&self) -> Option<String> {
         if !self.spec.card.asks() {
             return None;
         }
         if self.sink.is_none() {
             return Some(
-                if self.spec.is_submitted {
-                    SENT_NOTICE
-                } else {
-                    READONLY_NOTICE
+                match (self.spec.is_submitted, self.ctx.banner_override) {
+                    (true, Some(_)) => SENT_NOTICE,
+                    (true, None) => SUBMITTED_NOTICE,
+                    (false, _) => READONLY_NOTICE,
                 }
                 .to_string(),
             );
         }
         let missing: Vec<String> = self
-            .spec
-            .card
-            .surface()
-            .components
-            .iter()
-            .filter(|node| !self.state.input_errors(node).is_empty())
+            .state
+            .unanswered()
+            .into_iter()
             .map(|node| self.state.prop_text(node, "label"))
             .filter(|label| !label.is_empty())
             .collect();
-        (is_last && !missing.is_empty())
+        (self.is_last && !missing.is_empty())
             .then(|| format!("{MISSING_PREFIX}: {}", missing.join(", ")))
     }
 }
@@ -797,7 +860,16 @@ mod tests {
             let mut keys = Vec::new();
             for page in 0..card.pages().len() {
                 set_form_draft_field(SCOPE, &block.block_id, PAGE_KEY, &page.to_string());
-                keys.extend(click_keys(&block, &answerable));
+                let offered = click_keys(&block, &answerable);
+                assert!(
+                    page + 1 == card.pages().len()
+                        || !offered
+                            .iter()
+                            .any(|key| key.starts_with("genui-card-submit:")),
+                    "{} sends before the last page",
+                    case["id"]
+                );
+                keys.extend(offered);
                 assert!(
                     click_keys(&block, &read_only)
                         .iter()

@@ -53,24 +53,12 @@ impl InlineGenUiBlock {
 
     /// Builds the renderable [`GenUiBlock`] from the core-normalized `block` without re-normalizing it.
     pub fn to_genui_block(&self, block_id: &str) -> Option<GenUiBlock> {
-        let mut content = self.block.as_object()?.clone();
-        if let Some(Value::Object(inner)) = content.remove("content") {
-            let canonical_kind = content.get("kind").cloned();
-            content.extend(inner);
-            if let Some(kind) = canonical_kind {
-                content.insert("kind".into(), kind);
-            }
-        }
-        if content.get("kind").and_then(Value::as_str) == Some("choice_list") {
-            for key in ["a2ui", "components", "messages"] {
-                content.remove(key);
-            }
-        }
+        let content = stored_block_content(&self.block)?;
         let mut wire = Map::new();
         wire.insert("blockId".into(), Value::String(block_id.to_string()));
         wire.insert("botId".into(), Value::String(String::new()));
         wire.insert("status".into(), Value::String("open".into()));
-        wire.insert("content".into(), Value::Object(content));
+        wire.insert("content".into(), content);
         serde_json::from_value(Value::Object(wire)).ok()
     }
 
@@ -86,6 +74,23 @@ impl InlineGenUiBlock {
         }
         CoreChoiceSurface::from_value(self.a2ui.as_ref()?, block_id)
     }
+}
+
+pub(crate) fn stored_block_content(block: &Value) -> Option<Value> {
+    let mut content = block.as_object()?.clone();
+    if let Some(Value::Object(inner)) = content.remove("content") {
+        let canonical_kind = content.get("kind").cloned();
+        content.extend(inner);
+        if let Some(kind) = canonical_kind {
+            content.insert("kind".into(), kind);
+        }
+    }
+    if content.get("kind").and_then(Value::as_str) == Some("choice_list") {
+        for key in ["a2ui", "components", "messages"] {
+            content.remove(key);
+        }
+    }
+    Some(Value::Object(content))
 }
 
 /// Validated fixed-template A2UI v1.0 surface emitted by the core for `choice_list` blocks.

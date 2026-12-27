@@ -233,11 +233,14 @@ impl McpErrorSurface {
 
 /// Scrubs bearer/basic tokens, URL credentials/queries, secret env pairs, and known API key prefixes.
 pub fn sanitize_mcp_error_message(raw: &str) -> String {
-    let mut sanitized = redact_auth_schemes(raw.trim());
-    sanitized = redact_urls_in_text(&sanitized);
-    sanitized = redact_key_value_secrets(&sanitized);
-    sanitized = redact_token_prefixes(&sanitized);
-    truncate_utf8(&sanitized, MAX_ERROR_MESSAGE_CHARS)
+    truncate_utf8(&redact_secrets_in_text(raw), MAX_ERROR_MESSAGE_CHARS)
+}
+
+pub(crate) fn redact_secrets_in_text(raw: &str) -> String {
+    let mut redacted = redact_auth_schemes(raw.trim());
+    redacted = redact_urls_in_text(&redacted);
+    redacted = redact_key_value_secrets(&redacted);
+    redact_token_prefixes(&redacted)
 }
 
 /// Record of a single MCP server that failed during partial-failure startup or discovery.

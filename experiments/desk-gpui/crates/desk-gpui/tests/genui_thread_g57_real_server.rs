@@ -27,7 +27,7 @@ use tokio::time::timeout;
 
 use crate::genui_view::{
     CoreInlineBlock, GenUiCallbacks, GenUiClickProbe, GenUiLayoutProbe, GenUiRenderContext,
-    clear_form_draft_values, get_form_draft_values, parse_inline_a2ui_block, render_genui_block,
+    clear_form_draft_values, get_form_draft_values, render_genui_block, stored_inline_block,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::thread_pane::{
@@ -746,7 +746,7 @@ pub fn run() {
     let rt_run = Arc::clone(&rt);
 
     Application::new().run(move |cx: &mut App| {
-        let iso_block = parse_inline_a2ui_block(
+        let iso_block = stored_inline_block(
             "b1-blk:a2ui:0",
             r#"{"kind":"form","title":"B1 체크","fields":[{"id":"repo","label":"저장소","required":true}]}"#,
         )

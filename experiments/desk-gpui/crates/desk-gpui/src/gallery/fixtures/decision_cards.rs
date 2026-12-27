@@ -22,9 +22,9 @@ use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
 };
 use crate::genui_view::{
-    GenUiCallbacks, GenUiRenderContext, RoomActionProposalRenderCtx, parse_inline_a2ui_block,
-    render_genui_block, render_room_action_proposal_card,
-    render_room_action_proposal_card_with_triangulate,
+    GenUiCallbacks, GenUiRenderContext, RoomActionProposalRenderCtx, render_genui_block,
+    render_room_action_proposal_card, render_room_action_proposal_card_with_triangulate,
+    stored_inline_block,
 };
 use crate::theme::{ThemePalette, space};
 
@@ -64,6 +64,7 @@ root = Card(Column([ChoicePicker([{ id: "x", label: "좁은 창에서도 글자�
 const A2UI_REFUSED: &str = r#"<a2ui>
 root = Card(Tabs(Text("a")))
 </a2ui>"#;
+const A2UI_EXTENDED: &str = r###"{"blockId":"blk-ext","botId":"b","status":"open","content":{"a2ui":[{"version":"1.0","createSurface":{"surfaceId":"ext","catalogId":"agentflow.a2ui.v1","root":"root","components":[{"id":"root","component":"Column","children":["c","m","b"]},{"id":"c","component":"Code","code":"fn main() {\n    run();\n}","language":"rust"},{"id":"m","component":"Markdown","text":"## 순서\n- 먼저 빌드"},{"id":"b","component":"Breakdown","totalLabel":"모두","unit":"시간","items":[{"label":"설계","amount":2},{"label":"검토","amount":1}]}]}}]}}"###;
 const A2UI_UNKNOWN: &str = r#"<a2ui>
 root = Card(Column([Text("요약"), FancyChart("응답 시간 42ms", action=Event("chart.open"))]))
 </a2ui>"#;
@@ -99,11 +100,12 @@ pub const CHOICE_ENTRIES: &[GalleryEntry] = entries!(DecisionCardChoice;
     "typical", Typical, |fx| genui_host_v(fx, "g-c-typ", serde_json::from_str(CHOICE_TYPICAL).expect("ct")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, SECTION_CONS_KO, UNVERIFIED_HEADING_KO]);
     "form-evidence", Dense, |fx| genui_host_v(fx, "g-f-ev", serde_json::from_str(FORM_EVIDENCE).expect("fe")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, SECTION_IMPACT_KO, SECTION_PROS_KO, UNVERIFIED_HEADING_KO]);
     "long-text", LongText, choice_long, || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, "파일", "명령", "링크", UNVERIFIED_HEADING_KO]);
-    "blocked", Blocked, |fx| genui_v(fx, "g-c-blk", parse_inline_a2ui_block("blk-cb", CHOICE_BLOCKED).expect("cb")), || vec![EVIDENCE_PROVENANCE_NOTICE_KO.into(), UNVERIFIED_HEADING_KO.into(), format!("{EVIDENCE_REJECTED_TEXT} (근거 구조 오류로 전체 제외)")];
+    "blocked", Blocked, |fx| genui_v(fx, "g-c-blk", stored_inline_block("blk-cb", CHOICE_BLOCKED).expect("cb").with_agent_input_evidence_normalized()), || vec![EVIDENCE_PROVENANCE_NOTICE_KO.into(), UNVERIFIED_HEADING_KO.into(), format!("{EVIDENCE_REJECTED_TEXT} (근거 구조 오류로 전체 제외)")];
     "conversation-quote", Dense, conversation_quote_choice, || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, SECTION_IMPACT_KO, "대화", UNVERIFIED_HEADING_KO, "대화에 없는 주장 (대화에 없음)"]);
     "tri-split-choice", Typical, |fx| genui_host_v(fx, "g-c-tri-sp", serde_json::from_str(CHOICE_TRI_SPLIT).expect("cts")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, "갈림", "다른 프로바이더 교차 확인", TRIANGULATION_SPLIT_BADGE_KO, TRIANGULATION_SOURCE_PROPOSER_KO, "claude 확인", TRIANGULATION_DIFF_CHIP_KO]);
     "a2ui-card", Dense, |fx| a2ui_v(fx, "g-c-a2ui", A2UI_CARD), || sv(&["17종 전체 조합", "그림 1개, 영상 1개, 음성 1개와 설명 보기", "메모", "비중", "1/2"]);
     "a2ui-long", LongText, |fx| a2ui_v(fx, "g-c-a2ui-long", A2UI_LONG), || sv(&["짧은 글", "오른쪽", "짧은 버튼"]);
+    "a2ui-extended", Dense, |fx| genui_host_v(fx, "g-c-a2ui-ext", serde_json::from_str(A2UI_EXTENDED).expect("ext")), || sv(&["rust", "순서", "설계", "2 시간", "모두"]);
     "a2ui-refused", Blocked, |fx| a2ui_v(fx, "g-c-a2ui-no", A2UI_REFUSED), || sv(&[desk_protocol::A2UI_REFUSAL_LINE]);
     "a2ui-text-only", Blocked, |fx| a2ui_v(fx, "g-c-a2ui-txt", A2UI_UNKNOWN), || sv(&["응답 시간 42ms"]);
     "tri-manual-btn", Busy, |fx| genui_tri_v(fx, "g-c-tri-btn", serde_json::from_str(CHOICE_TYPICAL).expect("ctb")), || sv(&[EVIDENCE_PROVENANCE_NOTICE_HOST_KO, RECOMMENDATION_BADGE_KO, TRIANGULATION_BUTTON_LABEL]);

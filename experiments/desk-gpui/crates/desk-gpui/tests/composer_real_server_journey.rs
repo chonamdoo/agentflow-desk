@@ -873,35 +873,18 @@ fn verify_connection_release(
                 pane.bot_model_badge(bot_id)
             ));
         }
-        pane.submit_bot_inline_a2ui_for_test("block-1532-done", "확정");
-        pane.settle_bot_inline_a2ui(true, cx);
-        pane.submit_bot_inline_a2ui_for_test("block-1532-pending", "대기");
-        if pane.submit_bot_inline_a2ui_for_test("block-1532-replaced", "교체") {
+        pane.begin_card_submit_for_test("block-1532-pending");
+        if pane.begin_card_submit_for_test("block-1532-again")
+            || pane.pending_card_submit() != Some("block-1532-pending")
+        {
             failures.push(
-                "connection_release: pending inline choice was replaced before settling"
-                    .to_string(),
-            );
-        }
-        if pane.inline_a2ui_submitted_label("block-1532-pending") != Some("대기") {
-            failures.push(
-                "connection_release: replacement attempt changed the pending inline choice"
-                    .to_string(),
+                "connection_release: pending card answer was replaced before settling".to_string(),
             );
         }
         pane.release_connection_requests(cx);
-        if pane.inline_a2ui_submitted_label("block-1532-replaced").is_some() {
+        if pane.pending_card_submit().is_some() {
             failures.push(
-                "connection_release: refused inline choice stayed submitted".to_string(),
-            );
-        }
-        if pane.inline_a2ui_submitted_label("block-1532-pending").is_some() {
-            failures.push(
-                "connection_release: unconfirmed inline choice stayed submitted".to_string(),
-            );
-        }
-        if pane.inline_a2ui_submitted_label("block-1532-done") != Some("확정") {
-            failures.push(
-                "connection_release: confirmed inline choice was rolled back".to_string(),
+                "connection_release: unconfirmed card answer stayed pending".to_string(),
             );
         }
     });

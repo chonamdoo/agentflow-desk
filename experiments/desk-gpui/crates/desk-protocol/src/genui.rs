@@ -16,6 +16,7 @@ use crate::decision_evidence::{
     parse_card_evidence_from_container, parse_claims_lossy, strip_untrusted_control_and_bidi_chars,
 };
 use crate::error::DeskError;
+use crate::inline_genui::stored_block_content;
 
 /// AG-UI `ACTIVITY_SNAPSHOT.activityType` value for bot-authored GenUI blocks.
 pub const GENUI_ACTIVITY_TYPE: &str = "genui";
@@ -140,7 +141,7 @@ pub(crate) fn is_forbidden_action_name(action: &str) -> bool {
         || af_protocol::a2ui_express::is_privileged_action_name(action)
 }
 
-fn is_decision_title(title: &str) -> bool {
+pub(crate) fn is_decision_title(title: &str) -> bool {
     let normalized = title.trim().to_lowercase();
     DECISION_TITLE_WORDS
         .iter()
@@ -927,7 +928,7 @@ struct GenUiBlockWire {
     #[serde(default, deserialize_with = "null_as_default")]
     status: String,
     #[serde(default)]
-    fallback: Option<String>,
+    fallback: Option<Value>,
     #[serde(default)]
     payload: Option<Value>,
     #[serde(default)]
@@ -945,7 +946,10 @@ struct GenUiBlockWire {
 }
 
 impl From<GenUiBlockWire> for GenUiBlock {
-    fn from(wire: GenUiBlockWire) -> Self {
+    fn from(mut wire: GenUiBlockWire) -> Self {
+        if wire.content.is_none() && wire.payload.is_none() {
+            wire.content = wire.extra.get("block").and_then(stored_block_content);
+        }
         let content_ref = wire.content.as_ref();
         let nested_payload = content_ref.and_then(|c| c.get("payload"));
 
@@ -983,7 +987,10 @@ impl From<GenUiBlockWire> for GenUiBlock {
 
         let fallback = wire
             .fallback
+            .as_ref()
+            .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
             .or_else(|| str_field(content_ref, "fallback").map(str::to_string))
             .or_else(|| str_field(nested_payload, "fallbackText").map(str::to_string))
             .or_else(|| str_field(wire.payload.as_ref(), "fallbackText").map(str::to_string));
@@ -1031,6 +1038,7 @@ impl From<GenUiBlockWire> for GenUiBlock {
                 content_ref.filter(|c| {
                     c.get("components").is_some_and(Value::is_array)
                         || c.get("messages").is_some_and(Value::is_array)
+                        || c.get("createSurface").is_some_and(Value::is_object)
                 })
             })
             .or_else(|| {
@@ -1065,9 +1073,10 @@ impl From<GenUiBlockWire> for GenUiBlock {
             a2ui_candidate
                 .filter(|_| card_applies)
                 .and_then(A2UiCardView::resolve)
-                .filter(|view| !(is_streaming_status(&status) && view.is_text_only()))
         };
-        if let Some(card) = card {
+        let is_partial =
+            is_streaming_status(&status) && card.as_ref().is_some_and(A2UiCardView::is_text_only);
+        if let Some(card) = card.filter(|_| !is_partial) {
             let title = Some(title)
                 .filter(|text| !text.trim().is_empty())
                 .or_else(|| card.title())
@@ -1118,9 +1127,7 @@ impl From<GenUiBlockWire> for GenUiBlock {
                         card: None,
                     };
                 }
-                Ok((surface, validated))
-                    if raw_kind.trim().is_empty() || !has_explicit_legacy_body =>
-                {
+                Ok((surface, validated)) if card_applies && !is_partial => {
                     let mut compiled_payload = validated.to_payload_value();
                     if let Value::Object(ref mut map) = compiled_payload
                         && surface.data_model.is_object()

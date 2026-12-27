@@ -7,6 +7,7 @@ use af_protocol::a2ui_express::{
 use serde_json::{Value, json};
 
 use super::*;
+use crate::a2ui::extract_a2ui_surface;
 use crate::genui::GenUiBlock;
 use crate::inline_genui::InlineGenUiBlock;
 
@@ -410,4 +411,297 @@ fn server_and_desktop_agree_on_split_wire_messages() {
         card.state(&drafts).percent(node(card, "ProgressBar", 0)),
         50
     );
+}
+
+#[test]
+fn answers_bound_into_one_array_keep_their_siblings() {
+    let block = express_block(
+        r#"<a2ui>
+$/tasks = [{ title: "빌드", done: false }, { title: "배포", done: false }]
+root = Card(Column([CheckBox("빌드 끝", $/tasks/0/done), CheckBox("배포 끝", $/tasks/1/done), Text($/tasks/1/title), Button(Text("보내기"), action=Event("card.reply", { first: $/tasks/0/done, second: $/tasks/1/done, title: $/tasks/0/title }))]))
+</a2ui>"#,
+    );
+    let card = composed(&block);
+    let drafts = HashMap::from([
+        draft(card, "CheckBox", 0, "true"),
+        draft(card, "CheckBox", 1, "true"),
+    ]);
+    let reply = card
+        .state(&drafts)
+        .reply(node(card, "Button", 0))
+        .expect("reply");
+    assert_eq!(
+        reply.values,
+        BTreeMap::from([
+            ("first".to_string(), "true".to_string()),
+            ("second".to_string(), "true".to_string()),
+            ("title".to_string(), "빌드".to_string()),
+        ])
+    );
+    let model = json!({ "list": [1, 2], "word": "a" });
+    for pointer in ["/list/2", "/list/01", "/list/x", "/word/deep"] {
+        assert_eq!(
+            set_json_pointer(&model, pointer, json!(9)),
+            model,
+            "{pointer}"
+        );
+    }
+}
+
+fn surface(components: Value) -> Value {
+    json!({
+        "surfaceId": "s",
+        "catalogId": "agentflow.a2ui.v1",
+        "root": "root",
+        "components": components,
+    })
+}
+
+fn bundled(components: Value) -> Value {
+    json!({ "version": "1.0", "createSurface": surface(components) })
+}
+
+#[test]
+fn extended_components_from_the_wire_keep_their_content() {
+    let source = "fn main() {\n    run();\n}";
+    let block = wire_block(&json!([bundled(json!([
+        { "id": "root", "component": "Column", "children": ["c", "m", "b", "go"] },
+        { "id": "c", "component": "Code", "code": source, "language": "rust" },
+        { "id": "m", "component": "Markdown", "text": "## 순서\n- 먼저 빌드" },
+        { "id": "b", "component": "Breakdown", "totalLabel": "모두", "unit": "시간", "items": [
+            { "label": "설계", "amount": 2 },
+            { "label": "검토", "amount": "미정" },
+        ] },
+        { "id": "go", "component": "Button", "label": "계속", "action": { "event": { "name": "card.reply" } } },
+    ]))]));
+    let card = composed(&block);
+    let words = block.fallback_text();
+    for wanted in [
+        source,
+        "## 순서\n- 먼저 빌드",
+        "설계 2 시간",
+        "검토 미정",
+        "모두 2 시간",
+        "계속",
+    ] {
+        assert!(words.contains(wanted), "lost {wanted}: {words}");
+    }
+    let drafts = HashMap::new();
+    let pages = card.pages();
+    let fold = card
+        .state(&drafts)
+        .fold(&pages[0])
+        .expect("long body folds");
+    assert_eq!((fold.head, fold.end), (0, 3));
+}
+
+#[test]
+fn long_text_and_option_ids_are_never_rewritten() {
+    let long = "가".repeat(600);
+    let id = "api_key=sk-live-123456 ";
+    let block = wire_block(&json!([bundled(json!([
+        { "id": "root", "component": "Column", "children": ["t", "p", "go"] },
+        { "id": "t", "component": "Text", "text": format!("{long} api_key=sk-live-123456") },
+        { "id": "p", "component": "ChoicePicker", "label": "대상", "variant": "multipleSelection",
+          "value": [], "options": [{ "id": id, "label": "첫째" }, { "id": "b", "label": "둘째" }] },
+        { "id": "go", "component": "Button", "label": "계속", "action": { "event": { "name": "card.reply" } } },
+    ]))]));
+    let card = composed(&block);
+    let empty = HashMap::new();
+    let state = card.state(&empty);
+    let text = state.prop_text(node(card, "Text", 0), "text");
+    assert!(
+        text.starts_with(&long) && !text.contains("sk-live"),
+        "{text}"
+    );
+    assert_eq!(state.options(node(card, "ChoicePicker", 0))[0].0, id);
+    let unknown = wire_block(&json!([bundled(json!([
+        { "id": "root", "component": "Column", "children": ["x"] },
+        { "id": "x", "component": "Hologram", "text": format!("{long}끝말") },
+    ]))]));
+    let Some(A2UiCardView::TextOnly(shown)) = &unknown.card else {
+        panic!("{:?}", unknown.card);
+    };
+    assert!(shown.contains(&format!("{long}끝말")), "{shown}");
+}
+
+#[test]
+fn grouped_inputs_split_and_their_button_moves_to_the_last_page() {
+    let field = |id: &str| json!({ "id": id, "component": "TextField", "label": id, "value": "" });
+    let picker = |id: &str| {
+        json!({ "id": id, "component": "ChoicePicker", "label": id, "value": "a",
+            "options": [{ "id": "a", "label": "가" }] })
+    };
+    let send = json!({ "id": "go", "component": "Button", "label": "보내기",
+        "action": { "event": { "name": "card.reply" } } });
+    let names: Vec<String> = (0..10).map(|at| format!("f{at}")).collect();
+    let mut many = vec![
+        json!({ "id": "root", "component": "Column", "children": ["list", "go"] }),
+        json!({ "id": "list", "component": "List", "children": names }),
+        send.clone(),
+    ];
+    many.extend(names.iter().map(|id| field(id)));
+    let cases = [
+        (json!(many), vec![4, 4, 2]),
+        (
+            json!([
+                { "id": "root", "component": "List", "children": ["a", "b", "go"] },
+                picker("a"), picker("b"), send,
+            ]),
+            vec![1, 1],
+        ),
+        (
+            json!([
+                { "id": "root", "component": "Column", "children": ["row", "p", "q"] },
+                { "id": "row", "component": "Row", "children": ["f", "go"] },
+                field("f"), picker("p"), picker("q"), send,
+            ]),
+            vec![2, 1],
+        ),
+    ];
+    for (components, inputs) in cases {
+        let block = wire_block(&json!([bundled(components)]));
+        let card = composed(&block);
+        let pages = card.pages();
+        let count = |page: &[&A2UiComponentNode], wanted: fn(&str) -> bool| -> usize {
+            page.iter().map(|top| card.count_inside(top, wanted)).sum()
+        };
+        let found: Vec<usize> = pages.iter().map(|page| count(page, is_input)).collect();
+        assert_eq!(found, inputs);
+        let buttons: Vec<usize> = pages
+            .iter()
+            .map(|page| count(page, |name| name == "Button"))
+            .collect();
+        assert_eq!(buttons.iter().sum::<usize>(), 1);
+        assert_eq!(buttons.last(), Some(&1));
+    }
+}
+
+#[test]
+fn broken_wire_envelopes_stay_text_and_single_objects_render() {
+    let components = json!([
+        { "id": "root", "component": "Column", "children": ["t", "go"] },
+        { "id": "t", "component": "Text", "text": "배포 순서" },
+        { "id": "go", "component": "Button", "label": "계속", "action": { "event": { "name": "card.reply" } } },
+    ]);
+    let good = bundled(components.clone());
+    for accepted in [
+        good.clone(),
+        json!([good.clone()]),
+        json!({ "messages": [good.clone()] }),
+        surface(components.clone()),
+    ] {
+        composed(&wire_block(&accepted));
+    }
+    let bare: GenUiBlock = serde_json::from_value(json!({
+        "blockId": "bare", "botId": "b", "status": "open", "content": good,
+    }))
+    .expect("bare block");
+    composed(&bare);
+
+    let mut newer = bundled(components.clone());
+    newer["version"] = json!("2.0");
+    let mut foreign = bundled(components.clone());
+    foreign["createSurface"]["catalogId"] = json!(7);
+    let mut flat_newer = surface(components.clone());
+    flat_newer["version"] = json!("2.0");
+    let mut flat_foreign = surface(components);
+    flat_foreign["catalogId"] = json!(7);
+    for broken in [
+        json!([newer.clone()]),
+        newer,
+        json!([foreign.clone()]),
+        foreign,
+        flat_newer,
+        flat_foreign,
+    ] {
+        for status in ["open", "streaming"] {
+            let block: GenUiBlock = serde_json::from_value(json!({
+                "blockId": "b", "botId": "b", "status": status, "content": { "a2ui": broken },
+            }))
+            .expect("block");
+            assert!(!block.is_policy_allowed(), "{status}: {broken}");
+            if status == "open" {
+                assert!(
+                    matches!(&block.card, Some(A2UiCardView::TextOnly(text)) if text.contains("배포 순서")),
+                    "{broken}: {:?}",
+                    block.card
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn parts_outside_the_root_never_block_or_join_the_answer() {
+    let block = wire_block(&json!([bundled(json!([
+        { "id": "root", "component": "Column", "children": ["f", "p", "go"] },
+        { "id": "f", "component": "TextField", "label": "메모", "name": "memo", "value": "" },
+        { "id": "p", "component": "Image", "url": "https://user:pw@files.example/a.png", "alt": "도면" },
+        { "id": "go", "component": "Button", "label": "계속", "action": { "event": { "name": "card.reply" } } },
+        { "id": "lost", "component": "TextField", "label": "숨은 칸", "required": true, "value": "" },
+    ]))]));
+    let Some(A2UiCardView::Composed(card)) = &block.card else {
+        return assert!(!block.is_policy_allowed());
+    };
+    let drafts = HashMap::from([draft(card, "TextField", 0, "좋아요")]);
+    let state = card.state(&drafts);
+    assert!(state.unanswered().is_empty());
+    let reply = state.reply(node(card, "Button", 0)).expect("reply");
+    assert_eq!(reply.text, "메모: 좋아요");
+    assert_eq!(
+        state.media(node(card, "Image", 0), A2UiMediaKind::Image),
+        ("도면".to_string(), None)
+    );
+    let restored = card
+        .state(&HashMap::new())
+        .submitted_drafts(&json!(reply.values));
+    assert_eq!(restored, drafts);
+}
+
+#[test]
+fn a_question_about_checking_still_offers_its_choices() {
+    let block = express_block(
+        r#"<a2ui>
+$/pick = "a"
+root = Card(Column([Text("확인할 환경을 골라 주세요", "h2"), ChoicePicker([{ id: "a", label: "개발" }, { id: "b", label: "시험" }], $/pick), Button(Text("고르기"), action=Event("choice.submit"))]))
+</a2ui>"#,
+    );
+    assert!(block.is_policy_allowed(), "{:?}", block.card);
+    let card = composed(&block);
+    let drafts = HashMap::from([draft(card, "ChoicePicker", 0, "b")]);
+    assert!(card.state(&drafts).reply(node(card, "Button", 0)).is_some());
+}
+
+#[test]
+fn cards_a_bot_turn_stored_open_with_their_answers() {
+    let stored = |entry: Value| -> GenUiBlock {
+        let mut row = entry;
+        row["blockId"] = json!("row-1");
+        row["botId"] = json!("bot-1");
+        row["runId"] = json!("message-1");
+        row["conversationId"] = json!("conv-1");
+        row["status"] = json!("open");
+        serde_json::from_value(row).expect("row")
+    };
+    let choice = stored(json!({
+        "fenceIndex": 0,
+        "kind": "choice_list",
+        "title": "배포 방식",
+        "a2ui": surface(json!([])),
+        "block": { "kind": "choice_list", "title": "배포 방식", "options": [{ "id": "a", "title": "안 A" }] },
+    }));
+    assert!(choice.is_policy_allowed() && choice.options()[0].title == "안 A");
+    let options = A2UiCompileOptions::for_untrusted_model("row-1");
+    let golden = golden();
+    let source = golden["composableCards"][29]["express"]
+        .as_str()
+        .expect("express");
+    let card = stored(stored_entry(resolve_a2ui_express_card(source, &options)));
+    assert_eq!(card.run_id.as_deref(), Some("message-1"));
+    assert!(composed(&card).pages().len() == 2);
+    let refused = golden["refusedCards"][0]["express"]
+        .as_str()
+        .expect("express");
+    assert!(stored(stored_entry(resolve_a2ui_express_card(refused, &options))).is_refused());
 }

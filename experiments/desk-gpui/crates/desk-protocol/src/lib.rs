@@ -90,8 +90,8 @@ pub use a2ui::{
     validate_and_classify_a2ui_surface,
 };
 pub use a2ui_card::{
-    A2UI_REFUSAL_LINE, A2UiButtonState, A2UiCardReply, A2UiCardState, A2UiCardView,
-    A2UiComposedCard, A2UiFold, A2UiMediaKind, is_refused_a2ui_source,
+    A2UI_REFUSAL_LINE, A2UiBreakdownRow, A2UiButtonState, A2UiCardReply, A2UiCardState,
+    A2UiCardView, A2UiComposedCard, A2UiFold, A2UiMediaKind, is_refused_a2ui_source,
 };
 pub use af_ops::{
     AbortTarget, AfAbortOutcome, AfAttachRetryCleared, AfAttachRetryRequest, AfAttachRetryResponse,
