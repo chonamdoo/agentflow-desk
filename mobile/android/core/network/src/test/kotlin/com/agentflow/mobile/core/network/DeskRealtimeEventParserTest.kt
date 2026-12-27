@@ -4,6 +4,7 @@ import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotToolActivityKind
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.FailoverTimelineCopy
+import com.agentflow.mobile.core.model.SecretRequestStatus
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
 import java.time.Instant
@@ -753,6 +754,21 @@ class DeskRealtimeEventParserTest {
         val second = events[1] as DeskRealtimeEvent.SessionWorkItemsUpdated
         assertEquals("sess-wi-1", first.sessionId)
         assertEquals("sess-wi-2", second.sessionId)
+    }
+
+    @Test
+    fun parsesSecretRequestUpdatesAndIgnoresUnknownStatusesAndMissingIds() {
+        fun frame(payload: String) = DeskRealtimeEventParser.parseFrame(
+            """{"type":"events","events":[{"seq":9,"sessionId":"s1","type":"session.secret_request.updated","ts":1732901000000,"payload":$payload}]}""",
+        )
+        SecretRequestStatus.entries.forEach { status ->
+            assertEquals(
+                listOf(DeskRealtimeEvent.SessionSecretRequestUpdated("s1", "sr_1", status, 1732901000000)),
+                frame("""{"sessionId":"s1","requestId":"sr_1","status":"${status.wire}","updatedAt":"x"}"""),
+            )
+        }
+        assertEquals(emptyList<DeskRealtimeEvent>(), frame("""{"sessionId":"s1","requestId":"sr_1","status":"someday"}"""))
+        assertEquals(emptyList<DeskRealtimeEvent>(), frame("""{"sessionId":"s1","status":"saved"}"""))
     }
 
     @Test

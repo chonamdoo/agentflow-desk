@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.model.BotToolActivity
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomMessage
 import com.agentflow.mobile.core.model.RoomProgressState
+import com.agentflow.mobile.core.model.SecretRequestStatus
 import com.agentflow.mobile.core.model.SubagentJsonParser
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.core.network.dto.BotToolEventListSerializer
@@ -304,6 +305,13 @@ object DeskRealtimeEventParser {
                 (payload.optionalString("sessionId") ?: envelopeSessionId)?.let {
                     DeskRealtimeEvent.SessionToolApprovalsChanged(it, timestampMs)
                 }
+
+            "session.secret_request.updated" -> {
+                val sessionId = payload.optionalString("sessionId") ?: envelopeSessionId ?: return null
+                val requestId = payload.optionalString("requestId") ?: return null
+                val status = SecretRequestStatus.fromWire(payload.optionalString("status")) ?: return null
+                DeskRealtimeEvent.SessionSecretRequestUpdated(sessionId, requestId, status, timestampMs)
+            }
 
             "bot.approval.created",
             "bot.approval.approved",

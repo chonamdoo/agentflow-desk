@@ -320,6 +320,12 @@ class ProjectSessionViewModel internal constructor(
     )
     val toolApprovalChanges: SharedFlow<String> = mutableToolApprovalChanges.asSharedFlow()
 
+    private val mutableSecretRequestChanges = MutableSharedFlow<SecretRequestChange>(
+        extraBufferCapacity = 32,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    val secretRequestChanges: SharedFlow<SecretRequestChange> = mutableSecretRequestChanges.asSharedFlow()
+
     private val effectChannel = Channel<String>(Channel.BUFFERED)
     val messages: Flow<String> = effectChannel.receiveAsFlow()
 
@@ -1202,6 +1208,9 @@ class ProjectSessionViewModel internal constructor(
                     is DeskRealtimeEvent.SettingsUpdated,
                     is DeskRealtimeEvent.ProvidersUpdated,
                     -> {
+                        if (event is DeskRealtimeEvent.SettingsUpdated) {
+                            mutableSecretRequestChanges.tryEmit(SecretRequestChange(sessionId))
+                        }
                         if (!mutableState.value.isDeleted) {
                             loadInternal(
                                 sessionId = sessionId,
@@ -1290,9 +1299,15 @@ class ProjectSessionViewModel internal constructor(
                     is DeskRealtimeEvent.SessionToolApprovalsChanged -> {
                         if (event.sessionId == sessionId) mutableToolApprovalChanges.tryEmit(sessionId)
                     }
+                    is DeskRealtimeEvent.SessionSecretRequestUpdated -> {
+                        if (event.sessionId == sessionId) {
+                            mutableSecretRequestChanges.tryEmit(SecretRequestChange(sessionId, event))
+                        }
+                    }
                     is DeskRealtimeEvent.Reconnected -> {
                         if (mutableState.value.isDeleted) return@collect
                         mutableToolApprovalChanges.tryEmit(sessionId)
+                        mutableSecretRequestChanges.tryEmit(SecretRequestChange(sessionId))
                         val isRealReconnect = !event.sameConnection && (event.reason != "ws_connected" || hasSeenRealtimeDisconnect)
                         if (isRealReconnect || event.sameConnection) {
                             mutableState.value = mutableState.value.copy(failoverNotice = null)

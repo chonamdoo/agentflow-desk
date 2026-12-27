@@ -91,6 +91,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.SecretRequestLock
 import com.agentflow.mobile.core.model.SessionMessageTurnState
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.appendQuotedReply
@@ -112,6 +113,8 @@ import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
 import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import com.agentflow.mobile.viewmodel.SecretRequestActions
+import com.agentflow.mobile.viewmodel.SecretRequestsUiState
 import com.agentflow.mobile.viewmodel.SessionParityUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
 import kotlinx.collections.immutable.persistentListOf
@@ -218,6 +221,8 @@ fun ProjectSessionScreen(
     lastReceivedAt: String? = null,
     liveSurfaceChipSlot: (@Composable () -> Unit)? = null,
     liveSurfaceOverlaySlot: (@Composable () -> Unit)? = null,
+    secretRequests: SecretRequestsUiState = SecretRequestsUiState(),
+    secretRequestActions: SecretRequestActions = SecretRequestActions(),
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -231,11 +236,18 @@ fun ProjectSessionScreen(
         state.reloadCount,
         isPartialHistory = state.hasEarlierTurns || state.resumesAtMessageId != null,
     )
-    val transcript = remember(state.messages, completionChecks, state.automaticReturns, showsCompletionChecks) {
+    val transcript = remember(
+        state.messages,
+        completionChecks,
+        state.automaticReturns,
+        showsCompletionChecks,
+        secretRequests.requests,
+    ) {
         sessionTranscriptRows(
             state.messages,
             completionChecks,
             if (showsCompletionChecks) state.automaticReturns else emptyList(),
+            secretRequests.requests.filterNot { it.isPending },
         )
     }
     val effectiveOffline = isOffline ||
@@ -253,6 +265,16 @@ fun ProjectSessionScreen(
         sessionLoaded = session != null,
     )
     val canSendRole = lockReason == null && !state.isDeleted
+    val secretLock = if (session?.isArchived == true) SecretRequestLock.REPLAYED else secretRequests.lock
+    val showsSecretRequests = !state.isDeleted && secretRequests.copy(lock = secretLock).showsWaitingItem()
+    val secretDrafts = rememberSecretDrafts(
+        sessionId = state.sessionId,
+        acceptingRequestIds = if (secretLock == null && !state.isDeleted) {
+            secretRequests.waiting().mapTo(mutableSetOf()) { it.requestId }
+        } else {
+            emptySet()
+        },
+    )
     val hasDraft = state.inputText.isNotBlank() || state.attachments.isNotEmpty()
     var composerWasOpen by remember(state.sessionId) { mutableStateOf(false) }
     val waitsForConnection = sessionSynced && session?.isArchived != true && (
@@ -383,6 +405,7 @@ fun ProjectSessionScreen(
                 itemId = focusItemId.takeIf { sessionSynced },
                 indicatorShown = state.isSending || isTurnActive,
                 approvalsAtEndShown = state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd,
+                secretRequestsShown = showsSecretRequests,
                 transcript = transcript,
             ),
         ) {
@@ -512,7 +535,7 @@ fun ProjectSessionScreen(
                 }
             }
             items(transcript.size, key = { transcript[it].key }) { row ->
-                CompletionCheckTranscriptRow(transcript[row])
+                CompletionCheckTranscriptRow(transcript[row], secretRequests.answerErrors)
                 val index = transcript[row].messageIndex ?: return@items
                 Column(
                     modifier = Modifier.fillMaxWidth(),
@@ -629,6 +652,17 @@ fun ProjectSessionScreen(
             if (state.sessionId.isNotBlank() && toolApprovalsSlot != null && showsApprovalsAtEnd && !state.isDeleted) {
                 item(key = "session-tool-approvals-waiting") {
                     toolApprovalsSlot()
+                }
+            }
+            if (showsSecretRequests) {
+                item(key = "session-secret-requests") {
+                    WaitingSecretRequests(
+                        state = secretRequests,
+                        lock = secretLock,
+                        canAnswer = !effectiveOffline && !authExpired,
+                        drafts = secretDrafts,
+                        actions = secretRequestActions,
+                    )
                 }
             }
             state.continuedSessionId?.let { next ->

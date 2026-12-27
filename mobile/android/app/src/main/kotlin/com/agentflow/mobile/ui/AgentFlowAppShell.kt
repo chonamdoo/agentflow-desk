@@ -130,6 +130,7 @@ import com.agentflow.mobile.viewmodel.SessionParityViewModel
 import com.agentflow.mobile.ui.components.CompactionPolicyUiAction
 import com.agentflow.mobile.ui.components.LocalCompactionPolicyAction
 import com.agentflow.mobile.ui.screens.BotParitySection
+import com.agentflow.mobile.ui.screens.FollowSecretRequests
 import com.agentflow.mobile.ui.screens.FollowSessionToolApprovals
 import com.agentflow.mobile.ui.screens.GlobalToolApprovalsSection
 import com.agentflow.mobile.ui.screens.SessionCompactAction
@@ -144,6 +145,8 @@ import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
 import com.agentflow.mobile.viewmodel.SchedulesViewModel
+import com.agentflow.mobile.viewmodel.SecretRequestViewModel
+import com.agentflow.mobile.viewmodel.SecretRequestsUiState
 import com.agentflow.mobile.viewmodel.SessionRecoveryViewModel
 import com.agentflow.mobile.viewmodel.SettingsViewModel
 import com.agentflow.mobile.viewmodel.SwarmPlanActions
@@ -220,6 +223,7 @@ fun AgentFlowAppShell(
     val personalAssistantViewModel: PersonalAssistantViewModel = hiltViewModel()
     val botParityViewModel: BotParityViewModel = hiltViewModel()
     val sessionParityViewModel: SessionParityViewModel = hiltViewModel()
+    val secretRequestViewModel: SecretRequestViewModel = hiltViewModel()
     val afParityViewModel: AfParityViewModel = hiltViewModel()
     val swarmPlanViewModel: SwarmPlanViewModel = hiltViewModel()
     val accountManagementViewModel: AccountManagementViewModel = hiltViewModel()
@@ -249,6 +253,7 @@ fun AgentFlowAppShell(
     val personalAssistantState by personalAssistantViewModel.state.collectAsStateWithLifecycle()
     val botParityState by botParityViewModel.state.collectAsStateWithLifecycle()
     val sessionParityState by sessionParityViewModel.state.collectAsStateWithLifecycle()
+    val secretRequestsState by secretRequestViewModel.state.collectAsStateWithLifecycle()
     val swarmPlanState by swarmPlanViewModel.state.collectAsStateWithLifecycle()
     val personalLifecycleOwner = LocalLifecycleOwner.current
     val currentActivity = LocalActivity.current
@@ -1165,6 +1170,12 @@ fun AgentFlowAppShell(
                         projectSessionViewModel.toolApprovalChanges,
                         sessionParityViewModel,
                     )
+                    FollowSecretRequests(
+                        homeState.activeHost,
+                        key.sessionId,
+                        projectSessionViewModel.secretRequestChanges,
+                        secretRequestViewModel,
+                    )
                     val liveSurfaceState by liveSurfaceViewModel.state.collectAsStateWithLifecycle()
                     val liveSurfaceFrame by liveSurfaceViewModel.frameBytes.collectAsStateWithLifecycle()
                     val liveSurfaceAvailable = snapshot?.liveSurfaceAvailable == true
@@ -1405,6 +1416,8 @@ fun AgentFlowAppShell(
                             } else {
                                 null
                             },
+                            secretRequests = secretRequestsState.takeIf { it.sessionId == key.sessionId } ?: SecretRequestsUiState(),
+                            secretRequestActions = secretRequestViewModel.actions,
                             parityState = sessionParityState,
                             onAnswerQuestion = if (sessionParityState.sessionId == key.sessionId) {
                                 { requestId, answers ->

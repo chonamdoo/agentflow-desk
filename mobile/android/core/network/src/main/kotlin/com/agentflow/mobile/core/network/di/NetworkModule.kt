@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.network.api.LiveSurfaceApi
 import com.agentflow.mobile.core.network.api.OutboundSendApi
 import com.agentflow.mobile.core.network.api.WorktreeConflictApi
 import com.agentflow.mobile.core.network.api.PersonalAssistApi
+import com.agentflow.mobile.core.network.api.SecretRequestApi
 import com.agentflow.mobile.core.network.api.SessionWorkItemsApi
 import com.agentflow.mobile.core.network.api.ReplyStyleApi
 import com.agentflow.mobile.core.network.api.ReviewConfigApi
@@ -136,6 +137,11 @@ object NetworkModule {
     @Singleton
     fun provideSessionWorkItemsApi(retrofit: Retrofit): SessionWorkItemsApi =
         retrofit.create(SessionWorkItemsApi::class.java)
+
+    @Provides
+    @Singleton
+    fun provideSecretRequestApi(retrofit: Retrofit): SecretRequestApi =
+        retrofit.create(SecretRequestApi::class.java)
 
     @Provides
     @Singleton
