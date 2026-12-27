@@ -320,15 +320,12 @@ public enum WorkingElapsedFormatter {
     public static func format(seconds: Double, showTenths: Bool = false) -> String {
         let clamped = max(0, seconds)
         if clamped >= 60 {
-            let totalWhole = Int(clamped.rounded(.down))
-            let minutes = totalWhole / 60
-            let remainder = totalWhole % 60
-            return String(format: "%d:%02d", minutes, remainder)
+            return DurationCopy.elapsed(seconds: clamped)
         }
         if showTenths {
             return String(format: "%.1f초", clamped)
         }
-        return "\(Int(clamped.rounded(.down)))초"
+        return DurationCopy.elapsed(seconds: clamped)
     }
 }
 
@@ -400,6 +397,7 @@ public enum WorkingCopyCatalog {
 
 public struct WorkingSpinnerRing: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.naraMotionPausedAt) private var pausedAt
     private let color: Color
     private let size: CGFloat
     @State private var rotating = false
@@ -425,11 +423,9 @@ public struct WorkingSpinnerRing: View {
             )
             .frame(width: size, height: size)
             .rotationEffect(.degrees(rotating ? 360 : 0))
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.linear(duration: 0.95).repeatForever(autoreverses: false)) {
-                    rotating = true
-                }
+            .onChange(of: reduceMotion || pausedAt != nil, initial: true) { _, isStill in
+                let spin: Animation? = isStill ? nil : .linear(duration: 0.95).repeatForever(autoreverses: false)
+                withTransaction(Transaction(animation: spin)) { rotating = !isStill }
             }
             .accessibilityHidden(true)
     }

@@ -295,6 +295,133 @@ final class HostResourcesTests: XCTestCase {
         XCTAssertTrue(state.serversLoaded)
     }
 
+    @MainActor
+    func testPressureSnoozeNeverHidesDiskAndEndsOnKindChangeCalmOrExpiry() throws {
+        let suite = "host-pressure-snooze-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let snoozes = HostPressureSnoozeStore(defaults: defaults)
+        let t0 = Date(timeIntervalSince1970: 1_766_739_600)
+        let store = HostResourcesStore(
+            initialState: HostResourcesState(hostId: "host-a"),
+            reducer: HostResourcesReducer()
+        ) { effect, _ in
+            if case .saveSnooze(let hostId, let snooze) = effect { snoozes.save(snooze, hostId: hostId) }
+        }
+        func sample(_ kind: HostPressureKind?, diskLow: Bool = false, at seconds: TimeInterval) {
+            let resources = HostResourcesSnapshot(cpuCores: 8, overloaded: kind != nil, pressureKind: kind?.rawValue, diskLow: diskLow)
+            store.send(.statusLoaded(hostId: "host-a", resources: resources, servers: nil, receivedAt: t0.addingTimeInterval(seconds)))
+        }
+        func shown(_ seconds: TimeInterval) -> HostPressureKind? {
+            store.state.deckEntries(now: t0.addingTimeInterval(seconds)).first?.kind
+        }
+
+        sample(.disk, at: 0)
+        store.send(.snoozePressure(.untilCleared, now: t0))
+        XCTAssertEqual(shown(0), .disk)
+
+        sample(.cpu, at: 1)
+        store.send(.snoozePressure(.untilCleared, now: t0.addingTimeInterval(1)))
+        XCTAssertNil(shown(1))
+        XCTAssertEqual(snoozes.load(hostId: "host-a")?.kind, .cpu)
+        XCTAssertNil(snoozes.load(hostId: "host-b"))
+        sample(.cpu, diskLow: true, at: 2)
+        XCTAssertEqual(shown(2), .disk)
+
+        sample(nil, at: 10)
+        sample(.cpu, at: 189)
+        XCTAssertNil(shown(189))
+        sample(nil, at: 190)
+        sample(.cpu, at: 370)
+        XCTAssertEqual(shown(370), .cpu)
+        XCTAssertNil(snoozes.load(hostId: "host-a"))
+
+        store.send(.snoozePressure(.untilCleared, now: t0.addingTimeInterval(371)))
+        sample(.memory, at: 372)
+        XCTAssertEqual(shown(372), .memory)
+        sample(.cpu, at: 373)
+        XCTAssertEqual(shown(373), .cpu)
+
+        store.send(.snoozePressure(.oneHour, now: t0.addingTimeInterval(400)))
+        XCTAssertNil(shown(3_999))
+        XCTAssertEqual(shown(4_000), .cpu)
+    }
+
+    func testHostLinkWaitsBeforeFailingAndRecoversOnlyOnConfirmedContact() {
+        let t0 = Date(timeIntervalSince1970: 1_766_739_600)
+        var link = HostLinkState()
+        link.confirm(at: t0)
+        link.lose(at: t0.addingTimeInterval(10))
+        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(11)), .connected)
+        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(12)), .reconnecting)
+        link.lose(at: t0.addingTimeInterval(39))
+        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(40)), .failed)
+        XCTAssertEqual(link.lastConfirmedAt, t0)
+
+        link.retry(at: t0.addingTimeInterval(41))
+        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(41)), .reconnecting)
+        link.confirm(at: t0.addingTimeInterval(42))
+        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(42)), .connected)
+
+        link.networkChanged(isOnline: false, at: t0.addingTimeInterval(50))
+        link.confirm(at: t0.addingTimeInterval(51))
+        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(51)), .failed)
+        link.networkChanged(isOnline: true, at: t0.addingTimeInterval(60))
+        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(60)), .reconnecting)
+
+        let originalLostAt = link.lostAt
+        link.resume(at: t0.addingTimeInterval(85))
+        XCTAssertEqual(link.lostAt, originalLostAt)
+        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(85)), .reconnecting)
+        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(114)), .reconnecting)
+        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(115)), .failed)
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testHostResourcesSheetMatchesVisiblePressureKindWhenSnoozed() throws {
+        let now = Date(timeIntervalSince1970: 1_766_739_600)
+        let snooze = HostPressureSnooze(kind: .cpu, choice: .oneHour, now: now)
+        let cpuOnly = HostResourcesState(
+            hostId: "host-a",
+            hostResources: HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: true, pressureKind: "cpu", diskLow: false),
+            pressureSnooze: snooze
+        )
+        let hiddenScreen = HostedScreen(
+            HostResourcesSheetView(
+                state: cpuOnly,
+                currentProjectId: nil,
+                now: now,
+                onSnooze: { _ in },
+                onShowAgain: {},
+                onClose: {}
+            )
+        )
+        defer { hiddenScreen.close() }
+        XCTAssertNil(hiddenScreen.element("host-resource-detail-note"))
+        XCTAssertNotNil(hiddenScreen.element("host-pressure-snooze-clear"))
+
+        let withDisk = HostResourcesState(
+            hostId: "host-a",
+            hostResources: HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: true, pressureKind: "cpu", diskFreeBytes: 4_200_000_000, diskLow: true),
+            pressureSnooze: snooze
+        )
+        let diskScreen = HostedScreen(
+            HostResourcesSheetView(
+                state: withDisk,
+                currentProjectId: nil,
+                now: now,
+                onSnooze: { _ in },
+                onShowAgain: {},
+                onClose: {}
+            )
+        )
+        defer { diskScreen.close() }
+        XCTAssertTrue(diskScreen.shows("저장 공간이 부족해요"))
+        XCTAssertNil(diskScreen.element("host-pressure-snooze-untilCleared"))
+    }
+    #endif
+
     func testCurrentHostProjectIdFollowsSelectedTabPath() {
         let homeSession = AppRoute.projectSession(projectId: "proj-home", sessionId: "s-home", projectName: "Home", initialTitle: "Home")
         let oldProjectsSession = AppRoute.projectSession(projectId: "proj-old", sessionId: "s-old", projectName: "Old", initialTitle: "Old")

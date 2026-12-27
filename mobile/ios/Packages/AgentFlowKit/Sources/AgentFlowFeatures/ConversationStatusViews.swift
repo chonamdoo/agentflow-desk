@@ -4,6 +4,7 @@ import SwiftUI
 struct ConversationLoadingSkeleton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.naraMotionPausedAt) private var pausedAt
     private static let groupCount = 3
     private static let widths: [CGFloat] = [0.25, 1, 0.72]
     private static let halfPulse: TimeInterval = 0.7
@@ -24,7 +25,7 @@ struct ConversationLoadingSkeleton: View {
                 }
             }
         }
-        .phaseAnimator(reduceMotion ? [1] : [1, AgentFlowOpacity.muted]) { content, opacity in
+        .phaseAnimator(reduceMotion || pausedAt != nil ? [1] : [1, AgentFlowOpacity.muted]) { content, opacity in
             content.opacity(opacity)
         } animation: { _ in
             .easeInOut(duration: Self.halfPulse)
@@ -82,10 +83,12 @@ struct ConversationConnectionLine: View {
     static let firstConnectionDelay: Duration = .seconds(1)
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraMotionPausedAt) private var pausedAt
     @State private var isTakingLong = false
     let connection: ConversationConnection
 
     private var words: String? {
+        guard pausedAt == nil else { return nil }
         switch connection {
         case .connecting: return isTakingLong ? "연결 중…" : nil
         case .reconnecting: return "다시 연결하는 중…"

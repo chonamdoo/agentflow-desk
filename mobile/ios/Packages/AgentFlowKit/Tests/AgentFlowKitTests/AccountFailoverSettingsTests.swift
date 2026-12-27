@@ -178,9 +178,9 @@ final class AccountFailoverSettingsTests: XCTestCase {
 
     func testAutoSwitchNoticeCopyRemovedAndQuotaDistinguishesZeroFromUnavailable() {
         XCTAssertEqual(FailoverNoticeCopy.sectionTitle, "연결 계정")
-        XCTAssertEqual(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: 0, isLimited: true), "한도 도달 (0%)")
+        XCTAssertEqual(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: 0, isLimited: true), "0% 남음")
         XCTAssertEqual(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: nil, isLimited: false), "정보 미제공")
-        XCTAssertEqual(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: 42, isLimited: false), "잔여 42%")
+        XCTAssertEqual(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: 42, isLimited: false), "42% 남음")
         XCTAssertFalse(FailoverNoticeCopy.manualRetryNotice.contains("다음에 묻지 않기"))
         XCTAssertTrue(FailoverNoticeCopy.limitReachedBody(provider: "Codex", resetsAt: "16:20").contains("16:20"))
     }

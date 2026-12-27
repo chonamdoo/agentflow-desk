@@ -643,6 +643,7 @@ public struct BotLiveRunView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.deskRealtimeSignals) private var realtimeSignals
+    @Environment(\.naraMotionPausedAt) private var linkPausedAt
     private let botId: String
     private let botName: String
     private let runId: String?
@@ -1552,24 +1553,37 @@ public struct BotLiveRunView: View {
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
                 if case .disconnected(let reason) = connection {
-                    ConversationDisconnectedNote(reason: reason, onReconnect: { viewModel.reconnect() })
-                        .padding(.horizontal, AgentFlowSpace.u4)
+                    if linkPausedAt == nil {
+                        ConversationDisconnectedNote(reason: reason, onReconnect: { viewModel.reconnect() })
+                            .padding(.horizontal, AgentFlowSpace.u4)
+                    } else {
+                        Text("글은 남겨 두고, 이어지면 보낼 수 있어요")
+                            .font(AgentFlowFont.xxs)
+                            .foregroundStyle(palette.fg3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, AgentFlowSpace.u4)
+                    }
                 }
                 if case .unconfirmed(let stopError) = currentStopRecord?.phase {
                     RefusalNoticeBanner(title: "중단 요청을 확인하지 못했습니다", detail: stopError)
                         .padding(.horizontal, AgentFlowSpace.u4)
                 }
+                let isComposerDisconnected: Bool = {
+                    if case .disconnected = connection { return true }
+                    return linkPausedAt != nil
+                }()
                 UnifiedChatComposer(
                     text: $draft,
                     voiceContext: [botId, activeConversationId, hostId, dashboardAuthContextKey],
                     placeholder: Self.composerPlaceholder(botName: botName, isKnownBot: botSummary != nil),
                     compactPlaceholder: "봇과 대화",
                     isSending: sending,
-                    canSend: canSend,
+                    canSend: canSend && !isComposerDisconnected,
                     isInputDisabled: !canCompose,
+                    isDisconnected: isComposerDisconnected,
                     isRunning: hasActiveConversationTurn,
                     isStopping: isConversationStopInProgress,
-                    onStop: stopActionIfAllowed,
+                    onStop: isComposerDisconnected ? nil : stopActionIfAllowed,
                     isFocused: $composerFocused,
                     directoryTarget: .bot(botId),
                     quickActions: ComposerMaterialAccess.quickActions(for: materialAccess, canCompose: canCompose),

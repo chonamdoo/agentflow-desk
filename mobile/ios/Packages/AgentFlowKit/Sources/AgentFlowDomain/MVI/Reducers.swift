@@ -3202,6 +3202,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var sendingAttachmentCount: Int
     public var liveProgressLabel: String?
     public var turnStartedAt: Date?
+    public var activeTurnId: String?
     public var livenessGuard: ProgressLivenessGuard
     public var activeSendToken: Int?
     public var nextSendToken: Int
@@ -3254,6 +3255,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         sendingAttachmentCount: Int = 0,
         liveProgressLabel: String? = nil,
         turnStartedAt: Date? = nil,
+        activeTurnId: String? = nil,
         livenessGuard: ProgressLivenessGuard = ProgressLivenessGuard(),
         activeSendToken: Int? = nil,
         nextSendToken: Int = 0,
@@ -3300,6 +3302,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.sendingAttachmentCount = sendingAttachmentCount
         self.liveProgressLabel = liveProgressLabel
         self.turnStartedAt = turnStartedAt
+        self.activeTurnId = activeTurnId
         self.livenessGuard = livenessGuard
         self.activeSendToken = activeSendToken
         self.nextSendToken = nextSendToken
@@ -3638,6 +3641,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.sendingAttachmentCount = 0
                 next.liveProgressLabel = nil
                 next.turnStartedAt = nil
+                next.activeTurnId = nil
                 next.livenessGuard = ProgressLivenessGuard()
             } else {
                 if !projectName.isEmpty { next.projectName = projectName }
@@ -3741,10 +3745,13 @@ public struct ProjectSessionReducer: MviReducer {
                 next.isAwaitingReply = false
                 next.awaitingReplyBaselineCount = nil
                 next.awaitingReplyIdlePolls = 0
-                if next.turnStartedAt == nil {
+                if let startedAt = detail.activeTurnStartedAt {
+                    next.turnStartedAt = startedAt
+                } else if next.turnStartedAt == nil {
                     let latestUserDate = sentMessages.last?.role == .user ? sentMessages.last?.createdAt : nil
                     next.turnStartedAt = latestUserDate ?? Date()
                 }
+                next.activeTurnId = detail.activeTurnId
             } else if next.isAwaitingReply {
                 let baseline = next.awaitingReplyBaselineCount ?? 0
                 let movedPastSend = next.awaitingReplyBaselineMessageId.map { sentMessages.last?.id != $0 } ?? false
@@ -3757,6 +3764,7 @@ public struct ProjectSessionReducer: MviReducer {
                     next.awaitingReplyIdlePolls = 0
                     next.liveProgressLabel = nil
                     next.turnStartedAt = nil
+                    next.activeTurnId = nil
                 } else {
                     next.awaitingReplyIdlePolls += 1
                     next.liveProgressLabel = nil
@@ -3764,6 +3772,7 @@ public struct ProjectSessionReducer: MviReducer {
             } else {
                 next.liveProgressLabel = nil
                 next.turnStartedAt = nil
+                next.activeTurnId = nil
             }
             if next.hasPendingResync, !next.sessionId.isEmpty {
                 next.hasPendingResync = false
@@ -3857,6 +3866,10 @@ public struct ProjectSessionReducer: MviReducer {
             next.awaitingReplyBaselineMessageId = next.lastSentMessage?.id
             next.awaitingReplyIdlePolls = 0
             next.turnStartedAt = Date()
+            next.activeTurnId = nil
+            next.observedSubagents = []
+            next.subagentStopPhases = [:]
+            next.expiredSubagentControlIds = []
             next.liveProgressLabel = nil
             next.queueNotice = "하던 답을 멈추고 보냈어요"
             next.loadGeneration += 1
@@ -4374,6 +4387,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.awaitingReplyBaselineMessageId = next.lastSentMessage?.id
             next.awaitingReplyIdlePolls = 0
             next.turnStartedAt = Date()
+            next.activeTurnId = nil
             next.liveProgressLabel = nil
             next.hasPendingResync = false
             next.sendingAttachmentCount = 0
@@ -4439,6 +4453,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.awaitingReplyIdlePolls = 0
             next.liveProgressLabel = nil
             next.turnStartedAt = nil
+            next.activeTurnId = nil
             next.errorMessage = nil
             next.loadGeneration += 1
             next.isFetching = true
@@ -4543,7 +4558,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.isRealtimeConnected = true
             let candidate = Self.applyControlEligibility(to: incoming, in: next)
             if let existingIndex = next.observedSubagents.firstIndex(where: { $0.id == candidate.id }) {
-                next.observedSubagents[existingIndex] = candidate
+                next.observedSubagents[existingIndex] = candidate.keepingStart(of: next.observedSubagents[existingIndex])
             } else {
                 next.observedSubagents.append(candidate)
             }
@@ -4571,6 +4586,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.awaitingReplyIdlePolls = 0
             next.liveProgressLabel = nil
             next.turnStartedAt = nil
+            next.activeTurnId = nil
             next.hasPendingResync = false
             next.followups = nil
             next.followupIndex = 0
@@ -4647,6 +4663,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.awaitingReplyBaselineCount = nil
             next.awaitingReplyIdlePolls = 0
             next.turnStartedAt = nil
+            next.activeTurnId = nil
             next.hasPendingResync = false
             guard !next.sessionId.isEmpty else { return ReduceResult(state: next) }
             next.loadGeneration += 1

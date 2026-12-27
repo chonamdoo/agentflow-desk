@@ -1,10 +1,28 @@
 #if os(macOS)
+@testable import AgentFlowAGUI
+@testable import AgentFlowData
 @testable import AgentFlowDesignSystem
 @testable import AgentFlowDomain
 @testable import AgentFlowFeatures
 import AppKit
+import Factory
 import SwiftUI
 import XCTest
+
+private struct ConnectedAgUiStreamClient: AgUiStreamingClient {
+    func stream(url: URL, bearerToken: String?) -> AsyncStream<AgUiStreamOutput> {
+        AsyncStream { continuation in
+            continuation.yield(.status(.connected))
+            continuation.onTermination = { _ in }
+        }
+    }
+}
+
+private struct SilentDeskProgressClient: DeskProgressStreamingClient {
+    func streamProgressEvents(botId: String, runId: String?) -> AsyncStream<AgUiEvent> {
+        AsyncStream { _ in }
+    }
+}
 
 @MainActor
 @Observable
@@ -232,14 +250,14 @@ final class ConversationScrollAndStatusTests: XCTestCase {
         XCTAssertFalse(shortTracker.isShown)
     }
 
-    func testBotApprovalActionsHidePillAndDisconnectedDoesNotSpin() {
+    func testBotApprovalActionsHidePillAndDisconnectedDoesNotSpin() async throws {
         XCTAssertEqual(BotLiveRunView.connection(.disconnected), .disconnected(reason: nil))
         let disconnectedScreen = HostedScreen(
             ConversationConnectionLine(connection: BotLiveRunView.connection(.disconnected))
         )
-        defer { disconnectedScreen.close() }
         XCTAssertFalse(disconnectedScreen.shows("연결 중…"))
         XCTAssertNil(disconnectedScreen.element("conversation-connection-line"))
+        disconnectedScreen.close()
 
         let pendingTracker = ScrollToEndTracker()
         let pendingScreen = HostedScreen(
@@ -257,12 +275,113 @@ final class ConversationScrollAndStatusTests: XCTestCase {
             width: 320,
             height: 320
         )
-        defer { pendingScreen.close() }
-
         pendingTracker.scrolled(distanceFromEnd: 400, viewportHeight: 300)
         pendingScreen.settle()
         XCTAssertFalse(pendingTracker.isShown)
         XCTAssertFalse(pendingScreen.press(ScrollToEndPill.accessibilityId))
+        pendingScreen.close()
+
+        let desk = try await ScreenActionDesk()
+        Container.shared.remoteProfileStore.register { desk.profiles }
+        Container.shared.agUiStreamClient.register { ConnectedAgUiStreamClient() }
+        Container.shared.deskProgressStreamClient.register { SilentDeskProgressClient() }
+        defer { Container.shared.reset() }
+
+        let runningMessage = BotChatMessage(
+            messageId: "msg-run",
+            conversationId: "conv-1",
+            botId: "bot-a",
+            role: .assistant,
+            content: "작업 중",
+            linkedRunId: "run-1",
+            statusCode: "running",
+            phase: .pass1,
+            isFinal: false
+        )
+        let onlineDraftBot = HostedScreen(
+            BotLiveRunView(
+                botId: "bot-a",
+                botName: "기획자",
+                runId: "run-1",
+                storedDraft: ComposerDraftSnapshot(text: "전송 대기"),
+                activeConversationId: "conv-1",
+                chatMessages: [runningMessage],
+                hasPendingApproval: false,
+                onStopConversation: { _ in },
+                onSendPrompt: { _, _, _, _ in },
+                onSubmitForm: { _, _ in },
+                onOpenApproval: { _ in },
+                onOpenApprovals: {}
+            ),
+            width: 390,
+            height: 640
+        )
+        XCTAssertTrue(onlineDraftBot.isEnabled("bot-composer-send"))
+        onlineDraftBot.close()
+
+        let pausedDraftBot = HostedScreen(
+            BotLiveRunView(
+                botId: "bot-a",
+                botName: "기획자",
+                runId: "run-1",
+                storedDraft: ComposerDraftSnapshot(text: "전송 대기"),
+                activeConversationId: "conv-1",
+                chatMessages: [runningMessage],
+                hasPendingApproval: false,
+                onStopConversation: { _ in XCTFail("단절 중 멈춤 불가") },
+                onSendPrompt: { _, _, _, _ in XCTFail("단절 중 전송 불가") },
+                onSubmitForm: { _, _ in },
+                onOpenApproval: { _ in },
+                onOpenApprovals: {}
+            )
+            .environment(\.naraMotionPausedAt, Date()),
+            width: 390,
+            height: 640
+        )
+        XCTAssertFalse(pausedDraftBot.isEnabled("bot-composer-send"))
+        XCTAssertFalse(pausedDraftBot.press("bot-composer-send"))
+        pausedDraftBot.close()
+
+        let onlineRunningBot = HostedScreen(
+            BotLiveRunView(
+                botId: "bot-a",
+                botName: "기획자",
+                runId: "run-1",
+                activeConversationId: "conv-1",
+                chatMessages: [runningMessage],
+                hasPendingApproval: false,
+                onStopConversation: { _ in },
+                onSendPrompt: { _, _, _, _ in },
+                onSubmitForm: { _, _ in },
+                onOpenApproval: { _ in },
+                onOpenApprovals: {}
+            ),
+            width: 390,
+            height: 640
+        )
+        XCTAssertNotNil(onlineRunningBot.element("composer-stop-button"))
+        onlineRunningBot.close()
+
+        let pausedRunningBot = HostedScreen(
+            BotLiveRunView(
+                botId: "bot-a",
+                botName: "기획자",
+                runId: "run-1",
+                activeConversationId: "conv-1",
+                chatMessages: [runningMessage],
+                hasPendingApproval: false,
+                onStopConversation: { _ in XCTFail("단절 중 멈춤 불가") },
+                onSendPrompt: { _, _, _, _ in XCTFail("단절 중 전송 불가") },
+                onSubmitForm: { _, _ in },
+                onOpenApproval: { _ in },
+                onOpenApprovals: {}
+            )
+            .environment(\.naraMotionPausedAt, Date()),
+            width: 390,
+            height: 640
+        )
+        XCTAssertNil(pausedRunningBot.element("composer-stop-button"))
+        pausedRunningBot.close()
     }
 
     func testTrackerResetClearsShownStateAndPreservesPillOverlapDetection() {
