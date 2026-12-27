@@ -1469,6 +1469,8 @@ pub struct DiffResult {
     pub against: Option<DiffAgainst>,
 }
 
+pub use af_protocol::workbench::{RestoreFilesRequest, RestoreFilesResponse};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionFileEntry {

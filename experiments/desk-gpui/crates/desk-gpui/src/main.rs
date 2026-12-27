@@ -2852,6 +2852,7 @@ pub struct DeskApp {
     display_lang: ui_components::nara::NaraDisplayLang,
     diff_manual_override: Option<bool>,
     diff_file_count: usize,
+    pending_restore_request: Option<(String, u64)>,
     theme_mode: ThemeMode,
     backend: Arc<BackendController>,
     bench: Arc<Mutex<BenchTracker>>,
@@ -3876,6 +3877,23 @@ impl DeskApp {
                                 notice.to_string(),
                             )),
                         });
+                        return;
+                    }
+                    if !home_mode_for_send.load(Ordering::Acquire)
+                        && intent.content.start.is_none()
+                        && intent.content.files.is_empty()
+                        && intent.content.text.trim() == "/restore"
+                        && let thread_pane::chat_send::Chat::Existing(sid) = &intent.origin.chat
+                    {
+                        let _ = backend_for_send.ui_tx.try_send(BackendMsg::ChatSendFinished {
+                            request: intent.id,
+                            result: Ok(None),
+                        });
+                        let _ = backend_for_send
+                            .ui_tx
+                            .try_send(BackendMsg::OpenRestoreConfirm {
+                                session_id: sid.to_string(),
+                            });
                         return;
                     }
                     if home_mode_for_send.load(Ordering::Acquire)
@@ -4969,6 +4987,8 @@ impl DeskApp {
         let diff_backend_reload = backend.clone();
         let diff_backend_refresh = backend.clone();
         let diff_backend_read = backend.clone();
+        let diff_backend_review = backend.clone();
+        let diff_backend_restore = backend.clone();
         let sid_for_diff_reload = session_slot.clone();
         let sid_for_diff_refresh = session_slot.clone();
         let diff_gen = Arc::new(AtomicU64::new(0));
@@ -5023,6 +5043,12 @@ impl DeskApp {
             );
             pane.set_browser_backend_context(diff_client_slot, diff_runtime_for_browser, cx);
             pane.set_workbench_client(initial_client, cx);
+            pane.set_on_send_review(Arc::new(move |sid, request_id, client_message_id, text| {
+                diff_backend_review.send_diff_review(sid, request_id, client_message_id, text);
+            }));
+            pane.set_on_restore_files(Arc::new(move |sid, connection_generation, req| {
+                diff_backend_restore.restore_session_files(sid, connection_generation, req);
+            }));
             pane
         });
 
@@ -6003,6 +6029,7 @@ impl DeskApp {
             display_lang: ui_components::nara::NaraDisplayLang::Ko,
             diff_manual_override: None,
             diff_file_count: 0,
+            pending_restore_request: None,
             theme_mode: ThemeMode::Dark,
             backend: backend.clone(),
             bench: bench.clone(),
@@ -7448,6 +7475,7 @@ impl DeskApp {
         });
         self.thread_pane
             .update(cx, |pane, cx| pane.set_inbox_notice(notice, cx));
+        self.sync_diff_pane_guard_context(cx);
         if let Some(round) = round {
             self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
             let tool_request = self.pending_tool_approvals_seq;
@@ -8692,7 +8720,33 @@ impl DeskApp {
         }
     }
 
+    fn sync_diff_pane_guard_context(&mut self, cx: &mut Context<Self>) {
+        let connection_generation = self.backend.connection_generation();
+        let connected = self.surface_state.connection.connected
+            && self.inbox_pane.read(cx).connection.is_live();
+        let (archived, read_only, turn_running) = {
+            let tp = self.thread_pane.read(cx);
+            (
+                tp.session_archived,
+                tp.session_autonomy == Some(ui_components::nara::NaraAutonomyLevel::ReadOnly),
+                is_active_turn_status(&tp.session_status),
+            )
+        };
+        self.diff_pane.update(cx, |pane, cx| {
+            if pane.set_session_guard_context(
+                connection_generation,
+                connected,
+                archived,
+                read_only,
+                turn_running,
+            ) {
+                cx.notify();
+            }
+        });
+    }
+
     fn load_session_surfaces(&mut self, sid: &str, cx: &mut Context<Self>) {
+        self.pending_restore_request = None;
         self.diff_gen.fetch_add(1, Ordering::Relaxed);
         self.files_gen.fetch_add(1, Ordering::Relaxed);
         self.git_status_gen.fetch_add(1, Ordering::Relaxed);
@@ -8746,6 +8800,7 @@ impl DeskApp {
         }
         self.backend.request_thread(sid.to_string(), t_gen);
         self.reload_session_queue(sid.to_string());
+        self.sync_diff_pane_guard_context(cx);
         self.sync_tool_approvals(cx);
         let pid = resolve_thread_new_task_project_id(
             Some(sid),
@@ -10093,6 +10148,7 @@ impl DeskApp {
                 self.surface_state.on_heartbeat_missed();
                 let is_connected = self.surface_state.connection.connected;
                 if !is_connected {
+                    self.pending_restore_request = None;
                     self.factory_stop
                         .update(cx, |control, cx| control.lost_transport(cx));
                     self.settings_pane
@@ -10108,6 +10164,7 @@ impl DeskApp {
                     pane.connected = is_connected;
                     cx.notify();
                 });
+                self.sync_diff_pane_guard_context(cx);
                 self.sync_thread_work_items_writable(cx);
                 self.sync_pre_send_readiness_slot(cx);
                 self.sync_swarm_submit_guard();
@@ -10208,6 +10265,7 @@ impl DeskApp {
                     pane.connected = is_connected;
                     cx.notify();
                 });
+                self.sync_diff_pane_guard_context(cx);
                 self.sync_thread_work_items_writable(cx);
                 self.sync_pre_send_readiness_slot(cx);
                 self.sync_swarm_submit_guard();
@@ -11943,6 +12001,7 @@ impl DeskApp {
                     pane.connection.see_server(server);
                     pane.finish_recheck(round, result, apply_tools)
                 });
+                self.sync_diff_pane_guard_context(cx);
                 if changed {
                     self.recalculate_confirm_counts(cx);
                     cx.notify();
@@ -12272,6 +12331,7 @@ impl DeskApp {
                         if prev_running && !now_running {
                             self.refresh_active_workspace_inspector(&session_id, cx);
                         }
+                        self.sync_diff_pane_guard_context(cx);
                         match self.active_session_usage_sync.on_thread_loaded(
                             &session_id,
                             generation,
@@ -13075,6 +13135,61 @@ impl DeskApp {
                     });
                 }
             },
+            BackendMsg::DiffReviewSent {
+                session_id,
+                request_id,
+                result,
+            } => {
+                self.diff_pane.update(cx, |pane, cx| {
+                    pane.finish_review_send(&session_id, request_id, result, cx);
+                });
+            }
+            BackendMsg::SessionFilesRestored {
+                session_id,
+                connection_generation,
+                result,
+            } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str())
+                    && self.backend.connection_generation() == connection_generation
+                {
+                    self.diff_manual_override = Some(true);
+                    self.right_panel.set_diff_open(true);
+                }
+                self.diff_pane.update(cx, |pane, cx| {
+                    pane.finish_restore_files(&session_id, connection_generation, result, cx);
+                });
+                cx.notify();
+            }
+            BackendMsg::OpenRestoreConfirm { session_id } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                self.diff_manual_override = Some(true);
+                self.right_panel.set_diff_open(true);
+                self.sync_diff_pane_guard_context(cx);
+                let pending_hydration =
+                    self.hydration.pending_diff_session_id.as_deref() == Some(session_id.as_str());
+                let needs_load = self.diff_pane.update(cx, |pane, cx| {
+                    pane.set_tab(InspectorTab::Changes, cx);
+                    pending_hydration
+                        || pane.loading
+                        || pane.displayed_session_id.as_deref() != Some(session_id.as_str())
+                        || pane.files.is_empty()
+                });
+                if needs_load {
+                    self.pending_restore_request =
+                        Some((session_id, self.backend.connection_generation()));
+                    if pending_hydration || !self.diff_pane.read(cx).loading {
+                        self.hydrate_diff_if_needed(cx);
+                    }
+                } else {
+                    self.pending_restore_request = None;
+                    self.diff_pane.update(cx, |pane, cx| {
+                        pane.request_restore_all(cx);
+                    });
+                }
+                cx.notify();
+            }
             BackendMsg::DiffLoaded {
                 session_id,
                 generation,
@@ -13088,7 +13203,7 @@ impl DeskApp {
                 match result {
                     Ok(diff) => {
                         let (changed_count, line_count) = self.diff_pane.update(cx, |pane, cx| {
-                            pane.apply_result(session_id, diff);
+                            pane.apply_result(session_id.clone(), diff);
                             let cc = pane.changed_files().len();
                             let lc = pane.line_count;
                             cx.notify();
@@ -13100,6 +13215,23 @@ impl DeskApp {
                             self.diff_manual_override,
                             changed_count,
                         ));
+                        self.sync_diff_pane_guard_context(cx);
+                        let should_open_restore = self
+                            .pending_restore_request
+                            .as_ref()
+                            .is_some_and(|(pending_sid, pending_gen)| {
+                                pending_sid == &session_id
+                                    && *pending_gen == self.backend.connection_generation()
+                            });
+                        if should_open_restore {
+                            self.pending_restore_request = None;
+                            self.diff_manual_override = Some(true);
+                            self.right_panel.set_diff_open(true);
+                            self.diff_pane.update(cx, |pane, cx| {
+                                pane.set_tab(InspectorTab::Changes, cx);
+                                pane.request_restore_all(cx);
+                            });
+                        }
                         if !self.diff_loaded_scheduled {
                             self.diff_loaded_scheduled = true;
                             self.pending_diff_loaded = Some((changed_count, line_count));
@@ -13107,9 +13239,24 @@ impl DeskApp {
                         cx.notify();
                     }
                     Err(err) => {
+                        let should_open_restore = self
+                            .pending_restore_request
+                            .as_ref()
+                            .is_some_and(|(pending_sid, pending_gen)| {
+                                pending_sid == &session_id
+                                    && *pending_gen == self.backend.connection_generation()
+                            });
+                        if should_open_restore {
+                            self.pending_restore_request = None;
+                        }
                         self.diff_pane.update(cx, |pane, cx| {
                             pane.loading = false;
-                            pane.error_message = Some(err);
+                            pane.error_message = Some(err.clone());
+                            pane.restore.cancel_confirm();
+                            if should_open_restore {
+                                pane.restore.notice =
+                                    Some(diff_pane::restore::RestoreNoticeKind::Error(err));
+                            }
                             cx.notify();
                         });
                     }
@@ -18502,6 +18649,7 @@ impl DeskApp {
                     }
                 });
             }
+            self.sync_diff_pane_guard_context(cx);
             if prev_running && !now_running {
                 should_request_thread = true;
                 self.refresh_active_workspace_inspector(&active_sid, cx);
