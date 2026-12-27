@@ -15,10 +15,12 @@ import { mockDecisionMetricsApi } from "../decision-metrics-api";
 import { mockDiagnosticsApi } from "../diagnostics-api";
 import { ApiRequestError } from "../http";
 import { mockIncidentsApi } from "../incidents-api";
+import { mockMobileAccessApi } from "../mobile-access-api";
 import { createMockProviderAccountsApi } from "../provider-accounts-api";
 import { mockQaApi } from "../qa-api";
 import { mockSelfImprovementApi } from "../self-improvement-api";
 import { mockStudiosApi } from "../studios-api";
+import { mockWorkAssistApi } from "../work-assist-api";
 import { mockAfCompositionsApi } from "./af-compositions";
 import { startAmbient } from "./ambient";
 import { mockArchivedPage } from "./archived";
@@ -848,6 +850,8 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     qa: mockQaApi(),
     studios: mockStudiosApi(),
     decisionMetrics: mockDecisionMetricsApi(),
+    mobileAccess: mockMobileAccessApi(),
+    workAssist: mockWorkAssistApi(),
     diagnostics: mockDiagnosticsApi(),
     botBackups: mockBotBackupsApi(),
     selfImprovement: mockSelfImprovementApi(),

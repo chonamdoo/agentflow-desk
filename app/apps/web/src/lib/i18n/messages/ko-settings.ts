@@ -1045,4 +1045,10 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.utility.job.handoffSummaries.label": "인수인계 요약",
   "settings.utility.job.handoffSummaries.help":
     "인수인계 브리프에 세션 작업 내용을 요약합니다. 끄면 마지막 답변을 그대로 씁니다.",
+  "settings.mobileAccounts.label": "모바일에서 AI 계정 로그인·관리 허용",
+  "settings.mobileAccounts.help":
+    "연결한 휴대폰에서 AI 계정에 로그인하고 계정을 추가·수정·삭제·정렬할 수 있어요. API 키 계정은 컴퓨터에서만 바꿔요. 읽기 전용으로 연결한 휴대폰에서는 안 돼요.",
+  "settings.mobileAccounts.ownerOnly": "이 컴퓨터의 소유자만 바꿀 수 있어요.",
+  "settings.mobileAccounts.loadFailed": "이 설정을 불러오지 못했어요.",
+  "settings.mobileAccounts.saveFailed": "설정을 저장하지 못했어요",
 };

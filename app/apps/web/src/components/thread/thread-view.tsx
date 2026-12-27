@@ -12,6 +12,7 @@ import type { HomeProjectInterceptDecision } from "@/components/orchestration/ho
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { WorktreeConflictNotice } from "@/components/work-assist/worktree-conflict-notice";
 import { useClient } from "@/lib/api";
 import {
   createClientMessageId,
@@ -292,6 +293,11 @@ export function ThreadView({
       <ThreadHeader session={session} running={running} hideProjectMenu={hideProjectMenu} />
       {belowHeader}
       <McpNotice session={session} />
+      <WorktreeConflictNotice
+        projectId={session.projectId}
+        sessionId={session.id}
+        className="border-b border-[var(--line)]"
+      />
       {history && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-1 text-xs text-muted-foreground">
           <span>Earlier turn</span>
