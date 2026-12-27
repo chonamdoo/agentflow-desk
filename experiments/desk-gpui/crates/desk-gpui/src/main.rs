@@ -13218,9 +13218,13 @@ impl DeskApp {
                 self.show_add_bot_modal = true;
                 self.pending_add_bot_focus = true;
                 let snapshot = self.bots_pane.read(cx).picker_snapshot();
+                let (request_seq, connection_cycle) = self.backend.load_bot_create_options();
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal.state.reset();
                     modal.state.set_existing_bots(snapshot);
+                    modal
+                        .state
+                        .begin_create_options_load(request_seq, connection_cycle);
                     modal.state.open_create_room();
                     cx.notify();
                 });
@@ -13321,6 +13325,12 @@ impl DeskApp {
                 result,
             } => {
                 if !self.show_add_bot_modal {
+                    return;
+                }
+                let live_cycle = self.backend.current_connection_cycle();
+                if live_cycle != Some(connection_cycle)
+                    && !(live_cycle.is_none() && connection_cycle == 0)
+                {
                     return;
                 }
                 self.add_bot_modal.update(cx, |modal, cx| {

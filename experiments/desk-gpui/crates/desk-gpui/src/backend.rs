@@ -7902,6 +7902,14 @@ impl BackendController {
         });
     }
 
+    pub fn current_connection_cycle(&self) -> Option<u64> {
+        self.client_slot
+            .lock()
+            .expect("client")
+            .as_ref()
+            .map(|c| c.gate().connection_cycle())
+    }
+
     pub fn invalidate_bot_create_options(&self) {
         self.create_options_req_seq.fetch_add(1, Ordering::AcqRel);
     }

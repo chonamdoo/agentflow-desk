@@ -2329,6 +2329,11 @@ impl AddBotModalState {
         if self.subagent_mode == SubagentModeChoice::Manual && self.subagent_slots.is_empty() {
             return Err("직접 지정 모드에서는 서브 에이전트를 1개 이상 추가해 주세요.".to_string());
         }
+        if !self.hosts_loaded && (self.hosts_request_seq > 0 || self.hosts_error.is_some()) {
+            return Err(
+                "실행 기기 목록을 아직 불러오지 못했습니다. 잠시 후 다시 시도하세요.".to_string(),
+            );
+        }
         if !self
             .hosts
             .iter()
@@ -3163,6 +3168,13 @@ impl AddBotModal {
                     cx.notify();
                 }
             }
+            return;
+        }
+        if !self.state.hosts_loaded {
+            self.state.error_message = Some(
+                "실행 기기 목록을 아직 불러오지 못했습니다. 잠시 후 다시 시도하세요.".to_string(),
+            );
+            cx.notify();
             return;
         }
         match self.state.build_request() {
@@ -10677,6 +10689,11 @@ mod tests {
         state.selected_host_id = "mini-office".to_string();
         state.resolve_host_id = Some("mini-office".to_string());
         state.begin_create_options_load(2, Some(7));
+        state.open_blank_form();
+        state
+            .name_composer
+            .replace_text_in_range(None, "대기 중 봇");
+        assert!(state.build_request().is_err());
         assert!(!state.apply_create_options_result_for(
             1,
             7,

@@ -2232,7 +2232,13 @@ impl DeskClient {
             .json(body)
             .send()
             .await
-            .map_err(|err| DeskError::Transport(err.to_string()))?;
+            .map_err(|err| {
+                if err.is_timeout() {
+                    DeskError::Transport(format!("request timed out: {err}"))
+                } else {
+                    DeskError::Transport(err.to_string())
+                }
+            })?;
         let res = decode_json_response(response).await;
         self.clear_ws_connection_id_on_auth_loss(res, false)
     }

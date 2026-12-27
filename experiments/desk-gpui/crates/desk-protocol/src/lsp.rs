@@ -638,7 +638,7 @@ mod tests {
         assert_eq!(status.display_name(), "typescript-language-server");
 
         let client = DeskClient::new(
-            crate::DeskConfig::new("http://127.0.0.1:1".to_owned(), "test-owner-token").unwrap(),
+            crate::DeskConfig::new("http://127.0.0.1:1", "test-owner-token").unwrap(),
         )
         .unwrap();
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -656,7 +656,39 @@ mod tests {
             }))
             .unwrap_err();
         assert!(matches!(err, DeskError::InvalidConfig(_)));
-        assert!(LSP_INSTALL_REQUEST_TIMEOUT >= Duration::from_secs(135));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stall_server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+        let stall_client = DeskClient::new(
+            crate::DeskConfig::new(format!("http://{addr}"), "test-owner-token").unwrap(),
+        )
+        .unwrap();
+        let url = stall_client
+            .config()
+            .http_url("api/lsp/install/action")
+            .unwrap();
+        let start = std::time::Instant::now();
+        let timeout_err = rt
+            .block_on(
+                stall_client.post_url_json_with_timeout::<_, serde_json::Value>(
+                    url,
+                    &json!({"action": LSP_ACTION_APPROVE}),
+                    Duration::from_millis(50),
+                ),
+            )
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        let _ = stall_server.join();
+        assert!(
+            matches!(timeout_err, DeskError::Transport(ref msg) if msg.contains("timed out")),
+            "expected timeout transport error, got {timeout_err:?}"
+        );
+        assert!(elapsed < Duration::from_millis(240), "elapsed={elapsed:?}");
 
         let with_pending: ServerStatus = serde_json::from_value(json!({
             "language": "rust",

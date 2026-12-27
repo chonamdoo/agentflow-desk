@@ -71,6 +71,7 @@ pub(super) struct InstallApprovalState {
     pub(super) message: Option<String>,
     pub(super) dismissed: bool,
     serial: u64,
+    in_flight_action: Option<&'static str>,
     task: Option<tokio::task::AbortHandle>,
 }
 
@@ -85,6 +86,7 @@ impl InstallApprovalState {
             message: None,
             dismissed: false,
             serial: 0,
+            in_flight_action: None,
             task: None,
         }
     }
@@ -106,19 +108,27 @@ impl InstallApprovalState {
         Ok(())
     }
 
+    fn detach_in_flight(&mut self) {
+        self.task = None;
+        self.in_flight_action = None;
+        self.serial = self.serial.wrapping_add(1);
+    }
+
     fn cancel_in_flight(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        self.in_flight_action = None;
         self.serial = self.serial.wrapping_add(1);
         if self.phase == InstallApprovalPhase::Loading {
             self.phase = InstallApprovalPhase::Idle;
         }
     }
 
-    fn begin_action(&mut self) -> u64 {
+    fn begin_action(&mut self, action: Option<&'static str>) -> u64 {
         self.cancel_in_flight();
         self.phase = InstallApprovalPhase::Loading;
+        self.in_flight_action = action;
         self.message = None;
         self.serial
     }
@@ -146,6 +156,7 @@ impl InstallApprovalState {
             return false;
         }
         self.task = None;
+        self.in_flight_action = None;
         match result {
             Ok(resp) if action == LSP_ACTION_APPROVE => {
                 if let Some(outcome) = resp.outcome {
@@ -212,6 +223,7 @@ impl InstallApprovalState {
             return false;
         }
         self.task = None;
+        self.in_flight_action = None;
         match result {
             Ok((enabled, status)) => {
                 let ready = enabled && status.availability().query_available;
@@ -233,6 +245,7 @@ impl InstallApprovalState {
                 {
                     self.message = None;
                 } else {
+                    self.proposal = None;
                     self.phase = InstallApprovalPhase::Idle;
                     self.message = Some(msg);
                 }
@@ -266,10 +279,15 @@ fn is_dead_proposal_error(error: &DeskError) -> bool {
         Some(
             "install_intent_expired_or_used"
                 | "lsp_approval_expired_or_consumed"
+                | "install_intent_not_found"
+                | "install_intent_hash_mismatch"
                 | "lsp_replay_read_only"
                 | "lsp_untrusted_surface_issuer"
                 | "install_binding_mismatch"
                 | "lsp_approval_binding_mismatch"
+                | "download_failed"
+                | "network_download_not_configured"
+                | "manual_install_required"
         )
     )
 }
@@ -285,6 +303,12 @@ fn install_failure_message(error: &DeskError) -> &'static str {
             }
             "install_intent_expired_or_used" | "lsp_approval_expired_or_consumed" => {
                 return "승인 제안이 만료되었거나 이미 사용됐습니다. 다시 확인해 주세요.";
+            }
+            "install_intent_not_found" => {
+                return "승인 제안을 찾을 수 없습니다. 다시 확인해 주세요.";
+            }
+            "install_intent_hash_mismatch" => {
+                return "승인 제안 내용이 바뀌었습니다. 다시 확인해 주세요.";
             }
             "install_binding_mismatch" | "lsp_approval_binding_mismatch" => {
                 return "프로젝트나 설정이 바뀌어 이 제안을 사용할 수 없습니다.";
@@ -764,7 +788,13 @@ impl Analysis {
     pub(super) fn clear_install_approval(&mut self) {
         self.install_gen = self.install_gen.wrapping_add(1);
         if let Some(mut state) = self.install_approval.take() {
-            state.cancel_in_flight();
+            if state.phase == InstallApprovalPhase::Loading
+                && state.in_flight_action == Some(LSP_ACTION_APPROVE)
+            {
+                state.detach_in_flight();
+            } else {
+                state.cancel_in_flight();
+            }
         }
     }
 
@@ -807,16 +837,17 @@ impl Analysis {
                     path,
                     status,
                 })) => {
+                    let active_install = self.install_approval.as_ref().is_some_and(|s| {
+                        s.phase == InstallApprovalPhase::Loading
+                            || s.status.install_state == InstallState::Installing
+                    });
+                    if active_install {
+                        self.outcome = Some(Err(AnalysisFailure::Text(message)));
+                        return;
+                    }
                     let server_pending = status.pending_proposal.clone();
-                    let keep_existing_proposal = self
-                        .install_approval
-                        .as_ref()
-                        .filter(|s| {
-                            s.root == root && s.path == path && s.status.language == status.language
-                        })
-                        .and_then(|s| s.proposal.clone());
                     let mut next = InstallApprovalState::new(root, path, *status);
-                    if let Some(proposal) = server_pending.or(keep_existing_proposal) {
+                    if let Some(proposal) = server_pending {
                         let _ = next.set_proposal(proposal);
                     }
                     self.clear_install_approval();
@@ -1521,7 +1552,7 @@ impl DiffPane {
             language: Some(proposal.proposal.language),
             origin: (action == LSP_ACTION_APPROVE).then_some(ApprovalOrigin::Owner),
         };
-        let serial = state.begin_action();
+        let serial = state.begin_action(Some(action));
         let task = runtime.spawn(async move {
             if !connected(&client, cycle) {
                 return Err(DeskError::SessionRevoked);
@@ -1574,7 +1605,7 @@ impl DiffPane {
         let root = state.root.clone();
         let path = state.path.clone();
         let expected_path = path.clone();
-        let serial = state.begin_action();
+        let serial = state.begin_action(None);
         let task = runtime.spawn(async move {
             if !connected(&client, cycle) {
                 return Err(DeskError::SessionRevoked);
@@ -1814,27 +1845,30 @@ impl DiffPane {
                                 .id("lsp-install-copy-cmd")
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
-                                .cursor_pointer()
                                 .px(px(space::S1_5U))
                                 .py(px(space::S0_5U))
                                 .rounded(px(radius::SM))
                                 .bg(rgb(palette.s2))
                                 .border_1()
                                 .border_color(rgba(palette.line))
-                                .hover(|s| s.bg(rgb(palette.s3)))
                                 .text_size(px(type_scale::XS3))
                                 .text_color(rgb(palette.fg2))
-                                .on_click(cx.listener(move |pane, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        cmd_text.clone(),
-                                    ));
-                                    if let Some(approval) = pane.analysis.install_approval.as_mut()
-                                    {
-                                        approval.message =
-                                            Some("설치 명령을 복사했습니다.".to_owned());
-                                    }
-                                    cx.notify();
-                                }))
+                                .when(state.phase != InstallApprovalPhase::Loading, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(rgb(palette.s3)))
+                                        .on_click(cx.listener(move |pane, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                cmd_text.clone(),
+                                            ));
+                                            if let Some(approval) =
+                                                pane.analysis.install_approval.as_mut()
+                                            {
+                                                approval.message =
+                                                    Some("설치 명령을 복사했습니다.".to_owned());
+                                            }
+                                            cx.notify();
+                                        }))
+                                })
                                 .child("복사"),
                         ),
                 );
@@ -1869,7 +1903,7 @@ impl DiffPane {
         let read_only = self.session_read_only;
         let can_approve = state.can_approve() && !read_only;
         let can_deny = state.can_deny() && !read_only;
-        let can_dismiss = !is_loading && !read_only;
+        let can_dismiss = !is_loading;
         let (approve_bg, approve_fg) = primary_action_style(palette, can_approve);
         let mut actions = div().flex().flex_wrap().gap(px(space::S1U));
         if state.proposal.is_some() && state.phase != InstallApprovalPhase::Installed {
@@ -1964,7 +1998,7 @@ impl DiffPane {
                                         s.proposal.is_some()
                                             && !s.phase.eq(&InstallApprovalPhase::Installed)
                                     });
-                                if has_proposal {
+                                if has_proposal && !pane.session_read_only {
                                     pane.dispatch_install_action(LSP_ACTION_DEFER, cx);
                                 } else if let Some(state) = pane.analysis.install_approval.as_mut()
                                 {
@@ -1996,7 +2030,7 @@ impl DiffPane {
                                         s.proposal.is_some()
                                             && !s.phase.eq(&InstallApprovalPhase::Installed)
                                     });
-                                if has_proposal {
+                                if has_proposal && !pane.session_read_only {
                                     pane.dispatch_install_action(LSP_ACTION_CONTINUE_WITHOUT, cx);
                                 } else if let Some(state) = pane.analysis.install_approval.as_mut()
                                 {
@@ -2135,16 +2169,26 @@ impl DiffPane {
                 return panel;
             }
             Some(Err(AnalysisFailure::Text(message))) => {
-                panel = panel.child(*message);
-                if let Some(state) = self
+                let card = self
                     .analysis
                     .install_approval
                     .as_ref()
-                    .filter(|s| !s.dismissed)
-                    && !matches!(
-                        *message,
-                        CHANGED | UNCONFIRMED | MISMATCH | UNPROVEN | UNVERIFIABLE | LINE_BREAK
+                    .filter(|s| !s.dismissed);
+                let hide_stale_headline = card.is_some_and(|s| {
+                    matches!(
+                        s.phase,
+                        InstallApprovalPhase::Denied | InstallApprovalPhase::Error
                     )
+                });
+                if !hide_stale_headline {
+                    panel = panel.child(*message);
+                }
+                if let Some(state) = card
+                    && (hide_stale_headline
+                        || !matches!(
+                            *message,
+                            CHANGED | UNCONFIRMED | MISMATCH | UNPROVEN | UNVERIFIABLE | LINE_BREAK
+                        ))
                 {
                     panel = panel.child(self.render_install_approval_card(state, palette, cx));
                 }
@@ -3148,12 +3192,12 @@ mod tests {
         assert!(state.can_approve());
         assert!(state.can_deny());
 
-        let stale = state.begin_action();
+        let stale = state.begin_action(Some(LSP_ACTION_APPROVE));
         assert_eq!(state.phase, InstallApprovalPhase::Loading);
         assert!(!state.can_approve());
         assert!(!state.can_deny());
 
-        let fresh = state.begin_action();
+        let fresh = state.begin_action(Some(LSP_ACTION_APPROVE));
         assert!(
             !state.apply_action_result(
                 stale,
@@ -3198,7 +3242,7 @@ mod tests {
         state
             .set_proposal(sample_install_preview("/var/lib/nara-data", "rust"))
             .unwrap();
-        let approve_ok = state.begin_action();
+        let approve_ok = state.begin_action(Some(LSP_ACTION_APPROVE));
         assert!(
             state.apply_action_result(
                 approve_ok,
@@ -3224,7 +3268,7 @@ mod tests {
         state
             .set_proposal(sample_install_preview("/var/lib/nara-data", "rust"))
             .unwrap();
-        let deny_serial = state.begin_action();
+        let deny_serial = state.begin_action(Some(LSP_ACTION_CANCEL));
         assert!(
             state.apply_action_result(
                 deny_serial,
@@ -3245,7 +3289,7 @@ mod tests {
         state
             .set_proposal(sample_install_preview("/var/lib/nara-data", "rust"))
             .unwrap();
-        let cont_serial = state.begin_action();
+        let cont_serial = state.begin_action(Some(LSP_ACTION_CONTINUE_WITHOUT));
         assert!(
             state.apply_action_result(
                 cont_serial,
@@ -3263,7 +3307,7 @@ mod tests {
         assert!(state.dismissed);
         assert!(state.proposal.is_none());
 
-        let rediscover_pending = state.begin_action();
+        let rediscover_pending = state.begin_action(None);
         let mut pending_status = sample_server_status("rust", "pending_approval", "direct");
         pending_status.pending_proposal =
             Some(sample_install_preview("/var/lib/nara-data", "rust"));
@@ -3272,7 +3316,13 @@ mod tests {
         assert!(state.can_approve());
         assert!(!state.dismissed);
 
-        let rediscover_serial = state.begin_action();
+        let rediscover_cleared = state.begin_action(None);
+        let cancelled_status = sample_server_status("rust", "cancelled", "direct");
+        assert!(state.apply_rediscover_result(rediscover_cleared, Ok((true, cancelled_status))));
+        assert!(state.proposal.is_none());
+        assert!(!state.can_approve());
+
+        let rediscover_serial = state.begin_action(None);
         let mut ready_status = sample_server_status("rust", "installed", "direct");
         ready_status.installed = true;
         ready_status.compatibility = "compatible".to_owned();
@@ -3285,23 +3335,122 @@ mod tests {
             status: 503,
             message: json!({"error": {"code": "lsp_incompatible", "message": "old"}}).to_string(),
         }));
-        for code in [
-            "install_intent_expired_or_used",
-            "install_binding_mismatch",
-            "install_already_in_progress",
-            "manual_install_required",
-            "download_failed",
+        for (code, expected_msg, clears_proposal) in [
+            (
+                "install_intent_expired_or_used",
+                "승인 제안이 만료되었거나 이미 사용됐습니다. 다시 확인해 주세요.",
+                true,
+            ),
+            (
+                "install_intent_not_found",
+                "승인 제안을 찾을 수 없습니다. 다시 확인해 주세요.",
+                true,
+            ),
+            (
+                "install_intent_hash_mismatch",
+                "승인 제안 내용이 바뀌었습니다. 다시 확인해 주세요.",
+                true,
+            ),
+            (
+                "install_binding_mismatch",
+                "프로젝트나 설정이 바뀌어 이 제안을 사용할 수 없습니다.",
+                true,
+            ),
+            (
+                "install_already_in_progress",
+                "이미 설치가 진행 중입니다. 잠시 후 다시 확인해 주세요.",
+                false,
+            ),
+            (
+                "manual_install_required",
+                "이 도구는 안내된 명령으로 직접 설치해야 합니다.",
+                true,
+            ),
+            (
+                "download_failed",
+                "도구를 내려받지 못했습니다. 네트워크 상태를 확인하고 다시 시도하세요.",
+                true,
+            ),
+            (
+                "network_download_not_configured",
+                "직접 내려받기가 설정되어 있지 않습니다. 안내된 명령으로 직접 설치하세요.",
+                true,
+            ),
         ] {
+            state
+                .set_proposal(sample_install_preview("/var/lib/nara-data", "rust"))
+                .unwrap();
+            let err_serial = state.begin_action(Some(LSP_ACTION_APPROVE));
             let err = DeskError::HttpStatus {
                 status: 409,
                 message: json!({"error": {"code": code, "message": "err"}}).to_string(),
             };
-            assert_ne!(
-                install_failure_message(&err),
-                "요청을 처리하지 못했습니다. 잠시 후 다시 시도하세요.",
-                "{code}"
-            );
+            assert_eq!(install_failure_message(&err), expected_msg, "{code}");
+            assert!(state.apply_action_result(err_serial, LSP_ACTION_APPROVE, Err(err)));
+            assert_eq!(state.phase, InstallApprovalPhase::Error, "{code}");
+            assert_eq!(state.message.as_deref(), Some(expected_msg), "{code}");
+            assert_eq!(state.proposal.is_none(), clears_proposal, "{code}");
         }
+    }
+
+    #[test]
+    fn install_approval_preserves_in_flight_approve_across_file_switch_and_reanalysis() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = rt.spawn(async move {
+            let _ = rx.await;
+        });
+        let abort_handle = task.abort_handle();
+
+        let mut analysis = Analysis::default();
+        let mut approval = InstallApprovalState::new(
+            "/project".to_owned(),
+            "a.rs".to_owned(),
+            sample_server_status("rust", "pending_approval", "direct"),
+        );
+        approval
+            .set_proposal(sample_install_preview("/var/lib/nara-data", "rust"))
+            .unwrap();
+        let _ = approval.begin_action(Some(LSP_ACTION_APPROVE));
+        approval.task = Some(abort_handle);
+        analysis.install_approval = Some(approval);
+
+        let sent = target("a", 0, 0);
+        let serial = analysis.begin();
+        analysis.complete(
+            serial,
+            &sent,
+            Some(&sent),
+            Some(Err(AnalysisFailure::Unavailable {
+                message: NO_SERVER,
+                root: "/project".to_owned(),
+                path: "a.rs".to_owned(),
+                status: Box::new(sample_server_status("rust", "not_installed", "direct")),
+            })),
+        );
+        assert_eq!(
+            analysis.install_approval.as_ref().map(|s| s.phase),
+            Some(InstallApprovalPhase::Loading)
+        );
+        assert!(
+            analysis
+                .install_approval
+                .as_ref()
+                .is_some_and(|s| s.proposal.is_some())
+        );
+
+        let prev_gen = analysis.install_gen;
+        analysis.clear_install_approval();
+        assert_ne!(analysis.install_gen, prev_gen);
+        assert!(analysis.install_approval.is_none());
+        assert!(!task.is_finished());
+
+        let _ = tx.send(());
+        rt.block_on(task).unwrap();
     }
 
     #[test]
