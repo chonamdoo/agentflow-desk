@@ -2253,6 +2253,11 @@ async fn run_room_cli_pass(
     )
     .await;
     let effective_instructions = skill_context.instructions(params.instructions);
+    let _awake_guard = params
+        .runtime
+        .state
+        .power_gate()
+        .map(|pg| pg.hold_for_active_turn_with_settings("room-turn", &params.runtime.data_dir));
     let build_transport = |model_override: Option<&str>| {
         params.provider.try_launch_in(
             Some(&params.runtime.data_dir),

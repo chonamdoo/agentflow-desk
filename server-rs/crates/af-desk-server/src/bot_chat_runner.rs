@@ -7427,6 +7427,10 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
         wait_for_turn_order(runtime, turn, cancel.as_deref_mut()).await?;
         let _permit =
             acquire_bot_turn_permit(runtime, turn, cancel.as_deref_mut(), &semaphore).await?;
+        let _awake_guard = runtime
+            .state
+            .power_gate()
+            .map(|pg| pg.hold_for_active_turn_with_settings("bot-turn", &runtime.data_dir));
         if let Some(gate) = before_delivery
             && let Some(reason) = revalidate_before_delivery(gate, cancel.as_deref_mut()).await?
         {
