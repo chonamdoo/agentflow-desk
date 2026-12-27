@@ -220,7 +220,10 @@ export async function fetchBotTemplates(botId?: string): Promise<BotTemplatesRes
   };
 }
 
-export async function fetchBotRolePacks(category?: string): Promise<BotRolePack[]> {
+export async function fetchBotRolePacks(
+  category?: string,
+  signal?: AbortSignal,
+): Promise<BotRolePack[]> {
   const params = new URLSearchParams();
   if (category && category !== "all") {
     params.set("category", category);
@@ -228,6 +231,7 @@ export async function fetchBotRolePacks(category?: string): Promise<BotRolePack[
   const qs = params.toString();
   const res = await fetch(`${serverOrigin}/api/bots/role-packs${qs ? `?${qs}` : ""}`, {
     credentials: "include",
+    signal,
   });
   const payload = await readJsonPayload<{
     readonly rolePacks?: readonly unknown[];

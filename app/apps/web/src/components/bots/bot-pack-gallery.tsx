@@ -1,6 +1,7 @@
 import { isBotEnvelope } from "@codeden/contracts";
 import type { ScenarioPackV1 } from "@codeden/contracts/bots";
-import { useCallback, useEffect, useState } from "react";
+import { QueryClientContext, useQuery } from "@tanstack/react-query";
+import { useCallback, useContext, useEffect, useState } from "react";
 import { Button } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
@@ -8,8 +9,10 @@ import { BotCharacter } from "./bot-character";
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
 import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import {
+  type BotRolePack,
   type BotTemplateInstallSelection,
   type BotTemplatesResponse,
+  fetchBotRolePacks,
   fetchBotTemplates,
 } from "./bot-templates-api";
 import { BotTemplatesModal } from "./bot-templates-modal";
@@ -41,6 +44,64 @@ export interface BotPackGalleryProps {
 }
 
 const DEFAULT_BUILTIN_TEMPLATE_COUNT = 36;
+
+function BotRolePacksSection({
+  providedRolePacks,
+}: {
+  readonly providedRolePacks?: readonly BotRolePack[];
+}) {
+  const { t } = useI18n();
+  const hasProvided = Boolean(providedRolePacks && providedRolePacks.length > 0);
+  const rolePacksQuery = useQuery<readonly BotRolePack[]>({
+    queryKey: ["bots", "role-packs"],
+    queryFn: ({ signal }) => fetchBotRolePacks(undefined, signal),
+    enabled: !hasProvided,
+    retry: false,
+  });
+  const rolePacks = hasProvided ? (providedRolePacks ?? []) : (rolePacksQuery.data ?? []);
+  if (rolePacks.length === 0) return null;
+  return (
+    <div
+      data-testid="bot-role-packs-section"
+      className="flex flex-col gap-[var(--s2u)] rounded-[var(--r-lg)] border border-border bg-[var(--card)] p-[var(--s3u)]"
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-[var(--s2u)]">
+        <h3 className="text-[length:var(--t-ui)] font-semibold text-fg">
+          {t("bots.gallery.rolePacks.title", { count: rolePacks.length })}
+        </h3>
+        <span className="text-[length:var(--t-3xs)] text-fg3">
+          {t("bots.gallery.rolePacks.subtitle")}
+        </span>
+      </div>
+      <ul className="grid gap-[var(--s2u)] sm:grid-cols-2">
+        {rolePacks.map((rolePack) => (
+          <li
+            key={rolePack.packId}
+            data-testid={`bot-role-pack-${rolePack.packId}`}
+            className="flex min-w-0 flex-col gap-[var(--s1u)] rounded-[var(--r-md)] border border-border bg-[var(--sunk)] px-[var(--s3u)] py-[var(--s2u)]"
+          >
+            <div className="flex items-center justify-between gap-[var(--s2u)]">
+              <span className="truncate text-[length:var(--t-ui)] font-medium text-fg">
+                {rolePack.title}
+              </span>
+              <span className="shrink-0 font-mono text-[length:var(--t-3xs)] text-fg3">
+                {t("bots.gallery.rolePacks.counts", {
+                  skills: rolePack.skills.length,
+                  routines: rolePack.routinesCount,
+                })}
+              </span>
+            </div>
+            {rolePack.summary ? (
+              <p className="line-clamp-2 text-[length:var(--t-2xs)] text-fg3">
+                {sanitizeBotSummaryDisplay(rolePack.summary)}
+              </p>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 export function BotPackGallery({
   packs,
@@ -76,6 +137,8 @@ export function BotPackGallery({
     initialTemplatesData,
   );
   const effectiveTemplatesData = templatesData ?? externalTemplatesData ?? initialTemplatesData;
+  const providedRolePacks = effectiveTemplatesData?.rolePacks;
+  const queryClient = useContext(QueryClientContext);
   const [loadingTemplates, setLoadingTemplates] = useState(false);
   const [templateSelection, setTemplateSelection] = useState<BotTemplateInstallSelection | null>(
     null,
@@ -147,7 +210,6 @@ export function BotPackGallery({
   };
 
   const templateCount = effectiveTemplatesData?.templates.length || DEFAULT_BUILTIN_TEMPLATE_COUNT;
-  const rolePacks = effectiveTemplatesData?.rolePacks ?? [];
 
   return (
     <section data-testid="bot-pack-gallery" className="flex flex-col gap-[var(--s2_5u)]">
@@ -235,47 +297,7 @@ export function BotPackGallery({
         </ul>
       ) : null}
 
-      {rolePacks.length > 0 ? (
-        <div
-          data-testid="bot-role-packs-section"
-          className="flex flex-col gap-[var(--s2u)] rounded-[var(--r-lg)] border border-border bg-[var(--card)] p-[var(--s3u)]"
-        >
-          <div className="flex flex-wrap items-baseline justify-between gap-[var(--s2u)]">
-            <h3 className="text-[length:var(--t-ui)] font-semibold text-fg">
-              {t("bots.gallery.rolePacks.title", { count: rolePacks.length })}
-            </h3>
-            <span className="text-[length:var(--t-3xs)] text-fg3">
-              {t("bots.gallery.rolePacks.subtitle")}
-            </span>
-          </div>
-          <ul className="grid gap-[var(--s2u)] sm:grid-cols-2">
-            {rolePacks.map((rolePack) => (
-              <li
-                key={rolePack.packId}
-                data-testid={`bot-role-pack-${rolePack.packId}`}
-                className="flex min-w-0 flex-col gap-[var(--s1u)] rounded-[var(--r-md)] border border-border bg-[var(--sunk)] px-[var(--s3u)] py-[var(--s2u)]"
-              >
-                <div className="flex items-center justify-between gap-[var(--s2u)]">
-                  <span className="truncate text-[length:var(--t-ui)] font-medium text-fg">
-                    {rolePack.title}
-                  </span>
-                  <span className="shrink-0 font-mono text-[length:var(--t-3xs)] text-fg3">
-                    {t("bots.gallery.rolePacks.counts", {
-                      skills: rolePack.skills.length,
-                      routines: rolePack.routinesCount,
-                    })}
-                  </span>
-                </div>
-                {rolePack.summary ? (
-                  <p className="line-clamp-2 text-[length:var(--t-2xs)] text-fg3">
-                    {sanitizeBotSummaryDisplay(rolePack.summary)}
-                  </p>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
+      {queryClient ? <BotRolePacksSection providedRolePacks={providedRolePacks} /> : null}
 
       <BotTemplatesModal
         open={templatesOpen}

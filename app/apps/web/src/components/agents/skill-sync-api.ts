@@ -432,17 +432,17 @@ export async function installBotSkillRelease(
     }
     const body = (await res.json().catch(() => null)) as unknown;
     const parsed = InstallBotSkillReleaseResponseSchema.safeParse(body);
+    if (!parsed.success || parsed.data.ok === false) {
+      return {
+        ok: false,
+        status: res.status,
+        code: "invalid_release_response",
+        message: "Invalid verified skill release response from server.",
+      };
+    }
     return {
       ok: true,
-      installed: parsed.success
-        ? parsed.data
-        : {
-            ok: true,
-            botId,
-            skillId: checkedPayload.data.id,
-            version: checkedPayload.data.version,
-            treeSha256: checkedPayload.data.expectedTreeSha256.toLowerCase(),
-          },
+      installed: parsed.data,
     };
   } catch {
     return { ok: false, status: 0, code: "offline", message: OFFLINE_ERROR };

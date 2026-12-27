@@ -819,10 +819,11 @@ export const enSettings = {
     "Enter a strict lowercase public hostname (e.g. api.venice.ai) with no scheme, port, path, wildcards, or LAN suffix.",
   "settings.mcpHosts.title": "MCP remote registry allowed hosts",
   "settings.mcpHosts.desc":
-    "Exact lowercase public HTTPS hostnames allowed when refreshing remote MCP catalogs. Leave empty to block all remote registry fetches.",
+    "Exact lowercase public HTTPS hostnames allowed when refreshing remote MCP catalogs. Leave empty to allow any remote registry that passes the other safety checks; add hosts to allow only those listed.",
   "settings.mcpHosts.rowLabel": "Allowed registry hostnames",
   "settings.mcpHosts.rowCount": "{count} allowed",
-  "settings.mcpHosts.empty": "No remote registry hosts allowed yet.",
+  "settings.mcpHosts.empty":
+    "No host restriction set. Any remote registry passing the other safety checks is allowed; add a host to limit fetches to the list.",
   "settings.mcpHosts.placeholder": "registry.example.com",
   "settings.mcpHosts.inputAria": "MCP remote registry allowed hostname",
   "settings.mcpHosts.add": "Add",

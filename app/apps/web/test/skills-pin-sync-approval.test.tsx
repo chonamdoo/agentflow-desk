@@ -5,7 +5,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { type ReactNode, StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SkillsView } from "@/components/agents/memory-editor";
-import { fetchSkillsSyncProposals, runSkillsSyncNow } from "@/components/agents/skill-sync-api";
+import {
+  fetchSkillsSyncProposals,
+  installBotSkillRelease,
+  runSkillsSyncNow,
+} from "@/components/agents/skill-sync-api";
 import { SkillSyncPanel } from "@/components/agents/skill-sync-panel";
 import { BotPinnedSkillsSection } from "@/components/bots/bot-pinned-skills-section";
 import { ClientProvider } from "@/lib/api";
@@ -603,6 +607,134 @@ describe("CL-10 skills.sync capability gate (#2351)", () => {
       });
       expect(useConnectionStore.getState().viewOnly).toBe(true);
       expect((screen.getByTestId("bot-skill-import-btn") as HTMLButtonElement).disabled).toBe(true);
+    } finally {
+      useConnectionStore.getState().resetHostConnection();
+    }
+  });
+
+  it("installs a verified skill release with normalized SHA-256 and refreshes pinned skills", async () => {
+    const validSha = "a".repeat(64);
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse(
+        {
+          ok: true,
+          botId: "bot-rel",
+          skillId: "qa-summary",
+          version: "1.0.0",
+          treeSha256: validSha,
+        },
+        201,
+      ),
+    );
+    const onRefreshSkills = vi.fn(async () => {});
+    const onMutationCompleted = vi.fn();
+
+    render(
+      <BotPinnedSkillsSection
+        botId="bot-rel"
+        skillsState={{ kind: "ready", botId: "bot-rel", skills: [] }}
+        estopActive={false}
+        onRefreshSkills={onRefreshSkills}
+        onMutationCompleted={onMutationCompleted}
+      />,
+      { wrapper: makeQueryWrapper() },
+    );
+
+    fireEvent.change(screen.getByTestId("bot-skill-release-id-input"), {
+      target: { value: "qa-summary" },
+    });
+    fireEvent.change(screen.getByTestId("bot-skill-release-version-input"), {
+      target: { value: "1.0.0" },
+    });
+    fireEvent.change(screen.getByTestId("bot-skill-release-sha-input"), {
+      target: { value: "short" },
+    });
+    fireEvent.click(screen.getByTestId("bot-skill-release-install-btn"));
+    expect(screen.getByTestId("bot-skills-feedback").getAttribute("role")).toBe("alert");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByTestId("bot-skill-release-sha-input"), {
+      target: { value: validSha.toUpperCase() },
+    });
+    fireEvent.click(screen.getByTestId("bot-skill-release-install-btn"));
+    await waitFor(() => expect(onRefreshSkills).toHaveBeenCalledWith("bot-rel"));
+    expect(onMutationCompleted).toHaveBeenCalledWith("bot-rel");
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining("/api/bots/bot-rel/skills/install-release"),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          id: "qa-summary",
+          version: "1.0.0",
+          expectedTreeSha256: validSha,
+        }),
+      }),
+    );
+  });
+
+  it("fails closed on malformed 2xx release payloads, surfaces 409 refusals, and locks when viewOnly", async () => {
+    const validSha = "b".repeat(64);
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse({ ok: false, botId: "bot-rel" }, 201))
+      .mockResolvedValueOnce(new Response("not-json", { status: 200 }))
+      .mockResolvedValueOnce(
+        jsonResponse({ error: { code: "tree_sha256_mismatch", message: "Digest mismatch" } }, 409),
+      );
+
+    await expect(
+      installBotSkillRelease("bot-rel", {
+        id: "qa-summary",
+        version: "1.0.0",
+        expectedTreeSha256: validSha,
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      status: 201,
+      code: "invalid_release_response",
+      message: "Invalid verified skill release response from server.",
+    });
+
+    await expect(
+      installBotSkillRelease("bot-rel", {
+        id: "qa-summary",
+        version: "1.0.0",
+        expectedTreeSha256: validSha,
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      status: 200,
+      code: "invalid_release_response",
+      message: "Invalid verified skill release response from server.",
+    });
+
+    await expect(
+      installBotSkillRelease("bot-rel", {
+        id: "qa-summary",
+        version: "1.0.0",
+        expectedTreeSha256: validSha,
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      status: 409,
+      code: "tree_sha256_mismatch",
+      message: "Digest mismatch",
+    });
+
+    useConnectionStore.setState({ viewOnly: true });
+    try {
+      render(
+        <BotPinnedSkillsSection
+          botId="bot-rel"
+          skillsState={{ kind: "ready", botId: "bot-rel", skills: [] }}
+          estopActive={false}
+          onRefreshSkills={vi.fn()}
+        />,
+        { wrapper: makeQueryWrapper() },
+      );
+      expect(screen.getByTestId("bot-skill-release-id-input").hasAttribute("disabled")).toBe(true);
+      expect(screen.getByTestId("bot-skill-release-install-btn").hasAttribute("disabled")).toBe(
+        true,
+      );
     } finally {
       useConnectionStore.getState().resetHostConnection();
     }

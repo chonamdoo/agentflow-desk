@@ -805,10 +805,11 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
     "스킴, 포트, 경로, 와일드카드, LAN 접미사 없이 정확한 소문자 공개 호스트명(예: api.venice.ai)을 입력하세요.",
   "settings.mcpHosts.title": "MCP 원격 레지스트리 허용 호스트",
   "settings.mcpHosts.desc":
-    "원격 MCP 카탈로그를 새로고침할 때 허용할 소문자 공개 HTTPS 호스트명 목록입니다. 비워 두면 원격 레지스트리 조회가 모두 차단됩니다.",
+    "원격 MCP 카탈로그를 새로고침할 때 허용할 소문자 공개 HTTPS 호스트명 목록입니다. 비워 두면 별도 호스트 제한 없이 다른 안전 검사를 통과한 원격 레지스트리를 허용하며, 호스트를 추가하면 등록된 호스트만 허용합니다.",
   "settings.mcpHosts.rowLabel": "허용된 레지스트리 호스트명",
   "settings.mcpHosts.rowCount": "{count}개 허용됨",
-  "settings.mcpHosts.empty": "아직 허용된 원격 레지스트리 호스트가 없습니다.",
+  "settings.mcpHosts.empty":
+    "별도 호스트 제한이 없습니다. 다른 안전 검사를 통과한 원격 레지스트리는 모두 허용되며, 호스트를 추가하면 목록에 있는 호스트만 허용합니다.",
   "settings.mcpHosts.placeholder": "registry.example.com",
   "settings.mcpHosts.inputAria": "MCP 원격 레지스트리 허용 호스트명",
   "settings.mcpHosts.add": "추가",

@@ -34,6 +34,7 @@ test("web wiring closeout persists settings, loads rolePacks, and installs verif
     await page.goto(`${server.url}/settings/network`);
     const mcpSection = page.getByTestId("mcp-remote-registry-hosts-section");
     await expect(mcpSection).toBeVisible({ timeout: 15_000 });
+    await expect(mcpSection).toContainText("No host restriction set.");
     await mcpSection.getByTestId("mcp-remote-registry-host-input").fill("*.bad.example.com");
     await mcpSection.getByTestId("mcp-remote-registry-host-add").click();
     await expect(mcpSection.getByTestId("mcp-remote-registry-host-error")).toBeVisible();
@@ -54,13 +55,9 @@ test("web wiring closeout persists settings, loads rolePacks, and installs verif
       .poll(async () => (await api("GET", "/snapshot")).json?.settings?.mcp?.remoteRegistryHosts)
       .toEqual([]);
 
-    const templates = await api("GET", "/bots/templates");
-    expect(templates.status).toBe(200);
-    expect(templates.json?.rolePacks?.length).toBeGreaterThan(0);
-
-    const rolePacks = await api("GET", "/bots/role-packs");
-    expect(rolePacks.status).toBe(200);
-    expect(rolePacks.json?.rolePacks?.length).toBeGreaterThan(0);
+    await page.goto(`${server.url}/bots`);
+    await expect(page.getByTestId("bot-role-packs-section")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("bot-role-pack-qa_engineer")).toBeVisible();
 
     const createdBot = await api("POST", "/bots", {
       displayName: "Closeout Verify Bot",
@@ -71,29 +68,29 @@ test("web wiring closeout persists settings, loads rolePacks, and installs verif
     const botId = (createdBot.json?.bot?.botId ?? createdBot.json?.botId) as string;
     expect(botId).toBeTruthy();
 
-    const mismatch = await api("POST", `/bots/${botId}/skills/install-release`, {
-      id: "qa-summary",
-      version: "1.0.0",
-      expectedTreeSha256: "0".repeat(64),
-    });
-    expect(mismatch.status).toBe(409);
+    await page.goto(`${server.url}/bots/${botId}`);
+    await expect(page.getByTestId("toggle-inspector-btn")).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId("toggle-inspector-btn").click();
+    const skillsDisclosure = page.getByTestId("inspector-disclosure-skills");
+    await expect(skillsDisclosure).toBeVisible({ timeout: 15_000 });
+    await skillsDisclosure.locator("summary").click();
+    await expect(page.getByTestId("bot-skill-release-form")).toBeVisible();
 
-    const installed = await api("POST", `/bots/${botId}/skills/install-release`, {
-      id: "qa-summary",
-      version: "1.0.0",
-      expectedTreeSha256: QA_SUMMARY_SHA,
-    });
-    expect(installed.status).toBe(201);
-    expect(installed.json?.skillId).toBe("qa-summary");
+    await page.getByTestId("bot-skill-release-id-input").fill("qa-summary");
+    await page.getByTestId("bot-skill-release-version-input").fill("1.0.0");
+    await page.getByTestId("bot-skill-release-sha-input").fill("0".repeat(64));
+    await page.getByTestId("bot-skill-release-install-btn").click();
+    const feedback = page.getByTestId("bot-skills-feedback");
+    await expect(feedback).toBeVisible({ timeout: 15_000 });
+    await expect(feedback).toHaveAttribute("role", "alert");
+    await expect(feedback).toContainText("409");
+    await expect(feedback).toContainText("tree_sha256_mismatch");
 
-    await page.goto(`${server.url}/bots`);
-    const galleryBtn = page.getByTestId("open-templates-gallery-btn");
-    await expect(galleryBtn).toBeVisible({ timeout: 15_000 });
-    await galleryBtn.click();
-    await expect(page.getByTestId("bot-templates-modal")).toBeVisible({ timeout: 15_000 });
-    await page.getByTestId("bot-templates-modal").getByRole("button", { name: "닫기" }).click();
-    await expect(page.getByTestId("bot-role-packs-section")).toBeVisible();
-    await expect(page.getByTestId("bot-role-pack-qa_engineer")).toBeVisible();
+    await page.getByTestId("bot-skill-release-sha-input").fill(QA_SUMMARY_SHA);
+    await page.getByTestId("bot-skill-release-install-btn").click();
+    await expect(
+      page.getByTestId("bot-pinned-skills-list").getByTestId("bot-pinned-skill-qa-summary"),
+    ).toBeVisible({ timeout: 15_000 });
   } finally {
     await server.stop();
   }
