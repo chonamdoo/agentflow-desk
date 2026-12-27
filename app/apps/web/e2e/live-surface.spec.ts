@@ -1,7 +1,38 @@
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
+
+const FAKE_ANDROID_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAGwAAADwCAYAAADlwoH1AAABbklEQVR42u3RMQ0AAAjAMIxgCf24AQf8JD1mYI2sHv0pTAAmYAIGTMAEDJiACRgwARMwYAImYMAETMCACZiAARMwAQMmYAIGzARgAiZgwARMwIAJmIABEzABAyZgAgZMwAQMmIAJGDABEzBgAiZgwARMwAQMmIAJGDABEzBgAiZgwARMwIAJmIABEzABAyZgAgZMwAQMmIAJmIABEzABAyZgAgZMwAQMmIAJGDABEzBgAiZgwARMwIAJmIABEzABEzBgAiZgwARMwIAJmIABEzABAyZgAgZMwAQMmIAJGDABEzBgAiZgwEwAJmACBkzABAyYgAkYMAETMGACJmDABEzAgAmYgAETMAEDJmACBswIYAImYMAETMCACZiAARMwAQMmYAIGTMAEDJiACRgwARMwYAImYMAETMAEDJiACRgwARMwYAImYMAETMCACZiAARMwAQMmYAIGTMAEDJiACZiAARMwAQMmYAIGTMB0tTByp91nN01CAAAAAElFTkSuQmCC",
+  "base64",
+);
+
+function installFakeAdb(base: string): string {
+  const binDir = join(base, "fake-adb-bin");
+  mkdirSync(binDir, { recursive: true });
+  const framePath = join(binDir, "frame.png");
+  const dumpPath = join(binDir, "dumpsys.txt");
+  const adbPath = join(binDir, "adb");
+  writeFileSync(framePath, FAKE_ANDROID_PNG);
+  writeFileSync(dumpPath, "mDreamingLockscreen=false\n");
+  writeFileSync(
+    adbPath,
+    `#!/bin/sh
+if [ "$3" = "exec-out" ]; then
+  cat '${framePath.replaceAll("'", "'\\''")}'
+  exit 0
+fi
+if [ "$4" = "dumpsys" ]; then
+  cat '${dumpPath.replaceAll("'", "'\\''")}'
+  exit 0
+fi
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  return binDir;
+}
 
 function buildWsUrl(origin: string, wsPath: string, surfaceId: string, ticket: string): string {
   const base = origin.replace(/\/+$/, "");
@@ -19,6 +50,8 @@ async function openLiveSurfaceWs(url: string) {
   const waiters: Array<(msg: Record<string, unknown>) => void> = [];
   const closeWaiters: Array<(err: Error) => void> = [];
   let closedError: Error | null = null;
+  let binaryFrameCount = 0;
+  const binaryWaiters: Array<() => void> = [];
   const ws = new WebSocket(url);
 
   ws.addEventListener("close", (ev) => {
@@ -29,7 +62,13 @@ async function openLiveSurfaceWs(url: string) {
   });
 
   ws.addEventListener("message", (event) => {
-    if (typeof event.data !== "string") return;
+    if (typeof event.data !== "string") {
+      binaryFrameCount += 1;
+      while (binaryWaiters.length > 0) {
+        binaryWaiters.shift()?.();
+      }
+      return;
+    }
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(event.data) as Record<string, unknown>;
@@ -116,21 +155,65 @@ async function openLiveSurfaceWs(url: string) {
       step();
     });
 
+  const nextBinaryFrame = (timeoutMs = 5000): Promise<void> =>
+    new Promise((resolve, reject) => {
+      if (binaryFrameCount > 0) {
+        resolve();
+        return;
+      }
+      if (closedError) {
+        reject(closedError);
+        return;
+      }
+      const cleanup = () => {
+        clearTimeout(timer);
+        const fIdx = binaryWaiters.indexOf(onFrame);
+        if (fIdx >= 0) binaryWaiters.splice(fIdx, 1);
+        const cIdx = closeWaiters.indexOf(onClose);
+        if (cIdx >= 0) closeWaiters.splice(cIdx, 1);
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error("Timed out waiting for live-surface binary frame"));
+      }, timeoutMs);
+      const onClose = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onFrame = () => {
+        cleanup();
+        resolve();
+      };
+      binaryWaiters.push(onFrame);
+      closeWaiters.push(onClose);
+    });
+
   return {
     send(payload: Record<string, unknown>) {
       ws.send(JSON.stringify(payload));
     },
     nextEvent,
+    nextBinaryFrame,
     close() {
       ws.close();
     },
   };
 }
 
-test("live-surface fail-closed UI, REST, WS control/input roundtrip, and mobile:readonly 403 enforcement against real server", async ({
+test("live-surface REST, WS binary frame and control/input roundtrip, and mobile:readonly 403 enforcement against real server", async ({
   page,
 }) => {
-  const server = await startE2eServer({ useAfStub: true });
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: (base, serverEnv) => {
+      const fakeAdbDir = installFakeAdb(base);
+      const currentPath = serverEnv.PATH ?? process.env.PATH ?? "";
+      return {
+        ...serverEnv,
+        PATH: currentPath ? `${fakeAdbDir}${delimiter}${currentPath}` : fakeAdbDir,
+      };
+    },
+  });
   const headers = { authorization: `Bearer ${server.token}` };
   try {
     await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
@@ -163,42 +246,12 @@ test("live-surface fail-closed UI, REST, WS control/input roundtrip, and mobile:
     const liveSurfaceOpen =
       snapshotJson.capabilities?.schema === 1 &&
       snapshotJson.capabilities?.items?.["live.surface"]?.state === "available";
-
-    const liveSurfaceRequests: string[] = [];
-    const pageErrors: string[] = [];
-    const unexpectedResponses: string[] = [];
-    const consoleErrors: string[] = [];
-    page.on("request", (req) => {
-      const pathname = new URL(req.url()).pathname;
-      if (pathname.includes("/live-surface")) {
-        liveSurfaceRequests.push(`${req.method()} ${pathname}`);
-      }
-    });
-    page.on("response", (res) => {
-      const pathname = new URL(res.url()).pathname;
-      if (res.status() >= 400 && !(res.status() === 409 && pathname.endsWith("/diff"))) {
-        unexpectedResponses.push(`${res.status()} ${pathname}`);
-      }
-    });
-    page.on("console", (msg) => {
-      if (msg.type() === "error" && !msg.text().includes("409 (Conflict)")) {
-        consoleErrors.push(msg.text());
-      }
-    });
-    page.on("pageerror", (err) => pageErrors.push(err.message));
+    expect(liveSurfaceOpen).toBe(true);
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/sessions/${sessionId}`);
     await expect(page.getByText("Describe the task.")).toBeVisible();
     await page.waitForTimeout(400);
-
-    if (!liveSurfaceOpen) {
-      await expect(page.getByTestId("live-surface-chip")).toHaveCount(0);
-      expect(liveSurfaceRequests).toEqual([]);
-      expect(unexpectedResponses).toEqual([]);
-      expect(pageErrors).toEqual([]);
-      expect(consoleErrors).toEqual([]);
-    }
 
     const captureDir = process.env.AF_CAPTURE_LIVE_SURFACE_DIR?.trim();
     if (captureDir) {
@@ -271,6 +324,7 @@ test("live-surface fail-closed UI, REST, WS control/input roundtrip, and mobile:
       const ready = await ownerWs.nextEvent((ev) => ev.type === "ready");
       expect(ready.surfaceId).toBe(surface.surfaceId);
       expect(ready.canControl).toBe(true);
+      await ownerWs.nextBinaryFrame(10_000);
 
       ownerWs.send({
         type: "control.claim",

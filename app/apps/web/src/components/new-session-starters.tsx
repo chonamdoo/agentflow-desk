@@ -17,11 +17,12 @@ import {
   Sparkles,
   WifiOff,
 } from "lucide-react";
-import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { PreviousSessionFailure } from "@/components/previous-session-failure";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Button } from "@/components/ui/button";
 import { ApiRequestError, useClient } from "@/lib/api";
+import { useBrowserOnline } from "@/lib/browser-online";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { hasOpenModalDialog, isFocusLostToDocument, isSafelyFocusable } from "@/lib/focus-safety";
 import { ago } from "@/lib/format";
@@ -101,23 +102,6 @@ interface DetailBlockedState {
 function isUnsupportedStarterIssuesError(error: unknown): boolean {
   if (!(error instanceof ApiRequestError)) return false;
   return error.status === 404 || error.status === 501 || error.code === "capability_unavailable";
-}
-
-function subscribeOnline(onStoreChange: () => void): () => void {
-  window.addEventListener("online", onStoreChange);
-  window.addEventListener("offline", onStoreChange);
-  return () => {
-    window.removeEventListener("online", onStoreChange);
-    window.removeEventListener("offline", onStoreChange);
-  };
-}
-
-function getOnlineSnapshot(): boolean {
-  return typeof navigator === "undefined" ? true : navigator.onLine !== false;
-}
-
-function useBrowserOnline(): boolean {
-  return useSyncExternalStore(subscribeOnline, getOnlineSnapshot, () => true);
 }
 
 export function NewSessionStarters({

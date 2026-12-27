@@ -3,6 +3,7 @@ import {
   type LiveSurfaceSummary,
   type LiveSurfaceTicketResponse,
 } from "@codeden/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -11,10 +12,15 @@ import {
   LiveSurfaceChip,
   LiveSurfaceMirrorDialog,
   LiveSurfaceSessionBody,
+  LiveSurfaceSessionEntry,
   mapClientPointToImage,
 } from "@/components/live-surface/live-surface-mirror";
+import { ClientProvider } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
+import * as liveSurfaceApi from "@/lib/live-surface-api";
 import { buildLiveSurfaceWsUrl, LiveSurfaceApiError } from "@/lib/live-surface-api";
 import { LiveSurfaceConnection, type LiveSurfaceSocketLike } from "@/lib/live-surface-ws";
+import { snapshotKey } from "@/lib/queries";
 
 function makeSurface(overrides: Partial<LiveSurfaceSummary> = {}): LiveSurfaceSummary {
   return {
@@ -1093,5 +1099,50 @@ describe("LiveSurfaceChip and LiveSurfaceMirrorDialog", () => {
     unmount();
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(socket.readyState).toBe(3);
+  });
+
+  it("renders nothing and does not call listLiveSurfaces when live.surface capability is missing or unavailable", async () => {
+    const listSpy = vi.spyOn(liveSurfaceApi, "listLiveSurfaces");
+    try {
+      const emptyQueryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const first = render(
+        <QueryClientProvider client={emptyQueryClient}>
+          <LiveSurfaceSessionEntry sessionId="sess-cap-missing" />
+        </QueryClientProvider>,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(screen.queryByTestId("live-surface-chip")).toBeNull();
+      expect(listSpy).toHaveBeenCalledTimes(0);
+      first.unmount();
+
+      const client = createMockClient();
+      const baseSnap = await client.getSnapshot();
+      const unavailableQueryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      unavailableQueryClient.setQueryData(snapshotKey, {
+        ...baseSnap,
+        capabilities: {
+          schema: 1,
+          items: {
+            "live.surface": { state: "unavailable", reason: "disabled" },
+          },
+        },
+      });
+      render(
+        <QueryClientProvider client={unavailableQueryClient}>
+          <ClientProvider client={client}>
+            <LiveSurfaceSessionEntry sessionId="sess-cap-off" />
+          </ClientProvider>
+        </QueryClientProvider>,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(screen.queryByTestId("live-surface-chip")).toBeNull();
+      expect(listSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      listSpy.mockRestore();
+    }
   });
 });

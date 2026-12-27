@@ -59,7 +59,7 @@ test("nara rstack header width, dock width alignment, live browser pip flow, and
   await page.evaluate(() => localStorage.clear());
 
   const repo = env("CODEDEN_E2E_REPO");
-  for (let i = 0; i < 8; i += 1) {
+  for (let i = 0; i < 12; i += 1) {
     writeFileSync(join(repo, `nara-check-${i}.txt`), `change-${i}\n`);
   }
 
@@ -250,7 +250,8 @@ test("nara rstack header width, dock width alignment, live browser pip flow, and
   await page.getByRole("button", { name: "Close panel" }).click();
   await page.getByTestId("nara-overview-toggle-changes").click();
   await expect(page.getByText("nara-check-7.txt")).toBeVisible();
-  await page.setViewportSize({ width: 1440, height: 380 });
+  await expect(page.getByText("nara-check-11.txt")).toBeVisible();
+  await page.setViewportSize({ width: 1440, height: 500 });
   await page.waitForTimeout(180);
   const scrollEl = page.getByTestId("nara-overview-scroll");
   await expect(scrollEl).toHaveAttribute("data-fade-down", "true");
@@ -261,6 +262,7 @@ test("nara rstack header width, dock width alignment, live browser pip flow, and
   await expect(scrollEl).toHaveAttribute("data-fade-up", "true");
   await page.getByTestId("nara-overview-toggle-changes").click();
   await expect(page.getByText("nara-check-7.txt")).toHaveCount(0);
+  await expect(page.getByText("nara-check-11.txt")).toHaveCount(0);
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(220);
