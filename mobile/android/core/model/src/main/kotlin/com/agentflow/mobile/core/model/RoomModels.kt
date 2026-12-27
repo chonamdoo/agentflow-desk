@@ -446,6 +446,14 @@ sealed interface DeskRealtimeEvent {
     ) : DeskRealtimeEvent
 
     @Immutable
+    data class SessionSecretRequestUpdated(
+        val sessionId: String,
+        val requestId: String,
+        val status: SecretRequestStatus,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
     data class BotApprovalsChanged(
         override val timestampEpochMs: Long,
     ) : DeskRealtimeEvent

@@ -124,6 +124,7 @@ class A2UiComposableGoldenTest {
             """{"component":"Slider","value":{"@path":"/userPin"}}""",
             """{"component":"CheckBox","label":"OTPValue 저장"}""",
             """{"component":"TextField","label":"SSNNumber"}""",
+            """{"component":"TextField","label":"API key"}""",
             """{"component":"TextField","label":"<script>"}""",
         ).filterNot { compose(it) == ComposedVerdict.Refused }
         assertEquals(emptyList<String>(), refused)

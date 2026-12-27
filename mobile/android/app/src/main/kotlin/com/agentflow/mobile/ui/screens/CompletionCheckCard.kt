@@ -26,6 +26,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AutomaticReturn
 import com.agentflow.mobile.core.model.CompletionCheck
 import com.agentflow.mobile.core.model.ProjectSessionMessage
+import com.agentflow.mobile.core.model.SecretRequest
 import com.agentflow.mobile.core.model.StatusTone
 
 @Immutable
@@ -34,16 +35,24 @@ internal data class SessionTranscriptRow(
     val messageIndex: Int? = null,
     val check: CompletionCheck? = null,
     val sent: AutomaticReturn? = null,
+    val secret: SecretRequest? = null,
 )
 
 internal fun sessionTranscriptRows(
     messages: List<ProjectSessionMessage>,
     checks: List<CompletionCheck>,
     returns: List<AutomaticReturn>,
+    settledSecrets: List<SecretRequest> = emptyList(),
+    hasEarlierTurns: Boolean = false,
 ): List<SessionTranscriptRow> {
     val messageIds = messages.mapTo(mutableSetOf()) { it.messageId }
     val anchored = checks.map { it.afterMessageId to SessionTranscriptRow("completion-check-${it.id}", check = it) } +
-        returns.map { it.afterMessageId to SessionTranscriptRow("automatic-return-${it.id}", sent = it) }
+        returns.map { it.afterMessageId to SessionTranscriptRow("automatic-return-${it.id}", sent = it) } +
+        settledSecrets.sortedBy { it.createdAtEpochMs }.mapNotNull { request ->
+            val anchor = messages.lastOrNull { it.createdAtEpochMs <= request.createdAtEpochMs }?.messageId
+            if (anchor == null && hasEarlierTurns) return@mapNotNull null
+            anchor to SessionTranscriptRow("secret-request-${request.requestId}", secret = request)
+        }
     val byMessage = anchored.groupBy({ it.first }, { it.second })
     return buildList {
         addAll(byMessage[null].orEmpty())
@@ -56,9 +65,10 @@ internal fun sessionTranscriptRows(
 }
 
 @Composable
-internal fun CompletionCheckTranscriptRow(row: SessionTranscriptRow) {
+internal fun CompletionCheckTranscriptRow(row: SessionTranscriptRow, secretErrors: Map<String, String> = emptyMap()) {
     row.check?.let { CompletionCheckCard(it) }
     row.sent?.let { AutomaticReturnLine(it) }
+    row.secret?.let { SettledSecretRequest(it, secretErrors[it.requestId]) }
 }
 
 @Composable

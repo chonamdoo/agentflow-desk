@@ -15,6 +15,7 @@ internal fun searchHitFocus(
     itemId: String?,
     indicatorShown: Boolean,
     approvalsAtEndShown: Boolean = false,
+    secretRequestsShown: Boolean = false,
     transcript: List<SessionTranscriptRow>? = null,
 ): ChatFocus? {
     if (itemId == null) return null
@@ -30,6 +31,7 @@ internal fun searchHitFocus(
     val todoShown = state.activeTodoPlan != null || state.reportedTodo?.todos?.isNotEmpty() == true
     val extraBelow = (if (todoShown) 1 else 0) +
         (if (approvalsAtEndShown) 1 else 0) +
+        (if (secretRequestsShown) 1 else 0) +
         (if (indicatorShown) 1 else 0) + 1
     return ChatFocus(itemId, itemsBelow + extraBelow)
 }
