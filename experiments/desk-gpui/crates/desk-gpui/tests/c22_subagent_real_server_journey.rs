@@ -968,6 +968,7 @@ async fn verify_short_window(
                             project_id: None,
                             session_id: Some(sid.into()),
                             request_id: Some(format!("req-{i}")),
+                            is_factory_paused: false,
                         })
                         .collect();
                     cx.notify();

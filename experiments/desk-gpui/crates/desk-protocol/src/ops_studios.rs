@@ -323,10 +323,130 @@ pub struct FactoryItemRecord {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostMergeResult {
+    Watching,
+    Passed,
+    Failed,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostMergeSignalSource {
+    Ci,
+    Deployment,
+    Health,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostMergeRevertCheck {
+    Pending,
+    Exact,
+    Different,
+    Conflict,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostMergeHumanReason {
+    RepoChanged,
+    PreviousNotGreen,
+    LaterMerge,
+    MigrationChanged,
+    ProtectedPath,
+    IsRevert,
+    MultiCommitRebase,
+    GhUnavailable,
+    GhPermission,
+    Conflict,
+    CreateFailed,
+    RevertClosed,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostMergeRevert {
+    pub number: u64,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub url: String,
+    #[serde(default)]
+    pub check: PostMergeRevertCheck,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostMergeState {
+    #[serde(default)]
+    pub result: PostMergeResult,
+    #[serde(default)]
+    pub source: Option<PostMergeSignalSource>,
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub until: Option<String>,
+    #[serde(default)]
+    pub human_reason: Option<PostMergeHumanReason>,
+    #[serde(default)]
+    pub deployment_record: Option<String>,
+    #[serde(default)]
+    pub revert: Option<PostMergeRevert>,
+}
+
+impl PostMergeState {
+    pub fn has_no_deployment_record(&self) -> bool {
+        self.deployment_record.as_deref() == Some("none")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostMergeWatchSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub environments: Vec<String>,
+    #[serde(default)]
+    pub health_url: Option<String>,
+    #[serde(default)]
+    pub migration_paths: Option<Vec<String>>,
+}
+
+impl PostMergeWatchSettings {
+    pub fn from_limits(limits: Option<&Value>) -> Option<Self> {
+        let raw = limits?.get("postMergeWatch")?;
+        if raw.is_null() {
+            return None;
+        }
+        serde_json::from_value(raw.clone()).ok()
+    }
+}
+
 impl FactoryItemRecord {
     pub fn pending_spot_check_at(&self) -> Option<&str> {
         pending_spot_check_sample(&self.item["spotCheck"])
             .filter(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok())
+    }
+
+    pub fn post_merge(&self) -> Option<PostMergeState> {
+        let raw = self.item.get("postMerge")?;
+        if raw.is_null() {
+            return None;
+        }
+        Some(serde_json::from_value(raw.clone()).unwrap_or_default())
     }
 }
 
@@ -2803,5 +2923,163 @@ mod tests {
             .to_string(),
         };
         assert_eq!(parse_vision_conflict(&other), None);
+    }
+
+    #[test]
+    fn post_merge_state_decodes_known_and_unknown_values_fail_closed() {
+        let watching: FactoryItemRecord = serde_json::from_value(json!({
+            "id": "item-950",
+            "stage": "watching",
+            "workKey": "issue:950",
+            "item": {
+                "postMerge": {
+                    "result": "watching",
+                    "source": null,
+                    "since": "2026-12-27T00:00:00Z",
+                    "until": "2026-12-27T02:00:00Z",
+                    "humanReason": null,
+                    "deploymentRecord": null,
+                    "revert": null
+                }
+            }
+        }))
+        .expect("deserialize watching item");
+        let pm = watching.post_merge().expect("postMerge");
+        assert_eq!(pm.result, PostMergeResult::Watching);
+        assert_eq!(pm.source, None);
+        assert!(!pm.has_no_deployment_record());
+        assert_eq!(pm.revert, None);
+
+        let failed: FactoryItemRecord = serde_json::from_value(json!({
+            "id": "item-951",
+            "stage": "watching",
+            "item": {
+                "postMerge": {
+                    "result": "failed",
+                    "source": "deployment",
+                    "since": "2026-12-27T00:00:00Z",
+                    "until": "2026-12-27T02:00:00Z",
+                    "humanReason": "conflict",
+                    "deploymentRecord": "none",
+                    "revert": {
+                        "number": 42,
+                        "url": "https://github.com/org/repo/pull/42",
+                        "check": "exact"
+                    }
+                }
+            }
+        }))
+        .expect("deserialize failed item");
+        let pm_failed = failed.post_merge().expect("postMerge failed");
+        assert_eq!(pm_failed.result, PostMergeResult::Failed);
+        assert_eq!(pm_failed.source, Some(PostMergeSignalSource::Deployment));
+        assert_eq!(pm_failed.human_reason, Some(PostMergeHumanReason::Conflict));
+        assert!(pm_failed.has_no_deployment_record());
+        let revert = pm_failed.revert.expect("revert");
+        assert_eq!(revert.number, 42);
+        assert_eq!(revert.check, PostMergeRevertCheck::Exact);
+
+        let unknown: FactoryItemRecord = serde_json::from_value(json!({
+            "id": "item-952",
+            "stage": "merged",
+            "item": {
+                "postMerge": {
+                    "result": "future_state",
+                    "source": "future_signal",
+                    "humanReason": "future_reason",
+                    "deploymentRecord": "future_record",
+                    "revert": {
+                        "number": 9,
+                        "url": "https://github.com/org/repo/pull/9",
+                        "check": "future_check"
+                    }
+                }
+            }
+        }))
+        .expect("deserialize unknown item");
+        let pm_unknown = unknown.post_merge().expect("postMerge unknown");
+        assert_eq!(pm_unknown.result, PostMergeResult::Unknown);
+        assert_eq!(pm_unknown.source, Some(PostMergeSignalSource::Unknown));
+        assert_eq!(pm_unknown.human_reason, Some(PostMergeHumanReason::Unknown));
+        assert!(!pm_unknown.has_no_deployment_record());
+        assert_eq!(
+            pm_unknown.revert.expect("revert").check,
+            PostMergeRevertCheck::Unknown
+        );
+
+        let absent: FactoryItemRecord = serde_json::from_value(json!({
+            "id": "item-953",
+            "stage": "merged",
+            "item": {}
+        }))
+        .expect("deserialize absent item");
+        assert_eq!(absent.post_merge(), None);
+
+        let null_field: FactoryItemRecord = serde_json::from_value(json!({
+            "id": "item-954",
+            "stage": "merged",
+            "item": { "postMerge": null }
+        }))
+        .expect("deserialize null postMerge item");
+        assert_eq!(null_field.post_merge(), None);
+
+        let malformed: FactoryItemRecord = serde_json::from_value(json!({
+            "id": "item-955",
+            "stage": "watching",
+            "item": { "postMerge": "corrupt" }
+        }))
+        .expect("deserialize malformed postMerge item");
+        assert_eq!(
+            malformed.post_merge().expect("fail-closed unknown").result,
+            PostMergeResult::Unknown
+        );
+
+        let legacy_no_record_field: FactoryItemRecord = serde_json::from_value(json!({
+            "id": "item-956",
+            "stage": "merged",
+            "item": { "postMerge": { "result": "unknown" } }
+        }))
+        .expect("deserialize legacy postMerge");
+        let legacy = legacy_no_record_field.post_merge().expect("legacy");
+        assert_eq!(legacy.result, PostMergeResult::Unknown);
+        assert!(!legacy.has_no_deployment_record());
+    }
+
+    #[test]
+    fn post_merge_watch_settings_distinguishes_null_and_empty_migration_paths() {
+        let unknown_paths = json!({
+            "postMergeWatch": {
+                "enabled": true,
+                "environments": ["production"],
+                "healthUrl": "https://example.com/healthz",
+                "migrationPaths": null
+            }
+        });
+        let parsed = PostMergeWatchSettings::from_limits(Some(&unknown_paths)).expect("settings");
+        assert!(parsed.enabled);
+        assert_eq!(parsed.environments, vec!["production".to_string()]);
+        assert_eq!(
+            parsed.health_url.as_deref(),
+            Some("https://example.com/healthz")
+        );
+        assert_eq!(parsed.migration_paths, None);
+
+        let no_migrations = json!({
+            "postMergeWatch": {
+                "enabled": true,
+                "environments": [],
+                "healthUrl": null,
+                "migrationPaths": []
+            }
+        });
+        let parsed_empty =
+            PostMergeWatchSettings::from_limits(Some(&no_migrations)).expect("settings empty");
+        assert_eq!(parsed_empty.migration_paths, Some(Vec::new()));
+
+        assert_eq!(PostMergeWatchSettings::from_limits(None), None);
+        assert_eq!(
+            PostMergeWatchSettings::from_limits(Some(&json!({ "dailyBudgetUsd": 10 }))),
+            None
+        );
     }
 }

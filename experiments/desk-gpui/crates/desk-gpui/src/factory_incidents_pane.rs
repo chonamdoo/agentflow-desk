@@ -17,7 +17,9 @@ use desk_protocol::{
     Capabilities, CapabilityId, DeskClient, FactoryAdmitRequest, FactoryAutonomyMode,
     FactoryItemRecord, FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState,
     FactoryScorecard, FactoryWorkerStatus, IncidentRecordEntry, IncidentsStoreResponse,
-    ProjectVisionResponse, ProjectVisionSave, is_capability_available, parse_vision_conflict,
+    PostMergeHumanReason, PostMergeResult, PostMergeRevertCheck, PostMergeSignalSource,
+    PostMergeState, PostMergeWatchSettings, ProjectVisionResponse, ProjectVisionSave,
+    is_capability_available, parse_vision_conflict,
 };
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -354,6 +356,102 @@ pub fn factory_spec_approval_badge(item: &FactoryItemRecord) -> Option<(&'static
         "changes_requested" => Some(("계획 수정 요청", StatusTone::Failed)),
         "approved" => Some(("계획 승인됨", StatusTone::Done)),
         _ => None,
+    }
+}
+
+pub fn post_merge_result_badge(result: PostMergeResult) -> (&'static str, StatusTone) {
+    match result {
+        PostMergeResult::Watching => ("감시 중", StatusTone::Running),
+        PostMergeResult::Passed => ("통과", StatusTone::Done),
+        PostMergeResult::Failed => ("실패", StatusTone::Failed),
+        PostMergeResult::Unknown => ("확인 못 함", StatusTone::Needs),
+    }
+}
+
+pub fn post_merge_signal_label_ko(source: PostMergeSignalSource) -> &'static str {
+    match source {
+        PostMergeSignalSource::Ci => "CI",
+        PostMergeSignalSource::Deployment => "배포",
+        PostMergeSignalSource::Health => "서비스 응답",
+        PostMergeSignalSource::Unknown => "확인 못 함",
+    }
+}
+
+pub fn post_merge_revert_check_label_ko(check: PostMergeRevertCheck) -> &'static str {
+    match check {
+        PostMergeRevertCheck::Exact => "이 병합을 그대로 되돌리는 내용입니다",
+        PostMergeRevertCheck::Pending => "비교 확인 중",
+        PostMergeRevertCheck::Different => "이 병합만 되돌리는 내용과 다릅니다",
+        PostMergeRevertCheck::Conflict => "기본 브랜치와 충돌",
+        PostMergeRevertCheck::Unknown => "확인 못 함",
+    }
+}
+
+pub fn post_merge_human_reason_ko(reason: PostMergeHumanReason) -> &'static str {
+    match reason {
+        PostMergeHumanReason::RepoChanged => {
+            "프로젝트의 GitHub 저장소가 바뀌어 이 병합은 더 확인하지 않습니다."
+        }
+        PostMergeHumanReason::PreviousNotGreen => {
+            "되돌리기 PR을 만들지 않았습니다. 바로 전 커밋이 통과였는지 확인되지 않았습니다."
+        }
+        PostMergeHumanReason::LaterMerge => {
+            "되돌리기 PR을 만들지 않았습니다. 이 병합 뒤 다른 커밋이 들어왔거나 없다고 확인하지 못했습니다."
+        }
+        PostMergeHumanReason::MigrationChanged => {
+            "되돌리기 PR을 만들지 않았습니다. DB 마이그레이션을 바꿨거나 안 바꿨다고 확인하지 못했습니다."
+        }
+        PostMergeHumanReason::ProtectedPath => {
+            "되돌리기 PR을 만들지 않았습니다. 보호 경로를 바꿨거나 안 바꿨다고 확인하지 못했습니다."
+        }
+        PostMergeHumanReason::IsRevert => {
+            "되돌리기 PR을 만들지 않았습니다. 이 병합이 이미 되돌리기이거나 아니라고 확인하지 못했습니다."
+        }
+        PostMergeHumanReason::MultiCommitRebase => {
+            "되돌리기 PR을 만들지 않았습니다. 여러 커밋을 옮긴 rebase 병합일 수 있습니다."
+        }
+        PostMergeHumanReason::GhUnavailable => {
+            "되돌리기 PR을 만들지 못했습니다. GitHub CLI(gh)가 없거나 되돌리기 명령을 지원하지 않습니다."
+        }
+        PostMergeHumanReason::GhPermission => {
+            "되돌리기 PR을 만들지 못했습니다. gh 로그인과 저장소 쓰기 권한을 확인하세요."
+        }
+        PostMergeHumanReason::Conflict => {
+            "되돌리기 PR을 만들지 못했습니다. 되돌리면 충돌이 납니다."
+        }
+        PostMergeHumanReason::CreateFailed => {
+            "되돌리기 PR이 만들어졌는지 확인하지 못했습니다. GitHub에서 직접 확인하세요."
+        }
+        PostMergeHumanReason::RevertClosed => {
+            "되돌리기 PR이 닫혔습니다. 다시 열면 이어서 확인합니다."
+        }
+        PostMergeHumanReason::Unknown => "확인 못 함",
+    }
+}
+
+pub fn factory_paused_reason_ko(reason: &str) -> String {
+    match reason.trim() {
+        "regression" => {
+            "병합 뒤 실패가 확인돼 공장을 멈췄어요. 원인과 되돌리기 PR을 확인한 뒤 다시 시작하세요."
+                .to_string()
+        }
+        "daily_budget" => "하루 예산을 다 써서 공장을 멈췄어요.".to_string(),
+        "daily_budget_required" => "하루 예산이 설정되지 않아 공장을 멈췄어요.".to_string(),
+        "failures" => "연속으로 실패해 공장을 멈췄어요.".to_string(),
+        other => format!("일시정지 사유: {other}"),
+    }
+}
+
+pub fn post_merge_safe_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    crate::evidence_decision_card::is_safe_evidence_link_url(trimmed).then(|| trimmed.to_string())
+}
+
+pub fn post_merge_migration_paths_label_ko(paths: Option<&[String]>) -> String {
+    match paths {
+        None => "알 수 없음 (자동 되돌리기 안 만듦)".to_string(),
+        Some([]) => "없음".to_string(),
+        Some(list) => list.join(", "),
     }
 }
 
@@ -1730,6 +1828,7 @@ pub fn factory_stage_badge(stage: &str) -> (&'static str, StatusTone) {
         "queued" => ("대기 중", StatusTone::Idle),
         "ignored" => ("무시됨", StatusTone::Idle),
         "scouting" | "building" | "verifying" => ("진행 중", StatusTone::Running),
+        "watching" => ("감시 중", StatusTone::Running),
         "reviewing" => ("검토 중", StatusTone::Needs),
         "held" => ("보류", StatusTone::Needs),
         "merged" | "shipped" => ("머지됨", StatusTone::Merged),
@@ -2020,6 +2119,13 @@ impl FactoryIncidentsPane {
 
     pub fn incident_publish_supported(&self) -> bool {
         is_incident_publish_supported(self.capabilities.as_ref(), self.incidents_store.as_ref())
+    }
+
+    pub fn post_merge_watch_available(&self) -> bool {
+        is_capability_available(
+            self.capabilities.as_ref(),
+            CapabilityId::FactoryRegressionWatch,
+        )
     }
 
     pub fn is_busy(&self) -> bool {
@@ -4768,6 +4874,237 @@ impl FactoryIncidentsPane {
         self.probe_children("fi-spec-approval-section", row)
     }
 
+    pub(crate) fn render_post_merge_watch_settings_row(
+        &self,
+        palette: &'static ThemePalette,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        if !self.post_merge_watch_available() {
+            return None;
+        }
+        let settings = PostMergeWatchSettings::from_limits(self.effective_factory_limits())
+            .unwrap_or_default();
+        let (badge_label, badge_tone) = if settings.enabled {
+            ("켜짐", StatusTone::Done)
+        } else {
+            ("꺼짐", StatusTone::Idle)
+        };
+        let envs = if settings.environments.is_empty() {
+            "지정 안 됨".to_string()
+        } else {
+            settings.environments.join(", ")
+        };
+        let health = settings
+            .health_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("지정 안 됨")
+            .to_string();
+        let migrations = post_merge_migration_paths_label_ko(settings.migration_paths.as_deref());
+        Some(
+            div()
+                .id("fi-post-merge-settings")
+                .w_full()
+                .px(px(space::legacy::PX11))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S1_5U))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child("병합 뒤 배포 감시"),
+                                )
+                                .child(
+                                    status_pill(palette, "•", badge_label, badge_tone)
+                                        .flex_shrink_0(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(type_scale::XS3))
+                                .text_color(rgb(palette.fg3))
+                                .child("읽기 전용 · 웹에서 변경"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(format!(
+                            "배포 환경: {envs} · 서비스 응답: {health} · 마이그레이션 경로: {migrations}"
+                        )),
+                ),
+        )
+    }
+
+    pub(crate) fn render_post_merge_watch_card(
+        &self,
+        ix: usize,
+        post_merge: &PostMergeState,
+        palette: &'static ThemePalette,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (label, tone) = post_merge_result_badge(post_merge.result);
+        let source_line = post_merge
+            .source
+            .map(|src| format!("실패 신호: {}", post_merge_signal_label_ko(src)));
+        let time_line = match (
+            post_merge.since.as_deref().filter(|s| !s.trim().is_empty()),
+            post_merge.until.as_deref().filter(|s| !s.trim().is_empty()),
+        ) {
+            (Some(since), Some(until)) => Some(format!("시작 {since} · 기한 {until}")),
+            (Some(since), None) => Some(format!("시작 {since}")),
+            (None, Some(until)) => Some(format!("기한 {until}")),
+            (None, None) => None,
+        };
+        let no_deployment = post_merge.has_no_deployment_record();
+        let reason_line = post_merge.human_reason.map(post_merge_human_reason_ko);
+        let revert = post_merge.revert.as_ref();
+
+        div()
+            .id(("fi-post-merge-card", ix))
+            .w_full()
+            .px(px(space::S3U))
+            .py(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("병합 뒤 배포 감시"),
+                    )
+                    .child(status_pill(palette, "•", label, tone).flex_shrink_0()),
+            )
+            .when_some(source_line, |d, line| {
+                d.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(line),
+                )
+            })
+            .when_some(time_line, |d, line| {
+                d.child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(type_scale::XS3))
+                        .text_color(rgb(palette.fg3))
+                        .child(line),
+                )
+            })
+            .when(no_deployment, |d| {
+                d.child(
+                    div()
+                        .id(("fi-post-merge-no-deployment", ix))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("배포 기록 없음"),
+                )
+            })
+            .when_some(reason_line, |d, line| {
+                d.child(
+                    div()
+                        .id(("fi-post-merge-reason", ix))
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(line),
+                )
+            })
+            .when_some(revert, |d, rev| {
+                let pr_label = format!("되돌리기 PR #{}", rev.number);
+                let check_label = post_merge_revert_check_label_ko(rev.check);
+                let safe_url = post_merge_safe_url(&rev.url);
+                d.child(
+                    div()
+                        .id(("fi-post-merge-revert", ix))
+                        .w_full()
+                        .px(px(space::S2_5U))
+                        .py(px(space::S1_5U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S2U))
+                        .child(match safe_url {
+                            Some(url) => render_secondary_button(
+                                ("fi-post-merge-revert-link", ix),
+                                pr_label,
+                                palette,
+                            )
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
+                            .text_color(rgb(palette.fg))
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(&url);
+                            })
+                            .into_any_element(),
+                            None => div()
+                                .id(("fi-post-merge-revert-link", ix))
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .child(pr_label)
+                                .into_any_element(),
+                        })
+                        .child(
+                            div()
+                                .id(("fi-post-merge-revert-check", ix))
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .child(check_label),
+                        ),
+                )
+            })
+    }
+
     pub(crate) fn render_factory_digests_section(
         &self,
         palette: &'static ThemePalette,
@@ -4968,6 +5305,11 @@ impl FactoryIncidentsPane {
             ),
         };
 
+        let paused_banner = loop_record
+            .filter(|rec| rec.state.trim() == "paused")
+            .and_then(FactoryLoopRecord::paused_reason)
+            .map(factory_paused_reason_ko);
+        let post_merge_available = self.post_merge_watch_available();
         let factory_flow_steps = factory_flow_steps(
             loop_record.map(|l| l.state.as_str()),
             vision_summary.filled_sections,
@@ -5002,6 +5344,23 @@ impl FactoryIncidentsPane {
                 })
                 .when_some(self.render_factory_worker_status(palette), |d, line| {
                     d.child(line)
+                })
+                .when_some(paused_banner, |d, reason_text| {
+                    d.child(
+                        div()
+                            .id("fi-paused-reason-banner")
+                            .w_full()
+                            .px(px(space::S3U))
+                            .py(px(space::S2U))
+                            .rounded(px(radius::MD))
+                            .bg(palette.tint_bg(palette.needs))
+                            .border_1()
+                            .border_color(palette.tint_border(palette.needs))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_UI))
+                            .text_color(rgb(palette.fg))
+                            .child(reason_text),
+                    )
                 })
                 .child(
                     div()
@@ -5051,6 +5410,9 @@ impl FactoryIncidentsPane {
                 )
                 .child(daily_budget_section)
                 .child(self.render_spec_approval_toggle_row(palette, cx))
+                .when_some(self.render_post_merge_watch_settings_row(palette), |d, row| {
+                    d.child(row)
+                })
                 .when(vision_is_empty, |d| {
                     d.child(
                         div()
@@ -5275,6 +5637,7 @@ impl FactoryIncidentsPane {
                 let id_spec_ok = item.id.clone();
                 let id_spec_req = item.id.clone();
                 let is_sample = item.item.get("spotCheck").is_some_and(Value::is_object);
+                let post_merge = post_merge_available.then(|| item.post_merge()).flatten();
                 let sample = item.pending_spot_check_at();
                 let editing = self
                     .spot_check_target
@@ -5586,6 +5949,9 @@ impl FactoryIncidentsPane {
                                         )
                                     }),
                             )
+                            .when_some(post_merge, |d, pm| {
+                                d.child(self.render_post_merge_watch_card(ix, &pm, palette))
+                            })
                             .when(editing, |d| {
                                 d.child(self.render_input_box(
                                     "fi-spot-note",
@@ -8939,5 +9305,131 @@ mod tests {
             store.as_ref()
         ));
         assert!(!super::is_incident_publish_supported(None, store.as_ref()));
+    }
+
+    #[test]
+    fn post_merge_watch_copy_helpers_map_known_values_and_fail_closed() {
+        assert_eq!(
+            super::post_merge_result_badge(super::PostMergeResult::Watching),
+            ("감시 중", super::StatusTone::Running)
+        );
+        assert_eq!(
+            super::post_merge_result_badge(super::PostMergeResult::Passed),
+            ("통과", super::StatusTone::Done)
+        );
+        assert_eq!(
+            super::post_merge_result_badge(super::PostMergeResult::Failed),
+            ("실패", super::StatusTone::Failed)
+        );
+        assert_eq!(
+            super::post_merge_result_badge(super::PostMergeResult::Unknown),
+            ("확인 못 함", super::StatusTone::Needs)
+        );
+
+        assert_eq!(
+            super::post_merge_signal_label_ko(super::PostMergeSignalSource::Ci),
+            "CI"
+        );
+        assert_eq!(
+            super::post_merge_signal_label_ko(super::PostMergeSignalSource::Deployment),
+            "배포"
+        );
+        assert_eq!(
+            super::post_merge_signal_label_ko(super::PostMergeSignalSource::Health),
+            "서비스 응답"
+        );
+        assert_eq!(
+            super::post_merge_signal_label_ko(super::PostMergeSignalSource::Unknown),
+            "확인 못 함"
+        );
+
+        assert_eq!(
+            super::post_merge_revert_check_label_ko(super::PostMergeRevertCheck::Exact),
+            "이 병합을 그대로 되돌리는 내용입니다"
+        );
+        assert_eq!(
+            super::post_merge_revert_check_label_ko(super::PostMergeRevertCheck::Pending),
+            "비교 확인 중"
+        );
+        assert_eq!(
+            super::post_merge_revert_check_label_ko(super::PostMergeRevertCheck::Different),
+            "이 병합만 되돌리는 내용과 다릅니다"
+        );
+        assert_eq!(
+            super::post_merge_revert_check_label_ko(super::PostMergeRevertCheck::Conflict),
+            "기본 브랜치와 충돌"
+        );
+        assert_eq!(
+            super::post_merge_revert_check_label_ko(super::PostMergeRevertCheck::Unknown),
+            "확인 못 함"
+        );
+
+        assert_eq!(
+            super::post_merge_human_reason_ko(super::PostMergeHumanReason::Unknown),
+            "확인 못 함"
+        );
+        assert!(
+            super::post_merge_human_reason_ko(super::PostMergeHumanReason::RepoChanged)
+                .contains("저장소가 바뀌어")
+        );
+
+        let paused_regression = super::factory_paused_reason_ko("regression");
+        assert!(paused_regression.contains("병합 뒤 실패"));
+        assert!(!paused_regression.contains("Paused:"));
+
+        assert!(super::post_merge_safe_url("https://github.com/org/repo/pull/12").is_some());
+        assert!(super::post_merge_safe_url("javascript:alert(1)").is_none());
+        assert!(super::post_merge_safe_url("file:///etc/passwd").is_none());
+
+        assert_eq!(
+            super::post_merge_migration_paths_label_ko(None),
+            "알 수 없음 (자동 되돌리기 안 만듦)"
+        );
+        assert_eq!(
+            super::post_merge_migration_paths_label_ko(Some(&[])),
+            "없음"
+        );
+        assert_eq!(
+            super::post_merge_migration_paths_label_ko(Some(&[
+                "migrations/**".to_string(),
+                "db/migrate/**".to_string(),
+            ])),
+            "migrations/**, db/migrate/**"
+        );
+    }
+
+    #[test]
+    fn factory_limits_builders_preserve_post_merge_watch_object() {
+        let initial = serde_json::json!({
+            "dailyBudgetUsd": 25.0,
+            "postMergeWatch": {
+                "enabled": true,
+                "environments": ["production"],
+                "healthUrl": "https://example.com/health",
+                "migrationPaths": []
+            }
+        });
+        let updated_budget =
+            super::build_daily_budget_limits(Some(&initial), Some(40.0)).expect("budget");
+        assert_eq!(updated_budget["postMergeWatch"], initial["postMergeWatch"]);
+
+        let updated_spec = super::build_autonomy_payload_with_spec_approval(
+            super::FactoryAutonomyMode::SoftwareFactory,
+            Some(&initial),
+            true,
+        );
+        assert_eq!(
+            updated_spec["limits"]["postMergeWatch"],
+            initial["postMergeWatch"]
+        );
+
+        let updated_mode = super::build_autonomy_mode_payload(
+            super::FactoryAutonomyMode::Assisted,
+            Some(&initial),
+        );
+        assert_eq!(
+            updated_mode["limits"]["postMergeWatch"],
+            initial["postMergeWatch"]
+        );
     }
 }

@@ -10,7 +10,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{DeskClient, DeskConfig};
+use desk_protocol::{
+    CapabilityId, CapabilityState, CapabilityUnavailableReason, DeskClient, DeskConfig, DeskError,
+    is_capability_available, resolve_capability_state,
+};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
@@ -380,4 +383,116 @@ async fn real_server_desk_client_add_project_by_path_detailed_journey() {
             .unwrap_or("")
             .contains("AGENT_FLOW_STATE_ROOT")
     );
+}
+
+#[tokio::test]
+async fn real_server_reports_regression_watch_gate_factory_state_and_resume() {
+    let root_guard = temp_dir("post-merge-watch");
+    let root = &root_guard.0;
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = root.join("user-home");
+    let repo_dir = root.join("sample-repo");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir .git");
+
+    let srv = spawn_isolated_server(root, &data_dir, &lock_dir, &home_dir, None).await;
+    let client = DeskClient::new(DeskConfig::new(&srv.base_url, TEST_TOKEN).unwrap()).unwrap();
+
+    let snapshot = client.get_snapshot().await.expect("get snapshot");
+    let caps = snapshot.capabilities.expect("snapshot capabilities");
+    let state = resolve_capability_state(Some(&caps), CapabilityId::FactoryRegressionWatch);
+    assert_eq!(
+        state,
+        Some(CapabilityState::Unavailable {
+            reason: CapabilityUnavailableReason::Disabled,
+        })
+    );
+    assert!(!is_capability_available(
+        Some(&caps),
+        CapabilityId::FactoryRegressionWatch
+    ));
+
+    let http = reqwest::Client::new();
+    let enable_resp = http
+        .patch(format!("{}/api/settings", srv.base_url))
+        .bearer_auth(TEST_TOKEN)
+        .json(&json!({ "factory": { "enabled": true } }))
+        .send()
+        .await
+        .expect("enable factory settings");
+    assert!(
+        enable_resp.status().is_success(),
+        "PATCH /api/settings failed: {}",
+        enable_resp.status()
+    );
+
+    let project_id = "pm-watch-proj".to_string();
+    let create_resp = http
+        .post(format!("{}/api/projects", srv.base_url))
+        .bearer_auth(TEST_TOKEN)
+        .json(&json!({
+            "id": project_id,
+            "name": "post-merge-test",
+            "path": repo_dir.display().to_string(),
+        }))
+        .send()
+        .await
+        .expect("create project request");
+    assert!(
+        create_resp.status().is_success(),
+        "POST /api/projects failed: {}",
+        create_resp.status()
+    );
+
+    let err = client
+        .set_project_autonomy(
+            &project_id,
+            &json!({
+                "mode": "assisted",
+                "limits": {
+                    "postMergeWatch": {
+                        "enabled": true,
+                        "environments": ["production"],
+                        "healthUrl": null,
+                        "migrationPaths": []
+                    }
+                }
+            }),
+        )
+        .await
+        .expect_err("server must reject postMergeWatch.enabled while flag is disabled");
+    match err {
+        DeskError::HttpStatus { status, message } => {
+            assert_eq!(status, 503, "unexpected status {status}: {message}");
+            assert!(
+                message.contains("capability_unavailable"),
+                "expected capability_unavailable in {message}"
+            );
+        }
+        other => panic!("expected HttpStatus 503, got {other:?}"),
+    }
+
+    let factory_state = client
+        .get_factory_state(&project_id)
+        .await
+        .expect("get factory state");
+    assert_eq!(factory_state.project_id, project_id);
+    for item in &factory_state.items {
+        assert_eq!(item.post_merge(), None);
+    }
+
+    let stopped = client
+        .trigger_factory_control(&project_id, "kill-switch", Some(&json!({ "active": true })))
+        .await
+        .expect("kill-switch");
+    assert_eq!(stopped.state, "stopped");
+
+    let resumed = client
+        .trigger_factory_control(&project_id, "factory/resume", None)
+        .await
+        .expect("factory resume");
+    assert_ne!(resumed.state, "paused");
 }

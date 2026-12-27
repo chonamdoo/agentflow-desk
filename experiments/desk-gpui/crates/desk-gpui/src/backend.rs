@@ -20382,6 +20382,7 @@ Idle: 2
             project_id: Some("proj-1".to_string()),
             session_id: None,
             request_id: None,
+            is_factory_paused: false,
         };
         backend.decide_inbox(af_item.clone(), true);
         backend.dismiss_inbox(af_item.id.clone());
@@ -21946,6 +21947,7 @@ Idle: 2
             project_id: Some("proj-1".to_string()),
             session_id: None,
             request_id: None,
+            is_factory_paused: false,
         };
         backend.decide_inbox(spec_item.clone(), true);
 
@@ -21959,6 +21961,7 @@ Idle: 2
             project_id: Some("proj-1".to_string()),
             session_id: Some("sess-9".to_string()),
             request_id: Some("req-9".to_string()),
+            is_factory_paused: false,
         };
         backend.decide_inbox(question_item.clone(), true);
 

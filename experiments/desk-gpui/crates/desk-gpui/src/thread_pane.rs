@@ -15822,6 +15822,7 @@ mod tests {
             project_id: None,
             session_id: Some("sess-1".to_string()),
             request_id: Some("req-1".to_string()),
+            is_factory_paused: false,
         };
 
         let rejected = FoldedApprovalRecord::from_inline_decision(&item.id, &item.title, false);

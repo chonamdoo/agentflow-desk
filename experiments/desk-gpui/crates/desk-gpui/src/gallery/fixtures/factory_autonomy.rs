@@ -1,8 +1,8 @@
 use std::sync::{Arc, OnceLock};
 
 use desk_protocol::{
-    FactoryLoopRecord, FactoryProjectState, FactoryStartThrottle, FactoryThrottleReason,
-    FactoryWorkerRefusal,
+    Capabilities, CapabilityId, CapabilityState, FactoryItemRecord, FactoryLoopRecord,
+    FactoryProjectState, FactoryStartThrottle, FactoryThrottleReason, FactoryWorkerRefusal,
 };
 use gpui::{AppContext, IntoElement, ParentElement, Styled, div};
 use serde_json::{Value, json};
@@ -107,6 +107,26 @@ pub const ENTRIES: &[GalleryEntry] = &[
         expect: Some(expected_budget_missing),
         min_nodes: None,
     },
+    GalleryEntry {
+        screen: ScreenId::FactoryAutonomy,
+        state: "post-merge-watch-failed",
+        class: StateClass::Blocked,
+        build: post_merge_watch_failed,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| {
+            vec![
+                "병합 뒤 배포 감시".into(),
+                "읽기 전용 · 웹에서 변경".into(),
+                "배포 기록 없음".into(),
+                "되돌리기 PR #42".into(),
+                "이 병합을 그대로 되돌리는 내용입니다".into(),
+                "!text:Paused: regression".into(),
+            ]
+        }),
+        min_nodes: None,
+    },
 ];
 
 fn gallery_runtime() -> Arc<Runtime> {
@@ -149,6 +169,94 @@ fn budget_set(fx: &mut FixtureCx) -> GalleryView {
 
 fn budget_missing(fx: &mut FixtureCx) -> GalleryView {
     pane_view(fx, "manual", None, None, FactoryProjectState::default())
+}
+
+fn post_merge_watch_failed(fx: &mut FixtureCx) -> GalleryView {
+    let theme = fx.theme;
+    let factory_stop = fx.app.new(|_| FactoryStopControl::new(|_| false));
+    let pane = fx.app.new(|cx| {
+        let mut pane = FactoryIncidentsPane::new(cx, gallery_runtime(), factory_stop);
+        pane.set_theme(theme, cx);
+        let mut caps = Capabilities::default();
+        caps.items.insert(
+            CapabilityId::FactoryRegressionWatch.id().to_string(),
+            CapabilityState::Available,
+        );
+        pane.set_capabilities(Some(caps), cx);
+        pane.set_context(
+            None,
+            Some("proj-demo".to_string()),
+            Some("데모 프로젝트".to_string()),
+            Some("software_factory"),
+            cx,
+        );
+        let limits = json!({
+            "dailyBudgetUsd": 25.0,
+            "postMergeWatch": {
+                "enabled": true,
+                "environments": ["production"],
+                "healthUrl": "https://example.com/healthz",
+                "migrationPaths": []
+            }
+        });
+        pane.sync_snapshot_autonomy(Some("software_factory"), Some(limits), cx);
+        pane.seed_fixtures(
+            Some(FactoryProjectState {
+                project_id: "proj-demo".to_string(),
+                loop_state: Some(FactoryLoopRecord {
+                    project_id: "proj-demo".to_string(),
+                    state: "paused".to_string(),
+                    loop_data: json!({
+                        "mode": "software_factory",
+                        "pausedReason": "regression",
+                        "spendToday": 4.25
+                    }),
+                    updated_at: "2026-12-27T00:00:00Z".to_string(),
+                }),
+                items: vec![FactoryItemRecord {
+                    id: "item-950".to_string(),
+                    stage: "watching".to_string(),
+                    work_key: "issue:950".to_string(),
+                    item: json!({
+                        "title": "결제 웹훅 재시도 보강",
+                        "postMerge": {
+                            "result": "failed",
+                            "source": "ci",
+                            "since": "2026-12-27T00:00:00Z",
+                            "until": "2026-12-27T02:00:00Z",
+                            "humanReason": null,
+                            "deploymentRecord": "none",
+                            "revert": {
+                                "number": 42,
+                                "url": "https://github.com/org/repo/pull/42",
+                                "check": "exact"
+                            }
+                        }
+                    }),
+                    created_at: "2026-12-27T00:00:00Z".to_string(),
+                    updated_at: "2026-12-27T00:10:00Z".to_string(),
+                }],
+                ..FactoryProjectState::default()
+            }),
+            None,
+            VISION_STARTER_TEMPLATE,
+            None,
+        );
+        pane.set_tab(FactoryIncidentsTab::Factory, cx);
+        pane
+    });
+    Box::new(move || {
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(pane.clone())
+            .into_any_element()
+    })
 }
 
 fn pane_view(
