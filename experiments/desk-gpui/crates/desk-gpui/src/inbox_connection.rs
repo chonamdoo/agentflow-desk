@@ -94,6 +94,10 @@ impl InboxConnection {
         !self.is_live() || self.tools_unread
     }
 
+    pub fn mark_tools_loaded(&mut self) {
+        self.tools_unread = false;
+    }
+
     pub fn see_server(&mut self, server: Option<Arc<str>>) {
         let Some(server) = server else {
             return;
@@ -183,7 +187,7 @@ impl InboxPane {
         self.connection.check_again()
     }
 
-    pub fn finish_recheck(&mut self, round: u64, result: InboxRecheck) -> bool {
+    pub fn finish_recheck(&mut self, round: u64, result: InboxRecheck, apply_tools: bool) -> bool {
         if !self.connection.awaits(round) {
             return false;
         }
@@ -199,9 +203,11 @@ impl InboxPane {
             }
             return first;
         };
-        self.connection.tools_unread = tools.is_none();
-        if let Some(tools) = tools {
-            self.set_tool_approvals(tools);
+        if apply_tools {
+            self.connection.tools_unread = tools.is_none();
+            if let Some(tools) = tools {
+                self.set_tool_approvals(tools);
+            }
         }
         let settled = |id: &str| {
             records

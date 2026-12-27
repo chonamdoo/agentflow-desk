@@ -1425,6 +1425,25 @@ fn should_reload_after_stale_vision_save(
     active_project_id == Some(saved_project_id)
 }
 
+const VISION_CONFLICT_PREVIEW_CHARS: usize = 600;
+
+fn format_vision_conflict_preview(latest: &ProjectVisionResponse) -> String {
+    let text = latest.vision_text();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return "(비어 있음)".to_string();
+    }
+    let total = trimmed.chars().count();
+    if total <= VISION_CONFLICT_PREVIEW_CHARS {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed
+        .chars()
+        .take(VISION_CONFLICT_PREVIEW_CHARS)
+        .collect();
+    format!("{head}\n… 외 {}자", total - VISION_CONFLICT_PREVIEW_CHARS)
+}
+
 fn record_vision_conflict(
     conflict: &mut Option<ProjectVisionResponse>,
     latest: ProjectVisionResponse,
@@ -5599,7 +5618,7 @@ impl FactoryIncidentsPane {
         {
             self.error_message = None;
             self.status_message = Some(
-                "최신 버전을 확인했어요. 작성 중인 초안을 유지했으니 다시 저장해 주세요."
+                "내 초안으로 덮어쓰기 기준을 맞췄어요. 다시 '비전 저장'을 누르면 원격 내용을 덮어씁니다."
                     .to_string(),
             );
             cx.notify();
@@ -5744,7 +5763,13 @@ impl FactoryIncidentsPane {
                             ),
                     )
                     .child(checklist_grid)
-                    .when(has_conflict, |d| {
+                    .when_some(self.vision_conflict_latest.as_ref(), |d, latest| {
+                        let preview = format_vision_conflict_preview(latest);
+                        let rev_suffix = latest
+                            .rev
+                            .as_deref()
+                            .map(|rev| format!(" (rev {rev})"))
+                            .unwrap_or_default();
                         d.child(
                             div()
                                 .w_full()
@@ -5760,7 +5785,21 @@ impl FactoryIncidentsPane {
                                     div()
                                         .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg))
-                                        .child("다른 곳에서 비전 문서가 먼저 수정되었어요. 최신 버전을 확인하기 전에는 덮어쓰기를 막고 있어요."),
+                                        .child(format!(
+                                            "다른 곳에서 비전 문서가 먼저 수정되었어요{rev_suffix}. 아래 원격 최신 내용을 확인한 뒤 처리 방법을 골라 주세요."
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .p(px(space::S2U))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s1))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg2))
+                                        .child(preview),
                                 )
                                 .child(
                                     div()
@@ -5771,7 +5810,7 @@ impl FactoryIncidentsPane {
                                         .child(
                                             render_secondary_button(
                                                 "fi-vision-conflict-keep-draft",
-                                                "내 초안 유지하며 최신 버전 확인",
+                                                "내 초안으로 덮어쓰기",
                                                 palette,
                                             )
                                             .px(px(space::legacy::PX11))
@@ -7940,6 +7979,22 @@ mod tests {
         assert!(conflict.is_some());
         assert_eq!(rev.as_deref(), Some("rev-1"));
         assert_eq!(raw, "초기 문서");
+        assert_eq!(
+            super::format_vision_conflict_preview(&latest),
+            "원격 최신 문서"
+        );
+        let empty = super::ProjectVisionResponse {
+            vision: serde_json::Value::String("   ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(super::format_vision_conflict_preview(&empty), "(비어 있음)");
+        let long = super::ProjectVisionResponse {
+            vision: serde_json::Value::String(
+                "가".repeat(super::VISION_CONFLICT_PREVIEW_CHARS + 20),
+            ),
+            ..Default::default()
+        };
+        assert!(super::format_vision_conflict_preview(&long).contains("… 외 20자"));
 
         let keep_draft =
             super::resolve_vision_conflict_state(&mut conflict, &mut rev, &mut raw, false);

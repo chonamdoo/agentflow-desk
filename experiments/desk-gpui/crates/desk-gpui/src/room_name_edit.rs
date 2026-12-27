@@ -53,6 +53,21 @@ impl RoomNameEdit {
         self.field.read(cx).is_focused(window)
     }
 
+    pub(crate) fn refresh_turn_seq_if_members_unchanged(&mut self, room: &RoomSummary) {
+        refresh_opened_turn_seq_if_unchanged(
+            &self.opened_members,
+            self.opened_coordinator_id.as_deref(),
+            &mut self.opened_turn_seq,
+            room,
+        );
+    }
+
+    pub(crate) fn sync_base_after_conflict(&mut self, room: &RoomSummary) {
+        self.opened_turn_seq = room.turn_seq;
+        self.opened_members = room.member_bot_ids();
+        self.opened_coordinator_id = room.coordinator_bot_id.clone();
+    }
+
     pub(crate) fn edit(&self, members: &[String], cx: &Context<BotsPane>) -> RoomEdit {
         room_edit(
             (
@@ -109,6 +124,19 @@ fn shortcut(
     });
 }
 
+fn refresh_opened_turn_seq_if_unchanged(
+    opened_members: &[String],
+    opened_coordinator_id: Option<&str>,
+    opened_turn_seq: &mut i64,
+    room: &RoomSummary,
+) {
+    if room.member_bot_ids() == opened_members
+        && room.coordinator_bot_id.as_deref() == opened_coordinator_id
+    {
+        *opened_turn_seq = room.turn_seq;
+    }
+}
+
 fn room_edit(
     opened: (&str, &[String], Option<&str>, i64),
     typed_name: &str,
@@ -140,10 +168,56 @@ fn room_edit(
 
 #[cfg(test)]
 mod tests {
-    use super::{RoomEdit, room_edit};
+    use super::{RoomEdit, refresh_opened_turn_seq_if_unchanged, room_edit};
+    use desk_protocol::{RoomMemberRef, RoomSummary};
 
     fn list(ids: &[&str]) -> Vec<String> {
         ids.iter().map(ToString::to_string).collect()
+    }
+
+    fn summary(members: &[&str], coordinator: Option<&str>, turn_seq: i64) -> RoomSummary {
+        RoomSummary {
+            room_id: "r-1".to_string(),
+            name: "배포 팀".to_string(),
+            mode: "pipeline".to_string(),
+            state: "IDLE".to_string(),
+            coordinator_bot_id: coordinator.map(ToString::to_string),
+            turn_seq,
+            members: members
+                .iter()
+                .map(|id| RoomMemberRef::Id((*id).to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn turn_seq_refreshes_when_members_and_coordinator_match() {
+        let opened_members = list(&["a", "b"]);
+        let mut opened_turn_seq = 7;
+        refresh_opened_turn_seq_if_unchanged(
+            &opened_members,
+            Some("a"),
+            &mut opened_turn_seq,
+            &summary(&["a", "b"], Some("a"), 9),
+        );
+        assert_eq!(opened_turn_seq, 9);
+
+        refresh_opened_turn_seq_if_unchanged(
+            &opened_members,
+            Some("a"),
+            &mut opened_turn_seq,
+            &summary(&["b", "a"], Some("a"), 11),
+        );
+        assert_eq!(opened_turn_seq, 9);
+
+        refresh_opened_turn_seq_if_unchanged(
+            &opened_members,
+            Some("a"),
+            &mut opened_turn_seq,
+            &summary(&["a", "b"], Some("b"), 12),
+        );
+        assert_eq!(opened_turn_seq, 9);
     }
 
     #[test]

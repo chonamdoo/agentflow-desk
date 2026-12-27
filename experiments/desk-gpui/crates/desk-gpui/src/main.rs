@@ -7351,7 +7351,9 @@ impl DeskApp {
             round
         });
         if let Some(round) = round {
-            self.backend.recheck_inbox(round);
+            self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
+            let tool_request = self.pending_tool_approvals_seq;
+            self.backend.recheck_inbox(round, tool_request);
         }
     }
 
@@ -7372,7 +7374,9 @@ impl DeskApp {
         self.thread_pane
             .update(cx, |pane, cx| pane.set_inbox_notice(notice, cx));
         if let Some(round) = round {
-            self.backend.recheck_inbox(round);
+            self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
+            let tool_request = self.pending_tool_approvals_seq;
+            self.backend.recheck_inbox(round, tool_request);
         }
     }
 
@@ -7390,6 +7394,7 @@ impl DeskApp {
             pane.clear_tool_approvals_and_queue_on_disconnect();
             cx.notify();
         });
+        self.recalculate_confirm_counts(cx);
     }
 
     fn clear_active_session_surfaces(
@@ -11869,12 +11874,17 @@ impl DeskApp {
                     self.handle_backend_msg(BackendMsg::RetryRemoteAttach, session_slot, cx);
                 }
             }
-            BackendMsg::InboxRechecked { round, result } => {
+            BackendMsg::InboxRechecked {
+                round,
+                tool_request,
+                result,
+            } => {
                 let server = self.backend.inbox_server();
+                let apply_tools = tool_request == self.pending_tool_approvals_seq;
                 let changed = self.inbox_pane.update(cx, |pane, cx| {
                     cx.notify();
                     pane.connection.see_server(server);
-                    pane.finish_recheck(round, result)
+                    pane.finish_recheck(round, result, apply_tools)
                 });
                 if changed {
                     self.recalculate_confirm_counts(cx);
@@ -11892,6 +11902,7 @@ impl DeskApp {
                     match result {
                         Ok(items) => {
                             self.inbox_pane.update(cx, |pane, cx| {
+                                pane.connection.mark_tools_loaded();
                                 pane.set_tool_approvals(items);
                                 if pane.error_message.as_deref() == Some(TOOL_APPROVAL_LOAD_ERROR) {
                                     pane.error_message = None;
@@ -11905,6 +11916,7 @@ impl DeskApp {
                             crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unsupported,
                         ) => {
                             self.inbox_pane.update(cx, |pane, cx| {
+                                pane.connection.mark_tools_loaded();
                                 pane.set_tool_approvals(Vec::new());
                                 if pane.error_message.as_deref() == Some(TOOL_APPROVAL_LOAD_ERROR) {
                                     pane.error_message = None;
@@ -11964,9 +11976,12 @@ impl DeskApp {
                 session_id,
                 result,
             } => {
-                if request == self.queue_load_seq
-                    && self.active_session_id.as_deref() == Some(session_id.as_str())
-                {
+                if crate::thread_pane::should_apply_queue_load(
+                    self.queue_load_seq,
+                    request,
+                    self.active_session_id.as_deref(),
+                    &session_id,
+                ) {
                     self.thread_pane.update(cx, |pane, cx| {
                         match result {
                             Ok(msgs) => pane.apply_queue_loaded(&session_id, msgs),
@@ -11982,6 +11997,10 @@ impl DeskApp {
                 result,
             } => {
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    crate::thread_pane::advance_queue_load_seq_on_action(
+                        &mut self.queue_load_seq,
+                        result.is_ok(),
+                    );
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.apply_queue_action_result(&session_id, &message_id, result);
                         cx.notify();
@@ -18020,6 +18039,7 @@ impl DeskApp {
         self.sync_new_session_modal_runtime(cx);
 
         self.projects = project_overviews;
+        self.recalculate_confirm_counts(cx);
         cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
         let valid_session_ids: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
         self.status_bar_session_usage_cache

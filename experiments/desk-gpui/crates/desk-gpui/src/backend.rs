@@ -512,6 +512,7 @@ pub enum BackendMsg {
     RecheckInbox,
     InboxRechecked {
         round: u64,
+        tool_request: u64,
         result: crate::inbox_pane::inbox_connection::InboxRecheck,
     },
     ToolApprovalsLoaded {
@@ -1385,6 +1386,8 @@ pub enum BackendMsg {
 
 const ROOM_MEMBERS_OFFLINE_MESSAGE: &str =
     "서버와 연결이 끊겨 저장하지 못했어요. 다시 연결되면 저장해 주세요.";
+pub(crate) const ROOM_TURN_SEQ_CONFLICT_MESSAGE: &str =
+    "다른 곳에서 그룹 대화가 먼저 바뀌었어요. 최신 상태를 확인한 뒤 다시 저장해 주세요.";
 
 fn room_members_refusal(err: &DeskError) -> String {
     let reason = match err.api_error_code().as_deref() {
@@ -1394,9 +1397,7 @@ fn room_members_refusal(err: &DeskError) -> String {
         Some("room_turn_active") => {
             "지금 답하고 있는 봇은 뺄 수 없어요. 답이 끝난 뒤 다시 저장해 주세요."
         }
-        Some("turn_seq_conflict") => {
-            "다른 곳에서 그룹 대화가 먼저 바뀌었어요. 최신 상태를 확인한 뒤 다시 저장해 주세요."
-        }
+        Some("turn_seq_conflict") => ROOM_TURN_SEQ_CONFLICT_MESSAGE,
         Some("room_member_not_found") => {
             "고른 봇 가운데 없어진 봇이 있어요. 그 봇을 빼고 다시 저장해 주세요."
         }

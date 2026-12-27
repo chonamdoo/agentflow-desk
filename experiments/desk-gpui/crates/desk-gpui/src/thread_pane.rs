@@ -18894,6 +18894,45 @@ mod tests {
         assert!(saved.is_none());
         assert_eq!(composer.text(), "원래 초안");
     }
+
+    #[test]
+    fn queue_action_success_advances_seq_and_drops_stale_load() {
+        let mut seq = 5u64;
+        let in_flight_load = seq;
+        assert!(should_apply_queue_load(
+            seq,
+            in_flight_load,
+            Some("s-1"),
+            "s-1"
+        ));
+        advance_queue_load_seq_on_action(&mut seq, false);
+        assert_eq!(seq, 5);
+        advance_queue_load_seq_on_action(&mut seq, true);
+        assert_eq!(seq, 6);
+        assert!(!should_apply_queue_load(
+            seq,
+            in_flight_load,
+            Some("s-1"),
+            "s-1"
+        ));
+        assert!(should_apply_queue_load(seq, seq, Some("s-1"), "s-1"));
+        assert!(!should_apply_queue_load(seq, seq, Some("s-2"), "s-1"));
+    }
+}
+
+pub(crate) fn should_apply_queue_load(
+    current_seq: u64,
+    request_seq: u64,
+    active_session_id: Option<&str>,
+    target_session_id: &str,
+) -> bool {
+    request_seq == current_seq && active_session_id == Some(target_session_id)
+}
+
+pub(crate) fn advance_queue_load_seq_on_action(current_seq: &mut u64, succeeded: bool) {
+    if succeeded {
+        *current_seq = current_seq.wrapping_add(1);
+    }
 }
 
 fn should_cancel_queue_edit_after_load(

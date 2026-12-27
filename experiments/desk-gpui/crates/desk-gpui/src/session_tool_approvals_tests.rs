@@ -197,6 +197,45 @@ fn tool_input_masks_secrets_and_caps_preview_length() {
 }
 
 #[test]
+fn tool_input_masks_array_and_space_separated_secret_flags() {
+    let mut rec = record("secret-flags", "pending");
+    rec.tool_input = json!({
+        "command": "cli --password pw-space --token tok-space --api-key ak-space -p short-pw --secret 'quoted sec' --name safe-name",
+        "args": [
+            "--password", "pw-456",
+            "--token", "tok-789",
+            "--api-key", "ak-012",
+            "--secret", "sec-345",
+            "-p", "short-arr-pw",
+            "--flag", "visible-arg"
+        ],
+        "note": "token expired and invalid password error"
+    });
+    let body = body_of(&rec);
+    let preview = format_tool_input_preview(&rec.tool_input);
+    for text in [&body, &preview] {
+        for leaked in [
+            "pw-space",
+            "tok-space",
+            "ak-space",
+            "short-pw",
+            "quoted sec",
+            "pw-456",
+            "tok-789",
+            "ak-012",
+            "sec-345",
+            "short-arr-pw",
+        ] {
+            assert!(!text.contains(leaked), "leaked {leaked} in {text}");
+        }
+        assert!(text.contains(SECRET_MASK));
+        assert!(text.contains("safe-name"));
+        assert!(text.contains("visible-arg"));
+        assert!(text.contains("token expired and invalid password error"));
+    }
+}
+
+#[test]
 fn shared_deciding_lock_blocks_duplicate_submit_across_surfaces() {
     let shared = Arc::new(Mutex::new(HashSet::new()));
     let mut approvals = opened(vec![record("shared-a", "pending")]);

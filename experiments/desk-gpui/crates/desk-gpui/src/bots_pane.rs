@@ -2953,6 +2953,7 @@ pub struct BotsPane {
     room_members_saving_requests: HashMap<String, u64>,
     room_members_next_save_id: u64,
     room_members_error: Option<String>,
+    room_members_conflict_room_id: Option<String>,
     room_name_edit: Option<RoomNameEdit>,
     room_send_mode_by_room: HashMap<String, RoomSendModeArm>,
     room_reply_target_by_room: HashMap<String, RoomReplyTarget>,
@@ -3192,6 +3193,7 @@ impl BotsPane {
             room_members_saving_requests: HashMap::new(),
             room_members_next_save_id: 0,
             room_members_error: None,
+            room_members_conflict_room_id: None,
             room_name_edit: None,
             room_send_mode_by_room: HashMap::new(),
             room_reply_target_by_room: HashMap::new(),
@@ -5281,6 +5283,18 @@ impl BotsPane {
             .map(|p| usize::from(p.has_more || p.loading_older))
             .unwrap_or(0);
         self.room_details.insert(rid.clone(), detail);
+        if self.room_members_editor_open
+            && self.room_members_editor_room_id.as_deref() == Some(rid.as_str())
+            && let Some(fresh_room) = self.room_details.get(&rid).map(|d| &d.room)
+            && let Some(edit) = self.room_name_edit.as_mut()
+        {
+            if self.room_members_conflict_room_id.as_deref() == Some(rid.as_str()) {
+                edit.sync_base_after_conflict(fresh_room);
+                self.room_members_conflict_room_id = None;
+            } else {
+                edit.refresh_turn_seq_if_members_unchanged(fresh_room);
+            }
+        }
         self.transcript_lru
             .touch(TranscriptCacheKey::Room(rid.clone()));
         self.enforce_transcript_lru_caps();
@@ -6152,6 +6166,13 @@ impl BotsPane {
         }
         if let Some(detail) = self.room_details.get_mut(&room_id) {
             patch_summary(&mut detail.room);
+            if self.room_members_editor_open
+                && self.room_members_editor_room_id.as_deref() == Some(room_id.as_str())
+                && self.room_members_conflict_room_id.as_deref() != Some(room_id.as_str())
+                && let Some(edit) = self.room_name_edit.as_mut()
+            {
+                edit.refresh_turn_seq_if_members_unchanged(&detail.room);
+            }
         }
         if state.as_deref().is_some_and(room_state_is_settled) {
             self.room_progress_by_room.remove(&room_id);
@@ -6187,6 +6208,7 @@ impl BotsPane {
         self.room_members_editor_room_id = None;
         self.room_members_draft_ids.clear();
         self.room_members_error = None;
+        self.room_members_conflict_room_id = None;
         self.room_name_edit = None;
     }
 
@@ -6235,6 +6257,9 @@ impl BotsPane {
             match refused {
                 None => self.close_room_members_editor(),
                 Some(reason) => {
+                    if reason == crate::backend::ROOM_TURN_SEQ_CONFLICT_MESSAGE {
+                        self.room_members_conflict_room_id = Some(room_id.to_string());
+                    }
                     self.room_members_error = Some(reason);
                 }
             }

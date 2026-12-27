@@ -29,6 +29,18 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
     SECRET_NAMES.iter().any(|name| lower.contains(*name))
 }
 
+pub(crate) fn is_secret_flag(token: &str) -> bool {
+    let trimmed = token.trim();
+    if matches!(trimmed, "-p" | "-t" | "-k") {
+        return true;
+    }
+    if !trimmed.starts_with('-') || trimmed.contains('=') {
+        return false;
+    }
+    let name = trimmed.trim_start_matches('-');
+    !name.is_empty() && is_secret_key(name)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoginOpenRequest {
     Dispatching,
@@ -192,6 +204,7 @@ pub(crate) fn mask_secrets(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut named = None;
+    let mut named_by_flag = false;
     let mut hide = Hide::Nothing;
     let mut masked_quote = false;
     let mut escaped = false;
@@ -223,16 +236,20 @@ pub(crate) fn mask_secrets(text: &str) -> String {
                 out.push_str(part);
             }
             if !matches!(hide, Hide::Quoted(_)) {
-                named = SECRET_NAMES
-                    .iter()
-                    .find(|name| lower.contains(*name))
-                    .map(|name| {
-                        if *name == "cookie" {
-                            Hide::Line
-                        } else {
-                            Hide::Next
-                        }
-                    });
+                let flag_scope = is_secret_flag(part).then_some(Hide::Next);
+                named = flag_scope.or_else(|| {
+                    SECRET_NAMES
+                        .iter()
+                        .find(|name| lower.contains(*name))
+                        .map(|name| {
+                            if *name == "cookie" {
+                                Hide::Line
+                            } else {
+                                Hide::Next
+                            }
+                        })
+                });
+                named_by_flag = flag_scope.is_some();
             }
         } else {
             for ch in part.chars() {
@@ -260,14 +277,16 @@ pub(crate) fn mask_secrets(text: &str) -> String {
                 } else if matches!(ch, '\n' | '\r') {
                     hide = Hide::Nothing;
                     named = None;
+                    named_by_flag = false;
                     masked_quote = false;
                     escaped = false;
                     out.push(ch);
                 } else if let Some(scope) = named
                     && hide != Hide::Line
-                    && matches!(ch, ':' | '=')
+                    && (matches!(ch, ':' | '=') || (named_by_flag && ch.is_whitespace()))
                 {
                     named = None;
+                    named_by_flag = false;
                     hide = scope;
                     out.push(ch);
                 } else if hide == Hide::Next && matches!(ch, '"' | '\'') {
@@ -289,6 +308,7 @@ pub(crate) fn mask_secrets(text: &str) -> String {
                 } else {
                     if matches!(ch, ',' | ';' | '{' | '}') {
                         named = None;
+                        named_by_flag = false;
                     }
                     out.push(ch);
                 }

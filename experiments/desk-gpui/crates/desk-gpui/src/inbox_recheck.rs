@@ -29,11 +29,12 @@ impl BackendController {
         Some(inbox_server_of(client.as_ref()?, mode.as_ref()?))
     }
 
-    pub(crate) fn recheck_inbox(&self, round: u64) {
+    pub(crate) fn recheck_inbox(&self, round: u64, tool_request: u64) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::InboxRechecked {
                 round,
+                tool_request,
                 result: InboxRecheck::Failed,
             });
             return;
@@ -83,7 +84,13 @@ impl BackendController {
                 };
                 break;
             }
-            let _ = tx.send(BackendMsg::InboxRechecked { round, result }).await;
+            let _ = tx
+                .send(BackendMsg::InboxRechecked {
+                    round,
+                    tool_request,
+                    result,
+                })
+                .await;
         });
     }
 }

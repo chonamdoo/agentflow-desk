@@ -8,7 +8,7 @@ use desk_protocol::{
 use serde_json::Value;
 
 use crate::inbox_pane::InboxItemView;
-use crate::thread_pane::login_again::{SECRET_MASK, is_secret_key, mask_secrets};
+use crate::thread_pane::login_again::{SECRET_MASK, is_secret_flag, is_secret_key, mask_secrets};
 
 const ITEM_PREFIX: &str = "tool-approval:";
 const AF_SESSION_PREFIX: &str = "af:";
@@ -541,7 +541,26 @@ pub(crate) fn mask_tool_input_value(value: &Value) -> Value {
                 .collect();
             Value::Object(masked)
         }
-        Value::Array(items) => Value::Array(items.iter().map(mask_tool_input_value).collect()),
+        Value::Array(items) => {
+            let mut hide_next = false;
+            let mut masked = Vec::with_capacity(items.len());
+            for item in items {
+                if hide_next {
+                    masked.push(Value::String(SECRET_MASK.to_string()));
+                    hide_next = false;
+                } else if let Value::String(text) = item {
+                    if is_secret_flag(text) {
+                        masked.push(Value::String(text.clone()));
+                        hide_next = true;
+                    } else {
+                        masked.push(Value::String(mask_secrets(text)));
+                    }
+                } else {
+                    masked.push(mask_tool_input_value(item));
+                }
+            }
+            Value::Array(masked)
+        }
         Value::String(text) => Value::String(mask_secrets(text)),
         other => other.clone(),
     }

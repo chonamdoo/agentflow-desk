@@ -181,3 +181,42 @@ fn a_long_list_of_ended_requests_is_cut_short() {
         Some("연결이 끊긴 동안 끝난 요청: ‘1’ 승인됨, ‘2’ 승인됨, ‘3’ 승인됨 외 2건")
     );
 }
+
+#[test]
+fn stale_recheck_does_not_overwrite_newer_tool_approvals() {
+    let mut tools_unread = false;
+    let mut pending = vec!["fresh-id".to_string()];
+    let apply_recheck_tools = |apply_tools: bool,
+                               incoming: Option<Vec<String>>,
+                               unread: &mut bool,
+                               current: &mut Vec<String>| {
+        if apply_tools {
+            *unread = incoming.is_none();
+            if let Some(items) = incoming {
+                *current = items;
+            }
+        }
+    };
+
+    apply_recheck_tools(false, None, &mut tools_unread, &mut pending);
+    assert!(!tools_unread);
+    assert_eq!(pending, vec!["fresh-id"]);
+
+    apply_recheck_tools(
+        false,
+        Some(vec!["stale-id".to_string()]),
+        &mut tools_unread,
+        &mut pending,
+    );
+    assert!(!tools_unread);
+    assert_eq!(pending, vec!["fresh-id"]);
+
+    apply_recheck_tools(
+        true,
+        Some(vec!["latest-id".to_string()]),
+        &mut tools_unread,
+        &mut pending,
+    );
+    assert!(!tools_unread);
+    assert_eq!(pending, vec!["latest-id"]);
+}
