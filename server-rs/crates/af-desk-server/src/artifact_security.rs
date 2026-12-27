@@ -720,7 +720,7 @@ pub fn unlink_child_verified(
 
 #[cfg(not(unix))]
 pub fn unlink_child_verified(
-    parent: &PinnedDir,
+    _parent: &PinnedDir,
     name: &str,
     _expected_dev: u64,
     _expected_ino: u64,
@@ -731,19 +731,10 @@ pub fn unlink_child_verified(
             "invalid unlink segment",
         ));
     }
-    let st = match stat_child_nofollow(parent, name) {
-        Ok(st) => st,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    if st.is_symlink || !st.is_file || st.nlink != 1 {
-        return Ok(false);
-    }
-    match std::fs::remove_file(parent.path.join(name)) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "verified unlink requires unix inode/nlink metadata",
+    ))
 }
 
 #[cfg(unix)]
