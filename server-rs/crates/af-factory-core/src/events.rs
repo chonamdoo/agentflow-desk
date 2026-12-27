@@ -1374,6 +1374,24 @@ fn handle_item_budget_exceeded(state: &ItemState, spent_usd: f64) -> Result<Item
             gates: gates.clone(),
             ci_wait_since: *ci_wait_since,
         },
+        StageData::Ready {
+            run,
+            done_sha,
+            pr,
+            head_sha,
+        } => HeldPreviousStage::Ready {
+            run: run.clone(),
+            done_sha: done_sha.clone(),
+            pr: pr.clone(),
+            head_sha: head_sha.clone(),
+        },
+        StageData::Queued { request_id, .. } if !state.previous_runs.is_empty() => {
+            HeldPreviousStage::Building {
+                request_id: request_id.clone(),
+                run: None,
+                run_confirmed_absent: true,
+            }
+        }
         _ => {
             return Err(Rejected::InvalidTransition {
                 stage: state.stage(),
@@ -1448,6 +1466,27 @@ fn handle_retry(
         return Err(Rejected::DuplicateRequestId);
     }
     let mut next_state = state.clone();
+    if let Some(prev_run) = state.active_run()
+        && !prev_run.is_empty()
+        && !next_state
+            .previous_runs
+            .iter()
+            .any(|existing| existing == prev_run)
+    {
+        next_state.previous_runs.push(prev_run.to_string());
+    }
+    if let Some(prev_pr) = state.attached_pr() {
+        if let Some(existing) = next_state
+            .previous_prs
+            .iter_mut()
+            .find(|p| p.number == prev_pr.number)
+        {
+            *existing = prev_pr.clone();
+        } else {
+            next_state.previous_prs.push(prev_pr.clone());
+        }
+    }
+    next_state.revise_feedback = None;
     next_state.last_request_id = Some(req.clone());
     next_state.retry_count = next_state.retry_count.saturating_add(1);
     next_state.data = StageData::Queued {

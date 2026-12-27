@@ -3051,4 +3051,79 @@ fn auto_revise_tracks_fix_attempts_separately_and_enforces_hard_cap() {
         Err(af_factory_core::LimitValidationError::InvalidMaxFixAttempts)
     );
     assert_eq!(bad_limits.effective_max_fix_attempts(), 2);
+
+    let rev_with_fb = next(
+        &round2_ci,
+        ItemEvent::ReviseRequested {
+            new_request_id: "req-fb-1".to_string(),
+            max_fix_attempts: 2,
+            reason: Some("changes_requested".to_string()),
+            feedback: Some(af_factory_core::ReviseFeedback {
+                round: 2,
+                pr_number: 201,
+                head_sha: "sha2".to_string(),
+                findings: vec!["[major] src/lib.rs:5 - fix".to_string()],
+            }),
+        },
+    )
+    .expect("revise with feedback");
+    assert!(rev_with_fb.is_revise_queued());
+    let lp = LoopState {
+        mode: AutonomyMode::SoftwareFactory,
+        enabled: true,
+        global_kill_switch: false,
+        project_kill_switch: false,
+        boot_hold: false,
+        estop: false,
+        paused_reason: None,
+        current_day: LocalDay::new("2026-12-27"),
+        spend_today_usd: 0.0,
+        consecutive_failures: 0,
+        active_builds: 0,
+        open_prs: 1,
+    };
+    let max_one_pr = FactoryLimits {
+        daily_budget_usd: Some(10.0),
+        max_open_prs: 1,
+        ..FactoryLimits::default()
+    };
+    assert!(
+        plan(
+            &rev_with_fb,
+            &lp,
+            &max_one_pr,
+            &Observations {
+                own_open_previous_pr: false,
+                ..Observations::default()
+            }
+        )
+        .is_empty(),
+        "closed previous PR must obey maxOpenPrs"
+    );
+    assert!(
+        plan(
+            &rev_with_fb,
+            &lp,
+            &max_one_pr,
+            &Observations {
+                own_open_previous_pr: true,
+                ..Observations::default()
+            }
+        )
+        .iter()
+        .any(|e| matches!(e, Effect::AfStart { .. })),
+        "open own previous PR allows revise slot"
+    );
+    let manual_retry = next(
+        &round2_ci,
+        ItemEvent::Retry {
+            new_request_id: "req-manual-after-pr".to_string(),
+            board_check: BoardRunCheck::Unchecked,
+        },
+    )
+    .expect("manual retry records previous run/pr and clears feedback");
+    assert!(!manual_retry.is_revise_queued());
+    assert!(manual_retry.revise_feedback.is_none());
+    assert!(!manual_retry.previous_runs.is_empty());
+    assert!(!manual_retry.previous_prs.is_empty());
 }

@@ -2471,7 +2471,8 @@ impl crate::DeliveryDb<'_> {
                     "factory.item.updated",
                     &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
                 )?;
-                prepare_item_for_api(&mut item);
+                let max_fix_attempts = project_max_fix_attempts_on_conn(tx, project_id)?;
+                prepare_item_for_api_with_meta(&mut item, &stage, max_fix_attempts);
                 Ok(SpotCheckFilingReservation {
                     item,
                     sample_key,
@@ -2533,7 +2534,8 @@ impl crate::DeliveryDb<'_> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let _ = ensure_active_project_on_conn(tx, project_id)?;
-                let (_, mut item) = load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
+                let (stage, mut item) =
+                    load_factory_item_for_spot_check_tx(tx, project_id, item_id)?;
                 let Some(spot) = item.get("spotCheck").filter(|v| v.is_object()) else {
                     return Err(DbError::Conflict {
                         code: "spot_check_not_problem",
@@ -2621,7 +2623,8 @@ impl crate::DeliveryDb<'_> {
                         None,
                     ),
                 };
-                prepare_item_for_api(&mut item);
+                let max_fix_attempts = project_max_fix_attempts_on_conn(tx, project_id)?;
+                prepare_item_for_api_with_meta(&mut item, &stage, max_fix_attempts);
                 Ok(SpotCheckFilingStep::Reserved(SpotCheckFilingReservation {
                     item,
                     sample_key,
@@ -2675,7 +2678,8 @@ impl crate::DeliveryDb<'_> {
                         && row.attempt_token == attempt_token && row.issue_number == issue_number
                         && row.issue_url.as_deref() == issue_url)
                         && item["spotCheck"]["issue"] == *issue_ref {
-                        prepare_item_for_api(&mut item);
+                        let max_fix_attempts = project_max_fix_attempts_on_conn(tx, project_id)?;
+                        prepare_item_for_api_with_meta(&mut item, &stage, max_fix_attempts);
                         return Ok(CompleteSpotCheckOutcome::Applied(item));
                     }
                     return Err(spot_check_publication_conflict("filed", existing.as_ref()));
@@ -2719,7 +2723,8 @@ impl crate::DeliveryDb<'_> {
                     "factory.item.updated",
                     &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
                 )?;
-                prepare_item_for_api(&mut item);
+                let max_fix_attempts = project_max_fix_attempts_on_conn(tx, project_id)?;
+                prepare_item_for_api_with_meta(&mut item, &stage, max_fix_attempts);
                 Ok(CompleteSpotCheckOutcome::Applied(item))
             })
         })?;
@@ -2821,7 +2826,8 @@ impl crate::DeliveryDb<'_> {
                 }
                 let mut cur_list = list;
                 if cur_list[index].get("issue").is_some_and(|v| !v.is_null()) {
-                    prepare_item_for_api(&mut item_obj);
+                    let max_fix_attempts = project_max_fix_attempts_on_conn(tx, &pid)?;
+                    prepare_item_for_api_with_meta(&mut item_obj, &stage, max_fix_attempts);
                     return Ok(json!({
                         "id": iid,
                         "projectId": pid,
@@ -2852,7 +2858,8 @@ impl crate::DeliveryDb<'_> {
                     "factory.item.updated",
                     &json!({ "projectId": pid, "itemId": iid, "stage": stage }),
                 )?;
-                prepare_item_for_api(&mut item_obj);
+                let max_fix_attempts = project_max_fix_attempts_on_conn(tx, &pid)?;
+                prepare_item_for_api_with_meta(&mut item_obj, &stage, max_fix_attempts);
                 Ok(json!({
                     "id": iid,
                     "projectId": pid,

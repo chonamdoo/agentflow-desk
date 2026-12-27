@@ -382,7 +382,7 @@ impl ItemState {
     }
 
     pub fn is_revise_queued(&self) -> bool {
-        self.fix_attempts > 0 && !self.previous_prs.is_empty()
+        self.fix_attempts > 0 && !self.previous_prs.is_empty() && self.revise_feedback.is_some()
     }
 
     pub fn all_run_ids(&self) -> Vec<String> {

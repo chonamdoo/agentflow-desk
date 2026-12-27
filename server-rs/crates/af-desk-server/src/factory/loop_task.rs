@@ -1438,14 +1438,13 @@ impl FactorySupervisor {
 
         if let (Some(repo_ref), Some(_)) = (repo.as_ref(), viewer_login.as_ref()) {
             for row in &items {
-                if row.state.is_terminal() {
-                    continue;
-                }
                 let mut pr_numbers: Vec<u64> = Vec::new();
-                if matches!(
-                    row.state.stage(),
-                    ItemStage::Verifying | ItemStage::Ready | ItemStage::Held
-                ) && let Some(pr) = row.state.attached_pr()
+                if !row.state.is_terminal()
+                    && matches!(
+                        row.state.stage(),
+                        ItemStage::Verifying | ItemStage::Ready | ItemStage::Held
+                    )
+                    && let Some(pr) = row.state.attached_pr()
                 {
                     pr_numbers.push(pr.number);
                 }
@@ -1932,8 +1931,11 @@ impl FactorySupervisor {
         let has_budget_checkable_item = items.iter().any(|row| {
             matches!(
                 row.state.data,
-                StageData::Building { run: Some(_), .. } | StageData::Verifying { .. }
-            )
+                StageData::Building { run: Some(_), .. }
+                    | StageData::Verifying { .. }
+                    | StageData::Ready { .. }
+                    | StageData::Queued { .. }
+            ) && !row.state.all_run_ids().is_empty()
         });
         let should_check_cost = (limits.item_budget_usd.is_some() && has_budget_checkable_item)
             || limits.has_valid_daily_budget();
@@ -1992,7 +1994,10 @@ impl FactorySupervisor {
                 {
                     if !matches!(
                         row.state.data,
-                        StageData::Building { run: Some(_), .. } | StageData::Verifying { .. }
+                        StageData::Building { run: Some(_), .. }
+                            | StageData::Verifying { .. }
+                            | StageData::Ready { .. }
+                            | StageData::Queued { .. }
                     ) {
                         continue;
                     }
@@ -3010,34 +3015,76 @@ impl FactorySupervisor {
         .map_err(|_| "readiness_worker_error")?
     }
 
-    async fn lookup_expected_manifest(
+    async fn check_cumulative_item_budget(
         &self,
-        project_id: &str,
-        item_id: &str,
-        run_id: &str,
-        head_sha: &str,
-    ) -> Option<String> {
-        let pid = project_id.to_string();
-        let iid = item_id.to_string();
-        let reports = run_db(&self.db, move |db| {
-            db.list_factory_review_gate_reports(&pid, &iid)
-        })
-        .await
-        .ok()?;
-        reports.into_iter().rev().find_map(|entry| {
-            let matches_run = entry.get("runId").and_then(Value::as_str) == Some(run_id);
-            let matches_head = entry.get("headSha").and_then(Value::as_str) == Some(head_sha);
-            if matches_run && matches_head {
-                entry
-                    .get("manifestSha256")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-            } else {
-                None
+        ctx: &mut PassWorkCtx<'_>,
+        row: &mut FactoryItemStateRow,
+    ) -> Result<(bool, Option<PassReport>), String> {
+        if ctx.limits.item_budget_usd.is_none() {
+            return Ok((false, None));
+        }
+        let all_runs = row.state.all_run_ids();
+        if all_runs.is_empty() {
+            return Ok((false, None));
+        }
+        let day_start = self.ports.clock.local_day_start();
+        let cost_snap = self
+            .await_cancellable(
+                ctx.entry,
+                self.ports.af.cost_since(ctx.project_ref, day_start),
+            )
+            .await?
+            .ok();
+        let mut cumulative_spent = 0.0_f64;
+        let mut saw_any_cost = false;
+        for run_id in &all_runs {
+            let today_spent = cost_snap
+                .as_ref()
+                .and_then(|snap| snap.run_known_spend_usd(run_id));
+            let mut run_spent = today_spent;
+            match self
+                .await_cancellable(
+                    ctx.entry,
+                    self.ports
+                        .af
+                        .cost_run(ctx.project_ref, &RunId::new(run_id.clone())),
+                )
+                .await?
+            {
+                Ok(run_snap) => {
+                    let lifetime_spent = max_finite_opt(
+                        run_snap.run_known_spend_usd(run_id),
+                        run_snap
+                            .known_total_usd()
+                            .or(run_snap.total_known_floor_usd),
+                    );
+                    run_spent = max_finite_opt(today_spent, lifetime_spent);
+                }
+                Err(err) => {
+                    record_error(ctx.last_error, err.to_string());
+                }
             }
-        })
+            if let Some(usd) = run_spent.filter(|v| v.is_finite() && *v >= 0.0) {
+                cumulative_spent += usd;
+                saw_any_cost = true;
+            }
+        }
+        if !saw_any_cost || !ctx.limits.is_item_budget_exceeded(cumulative_spent) {
+            return Ok((false, None));
+        }
+        if let Some(report) = self.mid_pass_stop(ctx).await? {
+            return Ok((true, Some(report)));
+        }
+        let _ = self
+            .apply_row_event(
+                ctx,
+                row,
+                ItemEvent::ItemBudgetExceeded {
+                    spent_usd: cumulative_spent,
+                },
+            )
+            .await?;
+        Ok((true, None))
     }
 
     async fn check_readiness_rejection(
@@ -3119,6 +3166,10 @@ impl FactorySupervisor {
                     }
                     return Ok((true, None));
                 }
+                let (budget_hit, stop_report) = self.check_cumulative_item_budget(ctx, row).await?;
+                if budget_hit {
+                    return Ok((true, stop_report));
+                }
                 let feedback = summary.map(|s| ReviseFeedback {
                     round: s.round,
                     pr_number,
@@ -3191,9 +3242,6 @@ impl FactorySupervisor {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
         );
         if enabled && pr_snap.head_sha == head_sha {
-            let expected_manifest = self
-                .lookup_expected_manifest(ctx.project_id, &row.id, &run_id, &head_sha)
-                .await;
             let obs = super::signed_readiness::Observation {
                 repo: match ctx.gh_repo {
                     GhRepoState::Ready(repo) => repo.to_string(),
@@ -3206,9 +3254,8 @@ impl FactorySupervisor {
                     ctx.project_id,
                     self.history_root.as_deref(),
                 ),
-                expected_manifest,
             };
-            if let Ok(Some(summary)) = Self::check_readiness_rejection(
+            match Self::check_readiness_rejection(
                 scoped.clone(),
                 ctx.project_ref.repo_path.clone(),
                 ctx.project_id.to_string(),
@@ -3217,17 +3264,27 @@ impl FactorySupervisor {
             )
             .await
             {
-                let (handled, stop_report) = self
-                    .handle_readiness_review_rejection(
-                        ctx,
-                        row,
-                        summary.outcome,
-                        pr_number,
-                        Some(&summary),
-                    )
-                    .await?;
-                if handled {
-                    return Ok(stop_report);
+                Ok(Some(summary)) => {
+                    let (handled, stop_report) = self
+                        .handle_readiness_review_rejection(
+                            ctx,
+                            row,
+                            summary.outcome,
+                            pr_number,
+                            Some(&summary),
+                        )
+                        .await?;
+                    if handled {
+                        return Ok(stop_report);
+                    }
+                }
+                Ok(None) | Err("missing_history" | "missing_policy") => {}
+                Err(reason) => {
+                    record_error(
+                        ctx.last_error,
+                        format!("factory_readiness: PR {pr_number} {reason}"),
+                    );
+                    return Ok(None);
                 }
             }
         }
@@ -3241,12 +3298,6 @@ impl FactorySupervisor {
                 self.evidence_root.as_ref()
             }
         {
-            let expected_manifest = if enabled {
-                self.lookup_expected_manifest(ctx.project_id, &row.id, &run_id, &head_sha)
-                    .await
-            } else {
-                None
-            };
             let check =
                 match af_review_gate::readiness::Target::new(ctx.project_id, &run_id, &head_sha) {
                     Ok(target) if pr_snap.head_sha == head_sha => {
@@ -3266,7 +3317,6 @@ impl FactorySupervisor {
                                     ctx.project_id,
                                     self.history_root.as_deref(),
                                 ),
-                                expected_manifest,
                             }),
                         )
                         .await
@@ -3274,12 +3324,6 @@ impl FactorySupervisor {
                     _ => Err("invalid_target"),
                 };
             if let Err(reason) = check {
-                let (handled, stop_report) = self
-                    .handle_readiness_review_rejection(ctx, row, reason, pr_number, None)
-                    .await?;
-                if handled {
-                    return Ok(stop_report);
-                }
                 record_error(
                     ctx.last_error,
                     format!("factory_readiness: PR {pr_number} {reason}"),
@@ -3362,9 +3406,6 @@ impl FactorySupervisor {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
         );
         if enabled {
-            let expected_manifest = self
-                .lookup_expected_manifest(ctx.project_id, &row.id, &run_id, &current_head)
-                .await;
             if pr_snap.head_sha == current_head {
                 let obs = super::signed_readiness::Observation {
                     repo: match ctx.gh_repo {
@@ -3378,9 +3419,8 @@ impl FactorySupervisor {
                         ctx.project_id,
                         self.history_root.as_deref(),
                     ),
-                    expected_manifest: expected_manifest.clone(),
                 };
-                if let Ok(Some(summary)) = Self::check_readiness_rejection(
+                match Self::check_readiness_rejection(
                     scoped.clone(),
                     ctx.project_ref.repo_path.clone(),
                     ctx.project_id.to_string(),
@@ -3389,17 +3429,27 @@ impl FactorySupervisor {
                 )
                 .await
                 {
-                    let (handled, stop_report) = self
-                        .handle_readiness_review_rejection(
-                            ctx,
-                            row,
-                            summary.outcome,
-                            pr_number,
-                            Some(&summary),
-                        )
-                        .await?;
-                    if handled {
-                        return Ok(stop_report);
+                    Ok(Some(summary)) => {
+                        let (handled, stop_report) = self
+                            .handle_readiness_review_rejection(
+                                ctx,
+                                row,
+                                summary.outcome,
+                                pr_number,
+                                Some(&summary),
+                            )
+                            .await?;
+                        if handled {
+                            return Ok(stop_report);
+                        }
+                    }
+                    Ok(None) | Err("missing_history" | "missing_policy") => {}
+                    Err(reason) => {
+                        record_error(
+                            ctx.last_error,
+                            format!("factory_readiness: PR {pr_number} {reason}"),
+                        );
+                        return Ok(None);
                     }
                 }
             }
@@ -3425,7 +3475,6 @@ impl FactorySupervisor {
                                 ctx.project_id,
                                 self.history_root.as_deref(),
                             ),
-                            expected_manifest,
                         }),
                     )
                     .await
@@ -3437,11 +3486,12 @@ impl FactorySupervisor {
                 hook("readiness");
             }
             if let Err(reason) = check {
-                let (handled, stop_report) = self
-                    .handle_readiness_review_rejection(ctx, row, reason, pr_number, None)
-                    .await?;
-                if handled {
-                    return Ok(stop_report);
+                if matches!(reason, "changes_requested" | "human_review_required") {
+                    record_error(
+                        ctx.last_error,
+                        format!("factory_readiness: PR {pr_number} {reason}"),
+                    );
+                    return Ok(None);
                 }
                 if let Some(report) = self.mid_pass_stop(ctx).await? {
                     return Ok(Some(report));
@@ -3520,6 +3570,7 @@ impl FactorySupervisor {
                 pr_obs: None,
                 item_spend_usd: None,
                 open_inbox: open_kind,
+                own_open_previous_pr: false,
             };
             let effects = plan_factory_effects(&row.state, loop_state, limits, &obs);
             for effect in effects {
@@ -4125,6 +4176,15 @@ impl FactorySupervisor {
         else {
             return Ok(StartCallResult::Continued);
         };
+        if !row.state.previous_runs.is_empty() {
+            let (budget_hit, stop_report) = self.check_cumulative_item_budget(ctx, row).await?;
+            if budget_hit {
+                return Ok(match stop_report {
+                    Some(report) => StartCallResult::Stopped(report),
+                    None => StartCallResult::Continued,
+                });
+            }
+        }
         let Ok(provider) = select_item_worker(&row.state, ctx.project, ctx.settings) else {
             if !is_queued {
                 if let Some(report) = self.mid_pass_stop(ctx).await? {
@@ -4403,9 +4463,12 @@ impl FactorySupervisor {
             let Some(idx) = items.iter().position(|r| r.id == item_id) else {
                 continue;
             };
+            let pr_slot_ok = ctx.loop_state.open_prs < ctx.limits.max_open_prs
+                || (items[idx].state.is_revise_queued()
+                    && has_own_open_previous_pr(&items[idx].state, ctx.observed_prs));
             let has_slot = !start_throttled
                 && ctx.loop_state.active_builds < ctx.limits.max_concurrent_builds
-                && ctx.loop_state.open_prs < ctx.limits.max_open_prs;
+                && pr_slot_ok;
             if board_snapshot.is_none() || (*ctx.board_dirty && has_slot) {
                 if let Some(report) = self.mid_pass_stop(ctx).await? {
                     return Ok(Some(report));
@@ -5245,10 +5308,20 @@ fn format_timestamp_rfc3339(ts: Timestamp) -> String {
         .to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
+fn has_own_open_previous_pr(state: &ItemState, observed_prs: &BTreeMap<u64, PrSnapshot>) -> bool {
+    state.previous_prs.iter().any(|prev| {
+        !matches!(
+            observed_prs.get(&prev.number).map(|snap| snap.state),
+            Some(PrState::Closed | PrState::Merged)
+        )
+    })
+}
+
 fn find_planned_spec_request(state: &ItemState, ctx: &PassWorkCtx<'_>) -> bool {
     let obs = Observations {
         now: ctx.now,
         board_run: None,
+        own_open_previous_pr: has_own_open_previous_pr(state, ctx.observed_prs),
         ..Observations::default()
     };
     plan_factory_effects(state, ctx.loop_state, ctx.limits, &obs)
@@ -5263,6 +5336,7 @@ fn find_planned_start(
     let obs = Observations {
         now: ctx.now,
         board_run: None,
+        own_open_previous_pr: has_own_open_previous_pr(state, ctx.observed_prs),
         ..Observations::default()
     };
     plan_factory_effects(state, ctx.loop_state, ctx.limits, &obs)
@@ -5394,10 +5468,7 @@ fn count_open_prs(items: &[ItemState], observed_prs: Option<&BTreeMap<u64, PrSna
     let mut seen_prs = HashSet::new();
     let mut unnumbered = 0usize;
     for item in items {
-        if item.is_terminal() {
-            continue;
-        }
-        if matches!(item.stage(), ItemStage::Verifying | ItemStage::Ready) {
+        if !item.is_terminal() && matches!(item.stage(), ItemStage::Verifying | ItemStage::Ready) {
             if let Some(pr) = item.attached_pr() {
                 seen_prs.insert(pr.number);
             } else {
@@ -8396,7 +8467,6 @@ mod tests {
                 base: Some(("main".to_string(), sha_base.clone())),
                 now: h.clock.now(),
                 history_dir: Some(history_dir.clone()),
-                expected_manifest: None,
             };
             assert_eq!(
                 obs.check(&signed_dir, &repo_dir, &target),
@@ -10797,11 +10867,61 @@ mod tests {
         assert_eq!(exec_impl.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    fn init_revise_git_repo(repo_dir: &Path) -> (String, String, String, String, String) {
+        let git = |args: &[&str]| -> String {
+            let out = crate::git_env::git_std_command()
+                .arg("-C")
+                .arg(repo_dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .to_ascii_lowercase()
+        };
+        let _ = fs::remove_dir_all(repo_dir.join(".git"));
+        git(&["init", "-b", "main"]);
+        fs::write(repo_dir.join("x.rs"), "fn f() -> i32 { 0 }\n").unwrap();
+        git(&["add", "x.rs"]);
+        git(&["commit", "-m", "base0"]);
+        let base0 = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-b", "feat"]);
+        fs::write(repo_dir.join("x.rs"), "fn f() -> i32 { 1 }\n").unwrap();
+        git(&["add", "x.rs"]);
+        git(&["commit", "-m", "head1"]);
+        let head1 = git(&["rev-parse", "HEAD"]);
+        fs::write(repo_dir.join("x.rs"), "fn f() -> i32 { 2 }\n").unwrap();
+        git(&["add", "x.rs"]);
+        git(&["commit", "-m", "head2"]);
+        let head2 = git(&["rev-parse", "HEAD"]);
+        fs::write(repo_dir.join("x.rs"), "fn f() -> i32 { 3 }\n").unwrap();
+        git(&["add", "x.rs"]);
+        git(&["commit", "-m", "head3"]);
+        let head3 = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "main"]);
+        fs::write(repo_dir.join("main.txt"), "moved\n").unwrap();
+        git(&["add", "main.txt"]);
+        git(&["commit", "-m", "base tip"]);
+        let base_tip = git(&["rev-parse", "HEAD"]);
+        assert_ne!(base0, base_tip);
+        (base0, base_tip, head1, head2, head3)
+    }
+
     #[tokio::test]
     async fn auto_revise_dispatches_up_to_cap_escalates_respects_zero_estop_and_providers() {
         use super::super::signed_readiness::test_support::{
-            ProofSpec, TestSigner, make_private_dir, make_v2_round, ok_attempt,
-            write_policy_and_proof, write_v2_history_and_checkpoint,
+            TestSigner, make_private_dir, make_v2_round, ok_attempt,
+            write_v2_history_and_checkpoint,
         };
         use af_factory_core::{CiCheckConclusion, CiCheckRun, CiSnapshot, TrustKind};
 
@@ -10817,7 +10937,6 @@ mod tests {
                                pr_num: u64,
                                provider_id: Option<&str>,
                                rev_num: u64,
-                               head_char: char,
                                run_id: &str| {
             let h = setup_harness(
                 label,
@@ -10825,8 +10944,10 @@ mod tests {
                 FakeGithub::new("maintainer"),
                 base_ts,
             );
+            let repo_path = PathBuf::from(h.db.get_project(&h.project_id).unwrap().path);
+            let (base0, base_tip, head1, head2, head3) = init_revise_git_repo(&repo_path);
             fs::write(
-                PathBuf::from(h.db.get_project(&h.project_id).unwrap().path).join("VISION.md"),
+                repo_path.join("VISION.md"),
                 "# Vision\n\nShip reliable fixes.\n",
             )
             .unwrap();
@@ -10875,8 +10996,6 @@ mod tests {
                     .unwrap();
             }
 
-            let sha_head = head_char.to_string().repeat(40);
-            let sha_base = "f".repeat(40);
             let manifest_sha = "b".repeat(64);
             let item_id = format!("revise-{pr_num}");
             let req_id = format!("req-{pr_num}-0");
@@ -10899,15 +11018,15 @@ mod tests {
                 data: StageData::Verifying {
                     substage: VerifySubstage::Ci,
                     run: run_id.to_string(),
-                    done_sha: sha_head.clone(),
+                    done_sha: head1.clone(),
                     pr: Some(PrRef {
                         number: pr_num,
                         url: format!("https://github.com/acme/demo/pull/{pr_num}"),
-                        head_sha: sha_head.clone(),
+                        head_sha: head1.clone(),
                     }),
                     gates: Some(GateReport {
                         passed: true,
-                        head_sha: sha_head.clone(),
+                        head_sha: head1.clone(),
                         reviewable_lines: 4,
                         reviewable_files: 1,
                         protected_paths: vec![],
@@ -10933,17 +11052,17 @@ mod tests {
             h.gh.upsert_pr(
                 &h.repo_ref,
                 PrSnapshot {
-                    base: Some(("main".to_string(), sha_base.clone())),
+                    base: Some(("main".to_string(), base_tip.clone())),
                     number: pr_num,
                     url: format!("https://github.com/acme/demo/pull/{pr_num}"),
                     state: PrState::Open,
-                    head_sha: sha_head.clone(),
+                    head_sha: head1.clone(),
                     merge_sha: None,
                     mergeable: crate::factory::ports::PrMergeable::Mergeable,
                     checks: CiSnapshot {
                         checks: vec![CiCheckRun {
                             name: "unit".into(),
-                            conclusion: CiCheckConclusion::Success,
+                            conclusion: CiCheckConclusion::Failure,
                         }],
                     },
                 },
@@ -10959,7 +11078,7 @@ mod tests {
                         desired: BoardRunDesired::Done,
                         waiting: WaitingKind::None,
                         card_state: "READY_TO_MERGE".to_string(),
-                        done_sha: DoneSha::known(&sha_head),
+                        done_sha: DoneSha::known(&head1),
                     }],
                     requests: vec![],
                     prs: vec![],
@@ -10969,27 +11088,16 @@ mod tests {
             );
             let signer = TestSigner::generate();
             let repo_slug = format!("{}/{}", h.repo_ref.owner, h.repo_ref.name);
-            let _ = write_policy_and_proof(
-                &signer,
-                &signed_dir,
-                &history_dir,
-                ProofSpec {
-                    repo: &repo_slug,
-                    branch: "main",
-                    pr: pr_num,
-                    base: &sha_base,
-                    project: &h.project_id,
-                    run: run_id,
-                    head: &sha_head,
-                    issued: h.clock.now() - 5,
-                    round: 1,
-                    manifest: &manifest_sha,
-                },
-            );
+            let policy = json!({
+                "repo": &repo_slug,
+                "branch": "main",
+                "key": signer.public_key_b64,
+            });
+            fs::write(signed_dir.join("policy.json"), policy.to_string()).unwrap();
             let round = make_v2_round(
                 1,
-                &sha_head,
-                &sha_base,
+                &head1,
+                &base0,
                 &manifest_sha,
                 "changes_requested",
                 (None, None),
@@ -10997,16 +11105,16 @@ mod tests {
                     vec![ok_attempt(
                         1,
                         "s1",
-                        &sha_head,
-                        &sha_base,
+                        &head1,
+                        &base0,
                         &manifest_sha,
                         "request_changes",
                     )],
                     vec![ok_attempt(
                         1,
                         "s2",
-                        &sha_head,
-                        &sha_base,
+                        &head1,
+                        &base0,
                         &manifest_sha,
                         "approve",
                     )],
@@ -11030,7 +11138,11 @@ mod tests {
                 history_dir,
                 repo_slug,
                 item_id,
-                sha_base,
+                base0,
+                base_tip,
+                head1,
+                head2,
+                head3,
                 manifest_sha,
             )
         };
@@ -11045,7 +11157,11 @@ mod tests {
             history_dir,
             repo_slug,
             item_id,
-            sha_base,
+            base0,
+            base_tip,
+            head1,
+            head2,
+            head3,
             manifest_sha,
         ) = setup_signed_ci(
             "auto-revise-cap",
@@ -11053,7 +11169,6 @@ mod tests {
             801,
             Some(first_provider),
             1,
-            'a',
             "run-801-0",
         );
         h.af.enqueue_start(Ok(StartOutcome::Accepted {
@@ -11078,13 +11193,12 @@ mod tests {
         assert_eq!(api1["item"]["workType"], "bug");
         assert_eq!(api1["item"]["step"], "building");
 
-        let sha2 = "c".repeat(40);
         let row1 =
             h.db.apply_item_event(
                 &h.project_id,
                 &item_id,
                 row1.rev,
-                &ItemEvent::RunDone { sha: sha2.clone() },
+                &ItemEvent::RunDone { sha: head2.clone() },
                 "2025-12-05T00:05:00Z",
             )
             .unwrap();
@@ -11097,7 +11211,7 @@ mod tests {
                     pr: PrRef {
                         number: 801,
                         url: "https://github.com/acme/demo/pull/801".to_string(),
-                        head_sha: sha2.clone(),
+                        head_sha: head2.clone(),
                     },
                 },
                 "2025-12-05T00:06:00Z",
@@ -11111,7 +11225,7 @@ mod tests {
                 &ItemEvent::GatesEvaluated {
                     report: GateReport {
                         passed: true,
-                        head_sha: sha2.clone(),
+                        head_sha: head2.clone(),
                         reviewable_lines: 5,
                         reviewable_files: 1,
                         protected_paths: vec![],
@@ -11128,42 +11242,25 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
-                base: Some(("main".to_string(), sha_base.clone())),
+                base: Some(("main".to_string(), base_tip.clone())),
                 number: 801,
                 url: "https://github.com/acme/demo/pull/801".to_string(),
                 state: PrState::Open,
-                head_sha: sha2.clone(),
+                head_sha: head2.clone(),
                 merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: af_factory_core::CiSnapshot {
                     checks: vec![af_factory_core::CiCheckRun {
                         name: "unit".into(),
-                        conclusion: af_factory_core::CiCheckConclusion::Success,
+                        conclusion: af_factory_core::CiCheckConclusion::Failure,
                     }],
                 },
             },
         );
-        let _ = write_policy_and_proof(
-            &signer,
-            &signed_dir,
-            &history_dir,
-            ProofSpec {
-                repo: &repo_slug,
-                branch: "main",
-                pr: 801,
-                base: &sha_base,
-                project: &h.project_id,
-                run: "run-801-1",
-                head: &sha2,
-                issued: h.clock.now() - 5,
-                round: 2,
-                manifest: &manifest_sha,
-            },
-        );
         let r1 = make_v2_round(
             1,
-            &"a".repeat(40),
-            &sha_base,
+            &head1,
+            &base0,
             &manifest_sha,
             "changes_requested",
             (None, None),
@@ -11171,16 +11268,16 @@ mod tests {
                 vec![ok_attempt(
                     1,
                     "s1",
-                    &"a".repeat(40),
-                    &sha_base,
+                    &head1,
+                    &base0,
                     &manifest_sha,
                     "request_changes",
                 )],
                 vec![ok_attempt(
                     1,
                     "s2",
-                    &"a".repeat(40),
-                    &sha_base,
+                    &head1,
+                    &base0,
                     &manifest_sha,
                     "approve",
                 )],
@@ -11188,8 +11285,8 @@ mod tests {
         );
         let r2 = make_v2_round(
             2,
-            &sha2,
-            &sha_base,
+            &head2,
+            &base0,
             &manifest_sha,
             "changes_requested",
             (None, None),
@@ -11197,16 +11294,16 @@ mod tests {
                 vec![ok_attempt(
                     1,
                     "s3",
-                    &sha2,
-                    &sha_base,
+                    &head2,
+                    &base0,
                     &manifest_sha,
                     "request_changes",
                 )],
                 vec![ok_attempt(
                     1,
                     "s4",
-                    &sha2,
-                    &sha_base,
+                    &head2,
+                    &base0,
                     &manifest_sha,
                     "approve",
                 )],
@@ -11237,13 +11334,12 @@ mod tests {
         assert_eq!(row2.state.retry_count, 0);
         assert_eq!(row2.state.live_build_run(), Some("run-801-2"));
 
-        let sha3 = "d".repeat(40);
         let row2 =
             h.db.apply_item_event(
                 &h.project_id,
                 &item_id,
                 row2.rev,
-                &ItemEvent::RunDone { sha: sha3.clone() },
+                &ItemEvent::RunDone { sha: head3.clone() },
                 "2025-12-05T00:08:00Z",
             )
             .unwrap();
@@ -11256,7 +11352,7 @@ mod tests {
                     pr: PrRef {
                         number: 801,
                         url: "https://github.com/acme/demo/pull/801".to_string(),
-                        head_sha: sha3.clone(),
+                        head_sha: head3.clone(),
                     },
                 },
                 "2025-12-05T00:09:00Z",
@@ -11270,7 +11366,7 @@ mod tests {
                 &ItemEvent::GatesEvaluated {
                     report: GateReport {
                         passed: true,
-                        head_sha: sha3.clone(),
+                        head_sha: head3.clone(),
                         reviewable_lines: 6,
                         reviewable_files: 1,
                         protected_paths: vec![],
@@ -11287,42 +11383,25 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
-                base: Some(("main".to_string(), sha_base.clone())),
+                base: Some(("main".to_string(), base_tip.clone())),
                 number: 801,
                 url: "https://github.com/acme/demo/pull/801".to_string(),
                 state: PrState::Open,
-                head_sha: sha3.clone(),
+                head_sha: head3.clone(),
                 merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: af_factory_core::CiSnapshot {
                     checks: vec![af_factory_core::CiCheckRun {
                         name: "unit".into(),
-                        conclusion: af_factory_core::CiCheckConclusion::Success,
+                        conclusion: af_factory_core::CiCheckConclusion::Failure,
                     }],
                 },
             },
         );
-        let _ = write_policy_and_proof(
-            &signer,
-            &signed_dir,
-            &history_dir,
-            ProofSpec {
-                repo: &repo_slug,
-                branch: "main",
-                pr: 801,
-                base: &sha_base,
-                project: &h.project_id,
-                run: "run-801-2",
-                head: &sha3,
-                issued: h.clock.now() - 5,
-                round: 3,
-                manifest: &manifest_sha,
-            },
-        );
         let r3 = make_v2_round(
             3,
-            &sha3,
-            &sha_base,
+            &head3,
+            &base0,
             &manifest_sha,
             "needs_human",
             (None, None),
@@ -11330,16 +11409,16 @@ mod tests {
                 vec![ok_attempt(
                     1,
                     "s5",
-                    &sha3,
-                    &sha_base,
+                    &head3,
+                    &base0,
                     &manifest_sha,
                     "request_changes",
                 )],
                 vec![ok_attempt(
                     1,
                     "s6",
-                    &sha3,
-                    &sha_base,
+                    &head3,
+                    &base0,
                     &manifest_sha,
                     "approve",
                 )],
@@ -11393,13 +11472,12 @@ mod tests {
         assert_eq!(start_calls[1].provider, first_provider);
         let _ = fs::remove_dir_all(&h.root);
 
-        let (hz, supz, _txz, _, _, _, _, item_z, _, _) = setup_signed_ci(
+        let (hz, supz, _txz, _, _, _, _, item_z, _, _, _, _, _, _) = setup_signed_ci(
             "auto-revise-zero",
             0,
             802,
             Some(first_provider),
             1,
-            'e',
             "run-802-0",
         );
         let pz = supz
@@ -11422,15 +11500,15 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&hz.root);
 
-        let (h1, sup1, _tx1, s1, sd1, hd1, rs1, item_1, sb1, ms1) = setup_signed_ci(
-            "auto-revise-one",
-            1,
-            805,
-            Some(first_provider),
-            1,
-            'a',
-            "run-805-0",
-        );
+        let (h1, sup1, _tx1, s1, sd1, hd1, rs1, item_1, b0_1, bt_1, h1_1, h2_1, _, ms1) =
+            setup_signed_ci(
+                "auto-revise-one",
+                1,
+                805,
+                Some(first_provider),
+                1,
+                "run-805-0",
+            );
         h1.af.enqueue_start(Ok(StartOutcome::Accepted {
             run: RunId::new("run-805-1"),
         }));
@@ -11445,16 +11523,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(r1_row.state.fix_attempts, 1);
-        let sha_one_2 = "c".repeat(40);
         let r1_row = h1
             .db
             .apply_item_event(
                 &h1.project_id,
                 &item_1,
                 r1_row.rev,
-                &ItemEvent::RunDone {
-                    sha: sha_one_2.clone(),
-                },
+                &ItemEvent::RunDone { sha: h2_1.clone() },
                 "2025-12-05T00:05:00Z",
             )
             .unwrap();
@@ -11468,7 +11543,7 @@ mod tests {
                     pr: PrRef {
                         number: 805,
                         url: "https://github.com/acme/demo/pull/805".to_string(),
-                        head_sha: sha_one_2.clone(),
+                        head_sha: h2_1.clone(),
                     },
                 },
                 "2025-12-05T00:06:00Z",
@@ -11483,7 +11558,7 @@ mod tests {
                 &ItemEvent::GatesEvaluated {
                     report: GateReport {
                         passed: true,
-                        head_sha: sha_one_2.clone(),
+                        head_sha: h2_1.clone(),
                         reviewable_lines: 4,
                         reviewable_files: 1,
                         protected_paths: vec![],
@@ -11500,74 +11575,43 @@ mod tests {
         h1.gh.upsert_pr(
             &h1.repo_ref,
             PrSnapshot {
-                base: Some(("main".to_string(), sb1.clone())),
+                base: Some(("main".to_string(), bt_1.clone())),
                 number: 805,
                 url: "https://github.com/acme/demo/pull/805".to_string(),
                 state: PrState::Open,
-                head_sha: sha_one_2.clone(),
+                head_sha: h2_1.clone(),
                 merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: af_factory_core::CiSnapshot {
                     checks: vec![af_factory_core::CiCheckRun {
                         name: "unit".into(),
-                        conclusion: af_factory_core::CiCheckConclusion::Success,
+                        conclusion: af_factory_core::CiCheckConclusion::Failure,
                     }],
                 },
             },
         );
-        let _ = write_policy_and_proof(
-            &s1,
-            &sd1,
-            &hd1,
-            ProofSpec {
-                repo: &rs1,
-                branch: "main",
-                pr: 805,
-                base: &sb1,
-                project: &h1.project_id,
-                run: "run-805-1",
-                head: &sha_one_2,
-                issued: h1.clock.now() - 5,
-                round: 2,
-                manifest: &ms1,
-            },
-        );
         let one_r1 = make_v2_round(
             1,
-            &"a".repeat(40),
-            &sb1,
+            &h1_1,
+            &b0_1,
             &ms1,
             "changes_requested",
             (None, None),
             [
-                vec![ok_attempt(
-                    1,
-                    "s1",
-                    &"a".repeat(40),
-                    &sb1,
-                    &ms1,
-                    "request_changes",
-                )],
-                vec![ok_attempt(1, "s2", &"a".repeat(40), &sb1, &ms1, "approve")],
+                vec![ok_attempt(1, "s1", &h1_1, &b0_1, &ms1, "request_changes")],
+                vec![ok_attempt(1, "s2", &h1_1, &b0_1, &ms1, "approve")],
             ],
         );
         let one_r2 = make_v2_round(
             2,
-            &sha_one_2,
-            &sb1,
+            &h2_1,
+            &b0_1,
             &ms1,
             "changes_requested",
             (None, None),
             [
-                vec![ok_attempt(
-                    1,
-                    "s3",
-                    &sha_one_2,
-                    &sb1,
-                    &ms1,
-                    "request_changes",
-                )],
-                vec![ok_attempt(1, "s4", &sha_one_2, &sb1, &ms1, "approve")],
+                vec![ok_attempt(1, "s3", &h2_1, &b0_1, &ms1, "request_changes")],
+                vec![ok_attempt(1, "s4", &h2_1, &b0_1, &ms1, "approve")],
             ],
         );
         write_v2_history_and_checkpoint(
@@ -11599,13 +11643,12 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&h1.root);
 
-        let (he, supe, _txe, _, _, _, _, item_e, _, _) = setup_signed_ci(
+        let (he, supe, _txe, _, _, _, _, item_e, _, _, _, _, _, _) = setup_signed_ci(
             "auto-revise-estop",
             2,
             803,
             Some(first_provider),
             1,
-            'a',
             "run-803-0",
         );
         he.db.set_estop(true).unwrap();
@@ -11631,13 +11674,12 @@ mod tests {
         let _ = fs::remove_dir_all(&he.root);
 
         if let Some(second_provider) = coding_providers.get(1) {
-            let (hp, supp, _txp, _, _, _, _, item_p, _, _) = setup_signed_ci(
+            let (hp, supp, _txp, _, _, _, _, item_p, _, _, _, _, _, _) = setup_signed_ci(
                 "auto-revise-provider-2",
                 2,
                 804,
                 Some(second_provider.id()),
                 1,
-                'a',
                 "run-804-0",
             );
             hp.af.enqueue_start(Ok(StartOutcome::Accepted {
@@ -11742,8 +11784,8 @@ mod tests {
                 "maxOpenPrs": 1
             }),
         );
-        let sha_a = "a".repeat(40);
-        let sha_base = "f".repeat(40);
+        let repo_path = PathBuf::from(h.db.get_project(&h.project_id).unwrap().path);
+        let (base0, base_tip, head1, head2, _) = init_revise_git_repo(&repo_path);
         let manifest_sha = "b".repeat(64);
         let repo_slug = format!("{}/{}", h.repo_ref.owner, h.repo_ref.name);
         let issue_snap = sample_issue(811, "maintainer", "Fix auth", base_ts);
@@ -11763,26 +11805,16 @@ mod tests {
             provider: Some(provider_id.to_string()),
             post_merge: None,
             data: StageData::Verifying {
-                substage: VerifySubstage::Ci,
+                substage: VerifySubstage::Gates,
                 run: "run-811-0".to_string(),
-                done_sha: sha_a.clone(),
+                done_sha: head1.clone(),
                 pr: Some(PrRef {
                     number: 811,
                     url: "https://github.com/acme/demo/pull/811".to_string(),
-                    head_sha: sha_a.clone(),
+                    head_sha: head1.clone(),
                 }),
-                gates: Some(GateReport {
-                    passed: true,
-                    head_sha: sha_a.clone(),
-                    reviewable_lines: 4,
-                    reviewable_files: 1,
-                    protected_paths: vec![],
-                    diff_integrity: DiffIntegrity::Complete,
-                    failure_reason: None,
-                    comment_policy_violations: 0,
-                    comment_policy_summary: Vec::new(),
-                }),
-                ci_wait_since: Some(base_ts),
+                gates: None,
+                ci_wait_since: None,
             },
         };
         h.db.insert_factory_item_from_issue(
@@ -11799,11 +11831,11 @@ mod tests {
         h.gh.upsert_pr(
             &h.repo_ref,
             PrSnapshot {
-                base: Some(("main".to_string(), sha_base.clone())),
+                base: Some(("main".to_string(), base_tip.clone())),
                 number: 811,
                 url: "https://github.com/acme/demo/pull/811".to_string(),
                 state: PrState::Open,
-                head_sha: sha_a.clone(),
+                head_sha: head1.clone(),
                 merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot {
@@ -11813,6 +11845,12 @@ mod tests {
                     }],
                 },
             },
+        );
+        h.af.set_diff(
+            &h.project_id,
+            "main",
+            &head1,
+            Ok("diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-fn f() -> i32 { 0 }\n+fn f() -> i32 { 1 }\n".to_string()),
         );
         h.af.set_board(
             &h.project_id,
@@ -11824,7 +11862,7 @@ mod tests {
                 capacity: None,
             }),
         );
-        let mut att0 = ok_attempt(1, "s1", &sha_a, &sha_base, &manifest_sha, "request_changes");
+        let mut att0 = ok_attempt(1, "s1", &head1, &base0, &manifest_sha, "request_changes");
         att0["findings"] = json!([{
             "severity": "blocking",
             "path": "src/auth.rs",
@@ -11833,8 +11871,8 @@ mod tests {
         }]);
         let r1 = make_v2_round(
             1,
-            &sha_a,
-            &sha_base,
+            &head1,
+            &base0,
             &manifest_sha,
             "changes_requested",
             (None, None),
@@ -11843,8 +11881,8 @@ mod tests {
                 vec![ok_attempt(
                     1,
                     "s2",
-                    &sha_a,
-                    &sha_base,
+                    &head1,
+                    &base0,
                     &manifest_sha,
                     "approve",
                 )],
@@ -11866,11 +11904,31 @@ mod tests {
             .run_pass(&h.project_id, PassTrigger::Tick)
             .await
             .unwrap();
-        assert_eq!(pass1.builds_started, 1);
+        assert_eq!(pass1.gates_evaluated, 1);
+        assert!(
+            !h.db
+                .list_factory_review_gate_reports(&h.project_id, "r1-811")
+                .unwrap()
+                .is_empty(),
+            "server gate report must be stored before rejection check"
+        );
+        let pass2 = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
         let row =
             h.db.get_factory_item_state(&h.project_id, "r1-811")
                 .unwrap()
                 .unwrap();
+        let st = h.db.get_factory_project_state(&h.project_id).unwrap();
+        assert_eq!(
+            pass2.builds_started,
+            1,
+            "stage={:?} data={:?} lastError={}",
+            row.state.stage(),
+            row.state.data,
+            st["loop"]["loop"]["lastError"]
+        );
         assert_eq!(row.state.fix_attempts, 1);
         assert_eq!(row.state.previous_runs, vec!["run-811-0".to_string()]);
         assert_eq!(row.state.previous_prs.len(), 1);
@@ -11894,15 +11952,24 @@ mod tests {
             1,
             "previous open PR remains counted against maxOpenPrs"
         );
+        let mut terminal_with_open_prev = row.state.clone();
+        terminal_with_open_prev.data = StageData::Rejected {
+            reason: af_factory_core::RejectedReason::Dismissed,
+        };
+        assert_eq!(
+            count_open_prs(std::slice::from_ref(&terminal_with_open_prev), None),
+            1,
+            "terminal item with still-open previous PR must remain counted"
+        );
         let mut closed_map = BTreeMap::new();
         closed_map.insert(
             811,
             PrSnapshot {
-                base: Some(("main".to_string(), sha_base.clone())),
+                base: Some(("main".to_string(), base_tip.clone())),
                 number: 811,
                 url: "https://github.com/acme/demo/pull/811".to_string(),
                 state: PrState::Closed,
-                head_sha: sha_a.clone(),
+                head_sha: head1.clone(),
                 merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
@@ -11910,6 +11977,13 @@ mod tests {
         );
         assert_eq!(
             count_open_prs(std::slice::from_ref(&row.state), Some(&closed_map)),
+            0
+        );
+        assert_eq!(
+            count_open_prs(
+                std::slice::from_ref(&terminal_with_open_prev),
+                Some(&closed_map)
+            ),
             0
         );
         let mut question_state = row.state.clone();
@@ -11948,7 +12022,8 @@ mod tests {
                 "maxFixAttempts": 2
             }),
         );
-        let sha_c = "c".repeat(40);
+        let s_repo = PathBuf::from(hs.db.get_project(&hs.project_id).unwrap().path);
+        let (s_base0, s_base_tip, s_head1, s_head2, _) = init_revise_git_repo(&s_repo);
         let s_slug = format!("{}/{}", hs.repo_ref.owner, hs.repo_ref.name);
         let stale_item = ItemState {
             id: "r1-812".to_string(),
@@ -11968,15 +12043,15 @@ mod tests {
             data: StageData::Verifying {
                 substage: VerifySubstage::Ci,
                 run: "run-812-0".to_string(),
-                done_sha: sha_c.clone(),
+                done_sha: s_head2.clone(),
                 pr: Some(PrRef {
                     number: 812,
                     url: "https://github.com/acme/demo/pull/812".to_string(),
-                    head_sha: sha_c.clone(),
+                    head_sha: s_head2.clone(),
                 }),
                 gates: Some(GateReport {
                     passed: true,
-                    head_sha: sha_c.clone(),
+                    head_sha: s_head2.clone(),
                     reviewable_lines: 2,
                     reviewable_files: 1,
                     protected_paths: vec![],
@@ -12003,11 +12078,11 @@ mod tests {
         hs.gh.upsert_pr(
             &hs.repo_ref,
             PrSnapshot {
-                base: Some(("main".to_string(), sha_base.clone())),
+                base: Some(("main".to_string(), s_base_tip.clone())),
                 number: 812,
                 url: "https://github.com/acme/demo/pull/812".to_string(),
                 state: PrState::Open,
-                head_sha: sha_c.clone(),
+                head_sha: s_head2.clone(),
                 merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
@@ -12015,8 +12090,8 @@ mod tests {
         );
         let stale_r1 = make_v2_round(
             1,
-            &sha_a,
-            &sha_base,
+            &s_head1,
+            &s_base0,
             &manifest_sha,
             "changes_requested",
             (None, None),
@@ -12024,16 +12099,16 @@ mod tests {
                 vec![ok_attempt(
                     1,
                     "s1",
-                    &sha_a,
-                    &sha_base,
+                    &s_head1,
+                    &s_base0,
                     &manifest_sha,
                     "request_changes",
                 )],
                 vec![ok_attempt(
                     1,
                     "s2",
-                    &sha_a,
-                    &sha_base,
+                    &s_head1,
+                    &s_base0,
                     &manifest_sha,
                     "approve",
                 )],
@@ -12060,6 +12135,14 @@ mod tests {
             .unwrap();
         assert_eq!(srow.state.fix_attempts, 0);
         assert_eq!(srow.state.stage(), ItemStage::Verifying);
+        let loop_state = hs.db.get_factory_project_state(&hs.project_id).unwrap();
+        assert!(
+            loop_state["loop"]["loop"]["lastError"]
+                .as_str()
+                .is_some_and(|e| e.contains("stale_review_rejection")),
+            "{}",
+            loop_state["loop"]["loop"]
+        );
         let _ = fs::remove_dir_all(&hs.root);
 
         let (hb, supb, _txb, b_signer, b_dir, b_hist) = setup_env(
@@ -12071,6 +12154,8 @@ mod tests {
                 "maxFixAttempts": 2
             }),
         );
+        let b_repo = PathBuf::from(hb.db.get_project(&hb.project_id).unwrap().path);
+        let (b_base0, b_base_tip, b_head1, b_head2, _) = init_revise_git_repo(&b_repo);
         let b_slug = format!("{}/{}", hb.repo_ref.owner, hb.repo_ref.name);
         let b_item = ItemState {
             id: "r1-813".to_string(),
@@ -12085,33 +12170,21 @@ mod tests {
             previous_prs: vec![PrRef {
                 number: 813,
                 url: "https://github.com/acme/demo/pull/813".to_string(),
-                head_sha: sha_a.clone(),
+                head_sha: b_head1.clone(),
             }],
             previous_runs: vec!["run-813-0".to_string()],
             spec_approval: None,
             provider: Some(provider_id.to_string()),
             post_merge: None,
-            data: StageData::Verifying {
-                substage: VerifySubstage::Ci,
+            data: StageData::Ready {
                 run: "run-813-1".to_string(),
-                done_sha: sha_c.clone(),
-                pr: Some(PrRef {
+                done_sha: b_head2.clone(),
+                pr: PrRef {
                     number: 813,
                     url: "https://github.com/acme/demo/pull/813".to_string(),
-                    head_sha: sha_c.clone(),
-                }),
-                gates: Some(GateReport {
-                    passed: true,
-                    head_sha: sha_c.clone(),
-                    reviewable_lines: 2,
-                    reviewable_files: 1,
-                    protected_paths: vec![],
-                    diff_integrity: DiffIntegrity::Complete,
-                    failure_reason: None,
-                    comment_policy_violations: 0,
-                    comment_policy_summary: Vec::new(),
-                }),
-                ci_wait_since: Some(base_ts),
+                    head_sha: b_head2.clone(),
+                },
+                head_sha: b_head2.clone(),
             },
         };
         hb.db
@@ -12129,11 +12202,11 @@ mod tests {
         hb.gh.upsert_pr(
             &hb.repo_ref,
             PrSnapshot {
-                base: Some(("main".to_string(), sha_base.clone())),
+                base: Some(("main".to_string(), b_base_tip.clone())),
                 number: 813,
                 url: "https://github.com/acme/demo/pull/813".to_string(),
                 state: PrState::Open,
-                head_sha: sha_c.clone(),
+                head_sha: b_head2.clone(),
                 merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
@@ -12150,8 +12223,8 @@ mod tests {
         );
         let b_r1 = make_v2_round(
             1,
-            &sha_c,
-            &sha_base,
+            &b_head2,
+            &b_base0,
             &manifest_sha,
             "changes_requested",
             (None, None),
@@ -12159,16 +12232,16 @@ mod tests {
                 vec![ok_attempt(
                     1,
                     "s1",
-                    &sha_c,
-                    &sha_base,
+                    &b_head2,
+                    &b_base0,
                     &manifest_sha,
                     "request_changes",
                 )],
                 vec![ok_attempt(
                     1,
                     "s2",
-                    &sha_c,
-                    &sha_base,
+                    &b_head2,
+                    &b_base0,
                     &manifest_sha,
                     "approve",
                 )],
@@ -12203,6 +12276,84 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&hb.root);
 
+        let (hq, supq, _txq, _, _, _) = setup_env(
+            "r1-queued-cumulative-budget",
+            json!({
+                "dailyBudgetUsd": 25.0,
+                "itemBudgetUsd": 1.0,
+                "trustedAuthors": ["teammate"],
+                "maxFixAttempts": 2
+            }),
+        );
+        let q_item = ItemState {
+            id: "r1-815".to_string(),
+            issue: sample_issue(815, "maintainer", "Queued budget", base_ts)
+                .to_issue_ref(&hq.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-815-1".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            fix_attempts: 1,
+            revise_feedback: Some(af_factory_core::ReviseFeedback {
+                round: 1,
+                pr_number: 815,
+                head_sha: head1.clone(),
+                findings: vec!["[major] x.rs:1 - fix".to_string()],
+            }),
+            previous_prs: vec![PrRef {
+                number: 815,
+                url: "https://github.com/acme/demo/pull/815".to_string(),
+                head_sha: head1.clone(),
+            }],
+            previous_runs: vec!["run-815-0".to_string()],
+            spec_approval: None,
+            provider: Some(provider_id.to_string()),
+            post_merge: None,
+            data: StageData::Queued {
+                request_id: "req-815-1".to_string(),
+                resume_required: false,
+            },
+        };
+        hq.db
+            .insert_factory_item_from_issue(
+                &hq.project_id,
+                &q_item,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-815-0".to_string()),
+                },
+                "2025-12-05T00:00:00Z",
+            )
+            .unwrap();
+        let mut q_by_run = std::collections::BTreeMap::new();
+        q_by_run.insert("run-815-0".to_string(), 1.2);
+        hq.af.set_cost(
+            &hq.project_id,
+            Ok(crate::factory::ports::CostSnapshot::known(
+                base_ts, 1.2, q_by_run,
+            )),
+        );
+        let qp = supq
+            .run_pass(&hq.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        assert_eq!(qp.builds_started, 0);
+        let qrow = hq
+            .db
+            .get_factory_item_state(&hq.project_id, "r1-815")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            qrow.state.data,
+            StageData::Held {
+                reason: HeldReason::ItemBudget,
+                ..
+            }
+        ));
+        let _ = fs::remove_dir_all(&hq.root);
+
         let (hp, supp, _txp, p_signer, p_dir, p_hist) = setup_env(
             "r1-paused-ready-demote",
             json!({
@@ -12211,6 +12362,8 @@ mod tests {
                 "maxFixAttempts": 2
             }),
         );
+        let p_repo = PathBuf::from(hp.db.get_project(&hp.project_id).unwrap().path);
+        let (p_base0, p_base_tip, p_head1, _, _) = init_revise_git_repo(&p_repo);
         hp.db
             .merge_factory_loop_state(
                 &hp.project_id,
@@ -12237,13 +12390,13 @@ mod tests {
             post_merge: None,
             data: StageData::Ready {
                 run: "run-814-0".to_string(),
-                done_sha: sha_a.clone(),
+                done_sha: p_head1.clone(),
                 pr: PrRef {
                     number: 814,
                     url: "https://github.com/acme/demo/pull/814".to_string(),
-                    head_sha: sha_a.clone(),
+                    head_sha: p_head1.clone(),
                 },
-                head_sha: sha_a.clone(),
+                head_sha: p_head1.clone(),
             },
         };
         hp.db
@@ -12261,11 +12414,11 @@ mod tests {
         hp.gh.upsert_pr(
             &hp.repo_ref,
             PrSnapshot {
-                base: Some(("main".to_string(), sha_base.clone())),
+                base: Some(("main".to_string(), p_base_tip.clone())),
                 number: 814,
                 url: "https://github.com/acme/demo/pull/814".to_string(),
                 state: PrState::Open,
-                head_sha: sha_a.clone(),
+                head_sha: p_head1.clone(),
                 merge_sha: None,
                 mergeable: crate::factory::ports::PrMergeable::Mergeable,
                 checks: CiSnapshot::default(),
@@ -12273,8 +12426,8 @@ mod tests {
         );
         let p_r1 = make_v2_round(
             1,
-            &sha_a,
-            &sha_base,
+            &p_head1,
+            &p_base0,
             &manifest_sha,
             "changes_requested",
             (None, None),
@@ -12282,16 +12435,16 @@ mod tests {
                 vec![ok_attempt(
                     1,
                     "s1",
-                    &sha_a,
-                    &sha_base,
+                    &p_head1,
+                    &p_base0,
                     &manifest_sha,
                     "request_changes",
                 )],
                 vec![ok_attempt(
                     1,
                     "s2",
-                    &sha_a,
-                    &sha_base,
+                    &p_head1,
+                    &p_base0,
                     &manifest_sha,
                     "approve",
                 )],
@@ -12319,5 +12472,7 @@ mod tests {
         assert_eq!(prow.state.stage(), ItemStage::Verifying);
         assert_eq!(prow.state.fix_attempts, 0);
         let _ = fs::remove_dir_all(&hp.root);
+
+        let _ = (head2, base_tip);
     }
 }
