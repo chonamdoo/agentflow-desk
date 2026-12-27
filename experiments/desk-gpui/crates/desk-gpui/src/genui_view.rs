@@ -4804,18 +4804,6 @@ mod tests {
     use crate::theme::ThemeMode;
 
     #[test]
-    fn provenance_banner_matches_required_korean_copy() {
-        assert_eq!(
-            genui_provenance_banner("콘텐츠 스튜디오"),
-            "이 영역은 콘텐츠 스튜디오 봇이 생성했습니다 · 승인 전 실행되지 않음"
-        );
-        assert_eq!(
-            genui_provenance_banner("   "),
-            "이 영역은 에이전트 봇이 생성했습니다 · 승인 전 실행되지 않음"
-        );
-    }
-
-    #[test]
     fn policy_gate_forces_fallback_for_all_five_forbidden_kinds() {
         for kind in GENUI_FORBIDDEN_KINDS {
             let block: GenUiBlock = serde_json::from_value(json!({

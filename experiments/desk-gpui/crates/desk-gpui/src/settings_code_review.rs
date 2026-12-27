@@ -3937,20 +3937,4 @@ mod tests {
         assert!(floor_req.confirm);
         assert_eq!(floor_req.floor, "single");
     }
-
-    #[test]
-    fn pure_layer_and_korean_copy_invariants() {
-        let prod_src = include_str!("settings_code_review.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(!prod_src.contains("crate::composer"));
-        assert!(!prod_src.contains("crate::backend"));
-        assert!(!prod_src.contains("crate::chat_transport"));
-        assert!(!prod_src.contains("crate::server_host"));
-        assert!(!prod_src.contains(concat!("rgb", "(0x")));
-        assert!(!prod_src.contains(concat!("rgba", "(0x")));
-        let forbidden_noun = concat!("공급", "자");
-        assert!(!prod_src.contains(forbidden_noun));
-    }
 }

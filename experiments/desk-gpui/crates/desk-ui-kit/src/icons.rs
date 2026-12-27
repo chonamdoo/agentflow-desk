@@ -361,10 +361,10 @@ mod tests {
     }
 
     #[test]
-    fn bot_profiles_have_both_embedded_themes_and_names() {
+    fn embedded_assets_list_missing_path_and_bot_shape_boundaries() {
         let assets = DeskAssets;
         assert_eq!(assets.list("profiles").unwrap().len(), 32);
-        let mut unique = std::collections::HashSet::new();
+        let mut unique = HashSet::new();
         for i in 0..16 {
             assert!(!crate::bot_avatars::PRESET_NAMES[i].is_empty());
             for suffix in ["", "-dark"] {
@@ -374,11 +374,7 @@ mod tests {
                 assert!(unique.insert(svg));
             }
         }
-    }
 
-    #[test]
-    fn list_returns_all_icons_and_unknown_path_returns_none() {
-        let assets = DeskAssets;
         let listed = assets.list("icons").expect("list should succeed");
         assert_eq!(listed.len(), IconName::ALL.len());
         for icon in IconName::ALL {
@@ -390,17 +386,14 @@ mod tests {
                 .expect("load unknown should succeed")
                 .is_none()
         );
-    }
 
-    #[test]
-    fn bot_character_uses_small_master_under_22px_and_seven_shapes_above() {
         assert_eq!(bot_shape_icon(0, 16.0), IconName::BotCharacterSm);
         assert_eq!(bot_shape_icon(3, 20.0), IconName::BotCharacterSm);
         assert_eq!(bot_shape_icon(6, 22.0), IconName::BotCharacterSm);
 
         let large: Vec<IconName> = (0..7).map(|i| bot_shape_icon(i, 32.0)).collect();
-        let unique: HashSet<IconName> = large.iter().copied().collect();
-        assert_eq!(unique.len(), 7);
+        let unique_shapes: HashSet<IconName> = large.iter().copied().collect();
+        assert_eq!(unique_shapes.len(), 7);
         assert_eq!(large[0], IconName::BotCharacter);
         assert_eq!(bot_shape_icon(7, 32.0), IconName::BotCharacter);
 

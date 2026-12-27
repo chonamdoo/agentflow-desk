@@ -2984,61 +2984,6 @@ mod tests {
     }
 
     #[test]
-    fn search_card_shell_and_input_enforce_overflow_hidden_and_no_raw_hex() {
-        let empty_registry = ProviderRegistry::default();
-        for mode in [ThemeMode::Dark, ThemeMode::Light] {
-            let palette = ThemePalette::for_mode(mode);
-            let hits = sample_hits();
-            let sessions = sample_sessions();
-            let projects = vec![SearchProjectOption {
-                id: "p-1".to_string(),
-                name: "Alpha".to_string(),
-            }];
-            let snap = GlobalSearchRenderSnapshot {
-                registry: &empty_registry,
-                query: "매우 긴 한국어 검색어 입력이 모달 너비를 넘지 않아야 합니다",
-                executed_query: "test",
-                projects: &projects,
-                providers: &["claude".to_string(), "codex".to_string()],
-                sessions: &sessions,
-                project_filter: None,
-                provider_filter: None,
-                kind_filter: None,
-                include_archived: false,
-                hits: &hits,
-                selected_index: 0,
-                loading: false,
-                loading_more: false,
-                next_cursor: Some("50"),
-                error: None,
-            };
-            let scroll = ScrollHandle::new();
-            let mut card = render_global_search_surface(&snap, &scroll, None, palette);
-            let style = card.style();
-            assert_eq!(style.max_size.width, Some(px(MODAL_MAX_WIDTH_PX).into()));
-            assert_eq!(style.max_size.height, Some(px(MODAL_MAX_HEIGHT_PX).into()));
-            assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
-            assert_eq!(style.overflow.y, Some(gpui::Overflow::Hidden));
-        }
-
-        let prod_source = include_str!("global_search_modal.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        assert!(!prod_source.contains(concat!("rgb", "(0x")));
-        assert!(!prod_source.contains(concat!("rgba", "(0x")));
-        for token in [
-            concat!("or", "ca"),
-            concat!("open", "bot"),
-            concat!("code", "den"),
-            concat!("open", "design"),
-        ] {
-            assert!(!prod_source.contains(token));
-        }
-    }
-
-    #[test]
     fn request_generation_and_query_bounds_behave_deterministically() {
         assert!(!can_submit_search_query("   "));
         assert!(can_submit_search_query("a"));

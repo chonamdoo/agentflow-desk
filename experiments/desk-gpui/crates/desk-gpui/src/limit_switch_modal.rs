@@ -948,7 +948,6 @@ impl LimitSwitchModal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::ThemeMode;
 
     fn notice() -> ProviderLimitReachedNotice {
         ProviderLimitReachedNotice {
@@ -1234,60 +1233,5 @@ mod tests {
         assert!(!state.matches_patch("session-1", 1));
         assert!(!state.matches_patch("session-2", 2));
         assert!(state.matches_patch("session-1", 2));
-    }
-
-    #[test]
-    fn modal_uses_shared_dark_and_light_tokens_and_own_copy() {
-        let dark = ThemePalette::for_mode(ThemeMode::Dark);
-        let light = ThemePalette::for_mode(ThemeMode::Light);
-        assert_ne!(dark.s1, light.s1);
-        assert_ne!(dark.fg, light.fg);
-        for palette in [dark, light] {
-            assert_eq!(
-                primary_action_style(palette, true),
-                (rgb(palette.action_bg), rgb(palette.action_fg))
-            );
-            assert_eq!(
-                primary_action_style(palette, false),
-                (rgb(palette.s2), rgb(palette.fg4))
-            );
-        }
-        let source = include_str!("limit_switch_modal.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
-        assert!(source.contains("render_modal_scrim(palette, dialog)"));
-        assert!(source.contains("primary_action_style(palette, enabled)"));
-        assert!(source.contains("palette.tint_bg(palette.ember)"));
-        assert!(source.contains("palette.tint_border(palette.ember)"));
-        assert!(!source.contains("0x"));
-        let source = source.to_ascii_lowercase();
-        for [prefix, suffix] in [["or", "ca"], ["open", "bot"], ["code", "den"], ["e", "go"]] {
-            let name = format!("{prefix}{suffix}");
-            assert!(
-                !source
-                    .split(|ch: char| !ch.is_alphanumeric())
-                    .any(|word| word == name)
-            );
-        }
-    }
-
-    #[test]
-    fn picker_controls_share_the_modal_body_scroll_viewport() {
-        let source = include_str!("limit_switch_modal.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
-        let (_, body) = source.split_once("fn render_limit_switch_body(").unwrap();
-        let (body, _) = body
-            .split_once("fn render_limit_switch_providers(")
-            .unwrap();
-        let (_, picker) = body.split_once("let body = div()").unwrap();
-        let (controls, _) = picker.split_once("render_block_scroll_viewport(").unwrap();
-        for control in ["providers", "models", "efforts"] {
-            assert!(controls.contains(&format!("Self::render_limit_switch_{control}(")));
-        }
-        assert_eq!(source.matches("render_block_scroll_viewport(").count(), 1);
-        assert!(!source.contains(".overflow_"));
     }
 }

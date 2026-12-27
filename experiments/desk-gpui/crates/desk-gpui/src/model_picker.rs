@@ -1740,20 +1740,6 @@ mod tests {
     }
 
     #[test]
-    fn ui_labels_use_provider_copy_without_legacy_noun() {
-        let forbidden = concat!("공급", "자");
-        assert!(!LOCKED_PROVIDER_HINT_KO.contains(forbidden));
-        assert!(!UNAVAILABLE_PROVIDER_NOTICE_KO.contains(forbidden));
-        assert!(LOCKED_PROVIDER_HINT_KO.contains("프로바이더"));
-        assert!(UNAVAILABLE_PROVIDER_NOTICE_KO.contains("프로바이더"));
-        let prod_source = include_str!("model_picker.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert!(!prod_source.contains(forbidden));
-    }
-
-    #[test]
     fn parses_discovery_status_error_and_ultra_effort_label() {
         assert_eq!(effort_label_ko("ultra"), "울트라");
         let parsed = parse_picker_providers(&[

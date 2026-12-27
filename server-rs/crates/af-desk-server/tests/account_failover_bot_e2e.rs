@@ -249,6 +249,27 @@ impl ChildFixture {
         assert_eq!(st, StatusCode::CREATED, "{out}");
     }
 
+    fn seed_verified_probe(&self, id: &str, auth_generation: i64) {
+        let path = self.sub("data").join("provider-account-probes.json");
+        let mut map: BTreeMap<String, Value> = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        map.insert(
+            id.to_string(),
+            json!({
+                "authState": "ready",
+                "lastCheckedAt": "2026-12-27T12:00:00Z",
+                "verificationState": "verified",
+                "isolationStatus": "isolated_verified",
+                "authGeneration": auth_generation
+            }),
+        );
+        fs::create_dir_all(self.sub("data")).expect("data dir");
+        fs::write(&path, serde_json::to_vec_pretty(&map).unwrap()).expect("write probes");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod probes");
+    }
+
     async fn create_bot(&self, bot_id: &str, harness: &str, account_id: &str) {
         let write_mode = if harness == "agy" {
             "workspace_write"
@@ -1129,4 +1150,129 @@ async fn deep_drill_workspace_write_failover_skips_agy_and_succeeds_on_backup() 
             && ev.payload["targetId"] == "bot-dd-ww"
             && ev.payload["to"]["provider"] == "codex"
     }));
+}
+
+#[tokio::test]
+async fn owner_opt_in_bot_rotates_on_limit_and_blocks_client_disabled_and_mobile_standard() {
+    let fx = ChildFixture::start("owner-bot-rot", &[]).await;
+    let l = fx.sub("cli-logs").display().to_string();
+    let d = fx.root.display().to_string();
+    write_exec(
+        &fx.sub("bin").join("claude"),
+        &format!(
+            "#!/bin/sh\n\
+afm=; case \" $* \" in *\" exec \"*\" - \") afm=exec ;; \" -p \"*) afm=p; if [ \"$#\" -gt 1 ]; then case \"$2\" in --*) ;; *) afm= ;; esac; fi; for afa in \"$@\"; do case \"$afa\" in --|--input-format) afm= ;; esac; done ;; esac\n\
+if [ -n \"$afm\" ]; then afi=$(/bin/cat); if [ -z \"$afi\" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ \"$afm\" = p ]; then shift; set -- -p \"$afi\" \"$@\"; else afn=$#; for afa in \"$@\"; do shift; afn=$((afn - 1)); [ \"$afn\" -eq 0 ] || set -- \"$@\" \"$afa\"; done; set -- \"$@\" \"$afi\"; fi; fi\n\
+set -eu\n\
+id=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\n\
+printf '%s\\n' \"$id\" >> \"{l}/claude-$id.log\"\n\
+if [ -f \"{d}/client-blocked-$id\" ]; then\n\
+  printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit: client_access_disabled\"}}'\n\
+  exit 0\n\
+fi\n\
+if [ -f \"{d}/limit-$id\" ]; then\n\
+  printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\n\
+  exit 0\n\
+fi\n\
+printf '{{\"type\":\"result\",\"result\":\"bot-%s-ok\",\"session_id\":\"b-%s\"}}\\n' \"$id\" \"$id\"\n"
+        ),
+    );
+    for id in ["acc-c1", "acc-c2"] {
+        fx.create_account(id, "claude", id, false).await;
+        fx.seed_verified_probe(id, 1);
+    }
+    fx.patch_settings(json!({
+        "providers": {
+            "disabled": ["codex", "agy"],
+            "accountFailover": {
+                "claude": { "ownerAutoRotate": true }
+            }
+        }
+    }))
+    .await;
+    fs::write(fx.sub("limit-acc-c1"), b"1").unwrap();
+
+    fx.create_bot("bot-owner-rot", "claude", "acc-c1").await;
+    let ok_chat = fx.send_bot("bot-owner-rot", "owner turn", 2).await;
+    assert!(
+        last_content(&ok_chat).contains("bot-acc-c2-ok"),
+        "{ok_chat}"
+    );
+    assert_eq!(
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
+        vec![1, 1]
+    );
+    assert!(fx.events().iter().any(|ev| {
+        ev.event_type == "provider.failover"
+            && ev.payload["scope"] == "bot"
+            && ev.payload["from"]["accountId"] == "acc-c1"
+            && ev.payload["to"]["accountId"] == "acc-c2"
+    }));
+
+    fs::write(fx.sub("client-blocked-acc-c1"), b"1").unwrap();
+    fx.create_bot("bot-client-blk", "claude", "acc-c1").await;
+    let blk_chat = fx.send_bot("bot-client-blk", "blocked turn", 2).await;
+    assert!(
+        last_content(&blk_chat).starts_with("실행 실패"),
+        "{blk_chat}"
+    );
+    assert_eq!(
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
+        vec![2, 1]
+    );
+    let _ = fs::remove_file(fx.sub("client-blocked-acc-c1"));
+
+    let mobile_token = fx.pair_mobile_standard_token().await;
+    fx.create_bot("bot-mob-no-rot", "claude", "acc-c1").await;
+    let (mst, mbody) = fx
+        .api_with_token(
+            &mobile_token,
+            Method::POST,
+            "/api/bots/bot-mob-no-rot/messages",
+            Some(json!({ "content": "mobile turn" })),
+        )
+        .await;
+    if mst.is_success() {
+        let mut saw_final = false;
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            let (cst, chat) = fx
+                .api(Method::GET, "/api/bots/bot-mob-no-rot/messages", None)
+                .await;
+            assert_eq!(cst, StatusCode::OK, "{chat}");
+            if chat["messages"].as_array().is_some_and(|m| m.len() >= 2)
+                && chat["messages"]
+                    .as_array()
+                    .and_then(|m| m.last())
+                    .is_some_and(|msg| msg["role"] == "assistant" && msg["isFinal"] == true)
+            {
+                assert!(
+                    last_content(&chat).starts_with("실행 실패"),
+                    "mobile non-owner must not rotate: {chat}"
+                );
+                saw_final = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(saw_final, "timed out waiting for mobile bot final reply");
+        assert_eq!(
+            fx.log_hits("claude-acc-c2.log"),
+            1,
+            "mobile non-owner must never invoke backup acc-c2"
+        );
+    } else {
+        assert_eq!(mst, StatusCode::FORBIDDEN, "{mbody}");
+    }
+
+    fx.create_account("acc-c3", "claude", "acc-c3", false).await;
+    fx.seed_verified_probe("acc-c3", 1);
+    fs::write(fx.sub("limit-acc-c2"), b"1").unwrap();
+    fx.create_bot("bot-rr-bc", "claude", "acc-c2").await;
+    let rr_chat = fx.send_bot("bot-rr-bc", "round robin b to c", 2).await;
+    assert!(
+        last_content(&rr_chat).contains("bot-acc-c3-ok"),
+        "{rr_chat}"
+    );
+    assert_eq!(fx.log_hits("claude-acc-c3.log"), 1);
 }

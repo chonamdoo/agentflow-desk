@@ -171,6 +171,65 @@ pub fn is_class_b_account_failover_disabled() -> bool {
     std::env::var(CLASS_B_OFF_ENV).is_ok_and(|v| v.trim() == "1")
 }
 
+pub fn is_owner_rotation_enabled_for(data_dir: &Path, provider: &str, is_owner: bool) -> bool {
+    is_owner
+        && !is_class_b_account_failover_disabled()
+        && provider_supports_owner_auto_rotation(provider_account_capabilities_for(provider))
+        && read_account_failover_settings_from_dir(data_dir).is_owner_auto_rotate_enabled(provider)
+}
+
+pub fn remaining_pcts_by_account(
+    windows: &[RateLimitWindowRecord],
+    provider: &str,
+    now_ms: i64,
+) -> BTreeMap<String, f64> {
+    let norm = norm_provider(provider);
+    let mut out: BTreeMap<String, f64> = BTreeMap::new();
+    for w in windows {
+        if normalize_provider_id(&w.provider.to_ascii_lowercase()) != norm || w.stale {
+            continue;
+        }
+        if let Some(raw) = non_empty(w.resets_at.as_deref())
+            && let Ok(dt) = DateTime::parse_from_rfc3339(raw)
+            && dt.timestamp_millis() <= now_ms
+        {
+            continue;
+        }
+        let Some(used) = w.used_percent.filter(|v| v.is_finite()) else {
+            continue;
+        };
+        let remaining = (100.0 - used.clamp(0.0, 100.0)).clamp(0.0, 100.0);
+        out.entry(w.account_id.clone())
+            .and_modify(|cur| {
+                if remaining < *cur {
+                    *cur = remaining;
+                }
+            })
+            .or_insert(remaining);
+    }
+    out
+}
+
+pub fn select_proactive_rotation_account_with_hysteresis(
+    req: &ProactiveRotationRequest<'_>,
+    hysteresis_margin_pct: f64,
+) -> Option<BackupAccountCandidate> {
+    let threshold = f64::from(req.settings.proactive_switch_remaining_pct(req.provider)?);
+    let current_rem = req.current_remaining_pct.and_then(valid_remaining_pct)?;
+    if current_rem > threshold {
+        return None;
+    }
+    let min_sibling_rem = (threshold + hysteresis_margin_pct.max(0.0)).min(100.0);
+    let candidate = select_proactive_rotation_account(req)?;
+    if let Some(raw_rem) = req.account_remaining_pcts.get(&candidate.id).copied() {
+        let sibling_rem = valid_remaining_pct(raw_rem)?;
+        if sibling_rem < min_sibling_rem || sibling_rem <= current_rem {
+            return None;
+        }
+    }
+    Some(candidate)
+}
+
 pub fn is_window_unexpired_limited(window: &RateLimitWindowRecord, now_ms: i64) -> bool {
     if !window.status.eq_ignore_ascii_case("limited") || window.stale {
         return false;
@@ -903,6 +962,27 @@ fn ordered_rotation_candidates(
         .collect()
 }
 
+pub fn ordered_rotation_candidates_for_provider(
+    accounts: &[Value],
+    provider: &str,
+    settings: &AccountFailoverSettingsData,
+    current_account_id: Option<&str>,
+    attempted_account_ids: &[String],
+) -> Vec<BackupAccountCandidate> {
+    let norm = norm_provider(provider);
+    let pool = eligible_rotation_pool(accounts, &norm);
+    let configured_backups = settings
+        .policy_for(&norm)
+        .map(|p| p.backup_account_ids.as_slice())
+        .unwrap_or(&[]);
+    ordered_rotation_candidates(
+        &pool,
+        configured_backups,
+        current_account_id,
+        attempted_account_ids,
+    )
+}
+
 pub fn select_next_backup_account(req: &BackupSelectionRequest<'_>) -> BackupSelectionOutcome {
     if req.class_b_disabled {
         return BackupSelectionOutcome::ClassBDisabled;
@@ -1043,7 +1123,7 @@ pub fn select_proactive_rotation_account(
     unmeasured.into_iter().next()
 }
 
-fn merge_probe_snapshots_into_accounts(
+pub fn merge_probe_snapshots_into_accounts(
     accounts: &mut [Value],
     probes: &BTreeMap<String, crate::account_selection::AccountProbeSnapshot>,
 ) {

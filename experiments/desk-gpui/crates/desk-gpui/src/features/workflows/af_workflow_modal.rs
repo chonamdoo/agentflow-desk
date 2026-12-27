@@ -5615,6 +5615,10 @@ mod tests {
             edges: None,
             nodes_summary: None,
             has_active_run: Some(false),
+            pinned: false,
+            selectable: None,
+            blocked_reason: None,
+            team_pin_conflict: None,
         }
     }
 
@@ -5631,6 +5635,7 @@ mod tests {
             kit: Default::default(),
             has_live_runs: false,
             active_run_count: 0,
+            pinned_composition: None,
             builtins: vec![item],
             customs: Vec::new(),
         };
@@ -5961,6 +5966,10 @@ mod tests {
             edges: None,
             nodes_summary: None,
             has_active_run: Some(false),
+            pinned: false,
+            selectable: None,
+            blocked_reason: None,
+            team_pin_conflict: None,
         };
 
         let make_desc = |id: &str, display_name: &str| desk_protocol::ProviderDescriptorDto {
@@ -6568,6 +6577,10 @@ routes:
             edges: None,
             nodes_summary: None,
             has_active_run: Some(false),
+            pinned: false,
+            selectable: None,
+            blocked_reason: None,
+            team_pin_conflict: None,
         };
 
         let mut state = AfWorkflowModalState {
@@ -6660,6 +6673,10 @@ routes:
             edges: None,
             nodes_summary: None,
             has_active_run: Some(false),
+            pinned: false,
+            selectable: None,
+            blocked_reason: None,
+            team_pin_conflict: None,
         };
 
         let mut state = AfWorkflowModalState {
