@@ -3586,6 +3586,7 @@ public struct ProjectSessionReducer: MviReducer {
         case .open(let sessionId, let projectName, let cachedSession):
             let switchingSession = next.sessionId != sessionId
             if switchingSession {
+                next.compactedSessionId = nil
                 if !next.sessionId.isEmpty {
                     let currentDraft = ComposerDraftSnapshot(
                         text: next.composerText,

@@ -1317,7 +1317,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func compactSession(sessionId: String, focus: String?) async throws {
-        let (profile, _) = try await profileStore.roomCredentials()
+        guard let profile = await profileStore.activeProfile() else {
+            throw DomainError.noActiveProfile
+        }
         try await compact(ComposerUsageScope(profile: profile, sessionID: sessionId), focus: focus)
     }
 
@@ -1336,7 +1338,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         guard !sessionID.isEmpty, !sessionID.hasPrefix("bot:"), !sessionID.hasPrefix("room:") else {
             throw DomainError.invalidInput("수동 문맥 압축은 프로젝트 세션에서만 실행할 수 있습니다.")
         }
-        let (profile, token) = try await profileStore.roomCredentials()
+        let context = try await profileStore.activeRequestContext()
+        let profile = context.profile
         guard ComposerUsageScope(profile: profile, sessionID: sessionID) == scope else {
             throw DomainError.invalidInput("연결된 서버가 바뀌었어요.")
         }
@@ -1348,7 +1351,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             baseURL: profile.baseURL,
             path: "/api/sessions/\(encoded)/compact",
             body: CompactBody(focus: focus),
-            bearerToken: token
+            bearerToken: context.token
         )
         guard let active = await profileStore.activeProfile(),
               ComposerUsageScope(profile: active, sessionID: sessionID) == scope else {

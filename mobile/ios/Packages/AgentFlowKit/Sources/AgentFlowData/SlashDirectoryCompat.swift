@@ -26,17 +26,28 @@ enum SlashDirectoryCompat {
     static let reservedNames: Set<String> = ["compact", "restore", "btw", "side", "side-chat", "skill", "dry-run"]
     static let maxSegmentBytes = 64
     static let maxNameBytes = 128
+    static let UNSHIP_TRIGGER = "3~6개월 뒤나 새 주요 모델 출시 때 같은 과제로 비교해 어느 쪽도 나빠지지 않으면 제거한다"
+    static var isIsolated: Bool { ProcessInfo.processInfo.environment["AFDESK_B_OFF"] == "1" }
 
-    static func isSafeName(_ name: String) -> Bool {
+    static func isSafeSkillSlug(_ name: String) -> Bool {
+        !name.isEmpty && name.utf8.count <= maxSegmentBytes && name.utf8.allSatisfy(isSlugByte)
+    }
+
+    static func isSafeCommandName(_ name: String) -> Bool {
         guard !name.isEmpty, name.utf8.count <= maxNameBytes else { return false }
         let segments = name.split(separator: ":", omittingEmptySubsequences: false)
         guard let head = segments.first, !reservedNames.contains(head.lowercased()) else { return false }
-        return segments.allSatisfy { segment in
-            !segment.isEmpty && segment.utf8.count <= maxSegmentBytes && segment.utf8.allSatisfy(isSlugByte)
-        }
+        return segments.allSatisfy { isSafeSkillSlug(String($0)) }
     }
 
-    static func entries(from wire: [SlashDirectoryWireEntry], provider requested: String?) -> [ComposerDirectoryEntry] {
+    static func entries(
+        from wire: [SlashDirectoryWireEntry], provider requested: String?, isolated: Bool = isIsolated
+    ) -> [ComposerDirectoryEntry] {
+        if isolated {
+            return wire.compactMap { row in
+                ComposerDirectoryEntry.Kind(rawValue: row.kind).map { ComposerDirectoryEntry(name: row.name, kind: $0) }
+            }
+        }
         var seen = Set<ComposerDirectoryEntry>()
         return wire.compactMap { row in
             if let requested, let owner = row.provider, owner.caseInsensitiveCompare(requested) != .orderedSame {
@@ -44,7 +55,7 @@ enum SlashDirectoryCompat {
             }
             guard let kind = ComposerDirectoryEntry.Kind(rawValue: row.kind), kind != .file else { return nil }
             let name = kind == .skill && row.name.hasPrefix("skill:") ? String(row.name.dropFirst("skill:".count)) : row.name
-            guard isSafeName(name) else { return nil }
+            guard kind == .skill ? isSafeSkillSlug(name) : isSafeCommandName(name) else { return nil }
             let entry = ComposerDirectoryEntry(name: name, kind: kind)
             return seen.insert(entry).inserted ? entry : nil
         }

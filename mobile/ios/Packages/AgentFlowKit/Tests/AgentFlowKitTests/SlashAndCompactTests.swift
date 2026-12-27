@@ -71,6 +71,24 @@ final class OptionalReadAuthPropagationTests: XCTestCase {
         XCTAssertTrue(OptionalRead.isFatal(CancellationError()))
         XCTAssertTrue(OptionalRead.isFatal(DomainError.serverRefused(code: "token_revoked", message: "")))
         XCTAssertFalse(OptionalRead.isFatal(DomainError.serverRefused(code: "mobile_readonly", message: "")))
+        XCTAssertTrue(OptionalRead.isFatal(DomainError.serverRefused(code: " Session_Expired\n", message: "")))
+    }
+
+    @MainActor
+    func testCancelledAccountLoadStopsTheSpinnerUnlessANewerLoadReplacedIt() async throws {
+        let store = AppStores.makeAccountFailoverStore(accountFailoverRepo: CancellingFailoverRepo())
+        store.send(.load)
+        XCTAssertTrue(store.state.isLoading)
+        for _ in 0..<400 where store.state.isLoading {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertFalse(store.state.isLoading)
+        XCTAssertNil(store.state.errorMessage)
+
+        let reducer = AccountFailoverReducer()
+        let first = reducer.reduce(state: AccountFailoverState(), intent: .load).state
+        let second = reducer.reduce(state: first, intent: .load).state
+        XCTAssertTrue(reducer.reduce(state: second, intent: .loadCancelled(generation: first.loadGeneration)).state.isLoading)
     }
 }
 
@@ -84,15 +102,66 @@ final class SlashDirectoryTests: XCTestCase {
     func testNameRulesMatchTheServer() {
         let segment = String(repeating: "a", count: 64)
         for name in ["review", "ops:project-check", "a_b-C9", segment, segment + ":" + String(repeating: "b", count: 63)] {
-            XCTAssertTrue(SlashDirectoryCompat.isSafeName(name), name)
+            XCTAssertTrue(SlashDirectoryCompat.isSafeCommandName(name), name)
         }
         let refused = [
             "compact", "Restore", "btw", "side", "side-chat", "skill", "dry-run", "compact:now",
             "", "ops:", ":ops", "a::b", "a b", "a/b", "검토", "a.b", segment + "a", segment + ":" + segment
         ]
         for name in refused {
-            XCTAssertFalse(SlashDirectoryCompat.isSafeName(name), name)
+            XCTAssertFalse(SlashDirectoryCompat.isSafeCommandName(name), name)
         }
+        for name in ["review", "compact", "side", "A_b-9", segment] {
+            XCTAssertTrue(SlashDirectoryCompat.isSafeSkillSlug(name), name)
+        }
+        for name in ["", "ops:project-check", "a b", "a.b", segment + "a"] {
+            XCTAssertFalse(SlashDirectoryCompat.isSafeSkillSlug(name), name)
+        }
+    }
+
+    func testIsolationSwitchPassesServerRowsThrough() throws {
+        let wire = try rows(#"[{"name":"a.b","kind":"skill"},{"name":"compact","kind":"command","provider":"other-model"}]"#)
+        XCTAssertEqual(SlashDirectoryCompat.entries(from: wire, provider: "next-model", isolated: false), [])
+        XCTAssertEqual(SlashDirectoryCompat.entries(from: wire, provider: "next-model", isolated: true), [
+            ComposerDirectoryEntry(name: "a.b", kind: .skill),
+            ComposerDirectoryEntry(name: "compact", kind: .command)
+        ])
+    }
+
+    func testSkillPrefixIgnoresCaseAndTheSlugKeepsIt() {
+        XCTAssertEqual(Query.active(in: "/Skill:Re", choosingSkill: false), .skill("Re"))
+        XCTAssertEqual(Query.skill("Re").inserting("Review", in: "/SKILL:Re", kind: .skill), "/skill:Review ")
+        XCTAssertEqual(Query.skill("").inserting("Skill:Review", in: "/", kind: .skill), "/skill:Review ")
+    }
+
+    @MainActor
+    func testProviderSwitchWithoutAnOverrideDropsThePreviousList() throws {
+        let providers = ProviderDirectory([
+            ProviderEntry(id: ProviderId("first"), displayName: "First", aliases: ["first-cli"]),
+            ProviderEntry(id: ProviderId("future"), displayName: "Future", aliases: ["future-cli"])
+        ])
+        let host = RemoteHostProfile(id: "h", label: "h", baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net")), scope: .standard)
+        let scope = ComposerDirectorySuggestions.CacheScope(profile: host, generation: 1)
+        func request(current: String) -> ComposerDirectorySuggestions.Request {
+            .init(
+                target: .session("s"), profile: host, generation: 1, skills: true,
+                provider: UnifiedChatComposer.slashProvider(
+                    target: .session("s"), selected: nil, explicit: nil, current: current, providers: providers
+                ),
+                activeProvider: UnifiedChatComposer.activeProvider(
+                    selected: nil, explicit: nil, current: current, providers: providers
+                ),
+                retry: 0
+            )
+        }
+        XCTAssertEqual(request(current: "first-cli"), request(current: "first"))
+        XCTAssertNotEqual(request(current: "first"), request(current: "future"))
+        var state = ComposerDirectorySuggestions.DirectoryState()
+        XCTAssertTrue(state.begin(request(current: "first"), scope: scope))
+        state.finish([ComposerDirectoryEntry(name: "old", kind: .skill)], for: request(current: "first"))
+        XCTAssertTrue(state.begin(request(current: "future"), scope: scope))
+        XCTAssertTrue(state.entries.isEmpty)
+        XCTAssertNil(state.loaded)
     }
 
     func testResponseKeepsKindsAndDropsOtherProvidersFromAnOlderServer() throws {
@@ -188,6 +257,42 @@ final class SessionCompactTests: XCTestCase {
         XCTAssertEqual(SessionCompactCommand("/compact " + String(repeating: "가", count: 171))?.exceedsFocusLimit, true)
     }
 
+    func testByteLimitCountsLikeTheServerSanitizer() {
+        func exceeds(_ focus: String) -> Bool? { SessionCompactCommand("/compact " + focus)?.exceedsFocusLimit }
+        let most = String(repeating: "a", count: 510)
+        XCTAssertEqual(exceeds(most + "   \u{0}  b"), false)
+        XCTAssertEqual(exceeds(most + "a a"), true)
+        XCTAssertEqual(exceeds(most + "aa" + String(repeating: "\u{200D}", count: 10)), false)
+        XCTAssertEqual(exceeds(most + "a\u{200D}\u{2028}b"), true)
+        XCTAssertEqual(exceeds(most + " \u{301}"), true)
+    }
+
+    func testOpeningAnotherChatForgetsTheCompactNotice() {
+        var compacted = state("")
+        compacted.compactedSessionId = "s1"
+        let opened = ProjectSessionReducer().reduce(
+            state: compacted, intent: .open(sessionId: "s2", projectName: "p", cachedSession: nil)
+        )
+        XCTAssertNil(opened.state.compactedSessionId)
+    }
+
+    func testLockedKeychainStopsCompactBeforeTheRequest() async throws {
+        let fixture = try await Wave3TestHarness.makeFixture()
+        let tokens = LockableTokenStore()
+        let profiles = RemoteProfileStore(tokenStore: tokens, apiClient: fixture.api)
+        try await profiles.saveProfile(fixture.host, bearerToken: "tok_locked")
+        _ = try await profiles.selectProfile(id: fixture.host.id)
+        tokens.lock()
+        Wave3StubURLProtocol.install { _, _ in (200, json(#"{"ok":true}"#)) }
+        let repository = LiveAgentFlowRepository(apiClient: fixture.api, profileStore: profiles, signer: CompactNoopSigner())
+        do {
+            try await repository.compactSession(sessionId: "s1", focus: "keep")
+            XCTFail("locked phone sent compact")
+        } catch DomainError.keychainLocked {
+        }
+        XCTAssertTrue(Wave3StubURLProtocol.requests.isEmpty)
+    }
+
     func testSuccessClearsTheDraftWithoutWaitingForAReply() {
         let sent = send(state("/compact 결정 유지"))
         XCTAssertEqual(sent.effects, [.compactSession(sessionId: "s1", focus: "결정 유지", sendToken: 1)])
@@ -244,4 +349,28 @@ private struct CompactNoopSigner: BiometricSigner {
     func existingPublicKey() -> String? { nil }
     func createKeyIfNeeded() throws -> String { "" }
     func sign(payload: String, reason: String) async -> Result<String, DomainError> { .success("") }
+}
+
+private struct CancellingFailoverRepo: AccountFailoverRepository {
+    func load() async throws -> AccountFailoverSnapshot { throw CancellationError() }
+    func patchPolicy(
+        provider: ProviderId, autoSwitchOnLimit: Bool?, backupAccountIds: [String]?
+    ) async throws -> [ProviderId: ProviderFailoverPolicyData] { [:] }
+}
+
+private final class LockableTokenStore: SecureTokenStore, @unchecked Sendable {
+    private let guardLock = NSLock()
+    private var token: String?
+    private var locked = false
+
+    func lock() { guardLock.withLock { locked = true } }
+    func saveToken(_ next: String, forKey key: String) throws { guardLock.withLock { token = next } }
+    func loadToken(forKey key: String) -> String? { guardLock.withLock { locked ? nil : token } }
+    func deleteToken(forKey key: String) { guardLock.withLock { token = nil } }
+    func loadTokenResult(forKey key: String) -> KeychainLoadResult {
+        guardLock.withLock {
+            if locked { return .lockedOrUnavailable(-25308) }
+            return token.map { .found($0) } ?? .notFound
+        }
+    }
 }

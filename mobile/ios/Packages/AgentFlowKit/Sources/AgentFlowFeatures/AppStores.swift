@@ -2720,7 +2720,7 @@ public final class AppStores {
                         guard !Task.isCancelled else { return }
                         dispatch(.loaded(snapshot, generation: generation, startEpoch: startEpoch))
                     } catch is CancellationError {
-                        return
+                        dispatch(.loadCancelled(generation: generation))
                     } catch {
                         guard !Task.isCancelled else { return }
                         notifyIfUnauthorized(error)

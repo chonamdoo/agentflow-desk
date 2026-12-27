@@ -405,9 +405,19 @@ struct UnifiedChatComposer: View {
         current: String?,
         providers: ProviderDirectory
     ) -> String? {
-        let chosen = providers.id(for: selected ?? explicit ?? current)
+        let chosen = activeProvider(selected: selected, explicit: explicit, current: current, providers: providers)
+            .map { ProviderId($0) }
         if case .session = target, chosen == providers.id(for: current) { return nil }
         return chosen?.wire
+    }
+
+    static func activeProvider(
+        selected: String?,
+        explicit: String?,
+        current: String?,
+        providers: ProviderDirectory
+    ) -> String? {
+        providers.id(for: selected ?? explicit ?? current)?.wire
     }
 
     private var voiceDestination: VoiceDestination {
@@ -481,6 +491,12 @@ struct UnifiedChatComposer: View {
                     target: directoryTarget,
                     provider: Self.slashProvider(
                         target: directoryTarget,
+                        selected: modelConfig?.selection.wrappedValue?.provider,
+                        explicit: directoryProvider,
+                        current: modelConfig?.currentProvider,
+                        providers: providers
+                    ),
+                    activeProvider: Self.activeProvider(
                         selected: modelConfig?.selection.wrappedValue?.provider,
                         explicit: directoryProvider,
                         current: modelConfig?.currentProvider,

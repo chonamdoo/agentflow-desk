@@ -145,12 +145,21 @@ final class MultiAccountSlashCompactRealServerTests: XCTestCase {
             XCTAssertEqual(try desk.sql("SELECT account_id FROM sessions WHERE id = '\(second)';"), "acc-ios-1")
 
             try await allow(true)
+            let restored = try await desk.call("POST", "/api/sessions/\(second)/switch-account", ["accountId": "acc-ios-2"], token: token)
+            let third = try XCTUnwrap((restored["session"] as? [String: Any])?["id"] as? String)
+            XCTAssertNotEqual(third, second)
+            XCTAssertEqual(try desk.sql("SELECT account_id FROM sessions WHERE id = '\(third)';"), "acc-ios-2")
+            XCTAssertEqual(try desk.sql("SELECT account_id FROM sessions WHERE id = '\(second)';"), "acc-ios-1")
+            XCTAssertEqual(try desk.sql("SELECT account_id FROM sessions WHERE id = '\(first)';"), "acc-ios-2")
+
             let readOnly = try await desk.pair(.readonly, projectIds: [project.id])
             let readOnlyToken = try await readOnly.profiles.boundRequestContext(for: readOnly.profile, requireWrite: false).token
+            let listed = try await desk.call("GET", "/api/provider-accounts", token: readOnlyToken)
+            XCTAssertNotNil(listed["accounts"], "\(listed)")
             let writes: [(String, [String: Any])] = [
                 ("/api/sessions", ["projectId": project.id, "title": "readonly chat", "accountId": "acc-ios-2"]),
-                ("/api/sessions/\(second)/switch-account", ["accountId": "acc-ios-2"]),
-                ("/api/sessions/\(second)/compact", ["focus": "readonly"]),
+                ("/api/sessions/\(third)/switch-account", ["accountId": "acc-ios-2"]),
+                ("/api/sessions/\(third)/compact", ["focus": "readonly"]),
                 ("/api/provider-accounts", ["id": "acc-ios-3", "providerKind": "claude", "label": "Phone", "authMode": "subscription_cli"])
             ]
             for (path, body) in writes {
@@ -159,7 +168,7 @@ final class MultiAccountSlashCompactRealServerTests: XCTestCase {
                 }
             }
             await assertRefused("보기 전용 압축", codes: ["mobile_readonly"]) {
-                try await readOnly.repository().compactSession(sessionId: second, focus: nil)
+                try await readOnly.repository().compactSession(sessionId: third, focus: nil)
             }
             XCTAssertEqual(try desk.sql("SELECT COUNT(*) FROM sessions WHERE title = 'readonly chat';"), "0")
             XCTAssertEqual(try desk.sql("SELECT COUNT(*) FROM provider_accounts WHERE id = 'acc-ios-3';"), "0")

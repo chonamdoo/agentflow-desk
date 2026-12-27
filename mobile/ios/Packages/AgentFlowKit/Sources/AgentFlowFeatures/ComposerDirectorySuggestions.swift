@@ -31,7 +31,7 @@ enum ComposerDirectoryQuery: Equatable {
         let trimmed = text.drop(while: \.isWhitespace)
         if trimmed.hasPrefix("/"), !trimmed.contains(where: \.isWhitespace) {
             let token = trimmed.dropFirst()
-            return token.hasPrefix("skill:") ? .skill(String(token.dropFirst("skill:".count))) : .command(String(token))
+            return hasSkillPrefix(token) ? .skill(String(token.dropFirst("skill:".count))) : .command(String(token))
         }
         if choosingSkill { return .skill("") }
         return RoomMentionParser.activeQuery(in: text).map(Self.file)
@@ -62,8 +62,12 @@ enum ComposerDirectoryQuery: Equatable {
         prefix.isEmpty || name.range(of: prefix, options: [.anchored, .caseInsensitive]) != nil
     }
 
+    private static func hasSkillPrefix<Text: StringProtocol>(_ text: Text) -> Bool {
+        text.prefix("skill:".count).lowercased() == "skill:"
+    }
+
     static func normalized(_ name: String, skill: Bool) -> String? {
-        let cleaned = skill && name.hasPrefix("skill:") ? String(name.dropFirst("skill:".count)) : name
+        let cleaned = skill && hasSkillPrefix(name) ? String(name.dropFirst("skill:".count)) : name
         guard !cleaned.isEmpty, !cleaned.hasPrefix("/"),
               !cleaned.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
               !cleaned.contains("@"), !cleaned.contains("\"") else { return nil }
@@ -89,6 +93,7 @@ enum ComposerDirectoryQuery: Equatable {
 struct ComposerDirectorySuggestions: View {
     let target: WorkspaceClient.ComposerDestination
     var provider: String? = nil
+    var activeProvider: String? = nil
     @Binding var text: String
     @Binding var choosingSkill: Bool
     let bots: [ComposerCandidate]
@@ -110,6 +115,7 @@ struct ComposerDirectorySuggestions: View {
         let generation: UInt64
         let skills: Bool
         var provider: String? = nil
+        var activeProvider: String? = nil
     }
 
     struct Request: Equatable {
@@ -118,10 +124,14 @@ struct ComposerDirectorySuggestions: View {
         let generation: UInt64
         let skills: Bool
         var provider: String? = nil
+        var activeProvider: String? = nil
         let retry: Int
 
         var key: CacheKey {
-            CacheKey(target: target, profile: profile, generation: generation, skills: skills, provider: provider)
+            CacheKey(
+                target: target, profile: profile, generation: generation, skills: skills,
+                provider: provider, activeProvider: activeProvider
+            )
         }
     }
 
@@ -216,7 +226,7 @@ struct ComposerDirectorySuggestions: View {
         guard let query, query.slash || target.hasFiles, let source, source.workspace != nil else { return nil }
         return Request(
             target: target, profile: source.profile, generation: source.generation, skills: query.slash,
-            provider: query.slash ? provider : nil, retry: retry
+            provider: query.slash ? provider : nil, activeProvider: query.slash ? activeProvider : nil, retry: retry
         )
     }
 

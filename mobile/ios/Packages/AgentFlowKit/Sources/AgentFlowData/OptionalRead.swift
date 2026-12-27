@@ -1,8 +1,12 @@
 import AgentFlowDomain
 import Foundation
 
-enum OptionalRead {
+package enum OptionalRead {
     static let authFailureCodes: Set<String> = ["unauthorized", "sign_in_required", "session_expired", "token_revoked"]
+
+    package static func isAuthFailure(code: String) -> Bool {
+        authFailureCodes.contains(code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
 
     static func value<Value>(_ read: () async throws -> Value) async throws -> Value? {
         do {
@@ -20,7 +24,7 @@ enum OptionalRead {
         case DomainError.unauthorized:
             return true
         case DomainError.serverRefused(let code, _):
-            return authFailureCodes.contains(code)
+            return isAuthFailure(code: code)
         default:
             return false
         }
