@@ -213,6 +213,21 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
         assert_eq!(
             af_desk_core::capability::capability_state(runtime.capability(), &before_ctx),
             af_desk_core::capability::State::Unavailable(
+                af_desk_core::capability::Reason::MissingDependency
+            )
+        );
+        state.set_test_runtime_enabled(runtime, false);
+    }
+    let disabled = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
+    let disabled_ctx = af_desk_core::capability::ProbeCtx::default().with_direct_api(disabled);
+    for runtime in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        assert_eq!(
+            af_desk_core::capability::capability_state(runtime.capability(), &disabled_ctx),
+            af_desk_core::capability::State::Unavailable(
                 af_desk_core::capability::Reason::Disabled
             )
         );
@@ -226,16 +241,11 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
         DirectApiRuntime::OpenaiResponses,
         DirectApiRuntime::GoogleGenerateContent,
     ] {
-        let expected = if runtime == DirectApiRuntime::AnthropicMessages {
-            af_desk_core::capability::State::Unavailable(af_desk_core::capability::Reason::Disabled)
-        } else {
-            af_desk_core::capability::State::Unavailable(
-                af_desk_core::capability::Reason::MissingDependency,
-            )
-        };
         assert_eq!(
             af_desk_core::capability::capability_state(runtime.capability(), &missing_dep_ctx),
-            expected,
+            af_desk_core::capability::State::Unavailable(
+                af_desk_core::capability::Reason::MissingDependency
+            ),
             "{runtime:?}"
         );
         state.set_test_runtime_enabled(runtime, false);
@@ -260,27 +270,17 @@ fn direct_api_production_capabilities_fail_closed_without_probe_and_open_when_re
     let default_ready = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
     let default_ready_ctx =
         af_desk_core::capability::ProbeCtx::default().with_direct_api(default_ready);
-    assert_eq!(
-        af_desk_core::capability::capability_state(
-            DirectApiRuntime::AnthropicMessages.capability(),
-            &default_ready_ctx
-        ),
-        af_desk_core::capability::State::Unavailable(af_desk_core::capability::Reason::Disabled)
-    );
-    assert_eq!(
-        af_desk_core::capability::capability_state(
-            DirectApiRuntime::OpenaiResponses.capability(),
-            &default_ready_ctx
-        ),
-        af_desk_core::capability::State::Available
-    );
-    assert_eq!(
-        af_desk_core::capability::capability_state(
-            DirectApiRuntime::GoogleGenerateContent.capability(),
-            &default_ready_ctx
-        ),
-        af_desk_core::capability::State::Available
-    );
+    for runtime in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        assert_eq!(
+            af_desk_core::capability::capability_state(runtime.capability(), &default_ready_ctx),
+            af_desk_core::capability::State::Available,
+            "{runtime:?}"
+        );
+    }
     state.set_test_pricing(Arc::new(all_runtimes_catalog()));
     let ready = state.probe_snapshot(Some(&db), Some(&dir), Some(Arc::clone(&ks)));
     let ready_ctx = af_desk_core::capability::ProbeCtx::default().with_direct_api(ready);
@@ -1615,14 +1615,14 @@ fn backup_restore_sanitization_disables_direct_api_budgets() {
 }
 
 #[test]
-fn direct_api_production_approval_constants_are_all_false() {
+fn direct_api_production_approval_constants_are_all_true() {
     assert_eq!(
         [
             super::activation::ANTHROPIC_MESSAGES_APPROVED,
             super::activation::OPENAI_RESPONSES_APPROVED,
             super::activation::GOOGLE_GENERATE_CONTENT_APPROVED,
         ],
-        [false; 3]
+        [true; 3]
     );
     let fresh = super::DirectApiRuntimeState::default().probe_snapshot(None, None, None);
     assert_eq!(
@@ -1630,6 +1630,14 @@ fn direct_api_production_approval_constants_are_all_false() {
             fresh.anthropic_approved,
             fresh.openai_approved,
             fresh.google_approved,
+        ],
+        [true; 3]
+    );
+    assert_eq!(
+        [
+            fresh.boot_reconciled,
+            fresh.schema_ready,
+            fresh.vault_accessible,
         ],
         [false; 3]
     );
@@ -1647,10 +1655,6 @@ fn default_verified_drops_unsourced_and_tiered_models_and_covers_upper_bounds() 
         "retired claude-sonnet-4-5 must be excluded"
     );
     assert!(
-        !catalog.has_verified_rates(DirectApiRuntime::AnthropicMessages),
-        "anthropic catalog must stay empty and fail closed until an active priced model is proven"
-    );
-    assert!(
         catalog
             .lookup_rates(DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-pro")
             .is_none(),
@@ -1662,24 +1666,121 @@ fn default_verified_drops_unsourced_and_tiered_models_and_covers_upper_bounds() 
             .is_none(),
         "gpt-4.1 has no pricing source in the repo and must be excluded"
     );
+    assert!(
+        catalog
+            .lookup_rates(DirectApiRuntime::OpenaiResponses, "gpt-5.4")
+            .is_none(),
+        "gpt-5.4 has tiered >272k pricing and must be excluded from the flat-rate catalog"
+    );
+    for runtime in [
+        DirectApiRuntime::AnthropicMessages,
+        DirectApiRuntime::OpenaiResponses,
+        DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        assert!(
+            catalog.has_verified_rates(runtime),
+            "{runtime:?} catalog must contain live-verified priced models"
+        );
+    }
 
-    let gpt5 = catalog
-        .lookup_rates(DirectApiRuntime::OpenaiResponses, "gpt-5")
-        .expect("gpt-5 rates");
-    assert!(gpt5.reasoning_micro_usd_per_m >= gpt5.output_micro_usd_per_m);
-    assert!(gpt5.cache_write_micro_usd_per_m >= gpt5.input_micro_usd_per_m);
-
-    let gpt5_mini = catalog
-        .lookup_rates(DirectApiRuntime::OpenaiResponses, "gpt-5-mini")
-        .expect("gpt-5-mini rates");
-    assert_eq!(gpt5_mini.cache_read_micro_usd_per_m, 25_000);
-    assert!(gpt5_mini.reasoning_micro_usd_per_m >= gpt5_mini.output_micro_usd_per_m);
-
-    let flash = catalog
-        .lookup_rates(DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-flash")
-        .expect("gemini-2.5-flash rates");
-    assert!(flash.reasoning_micro_usd_per_m >= flash.output_micro_usd_per_m);
-    assert!(flash.cache_write_micro_usd_per_m >= flash.input_micro_usd_per_m);
+    for (
+        runtime,
+        model,
+        expected_input,
+        expected_cache_read,
+        expected_cache_write,
+        expected_output,
+    ) in [
+        (
+            DirectApiRuntime::AnthropicMessages,
+            "claude-haiku-4-5",
+            1_000_000,
+            100_000,
+            1_250_000,
+            5_000_000,
+        ),
+        (
+            DirectApiRuntime::AnthropicMessages,
+            "claude-sonnet-4-6",
+            3_000_000,
+            300_000,
+            3_750_000,
+            15_000_000,
+        ),
+        (
+            DirectApiRuntime::AnthropicMessages,
+            "claude-opus-4-6",
+            5_000_000,
+            500_000,
+            6_250_000,
+            25_000_000,
+        ),
+        (
+            DirectApiRuntime::OpenaiResponses,
+            "gpt-5",
+            1_250_000,
+            125_000,
+            1_250_000,
+            10_000_000,
+        ),
+        (
+            DirectApiRuntime::OpenaiResponses,
+            "gpt-5-mini",
+            250_000,
+            25_000,
+            250_000,
+            2_000_000,
+        ),
+        (
+            DirectApiRuntime::OpenaiResponses,
+            "gpt-5.4-nano",
+            200_000,
+            20_000,
+            200_000,
+            1_250_000,
+        ),
+        (
+            DirectApiRuntime::OpenaiResponses,
+            "gpt-5.4-mini",
+            750_000,
+            75_000,
+            750_000,
+            4_500_000,
+        ),
+        (
+            DirectApiRuntime::GoogleGenerateContent,
+            "gemini-2.5-flash",
+            300_000,
+            30_000,
+            300_000,
+            2_500_000,
+        ),
+        (
+            DirectApiRuntime::GoogleGenerateContent,
+            "gemini-3.5-flash-lite",
+            300_000,
+            30_000,
+            300_000,
+            2_500_000,
+        ),
+    ] {
+        let rates = catalog
+            .lookup_rates(runtime, model)
+            .unwrap_or_else(|| panic!("missing rates for {runtime:?}/{model}"));
+        assert_eq!(rates.input_micro_usd_per_m, expected_input, "{model}");
+        assert_eq!(
+            rates.cache_read_micro_usd_per_m, expected_cache_read,
+            "{model}"
+        );
+        assert_eq!(
+            rates.cache_write_micro_usd_per_m, expected_cache_write,
+            "{model}"
+        );
+        assert_eq!(rates.output_micro_usd_per_m, expected_output, "{model}");
+        assert_eq!(rates.reasoning_micro_usd_per_m, expected_output, "{model}");
+        assert!(rates.reasoning_micro_usd_per_m >= rates.output_micro_usd_per_m);
+        assert!(rates.cache_write_micro_usd_per_m >= rates.input_micro_usd_per_m);
+    }
 }
 
 #[test]
@@ -1689,7 +1790,8 @@ fn lookup_verified_rates_rejects_missing_blank_and_invalid_rates() {
         (DirectApiRuntime::AnthropicMessages, "claude-sonnet-4-5"),
         (DirectApiRuntime::GoogleGenerateContent, "gemini-2.5-pro"),
         (DirectApiRuntime::OpenaiResponses, "gpt-4.1"),
-        (DirectApiRuntime::AnthropicMessages, "claude-haiku-4-5"),
+        (DirectApiRuntime::OpenaiResponses, "gpt-5.4"),
+        (DirectApiRuntime::AnthropicMessages, "claude-unpriced-model"),
         (DirectApiRuntime::AnthropicMessages, "   "),
     ] {
         let err = super::pricing::lookup_verified_rates(&catalog, runtime, model)
@@ -1697,13 +1799,28 @@ fn lookup_verified_rates_rejects_missing_blank_and_invalid_rates() {
         assert_eq!(err.code(), af_desk_db::DIRECT_API_PRICING_UNAVAILABLE);
         assert_eq!(err.http_status(), 503);
     }
-    let ok = super::pricing::lookup_verified_rates(
-        &catalog,
-        DirectApiRuntime::OpenaiResponses,
-        " gpt-5 ",
-    )
-    .expect("trimmed cataloged model must succeed");
-    assert_eq!(ok.output_micro_usd_per_m, 10_000_000);
+    for (runtime, model, expected_output) in [
+        (
+            DirectApiRuntime::AnthropicMessages,
+            " claude-haiku-4-5 ",
+            5_000_000,
+        ),
+        (
+            DirectApiRuntime::OpenaiResponses,
+            " gpt-5.4-nano ",
+            1_250_000,
+        ),
+        (
+            DirectApiRuntime::GoogleGenerateContent,
+            " gemini-3.5-flash-lite ",
+            2_500_000,
+        ),
+        (DirectApiRuntime::OpenaiResponses, " gpt-5 ", 10_000_000),
+    ] {
+        let ok = super::pricing::lookup_verified_rates(&catalog, runtime, model)
+            .expect("trimmed cataloged model must succeed");
+        assert_eq!(ok.output_micro_usd_per_m, expected_output, "{model}");
+    }
 
     let invalid_catalog: StaticDirectApiPricingCatalog = [(
         DirectApiRuntime::OpenaiResponses,
@@ -1727,6 +1844,92 @@ fn lookup_verified_rates_rejects_missing_blank_and_invalid_rates() {
     .expect_err("invalid rates must fail");
     assert_eq!(err.code(), af_desk_db::DIRECT_API_PRICING_UNAVAILABLE);
     assert_eq!(err.http_status(), 503);
+}
+
+#[test]
+fn parse_response_accepts_live_verified_payloads() {
+    let anthropic_resp = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "id": "msg_live_ok",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-4-5-20251001",
+            "content": [{ "type": "text", "text": "OK" }],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 4,
+                "service_tier": "standard"
+            }
+        }))
+        .expect("serialize anthropic"),
+    };
+    let parsed_anthropic =
+        super::anthropic_messages::parse_response(&anthropic_resp).expect("anthropic parse ok");
+    assert_eq!(parsed_anthropic.text, "OK");
+    assert_eq!(parsed_anthropic.stop_reason, DirectApiStopReason::EndTurn);
+    assert_eq!(parsed_anthropic.usage.input_tokens, 10);
+    assert_eq!(parsed_anthropic.usage.output_tokens, 4);
+
+    let openai_resp = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "id": "resp_live_ok",
+            "status": "completed",
+            "model": "gpt-5.4-nano-2026-03-17",
+            "service_tier": "default",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "OK" }]
+            }],
+            "usage": {
+                "input_tokens": 9,
+                "input_tokens_details": {
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0
+                },
+                "output_tokens": 5,
+                "output_tokens_details": {
+                    "reasoning_tokens": 0
+                }
+            }
+        }))
+        .expect("serialize openai"),
+    };
+    let parsed_openai =
+        super::openai_responses::parse_response(&openai_resp).expect("openai parse ok");
+    assert_eq!(parsed_openai.text, "OK");
+    assert_eq!(parsed_openai.stop_reason, DirectApiStopReason::EndTurn);
+    assert_eq!(parsed_openai.usage.input_tokens, 9);
+    assert_eq!(parsed_openai.usage.output_tokens, 5);
+
+    let google_resp = DirectApiHttpResponse {
+        status: 200,
+        body: serde_json::to_vec(&json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{ "text": "OK" }]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 4,
+                "candidatesTokenCount": 1,
+                "totalTokenCount": 5,
+                "serviceTier": "standard"
+            }
+        }))
+        .expect("serialize google"),
+    };
+    let parsed_google =
+        super::google_generate_content::parse_response(&google_resp).expect("google parse ok");
+    assert_eq!(parsed_google.text, "OK");
+    assert_eq!(parsed_google.stop_reason, DirectApiStopReason::EndTurn);
+    assert_eq!(parsed_google.usage.input_tokens, 4);
+    assert_eq!(parsed_google.usage.output_tokens, 1);
 }
 
 #[tokio::test]

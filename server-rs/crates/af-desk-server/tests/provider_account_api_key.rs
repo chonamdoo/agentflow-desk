@@ -1765,6 +1765,10 @@ async fn direct_api_account_outside_the_key_file_is_missing_key_and_reads_the_fi
 #[tokio::test]
 async fn direct_api_accounts_probe_checks_only_keystore_readiness() {
     let srv = TestServer::start("direct-probe-ready", |_| {}).await;
+    srv.state.direct_api.set_test_runtime_enabled(
+        af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+        false,
+    );
     let (status, resp) = create_direct(&srv, "ready-probe", DIRECT_KEY_A).await;
     assert_eq!(status, StatusCode::CREATED, "{resp}");
     let (status, resp) = srv
