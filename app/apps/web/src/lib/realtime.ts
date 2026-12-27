@@ -423,6 +423,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (stopped || restartInProgress) return;
     const authEpoch = getComposerDraftAuthEpoch();
     const read = snapshotReadGuard(queryClient);
+    clearSnapshotCoalesce(client);
     void coalesceSnapshotRequest(client, () => client.getSnapshot())
       .then((snap) => {
         if (
@@ -685,6 +686,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       for (const queryKey of providerViews()) void queryClient.invalidateQueries({ queryKey });
       return;
     }
+    if (raw.type === "github.updated") {
+      if (typeof raw.seq === "number" && raw.seq > conn().seq) conn().setSeq(raw.seq);
+      void queryClient.invalidateQueries({ queryKey: ["github"] });
+      return;
+    }
     const parsed = EventEnvelopeSchema.safeParse(raw);
     if (!parsed.success) {
       if (isAutomationEvent(raw.type) || isScheduleCalendarEvent(raw.type)) {
@@ -761,6 +767,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         !isActive(env.payload.session.status)
       ) {
         void queryClient.invalidateQueries({ queryKey: ["git-status", env.payload.session.id] });
+        void queryClient.invalidateQueries({
+          queryKey: ["github", "session", env.payload.session.id],
+        });
       }
       if (env.type === "session.deleted") {
         useTranscriptsStore.getState().removeSession(env.payload.sessionId);
@@ -782,6 +791,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       invalidateFactory(queryClient, env);
       if (env.type === "settings.updated") {
         void rereadAccountFailover(queryClient);
+        void queryClient.invalidateQueries({ queryKey: snapshotKey });
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
         void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
         rereadFromStart(mobileAccessKey);

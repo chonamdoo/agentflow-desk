@@ -11,6 +11,8 @@ import { Markdown } from "@/components/thread/markdown";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import { isActive } from "@/lib/format";
+import { useLivePollResolver } from "@/lib/live-poll";
 import { platform } from "@/lib/platform";
 import { useProject, useSession } from "@/lib/queries";
 import { useSessionActions } from "@/lib/session-actions";
@@ -95,11 +97,25 @@ export function GitHubPanel({ sessionId }: { sessionId: string }) {
   const session = useSession(sessionId);
   const project = useProject(session?.projectId);
   const localOnly = project?.kind === "local";
+  const resolvePollMs = useLivePollResolver(30_000);
+  const sessionActive = Boolean(session && session.archivedAt === null && isActive(session.status));
   const { data, isLoading, error } = useQuery({
     queryKey: ["github", "session", sessionId],
     queryFn: () => client.github.session(sessionId),
     enabled: !localOnly,
-    refetchInterval: 30_000,
+    refetchInterval: (query) => {
+      if (session?.archivedAt != null) return false;
+      const pr = query.state.data?.pr;
+      const checksPending = Boolean(
+        pr &&
+          pr.state !== "merged" &&
+          pr.state !== "closed" &&
+          (pr.checks.state === "pending" || pr.checks.pending > 0),
+      );
+      return resolvePollMs(sessionActive || checksPending);
+    },
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
   });
   const offer = usePullRequestOffer(sessionId);
   const askForPr = useAskForPullRequest(sessionId);

@@ -5,6 +5,7 @@ import { SessionGithubBadges } from "@/components/thread/session-github-badges";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { FilesPanel } from "@/components/workbench/files-panel";
 import { GitBar } from "@/components/workbench/git-bar";
+import { GitHubPanel } from "@/components/workbench/github-panel";
 import { useRightPanelAutoOpen } from "@/components/workbench/right-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createHttpClient } from "@/lib/api/http-client";
@@ -15,7 +16,9 @@ import { startHostHeartbeat } from "@/lib/host-connection";
 import { useProjectStatus } from "@/lib/orchestration";
 import { snapshotKey } from "@/lib/queries";
 import { startRealtime } from "@/lib/realtime";
+import { clearSnapshotCoalesce, coalesceSnapshotRequest } from "@/lib/snapshot-coalesce";
 import { snapshotQueryOptions } from "@/lib/snapshot-inbox";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 
 vi.mock("@pierre/diffs/react", () => ({
@@ -30,7 +33,7 @@ vi.mock("@/lib/viewport", () => ({
 
 class FakeWs {
   static readonly OPEN = 1;
-  readyState = 1;
+  readyState = 0;
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
   onclose: ((event: { code: number; reason: string }) => void) | null = null;
@@ -38,7 +41,12 @@ class FakeWs {
   close = vi.fn();
 
   emitOpen() {
+    this.readyState = 1;
     this.onopen?.();
+  }
+
+  emitMessage(payload: unknown) {
+    this.onmessage?.({ data: JSON.stringify(payload) });
   }
 
   emitClose(code = 1006, reason = "") {
@@ -124,7 +132,7 @@ afterEach(() => {
 });
 
 describe("issue 3309 web network optimizations", () => {
-  it("W1 pauses /api/health while WS is open and resumes immediately on disconnect or stale wake", async () => {
+  it("W1 pauses /api/health while WS is open, resumes on disconnect or stale wake, and probes on online event", async () => {
     const { base } = await createFixture();
     vi.useFakeTimers();
     const hiddenSpy = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
@@ -148,44 +156,54 @@ describe("issue 3309 web network optimizations", () => {
       await vi.advanceTimersByTimeAsync(60_000);
       expect(getHealth).toHaveBeenCalledTimes(0);
 
-      emit("closed");
+      window.dispatchEvent(new Event("online"));
       await vi.advanceTimersByTimeAsync(0);
       expect(getHealth).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(5_000);
+
+      emit("closed");
+      await vi.advanceTimersByTimeAsync(0);
       expect(getHealth).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(getHealth).toHaveBeenCalledTimes(3);
 
       emit("open");
       await vi.advanceTimersByTimeAsync(60_000);
-      expect(getHealth).toHaveBeenCalledTimes(2);
+      expect(getHealth).toHaveBeenCalledTimes(3);
 
       hiddenSpy.mockReturnValue(true);
       document.dispatchEvent(new Event("visibilitychange"));
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(getHealth).toHaveBeenCalledTimes(2);
+      expect(getHealth).toHaveBeenCalledTimes(3);
 
       hiddenSpy.mockReturnValue(false);
       document.dispatchEvent(new Event("visibilitychange"));
       await vi.advanceTimersByTimeAsync(0);
-      expect(getHealth).toHaveBeenCalledTimes(3);
+      expect(getHealth).toHaveBeenCalledTimes(4);
       await vi.advanceTimersByTimeAsync(15_000);
-      expect(getHealth).toHaveBeenCalledTimes(3);
+      expect(getHealth).toHaveBeenCalledTimes(4);
     } finally {
       stop();
     }
   });
 
-  it("W2 coalesces concurrent getSnapshot calls per scope and skips redundant snapshot invalidation on settings.updated", async () => {
-    const { base, snap } = await createFixture();
+  it("W2 coalesces concurrent getSnapshot calls per scope, cleans up rejections, and isolates scopes", async () => {
+    const { snap } = await createFixture();
     vi.useFakeTimers();
     let snapFetches = 0;
+    let shouldFail = false;
     const resolvers: Array<() => void> = [];
+    const rejectors: Array<(err: Error) => void> = [];
     vi.stubGlobal(
       "fetch",
       vi.fn((input: RequestInfo | URL) => {
         if (String(input).includes("/api/snapshot")) {
           snapFetches += 1;
-          return new Promise<Response>((resolve) => {
-            resolvers.push(() => resolve(Response.json(snap)));
+          return new Promise<Response>((resolve, reject) => {
+            if (shouldFail) {
+              rejectors.push(reject);
+            } else {
+              resolvers.push(() => resolve(Response.json(snap)));
+            }
           });
         }
         return Promise.resolve(Response.json({}));
@@ -203,20 +221,49 @@ describe("issue 3309 web network optimizations", () => {
     expect(snapFetches).toBe(1);
 
     useConnectionStore.getState().setAccountScope("acct-b");
-    const otherScope = httpClient.getSnapshot();
+    const otherAccount = httpClient.getSnapshot();
     expect(snapFetches).toBe(2);
 
-    for (const resolve of resolvers) resolve();
-    await firstBatch;
-    await otherScope;
-
-    const afterSettle = httpClient.getSnapshot();
+    useConnectionStore.getState().setHostMode("normal", "host-2");
+    const otherHost = httpClient.getSnapshot();
     expect(snapFetches).toBe(3);
-    resolvers.at(-1)?.();
-    await afterSettle;
 
+    useComposerDraftAuthEpoch.setState((n) => n + 1);
+    const otherEpoch = httpClient.getSnapshot();
+    expect(snapFetches).toBe(4);
+
+    useConnectionStore.getState().setSocket("open");
+    useConnectionStore.getState().setSocket("closed");
+    const otherPeriod = httpClient.getSnapshot();
+    expect(snapFetches).toBe(5);
+
+    for (const resolve of resolvers) resolve();
+    await Promise.all([firstBatch, otherAccount, otherHost, otherEpoch, otherPeriod]);
+
+    shouldFail = true;
+    const failing = httpClient.getSnapshot();
+    expect(snapFetches).toBe(6);
+    rejectors.pop()?.(new Error("boom"));
+    await expect(failing).rejects.toThrow();
+
+    shouldFail = false;
+    const retryAfterReject = httpClient.getSnapshot();
+    expect(snapFetches).toBe(7);
+    resolvers.pop()?.();
+    await retryAfterReject;
+  });
+
+  it("W2 restores snapshot invalidation on settings.updated and forces fresh read-after-write after invalidate or capability notice", async () => {
+    const { base, snap } = await createFixture();
+    vi.useFakeTimers();
     let rtListener: ((msg: unknown) => void) | undefined;
-    const rtGetSnapshot = vi.fn(async () => snap);
+    const pendingResolvers: Array<(next: typeof snap) => void> = [];
+    const rtGetSnapshot = vi.fn(
+      () =>
+        new Promise<typeof snap>((resolve) => {
+          pendingResolvers.push(resolve);
+        }),
+    );
     const rtClient: CodeDenClient = {
       ...base,
       kind: "http",
@@ -240,46 +287,98 @@ describe("issue 3309 web network optimizations", () => {
       </QueryClientProvider>,
     );
     const stopRt = startRealtime(rtClient, rtQuery);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(50);
-    });
-    const beforeSettings = rtGetSnapshot.mock.calls.length;
-    expect(beforeSettings).toBe(1);
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(rtGetSnapshot).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        pendingResolvers.shift()?.(snap);
+        await vi.advanceTimersByTimeAsync(10);
+      });
 
-    await act(async () => {
-      rtListener?.({
-        type: "events",
-        events: [
-          {
-            seq: snap.seq + 1,
-            sessionId: null,
-            ts: new Date().toISOString(),
-            type: "settings.updated",
-            payload: {
-              settings: {
-                ...snap.settings,
-                sessions: {
-                  ...snap.settings.sessions,
-                  autoRetry: !snap.settings.sessions.autoRetry,
+      await act(async () => {
+        rtListener?.({
+          type: "events",
+          events: [
+            {
+              seq: snap.seq + 1,
+              sessionId: null,
+              ts: new Date().toISOString(),
+              type: "settings.updated",
+              payload: {
+                settings: {
+                  ...snap.settings,
+                  sessions: {
+                    ...snap.settings.sessions,
+                    autoRetry: !snap.settings.sessions.autoRetry,
+                  },
                 },
               },
             },
-          },
-        ],
+          ],
+        });
+        await vi.advanceTimersByTimeAsync(10);
       });
-      await vi.advanceTimersByTimeAsync(50);
-    });
-    expect(rtGetSnapshot.mock.calls.length - beforeSettings).toBe(0);
-    expect(rtQuery.getQueryState(snapshotKey)?.isInvalidated).toBe(false);
-    expect(rtQuery.getQueryData<typeof snap>(snapshotKey)?.settings.sessions.autoRetry).toBe(
-      !snap.settings.sessions.autoRetry,
-    );
-    stopRt();
+      expect(rtGetSnapshot).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await rtQuery.cancelQueries({ queryKey: snapshotKey });
+        clearSnapshotCoalesce(rtClient);
+        void rtQuery.refetchQueries({ queryKey: snapshotKey });
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(rtGetSnapshot).toHaveBeenCalledTimes(3);
+
+      await act(async () => {
+        rtListener?.({
+          type: "events",
+          events: [
+            {
+              seq: 0,
+              sessionId: null,
+              type: "personal_assist.capability_changed",
+              payload: { capability: "personal_assist.reply_style", available: true },
+              ts: new Date().toISOString(),
+            },
+          ],
+        });
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(rtGetSnapshot).toHaveBeenCalledTimes(4);
+
+      await act(async () => {
+        while (pendingResolvers.length > 0) {
+          pendingResolvers.shift()?.({ ...snap, seq: snap.seq + 2 });
+        }
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(rtQuery.getQueryState(snapshotKey)?.isInvalidated).toBe(false);
+
+      await act(async () => {
+        const first = rtQuery.fetchQuery({
+          ...snapshotQueryOptions(rtClient, rtQuery),
+          staleTime: 0,
+        });
+        expect(rtGetSnapshot).toHaveBeenCalledTimes(5);
+        void rtQuery.invalidateQueries({ queryKey: snapshotKey });
+        const afterInvalidate = coalesceSnapshotRequest(rtClient, () => rtClient.getSnapshot());
+        expect(rtGetSnapshot).toHaveBeenCalledTimes(6);
+        while (pendingResolvers.length > 0) {
+          pendingResolvers.shift()?.({ ...snap, seq: snap.seq + 3 });
+        }
+        await Promise.all([first, afterInvalidate]);
+      });
+    } finally {
+      stopRt();
+    }
   });
 
-  it("W3 applies bounded jitter to reconnect backoff, throttles hidden tabs, and reconnects promptly when visible", async () => {
+  it("W3 clamps jittered backoff caps, reschedules visible->hidden, resets delay on visible, and cleans up listeners", async () => {
     vi.useFakeTimers();
     const visibilitySpy = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const docRemoveSpy = vi.spyOn(document, "removeEventListener");
+    const winRemoveSpy = vi.spyOn(window, "removeEventListener");
 
     const minSockets: FakeWs[] = [];
     const minSock = new RealtimeSocket("ws://127.0.0.1:4318/ws", {
@@ -298,53 +397,104 @@ describe("issue 3309 web network optimizations", () => {
     expect(minSockets).toHaveLength(2);
     stopMin();
 
-    const maxSockets: FakeWs[] = [];
-    const maxSock = new RealtimeSocket("ws://127.0.0.1:4318/ws", {
+    const capSockets: FakeWs[] = [];
+    const capSock = new RealtimeSocket("ws://127.0.0.1:4318/ws", {
       random: () => 1,
       createSocket: () => {
         const ws = new FakeWs();
-        maxSockets.push(ws);
+        capSockets.push(ws);
         return ws as unknown as WebSocket;
       },
     });
-    const stopMax = maxSock.subscribe(0, () => {});
-    maxSockets[0]?.emitClose(1006);
-    await vi.advanceTimersByTimeAsync(599);
-    expect(maxSockets).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(maxSockets).toHaveLength(2);
-    stopMax();
+    const stopCap = capSock.subscribe(0, () => {});
+    for (let i = 0; i < 8; i++) {
+      capSockets.at(-1)?.emitClose(1006);
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    expect(capSockets.length).toBeGreaterThanOrEqual(9);
+    const beforeCap = capSockets.length;
+    capSockets.at(-1)?.emitClose(1006);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(capSockets.length).toBe(beforeCap + 1);
 
+    capSockets.at(-1)?.emitClose(1006);
     visibilitySpy.mockReturnValue("hidden");
-    const hiddenSockets: FakeWs[] = [];
-    const closed = new WeakSet<FakeWs>();
-    const hiddenSock = new RealtimeSocket("ws://127.0.0.1:4318/ws", {
+    document.dispatchEvent(new Event("visibilitychange"));
+    const afterHide = capSockets.length;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(capSockets.length).toBe(afterHide);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(capSockets.length).toBe(afterHide + 1);
+
+    capSockets.at(-1)?.emitClose(1006);
+    const afterSecondHiddenClose = capSockets.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(capSockets.length).toBe(afterSecondHiddenClose + 1);
+
+    visibilitySpy.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    capSockets.at(-1)?.emitClose(1006);
+    const afterResetClose = capSockets.length;
+    await vi.advanceTimersByTimeAsync(600);
+    expect(capSockets.length).toBe(afterResetClose + 1);
+
+    stopCap();
+    expect(docRemoveSpy).toHaveBeenCalledWith("visibilitychange", expect.any(Function));
+    expect(winRemoveSpy).toHaveBeenCalledWith("online", expect.any(Function));
+  });
+
+  it("W3 detects half-open WS via ping timeout, closes socket, and resumes /api/health probe", async () => {
+    const { base } = await createFixture();
+    vi.useFakeTimers();
+    const created: FakeWs[] = [];
+    const sock = new RealtimeSocket("ws://127.0.0.1:4318/ws", {
+      pingIdleMs: 25_000,
+      pongTimeoutMs: 5_000,
       random: () => 0.5,
       createSocket: () => {
         const ws = new FakeWs();
-        hiddenSockets.push(ws);
+        created.push(ws);
         return ws as unknown as WebSocket;
       },
     });
-    const stopHidden = hiddenSock.subscribe(0, () => {});
-    for (let i = 0; i < 600; i++) {
-      const last = hiddenSockets.at(-1);
-      if (last && !closed.has(last)) {
-        closed.add(last);
-        last.emitClose(1006);
-      }
-      await vi.advanceTimersByTimeAsync(100);
-    }
-    expect(hiddenSockets.length).toBeLessThanOrEqual(3);
+    const getHealth = vi.fn(async () => base.getHealth());
+    const client: CodeDenClient = {
+      ...base,
+      getHealth,
+      onConnectionChange: (listener) => sock.onState(listener),
+    };
+    const stopSub = sock.subscribe(0, () => {});
+    const stopHb = startHostHeartbeat(client, new QueryClient());
+    try {
+      const ws = created[0];
+      expect(ws).toBeDefined();
+      ws?.emitOpen();
+      ws?.emitMessage({ type: "hello", protocolVersion: 1, serverVersion: "0.1.0", seq: 1 });
+      await vi.advanceTimersByTimeAsync(24_999);
+      expect(ws?.send).toHaveBeenCalledTimes(1);
+      expect(getHealth).toHaveBeenCalledTimes(0);
 
-    const beforeVisible = hiddenSockets.length;
-    visibilitySpy.mockReturnValue("visible");
-    document.dispatchEvent(new Event("visibilitychange"));
-    expect(hiddenSockets.length).toBe(beforeVisible + 1);
-    stopHidden();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ws?.send).toHaveBeenCalledTimes(2);
+      expect(String(ws?.send.mock.calls[1]?.[0])).toContain('"type":"ping"');
+
+      ws?.emitMessage({ type: "pong", id: "hb-1", seq: 1 });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(ws?.close).not.toHaveBeenCalled();
+      expect(getHealth).toHaveBeenCalledTimes(0);
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(ws?.send).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(ws?.close).toHaveBeenCalledTimes(1);
+      expect(getHealth).toHaveBeenCalledTimes(1);
+    } finally {
+      stopHb();
+      stopSub();
+    }
   });
 
-  it("W4 pauses idle workbench polling when WS is open and resumes when active or disconnected", async () => {
+  it("W4 pauses idle workbench polling when WS is open, resumes on disconnect or active session, and pauses when hidden", async () => {
     const { base, project, idleSession, activeSession, snap } = await createFixture();
     vi.useFakeTimers();
     const visibilitySpy = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
@@ -426,10 +576,6 @@ describe("issue 3309 web network optimizations", () => {
     expect(gitStatus.mock.calls.length - initGit).toBe(4);
     expect(ghSession.mock.calls.length - initGh).toBe(2);
 
-    const afterDisconnectProject = projectStatus.mock.calls.length;
-    const afterDisconnectGit = gitStatus.mock.calls.length;
-    const afterDisconnectGh = ghSession.mock.calls.length;
-
     await act(async () => {
       useConnectionStore.getState().setSocket("open");
       queryClient.setQueryData(snapshotKey, { ...snap, sessions: [activeSession] });
@@ -439,9 +585,6 @@ describe("issue 3309 web network optimizations", () => {
     const activeStartProject = projectStatus.mock.calls.length;
     const activeStartGit = gitStatus.mock.calls.length;
     const activeStartGh = ghSession.mock.calls.length;
-    expect(activeStartProject).toBeGreaterThanOrEqual(afterDisconnectProject);
-    expect(activeStartGit).toBeGreaterThanOrEqual(afterDisconnectGit);
-    expect(activeStartGh).toBeGreaterThanOrEqual(afterDisconnectGh);
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_000);
@@ -463,7 +606,84 @@ describe("issue 3309 web network optimizations", () => {
     expect(ghSession.mock.calls.length - beforeHiddenGh).toBe(0);
   });
 
-  it("W4 invalidates git-status when a session transitions from active to idle over WS", async () => {
+  it("W4 keeps polling for pending PR checks in GitHubPanel and onlyOnServer active sessions in useProjectStatus", async () => {
+    const { base, project, idleSession, activeSession, snap } = await createFixture();
+    vi.useFakeTimers();
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    useConnectionStore.getState().resetHostConnection();
+    useConnectionStore.getState().setSocket("open");
+
+    const projectStatus = vi.fn(async () => ({ project, sessions: [activeSession] }));
+    const ghSession = vi.fn(async () => ({
+      connection: { connected: true, source: "gh" as const, login: "u", message: null },
+      issue: null,
+      pr: {
+        id: `${project.id}:7`,
+        projectId: project.id,
+        number: 7,
+        title: "PR",
+        url: "https://github.com/o/r/pull/7",
+        state: "open" as const,
+        author: "u",
+        headBranch: "feat",
+        baseBranch: "main",
+        headSha: "abc123",
+        mergeable: "unknown" as const,
+        reviewDecision: "none" as const,
+        reviews: [],
+        linkedIssues: [],
+        commits: [],
+        sessionId: idleSession.id,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        mergedAt: null,
+        closedAt: null,
+        checks: {
+          state: "pending" as const,
+          total: 1,
+          passed: 0,
+          failed: 0,
+          pending: 1,
+          checks: [],
+        },
+      },
+    }));
+    const client: CodeDenClient = {
+      ...base,
+      orchestration: { ...base.orchestration, projectStatus },
+      github: { ...base.github, session: ghSession },
+      onConnectionChange: (listener) => {
+        listener("open");
+        return () => {};
+      },
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(snapshotKey, { ...snap, sessions: [idleSession] });
+
+    render(
+      <ClientProvider client={client}>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <ProjectStatusProbe projectId={project.id} />
+            <GitHubPanel sessionId={idleSession.id} />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </ClientProvider>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    const initProject = projectStatus.mock.calls.length;
+    const initGh = ghSession.mock.calls.length;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(projectStatus.mock.calls.length - initProject).toBe(4);
+    expect(ghSession.mock.calls.length - initGh).toBe(2);
+  });
+
+  it("W4 invalidates github on github.updated and invalidates git-status + github session on active->idle", async () => {
     const { base, activeSession, snap } = await createFixture();
     vi.useFakeTimers();
     let rtListener: ((msg: unknown) => void) | undefined;
@@ -486,32 +706,68 @@ describe("issue 3309 web network optimizations", () => {
     });
     queryClient.setQueryData(["git-status", activeSession.id], {
       branch: "main",
+      baseBranch: "main",
       ahead: 0,
       behind: 0,
       files: [],
     });
-    const stopRt = startRealtime(rtClient, queryClient);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(50);
+    queryClient.setQueryData(["github", "session", activeSession.id], {
+      connection: { connected: true, source: "gh", login: "u", message: null },
+      issue: null,
+      pr: null,
     });
-    expect(queryClient.getQueryState(["git-status", activeSession.id])?.isInvalidated).toBe(false);
+    queryClient.setQueryData(["github", "project", "p-opt"], { items: [] });
 
-    await act(async () => {
-      rtListener?.({
-        type: "events",
-        events: [
-          {
-            seq: snap.seq + 1,
-            sessionId: activeSession.id,
-            ts: new Date().toISOString(),
-            type: "session.updated",
-            payload: { session: { ...activeSession, status: "completed" } },
-          },
-        ],
+    const stopRt = startRealtime(rtClient, queryClient);
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
       });
-      await vi.advanceTimersByTimeAsync(50);
-    });
-    expect(queryClient.getQueryState(["git-status", activeSession.id])?.isInvalidated).toBe(true);
-    stopRt();
+      expect(queryClient.getQueryState(["github", "project", "p-opt"])?.isInvalidated).toBe(false);
+
+      await act(async () => {
+        rtListener?.({
+          type: "events",
+          events: [
+            {
+              seq: snap.seq + 1,
+              sessionId: activeSession.id,
+              ts: new Date().toISOString(),
+              type: "github.updated",
+              payload: {},
+            },
+          ],
+        });
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(queryClient.getQueryState(["github", "project", "p-opt"])?.isInvalidated).toBe(true);
+
+      await act(async () => {
+        queryClient.setQueryData(["github", "session", activeSession.id], {
+          connection: { connected: true, source: "gh", login: "u", message: null },
+          issue: null,
+          pr: null,
+        });
+        rtListener?.({
+          type: "events",
+          events: [
+            {
+              seq: snap.seq + 2,
+              sessionId: activeSession.id,
+              ts: new Date().toISOString(),
+              type: "session.updated",
+              payload: { session: { ...activeSession, status: "completed" } },
+            },
+          ],
+        });
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(queryClient.getQueryState(["git-status", activeSession.id])?.isInvalidated).toBe(true);
+      expect(
+        queryClient.getQueryState(["github", "session", activeSession.id])?.isInvalidated,
+      ).toBe(true);
+    } finally {
+      stopRt();
+    }
   });
 });

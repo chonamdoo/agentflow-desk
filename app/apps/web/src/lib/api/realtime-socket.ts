@@ -10,15 +10,17 @@ const RECONNECT_MAX_DELAY_MS = 10_000;
 const HIDDEN_RECONNECT_MIN_DELAY_MS = 15_000;
 const HIDDEN_RECONNECT_MAX_DELAY_MS = 60_000;
 const RECONNECT_JITTER_RATIO = 0.2;
+const WS_PING_IDLE_MS = 25_000;
+const WS_PONG_TIMEOUT_MS = 5_000;
 
 function isDocumentHidden(): boolean {
   return typeof document !== "undefined" && document.visibilityState === "hidden";
 }
 
-function applyJitter(delayMs: number, random: () => number): number {
+function applyJitter(delayMs: number, random: () => number, maxDelayMs: number): number {
   const sample = Math.min(1, Math.max(0, random()));
   const factor = 1 + (sample * 2 - 1) * RECONNECT_JITTER_RATIO;
-  return Math.max(1, Math.round(delayMs * factor));
+  return Math.min(maxDelayMs, Math.max(1, Math.round(delayMs * factor)));
 }
 
 function normalizeServerMessage(raw: unknown): unknown {
@@ -48,6 +50,8 @@ export interface RealtimeSocketOptions {
   readonly resolveUrl?: (signal: AbortSignal) => Promise<string>;
   readonly createSocket?: (url: string) => WebSocket;
   readonly random?: () => number;
+  readonly pingIdleMs?: number;
+  readonly pongTimeoutMs?: number;
 }
 
 interface Subscription {
@@ -64,6 +68,9 @@ export class RealtimeSocket {
   private delay = RECONNECT_BASE_DELAY_MS;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private timerForHidden = false;
+  private pingIdleTimer: ReturnType<typeof setTimeout> | undefined;
+  private pongTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  private pingSeq = 0;
   private onlineCleanup: (() => void) | undefined;
   private visibilityCleanup: (() => void) | undefined;
   private checkingRevoked = false;
@@ -116,6 +123,7 @@ export class RealtimeSocket {
 
   private connect(): void {
     this.timer = undefined;
+    this.timerForHidden = false;
     this.connectionId = null;
     this.resolveAbort?.abort();
     this.resolveAbort = undefined;
@@ -167,13 +175,16 @@ export class RealtimeSocket {
       opened = true;
       this.delay = RECONNECT_BASE_DELAY_MS;
       this.sendSubscribe();
+      this.resetHeartbeat(ws, gen);
     };
     ws.onmessage = (event) => {
       if (this.ws !== ws || gen !== this.connectGen) return;
+      this.resetHeartbeat(ws, gen);
       this.onMessage(event.data);
     };
     ws.onclose = (event) => {
       if (this.ws !== ws || gen !== this.connectGen) return;
+      this.clearHeartbeatTimers();
       this.ws = undefined;
       this.connectionId = null;
       this.setState("closed");
@@ -202,6 +213,9 @@ export class RealtimeSocket {
     try {
       raw = JSON.parse(String(data));
     } catch {
+      return;
+    }
+    if (typeof raw === "object" && raw !== null && (raw as { type?: unknown }).type === "pong") {
       return;
     }
     const swarmBatch = parseSwarmBatchFrame(raw);
@@ -250,17 +264,49 @@ export class RealtimeSocket {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
 
+  private clearHeartbeatTimers(): void {
+    if (this.pingIdleTimer) clearTimeout(this.pingIdleTimer);
+    if (this.pongTimeoutTimer) clearTimeout(this.pongTimeoutTimer);
+    this.pingIdleTimer = undefined;
+    this.pongTimeoutTimer = undefined;
+  }
+
+  private resetHeartbeat(ws: WebSocket, gen: number): void {
+    this.clearHeartbeatTimers();
+    if (this.ws !== ws || gen !== this.connectGen) return;
+    const idleMs = this.options.pingIdleMs ?? WS_PING_IDLE_MS;
+    const pongTimeoutMs = this.options.pongTimeoutMs ?? WS_PONG_TIMEOUT_MS;
+    this.pingIdleTimer = setTimeout(() => {
+      this.pingIdleTimer = undefined;
+      if (this.ws !== ws || gen !== this.connectGen || ws.readyState !== WebSocket.OPEN) return;
+      this.send({ type: "ping", id: `hb-${++this.pingSeq}` });
+      this.pongTimeoutTimer = setTimeout(() => {
+        this.pongTimeoutTimer = undefined;
+        if (this.ws !== ws || gen !== this.connectGen) return;
+        this.clearHeartbeatTimers();
+        this.ws = undefined;
+        this.connectionId = null;
+        this.setState("closed");
+        ws.close();
+        if (this.subscription) {
+          this.scheduleReconnect();
+        }
+      }, pongTimeoutMs);
+    }, idleMs);
+  }
+
   private scheduleReconnect(): void {
+    if (this.timer) clearTimeout(this.timer);
     const hidden = isDocumentHidden();
+    const maxCap = hidden ? HIDDEN_RECONNECT_MAX_DELAY_MS : RECONNECT_MAX_DELAY_MS;
     const base = hidden
-      ? Math.min(Math.max(this.delay, HIDDEN_RECONNECT_MIN_DELAY_MS), HIDDEN_RECONNECT_MAX_DELAY_MS)
-      : Math.min(this.delay, RECONNECT_MAX_DELAY_MS);
-    const delayMs = applyJitter(base, this.options.random ?? Math.random);
+      ? Math.min(Math.max(this.delay, HIDDEN_RECONNECT_MIN_DELAY_MS), maxCap)
+      : Math.min(this.delay, maxCap);
+    const delayMs = applyJitter(base, this.options.random ?? Math.random, maxCap);
     this.timerForHidden = hidden;
     this.timer = setTimeout(() => this.connect(), delayMs);
-    const nextCap = hidden ? HIDDEN_RECONNECT_MAX_DELAY_MS : RECONNECT_MAX_DELAY_MS;
     const nextBase = hidden ? Math.max(this.delay, HIDDEN_RECONNECT_MIN_DELAY_MS) : this.delay;
-    this.delay = Math.min(nextBase * 2, nextCap);
+    this.delay = Math.min(nextBase * 2, maxCap);
   }
 
   private reconnectNow(): void {
@@ -283,12 +329,13 @@ export class RealtimeSocket {
     }
     if (!this.visibilityCleanup && typeof document !== "undefined") {
       const onVisibility = () => {
-        if (!this.subscription || this.ws || this.resolveAbort || !this.timer) return;
+        if (!this.subscription) return;
         if (!isDocumentHidden()) {
-          this.reconnectNow();
-        } else if (!this.timerForHidden) {
-          clearTimeout(this.timer);
-          this.timer = undefined;
+          this.delay = RECONNECT_BASE_DELAY_MS;
+          if (!this.ws && !this.resolveAbort && this.timer) {
+            this.reconnectNow();
+          }
+        } else if (!this.ws && !this.resolveAbort && this.timer && !this.timerForHidden) {
           this.scheduleReconnect();
         }
       };
@@ -309,6 +356,7 @@ export class RealtimeSocket {
 
   private disconnect(): void {
     this.connectGen += 1;
+    this.clearHeartbeatTimers();
     this.resolveAbort?.abort();
     this.resolveAbort = undefined;
     const ws = this.ws;
@@ -316,6 +364,7 @@ export class RealtimeSocket {
     this.connectionId = null;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
+    this.timerForHidden = false;
     ws?.close();
     this.setState("closed");
   }

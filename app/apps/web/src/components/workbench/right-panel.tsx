@@ -71,6 +71,7 @@ export function useRightPanelAutoOpen(
     retry: false,
     refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : gitPollMs),
     refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
   });
   const diff = useQuery({
     queryKey: ["diff", sessionId ?? "", SESSION_DIFF_SCOPE],

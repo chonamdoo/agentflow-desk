@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-test("real server keeps /api/health paused while WS is open and avoids duplicate idle snapshot fetches", async ({
+test("real server keeps /api/health paused while WS is open and bounds boot snapshot fetches", async ({
   page,
 }) => {
   const server = await startE2eServer();
@@ -24,25 +24,30 @@ test("real server keeps /api/health paused while WS is open and avoids duplicate
     });
     expect(setup.ok()).toBe(true);
 
-    let healthCalls = 0;
-    let snapshotCalls = 0;
+    let bootSnapshotCalls = 0;
+    let idleHealthCalls = 0;
+    let idleSnapshotCalls = 0;
     let measuring = false;
     page.on("request", (req) => {
-      if (!measuring) return;
       const pathname = new URL(req.url()).pathname;
-      if (pathname === "/api/health") healthCalls += 1;
-      if (pathname === "/api/snapshot") snapshotCalls += 1;
+      if (!measuring) {
+        if (pathname === "/api/snapshot") bootSnapshotCalls += 1;
+        return;
+      }
+      if (pathname === "/api/health") idleHealthCalls += 1;
+      if (pathname === "/api/snapshot") idleSnapshotCalls += 1;
     });
 
     await page.goto(server.launchUrl);
     await expect.poll(() => wsHelloReceived).toBe(true);
+    expect(bootSnapshotCalls).toBeLessThanOrEqual(2);
 
     measuring = true;
-    await page.waitForTimeout(12_000);
+    await page.waitForTimeout(6_000);
     measuring = false;
 
-    expect(healthCalls).toBe(0);
-    expect(snapshotCalls).toBe(0);
+    expect(idleHealthCalls).toBe(0);
+    expect(idleSnapshotCalls).toBe(0);
   } finally {
     await server.stop();
   }

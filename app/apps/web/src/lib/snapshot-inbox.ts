@@ -8,13 +8,35 @@ import {
   withoutPersonalReplyStyleCapability,
 } from "./personal-assist-authority";
 
-import { coalesceSnapshotRequest } from "./snapshot-coalesce";
+import { clearSnapshotCoalesce, coalesceSnapshotRequest } from "./snapshot-coalesce";
 
 export const snapshotKey = ["snapshot"] as const;
 
 const wsInboxSeqByClient = new WeakMap<QueryClient, number>();
 const snapshotEpochByClient = new WeakMap<QueryClient, number>();
 const retiredInboxServers = new WeakMap<QueryClient, Set<string>>();
+const snapshotInvalidateWatchers = new WeakMap<QueryClient, Set<CodeDenClient>>();
+
+function watchSnapshotInvalidations(client: CodeDenClient, queryClient: QueryClient): void {
+  let clients = snapshotInvalidateWatchers.get(queryClient);
+  if (clients) {
+    clients.add(client);
+    return;
+  }
+  clients = new Set([client]);
+  snapshotInvalidateWatchers.set(queryClient, clients);
+  queryClient.getQueryCache().subscribe((event) => {
+    if (
+      event.type === "updated" &&
+      event.query.queryKey[0] === "snapshot" &&
+      event.action.type === "invalidate"
+    ) {
+      for (const watched of snapshotInvalidateWatchers.get(queryClient) ?? []) {
+        clearSnapshotCoalesce(watched);
+      }
+    }
+  });
+}
 
 type LiveInbox = Extract<UiServerMessage, { type: "inbox" }>;
 type AfInboxVersion = NonNullable<Snapshot["afInboxVersion"]>;
@@ -136,6 +158,7 @@ export function mergeGuardedSnapshot(
 }
 
 export function snapshotQueryOptions(client: CodeDenClient, queryClient: QueryClient) {
+  watchSnapshotInvalidations(client, queryClient);
   return queryOptions({
     queryKey: snapshotKey,
     queryFn: async ({ signal }) => {

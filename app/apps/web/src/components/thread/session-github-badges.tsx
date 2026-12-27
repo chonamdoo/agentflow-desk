@@ -41,6 +41,7 @@ export function SessionGithubBadges({
     enabled,
     refetchInterval: session.archivedAt === null ? pollMs : false,
     refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
   });
   const issue = data?.issue ?? session.issue;
   const pr = data?.pr ?? null;

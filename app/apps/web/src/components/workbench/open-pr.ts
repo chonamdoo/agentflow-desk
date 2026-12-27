@@ -46,6 +46,7 @@ export function usePullRequestOffer(sessionId: string): PullRequestOffer {
     enabled: project?.kind === "github" && session?.role === "agent",
     refetchInterval: session?.archivedAt === null ? pollMs : false,
     refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
   });
   const pr: GitHubPrRef | null = data?.pr
     ? { number: data.pr.number, url: data.pr.url, state: data.pr.state, title: data.pr.title }

@@ -175,8 +175,9 @@ export function startHostHeartbeat(
   }
 
   const onOnline = () => {
-    if (!stopped && useConnectionStore.getState().disconnected) {
+    if (!stopped) {
       void tick();
+      reschedule();
     }
   };
   if (typeof window !== "undefined") {

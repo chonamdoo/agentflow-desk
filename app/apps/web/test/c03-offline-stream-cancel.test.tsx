@@ -640,19 +640,19 @@ describe("C03 #822 disconnected stream cancel and late chunk / completion guards
     }
   });
 
-  it("returns to the 5s heartbeat as soon as a hidden tab with an open socket is marked disconnected, and pauses again right after recovery", async () => {
+  it("returns to the 5s heartbeat as soon as a hidden tab socket drops, marks disconnected after real misses, and pauses again after recovery", async () => {
     const beat = hiddenTabHeartbeat(true);
     try {
       beat.setHealthy(false);
       expect(await beat.probesDuring(beat.idle, 30_000)).toBe(0);
-      useConnectionStore.getState().recordHeartbeatMiss(1_000, 2);
-      useConnectionStore.getState().recordHeartbeatMiss(2_000, 2);
-      expect(useConnectionStore.getState().disconnected).toBe(true);
+      expect(await beat.probesDuring(beat.socket("closed"), 0)).toBe(1);
+      expect(useConnectionStore.getState().disconnected).toBe(false);
       expect(await beat.probesDuring(beat.idle, 5_000)).toBe(1);
+      expect(useConnectionStore.getState().disconnected).toBe(true);
       beat.setHealthy(true);
       expect(await beat.probesDuring(beat.idle, 5_000)).toBe(1);
       expect(useConnectionStore.getState().disconnected).toBe(false);
-      expect(await beat.probesDuring(beat.idle, 60_000)).toBe(0);
+      expect(await beat.probesDuring(beat.socket("open"), 60_000)).toBe(0);
     } finally {
       beat.stop();
     }
@@ -662,14 +662,14 @@ describe("C03 #822 disconnected stream cancel and late chunk / completion guards
     const beat = hiddenTabHeartbeat(true);
     try {
       beat.setHealthy(false);
-      useConnectionStore.getState().recordHeartbeatMiss(1_000, 2);
-      useConnectionStore.getState().recordHeartbeatMiss(2_000, 2);
+      expect(await beat.probesDuring(beat.socket("closed"), 0)).toBe(1);
+      expect(await beat.probesDuring(beat.idle, 5_000)).toBe(1);
       expect(useConnectionStore.getState().disconnected).toBe(true);
       expect(await beat.probesDuring(beat.idle, 1_000)).toBe(0);
       beat.setHealthy(true);
       expect(await beat.probesDuring(beat.visible(true), 0)).toBe(1);
       expect(useConnectionStore.getState().disconnected).toBe(false);
-      expect(await beat.probesDuring(beat.idle, 60_000)).toBe(0);
+      expect(await beat.probesDuring(beat.socket("open"), 60_000)).toBe(0);
     } finally {
       beat.stop();
     }

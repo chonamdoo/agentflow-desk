@@ -15,6 +15,7 @@ import { ApiRequestError } from "@/lib/api/http";
 import { formatCompactionThresholdError } from "@/lib/compact-session";
 import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { clearSnapshotCoalesce } from "@/lib/snapshot-coalesce";
 import { cn } from "@/lib/utils";
 import { getThemeRuntimeMeta, hydrateThemeFromServer } from "@/stores/theme";
 
@@ -92,6 +93,7 @@ export function useSettings(): {
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
       ]);
+      clearSnapshotCoalesce(client);
       if (!isLatestSettingsMutationSeq(queryClient, seq)) return;
       queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
         if (!s) return s;
@@ -122,6 +124,7 @@ export function useSettings(): {
         queryClient.cancelQueries({ queryKey: snapshotKey }),
         queryClient.cancelQueries({ queryKey: featureStatusKey }),
       ]);
+      clearSnapshotCoalesce(client);
       await Promise.allSettled([
         queryClient.refetchQueries({ queryKey: snapshotKey }),
         queryClient.refetchQueries({ queryKey: featureStatusKey }),

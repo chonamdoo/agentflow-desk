@@ -30,8 +30,12 @@ function livePollInterval(opts: {
   return opts.baseMs;
 }
 
-export function useLivePollInterval(baseMs: number, active: boolean): number | false {
+export function useLivePollResolver(baseMs: number): (active: boolean) => number | false {
   const socketHealthy = useSocketHealthy();
   const hidden = useTabHidden();
-  return livePollInterval({ baseMs, socketHealthy, active, hidden });
+  return (active: boolean) => livePollInterval({ baseMs, socketHealthy, active, hidden });
+}
+
+export function useLivePollInterval(baseMs: number, active: boolean): number | false {
+  return useLivePollResolver(baseMs)(active);
 }

@@ -36,6 +36,7 @@ export function useGitStatus(sessionId: string) {
     retry: false,
     refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : pollMs),
     refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
   });
 }
 

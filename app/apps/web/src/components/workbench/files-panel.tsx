@@ -369,6 +369,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     retry: false,
     refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : gitPollMs),
     refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
   });
 
   const prevSessionRef = useRef(sessionId);
