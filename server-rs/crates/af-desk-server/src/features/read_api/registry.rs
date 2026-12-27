@@ -277,6 +277,16 @@ impl Registry {
                 | "factory.digest.created"
                 | "git.updated"
                 | "github.updated"
+                | "session.finished"
+                | "session.failed"
+                | "session.needs_input"
+                | "issue.opened"
+                | "issue.labeled"
+                | "issue.commented"
+                | "pr.opened"
+                | "pr.merged"
+                | "pr.checks_failed"
+                | "pr.review_requested"
                 | "recall.memory.approved"
                 | "recall.memory.revoked"
                 | "session.deleted" => "/projectId",
@@ -309,6 +319,21 @@ impl Registry {
                     "/session/scope/projectId",
                     "/originalProjectId",
                 ] {
+                    if let Some(Value::String(id)) = payload.pointer_mut(key) {
+                        view.public_id(id);
+                    }
+                }
+            } else if matches!(
+                event.event_type.as_str(),
+                "issue.opened"
+                    | "issue.labeled"
+                    | "issue.commented"
+                    | "pr.opened"
+                    | "pr.merged"
+                    | "pr.checks_failed"
+                    | "pr.review_requested"
+            ) {
+                for key in ["/issue/projectId", "/pr/projectId"] {
                     if let Some(Value::String(id)) = payload.pointer_mut(key) {
                         view.public_id(id);
                     }

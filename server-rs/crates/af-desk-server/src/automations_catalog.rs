@@ -282,11 +282,20 @@ pub fn resolve_create_automation_payload(
             ));
         }
     }
-    let resolved = Value::Object(obj);
-    if let Some(trig) = resolved.get("trigger")
-        && let Err(msg) = validate_trigger_spec(trig)
-    {
-        return Err((StatusCode::BAD_REQUEST, "invalid_request", msg));
+    let mut resolved = Value::Object(obj);
+    if let Some(trig) = resolved.get_mut("trigger") {
+        if let Err(msg) = validate_trigger_spec(trig) {
+            return Err((StatusCode::BAD_REQUEST, "invalid_request", msg));
+        }
+        if let Some(ev) = trig.get("event").and_then(Value::as_str) {
+            let canonical =
+                crate::automation_engine::canonical_automation_event_name(ev).to_string();
+            if canonical != ev
+                && let Some(tobj) = trig.as_object_mut()
+            {
+                tobj.insert("event".to_string(), json!(canonical));
+            }
+        }
     }
     if let Some(guards) = resolved.get("guards")
         && let Err(msg) = crate::automation_engine::validate_guards_spec(guards)
