@@ -448,11 +448,22 @@ pub fn can_discard_qa(
 }
 
 /// Computes whether the QA node is considered online across pane state and active request metadata.
-pub fn effective_qa_node_online(
-    pane_node_online: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QaNodeStatus {
+    Unknown,
+    Online,
+    Offline,
+}
+
+pub fn effective_qa_node_status(
+    pane_status: QaNodeStatus,
     active_request: Option<&QaRequest>,
-) -> bool {
-    pane_node_online && active_request.is_none_or(|r| r.node_online)
+) -> QaNodeStatus {
+    if active_request.is_some_and(|r| !r.node_online) {
+        QaNodeStatus::Offline
+    } else {
+        pane_status
+    }
 }
 
 /// Canonical 8 `판정 못 함` reason codes reported by `rust-qa-core`.
@@ -543,17 +554,20 @@ pub fn attempt_reason_code(attempt: &QaAttempt) -> Option<&str> {
 }
 
 /// Formats the honest in-flight cancel label (§8.6: never optimistic `"취소 완료"`).
-pub fn cancel_status_label(attempt: &QaAttempt, node_online: bool) -> Option<&'static str> {
+pub fn cancel_status_label_for_status(
+    attempt: &QaAttempt,
+    node_status: QaNodeStatus,
+) -> Option<&'static str> {
     if attempt.state == QaJobState::Cancelled {
         return Some("취소 완료");
     }
     if attempt.cancel_requested_at.is_some()
         && matches!(attempt.state, QaJobState::Running | QaJobState::Unknown)
     {
-        return if node_online {
-            Some("취소 요청됨")
-        } else {
-            Some("취소 요청됨 · 노드 오프라인")
+        return match node_status {
+            QaNodeStatus::Online => Some("취소 요청됨"),
+            QaNodeStatus::Offline => Some("취소 요청됨 · 노드 오프라인"),
+            QaNodeStatus::Unknown => Some("취소 요청됨 · 노드 상태 알 수 없음"),
         };
     }
     None
@@ -830,10 +844,17 @@ mod tests {
 
         let mut running = make_attempt(QaPlatform::Android, 1, QaJobState::Running, None);
         running.cancel_requested_at = Some("2026-11-27T01:00:00Z".to_string());
-        assert_eq!(cancel_status_label(&running, true), Some("취소 요청됨"));
         assert_eq!(
-            cancel_status_label(&running, false),
+            cancel_status_label_for_status(&running, QaNodeStatus::Online),
+            Some("취소 요청됨")
+        );
+        assert_eq!(
+            cancel_status_label_for_status(&running, QaNodeStatus::Offline),
             Some("취소 요청됨 · 노드 오프라인")
+        );
+        assert_eq!(
+            cancel_status_label_for_status(&running, QaNodeStatus::Unknown),
+            Some("취소 요청됨 · 노드 상태 알 수 없음")
         );
     }
 
@@ -896,7 +917,14 @@ mod tests {
         assert!(can_discard_qa(QaSessionCapability::Owner, &req, true));
         assert!(!can_discard_qa(QaSessionCapability::ReadOnly, &req, true));
         assert!(!can_discard_qa(QaSessionCapability::Owner, &req, false));
-        assert!(!effective_qa_node_online(true, Some(&req)));
+        assert_eq!(
+            effective_qa_node_status(QaNodeStatus::Unknown, None),
+            QaNodeStatus::Unknown
+        );
+        assert_eq!(
+            effective_qa_node_status(QaNodeStatus::Online, Some(&req)),
+            QaNodeStatus::Offline
+        );
 
         let mut discarded_req = req.clone();
         discarded_req.discarded_at = Some("2026-11-29T01:00:00Z".to_string());
