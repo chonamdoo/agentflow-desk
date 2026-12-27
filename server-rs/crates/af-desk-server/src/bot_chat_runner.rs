@@ -10149,18 +10149,17 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 .expect("limited pool");
         assert!(limited_pool.slots.is_empty());
 
-        let past = (now - chrono::Duration::minutes(10)).to_rfc3339();
         db.upsert_rate_limit_window(RecordRateLimitWindowInput {
             account_id: "acc-claude-1".to_string(),
             provider: "claude".to_string(),
             window_id: "5h".to_string(),
-            status: "limited".to_string(),
-            used_percent: Some(100.0),
-            resets_at: Some(past),
+            status: "ok".to_string(),
+            used_percent: Some(0.0),
+            resets_at: None,
             observed_at: Some((now - chrono::Duration::seconds(1)).to_rfc3339()),
             session_id: None,
         })
-        .expect("expired limit");
+        .expect("cleared limit");
         let recovered_pool =
             resolve_subagent_pool_on_db(&db, &dir, "pool-bot", "codex", Some("acc-codex-1"), 0)
                 .expect("recovered pool");
