@@ -2516,6 +2516,7 @@ pub(crate) fn create_bot_routine_on_tx(
     meta.remove("routineId");
     meta.remove("paused");
     normalize_routine_meta_fields(&mut meta);
+    validate_routine_precheck_meta(&meta)?;
     let watermark_json = serde_json::to_string(&json!({ "routineMeta": Value::Object(meta) }))?;
     let pipeline_state = if paused { "paused" } else { "enabled" };
     let now = now_millis();
@@ -3653,7 +3654,7 @@ impl BotsDb<'_> {
                             "SELECT run_id FROM bot_runs \
                              WHERE bot_id = ?1 AND routine_id = ?2 \
                                AND finished_at IS NULL \
-                               AND state IN ('RUNNING', 'WAITING_APPROVAL') \
+                               AND state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL') \
                              LIMIT 1",
                             params![bid, canonical_rid],
                             |r| r.get(0),
@@ -3942,7 +3943,10 @@ impl BotsDb<'_> {
                     "ESTOPPED" => "bot.run.estopped",
                     _ => "bot.run.failed",
                 };
-                let event_payload = json!({
+                let is_precheck_failed = sanitized_error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("precheck_record_failed:"));
+                let mut event_payload = json!({
                     "runId": run_id,
                     "botId": row.bot_id,
                     "routineId": row.routine_id,
@@ -3950,6 +3954,9 @@ impl BotsDb<'_> {
                     "finishedAt": now,
                     "error": sanitized_error,
                 });
+                if is_precheck_failed && let Some(obj) = event_payload.as_object_mut() {
+                    obj.insert("precheckFailed".to_string(), json!(true));
+                }
                 append_bot_run_event_on_conn(
                     tx,
                     run_id,
@@ -3978,6 +3985,7 @@ impl BotsDb<'_> {
                     )?;
                 }
                 if target_state == "FAILED"
+                    && !is_precheck_failed
                     && let Some(routine_id) = row.routine_id.as_deref()
                 {
                     crate::routine_failure_notice::notify_on_conn(
@@ -7067,7 +7075,21 @@ impl BotsDb<'_> {
     }
 
     pub fn upsert_bot_watch_cursor(&self, body: &Value) -> Result<Value, DbError> {
+        self.upsert_bot_watch_cursor_with_owner(body, true)
+    }
+
+    pub fn upsert_bot_watch_cursor_with_owner(
+        &self,
+        body: &Value,
+        is_owner: bool,
+    ) -> Result<Value, DbError> {
         let now = now_millis();
+        if !is_owner && watch_body_has_precheck_keys(body) {
+            return Err(DbError::Forbidden {
+                code: "owner_required",
+                message: "Only the owner can configure routine precheck commands.".to_string(),
+            });
+        }
         if body.get("action").and_then(Value::as_str) == Some("set_disabled") {
             let watch_id = body
                 .get("watchId")
@@ -7101,6 +7123,13 @@ impl BotsDb<'_> {
                             message: format!("Watch cursor {watch_id} not found"),
                         });
                     };
+                    if !is_owner && routine_wm_has_precheck(&wm_raw) {
+                        return Err(DbError::Forbidden {
+                            code: "owner_required",
+                            message: "Only the owner can modify a routine with precheck configured."
+                                .to_string(),
+                        });
+                    }
                     tx.execute(
                         "UPDATE bot_watch_cursors SET watch_disabled = ?2, updated_at = ?3 WHERE watch_id = ?1",
                         params![watch_id, i64::from(disabled), now],
@@ -7189,11 +7218,16 @@ impl BotsDb<'_> {
             .get("lastDigestSha256")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        let watermark = body
+        let mut watermark = body
             .get("watermark")
             .cloned()
             .unwrap_or_else(|| spec.clone());
-        let watermark_json = serde_json::to_string(&watermark)?;
+        let next_precheck = watermark
+            .get("routineMeta")
+            .and_then(Value::as_object)
+            .map(validate_routine_precheck_meta)
+            .transpose()?
+            .flatten();
         let consecutive_errors = body
             .get("consecutiveErrors")
             .and_then(Value::as_i64)
@@ -7206,6 +7240,90 @@ impl BotsDb<'_> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                let existing_by_watch: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT bot_id, watermark_json FROM bot_watch_cursors WHERE watch_id = ?1 LIMIT 1",
+                        [&watch_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((owner_bot_id, _)) = &existing_by_watch
+                    && owner_bot_id != &bid
+                {
+                    return Err(DbError::Conflict {
+                        code: "watch_bot_mismatch",
+                        message: format!("Watch cursor {watch_id} belongs to another bot"),
+                    });
+                }
+                let prefix = format!("{bid}:");
+                let bare_rid = routine_id
+                    .strip_prefix(&prefix)
+                    .unwrap_or(&routine_id)
+                    .to_string();
+                let scoped_rid = format!("{bid}:{bare_rid}");
+                let mut stmt = tx.prepare(
+                    "SELECT watermark_json FROM bot_watch_cursors \
+                     WHERE bot_id = ?1 AND routine_id IN (?2, ?3)",
+                )?;
+                let existing_by_routine: Vec<String> = stmt
+                    .query_map(params![bid, bare_rid, scoped_rid], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+
+                let mut existing_wms: Vec<&str> =
+                    Vec::with_capacity(1 + existing_by_routine.len());
+                if let Some((_, ref watch_wm)) = existing_by_watch {
+                    existing_wms.push(watch_wm.as_str());
+                }
+                for row_wm in &existing_by_routine {
+                    existing_wms.push(row_wm.as_str());
+                }
+                if !is_owner && existing_wms.iter().any(|raw| routine_wm_has_precheck(raw)) {
+                    return Err(DbError::Forbidden {
+                        code: "owner_required",
+                        message: "Only the owner can modify a routine with precheck configured."
+                            .to_string(),
+                    });
+                }
+                let mut precheck_changed = false;
+                let mut max_prev_rev = 0i64;
+                let mut had_rev_field = false;
+                for prev_raw in &existing_wms {
+                    let prev_wm: Value =
+                        serde_json::from_str(prev_raw).unwrap_or_else(|_| json!({}));
+                    if let Some(rev) = prev_wm.get("precheckConfigRev").and_then(Value::as_i64) {
+                        had_rev_field = true;
+                        max_prev_rev = max_prev_rev.max(rev);
+                    } else if prev_wm.get("precheckConfigRev").is_some() {
+                        had_rev_field = true;
+                    }
+                    let prev_precheck = prev_wm
+                        .get("routineMeta")
+                        .and_then(Value::as_object)
+                        .and_then(|m| validate_routine_precheck_meta(m).ok().flatten());
+                    if !precheck_specs_eq(prev_precheck.as_ref(), next_precheck.as_ref()) {
+                        precheck_changed = true;
+                    }
+                }
+                let next_rev = if precheck_changed {
+                    max_prev_rev.saturating_add(1)
+                } else {
+                    max_prev_rev
+                };
+                if next_rev > 0 || had_rev_field || next_precheck.is_some() {
+                    let Some(wm_obj) = watermark.as_object_mut() else {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_watch_watermark",
+                            message:
+                                "watermark must be a JSON object when precheck metadata is present"
+                                    .to_string(),
+                        });
+                    };
+                    if next_rev > 0 || had_rev_field {
+                        wm_obj.insert("precheckConfigRev".to_string(), json!(next_rev));
+                    }
+                }
+                let watermark_json = serde_json::to_string(&watermark)?;
                 tx.execute(
                     "INSERT INTO bot_watch_cursors \
                      (watch_id, bot_id, routine_id, baseline_recorded, change_seq, last_digest_sha256, \
@@ -7229,6 +7347,26 @@ impl BotsDb<'_> {
                         now
                     ],
                 )?;
+                if precheck_changed {
+                    let next_state = if watch_disabled { "paused" } else { "enabled" };
+                    tx.execute(
+                        "UPDATE trigger_routine_state \
+                         SET last_precheck_sha256 = NULL, consecutive_precheck_failures = 0, state = ?3 \
+                         WHERE (bot_id = ?1 OR bot_id IS NULL) AND routine_id IN (?2, ?4)",
+                        params![bid, bare_rid, next_state, scoped_rid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO trigger_routine_state \
+                         (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
+                         VALUES (?1, ?2, NULL, 0, ?3) \
+                         ON CONFLICT(routine_id) DO UPDATE SET \
+                             bot_id = excluded.bot_id, \
+                             last_precheck_sha256 = NULL, \
+                             consecutive_precheck_failures = 0, \
+                             state = excluded.state",
+                        params![routine_id, bid, next_state],
+                    )?;
+                }
                 append_event_on_conn(
                     tx,
                     None,
@@ -7591,13 +7729,22 @@ impl BotsDb<'_> {
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
+                let prev_precheck = validate_routine_precheck_meta(&meta).ok().flatten();
                 let prev_mode = meta
                     .get("scheduleMode")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .map(str::to_ascii_lowercase);
                 let mut reset_first_chat_state = false;
+                let mut paused_patched = false;
                 if let Some(patch_obj) = patch.as_object() {
+                    if patch_obj.contains_key("paused") {
+                        paused_patched = true;
+                    }
+                    let clearing_precheck_cmd = matches!(
+                        patch_obj.get("precheckCommand"),
+                        Some(Value::Null)
+                    );
                     for (k, v) in patch_obj {
                         if k == "paused" {
                             continue;
@@ -7610,11 +7757,28 @@ impl BotsDb<'_> {
                         {
                             continue;
                         }
-                        if v.is_null() && matches!(k.as_str(), "quietHours" | "workflowId") {
+                        if v.is_null()
+                            && matches!(
+                                k.as_str(),
+                                "quietHours"
+                                    | "workflowId"
+                                    | "precheckCommand"
+                                    | "precheckArgs"
+                                    | "precheckTimeoutSecs"
+                            )
+                        {
                             meta.remove(k.as_str());
                             continue;
                         }
                         meta.insert(k.clone(), v.clone());
+                    }
+                    if clearing_precheck_cmd {
+                        if !patch_obj.contains_key("precheckArgs") {
+                            meta.remove("precheckArgs");
+                        }
+                        if !patch_obj.contains_key("precheckTimeoutSecs") {
+                            meta.remove("precheckTimeoutSecs");
+                        }
                     }
                     normalize_routine_meta_fields(&mut meta);
                     if let Some(dd) = patch_obj.get("deepDrill").and_then(Value::as_bool) {
@@ -7661,6 +7825,12 @@ impl BotsDb<'_> {
                         }
                     }
                 }
+                let next_precheck = validate_routine_precheck_meta(&meta)?;
+                let precheck_changed = !precheck_specs_eq(prev_precheck.as_ref(), next_precheck.as_ref());
+                let prev_precheck_rev = wm
+                    .get("precheckConfigRev")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 let next_schedule_version =
                     crate::workflow_routine_webhook::routine_schedule_version(&Value::Object(
                         meta.clone(),
@@ -7668,6 +7838,12 @@ impl BotsDb<'_> {
                 let prev_disabled = cur_disabled != 0;
                 if let Some(wm_obj) = wm.as_object_mut() {
                     wm_obj.insert("routineMeta".to_string(), Value::Object(meta));
+                    if precheck_changed {
+                        wm_obj.insert(
+                            "precheckConfigRev".to_string(),
+                            json!(prev_precheck_rev.saturating_add(1)),
+                        );
+                    }
                     if reset_first_chat_state {
                         wm_obj.remove("firstChatObservedAt");
                         wm_obj.remove("firstChatTriggeredAt");
@@ -7698,12 +7874,38 @@ impl BotsDb<'_> {
                     )?;
                 }
                 let next_state = if new_disabled { "paused" } else { "enabled" };
-                tx.execute(
-                    "INSERT OR REPLACE INTO trigger_routine_state \
-                     (routine_id, bot_id, state) \
-                     VALUES (?1, ?2, ?3)",
-                    params![resolved, bid, next_state],
-                )?;
+                if precheck_changed {
+                    tx.execute(
+                        "INSERT INTO trigger_routine_state \
+                         (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
+                         VALUES (?1, ?2, NULL, 0, ?3) \
+                         ON CONFLICT(routine_id) DO UPDATE SET \
+                             bot_id = excluded.bot_id, \
+                             last_precheck_sha256 = NULL, \
+                             consecutive_precheck_failures = 0, \
+                             state = excluded.state",
+                        params![resolved, bid, next_state],
+                    )?;
+                } else if paused_patched {
+                    tx.execute(
+                        "INSERT INTO trigger_routine_state \
+                         (routine_id, bot_id, state) \
+                         VALUES (?1, ?2, ?3) \
+                         ON CONFLICT(routine_id) DO UPDATE SET \
+                             bot_id = excluded.bot_id, \
+                             state = excluded.state",
+                        params![resolved, bid, next_state],
+                    )?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO trigger_routine_state \
+                         (routine_id, bot_id, state) \
+                         VALUES (?1, ?2, ?3) \
+                         ON CONFLICT(routine_id) DO UPDATE SET \
+                             bot_id = excluded.bot_id",
+                        params![resolved, bid, next_state],
+                    )?;
+                }
                 append_event_on_conn(
                     tx,
                     None,
@@ -7733,6 +7935,409 @@ impl BotsDb<'_> {
                 code: "routine_not_found",
                 message: format!("Routine {routine_id} not found"),
             })
+    }
+
+    pub fn read_routine_precheck_state(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+    ) -> Result<Option<(RoutinePrecheckConfig, Option<String>)>, DbError> {
+        self.with_conn(|conn| {
+            let Some((canonical_rid, wm, _, _)) =
+                load_routine_cursor_meta_on_conn(conn, bot_id, routine_id)?
+            else {
+                return Ok(None);
+            };
+            let meta = wm
+                .get("routineMeta")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let Some(mut config) = validate_routine_precheck_meta(&meta)? else {
+                return Ok(None);
+            };
+            config.rev = wm
+                .get("precheckConfigRev")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let last_sha: Option<String> = conn
+                .query_row(
+                    "SELECT last_precheck_sha256 FROM trigger_routine_state \
+                     WHERE routine_id = ?1 AND (bot_id = ?2 OR bot_id IS NULL) LIMIT 1",
+                    params![canonical_rid, bot_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(Some((config, last_sha)))
+        })
+    }
+
+    pub fn mark_bot_run_precheck(&self, run_id: &str) -> Result<bool, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE bot_runs SET state = 'PRECHECK', updated_at = ?2 \
+                     WHERE run_id = ?1 AND finished_at IS NULL AND state IN ('RUNNING', 'PRECHECK')",
+                    params![run_id, now],
+                )?;
+                Ok(changed > 0)
+            })
+        })
+    }
+
+    pub fn mark_bot_run_running_after_precheck(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
+    ) -> Result<bool, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE bot_runs SET state = 'RUNNING', consecutive_failures = 0, updated_at = ?2 \
+                     WHERE run_id = ?1 AND finished_at IS NULL AND state IN ('PRECHECK', 'RUNNING')",
+                    params![run_id, now],
+                )?;
+                if changed == 0 {
+                    return Ok(false);
+                }
+                if let Some((canonical_rid, wm, watch_disabled, _)) =
+                    load_routine_cursor_meta_on_conn(tx, bot_id, routine_id)?
+                    && routine_meta_matches_precheck_config(&wm, expected_config)
+                {
+                    let fallback_state = if watch_disabled { "paused" } else { "enabled" };
+                    tx.execute(
+                        "INSERT INTO trigger_routine_state \
+                         (routine_id, bot_id, consecutive_precheck_failures, state) \
+                         VALUES (?1, ?2, 0, ?3) \
+                         ON CONFLICT(routine_id) DO UPDATE SET \
+                             bot_id = excluded.bot_id, \
+                             consecutive_precheck_failures = 0, \
+                             state = CASE WHEN trigger_routine_state.state = 'needs_you' \
+                                          THEN excluded.state \
+                                          ELSE trigger_routine_state.state END",
+                        params![canonical_rid, bot_id, fallback_state],
+                    )?;
+                }
+                Ok(true)
+            })
+        })
+    }
+
+    pub fn record_routine_precheck_quiet_skip(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
+        sha256: &str,
+    ) -> Result<Value, DbError> {
+        let now = now_millis();
+        let tick_id = new_uuid();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let Some((canonical_rid, wm, watch_disabled, _)) =
+                    load_routine_cursor_meta_on_conn(tx, bot_id, routine_id)?
+                else {
+                    return Err(DbError::NotFound {
+                        code: "routine_not_found",
+                        message: format!("Routine {routine_id} not found"),
+                    });
+                };
+                let config_matches = routine_meta_matches_precheck_config(&wm, expected_config);
+                let changed = tx.execute(
+                    "UPDATE bot_runs SET state = 'QUIET_SKIP', tokens_used = 0, \
+                     consecutive_failures = 0, updated_at = ?2, finished_at = ?2 \
+                     WHERE run_id = ?1 AND finished_at IS NULL AND state IN ('PRECHECK', 'RUNNING')",
+                    params![run_id, now],
+                )?;
+                if changed == 0 {
+                    return Ok(json!({ "runId": run_id, "skipped": false }));
+                }
+                tx.execute(
+                    "UPDATE bot_run_steps SET state = 'skipped', ended_at = COALESCE(ended_at, ?2) \
+                     WHERE run_id = ?1 AND ended_at IS NULL",
+                    params![run_id, now],
+                )?;
+                if config_matches {
+                    let fallback_state = if watch_disabled { "paused" } else { "enabled" };
+                    tx.execute(
+                        "INSERT INTO trigger_routine_state \
+                         (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
+                         VALUES (?1, ?2, ?3, 0, ?4) \
+                         ON CONFLICT(routine_id) DO UPDATE SET \
+                             bot_id = excluded.bot_id, \
+                             last_precheck_sha256 = excluded.last_precheck_sha256, \
+                             consecutive_precheck_failures = 0, \
+                             state = CASE WHEN trigger_routine_state.state = 'needs_you' \
+                                          THEN excluded.state \
+                                          ELSE trigger_routine_state.state END",
+                        params![canonical_rid, bot_id, sha256, fallback_state],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO bot_occurrence_ticks (tick_id, bot_id, routine_id, occurrence_id, result, at) \
+                     VALUES (?1, ?2, ?3, NULL, 'quiet_skip', ?4)",
+                    params![tick_id, bot_id, canonical_rid, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO trigger_ticks (routine_id, tick_id, at, result, run_id) \
+                     VALUES (?1, ?2, ?3, 'quiet_skip', ?4)",
+                    params![canonical_rid, tick_id, now, run_id],
+                )?;
+                finalize_linked_workflow_runs_on_conn(tx, bot_id, run_id, "CANCELLED", now)?;
+                let event_payload = json!({
+                    "runId": run_id,
+                    "botId": bot_id,
+                    "routineId": canonical_rid,
+                    "state": "QUIET_SKIP",
+                    "tokensUsed": 0,
+                    "precheckSha256": sha256,
+                    "configMatches": config_matches,
+                    "finishedAt": now,
+                });
+                append_bot_run_event_on_conn(
+                    tx,
+                    run_id,
+                    "bot.run.updated",
+                    &event_payload,
+                    Some(now),
+                )?;
+                append_event_on_conn(tx, None, "bot.run.updated", &event_payload)?;
+                append_schedule_updated_on_conn(
+                    tx,
+                    &ScheduleUpdatedEvent {
+                        action: "routine_run_completed",
+                        bot_id: Some(bot_id),
+                        routine_id: Some(&canonical_rid),
+                        run_id: Some(run_id),
+                        paused: None,
+                        estop: None,
+                    },
+                )?;
+                Ok(event_payload)
+            })
+        })
+    }
+
+    pub fn record_routine_precheck_changed(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
+        sha256: &str,
+    ) -> Result<bool, DbError> {
+        let now = now_millis();
+        let tick_id = new_uuid();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let Some((canonical_rid, wm, watch_disabled, _)) =
+                    load_routine_cursor_meta_on_conn(tx, bot_id, routine_id)?
+                else {
+                    return Ok(false);
+                };
+                if !routine_meta_matches_precheck_config(&wm, expected_config) {
+                    return Ok(false);
+                }
+                let changed = tx.execute(
+                    "UPDATE bot_runs SET state = 'RUNNING', consecutive_failures = 0, updated_at = ?2 \
+                     WHERE run_id = ?1 AND finished_at IS NULL AND state IN ('PRECHECK', 'RUNNING')",
+                    params![run_id, now],
+                )?;
+                if changed == 0 {
+                    return Ok(false);
+                }
+                let fallback_state = if watch_disabled { "paused" } else { "enabled" };
+                tx.execute(
+                    "INSERT INTO trigger_routine_state \
+                     (routine_id, bot_id, last_precheck_sha256, consecutive_precheck_failures, state) \
+                     VALUES (?1, ?2, ?3, 0, ?4) \
+                     ON CONFLICT(routine_id) DO UPDATE SET \
+                         bot_id = excluded.bot_id, \
+                         last_precheck_sha256 = excluded.last_precheck_sha256, \
+                         consecutive_precheck_failures = 0, \
+                         state = CASE WHEN trigger_routine_state.state = 'needs_you' \
+                                      THEN excluded.state \
+                                      ELSE trigger_routine_state.state END",
+                    params![canonical_rid, bot_id, sha256, fallback_state],
+                )?;
+                tx.execute(
+                    "INSERT INTO bot_occurrence_ticks (tick_id, bot_id, routine_id, occurrence_id, result, at) \
+                     VALUES (?1, ?2, ?3, NULL, 'run', ?4)",
+                    params![tick_id, bot_id, canonical_rid, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO trigger_ticks (routine_id, tick_id, at, result, run_id) \
+                     VALUES (?1, ?2, ?3, 'run', ?4)",
+                    params![canonical_rid, tick_id, now, run_id],
+                )?;
+                Ok(true)
+            })
+        })
+    }
+
+    pub fn record_routine_precheck_failure(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+        run_id: &str,
+        expected_config: &RoutinePrecheckConfig,
+        error_summary: &str,
+    ) -> Result<Value, DbError> {
+        let sanitized_error = sanitize_bot_run_error(Some(error_summary));
+        let now = now_millis();
+        let tick_id = new_uuid();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let Some((canonical_rid, wm, watch_disabled, _)) =
+                    load_routine_cursor_meta_on_conn(tx, bot_id, routine_id)?
+                else {
+                    return Err(DbError::NotFound {
+                        code: "routine_not_found",
+                        message: format!("Routine {routine_id} not found"),
+                    });
+                };
+                let unfinished: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM bot_runs \
+                         WHERE run_id = ?1 AND finished_at IS NULL AND state IN ('PRECHECK', 'RUNNING') LIMIT 1",
+                        [run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if unfinished.is_none() {
+                    return Ok(json!({ "runId": run_id, "alreadyTerminal": true }));
+                }
+                let config_matches = routine_meta_matches_precheck_config(&wm, expected_config);
+                let next_failures = if config_matches {
+                    let prev_failures: i64 = tx
+                        .query_row(
+                            "SELECT consecutive_precheck_failures FROM trigger_routine_state \
+                             WHERE routine_id = ?1 AND (bot_id = ?2 OR bot_id IS NULL) LIMIT 1",
+                            params![canonical_rid, bot_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or(0);
+                    prev_failures.saturating_add(1)
+                } else {
+                    0
+                };
+                let reach_needs_you =
+                    config_matches && next_failures >= PRECHECK_FAILURES_BEFORE_NEEDS_YOU;
+                if config_matches {
+                    let fallback_state = if reach_needs_you {
+                        "needs_you"
+                    } else if watch_disabled {
+                        "paused"
+                    } else {
+                        "enabled"
+                    };
+                    if reach_needs_you {
+                        tx.execute(
+                            "INSERT INTO trigger_routine_state \
+                             (routine_id, bot_id, consecutive_precheck_failures, state) \
+                             VALUES (?1, ?2, ?3, 'needs_you') \
+                             ON CONFLICT(routine_id) DO UPDATE SET \
+                                 bot_id = excluded.bot_id, \
+                                 consecutive_precheck_failures = excluded.consecutive_precheck_failures, \
+                                 state = 'needs_you'",
+                            params![canonical_rid, bot_id, next_failures],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT INTO trigger_routine_state \
+                             (routine_id, bot_id, consecutive_precheck_failures, state) \
+                             VALUES (?1, ?2, ?3, ?4) \
+                             ON CONFLICT(routine_id) DO UPDATE SET \
+                                 bot_id = excluded.bot_id, \
+                                 consecutive_precheck_failures = excluded.consecutive_precheck_failures",
+                            params![canonical_rid, bot_id, next_failures, fallback_state],
+                        )?;
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO bot_occurrence_ticks (tick_id, bot_id, routine_id, occurrence_id, result, at) \
+                     VALUES (?1, ?2, ?3, NULL, 'error', ?4)",
+                    params![tick_id, bot_id, canonical_rid, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO trigger_ticks (routine_id, tick_id, at, result, run_id) \
+                     VALUES (?1, ?2, ?3, 'error', ?4)",
+                    params![canonical_rid, tick_id, now, run_id],
+                )?;
+                tx.execute(
+                    "UPDATE bot_run_steps SET state = 'failed', ended_at = COALESCE(ended_at, ?2) \
+                     WHERE run_id = ?1 AND ended_at IS NULL",
+                    params![run_id, now],
+                )?;
+                let (run_state, bot_event_type) = if reach_needs_you {
+                    tx.execute(
+                        "UPDATE bot_runs SET state = 'NEEDS_YOU', consecutive_failures = ?2, updated_at = ?3 \
+                         WHERE run_id = ?1 AND finished_at IS NULL",
+                        params![run_id, next_failures, now],
+                    )?;
+                    finalize_linked_workflow_runs_on_conn(tx, bot_id, run_id, "NEEDS_YOU", now)?;
+                    ("NEEDS_YOU", "bot.run.updated")
+                } else {
+                    tx.execute(
+                        "UPDATE bot_runs SET state = 'FAILED', consecutive_failures = ?2, \
+                         updated_at = ?3, finished_at = ?3 \
+                         WHERE run_id = ?1 AND finished_at IS NULL",
+                        params![run_id, next_failures, now],
+                    )?;
+                    finalize_linked_workflow_runs_on_conn(tx, bot_id, run_id, "FAILED", now)?;
+                    ("FAILED", "bot.run.failed")
+                };
+                let event_payload = json!({
+                    "runId": run_id,
+                    "botId": bot_id,
+                    "routineId": canonical_rid,
+                    "state": run_state,
+                    "precheckFailed": true,
+                    "configMatches": config_matches,
+                    "consecutivePrecheckFailures": next_failures,
+                    "error": sanitized_error,
+                    "updatedAt": now,
+                });
+                append_bot_run_event_on_conn(
+                    tx,
+                    run_id,
+                    bot_event_type,
+                    &event_payload,
+                    Some(now),
+                )?;
+                append_event_on_conn(tx, None, bot_event_type, &event_payload)?;
+                append_schedule_updated_on_conn(
+                    tx,
+                    &ScheduleUpdatedEvent {
+                        action: "routine_run_failed",
+                        bot_id: Some(bot_id),
+                        routine_id: Some(&canonical_rid),
+                        run_id: Some(run_id),
+                        paused: None,
+                        estop: None,
+                    },
+                )?;
+                if config_matches && next_failures == PRECHECK_FAILURES_BEFORE_NEEDS_YOU {
+                    crate::routine_failure_notice::notify_precheck_needs_you_on_conn(
+                        tx,
+                        bot_id,
+                        &canonical_rid,
+                        run_id,
+                        next_failures,
+                        sanitized_error.as_deref(),
+                        self.deps.get_inbox_item,
+                    )?;
+                }
+                Ok(event_payload)
+            })
+        })
     }
 
     pub fn delete_bot_routine(&self, bot_id: &str, routine_id: &str) -> Result<Value, DbError> {
@@ -7860,16 +8465,17 @@ impl BotsDb<'_> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let mut stmt = tx.prepare(
-                    "SELECT run_id, bot_id, routine_id FROM bot_runs \
+                    "SELECT run_id, bot_id, routine_id, state FROM bot_runs \
                      WHERE routine_id IS NOT NULL AND finished_at IS NULL \
-                       AND state IN ('RUNNING', 'WAITING_APPROVAL', 'WAITING_HUMAN_WALL')",
+                       AND state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_HUMAN_WALL')",
                 )?;
-                let orphaned: Vec<(String, String, String)> = stmt
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                let orphaned: Vec<(String, String, String, String)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(stmt);
                 let mut count = 0usize;
-                for (run_id, bot_id, routine_id) in orphaned {
+                for (run_id, bot_id, routine_id, prev_state) in orphaned {
+                    let was_precheck = prev_state == "PRECHECK";
                     let changed = tx.execute(
                         "UPDATE bot_runs SET state = 'FAILED', finished_at = ?2, updated_at = ?2 \
                          WHERE run_id = ?1 AND finished_at IS NULL",
@@ -7900,16 +8506,20 @@ impl BotsDb<'_> {
                                 params![wf_run_id, bot_id, wf_status, wf_seq, now],
                             )?;
                         }
+                        let mut fail_payload = json!({
+                            "runId": run_id,
+                            "botId": bot_id,
+                            "routineId": routine_id,
+                            "reason": "interrupted_by_restart"
+                        });
+                        if was_precheck && let Some(obj) = fail_payload.as_object_mut() {
+                            obj.insert("precheckFailed".to_string(), json!(true));
+                        }
                         append_bot_run_event_on_conn(
                             tx,
                             &run_id,
                             "bot.run.failed",
-                            &json!({
-                                "runId": run_id,
-                                "botId": bot_id,
-                                "routineId": routine_id,
-                                "reason": "interrupted_by_restart"
-                            }),
+                            &fail_payload,
                             Some(now),
                         )?;
                         append_schedule_updated_on_conn(
@@ -7923,13 +8533,15 @@ impl BotsDb<'_> {
                                 estop: None,
                             },
                         )?;
-                        crate::routine_failure_notice::notify_on_conn(
-                            tx,
-                            &bot_id,
-                            &routine_id,
-                            Some("서버가 다시 켜져서 실행이 끊겼어요."),
-                            self.deps.get_inbox_item,
-                        )?;
+                        if !was_precheck {
+                            crate::routine_failure_notice::notify_on_conn(
+                                tx,
+                                &bot_id,
+                                &routine_id,
+                                Some("서버가 다시 켜져서 실행이 끊겼어요."),
+                                self.deps.get_inbox_item,
+                            )?;
+                        }
                     }
                 }
                 Ok(count)
@@ -7966,7 +8578,7 @@ impl BotsDb<'_> {
                         "SELECT run_id FROM bot_runs \
                          WHERE bot_id = ?1 AND routine_id = ?2 \
                            AND finished_at IS NULL \
-                           AND state IN ('RUNNING', 'WAITING_APPROVAL') \
+                           AND state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL') \
                          LIMIT 1",
                         params![bot_id, canonical_rid],
                         |r| r.get(0),
@@ -8013,7 +8625,7 @@ impl BotsDb<'_> {
                            SELECT 1 FROM bot_runs a \
                            WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \
                              AND a.finished_at IS NULL \
-                             AND a.state IN ('RUNNING', 'WAITING_APPROVAL') \
+                             AND a.state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL') \
                        ) \
                      ORDER BY r.created_at ASC, r.rowid ASC",
                 )?;
@@ -8081,7 +8693,7 @@ impl BotsDb<'_> {
                        SELECT 1 FROM bot_runs a \
                        WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \
                          AND a.finished_at IS NULL \
-                         AND a.state IN ('RUNNING', 'WAITING_APPROVAL') \
+                         AND a.state IN ('PRECHECK', 'RUNNING', 'WAITING_APPROVAL') \
                    ) \
                  ORDER BY r.created_at ASC, r.rowid ASC",
             )?;
@@ -10557,6 +11169,198 @@ fn normalize_routine_overlap_policy(raw: Option<&str>) -> &'static str {
     }
 }
 
+pub const DEFAULT_PRECHECK_TIMEOUT_SECS: u64 = 30;
+const MAX_PRECHECK_COMMAND_BYTES: usize = 512;
+const MAX_PRECHECK_ARGS: usize = 64;
+const MAX_PRECHECK_ARG_BYTES: usize = 4096;
+const MAX_PRECHECK_TOTAL_ARGS_BYTES: usize = 16_384;
+const MAX_PRECHECK_TIMEOUT_SECS: u64 = 120;
+const PRECHECK_FAILURES_BEFORE_NEEDS_YOU: i64 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutinePrecheckConfig {
+    pub command: String,
+    pub args: Vec<String>,
+    pub timeout_secs: u64,
+    pub rev: i64,
+}
+
+fn precheck_specs_eq(a: Option<&RoutinePrecheckConfig>, b: Option<&RoutinePrecheckConfig>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => {
+            lhs.command == rhs.command
+                && lhs.args == rhs.args
+                && lhs.timeout_secs == rhs.timeout_secs
+        }
+        _ => false,
+    }
+}
+
+pub fn routine_body_has_precheck_keys(body: &Value) -> bool {
+    body.as_object()
+        .is_some_and(|obj| obj.keys().any(|k| k.starts_with("precheck")))
+}
+
+pub fn watch_body_has_precheck_keys(body: &Value) -> bool {
+    match body {
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.starts_with("precheck") || watch_body_has_precheck_keys(v)),
+        Value::Array(items) => items.iter().any(watch_body_has_precheck_keys),
+        _ => false,
+    }
+}
+
+fn routine_wm_has_precheck(wm_raw: &str) -> bool {
+    let Ok(wm) = serde_json::from_str::<Value>(wm_raw) else {
+        return false;
+    };
+    let has_meta_precheck = wm
+        .get("routineMeta")
+        .and_then(Value::as_object)
+        .is_some_and(|meta| meta.keys().any(|k| k.starts_with("precheck")));
+    let has_rev = wm
+        .get("precheckConfigRev")
+        .and_then(Value::as_i64)
+        .is_some_and(|rev| rev > 0);
+    has_meta_precheck || has_rev
+}
+
+fn routine_meta_matches_precheck_config(wm: &Value, expected: &RoutinePrecheckConfig) -> bool {
+    let Some(meta) = wm.get("routineMeta").and_then(Value::as_object) else {
+        return false;
+    };
+    let current_rev = wm
+        .get("precheckConfigRev")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if current_rev != expected.rev {
+        return false;
+    }
+    matches!(
+        validate_routine_precheck_meta(meta),
+        Ok(Some(ref current)) if precheck_specs_eq(Some(current), Some(expected))
+    )
+}
+
+fn validate_routine_precheck_meta(
+    meta: &serde_json::Map<String, Value>,
+) -> Result<Option<RoutinePrecheckConfig>, DbError> {
+    let command = match meta.get("precheckCommand") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_precheck_config",
+                    message: "precheckCommand must not be empty".to_string(),
+                });
+            }
+            if trimmed.len() > MAX_PRECHECK_COMMAND_BYTES
+                || trimmed.contains('\0')
+                || trimmed.contains('\r')
+                || trimmed.contains('\n')
+            {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_precheck_config",
+                    message: "precheckCommand is invalid or exceeds limit".to_string(),
+                });
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_precheck_config",
+                message: "precheckCommand must be a string".to_string(),
+            });
+        }
+    };
+    let has_args = matches!(meta.get("precheckArgs"), Some(v) if !v.is_null());
+    let has_timeout = matches!(meta.get("precheckTimeoutSecs"), Some(v) if !v.is_null());
+    let Some(command) = command else {
+        if has_args || has_timeout {
+            return Err(DbError::InvalidInput {
+                code: "invalid_precheck_config",
+                message: "precheckArgs and precheckTimeoutSecs require precheckCommand".to_string(),
+            });
+        }
+        return Ok(None);
+    };
+    let args = match meta.get("precheckArgs") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            if items.len() > MAX_PRECHECK_ARGS {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_precheck_config",
+                    message: "precheckArgs exceeds maximum count".to_string(),
+                });
+            }
+            let mut parsed = Vec::with_capacity(items.len());
+            let mut total_bytes = 0usize;
+            for item in items {
+                let Some(arg) = item.as_str() else {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_precheck_config",
+                        message: "precheckArgs entries must be strings".to_string(),
+                    });
+                };
+                if arg.contains('\0') || arg.len() > MAX_PRECHECK_ARG_BYTES {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_precheck_config",
+                        message: "precheckArgs entry is invalid or exceeds limit".to_string(),
+                    });
+                }
+                total_bytes = total_bytes.saturating_add(arg.len());
+                if total_bytes > MAX_PRECHECK_TOTAL_ARGS_BYTES {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_precheck_config",
+                        message: "precheckArgs total length exceeds limit".to_string(),
+                    });
+                }
+                parsed.push(arg.to_string());
+            }
+            parsed
+        }
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_precheck_config",
+                message: "precheckArgs must be an array of strings".to_string(),
+            });
+        }
+    };
+    let timeout_secs = match meta.get("precheckTimeoutSecs") {
+        None | Some(Value::Null) => DEFAULT_PRECHECK_TIMEOUT_SECS,
+        Some(Value::Number(num)) => {
+            let Some(val) = num.as_u64() else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_precheck_config",
+                    message: "precheckTimeoutSecs must be a positive integer".to_string(),
+                });
+            };
+            if !(1..=MAX_PRECHECK_TIMEOUT_SECS).contains(&val) {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_precheck_config",
+                    message: "precheckTimeoutSecs must be between 1 and 120".to_string(),
+                });
+            }
+            val
+        }
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_precheck_config",
+                message: "precheckTimeoutSecs must be an integer".to_string(),
+            });
+        }
+    };
+    Ok(Some(RoutinePrecheckConfig {
+        command,
+        args,
+        timeout_secs,
+        rev: 0,
+    }))
+}
+
 fn normalize_routine_meta_fields(meta: &mut serde_json::Map<String, Value>) {
     if let Some(wf_val) = meta
         .get("workflowId")
@@ -10813,6 +11617,7 @@ fn finalize_linked_workflow_runs_on_conn(
     };
     let (wf_status, wf_event) = match target_state {
         "DONE" => ("SUCCEEDED", "workflow.run.completed"),
+        "NEEDS_YOU" => ("NEEDS_YOU", "workflow.run.needs_you"),
         "CANCELLED" | "ESTOPPED" => ("CANCELLED", "workflow.run.cancelled"),
         _ => ("FAILED", "workflow.run.failed"),
     };
@@ -10871,7 +11676,7 @@ fn is_trigger_routine_paused_on_conn(
         .optional()?;
     Ok(state
         .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("paused")))
+        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "paused" | "needs_you")))
 }
 
 fn promote_queued_run_on_conn(

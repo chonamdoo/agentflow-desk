@@ -7,7 +7,8 @@ use af_desk_db::DeskDb;
 use af_desk_db::UsageInitiatorKind;
 use af_desk_db::migrate::DbError;
 use af_desk_db::worktree_claims::WorktreeRetireState;
-use af_desk_db::write::now_millis;
+use af_desk_db::write::{now_millis, sha256_lower_hex};
+use af_desk_db::write_bots::RoutinePrecheckConfig;
 use af_desk_db::{read_automations_enabled, read_settings_json, read_worktrees_settings};
 use bytes::Bytes;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Timelike, Utc};
@@ -15,6 +16,7 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, broadcast, watch};
 
 use crate::bot_chat_runner::{
@@ -993,7 +995,8 @@ pub fn select_due_slots(
 
 fn map_run_state_to_calendar_status(state: &str) -> &'static str {
     match state.trim().to_ascii_uppercase().as_str() {
-        "RUNNING" | "WAITING_APPROVAL" | "QUEUED" => "running",
+        "PRECHECK" | "RUNNING" | "WAITING_APPROVAL" | "QUEUED" => "running",
+        "NEEDS_YOU" => "needs_you",
         "FAILED" | "CANCELLED" | "ESTOPPED" | "ERROR" => "failed",
         _ => "completed",
     }
@@ -2297,7 +2300,7 @@ pub fn collect_due_routine_slots(
             .unwrap_or("active");
         if paused
             || watch_disabled
-            || routine_state == "paused"
+            || matches!(routine_state, "paused" | "needs_you")
             || matches!(bot_state, "paused" | "estopped" | "archived")
         {
             if let (Some(bot_id), Some(routine_id)) = (
@@ -3838,6 +3841,16 @@ async fn wait_for_queued_routine_promotion(
                     "routine_deleted".to_string(),
                 ));
             };
+            if routine
+                .get("state")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("needs_you"))
+            {
+                return Ok(QueuedPromotionStep::Cancel(
+                    "CANCELLED",
+                    "routine_needs_you".to_string(),
+                ));
+            }
             let paused = routine
                 .get("paused")
                 .and_then(Value::as_bool)
@@ -3919,6 +3932,239 @@ impl Drop for ActiveRoutineRunGuard {
     }
 }
 
+const MAX_PRECHECK_STDOUT_BYTES: usize = 1024 * 1024;
+const MAX_PRECHECK_STDERR_BYTES: usize = 64 * 1024;
+const PRECHECK_REAP_GRACE: Duration = Duration::from_secs(2);
+const ALLOWED_PRECHECK_ENV_VARS: [&str; 5] = ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"];
+
+enum PrecheckReadErr {
+    Overflow,
+    Io(std::io::Error),
+}
+
+async fn read_precheck_stream_capped<R: tokio::io::AsyncRead + Unpin>(
+    mut stream: R,
+    limit: usize,
+) -> Result<Vec<u8>, PrecheckReadErr> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut chunk).await.map_err(PrecheckReadErr::Io)?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        if buf.len().saturating_add(n) > limit {
+            return Err(PrecheckReadErr::Overflow);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn precheck_stderr_preview(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed.chars().take(200).collect()
+}
+
+enum PrecheckExecOutcome {
+    Ok(String),
+    Failed(String),
+    Cancelled(&'static str, String),
+}
+
+async fn run_routine_precheck(
+    config: &RoutinePrecheckConfig,
+    estop_rx: &mut watch::Receiver<u64>,
+) -> PrecheckExecOutcome {
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::new(&config.command);
+    cmd.args(&config.args)
+        .current_dir(std::env::temp_dir())
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for key in ALLOWED_PRECHECK_ENV_VARS {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    crate::vault::scrub_child_command_env(&mut cmd);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return PrecheckExecOutcome::Failed(format!("precheck_spawn_failed: {err}")),
+    };
+    let pgid = child.id().unwrap_or(0);
+    let mut pg_guard = crate::process_group::ProcessGroupGuard::new(
+        (pgid > 0).then_some(pgid),
+        PRECHECK_REAP_GRACE,
+    );
+    let Some(stdout) = child.stdout.take() else {
+        crate::process_group::reap_held_process_group(&mut child, pgid, PRECHECK_REAP_GRACE).await;
+        pg_guard.disarm();
+        return PrecheckExecOutcome::Failed("precheck_missing_stdout".to_string());
+    };
+    let Some(stderr) = child.stderr.take() else {
+        crate::process_group::reap_held_process_group(&mut child, pgid, PRECHECK_REAP_GRACE).await;
+        pg_guard.disarm();
+        return PrecheckExecOutcome::Failed("precheck_missing_stderr".to_string());
+    };
+
+    enum WaitErr {
+        StdoutOverflow,
+        StderrOverflow,
+        Io(std::io::Error),
+    }
+
+    let timeout = Duration::from_secs(config.timeout_secs);
+    let wait_res = tokio::select! {
+        res = tokio::time::timeout(timeout, async {
+            tokio::try_join!(
+                async { child.wait().await.map_err(WaitErr::Io) },
+                async {
+                    read_precheck_stream_capped(stdout, MAX_PRECHECK_STDOUT_BYTES)
+                        .await
+                        .map_err(|err| match err {
+                            PrecheckReadErr::Overflow => WaitErr::StdoutOverflow,
+                            PrecheckReadErr::Io(e) => WaitErr::Io(e),
+                        })
+                },
+                async {
+                    read_precheck_stream_capped(stderr, MAX_PRECHECK_STDERR_BYTES)
+                        .await
+                        .map_err(|err| match err {
+                            PrecheckReadErr::Overflow => WaitErr::StderrOverflow,
+                            PrecheckReadErr::Io(e) => WaitErr::Io(e),
+                        })
+                },
+            )
+        }) => res,
+        _ = estop_rx.changed() => {
+            crate::process_group::reap_held_process_group(&mut child, pgid, PRECHECK_REAP_GRACE)
+                .await;
+            pg_guard.disarm();
+            return PrecheckExecOutcome::Cancelled("ESTOPPED", "estop_active".to_string());
+        }
+    };
+
+    crate::process_group::reap_held_process_group(&mut child, pgid, PRECHECK_REAP_GRACE).await;
+    pg_guard.disarm();
+
+    let (status, stdout_bytes, stderr_bytes) = match wait_res {
+        Ok(Ok(triple)) => triple,
+        Ok(Err(WaitErr::StdoutOverflow)) => {
+            return PrecheckExecOutcome::Failed("precheck_stdout_overflow".to_string());
+        }
+        Ok(Err(WaitErr::StderrOverflow)) => {
+            return PrecheckExecOutcome::Failed("precheck_stderr_overflow".to_string());
+        }
+        Ok(Err(WaitErr::Io(err))) => {
+            return PrecheckExecOutcome::Failed(format!("precheck_io_failed: {err}"));
+        }
+        Err(_) => {
+            return PrecheckExecOutcome::Failed(format!(
+                "precheck_timeout: {}s",
+                config.timeout_secs
+            ));
+        }
+    };
+
+    if !status.success() {
+        let preview = precheck_stderr_preview(&stderr_bytes);
+        let code_label = match status.code() {
+            Some(code) => format!("precheck_exit_{code}"),
+            None => "precheck_terminated_by_signal".to_string(),
+        };
+        if preview.is_empty() {
+            return PrecheckExecOutcome::Failed(code_label);
+        }
+        return PrecheckExecOutcome::Failed(format!("{code_label}: {preview}"));
+    }
+
+    PrecheckExecOutcome::Ok(sha256_lower_hex(&stdout_bytes))
+}
+
+fn check_routine_run_preflight(
+    db: &DeskDb,
+    bot_id: &str,
+    run_id: &str,
+    host_mode: crate::config::HostMode,
+    authorized_estop_epoch: i64,
+) -> Result<(), DbError> {
+    if let Some(cur_state) = db.get_bot_run_state(run_id)?
+        && matches!(
+            cur_state.as_str(),
+            "ESTOPPED" | "CANCELLED" | "DONE" | "FAILED" | "QUIET_SKIP" | "NEEDS_YOU"
+        )
+    {
+        return Err(DbError::Conflict {
+            code: "routine_run_already_terminal",
+            message: format!("Routine run {run_id} is already {cur_state}"),
+        });
+    }
+    let (estop_now, _, epoch_now) = db.get_estop_state()?;
+    let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, bot_id);
+    if let Err(reason) =
+        crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
+            host_mode,
+            estop: estop_now || epoch_now != authorized_estop_epoch,
+            scope_paused: bot_paused,
+            project_paused: false,
+        })
+    {
+        return Err(crate::policy_shadow::stop_deny_db_error(reason));
+    }
+    if let Some(err) = bot_turn_provider_rejection(
+        db,
+        bot_id,
+        None,
+        crate::providers::BotTurnContext::Routine,
+        None,
+    )? {
+        return Err(DbError::Conflict {
+            code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+            message: err.message(),
+        });
+    }
+    Ok(())
+}
+
+async fn finish_routine_preflight_err(
+    runtime: &BotChatRuntime,
+    run_id: &str,
+    err: DbError,
+    gate: Option<BeforeDeliveryGate>,
+) {
+    drop(gate);
+    if matches!(
+        err,
+        DbError::Conflict {
+            code: "routine_run_already_terminal",
+            ..
+        }
+    ) {
+        return;
+    }
+    let state = match err {
+        DbError::Forbidden {
+            code: "estop_active",
+            ..
+        } => "ESTOPPED",
+        DbError::Conflict {
+            code: "scope_paused" | "host_boot_hold",
+            ..
+        } => "CANCELLED",
+        _ => "FAILED",
+    };
+    finish_routine_run(runtime, run_id, state, Some(err.to_string())).await;
+}
+
 async fn execute_dispatched_routine_run(
     spec: DispatchedRoutineRun,
     _active_run_guard: ActiveRoutineRunGuard,
@@ -3964,6 +4210,149 @@ async fn execute_dispatched_routine_run(
         .await;
         return;
     }
+    let mut estop_rx = runtime.state.subscribe_estop_sweep();
+    let pre_bot_id = bot_id.clone();
+    let pre_routine_id = routine_id.clone();
+    let pre_run_id = run_id.clone();
+    let pre_host_mode = runtime.state.current_host_mode();
+    let precheck_state = run_db(&runtime.db, move |db| {
+        check_routine_run_preflight(
+            db,
+            &pre_bot_id,
+            &pre_run_id,
+            pre_host_mode,
+            authorized_estop_epoch,
+        )?;
+        let precheck = db.read_routine_precheck_state(&pre_bot_id, &pre_routine_id)?;
+        if precheck.is_some() {
+            let _ = db.mark_bot_run_precheck(&pre_run_id)?;
+        }
+        Ok(precheck)
+    })
+    .await;
+    let precheck_info = match precheck_state {
+        Ok(info) => info,
+        Err(err) => {
+            finish_routine_preflight_err(&runtime, &run_id, err, gate).await;
+            return;
+        }
+    };
+    let mut pending_precheck_commit: Option<(RoutinePrecheckConfig, String)> = None;
+    if let Some((precheck_cfg, last_sha)) = precheck_info {
+        let precheck_outcome = run_routine_precheck(&precheck_cfg, &mut estop_rx).await;
+        if let PrecheckExecOutcome::Cancelled(terminal, reason) = precheck_outcome {
+            drop(gate);
+            finish_routine_run(&runtime, &run_id, terminal, Some(reason)).await;
+            return;
+        }
+        if let Some(ref g) = gate
+            && let Err(reason) = g.revalidate().await
+        {
+            drop(gate);
+            finish_routine_run(
+                &runtime,
+                &run_id,
+                "CANCELLED",
+                Some(format!("power_gate_deferred:{reason}")),
+            )
+            .await;
+            return;
+        }
+        let post_bot_id = bot_id.clone();
+        let post_run_id = run_id.clone();
+        let post_host_mode = runtime.state.current_host_mode();
+        if let Err(err) = run_db(&runtime.db, move |db| {
+            check_routine_run_preflight(
+                db,
+                &post_bot_id,
+                &post_run_id,
+                post_host_mode,
+                authorized_estop_epoch,
+            )
+        })
+        .await
+        {
+            finish_routine_preflight_err(&runtime, &run_id, err, gate).await;
+            return;
+        }
+        match precheck_outcome {
+            PrecheckExecOutcome::Failed(err_msg) => {
+                let bid = bot_id.clone();
+                let rid = routine_id.clone();
+                let run_id_f = run_id.clone();
+                let cfg_f = precheck_cfg.clone();
+                let rec_res = run_db(&runtime.db, move |db| {
+                    db.record_routine_precheck_failure(&bid, &rid, &run_id_f, &cfg_f, &err_msg)
+                })
+                .await;
+                drop(gate);
+                if let Err(err) = rec_res {
+                    finish_routine_run(
+                        &runtime,
+                        &run_id,
+                        "FAILED",
+                        Some(format!("precheck_record_failed: {err}")),
+                    )
+                    .await;
+                    return;
+                }
+                sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                routine_queue_notify().notify_waiters();
+                return;
+            }
+            PrecheckExecOutcome::Ok(sha) if last_sha.as_deref() == Some(sha.as_str()) => {
+                let bid = bot_id.clone();
+                let rid = routine_id.clone();
+                let run_id_s = run_id.clone();
+                let cfg_s = precheck_cfg.clone();
+                let rec_res = run_db(&runtime.db, move |db| {
+                    db.record_routine_precheck_quiet_skip(&bid, &rid, &run_id_s, &cfg_s, &sha)
+                })
+                .await;
+                drop(gate);
+                if let Err(err) = rec_res {
+                    finish_routine_run(
+                        &runtime,
+                        &run_id,
+                        "FAILED",
+                        Some(format!("precheck_record_failed: {err}")),
+                    )
+                    .await;
+                    return;
+                }
+                sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                routine_queue_notify().notify_waiters();
+                return;
+            }
+            PrecheckExecOutcome::Ok(sha) => {
+                let bid = bot_id.clone();
+                let rid = routine_id.clone();
+                let run_id_m = run_id.clone();
+                let cfg_m = precheck_cfg.clone();
+                if let Err(err) = run_db(&runtime.db, move |db| {
+                    db.mark_bot_run_running_after_precheck(&bid, &rid, &run_id_m, &cfg_m)
+                })
+                .await
+                {
+                    drop(gate);
+                    finish_routine_run(
+                        &runtime,
+                        &run_id,
+                        "FAILED",
+                        Some(format!("precheck_record_failed: {err}")),
+                    )
+                    .await;
+                    return;
+                }
+                pending_precheck_commit = Some((precheck_cfg, sha));
+            }
+            PrecheckExecOutcome::Cancelled(terminal, reason) => {
+                drop(gate);
+                finish_routine_run(&runtime, &run_id, terminal, Some(reason)).await;
+                return;
+            }
+        }
+    }
     let prep_bot_id = bot_id.clone();
     let prep_run_id = run_id.clone();
     let prep_host_mode = runtime.state.current_host_mode();
@@ -3975,41 +4364,13 @@ async fn execute_dispatched_routine_run(
         "workflowRunId": workflow_run_id,
     });
     let prepared = run_db(&runtime.db, move |db| {
-        if let Some(cur_state) = db.get_bot_run_state(&prep_run_id)?
-            && matches!(
-                cur_state.as_str(),
-                "ESTOPPED" | "CANCELLED" | "DONE" | "FAILED"
-            )
-        {
-            return Err(DbError::Conflict {
-                code: "routine_run_already_terminal",
-                message: format!("Routine run {prep_run_id} is already {cur_state}"),
-            });
-        }
-        let (estop_now, _, epoch_now) = db.get_estop_state()?;
-        let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &prep_bot_id);
-        if let Err(reason) =
-            crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
-                host_mode: prep_host_mode,
-                estop: estop_now || epoch_now != authorized_estop_epoch,
-                scope_paused: bot_paused,
-                project_paused: false,
-            })
-        {
-            return Err(crate::policy_shadow::stop_deny_db_error(reason));
-        }
-        if let Some(err) = bot_turn_provider_rejection(
+        check_routine_run_preflight(
             db,
             &prep_bot_id,
-            None,
-            crate::providers::BotTurnContext::Routine,
-            None,
-        )? {
-            return Err(DbError::Conflict {
-                code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-                message: err.message(),
-            });
-        }
+            &prep_run_id,
+            prep_host_mode,
+            authorized_estop_epoch,
+        )?;
         prepare_bot_chat_turn(db, &prep_bot_id, &prep_body, BotChatOrigin::Routine)
     })
     .await;
@@ -4024,26 +4385,8 @@ async fn execute_dispatched_routine_run(
             finish_routine_run(&runtime, &run_id, "DONE", None).await;
             return;
         }
-        Err(DbError::Conflict {
-            code: "routine_run_already_terminal",
-            ..
-        }) => {
-            drop(gate);
-            return;
-        }
         Err(err) => {
-            let state = match err {
-                DbError::Forbidden {
-                    code: "estop_active",
-                    ..
-                } => "ESTOPPED",
-                DbError::Conflict {
-                    code: "scope_paused" | "host_boot_hold",
-                    ..
-                } => "CANCELLED",
-                _ => "FAILED",
-            };
-            finish_routine_run(&runtime, &run_id, state, Some(err.to_string())).await;
+            finish_routine_preflight_err(&runtime, &run_id, err, gate).await;
             return;
         }
     };
@@ -4068,7 +4411,25 @@ async fn execute_dispatched_routine_run(
     drop(_manual_awake_guard);
     drop(gate);
     let (terminal_state, error_summary) = match outcome {
-        Ok(BotTurnOutcome::Completed(_)) => ("DONE", None),
+        Ok(BotTurnOutcome::Completed(_)) => {
+            if let Some((cfg, sha)) = pending_precheck_commit.take() {
+                let bid = bot_id.clone();
+                let rid = routine_id.clone();
+                let run_id_c = run_id.clone();
+                if let Err(err) = run_db(&runtime.db, move |db| {
+                    let _ =
+                        db.record_routine_precheck_changed(&bid, &rid, &run_id_c, &cfg, &sha)?;
+                    Ok(())
+                })
+                .await
+                {
+                    eprintln!(
+                        "[schedule] failed to commit precheck sha for routine {bot_id}:{routine_id} ({run_id}): {err}"
+                    );
+                }
+            }
+            ("DONE", None)
+        }
         Ok(BotTurnOutcome::Deferred { reason }) => {
             ("CANCELLED", Some(format!("power_gate_deferred:{reason}")))
         }
