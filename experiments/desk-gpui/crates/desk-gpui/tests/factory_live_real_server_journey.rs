@@ -10,17 +10,17 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{DeskClient, DeskConfig, HostMode};
 use gpui::{
-    AnyWindowHandle, AppContext, AsyncApp, Bounds, Entity, Pixels, Point, WindowBounds,
-    WindowOptions, size,
+    AnyWindowHandle, AppContext, AsyncApp, Bounds, Entity, EntityInputHandler, Keystroke, Pixels,
+    Point, WindowBounds, WindowOptions, size,
 };
 use serde_json::{Value, json};
 
-use crate::backend::{BackendController, BackendMsg, ConnectionMode};
+use crate::backend::{BackendController, ConnectionMode};
 use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::icons::DeskAssets;
 use crate::ui_components::factory_stop::StopState;
-use crate::{CenterMode, DeskApp, build_app_keybindings, platform_titlebar_options};
+use crate::{CenterMode, DeskApp, ProjectPicker, build_app_keybindings, platform_titlebar_options};
 
 const HOST_TOKEN: &str = "factory-live-journey-token-0123456789abcdef";
 const WAIT: Duration = Duration::from_secs(20);
@@ -32,14 +32,23 @@ struct Journey {
 
 impl Journey {
     fn start() -> (Arc<Self>, String) {
-        let root = std::env::temp_dir().join(format!("af-factory-live-{}", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("af-factory-live-{}-{nanos}", std::process::id()));
+        let journey = Arc::new(Self {
+            root: root.clone(),
+            server: Mutex::new(None),
+        });
         for folder in ["data", "lock", "bin", "state", "alpha", "beta"] {
             std::fs::create_dir_all(root.join(folder)).expect("create the test folders");
         }
-        let claude = root.join("bin/claude");
-        std::fs::write(&claude, "#!/bin/sh\necho '2.1.300 (Claude Code)'\n").expect("write claude");
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod claude");
+        let stub_cli = root.join("bin/stub-cli");
+        std::fs::write(&stub_cli, "#!/bin/sh\necho '0.0.0'\n").expect("write stub cli");
+        std::fs::set_permissions(&stub_cli, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod stub cli");
         std::fs::write(
             root.join("data/settings.json"),
             json!({"setupCompleted": true, "setup": {"completed": true}}).to_string(),
@@ -59,7 +68,7 @@ impl Journey {
             .env_remove("AF_BIN")
             .env_remove("AGY_HOME")
             .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
-            .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", &claude)
+            .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", &stub_cli)
             .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent"))
             .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))
             .env("AGENT_FLOW_STATE_ROOT", root.join("state"))
@@ -68,11 +77,9 @@ impl Journey {
             .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn af-desk-server");
-        let mut lines = BufReader::new(child.stdout.take().expect("server stdout"));
-        let journey = Arc::new(Self {
-            root,
-            server: Mutex::new(Some(child)),
-        });
+        let stdout = child.stdout.take().expect("server stdout");
+        *journey.server.lock().expect("server slot") = Some(child);
+        let mut lines = BufReader::new(stdout);
         let mut line = String::new();
         lines.read_line(&mut line).expect("read the ready line");
         let ready: Value = serde_json::from_str(line.trim()).expect("ready line");
@@ -335,20 +342,37 @@ impl Screen<'_> {
         let app = self.app.clone();
         let id = project.to_string();
         wait_for(self.cx, "the project", WAIT, |cx| {
-            app.read_with(cx, |app, _| app.projects.iter().any(|row| row.id == id))
-                .map_err(|err| err.to_string())
+            app.read_with(cx, |app, cx| {
+                app.settings_pane
+                    .read(cx)
+                    .projects
+                    .iter()
+                    .any(|row| row.id == id)
+            })
+            .map_err(|err| err.to_string())
         })
         .await?;
-        app.read_with(self.cx, |app, _| {
-            app.backend
-                .ui_tx
-                .try_send(BackendMsg::SelectProject(id.clone()))
-                .map_err(|err| err.to_string())
-        })
-        .map_err(|err| err.to_string())??;
+        self.window
+            .update(self.cx, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.pick_project(ProjectPicker::Switch, cx);
+                    app.global_search_modal.update(cx, |modal, cx| {
+                        modal.focus_handle.focus(window);
+                        modal.replace_text_in_range(None, &id, window, cx);
+                    });
+                });
+            })
+            .map_err(|err| err.to_string())?;
+        draw_window(self.window, self.cx)?;
+        self.window
+            .update(self.cx, |_, window, cx| {
+                window.dispatch_keystroke(Keystroke::parse("enter").expect("enter key"), cx);
+            })
+            .map_err(|err| err.to_string())?;
         wait_for(self.cx, "the selected project", WAIT, |cx| {
             app.read_with(cx, |app, _| {
-                app.active_project_id.as_deref() == Some(id.as_str())
+                !app.show_global_search_modal
+                    && app.active_project_id.as_deref() == Some(id.as_str())
             })
             .map_err(|err| err.to_string())
         })
@@ -391,6 +415,7 @@ async fn run_journey(screen: &mut Screen<'_>, server: &str, line: &Line) -> Resu
 
     line.hold_reads.store(true, Ordering::SeqCst);
     let before = line.reads.load(Ordering::SeqCst);
+    let batch_started = Instant::now();
     for work_key in ["second", "third", "fourth", "fifth", "sixth"] {
         admit(server, "alpha", work_key);
         screen
@@ -399,6 +424,7 @@ async fn run_journey(screen: &mut Screen<'_>, server: &str, line: &Line) -> Resu
             .timer(Duration::from_millis(150))
             .await;
     }
+    let batch_elapsed = batch_started.elapsed();
     let all = ["first", "second", "third", "fourth", "fifth", "sixth"];
     let shown = screen.shows(&all).await;
     let reads = line.reads.load(Ordering::SeqCst) - before;
@@ -408,7 +434,10 @@ async fn run_journey(screen: &mut Screen<'_>, server: &str, line: &Line) -> Resu
         shown.and(if (1..=2).contains(&reads) {
             Ok(())
         } else {
-            Err(format!("{reads} reads for 5 changes"))
+            Err(format!(
+                "{reads} reads for 5 changes (batch_ms={})",
+                batch_elapsed.as_millis()
+            ))
         }),
     ));
 

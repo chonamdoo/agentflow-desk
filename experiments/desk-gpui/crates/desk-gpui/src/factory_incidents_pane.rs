@@ -1364,6 +1364,7 @@ fn takes_server_vision(preserve_vision: bool, shown: &str, saved: &str, incoming
 
 struct VisionReloadCheck<'a> {
     preserve_vision: bool,
+    started_while_vision_saving: bool,
     vision_saving: bool,
     is_composing: bool,
     captured_save_gen: u64,
@@ -1374,7 +1375,8 @@ struct VisionReloadCheck<'a> {
 }
 
 fn should_apply_vision_response(check: VisionReloadCheck<'_>) -> bool {
-    !check.vision_saving
+    !check.started_while_vision_saving
+        && !check.vision_saving
         && !check.is_composing
         && check.captured_save_gen == check.current_save_gen
         && takes_server_vision(
@@ -1804,6 +1806,7 @@ pub struct FactoryIncidentsPane {
     factory_limits: Option<Value>,
     has_snapshot_limits: bool,
     read_generation: u64,
+    connection_epoch: u64,
     vision_save_generation: u64,
     autonomy_mutation_generation: u64,
     admit_mutation_generation: u64,
@@ -1901,6 +1904,7 @@ impl FactoryIncidentsPane {
             factory_limits: None,
             has_snapshot_limits: false,
             read_generation: 0,
+            connection_epoch: 0,
             vision_save_generation: 0,
             autonomy_mutation_generation: 0,
             admit_mutation_generation: 0,
@@ -2077,6 +2081,58 @@ impl FactoryIncidentsPane {
         self.focus_field(FiField::VisionText, window, cx);
     }
 
+    fn clear_project_state(&mut self) {
+        self.vision_raw.clear();
+        self.vision_editor.clear();
+        self.vision_saving = false;
+        self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
+        self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
+        self.admit_mutation_generation = self.admit_mutation_generation.wrapping_add(1);
+        self.spot_check_generation = self.spot_check_generation.wrapping_add(1);
+        self.busy = false;
+        self.factory_limits = None;
+        self.has_snapshot_limits = false;
+        self.daily_budget_input.clear();
+        self.confirm_delete_lesson_id = None;
+        self.lesson_deleting = false;
+        self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
+        self.clear_draft_detail();
+        self.incident_action_gen = self.incident_action_gen.wrapping_add(1);
+        self.daily_budget_dirty = false;
+        self.clear_spot_check_note();
+        self.spot_check_notice = None;
+        self.active_field = None;
+        self.error_message = None;
+        self.status_message = None;
+        self.factory_state = None;
+        self.scorecard = None;
+    }
+
+    pub fn reset_connection(&mut self, cx: &mut Context<Self>) {
+        self.client = None;
+        self.connection_epoch = self.connection_epoch.wrapping_add(1);
+        self.read_generation = self.read_generation.wrapping_add(1);
+        self.loading = false;
+        self.event_loading = false;
+        self.reload_again = false;
+        self.in_flight_vision_saves.clear();
+        self.incidents_store = None;
+        self.selected_incident_id = None;
+        self.autonomy_mode = None;
+        self.clear_project_state();
+        cx.notify();
+    }
+
+    pub fn set_client(&mut self, client: Option<DeskClient>, reload: bool, cx: &mut Context<Self>) {
+        let was_missing = self.client.is_none();
+        self.client = client;
+        if reload && self.client.is_some() && was_missing {
+            self.reload_preserving_vision(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     pub fn set_context(
         &mut self,
         client: Option<DeskClient>,
@@ -2086,36 +2142,16 @@ impl FactoryIncidentsPane {
         cx: &mut Context<Self>,
     ) {
         if self.active_project_id != project_id {
-            self.vision_raw.clear();
-            self.vision_editor.clear();
-            self.vision_saving = false;
-            self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
-            self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
-            self.admit_mutation_generation = self.admit_mutation_generation.wrapping_add(1);
-            self.spot_check_generation = self.spot_check_generation.wrapping_add(1);
-            self.busy = false;
-            self.factory_limits = None;
-            self.has_snapshot_limits = false;
-            self.daily_budget_input.clear();
-            self.confirm_delete_lesson_id = None;
-            self.lesson_deleting = false;
-            self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
-            self.clear_draft_detail();
-            self.incident_action_gen = self.incident_action_gen.wrapping_add(1);
-            self.daily_budget_dirty = false;
-            self.clear_spot_check_note();
-            self.spot_check_notice = None;
-            self.active_field = None;
-            self.error_message = None;
-            self.status_message = None;
+            self.clear_project_state();
+        } else {
+            self.factory_state = None;
+            self.scorecard = None;
         }
         let server_changed = self.client.as_ref().map(|c| c.config().base_url())
             != client.as_ref().map(|c| c.config().base_url());
         if self.client.is_some() && server_changed {
             self.clear_incident_connection_state();
         }
-        self.factory_state = None;
-        self.scorecard = None;
         self.autonomy_mode = autonomy_mode.map(str::to_owned);
         self.client = client;
         self.active_project_id = project_id;
@@ -2135,30 +2171,7 @@ impl FactoryIncidentsPane {
             return;
         }
         if project_changed {
-            self.vision_raw.clear();
-            self.vision_editor.clear();
-            self.vision_saving = false;
-            self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
-            self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
-            self.admit_mutation_generation = self.admit_mutation_generation.wrapping_add(1);
-            self.spot_check_generation = self.spot_check_generation.wrapping_add(1);
-            self.busy = false;
-            self.factory_limits = None;
-            self.has_snapshot_limits = false;
-            self.daily_budget_input.clear();
-            self.confirm_delete_lesson_id = None;
-            self.lesson_deleting = false;
-            self.lesson_delete_gen = self.lesson_delete_gen.wrapping_add(1);
-            self.clear_draft_detail();
-            self.incident_action_gen = self.incident_action_gen.wrapping_add(1);
-            self.daily_budget_dirty = false;
-            self.clear_spot_check_note();
-            self.spot_check_notice = None;
-            self.active_field = None;
-            self.error_message = None;
-            self.status_message = None;
-            self.factory_state = None;
-            self.scorecard = None;
+            self.clear_project_state();
         }
         self.active_project_id = project_id;
         self.active_project_name = project_name;
@@ -2662,7 +2675,9 @@ impl FactoryIncidentsPane {
             return;
         };
         let pid = self.active_project_id.clone();
+        let conn_epoch = self.connection_epoch;
         let vision_save_gen = self.vision_save_generation;
+        let started_while_vision_saving = self.is_active_project_vision_saving();
         if from_event {
             self.loading = false;
             self.event_loading = true;
@@ -2691,7 +2706,7 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((incidents, project_bundle)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    if pane.read_generation != generation {
+                    if pane.connection_epoch != conn_epoch || pane.read_generation != generation {
                         return;
                     }
                     pane.loading = false;
@@ -2757,7 +2772,8 @@ impl FactoryIncidentsPane {
                             let text = ProjectVisionResponse::vision_text(&vis);
                             if should_apply_vision_response(VisionReloadCheck {
                                 preserve_vision,
-                                vision_saving: pane.vision_saving,
+                                started_while_vision_saving,
+                                vision_saving: pane.is_active_project_vision_saving(),
                                 is_composing: pane.vision_editor.is_composing(),
                                 captured_save_gen: vision_save_gen,
                                 current_save_gen: pane.vision_save_generation,
@@ -3442,6 +3458,7 @@ impl FactoryIncidentsPane {
         let req_text = submitted_text.clone();
         self.in_flight_vision_saves.insert(submitted_pid.clone());
         self.vision_saving = true;
+        let conn_epoch = self.connection_epoch;
         self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
         let save_gen = self.vision_save_generation;
         self.error_message = None;
@@ -3457,6 +3474,9 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.connection_epoch != conn_epoch {
+                        return;
+                    }
                     pane.in_flight_vision_saves.remove(&submitted_pid);
                     if pane.vision_save_generation != save_gen {
                         cx.notify();
@@ -3478,11 +3498,15 @@ impl FactoryIncidentsPane {
                                 pane.error_message = None;
                                 pane.status_message = Some(msg.to_string());
                             }
+                            pane.vision_save_generation =
+                                pane.vision_save_generation.wrapping_add(1);
                         }
                         Err(err) => {
                             if pane.active_project_id.as_deref() == Some(submitted_pid.as_str()) {
                                 pane.record_error(&err, cx);
                             }
+                            pane.vision_save_generation =
+                                pane.vision_save_generation.wrapping_add(1);
                         }
                     }
                     cx.notify();
@@ -6846,6 +6870,7 @@ mod tests {
         assert!(!takes_server_vision(true, "저장본", "저장본", "저장본"));
         assert!(should_apply_vision_response(VisionReloadCheck {
             preserve_vision: true,
+            started_while_vision_saving: false,
             vision_saving: false,
             is_composing: false,
             captured_save_gen: 2,
@@ -6856,6 +6881,29 @@ mod tests {
         }));
         assert!(!should_apply_vision_response(VisionReloadCheck {
             preserve_vision: true,
+            started_while_vision_saving: true,
+            vision_saving: false,
+            is_composing: false,
+            captured_save_gen: 2,
+            current_save_gen: 2,
+            shown: "새 저장본",
+            saved: "새 저장본",
+            incoming: "이전 저장본",
+        }));
+        assert!(!should_apply_vision_response(VisionReloadCheck {
+            preserve_vision: false,
+            started_while_vision_saving: true,
+            vision_saving: false,
+            is_composing: false,
+            captured_save_gen: 2,
+            current_save_gen: 2,
+            shown: "새 저장본",
+            saved: "새 저장본",
+            incoming: "이전 저장본",
+        }));
+        assert!(!should_apply_vision_response(VisionReloadCheck {
+            preserve_vision: true,
+            started_while_vision_saving: false,
             vision_saving: false,
             is_composing: true,
             captured_save_gen: 2,
@@ -6866,6 +6914,7 @@ mod tests {
         }));
         assert!(!should_apply_vision_response(VisionReloadCheck {
             preserve_vision: true,
+            started_while_vision_saving: false,
             vision_saving: true,
             is_composing: false,
             captured_save_gen: 2,
@@ -6876,6 +6925,7 @@ mod tests {
         }));
         assert!(!should_apply_vision_response(VisionReloadCheck {
             preserve_vision: true,
+            started_while_vision_saving: false,
             vision_saving: false,
             is_composing: false,
             captured_save_gen: 2,
@@ -6886,6 +6936,7 @@ mod tests {
         }));
         assert!(!should_apply_vision_response(VisionReloadCheck {
             preserve_vision: false,
+            started_while_vision_saving: false,
             vision_saving: false,
             is_composing: false,
             captured_save_gen: 2,
