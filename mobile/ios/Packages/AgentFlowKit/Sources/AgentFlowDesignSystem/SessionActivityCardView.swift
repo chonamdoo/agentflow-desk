@@ -22,7 +22,7 @@ public struct SessionActivityCardView: View {
                     Image(systemName: card.kind.systemImage)
                         .font(AgentFlowFont.ui)
                         .foregroundStyle(palette.fg2)
-                        .frame(width: 18, height: 18)
+                        .frame(width: AgentFlowComponentSize.iconMd, height: AgentFlowComponentSize.iconMd)
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                         HStack(spacing: AgentFlowSpace.u1_5) {
                             Text(card.kind.labelKo)
@@ -65,6 +65,14 @@ public struct SessionActivityCardView: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("session-activity-card-\(card.id)")
+
+            if card.hasRedaction {
+                Text(SecretRedactionMask.noticeKo)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("activity-card-redacted-notice-\(card.id)")
+            }
 
             if expanded, let detail = card.detail, !detail.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {

@@ -71,16 +71,26 @@ public enum SideChatComposerInsertPolicy {
     public static func canInsertIntoMainChat(
         isSideChat: Bool,
         parentSessionId: String?,
+        parentSession: ProjectSessionSummary? = nil,
+        parentLookupKnown: Bool = false,
+        hasInsertHandler: Bool = true,
         canCompose: Bool,
         isDisconnected: Bool,
         isArchived: Bool
     ) -> Bool {
         guard isSideChat,
+              hasInsertHandler,
               let parentSessionId,
               !parentSessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               canCompose,
               !isDisconnected,
               !isArchived else {
+            return false
+        }
+        if parentLookupKnown && parentSession == nil {
+            return false
+        }
+        if let parentSession, parentSession.isArchived {
             return false
         }
         return true

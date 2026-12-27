@@ -1760,23 +1760,26 @@ public struct ProjectSessionView: View {
                 }
                 let currentSession = store.state.session ?? cachedSession
                 let trimmedReply = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                let parentId = currentSession?.sideChatParentSessionId
+                let parentLookupKnown = !(projectsStore?.state.projects ?? []).isEmpty
+                let parentSession = parentId.flatMap { id in
+                    projectsStore?.state.projects.flatMap(\.sessions).first { $0.id == id }
+                }
                 if !trimmedReply.isEmpty,
+                   let onInsertIntoParentMainChat,
+                   let parentId,
                    SideChatComposerInsertPolicy.canInsertIntoMainChat(
                        isSideChat: currentSession?.isSideChat == true,
-                       parentSessionId: currentSession?.sideChatParentSessionId,
+                       parentSessionId: parentId,
+                       parentSession: parentSession,
+                       parentLookupKnown: parentLookupKnown,
+                       hasInsertHandler: true,
                        canCompose: canCompose,
                        isDisconnected: isDisconnected,
                        isArchived: currentSession?.isArchived == true
-                   ),
-                   let parentId = currentSession?.sideChatParentSessionId {
+                   ) {
                     Button {
-                        if let onInsertIntoParentMainChat {
-                            onInsertIntoParentMainChat(parentId, trimmedReply)
-                        } else {
-                            let merged = SideChatComposerInsertPolicy.appendReply(trimmedReply, into: store.state.composerText)
-                            store.send(.updateComposer(merged))
-                            composerFocused = true
-                        }
+                        onInsertIntoParentMainChat(parentId, trimmedReply)
                     } label: {
                         Label("본 대화에 넣기", systemImage: "arrow.uturn.left")
                     }

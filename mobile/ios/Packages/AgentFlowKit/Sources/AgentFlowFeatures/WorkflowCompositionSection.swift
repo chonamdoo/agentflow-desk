@@ -4,10 +4,31 @@ import AgentFlowDomain
 import SwiftUI
 
 struct WorkflowCompositionSection: View {
+    private static let starterCustomYaml = """
+    version: 2
+    kind: graph
+    entry: work
+    nodes:
+      work:
+        kind: agent_step
+        phase: executing
+        workspace: integration
+      done:
+        kind: done
+        disposition: pr
+    routes:
+      work:
+        exited: done
+    """
+
     let connection: ConnectionStore
     let projects: [ProjectSummary]
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naraSheetCoordinator) private var sheetCoordinator
     @State private var selectedProjectId = ""
+    @State private var startTitle = ""
+    @State private var startTask = ""
+    @State private var pendingRequestId = UUID().uuidString.lowercased()
     @State private var list: AfCompositionList?
     @State private var isLoading = false
     @State private var loadError: String?
@@ -16,13 +37,18 @@ struct WorkflowCompositionSection: View {
     @State private var startingId: String?
     @State private var editingItem: AfCompositionItem?
     @State private var isCreatingCustom = false
+    @State private var openedSheetId: String?
     @State private var revision = 0
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let activeProjectId = resolvedProjectId
         let scope = connection.state.activeProfile?.scope
+        let isReadOnly = scope == .readonly
         let canWrite = connection.state.canEditWorkspace && scope == .standard
+        let trimmedTitle = startTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTask = startTask.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasStartInput = !trimmedTitle.isEmpty && !trimmedTask.isEmpty
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             SectionHeading(text: "팀 작업 흐름 실행 · 관리")
             if projects.isEmpty {
@@ -38,12 +64,35 @@ struct WorkflowCompositionSection: View {
                     .accessibilityIdentifier("workflow-composition-project-picker")
                 }
 
-                if !canWrite {
+                if isReadOnly {
                     NaraNote(
                         message: "보기 전용 연결에서는 작업 흐름을 시작하거나 수정할 수 없습니다.",
                         tone: .neutral
                     )
                     .accessibilityIdentifier("workflow-composition-readonly-note")
+                } else if !canWrite {
+                    NaraNote(
+                        message: "연결 상태를 확인하세요.",
+                        reason: "호스트 연결이 정상이고 쓰기 권한이 있을 때만 작업 흐름을 시작하거나 수정할 수 있습니다.",
+                        tone: .offline
+                    )
+                    .accessibilityIdentifier("workflow-composition-offline-note")
+                } else {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                        TextField("작업 제목 (필수)", text: $startTitle)
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityIdentifier("workflow-start-title")
+                        TextField("작업 내용 (필수)", text: $startTask, axis: .vertical)
+                            .textFieldStyle(.roundedBorder)
+                            .lineLimit(2...4)
+                            .accessibilityIdentifier("workflow-start-task")
+                    }
+                    .onChange(of: startTitle) { _, _ in
+                        pendingRequestId = UUID().uuidString.lowercased()
+                    }
+                    .onChange(of: startTask) { _, _ in
+                        pendingRequestId = UUID().uuidString.lowercased()
+                    }
                 }
 
                 if let actionNotice {
@@ -67,7 +116,7 @@ struct WorkflowCompositionSection: View {
                     ) { revision += 1 }
                 } else if let list {
                     if let pin = list.pinnedComposition {
-                        teamPinBanner(pin, palette: palette)
+                        teamPinBanner(pin)
                     }
 
                     let defaultDecision = AfCompositionStartGate.evaluate(
@@ -78,15 +127,24 @@ struct WorkflowCompositionSection: View {
                     )
                     if canWrite {
                         HStack(spacing: AgentFlowSpace.u2) {
-                            Button("기본 흐름으로 시작") {
-                                startFlow(projectId: list.project, composition: nil, label: "기본 흐름")
+                            Button(startingId == "__default__" ? "시작 중…" : "기본 흐름으로 시작") {
+                                startFlow(
+                                    projectId: list.project,
+                                    composition: nil,
+                                    trackingId: "__default__",
+                                    label: "기본 흐름"
+                                )
                             }
                             .buttonStyle(AchromaticPrimaryButtonStyle())
-                            .disabled(!defaultDecision.isAllowed || startingId != nil)
+                            .disabled(!defaultDecision.isAllowed || !hasStartInput || startingId != nil)
                             .accessibilityIdentifier("workflow-start-default")
 
                             Button("새 커스텀 흐름") {
-                                isCreatingCustom = true
+                                let sheetId = "workflow-composition-create"
+                                if NaraSheetSlotHelper.acquire(id: sheetId, coordinator: sheetCoordinator) {
+                                    openedSheetId = sheetId
+                                    isCreatingCustom = true
+                                }
                             }
                             .buttonStyle(SurfaceSecondaryButtonStyle())
                             .accessibilityIdentifier("workflow-custom-create")
@@ -101,7 +159,15 @@ struct WorkflowCompositionSection: View {
                     }
 
                     ForEach(list.allItems) { item in
-                        compositionRow(item: item, pin: list.pinnedComposition, projectId: list.project, canWrite: canWrite, scope: scope, palette: palette)
+                        compositionRow(
+                            item: item,
+                            pin: list.pinnedComposition,
+                            projectId: list.project,
+                            canWrite: canWrite,
+                            hasStartInput: hasStartInput,
+                            scope: scope,
+                            palette: palette
+                        )
                     }
                 }
             }
@@ -109,7 +175,21 @@ struct WorkflowCompositionSection: View {
         .task(id: "\(activeProjectId ?? "")-\(revision)") {
             await loadCompositions(projectId: activeProjectId)
         }
-        .sheet(item: $editingItem) { item in
+        .onDisappear {
+            if let old = openedSheetId {
+                NaraSheetSlotHelper.release(id: old, coordinator: sheetCoordinator)
+                openedSheetId = nil
+            }
+        }
+        .sheet(
+            item: $editingItem,
+            onDismiss: {
+                if let old = openedSheetId {
+                    NaraSheetSlotHelper.release(id: old, coordinator: sheetCoordinator)
+                    openedSheetId = nil
+                }
+            }
+        ) { item in
             if let projectId = activeProjectId {
                 WorkflowCompositionEditorSheet(
                     connection: connection,
@@ -125,13 +205,21 @@ struct WorkflowCompositionSection: View {
                 }
             }
         }
-        .sheet(isPresented: $isCreatingCustom) {
+        .sheet(
+            isPresented: $isCreatingCustom,
+            onDismiss: {
+                if let old = openedSheetId {
+                    NaraSheetSlotHelper.release(id: old, coordinator: sheetCoordinator)
+                    openedSheetId = nil
+                }
+            }
+        ) {
             if let projectId = activeProjectId {
                 WorkflowCompositionEditorSheet(
                     connection: connection,
                     projectId: projectId,
                     initialId: "",
-                    initialYaml: "version: 2\n",
+                    initialYaml: Self.starterCustomYaml,
                     expectedSha256: nil,
                     isNew: true
                 ) {
@@ -151,7 +239,7 @@ struct WorkflowCompositionSection: View {
     }
 
     @ViewBuilder
-    private func teamPinBanner(_ pin: TeamCompositionPin, palette: AgentFlowPalette) -> some View {
+    private func teamPinBanner(_ pin: TeamCompositionPin) -> some View {
         let label = pin.label ?? pin.source
         let tone: NaraNoteTone = pin.isRoutable && !pin.isManagedOnly ? .neutral : .failed
         let detail = pin.reason
@@ -172,6 +260,7 @@ struct WorkflowCompositionSection: View {
         pin: TeamCompositionPin?,
         projectId: String,
         canWrite: Bool,
+        hasStartInput: Bool,
         scope: MobileScope?,
         palette: AgentFlowPalette
     ) -> some View {
@@ -204,6 +293,12 @@ struct WorkflowCompositionSection: View {
             Text(item.isBuiltin ? "내장 흐름 · \(item.id)" : "커스텀 흐름 · \(item.id)")
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
+            if let summary = item.summary, !summary.isEmpty {
+                Text(summary)
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let reason = item.blockedReason ?? item.teamPinConflict?.message ?? decision.reasonKo, !decision.isAllowed {
                 Text(reason)
                     .font(AgentFlowFont.xxs)
@@ -213,16 +308,24 @@ struct WorkflowCompositionSection: View {
             if canWrite {
                 HStack(spacing: AgentFlowSpace.u2) {
                     Button(startingId == item.id ? "시작 중…" : "시작") {
-                        let selector = item.isBuiltin ? item.id : (item.path ?? ".agent-flow/compositions/\(item.id).yaml")
-                        startFlow(projectId: projectId, composition: selector, label: item.displayTitle)
+                        startFlow(
+                            projectId: projectId,
+                            composition: item.effectiveSelector,
+                            trackingId: item.id,
+                            label: item.displayTitle
+                        )
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
-                    .disabled(!decision.isAllowed || startingId != nil)
+                    .disabled(!decision.isAllowed || !hasStartInput || startingId != nil)
                     .accessibilityIdentifier("workflow-start-\(item.id)")
 
                     if !item.isBuiltin {
                         Button("편집") {
-                            editingItem = item
+                            let sheetId = "workflow-composition-edit-\(item.id)"
+                            if NaraSheetSlotHelper.acquire(id: sheetId, coordinator: sheetCoordinator) {
+                                openedSheetId = sheetId
+                                editingItem = item
+                            }
                         }
                         .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
                         .accessibilityIdentifier("workflow-edit-\(item.id)")
@@ -259,16 +362,34 @@ struct WorkflowCompositionSection: View {
         isLoading = false
     }
 
-    private func startFlow(projectId: String, composition: String?, label: String) {
-        startingId = composition ?? "__default__"
+    private func startFlow(projectId: String, composition: String?, trackingId: String, label: String) {
+        let trimmedTitle = startTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTask = startTask.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty, !trimmedTask.isEmpty else {
+            actionIsFailure = true
+            actionNotice = "작업 제목과 작업 내용을 모두 입력하세요."
+            return
+        }
+        startingId = trackingId
         actionNotice = nil
+        let requestId = pendingRequestId
         Task {
             defer { startingId = nil }
             do {
                 guard let client = connection.state.workspace?.workflowCompositionClient() else {
                     throw DomainError.noActiveProfile
                 }
-                let outcome = try await client.start(projectId: projectId, composition: composition, managed: false)
+                let outcome = try await client.start(
+                    projectId: projectId,
+                    title: trimmedTitle,
+                    task: trimmedTask,
+                    composition: composition,
+                    requestId: requestId,
+                    managed: false
+                )
+                pendingRequestId = UUID().uuidString.lowercased()
+                startTitle = ""
+                startTask = ""
                 actionIsFailure = false
                 if let runId = outcome.runId, !runId.isEmpty {
                     actionNotice = "'\(label)' 실행을 시작했습니다. (\(runId))"

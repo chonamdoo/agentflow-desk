@@ -2,6 +2,11 @@ import Foundation
 
 public enum SecretRedactionMask {
     public static let token = "[REDACTED]"
+    public static let noticeKo = "비밀 값이 있을 수 있어 출력을 가렸어요."
+
+    private static let serverMarkerRegex = try? NSRegularExpression(
+        pattern: #"\[REDACTED sha256:[0-9a-fA-F]{12}\]"#
+    )
 
     private static let patterns: [NSRegularExpression] = {
         let specs = [
@@ -11,7 +16,7 @@ public enum SecretRedactionMask {
             #"\bgithub_pat_[A-Za-z0-9_]{16,}"#,
             #"\bAKIA[0-9A-Z]{16}\b"#,
             #"\bAIza[0-9A-Za-z_\-]{20,}"#,
-            #"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|secret)\s*([=:])\s*['"]?([^\s'",;}]{6,})['"]?"#,
+            #"(?i)(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|secret)["']?\s*([=:])\s*)(['"]?)([^\s'",;}]{6,})\3"#,
             #"<redacted>"#
         ]
         return specs.compactMap { try? NSRegularExpression(pattern: $0) }
@@ -24,17 +29,21 @@ public enum SecretRedactionMask {
             if index == 0 {
                 result = regex.stringByReplacingMatches(in: result, options: [], range: nsRange, withTemplate: "Bearer \(token)")
             } else if index == 6 {
-                result = regex.stringByReplacingMatches(in: result, options: [], range: nsRange, withTemplate: "$1$2\(token)")
+                result = regex.stringByReplacingMatches(in: result, options: [], range: nsRange, withTemplate: "$1$3\(token)$3")
             } else {
                 result = regex.stringByReplacingMatches(in: result, options: [], range: nsRange, withTemplate: token)
             }
         }
-        let hasMarker = result.localizedCaseInsensitiveContains(token)
-        return (result, hasMarker)
+        return (result, containsMarker(result))
     }
 
     public static func containsMarker(_ raw: String) -> Bool {
-        raw.localizedCaseInsensitiveContains(token) || raw.localizedCaseInsensitiveContains("<redacted>")
+        if raw.localizedCaseInsensitiveContains(token) || raw.localizedCaseInsensitiveContains("<redacted>") {
+            return true
+        }
+        guard let serverMarkerRegex else { return false }
+        let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        return serverMarkerRegex.firstMatch(in: raw, options: [], range: range) != nil
     }
 }
 

@@ -2727,6 +2727,9 @@ extension DtoMapper {
         let rawKind = (obj["kind"]?.stringValue ?? obj["type"]?.stringValue ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+        let rawToolKind = obj["toolKind"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         let kind: SessionActivityCardKind
         switch rawKind {
         case "command_execution", "commandexecution", "command":
@@ -2734,7 +2737,13 @@ extension DtoMapper {
         case "file_change", "filechange":
             kind = .fileChange
         case "tool_call", "toolcall", "mcp_tool_call", "mcptoolcall":
-            kind = .toolCall
+            if rawToolKind == "command" {
+                kind = .command
+            } else if rawToolKind == "file_edit" || rawToolKind == "file_change" {
+                kind = .fileChange
+            } else {
+                kind = .toolCall
+            }
         default:
             return nil
         }
@@ -2744,42 +2753,88 @@ extension DtoMapper {
         let cleanTurnId = entry.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let status = obj["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let exitCode = obj["exitCode"]?.intValue ?? obj["exit_code"]?.intValue
+        let outputText = obj["output"]?.objectValue?["text"]?.stringValue
+            ?? obj["output"]?.stringValue
         let rawTitle: String
         let rawDetail: String?
         switch kind {
         case .command:
-            rawTitle = [obj["command"]?.stringValue, obj["title"]?.stringValue, obj["name"]?.stringValue, "명령 실행"]
+            rawTitle = [
+                obj["command"]?.stringValue,
+                obj["title"]?.stringValue,
+                obj["toolName"]?.stringValue,
+                obj["name"]?.stringValue,
+                "명령 실행"
+            ]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty } ?? "명령 실행"
-            rawDetail = [obj["aggregatedOutput"]?.stringValue, obj["output"]?.stringValue, obj["stdout"]?.stringValue, obj["stderr"]?.stringValue]
+            rawDetail = [
+                outputText,
+                obj["aggregatedOutput"]?.stringValue,
+                obj["stdout"]?.stringValue,
+                obj["stderr"]?.stringValue,
+                obj["error"]?.objectValue?["message"]?.stringValue
+            ]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty }
         case .fileChange:
             let paths: [String] = (obj["changes"]?.arrayValue ?? []).compactMap {
                 $0.objectValue?["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
             }.filter { !$0.isEmpty }
+            let changeDiffs: [String] = (obj["changes"]?.arrayValue ?? []).compactMap {
+                $0.objectValue?["diff"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty }
             rawTitle = [
                 paths.isEmpty ? nil : paths.joined(separator: ", "),
                 obj["path"]?.stringValue,
                 obj["title"]?.stringValue,
+                obj["toolName"]?.stringValue,
                 "파일 변경"
             ]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty } ?? "파일 변경"
-            rawDetail = [obj["diff"]?.stringValue, obj["summary"]?.stringValue, obj["output"]?.stringValue]
+            rawDetail = [
+                changeDiffs.isEmpty ? nil : changeDiffs.joined(separator: "\n"),
+                obj["diff"]?.stringValue,
+                outputText,
+                obj["summary"]?.stringValue,
+                obj["error"]?.objectValue?["message"]?.stringValue
+            ]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty }
         case .toolCall:
-            let toolName = [obj["tool"]?.stringValue, obj["name"]?.stringValue, obj["title"]?.stringValue, "도구 호출"]
+            let mcpTool = obj["tool"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let mcpServer = obj["server"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let toolName = obj["toolName"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let combinedMcp: String? = {
+                if let mcpServer, !mcpServer.isEmpty, let mcpTool, !mcpTool.isEmpty {
+                    return "\(mcpServer).\(mcpTool)"
+                }
+                return nil
+            }()
+            rawTitle = [
+                obj["title"]?.stringValue,
+                combinedMcp,
+                mcpTool,
+                toolName,
+                obj["name"]?.stringValue,
+                obj["path"]?.stringValue,
+                "도구 호출"
+            ]
                 .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .first { !$0.isEmpty } ?? "도구 호출"
-            rawTitle = toolName
             let deliveryStatus = obj["result"]?.objectValue?["structuredContent"]?.objectValue?["data"]?.objectValue?["deliveryStatus"]?.stringValue
                 ?? obj["deliveryStatus"]?.stringValue
+                ?? extractDeliveryStatus(fromOutputText: outputText, toolName: mcpTool ?? toolName)
             if let mappedDelivery = SideChatDeliveryStatus(wire: deliveryStatus) {
                 rawDetail = "전달 상태: \(mappedDelivery.labelKo)"
             } else {
-                rawDetail = [obj["output"]?.stringValue, obj["text"]?.stringValue, obj["summary"]?.stringValue, obj["error"]?.objectValue?["message"]?.stringValue]
+                rawDetail = [
+                    outputText,
+                    obj["text"]?.stringValue,
+                    obj["summary"]?.stringValue,
+                    obj["error"]?.objectValue?["message"]?.stringValue
+                ]
                     .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .first { !$0.isEmpty }
             }
@@ -2796,6 +2851,21 @@ extension DtoMapper {
             exitCode: exitCode,
             hasRedaction: flaggedRedacted
         )
+    }
+
+    private static func extractDeliveryStatus(fromOutputText text: String?, toolName: String?) -> String? {
+        guard let toolName, toolName.localizedCaseInsensitiveContains("deliver_to_parent"),
+              let text, let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let direct = json["deliveryStatus"] as? String {
+            return direct
+        }
+        if let nested = json["data"] as? [String: Any], let status = nested["deliveryStatus"] as? String {
+            return status
+        }
+        return nil
     }
 
     private static func mapSessionTodoList(_ entry: SessionItemDTO) -> SessionReportedTodoList? {

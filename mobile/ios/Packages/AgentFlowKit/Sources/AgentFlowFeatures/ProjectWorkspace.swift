@@ -437,24 +437,6 @@ struct SessionArchiveNotice: Sendable, Equatable {
 enum SessionArchiveOutcomeHandler {
     static func handle(
         _ outcome: SessionArchiveOutcome,
-        onNotice: (String) -> Void,
-        reload: () -> Void
-    ) {
-        if outcome.worktree.status.requiresNotice {
-            let trimmedMessage = outcome.worktree.message?.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let trimmedMessage, !trimmedMessage.isEmpty {
-                onNotice(trimmedMessage)
-            } else if let reason = outcome.worktree.reason, !reason.isEmpty {
-                onNotice("\(outcome.worktree.status.localizedLabelKo) (\(reason))")
-            } else {
-                onNotice(outcome.worktree.status.localizedLabelKo)
-            }
-        }
-        reload()
-    }
-
-    static func handle(
-        _ outcome: SessionArchiveOutcome,
         onArchiveNotice: (SessionArchiveNotice) -> Void,
         reload: () -> Void
     ) {

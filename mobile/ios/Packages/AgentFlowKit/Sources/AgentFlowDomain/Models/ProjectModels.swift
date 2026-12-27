@@ -914,7 +914,8 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
             automaticReturns: automaticReturns,
             activeTurnStartedAt: activeTurnStartedAt,
             activeTurnId: activeTurnId,
-            supplements: supplements
+            supplements: supplements,
+            activityCards: activityCards
         )
     }
 }
