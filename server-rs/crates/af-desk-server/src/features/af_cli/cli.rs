@@ -597,8 +597,9 @@ pub async fn handle(
                     Ok(outcome) => outcome,
                     Err(reason) => return Ok(Err(reason)),
                 };
+                let mut effective_autonomy = first.effective_autonomy;
                 for (stage_provider, stage_model) in &stage_policy_targets {
-                    if let Err(reason) = crate::policy_shadow::enforce_af_start_policy(
+                    match crate::policy_shadow::enforce_af_start_policy(
                         crate::policy_shadow::AfStartPolicyParams {
                             db,
                             data_dir: &start_data_dir,
@@ -611,10 +612,17 @@ pub async fn handle(
                             autonomy: start_autonomy,
                         },
                     ) {
-                        return Ok(Err(reason));
+                        Ok(stage_outcome) => {
+                            effective_autonomy =
+                                effective_autonomy.min(stage_outcome.effective_autonomy);
+                        }
+                        Err(reason) => return Ok(Err(reason)),
                     }
                 }
-                Ok(Ok(first))
+                Ok(Ok(crate::policy_shadow::AfStartPolicyOutcome {
+                    resolved_model: first.resolved_model,
+                    effective_autonomy,
+                }))
             })
             .await;
             let policy_outcome = match policy_check {
@@ -758,9 +766,22 @@ pub async fn handle(
             && let Ok(ref out) = res
             && !out.timed_out
             && out.code == Some(0)
-            && let Some(attach) = ctx.af_attach.as_deref()
         {
-            attach.notify_start(Some(&cwd), started_host_id.as_deref());
+            if !start_autonomy.attended
+                && let Some(req_id) =
+                    crate::policy_shadow::extract_explicit_flag_value(&argv, "--request-id")
+                        .map(ToString::to_string)
+            {
+                let actor_to_store = ctx.actor.to_string();
+                let _ = run_db(ctx.db, move |db| {
+                    crate::policy_shadow::record_af_start_actor_db(db, &req_id, &actor_to_store);
+                    Ok(())
+                })
+                .await;
+            }
+            if let Some(attach) = ctx.af_attach.as_deref() {
+                attach.notify_start(Some(&cwd), started_host_id.as_deref());
+            }
         }
         if op == "project-remove"
             && let Ok(ref out) = res

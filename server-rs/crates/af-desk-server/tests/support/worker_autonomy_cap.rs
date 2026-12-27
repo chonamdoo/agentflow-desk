@@ -385,7 +385,18 @@ async fn request_with_bearer(
 
 #[tokio::test]
 async fn work_capped_to_supervised_starts_and_says_it_needs_a_person() {
-    let mut cap = CapFixture::start("cap-needs").await;
+    let fx = AttachFixture::start_with(
+        "cap-needs",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    init_git_repo_with_fixed_commit(&fx.af.state);
+    let repo = fx.af.state.clone();
+    let project = register_project(&fx, &repo).await;
+    let mut cap = CapFixture { fx, repo, project };
     cap.set_project_autonomy("full").await;
     cap.set_caps(json!("supervised"), json!("full")).await;
     let mut refusals = Vec::new();

@@ -367,6 +367,7 @@ struct PassWorkCtx<'a> {
     last_error: &'a mut Option<String>,
     board_dirty: &'a mut bool,
     resume: &'a mut ResumeCursor,
+    live_worker_refusal: &'a mut Option<FactoryWorkerRefusal>,
 }
 
 struct MidPassStopArgs<'a> {
@@ -1211,6 +1212,7 @@ impl FactorySupervisor {
                 let no_merge_wait = HashSet::new();
                 let mut err_slot = None;
                 let mut dirty = false;
+                let mut abort_refusal = None;
                 let mut abort_ctx = PassWorkCtx {
                     project_id,
                     project: &project,
@@ -1230,6 +1232,7 @@ impl FactorySupervisor {
                     last_error: &mut err_slot,
                     board_dirty: &mut dirty,
                     resume: &mut resume,
+                    live_worker_refusal: &mut abort_refusal,
                 };
                 self.abort_unpublished_builds_under_kill_switch(&mut abort_ctx, &mut items)
                     .await?;
@@ -1303,6 +1306,7 @@ impl FactorySupervisor {
             .iter()
             .any(|row| row.state.stage() == ItemStage::Watching)
         {
+            let mut watch_refusal = None;
             let mut watch_ctx = PassWorkCtx {
                 project_id,
                 project: &project,
@@ -1324,6 +1328,7 @@ impl FactorySupervisor {
                 last_error: &mut last_gh_error,
                 board_dirty: &mut false,
                 resume: &mut resume,
+                live_worker_refusal: &mut watch_refusal,
             };
             if let Some(report) = self
                 .process_post_merge_watches(&mut watch_ctx, &mut items)
@@ -2079,6 +2084,7 @@ impl FactorySupervisor {
             (Some(repo_ref), Some(_)) => GhRepoState::Ready(repo_ref),
         };
 
+        let mut live_worker_refusal: Option<FactoryWorkerRefusal> = None;
         {
             let mut work_ctx = PassWorkCtx {
                 project_id,
@@ -2099,6 +2105,7 @@ impl FactorySupervisor {
                 last_error: &mut last_gh_error,
                 board_dirty: &mut board_dirty,
                 resume: &mut resume,
+                live_worker_refusal: &mut live_worker_refusal,
             };
             match self
                 .process_active_board_items(
@@ -2223,6 +2230,7 @@ impl FactorySupervisor {
                 last_error: &mut last_gh_error,
                 board_dirty: &mut board_dirty,
                 resume: &mut resume,
+                live_worker_refusal: &mut live_worker_refusal,
             };
             if let Some(report) = self
                 .process_queued_slots(
@@ -2296,7 +2304,11 @@ impl FactorySupervisor {
                 worker,
             ));
         }
-        let judge = || waiting_worker_refusal(&core_items, &latest_project, &settings, &limits);
+        let judge = || {
+            live_worker_refusal.clone().or_else(|| {
+                waiting_worker_refusal(&core_items, &latest_project, &settings, &limits)
+            })
+        };
         let worker_refusal = if loop_state.effective_pause_reason(&limits).is_some() {
             persisted_worker_refusal(&existing_loop_obj).and_then(|_| judge())
         } else {
@@ -3979,6 +3991,13 @@ impl FactorySupervisor {
                     if let Some(report) = self.mid_pass_stop(ctx).await? {
                         return Ok(StartCallResult::Stopped(report));
                     }
+                    let reason = af_protocol::policy::PolicyDenyReason::OwnerAutonomyCapReadOnly;
+                    *ctx.live_worker_refusal = Some(FactoryWorkerRefusal {
+                        provider: Some(req.provider.clone()),
+                        code: reason.as_str().to_string(),
+                        missing: Some("settings.autonomy.ownerCap".to_string()),
+                        message: crate::policy_shadow::stop_deny_message(reason).to_string(),
+                    });
                     let event = ItemEvent::StartDeferred {
                         code: WORKER_REFUSED_CODE.to_string(),
                     };
@@ -4206,6 +4225,7 @@ impl FactorySupervisor {
                         let mut err_slot = None;
                         let mut dirty = false;
                         let mut abort_resume = *args.resume;
+                        let mut abort_refusal = None;
                         let mut abort_ctx = PassWorkCtx {
                             project_id: args.project_id,
                             project: &project,
@@ -4225,6 +4245,7 @@ impl FactorySupervisor {
                             last_error: &mut err_slot,
                             board_dirty: &mut dirty,
                             resume: &mut abort_resume,
+                            live_worker_refusal: &mut abort_refusal,
                         };
                         self.abort_unpublished_builds_under_kill_switch(&mut abort_ctx, &mut items)
                             .await?;

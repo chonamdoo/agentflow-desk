@@ -710,33 +710,52 @@ impl NeedsInteractiveCause {
     }
 }
 
+#[derive(Debug, Clone)]
+struct NeedsInteractiveSnapshot {
+    settings_readable: bool,
+    owner_cap: af_protocol::policy::AutonomyLevel,
+    unattended_cap: af_protocol::policy::AutonomyLevel,
+    project_autonomies: BTreeMap<String, af_protocol::policy::AutonomyLevel>,
+    pm_slice_ids: BTreeSet<String>,
+    unattended_request_ids: BTreeSet<String>,
+}
+
 fn classify_needs_interactive_cause(
-    home_dir: &Path,
-    db: Option<&DeskDb>,
+    snapshot: &NeedsInteractiveSnapshot,
+    project_id: &str,
     origin: Option<&str>,
+    request_id: Option<&str>,
 ) -> NeedsInteractiveCause {
     use af_protocol::policy::AutonomyLevel;
-    let Ok(settings) = try_read_settings_json(home_dir) else {
+    if !snapshot.settings_readable {
         return NeedsInteractiveCause::SettingsUnreadable;
-    };
-    let owner_cap = crate::policy_shadow::read_owner_cap_level(&settings);
-    if matches!(
-        owner_cap,
-        AutonomyLevel::ReadOnly | AutonomyLevel::Supervised
-    ) {
+    }
+    let requested = snapshot
+        .project_autonomies
+        .get(project_id)
+        .copied()
+        .unwrap_or(AutonomyLevel::Supervised);
+    let is_unattended = origin.is_some_and(|o| {
+        o.starts_with("bot:")
+            || o.starts_with("system:")
+            || o.starts_with("session:")
+            || o.starts_with("issue:")
+    }) || origin
+        .and_then(|o| o.strip_prefix("card:"))
+        .is_some_and(|sid| snapshot.pm_slice_ids.contains(sid))
+        || request_id.is_some_and(|rid| snapshot.unattended_request_ids.contains(rid));
+    if snapshot.owner_cap < requested
+        && matches!(
+            snapshot.owner_cap,
+            AutonomyLevel::ReadOnly | AutonomyLevel::Supervised
+        )
+    {
         return NeedsInteractiveCause::OwnerCap;
     }
-    let is_unattended = origin.is_some_and(|o| o.starts_with("bot:") || o.starts_with("issue:"))
-        || db.is_some_and(|db| {
-            origin
-                .and_then(|o| o.strip_prefix("card:"))
-                .and_then(|sid| db.get_pm_swarm_slice(sid).ok().flatten())
-                .is_some()
-        });
-    let unattended_cap = crate::policy_shadow::read_unattended_cap_level(&settings);
     if is_unattended
+        && snapshot.unattended_cap < requested
         && matches!(
-            unattended_cap,
+            snapshot.unattended_cap,
             AutonomyLevel::ReadOnly | AutonomyLevel::Supervised
         )
     {
@@ -1077,23 +1096,40 @@ impl AfAttachSupervisor {
         .unwrap_or(false)
     }
 
-    async fn resolve_suppression_flags(
+    async fn resolve_tick_context(
         &self,
         board_projects: Vec<(String, Option<String>)>,
-    ) -> (bool, bool, BTreeSet<String>) {
+        card_slice_ids: Vec<String>,
+        card_request_ids: Vec<String>,
+    ) -> (bool, bool, BTreeSet<String>, NeedsInteractiveSnapshot) {
+        use af_protocol::policy::AutonomyLevel;
         let home_dir = self.home_dir.clone();
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
-            let mut global_kill = match try_read_settings_json(&home_dir) {
-                Ok(settings) => settings
-                    .get("factory")
-                    .and_then(|f| f.get("killSwitch"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                Err(_) => true,
-            };
+            let (settings_readable, owner_cap, unattended_cap, mut global_kill) =
+                match try_read_settings_json(&home_dir) {
+                    Ok(settings) => (
+                        true,
+                        crate::policy_shadow::read_owner_cap_level(&settings),
+                        crate::policy_shadow::read_unattended_cap_level(&settings),
+                        settings
+                            .get("factory")
+                            .and_then(|f| f.get("killSwitch"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    ),
+                    Err(_) => (
+                        false,
+                        AutonomyLevel::Supervised,
+                        AutonomyLevel::Supervised,
+                        true,
+                    ),
+                };
             let mut estop_active = false;
             let mut project_kills = BTreeSet::new();
+            let mut project_autonomies = BTreeMap::new();
+            let mut pm_slice_ids = BTreeSet::new();
+            let mut unattended_request_ids = BTreeSet::new();
             if let Some(db) = db {
                 estop_active = match db.get_estop_state() {
                     Ok((active, _, _)) => active,
@@ -1102,14 +1138,18 @@ impl AfAttachSupervisor {
                 match db.list_projects(true) {
                     Ok(projects) => {
                         for (board_id, board_path) in board_projects {
-                            let matched_kill = projects.iter().any(|p| {
+                            let matched = projects.iter().find(|p| {
                                 p.archived_at.is_none()
-                                    && p.kill_switch
                                     && (p.id == board_id
                                         || board_path.as_deref() == Some(p.path.as_str()))
                             });
-                            if matched_kill {
-                                project_kills.insert(board_id);
+                            if let Some(proj) = matched {
+                                if proj.kill_switch {
+                                    project_kills.insert(board_id.clone());
+                                }
+                                let level = AutonomyLevel::from_str_lossy(proj.autonomy.as_deref())
+                                    .unwrap_or(AutonomyLevel::Supervised);
+                                project_autonomies.insert(board_id, level);
                             }
                         }
                     }
@@ -1117,11 +1157,49 @@ impl AfAttachSupervisor {
                         global_kill = true;
                     }
                 }
+                for sid in card_slice_ids {
+                    if db.get_pm_swarm_slice(&sid).ok().flatten().is_some() {
+                        pm_slice_ids.insert(sid);
+                    }
+                }
+                for rid in card_request_ids {
+                    if let Some(actor) = crate::policy_shadow::get_af_start_actor_db(&db, &rid)
+                        && !crate::policy_shadow::TurnProvenance::for_actor(&actor).attended
+                    {
+                        unattended_request_ids.insert(rid);
+                    }
+                }
             }
-            (estop_active, global_kill, project_kills)
+            (
+                estop_active,
+                global_kill,
+                project_kills,
+                NeedsInteractiveSnapshot {
+                    settings_readable,
+                    owner_cap,
+                    unattended_cap,
+                    project_autonomies,
+                    pm_slice_ids,
+                    unattended_request_ids,
+                },
+            )
         })
         .await
-        .unwrap_or((true, true, BTreeSet::new()))
+        .unwrap_or_else(|_| {
+            (
+                true,
+                true,
+                BTreeSet::new(),
+                NeedsInteractiveSnapshot {
+                    settings_readable: false,
+                    owner_cap: AutonomyLevel::Supervised,
+                    unattended_cap: AutonomyLevel::Supervised,
+                    project_autonomies: BTreeMap::new(),
+                    pm_slice_ids: BTreeSet::new(),
+                    unattended_request_ids: BTreeSet::new(),
+                },
+            )
+        })
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -1665,8 +1743,27 @@ impl AfAttachSupervisor {
             .iter()
             .map(|p| (p.id.clone(), p.path.clone()))
             .collect();
-        let (estop_active, global_factory_kill_switch, project_factory_kill_switches) =
-            self.resolve_suppression_flags(project_hints).await;
+        let card_slice_ids: Vec<String> = board_cards
+            .values()
+            .filter_map(|c| {
+                c.origin
+                    .as_deref()
+                    .and_then(|o| o.strip_prefix("card:"))
+                    .map(ToString::to_string)
+            })
+            .collect();
+        let card_request_ids: Vec<String> = board_cards
+            .values()
+            .filter_map(|c| c.request_id.clone())
+            .collect();
+        let (
+            estop_active,
+            global_factory_kill_switch,
+            project_factory_kill_switches,
+            needs_interactive_snapshot,
+        ) = self
+            .resolve_tick_context(project_hints, card_slice_ids, card_request_ids)
+            .await;
 
         let local = {
             let Ok(mut guard) = self.inner.lock() else {
@@ -1738,20 +1835,25 @@ impl AfAttachSupervisor {
                             .insert(key.clone(), reason.as_str().to_string());
                         if let Some(run_id) = run {
                             if reason == AttachSkipReason::NeedsInteractiveSession {
-                                let origin = guard
+                                let (origin, req_id) = guard
                                     .board_cards
                                     .get(&run_id)
-                                    .and_then(|c| c.origin.as_deref());
+                                    .map(|c| (c.origin.as_deref(), c.request_id.as_deref()))
+                                    .unwrap_or((None, None));
                                 let cause = classify_needs_interactive_cause(
-                                    &self.home_dir,
-                                    self.db.as_deref(),
+                                    &needs_interactive_snapshot,
+                                    &project_id,
                                     origin,
+                                    req_id,
                                 );
                                 guard
                                     .needs_interactive_since_ms
                                     .entry(run_id.clone())
                                     .or_insert(now_ms);
-                                guard.needs_interactive_causes.insert(run_id.clone(), cause);
+                                guard
+                                    .needs_interactive_causes
+                                    .entry(run_id.clone())
+                                    .or_insert(cause);
                             }
                             guard
                                 .run_self_refusals
@@ -2594,6 +2696,86 @@ mod tests {
         assert!(
             small_snap.contains("세번째 줄 끝"),
             "tail must keep newest suffix: {small_snap}"
+        );
+    }
+
+    #[test]
+    fn classify_needs_interactive_cause_checks_requested_latch_and_session_actor() {
+        use af_protocol::policy::AutonomyLevel;
+
+        let mut project_autonomies = BTreeMap::new();
+        project_autonomies.insert("proj-sup".to_string(), AutonomyLevel::Supervised);
+        project_autonomies.insert("proj-full".to_string(), AutonomyLevel::Full);
+
+        let sup_snap = NeedsInteractiveSnapshot {
+            settings_readable: true,
+            owner_cap: AutonomyLevel::Supervised,
+            unattended_cap: AutonomyLevel::Full,
+            project_autonomies: project_autonomies.clone(),
+            pm_slice_ids: BTreeSet::new(),
+            unattended_request_ids: BTreeSet::new(),
+        };
+        let sup_cause = classify_needs_interactive_cause(
+            &sup_snap,
+            "proj-sup",
+            Some("desk:req-sup"),
+            Some("req-sup"),
+        );
+        assert_eq!(sup_cause, NeedsInteractiveCause::ProjectSupervised);
+        assert!(!sup_cause.next_actions().contains(&"raise_owner_cap"));
+
+        let mut inner = AttachInner::default();
+        let initial_cause = classify_needs_interactive_cause(
+            &sup_snap,
+            "proj-full",
+            Some("desk:req-full"),
+            Some("req-full"),
+        );
+        assert_eq!(initial_cause, NeedsInteractiveCause::OwnerCap);
+        inner
+            .needs_interactive_causes
+            .entry("run-latched".to_string())
+            .or_insert(initial_cause);
+
+        let raised_snap = NeedsInteractiveSnapshot {
+            owner_cap: AutonomyLevel::Full,
+            ..sup_snap.clone()
+        };
+        let later_cause = classify_needs_interactive_cause(
+            &raised_snap,
+            "proj-full",
+            Some("desk:req-full"),
+            Some("req-full"),
+        );
+        assert_eq!(later_cause, NeedsInteractiveCause::ProjectSupervised);
+        inner
+            .needs_interactive_causes
+            .entry("run-latched".to_string())
+            .or_insert(later_cause);
+        assert_eq!(
+            inner.needs_interactive_causes.get("run-latched").copied(),
+            Some(NeedsInteractiveCause::OwnerCap)
+        );
+
+        let mut unattended_request_ids = BTreeSet::new();
+        assert!(!crate::policy_shadow::TurnProvenance::for_actor("session:s-1").attended);
+        unattended_request_ids.insert("req-sess".to_string());
+        let sess_snap = NeedsInteractiveSnapshot {
+            settings_readable: true,
+            owner_cap: AutonomyLevel::Full,
+            unattended_cap: AutonomyLevel::Supervised,
+            project_autonomies,
+            pm_slice_ids: BTreeSet::new(),
+            unattended_request_ids,
+        };
+        assert_eq!(
+            classify_needs_interactive_cause(
+                &sess_snap,
+                "proj-full",
+                Some("desk:req-sess"),
+                Some("req-sess"),
+            ),
+            NeedsInteractiveCause::UnattendedCap
         );
     }
 }

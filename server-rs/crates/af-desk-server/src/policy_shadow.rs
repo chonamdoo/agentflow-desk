@@ -2460,11 +2460,58 @@ pub struct AfStartShadowParams<'a> {
     pub actual: ActualExecution,
 }
 
+pub(crate) fn read_af_start_settings_and_caps(
+    data_dir: &Path,
+) -> (Value, AutonomyLevel, AutonomyLevel, bool) {
+    match af_desk_db::settings::try_read_settings_json(data_dir) {
+        Ok(settings) => {
+            let owner_cap = read_owner_cap_level(&settings);
+            let unattended_cap = read_unattended_cap_level(&settings);
+            (
+                settings,
+                owner_cap,
+                unattended_cap,
+                owner_cap == AutonomyLevel::ReadOnly,
+            )
+        }
+        Err(_) => (
+            af_desk_db::settings::default_settings_json(),
+            AutonomyLevel::Supervised,
+            AutonomyLevel::Supervised,
+            false,
+        ),
+    }
+}
+
+const AF_START_ACTOR_PREFIX: &str = "af_start_actor:";
+
+pub fn record_af_start_actor_db(db: &DeskDb, request_id: &str, actor: &str) {
+    let trimmed_req = request_id.trim();
+    let trimmed_actor = actor.trim();
+    if trimmed_req.is_empty() || trimmed_actor.is_empty() {
+        return;
+    }
+    let key = format!("{AF_START_ACTOR_PREFIX}{trimmed_req}");
+    if let Err(err) = db.set_policy_flag(&key, trimmed_actor) {
+        eprintln!("policy_shadow: failed to record af start actor '{key}': {err}");
+    }
+}
+
+pub fn get_af_start_actor_db(db: &DeskDb, request_id: &str) -> Option<String> {
+    let trimmed_req = request_id.trim();
+    if trimmed_req.is_empty() {
+        return None;
+    }
+    let key = format!("{AF_START_ACTOR_PREFIX}{trimmed_req}");
+    db.get_policy_flag(&key).ok().flatten()
+}
+
 pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<ShadowDiff> {
     let site = params.site;
     let outcome = catch_unwind(AssertUnwindSafe(move || {
-        let settings = seed_provider_policy_logged(params.db, params.data_dir, site)
-            .unwrap_or_else(|| read_settings_json(params.data_dir));
+        let _ = seed_provider_policy_logged(params.db, params.data_dir, site);
+        let (settings, owner_cap, unattended_cap, _) =
+            read_af_start_settings_and_caps(params.data_dir);
         let disabled = read_disabled_providers(params.data_dir);
         let estop = read_estop_fail_closed(params.db);
         let explicit_provider =
@@ -2502,8 +2549,8 @@ pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<
             protected_paths,
             autonomy: AutonomyInput {
                 requested: params.autonomy.requested,
-                owner_cap: read_owner_cap_level(&settings),
-                unattended_cap: read_unattended_cap_level(&settings),
+                owner_cap,
+                unattended_cap,
                 shape_cap: AutonomyLevel::Full,
                 parent_cap: AutonomyLevel::Full,
                 grant: ElevationGrant::Owner,
@@ -3147,24 +3194,7 @@ pub fn enforce_af_start_policy_with_autonomy(
     autonomy: AfStartAutonomy,
 ) -> Result<AfStartPolicyOutcome, PolicyDenyReason> {
     let (settings, owner_cap, unattended_cap, persisted_read_only) =
-        match af_desk_db::settings::try_read_settings_json(data_dir) {
-            Ok(settings) => {
-                let owner_cap = read_owner_cap_level(&settings);
-                let unattended_cap = read_unattended_cap_level(&settings);
-                (
-                    settings,
-                    owner_cap,
-                    unattended_cap,
-                    owner_cap == AutonomyLevel::ReadOnly,
-                )
-            }
-            Err(_) => (
-                af_desk_db::settings::default_settings_json(),
-                AutonomyLevel::Supervised,
-                AutonomyLevel::Supervised,
-                false,
-            ),
-        };
+        read_af_start_settings_and_caps(data_dir);
     let disabled = read_disabled_providers(data_dir);
     let norm_provider = non_empty_trimmed(explicit_provider)
         .map(normalize_provider_key)
@@ -4158,7 +4188,7 @@ mod tests {
         )
         .expect("write supervised settings");
         let out = enforce_af_start_policy_with_autonomy(
-            stop.clone(),
+            stop,
             &dir.path,
             None,
             None,
@@ -4177,7 +4207,7 @@ mod tests {
         )
         .expect("write unattended auto settings");
         let out = enforce_af_start_policy_with_autonomy(
-            stop.clone(),
+            stop,
             &dir.path,
             None,
             None,
