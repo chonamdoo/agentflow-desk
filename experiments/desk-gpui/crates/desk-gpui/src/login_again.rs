@@ -273,7 +273,10 @@ fn mask_secrets(text: &str) -> String {
                 } else if hide == Hide::Value && (ch.is_whitespace() || "\"',;{}".contains(ch)) {
                     hide = Hide::Nothing;
                     out.push(ch);
-                } else if matches!(hide, Hide::Next | Hide::Value | Hide::Line) && !ch.is_ascii() {
+                } else if matches!(hide, Hide::Next | Hide::Value | Hide::Line)
+                    && !ch.is_ascii()
+                    && !ch.is_whitespace()
+                {
                     if hide == Hide::Next {
                         hide = Hide::Value;
                     }
@@ -691,6 +694,8 @@ mod tests {
             r#"{"password":"escaped \"quote\" zzhidden"}"#,
             "password=\"first\nzzhidden\"",
             "password=비밀번호",
+            "password=\u{00A0}\"zzhidden\"",
+            "password=\u{00A0}비밀번호",
             "Cookie: 비밀값",
             "token='single quote zzhidden'",
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.zzsig",
