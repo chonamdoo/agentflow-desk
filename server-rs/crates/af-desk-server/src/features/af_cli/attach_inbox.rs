@@ -715,7 +715,20 @@ pub fn spawn_af_inbox_broadcaster(
                     if matches!(db_changed, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                         break;
                     }
-                    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(&data_dir)) {
+                    let has_work_run_failed = last_sent
+                        .as_array()
+                        .is_some_and(|items| {
+                            items.iter().any(|item| {
+                                item.get("id")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|id| {
+                                        af_desk_db::parse_work_run_failed_inbox_id(id).is_some()
+                                    })
+                            })
+                        });
+                    if !crate::capability::pm_work_tasks_enabled_for_data_dir(Some(&data_dir))
+                        && !has_work_run_failed
+                    {
                         db_changes = db_changes.resubscribe();
                         continue;
                     }

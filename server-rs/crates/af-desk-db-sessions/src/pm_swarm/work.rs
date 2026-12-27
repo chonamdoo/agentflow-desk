@@ -1309,10 +1309,10 @@ fn board_run_facts_for_slice(
                 || c.get("origin").and_then(Value::as_str) == Some(origin.as_str())
         });
         (Some(id.to_string()), run, card, false)
-    } else if let Some(run) = runs
-        .iter()
-        .find(|r| r.get("origin").and_then(Value::as_str) == Some(origin.as_str()))
-    {
+    } else if let Some(run) = runs.iter().find(|r| {
+        r.get("origin").and_then(Value::as_str) == Some(origin.as_str())
+            || r.get("request_id").and_then(Value::as_str) == Some(req_id)
+    }) {
         let id = run
             .get("run")
             .and_then(Value::as_str)
@@ -1320,6 +1320,7 @@ fn board_run_facts_for_slice(
         let card = cards.iter().find(|c| {
             (id.is_some() && c.get("run").and_then(Value::as_str) == id.as_deref())
                 || c.get("origin").and_then(Value::as_str) == Some(origin.as_str())
+                || c.get("request_id").and_then(Value::as_str) == Some(req_id)
         });
         (id, Some(run), card, false)
     } else if let Some(card) = cards.iter().find(|c| {

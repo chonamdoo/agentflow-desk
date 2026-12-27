@@ -4567,6 +4567,13 @@ async fn r2_run_failed_inbox_handles_resume_attempts_withdrawals_aliases_and_arc
         mk_task("s-retry", "retry", "재시도 작업", WorkCompletion::Checks, 0),
         mk_task("s-dep", "dep", "후속 철회", WorkCompletion::Checks, 1),
         mk_task(
+            "s-reqonly",
+            "reqonly",
+            "요청 번호 매칭",
+            WorkCompletion::Checks,
+            2,
+        ),
+        mk_task(
             "s-msg",
             "msg",
             "메시지 실패",
@@ -4589,6 +4596,20 @@ async fn r2_run_failed_inbox_handles_resume_attempts_withdrawals_aliases_and_arc
     db.claim_pm_work_run("s-retry", &[]).expect("claim retry");
     db.record_pm_swarm_slice_run("s-retry", "run-r2")
         .expect("record run-r2");
+    db.claim_pm_work_run("s-reqonly", &[])
+        .expect("claim reqonly");
+    db.transition_pm_swarm_slice(
+        "s-reqonly",
+        af_desk_db::SliceState::Submitting,
+        af_desk_db::SliceState::Unknown,
+    )
+    .expect("reqonly unknown");
+    let reqonly_id_key = db
+        .get_pm_work_task("s-reqonly")
+        .expect("get reqonly")
+        .expect("reqonly")
+        .slice
+        .slice_id;
     db.transition_pm_swarm_slice(
         "s-dep",
         af_desk_db::SliceState::Approved,
@@ -4598,6 +4619,9 @@ async fn r2_run_failed_inbox_handles_resume_attempts_withdrawals_aliases_and_arc
     db.start_pm_work_session("s-msg", &[], "첫 메시지")
         .expect("start msg task");
     db.fail_pm_work_message("s-msg").expect("fail msg task");
+    db.start_pm_work_session("s-old", &[], "구시도 메시지")
+        .expect("start old task");
+    db.fail_pm_work_message("s-old").expect("fail old task");
     let old_v1_req = plan_slice_request_id(plan_id, "old", 1);
     db.with_conn(|conn| {
         conn.execute(
@@ -4635,15 +4659,26 @@ async fn r2_run_failed_inbox_handles_resume_attempts_withdrawals_aliases_and_arc
                 "kit": { "version": "2.0.0-alpha.2" },
                 "board": {
                     "schema": "af-board/1",
-                    "runs": [{
-                        "run": "run-r2",
-                        "origin": "card:s-retry",
-                        "desired": "paused",
-                        "card_state": card_state,
-                        "worktree": wt,
-                        "waiting": { "kind": "none" },
-                        "attempt": { "task": "t1", "n": attempt_n }
-                    }],
+                    "runs": [
+                        {
+                            "run": "run-r2",
+                            "origin": "card:s-retry",
+                            "desired": "paused",
+                            "card_state": card_state,
+                            "worktree": wt,
+                            "waiting": { "kind": "none" },
+                            "attempt": { "task": "t1", "n": attempt_n }
+                        },
+                        {
+                            "run": "run-reqonly",
+                            "request_id": reqonly_id_key,
+                            "desired": "paused",
+                            "card_state": card_state,
+                            "worktree": wt,
+                            "waiting": { "kind": "none" },
+                            "attempt": { "task": "t1", "n": 1 }
+                        }
+                    ],
                     "requests": [],
                     "cards": [{
                         "key": "card:s-retry",
@@ -4687,6 +4722,7 @@ async fn r2_run_failed_inbox_handles_resume_attempts_withdrawals_aliases_and_arc
             .collect()
     };
     let retry_id = af_desk_db::work_run_failed_inbox_id(board_public_id, "s-retry");
+    let reqonly_inbox_id = af_desk_db::work_run_failed_inbox_id(board_public_id, "s-reqonly");
     let dep_id = af_desk_db::work_run_failed_inbox_id(board_public_id, "s-dep");
     let msg_id = af_desk_db::work_run_failed_inbox_id(board_public_id, "s-msg");
     let old_id = af_desk_db::work_run_failed_inbox_id(board_public_id, "s-old");
@@ -4696,6 +4732,10 @@ async fn r2_run_failed_inbox_handles_resume_attempts_withdrawals_aliases_and_arc
     assert!(
         ids.contains(&retry_id),
         "alias run_failed missing: {inbox:#}"
+    );
+    assert!(
+        ids.contains(&reqonly_inbox_id),
+        "request_id-only run_failed missing: {inbox:#}"
     );
     assert!(!ids.contains(&dep_id), "withdrawn dep leaked: {inbox:#}");
     assert!(
@@ -4707,6 +4747,14 @@ async fn r2_run_failed_inbox_handles_resume_attempts_withdrawals_aliases_and_arc
         "superseded attempt leaked: {inbox:#}"
     );
 
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE pm_swarm_slices SET failure_seen = NULL WHERE slice_id = 's-old'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("clear s-old failure_seen");
     let (status, old_dismiss) = fx
         .call(
             Method::POST,

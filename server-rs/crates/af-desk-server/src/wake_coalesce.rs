@@ -46,9 +46,7 @@ pub struct TransitionEvent {
     pub detail: String,
     /// Monotonic timestamp when this event was observed.
     pub observed_at: Instant,
-    /// Optional board origin (e.g. `card:<slice_id>`) for resolving parents when `af_run_id` is missing.
     pub origin: Option<String>,
-    /// Optional board request ID for resolving parents when `af_run_id` is missing.
     pub request_id: Option<String>,
 }
 
@@ -304,12 +302,7 @@ impl WakeCoalescer {
                 if existing.latest_by_run.contains_key(&event.run_id)
                     || existing.latest_by_run.len() < max_retained
                 {
-                    if event.origin.is_some() || event.request_id.is_some() {
-                        existing.run_identities.insert(
-                            event.run_id.clone(),
-                            (event.origin.clone(), event.request_id.clone()),
-                        );
-                    }
+                    merge_run_identity(&mut existing.run_identities, &event);
                     existing
                         .latest_by_run
                         .insert(event.run_id.clone(), event.clone());
@@ -319,24 +312,14 @@ impl WakeCoalescer {
                         .and_modify(|count| *count = count.saturating_add(1))
                         .or_insert(1);
                 } else if existing.overflow_runs.contains(&event.run_id) {
-                    if event.origin.is_some() || event.request_id.is_some() {
-                        existing.run_identities.insert(
-                            event.run_id.clone(),
-                            (event.origin.clone(), event.request_id.clone()),
-                        );
-                    }
+                    merge_run_identity(&mut existing.run_identities, &event);
                     existing
                         .run_event_counts
                         .entry(event.run_id.clone())
                         .and_modify(|count| *count = count.saturating_add(1))
                         .or_insert(1);
                 } else if existing.overflow_runs.len() < max_retained {
-                    if event.origin.is_some() || event.request_id.is_some() {
-                        existing.run_identities.insert(
-                            event.run_id.clone(),
-                            (event.origin.clone(), event.request_id.clone()),
-                        );
-                    }
+                    merge_run_identity(&mut existing.run_identities, &event);
                     existing.overflow_runs.insert(event.run_id.clone());
                     existing
                         .run_event_counts
@@ -440,6 +423,24 @@ impl SharedWakeCoalescer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         f(&mut guard)
+    }
+}
+
+fn merge_run_identity(
+    identities: &mut BTreeMap<String, (Option<String>, Option<String>)>,
+    event: &TransitionEvent,
+) {
+    if event.origin.is_none() && event.request_id.is_none() {
+        return;
+    }
+    let entry = identities
+        .entry(event.run_id.clone())
+        .or_insert((None, None));
+    if entry.0.is_none() && event.origin.is_some() {
+        entry.0 = event.origin.clone();
+    }
+    if entry.1.is_none() && event.request_id.is_some() {
+        entry.1 = event.request_id.clone();
     }
 }
 
