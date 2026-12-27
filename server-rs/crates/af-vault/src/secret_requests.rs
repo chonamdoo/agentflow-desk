@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::aead::{EncryptedVaultEnvelope, decrypt_envelope, encrypt_envelope};
 use crate::keystore::{KeySource, MasterKeyResolver};
@@ -18,7 +19,7 @@ pub const SECRET_REQUESTS_VAULT_FILE_NAME: &str = "secret-requests.enc.json";
 pub const SECRET_REQUESTS_AAD_PREFIX: &str = "desk.vault.secret_requests.v1";
 pub const SECRET_REQUEST_TTL_MS: u64 = 86_400_000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SecretRequestSecret {
     pub value: Zeroizing<String>,
     pub session_id: String,
@@ -28,13 +29,31 @@ pub struct SecretRequestSecret {
     pub expires_at_ms: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+impl fmt::Debug for SecretRequestSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretRequestSecret")
+            .field("value", &"[REDACTED]")
+            .field("session_id", &self.session_id)
+            .field("project_id", &self.project_id)
+            .field("request_id", &self.request_id)
+            .field("field_name", &self.field_name)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct PersistedSecretRequestPayload {
     value: String,
+    #[zeroize(skip)]
     session_id: String,
+    #[zeroize(skip)]
     project_id: Option<String>,
+    #[zeroize(skip)]
     request_id: String,
+    #[zeroize(skip)]
     field_name: String,
+    #[zeroize(skip)]
     expires_at_ms: u64,
 }
 
@@ -71,14 +90,14 @@ fn encode_payload(entry: &SecretRequestSecret) -> Result<Zeroizing<Vec<u8>>, Vau
 }
 
 fn decode_payload(bytes: &[u8]) -> Result<SecretRequestSecret, VaultError> {
-    let payload: PersistedSecretRequestPayload = serde_json::from_slice(bytes)
+    let mut payload: PersistedSecretRequestPayload = serde_json::from_slice(bytes)
         .map_err(|_| VaultError::InvalidEnvelope("decrypted secret request payload is invalid"))?;
     Ok(SecretRequestSecret {
-        value: Zeroizing::new(payload.value),
-        session_id: payload.session_id,
-        project_id: payload.project_id,
-        request_id: payload.request_id,
-        field_name: payload.field_name,
+        value: Zeroizing::new(std::mem::take(&mut payload.value)),
+        session_id: std::mem::take(&mut payload.session_id),
+        project_id: std::mem::take(&mut payload.project_id),
+        request_id: std::mem::take(&mut payload.request_id),
+        field_name: std::mem::take(&mut payload.field_name),
         expires_at_ms: payload.expires_at_ms,
     })
 }
@@ -194,16 +213,19 @@ impl SecretRequestStore {
             return Err(VaultError::EmptySecretValue);
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.memory.retain(|_, v| v.expires_at_ms > now_ms);
-        guard.memory.insert(key.to_string(), entry.clone());
-
         match mode {
-            PersistenceMode::MemoryOnly => Ok(SecretWriteOutcome {
-                storage: SecretStorageState::MemoryOnly,
-                warning: None,
-            }),
+            PersistenceMode::MemoryOnly => {
+                guard.memory.retain(|_, v| v.expires_at_ms > now_ms);
+                guard.memory.insert(key.to_string(), entry);
+                Ok(SecretWriteOutcome {
+                    storage: SecretStorageState::MemoryOnly,
+                    warning: None,
+                })
+            }
             PersistenceMode::Remember => {
                 let Some(ref path) = self.path else {
+                    guard.memory.retain(|_, v| v.expires_at_ms > now_ms);
+                    guard.memory.insert(key.to_string(), entry);
                     let warning = VaultWarning {
                         code: VaultWarningCode::NoDataDirConfigured,
                         message: "Vault data directory is not configured; secret request kept in memory only.".to_string(),
@@ -216,13 +238,15 @@ impl SecretRequestStore {
                     });
                 };
 
-                let _ = self.ensure_loaded(&mut guard, resolver, now_ms);
+                self.ensure_loaded(&mut guard, resolver, now_ms)?;
 
                 let (master_key, backend): (VaultMasterKey, KeySource) = match resolver
                     .acquire_or_create()
                 {
                     Ok(pair) => pair,
                     Err(VaultError::InvalidEnvKey(reason)) => {
+                        guard.memory.retain(|_, v| v.expires_at_ms > now_ms);
+                        guard.memory.insert(key.to_string(), entry);
                         let warning = VaultWarning {
                             code: VaultWarningCode::InvalidVaultKeyEnv,
                             message: format!(
@@ -237,6 +261,8 @@ impl SecretRequestStore {
                         });
                     }
                     Err(VaultError::ProtectedStorageUnavailable(reason)) => {
+                        guard.memory.retain(|_, v| v.expires_at_ms > now_ms);
+                        guard.memory.insert(key.to_string(), entry);
                         let warning = VaultWarning {
                             code: VaultWarningCode::ProtectedStorageUnavailable,
                             message: format!(
@@ -255,11 +281,13 @@ impl SecretRequestStore {
 
                 let payload = encode_payload(&entry)?;
                 let envelope = encrypt_envelope(&master_key, &aad_for_key(key), &payload)?;
+                guard.memory.retain(|_, v| v.expires_at_ms > now_ms);
                 let mut next_persisted = guard.persisted.clone();
                 next_persisted.retain(|k, _| guard.memory.contains_key(k));
                 next_persisted.insert(key.to_string(), envelope);
                 write_envelopes_file(path, &next_persisted)?;
                 guard.persisted = next_persisted;
+                guard.memory.insert(key.to_string(), entry);
                 guard.loaded = true;
                 Ok(SecretWriteOutcome {
                     storage: SecretStorageState::EncryptedOnDisk { backend },

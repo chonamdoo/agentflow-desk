@@ -210,6 +210,22 @@ impl SessionMcpScope {
     }
 }
 
+#[cfg(feature = "test-support")]
+pub async fn test_prepare_session_work_items_mcp(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    state: &Arc<SessionRuntimeState>,
+    session_id: &str,
+    project_id: Option<&str>,
+    provider: SupportedProvider,
+    scope: SessionMcpScope,
+) -> Option<ActiveSessionWorkItemsMcp> {
+    maybe_prepare_session_work_items_mcp(
+        db, data_dir, state, session_id, project_id, provider, scope,
+    )
+    .await
+}
+
 /// Issues a per-turn session-scoped MCP token and provider attachment when the host `/mcp` listener is active.
 pub(crate) async fn maybe_prepare_session_work_items_mcp(
     db: &Arc<DeskDb>,
@@ -650,6 +666,7 @@ fn mark_session_compacted_with_flag(
         return;
     }
     invalidate_session_work_items_delivery(session_id);
+    crate::session_todos_fallback::invalidate_active_ai_plan_delivery(session_id);
     let key = compact_pending_flag_key(session_id);
     let now_ms = chrono::Utc::now().timestamp_millis();
     let _ = db.with_conn(|conn| {
@@ -2655,6 +2672,8 @@ mod tests {
             session_work_items_mcp: Some(claude_active.attachment.clone()),
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2706,6 +2725,8 @@ mod tests {
             session_work_items_mcp: Some(claude_active.attachment.clone()),
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2760,6 +2781,8 @@ mod tests {
             session_work_items_mcp: Some(codex_active.attachment.clone()),
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2826,6 +2849,8 @@ mod tests {
             session_work_items_mcp: Some(agy_active.attachment.clone()),
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3185,6 +3210,8 @@ mod tests {
                 session_work_items_mcp: Some(active.attachment.clone()),
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],

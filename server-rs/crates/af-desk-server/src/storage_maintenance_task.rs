@@ -62,6 +62,12 @@ pub async fn run_storage_maintenance_tick(
 
     let dir_for_gc = data_dir.to_path_buf();
     let now_ms = Utc::now().timestamp_millis();
+    let now_u64 = u64::try_from(now_ms).unwrap_or(0);
+    let _ = run_db(db, move |d| {
+        let _ = crate::secret_requests::sweep_expired_secret_requests(d, None, now_u64);
+        Ok(())
+    })
+    .await;
     if let Ok(gc) = run_db(db, move |d| {
         d.reclaim_expired_temp_blobs(&dir_for_gc, now_ms, estop_active, MAINTENANCE_BATCH_ROWS)
     })
@@ -112,6 +118,7 @@ pub fn spawn_storage_maintenance(
     storage_gate: Arc<StorageGate>,
     disk_guard: Arc<DiskGuard>,
     data_dir: PathBuf,
+    vault: Option<Arc<crate::vault::ServerVault>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     spawn_session_purge(
@@ -129,6 +136,19 @@ pub fn spawn_storage_maintenance(
                 _ = ticker.tick() => {
                     if *shutdown_rx.borrow() {
                         break;
+                    }
+                    if let Some(ref v) = vault {
+                        let v_sweep = Arc::clone(v);
+                        let now_u64 = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
+                        let _ = run_db(&db, move |d| {
+                            let _ = crate::secret_requests::sweep_expired_secret_requests(
+                                d,
+                                Some(&v_sweep),
+                                now_u64,
+                            );
+                            Ok(())
+                        })
+                        .await;
                     }
                     let _ = run_storage_maintenance_tick(
                         &db,

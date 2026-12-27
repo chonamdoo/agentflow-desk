@@ -5813,3 +5813,274 @@ print(json.dumps({"type": "result", "subtype": "success", "result": "s2c done"})
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[tokio::test]
+async fn d23_s3_class_b_fallback_todo_and_active_ai_plan_e2e() {
+    let write_fake_claude_s3 = |root: &Path, log_path: &Path| {
+        let script = root.join("fake-claude-s3.py");
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+log_file = Path({log_path:?})
+args = sys.argv[1:]
+prompt = ""
+for i, a in enumerate(args):
+    if a == "-p" and i + 1 < len(args) and not args[i + 1].startswith("-"):
+        prompt = args[i + 1]
+if not prompt and not sys.stdin.isatty():
+    prompt = sys.stdin.read()
+turn_num = 1
+if log_file.exists():
+    turn_num = len(log_file.read_text().splitlines()) + 1
+with log_file.open("a") as fh:
+    fh.write(json.dumps({{"turn": turn_num, "prompt": prompt}}) + "\n")
+
+if turn_num == 1:
+    print(json.dumps({{"type": "assistant", "message": {{"id": "m1", "content": [{{"type": "tool_use", "id": "tu-1", "name": "TodoWrite", "input": {{"todos": [{{"id": "s1", "content": "Inspect auth", "status": "completed"}}, {{"id": "s2", "content": "Patch timeout", "status": "in_progress"}}, {{"id": "s3", "content": "Run regression", "status": "pending"}}]}}}}]}}}}))
+    print(json.dumps({{"type": "user", "message": {{"role": "user", "content": [{{"type": "tool_result", "tool_use_id": "tu-1", "is_error": False, "content": "ok"}}]}}}}))
+print(json.dumps({{"type": "result", "subtype": "success", "session_id": "resume-s3-1", "result": f"turn-{{turn_num}}-ok"}}))
+"#,
+            log_path = log_path.to_str().unwrap(),
+        );
+        fs::write(&script, body).expect("write fake claude s3");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+        script
+    };
+
+    for class_b_off in [false, true] {
+        let root = unique_temp_dir(if class_b_off {
+            "d23-s3-b-off"
+        } else {
+            "d23-s3-b-on"
+        });
+        let cwd = root.join("workspace");
+        fs::create_dir_all(&cwd).expect("workspace dir");
+        let log_path = root.join("prompts.jsonl");
+        let fake_claude = write_fake_claude_s3(&root, &log_path);
+        let srv = spawn_server_subprocess(&root, &fake_claude, class_b_off).await;
+
+        let (st_list, list_body) = http_req(
+            srv.port,
+            Method::POST,
+            "/mcp",
+            Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })),
+        )
+        .await
+        .expect("mcp tools/list");
+        assert_eq!(st_list, StatusCode::OK, "{list_body}");
+        let host_tools: Vec<&str> = list_body["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!host_tools.contains(&"afdesk_todo"));
+
+        let (_, host_call) = http_req(
+            srv.port,
+            Method::POST,
+            "/mcp",
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "afdesk_todo",
+                    "arguments": { "op": "read", "operationId": "op-host", "baseRevision": 0 }
+                }
+            })),
+        )
+        .await
+        .expect("mcp tools/call afdesk_todo");
+        assert_eq!(
+            host_call["error"]["data"]["code"],
+            "mcp_tool_not_allowed_for_scope"
+        );
+
+        let (st_sess, created) = http_req(
+            srv.port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "role": "worker",
+                "autonomy": "full",
+                "cwd": cwd.to_str().unwrap(),
+                "title": "D23 S3 active AI plan"
+            })),
+        )
+        .await
+        .expect("create session");
+        assert_eq!(st_sess, StatusCode::CREATED, "{created}");
+        let sid = created["sessionId"].as_str().unwrap().to_string();
+
+        let (st_wi, wi_created) = http_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/work-items"),
+            Some(json!({
+                "id": "wi-user-s3",
+                "originTurnSeq": 1,
+                "title": "Preserve public API schema",
+                "verbatimConstraint": "Zero breaking wire changes",
+                "expectedRevision": 0
+            })),
+        )
+        .await
+        .expect("create work item");
+        assert_eq!(st_wi, StatusCode::CREATED, "{wi_created}");
+
+        for text in ["turn 1", "turn 2", "turn 3"] {
+            let (st_m, mb) = http_req(
+                srv.port,
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": text })),
+            )
+            .await
+            .expect("send message");
+            assert_eq!(st_m, StatusCode::OK, "{mb}");
+            wait_for_session_idle(srv.port, &sid, false).await;
+        }
+
+        let (st_cmp, cmp_body) = http_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/compact"),
+            Some(json!({})),
+        )
+        .await
+        .expect("manual compact");
+        assert!(st_cmp.is_success(), "{st_cmp}: {cmp_body}");
+
+        let (st_m4, mb4) = http_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "turn 4 after compact" })),
+        )
+        .await
+        .expect("send turn 4");
+        assert_eq!(st_m4, StatusCode::OK, "{mb4}");
+        wait_for_session_idle(srv.port, &sid, false).await;
+
+        let prompts: Vec<String> = fs::read_to_string(&log_path)
+            .expect("read prompts log")
+            .lines()
+            .map(|line| {
+                let v: Value = serde_json::from_str(line).expect("parse prompt line");
+                v["prompt"].as_str().unwrap_or_default().to_string()
+            })
+            .collect();
+        assert_eq!(prompts.len(), 4, "class_b_off={class_b_off}");
+
+        if class_b_off {
+            for (idx, prompt) in prompts.iter().enumerate() {
+                assert!(
+                    !prompt.contains("[Active AI Plan]"),
+                    "AFDESK_B_OFF=1 must inject 0 AI plan bytes on turn {}",
+                    idx + 1
+                );
+                assert!(
+                    !prompt.contains("[Open Work Items]"),
+                    "AFDESK_B_OFF=1 must inject 0 work item bytes on turn {}",
+                    idx + 1
+                );
+            }
+        } else {
+            assert!(prompts[0].contains("[Open Work Items]"));
+            assert!(!prompts[0].contains("[Active AI Plan]"));
+
+            let p2 = &prompts[1];
+            assert!(
+                !p2.contains("[Open Work Items]"),
+                "unchanged work items must not be re-sent on turn 2"
+            );
+            let ai_pos2 = p2.find("[Active AI Plan]").expect("turn 2 active ai plan");
+            assert!(p2.contains("[Active AI Plan] (rev=1)"));
+            assert!(p2.contains("Patch timeout"));
+            assert!(!p2.contains("Inspect auth"));
+            let ai_section2 = p2[ai_pos2..].split("\n\n").next().unwrap_or("");
+            assert!(
+                ai_section2.len() <= 512,
+                "ai plan exceeded 512 bytes: {}",
+                ai_section2.len()
+            );
+
+            assert!(
+                !prompts[2].contains("[Active AI Plan]"),
+                "unchanged normal resume must inject 0 AI plan bytes"
+            );
+            assert!(
+                !prompts[2].contains("[Open Work Items]"),
+                "unchanged normal resume must inject 0 work item bytes"
+            );
+
+            let p4 = &prompts[3];
+            let wi_pos4 = p4.find("[Open Work Items]").expect("turn 4 work items");
+            let ai_pos4 = p4.find("[Active AI Plan]").expect("turn 4 active ai plan");
+            assert!(
+                wi_pos4 < ai_pos4,
+                "work items must precede AI plan after compact"
+            );
+            assert!(p4.contains("Preserve public API schema"));
+            assert!(p4.contains("Patch timeout"));
+            let ai_section4 = p4[ai_pos4..].split("\n\n").next().unwrap_or("");
+            assert!(ai_section4.len() <= 512);
+        }
+
+        let (st_todos, todos_body) = http_req(
+            srv.port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/todos"),
+            None,
+        )
+        .await
+        .expect("get todos");
+        assert_eq!(st_todos, StatusCode::OK, "{todos_body}");
+        assert_eq!(todos_body["activeTodoPlan"]["planRevision"], 1);
+        assert_eq!(
+            todos_body["activeTodoPlan"]["entries"]
+                .as_array()
+                .expect("entries")
+                .len(),
+            3
+        );
+
+        let db = af_desk_db::DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir()))
+            .expect("open db");
+        let fb_tok_count: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM mcp_tokens WHERE role = 'session_todo_fallback'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("count fallback tokens");
+        assert_eq!(
+            fb_tok_count, 0,
+            "native session must issue 0 fallback todo tokens"
+        );
+
+        let tmp_dir = root.join("data/tmp");
+        if tmp_dir.exists() {
+            let leaked_files = fs::read_dir(&tmp_dir)
+                .expect("read tmp")
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("afdesk-todo-mcp")
+                })
+                .count();
+            assert_eq!(leaked_files, 0);
+        }
+
+        drop(db);
+        drop(srv);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

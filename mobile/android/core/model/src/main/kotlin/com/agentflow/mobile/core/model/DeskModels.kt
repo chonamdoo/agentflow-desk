@@ -964,6 +964,50 @@ enum class SessionMessageTurnState {
 }
 
 @Immutable
+data class SideChatDelivery(
+    val sessionId: String,
+    val title: String,
+)
+
+enum class SessionToolStatus {
+    RUNNING,
+    SUCCEEDED,
+    FAILED,
+    DECLINED,
+    CANCELLED,
+}
+
+@Immutable
+data class SessionToolChange(
+    val path: String,
+    val change: String,
+    val previousPath: String? = null,
+    val additions: Int? = null,
+    val deletions: Int? = null,
+)
+
+@Immutable
+data class SessionToolCall(
+    val id: String,
+    val toolKind: String,
+    val title: String,
+    val target: String,
+    val status: SessionToolStatus,
+    val changes: ImmutableList<SessionToolChange> = persistentListOf(),
+    val exitCode: Int? = null,
+    val output: String = "",
+    val outputTruncated: Boolean = false,
+    val error: String = "",
+) {
+    val outputHidden: Boolean
+        get() = HIDDEN_OUTPUT.matches(output.trim().ifEmpty { error.trim() })
+
+    private companion object {
+        val HIDDEN_OUTPUT = Regex("""\[REDACTED sha256:[0-9a-fA-F]{12}]""")
+    }
+}
+
+@Immutable
 data class ProjectSessionMessage(
     val messageId: String,
     val role: BotChatRole,
@@ -977,6 +1021,8 @@ data class ProjectSessionMessage(
     val turnState: SessionMessageTurnState = SessionMessageTurnState.SENT,
     val hasAttachments: Boolean = false,
     val rawUserText: String? = null,
+    val toolCalls: ImmutableList<SessionToolCall> = persistentListOf(),
+    val sideChatDelivery: SideChatDelivery? = null,
 ) {
     val displayContent: String
         get() = InlineA2UiFences.strip(content, renderedFenceIndices)

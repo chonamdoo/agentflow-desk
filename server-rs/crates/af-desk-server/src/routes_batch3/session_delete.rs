@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use af_desk_db::DbError;
 use http_body_util::Full;
@@ -87,6 +88,18 @@ pub(super) async fn handle_delete_session(
             )
             .await;
             remove_deleted_session_files(ctx.data_dir, &session_id);
+            let vault_for_del = ctx.state.vault();
+            let db_sr_del = Arc::clone(ctx.db);
+            let sid_sr_del = session_id.clone();
+            let _ = run_db(&db_sr_del, move |db| {
+                let _ = crate::secret_requests::cleanup_session_secret_requests(
+                    db,
+                    vault_for_del.as_deref(),
+                    &sid_sr_del,
+                );
+                Ok(())
+            })
+            .await;
             let mut repo_candidates = Vec::new();
             if let Some(ref wt) = deleted.worktree_path {
                 repo_candidates.push(PathBuf::from(wt));

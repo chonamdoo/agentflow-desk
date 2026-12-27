@@ -1,0 +1,1439 @@
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use desk_protocol::live_surface::{
+    LiveSurfaceFrameHeader, LiveSurfaceKey, LiveSurfaceNormalizedPoint, LiveSurfacePauseReason,
+    LiveSurfaceState, LiveSurfaceStream, LiveSurfaceStreamEvent, LiveSurfaceViewerMode,
+};
+use desk_protocol::{Capabilities, DeskClient};
+use gpui::{
+    App, Bounds, Context, Div, Entity, FontWeight, MouseButton, Pixels, Point, SharedString,
+    Stateful, Task, div, prelude::*, px, rgb, rgba,
+};
+use tokio::runtime::Runtime;
+use tokio::task::AbortHandle;
+
+use super::frame::{LiveSurfaceFrame, map_bounds_point_to_normalized};
+use super::state::{
+    LiveSurfacePanelMode, LiveSurfaceViewState, surface_kind_label_ko, surface_state_label_ko,
+};
+use crate::features::qa::browser_field::{BrowserField, FieldSubmitted};
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{
+    StatusTone, ThemeMode, ThemePalette, border, dim, opacity, primary_action_style, radius, space,
+    status_pill, type_scale,
+};
+
+const LIST_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const RECONNECT_DELAY: Duration = Duration::from_secs(1);
+const MAX_RECONNECT_ATTEMPTS: u32 = 5;
+const DEFAULT_MAX_FPS: u8 = 15;
+
+pub type PanelOpenHandler = Arc<dyn Fn() + Send + Sync>;
+pub type PanelCloseHandler = Arc<dyn Fn() + Send + Sync>;
+
+pub struct LiveSurfacePanel {
+    pub state: LiveSurfaceViewState,
+    frame: Option<LiveSurfaceFrame>,
+    stream: Option<LiveSurfaceStream>,
+    stream_task: Option<Task<()>>,
+    connect_abort: Option<AbortHandle>,
+    list_task: Option<Task<()>>,
+    poll_timer_task: Option<Task<()>>,
+    reconnect_task: Option<Task<()>>,
+    list_in_flight: bool,
+    deleting_surface_id: Option<String>,
+    reconnect_attempts: u32,
+    stream_paused_for_hidden: bool,
+    panel_visible: bool,
+    stream_gen: u64,
+    list_gen: u64,
+    input_seq: u64,
+    client_slot: Option<Arc<Mutex<Option<DeskClient>>>>,
+    runtime: Option<Arc<Runtime>>,
+    theme: ThemeMode,
+    text_field: Entity<BrowserField>,
+    on_expand: Option<PanelOpenHandler>,
+    on_collapse: Option<PanelCloseHandler>,
+}
+
+impl LiveSurfacePanel {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let text_field = cx.new(|cx| BrowserField::new("기기에 보낼 텍스트", cx));
+        cx.subscribe(&text_field, |this, _, _: &FieldSubmitted, cx| {
+            this.send_text_from_field(cx);
+        })
+        .detach();
+        cx.on_release(|this, cx| this.teardown_stream(cx)).detach();
+
+        Self {
+            state: LiveSurfaceViewState::default(),
+            frame: None,
+            stream: None,
+            stream_task: None,
+            connect_abort: None,
+            list_task: None,
+            poll_timer_task: None,
+            reconnect_task: None,
+            list_in_flight: false,
+            deleting_surface_id: None,
+            reconnect_attempts: 0,
+            stream_paused_for_hidden: false,
+            panel_visible: true,
+            stream_gen: 0,
+            list_gen: 0,
+            input_seq: 0,
+            client_slot: None,
+            runtime: None,
+            theme: ThemeMode::Dark,
+            text_field,
+            on_expand: None,
+            on_collapse: None,
+        }
+    }
+
+    pub fn set_backend_context(
+        &mut self,
+        client_slot: Arc<Mutex<Option<DeskClient>>>,
+        runtime: Arc<Runtime>,
+    ) {
+        self.client_slot = Some(client_slot);
+        self.runtime = Some(runtime);
+    }
+
+    pub fn set_panel_handlers(
+        &mut self,
+        on_expand: PanelOpenHandler,
+        on_collapse: PanelCloseHandler,
+    ) {
+        self.on_expand = Some(on_expand);
+        self.on_collapse = Some(on_collapse);
+    }
+
+    pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme != mode {
+            self.theme = mode;
+            self.text_field
+                .update(cx, |field, cx| field.set_theme(mode, cx));
+            cx.notify();
+        }
+    }
+
+    pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
+        if self.state.capabilities == capabilities {
+            return;
+        }
+        self.state.capabilities = capabilities;
+        if !self.state.has_live_surface_capability() {
+            self.teardown_stream(cx);
+            self.stop_list_polling();
+            self.state.surfaces.clear();
+            self.state.active_surface_id = None;
+            self.state.mode = LiveSurfacePanelMode::Hidden;
+            self.state.reset_stream_fields();
+            if let Some(callback) = self.on_collapse.clone() {
+                callback();
+            }
+            cx.notify();
+            return;
+        }
+        if !self.state.has_remote_control_capability() && self.state.holds_local_control_lease {
+            let epoch = self.state.control_epoch;
+            self.state.holds_local_control_lease = false;
+            self.state.pending_claim_request = false;
+            if let Some(stream) = &self.stream {
+                let _ = stream.release_control(epoch);
+            }
+        }
+        if self.state.apply_capabilities_filter() {
+            self.teardown_stream(cx);
+            if self.state.active_surface_id.is_some()
+                && self.state.mode != LiveSurfacePanelMode::Hidden
+            {
+                self.ensure_stream_connected(cx);
+            } else if let Some(callback) = self.on_collapse.clone() {
+                callback();
+            }
+        }
+        if self.state.session_id.is_some() && !self.list_in_flight && self.poll_timer_task.is_none()
+        {
+            self.refresh_list(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_session(
+        &mut self,
+        next_session_id: Option<String>,
+        connection_generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.session_id == next_session_id
+            && self.state.connection_generation == connection_generation
+        {
+            return;
+        }
+        self.teardown_stream(cx);
+        self.stop_list_polling();
+        self.list_gen = self.list_gen.wrapping_add(1);
+        self.deleting_surface_id = None;
+        self.reconnect_attempts = 0;
+        self.text_field
+            .update(cx, |field, cx| field.set_text("", cx));
+        self.state
+            .reset_for_session(next_session_id.clone(), connection_generation);
+        if let Some(callback) = self.on_collapse.clone() {
+            callback();
+        }
+        if next_session_id.is_some() && self.state.has_live_surface_capability() {
+            self.refresh_list(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_panel_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.panel_visible == visible {
+            return;
+        }
+        self.panel_visible = visible;
+        self.sync_stream_pause_state(cx);
+    }
+
+    pub fn sync_after_slot_collapse(&mut self, cx: &mut Context<Self>) {
+        self.sync_stream_pause_state(cx);
+        cx.notify();
+    }
+
+    pub fn expand_to_right_panel(&mut self, cx: &mut Context<Self>) {
+        self.state.expand_to_right_panel();
+        if self.state.mode == LiveSurfacePanelMode::RightPanel {
+            if let Some(callback) = self.on_expand.clone() {
+                callback();
+            }
+            self.ensure_stream_connected(cx);
+            self.sync_stream_pause_state(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn collapse_to_pip(&mut self, cx: &mut Context<Self>) {
+        self.state.collapse_to_pip();
+        if let Some(callback) = self.on_collapse.clone() {
+            callback();
+        }
+        self.sync_stream_pause_state(cx);
+        cx.notify();
+    }
+
+    pub fn dismiss(&mut self, cx: &mut Context<Self>) {
+        self.teardown_stream(cx);
+        self.state.dismiss();
+        if let Some(callback) = self.on_collapse.clone() {
+            callback();
+        }
+        cx.notify();
+    }
+
+    pub fn reopen_pip(&mut self, cx: &mut Context<Self>) {
+        self.state.open_pip();
+        if self.state.mode == LiveSurfacePanelMode::Pip {
+            self.ensure_stream_connected(cx);
+            self.sync_stream_pause_state(cx);
+        }
+        cx.notify();
+    }
+
+    fn sync_stream_pause_state(&mut self, _cx: &mut Context<Self>) {
+        let should_pause = !self.panel_visible || self.state.mode == LiveSurfacePanelMode::Hidden;
+        if let Some(stream) = &self.stream {
+            if should_pause && !self.stream_paused_for_hidden {
+                let reason = if !self.panel_visible {
+                    LiveSurfacePauseReason::Backgrounded
+                } else {
+                    LiveSurfacePauseReason::Collapsed
+                };
+                if stream.pause(Some(reason)).is_ok() {
+                    self.stream_paused_for_hidden = true;
+                }
+            } else if !should_pause && self.stream_paused_for_hidden {
+                if stream.resume().is_ok() {
+                    self.stream_paused_for_hidden = false;
+                }
+            }
+        }
+    }
+
+    fn current_client(&self) -> Option<(DeskClient, Arc<Runtime>)> {
+        let slot = self.client_slot.as_ref()?;
+        let runtime = self.runtime.as_ref()?.clone();
+        let client = slot.lock().ok()?.clone()?;
+        Some((client, runtime))
+    }
+
+    fn next_input_id(&mut self, prefix: &str) -> String {
+        self.input_seq = self.input_seq.wrapping_add(1);
+        format!("{prefix}-{}", self.input_seq)
+    }
+
+    fn clear_frame(&mut self, cx: &mut App) {
+        if let Some(frame) = self.frame.take() {
+            cx.defer(move |cx| cx.drop_image(frame.image, None));
+        }
+    }
+
+    fn stop_list_polling(&mut self) {
+        self.list_task = None;
+        self.poll_timer_task = None;
+        self.list_in_flight = false;
+    }
+
+    fn teardown_stream(&mut self, cx: &mut App) {
+        self.stream_gen = self.stream_gen.wrapping_add(1);
+        self.stream_task = None;
+        self.reconnect_task = None;
+        self.stream_paused_for_hidden = false;
+        if let Some(handle) = self.connect_abort.take() {
+            handle.abort();
+        }
+        if let Some(stream) = self.stream.take() {
+            stream.close();
+        }
+        self.state.connected = false;
+        self.state.holds_local_control_lease = false;
+        self.state.pending_claim_request = false;
+        self.state.dropped_frames = 0;
+        self.clear_frame(cx);
+    }
+
+    fn schedule_next_poll(&mut self, cx: &mut Context<Self>) {
+        if self.state.session_id.is_none() || !self.state.has_live_surface_capability() {
+            self.poll_timer_task = None;
+            return;
+        }
+        self.poll_timer_task = Some(cx.spawn(async move |panel, cx| {
+            cx.background_executor().timer(LIST_POLL_INTERVAL).await;
+            let _ = panel.update(cx, |this, cx| {
+                this.poll_timer_task = None;
+                if this.state.session_id.is_some()
+                    && this.state.has_live_surface_capability()
+                    && !this.list_in_flight
+                {
+                    this.refresh_list(cx);
+                }
+            });
+        }));
+    }
+
+    fn schedule_reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.reconnect_task.is_some()
+            || self.state.active_surface_id.is_none()
+            || self.deleting_surface_id == self.state.active_surface_id
+            || self.state.mode == LiveSurfacePanelMode::Hidden
+            || !self.state.has_live_surface_capability()
+        {
+            return;
+        }
+        if self.reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
+            self.state.state = LiveSurfaceState::Error;
+            self.state.error_message =
+                Some("실행 화면에 다시 연결하지 못했어요. 새로고침해 주세요.".to_owned());
+            cx.notify();
+            return;
+        }
+        self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
+        let delay = RECONNECT_DELAY;
+        let req_sid = self.state.session_id.clone();
+        let req_conn_gen = self.state.connection_generation;
+        let req_surface_id = self.state.active_surface_id.clone();
+        self.reconnect_task = Some(cx.spawn(async move |panel, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = panel.update(cx, |this, cx| {
+                this.reconnect_task = None;
+                if this.state.session_id == req_sid
+                    && this.state.connection_generation == req_conn_gen
+                    && this.state.active_surface_id == req_surface_id
+                    && this.state.mode != LiveSurfacePanelMode::Hidden
+                    && this.state.has_live_surface_capability()
+                {
+                    this.ensure_stream_connected(cx);
+                }
+            });
+        }));
+    }
+
+    pub fn refresh_list(&mut self, cx: &mut Context<Self>) {
+        if self.list_in_flight || !self.state.has_live_surface_capability() {
+            return;
+        }
+        let Some(session_id) = self.state.session_id.clone() else {
+            return;
+        };
+        let Some((client, runtime)) = self.current_client() else {
+            self.schedule_next_poll(cx);
+            return;
+        };
+        self.list_in_flight = true;
+        self.poll_timer_task = None;
+        self.list_gen = self.list_gen.wrapping_add(1);
+        let req_gen = self.list_gen;
+        let req_conn_gen = self.state.connection_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        let req_sid = session_id.clone();
+        runtime.spawn(async move {
+            let result = client.list_live_surfaces(&req_sid).await;
+            let _ = tx.send(result).await;
+        });
+        self.list_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = rx.recv().await;
+            let _ = this.update(cx, |panel, cx| {
+                if panel.list_gen != req_gen
+                    || panel.state.session_id.as_deref() != Some(&session_id)
+                    || panel.state.connection_generation != req_conn_gen
+                {
+                    return;
+                }
+                panel.list_in_flight = false;
+                panel.list_task = None;
+                if let Ok(result) = outcome {
+                    match result {
+                        Ok(mut list) => {
+                            if let Some(deleting_id) = panel.deleting_surface_id.as_deref() {
+                                list.surfaces.retain(|s| s.surface_id != deleting_id);
+                            }
+                            let active_changed =
+                                panel
+                                    .state
+                                    .apply_surface_list(&session_id, req_conn_gen, list);
+                            if panel.state.active_surface_id.is_none() {
+                                panel.teardown_stream(cx);
+                                if let Some(callback) = panel.on_collapse.clone() {
+                                    callback();
+                                }
+                            } else if active_changed {
+                                panel.teardown_stream(cx);
+                                if panel.state.mode != LiveSurfacePanelMode::Hidden {
+                                    panel.ensure_stream_connected(cx);
+                                }
+                            } else if panel.state.mode != LiveSurfacePanelMode::Hidden
+                                && panel.stream.is_none()
+                                && panel.stream_task.is_none()
+                                && panel.reconnect_task.is_none()
+                            {
+                                panel.ensure_stream_connected(cx);
+                            }
+                        }
+                        Err(err) => {
+                            panel.state.apply_api_error(&err);
+                        }
+                    }
+                }
+                panel.schedule_next_poll(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn ensure_stream_connected(&mut self, cx: &mut Context<Self>) {
+        if self.stream.is_some()
+            || self.stream_task.is_some()
+            || !self.state.has_live_surface_capability()
+        {
+            return;
+        }
+        let Some(surface_id) = self.state.active_surface_id.clone() else {
+            return;
+        };
+        if self.deleting_surface_id.as_deref() == Some(&surface_id) {
+            return;
+        }
+        let Some((client, runtime)) = self.current_client() else {
+            return;
+        };
+        let viewer_mode = match self.state.mode {
+            LiveSurfacePanelMode::RightPanel => LiveSurfaceViewerMode::Expanded,
+            LiveSurfacePanelMode::Pip | LiveSurfacePanelMode::Hidden => LiveSurfaceViewerMode::Pip,
+        };
+        self.reconnect_task = None;
+        self.stream_gen = self.stream_gen.wrapping_add(1);
+        let cur_stream_gen = self.stream_gen;
+        let cur_conn_gen = self.state.connection_generation;
+        self.state.state = LiveSurfaceState::Starting;
+        self.state.error_message = None;
+        let (tx, rx) = async_channel::bounded(16);
+        let sid = surface_id.clone();
+        let join = runtime.spawn(async move {
+            let ticket = match client.issue_live_surface_ticket(&sid).await {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = tx.send(StreamSignal::TicketFailed(err)).await;
+                    return;
+                }
+            };
+            let (stream, mut events) =
+                match LiveSurfaceStream::connect(&client, &ticket, viewer_mode, DEFAULT_MAX_FPS)
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = tx.send(StreamSignal::ConnectFailed(err)).await;
+                        return;
+                    }
+                };
+            let _ = tx
+                .send(StreamSignal::Opened(Arc::new(Mutex::new(Some(stream)))))
+                .await;
+            while let Some(ev) = events.recv().await {
+                if tx.send(StreamSignal::Event(ev)).await.is_err() {
+                    break;
+                }
+            }
+            let _ = tx.send(StreamSignal::ChannelEnded).await;
+        });
+        self.connect_abort = Some(join.abort_handle());
+        self.stream_task = Some(cx.spawn(async move |this, cx| {
+            while let Ok(signal) = rx.recv().await {
+                let keep_going = this
+                    .update(cx, |panel, cx| {
+                        if panel.stream_gen != cur_stream_gen
+                            || panel.state.connection_generation != cur_conn_gen
+                            || panel.state.active_surface_id.as_deref() != Some(&surface_id)
+                        {
+                            if let StreamSignal::Opened(slot) = signal
+                                && let Ok(mut guard) = slot.lock()
+                                && let Some(s) = guard.take()
+                            {
+                                s.close();
+                            }
+                            return false;
+                        }
+                        match signal {
+                            StreamSignal::TicketFailed(err) | StreamSignal::ConnectFailed(err) => {
+                                panel.connect_abort = None;
+                                panel.stream_task = None;
+                                panel.clear_frame(cx);
+                                panel.state.connected = false;
+                                panel.state.holds_local_control_lease = false;
+                                panel.state.pending_claim_request = false;
+                                panel.state.state = LiveSurfaceState::Error;
+                                panel.state.apply_api_error(&err);
+                                cx.notify();
+                                return false;
+                            }
+                            StreamSignal::Opened(slot) => {
+                                panel.connect_abort = None;
+                                if let Ok(mut guard) = slot.lock() {
+                                    panel.stream = guard.take();
+                                }
+                                panel.stream_paused_for_hidden = false;
+                                panel.sync_stream_pause_state(cx);
+                            }
+                            StreamSignal::Event(ev) => {
+                                panel.handle_stream_event(ev, cur_stream_gen, cur_conn_gen, cx);
+                            }
+                            StreamSignal::ChannelEnded => {
+                                panel.handle_stream_lost(cx);
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn handle_stream_lost(&mut self, cx: &mut Context<Self>) {
+        self.connect_abort = None;
+        self.stream_task = None;
+        self.stream_paused_for_hidden = false;
+        if let Some(stream) = self.stream.take() {
+            stream.close();
+        }
+        self.clear_frame(cx);
+        self.state.connected = false;
+        self.state.holds_local_control_lease = false;
+        self.state.pending_claim_request = false;
+        if self.state.state != LiveSurfaceState::Ended {
+            self.state.state = LiveSurfaceState::Reconnecting;
+            self.schedule_reconnect(cx);
+        }
+        cx.notify();
+    }
+
+    fn handle_stream_event(
+        &mut self,
+        event: LiveSurfaceStreamEvent,
+        cur_stream_gen: u64,
+        cur_conn_gen: u64,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            LiveSurfaceStreamEvent::Connected => {
+                self.state.connected = true;
+                self.state.error_message = None;
+            }
+            LiveSurfaceStreamEvent::ServerMessage(msg) => {
+                if matches!(
+                    msg,
+                    desk_protocol::live_surface::LiveSurfaceServerMessage::Ready(_)
+                ) {
+                    self.reconnect_attempts = 0;
+                }
+                let effect = self.state.apply_server_event(msg);
+                if effect.discard_frame {
+                    self.clear_frame(cx);
+                }
+                if effect.disconnect {
+                    self.connect_abort = None;
+                    self.stream_task = None;
+                    self.reconnect_task = None;
+                    self.stream_paused_for_hidden = false;
+                    if let Some(stream) = self.stream.take() {
+                        stream.close();
+                    }
+                }
+                if effect.surface_ended
+                    && let Some(id) = self.state.active_surface_id.clone()
+                {
+                    let selected_next = self.state.remove_surface(&id);
+                    if selected_next {
+                        self.teardown_stream(cx);
+                        if self.state.mode != LiveSurfacePanelMode::Hidden {
+                            self.ensure_stream_connected(cx);
+                        }
+                    } else if self.state.active_surface_id.is_none()
+                        && let Some(callback) = self.on_collapse.clone()
+                    {
+                        callback();
+                    }
+                }
+            }
+            LiveSurfaceStreamEvent::Frame { header, payload } => {
+                if self.state.is_blocked_display() || header.generation < self.state.generation {
+                    if let Some(stream) = &self.stream {
+                        let _ = stream.send_frame_ack(header.generation, header.frame_seq, Some(1));
+                    }
+                    self.state.dropped_frames = self.state.dropped_frames.saturating_add(1);
+                    return;
+                }
+                self.decode_and_apply_frame(header, payload, cur_stream_gen, cur_conn_gen, cx);
+            }
+            LiveSurfaceStreamEvent::Closed { .. } => {
+                self.handle_stream_lost(cx);
+                return;
+            }
+            LiveSurfaceStreamEvent::Error(_) => {
+                self.state.error_message =
+                    Some("실행 화면 스트림 연결이 불안정해요. 다시 연결해 주세요.".to_owned());
+                self.clear_frame(cx);
+                self.state.holds_local_control_lease = false;
+                self.state.pending_claim_request = false;
+            }
+        }
+        cx.notify();
+    }
+
+    fn decode_and_apply_frame(
+        &mut self,
+        header: LiveSurfaceFrameHeader,
+        payload: Vec<u8>,
+        cur_stream_gen: u64,
+        cur_conn_gen: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let Some(surface_id) = self.state.active_surface_id.clone() else {
+            return;
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        runtime.spawn_blocking(move || {
+            let decoded = LiveSurfaceFrame::decode(header, &payload).ok();
+            let _ = tx.send_blocking(decoded);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(maybe_frame) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |panel, cx| {
+                if panel.stream_gen != cur_stream_gen
+                    || panel.state.connection_generation != cur_conn_gen
+                    || panel.state.active_surface_id.as_deref() != Some(&surface_id)
+                {
+                    if let Some(frame) = maybe_frame {
+                        cx.defer(move |cx| cx.drop_image(frame.image, None));
+                    }
+                    return;
+                }
+                let Some(decoded) = maybe_frame else {
+                    panel.state.dropped_frames = panel.state.dropped_frames.saturating_add(1);
+                    if let Some(stream) = &panel.stream {
+                        let _ = stream.send_frame_ack(header.generation, header.frame_seq, Some(1));
+                    }
+                    return;
+                };
+                if !panel.state.connected
+                    || panel.state.is_blocked_display()
+                    || decoded.generation < panel.state.generation
+                {
+                    cx.defer(move |cx| cx.drop_image(decoded.image, None));
+                    if let Some(stream) = &panel.stream {
+                        let _ = stream.send_frame_ack(header.generation, header.frame_seq, Some(1));
+                    }
+                    return;
+                }
+                let dropped = panel.state.dropped_frames;
+                panel.state.dropped_frames = 0;
+                panel.state.generation = decoded.generation;
+                panel.state.promote_live_on_frame();
+                panel.clear_frame(cx);
+                panel.frame = Some(decoded);
+                if let Some(stream) = &panel.stream {
+                    let _ = stream.send_frame_ack(
+                        header.generation,
+                        header.frame_seq,
+                        (dropped > 0).then_some(dropped),
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reconnect(&mut self, cx: &mut Context<Self>) {
+        self.reconnect_attempts = 0;
+        self.teardown_stream(cx);
+        self.refresh_list(cx);
+        self.ensure_stream_connected(cx);
+        cx.notify();
+    }
+
+    fn select_surface(&mut self, surface_id: String, cx: &mut Context<Self>) {
+        if self.state.select_surface(&surface_id) {
+            self.reconnect_attempts = 0;
+            self.teardown_stream(cx);
+            self.text_field
+                .update(cx, |field, cx| field.set_text("", cx));
+            self.ensure_stream_connected(cx);
+            cx.notify();
+        }
+    }
+
+    fn delete_active_surface(&mut self, cx: &mut Context<Self>) {
+        let Some(surface_id) = self.state.active_surface_id.clone() else {
+            return;
+        };
+        let Some(req_sid) = self.state.session_id.clone() else {
+            return;
+        };
+        let req_conn_gen = self.state.connection_generation;
+        let Some((client, runtime)) = self.current_client() else {
+            return;
+        };
+        self.teardown_stream(cx);
+        self.deleting_surface_id = Some(surface_id.clone());
+        let (tx, rx) = async_channel::bounded(1);
+        let sid = surface_id.clone();
+        runtime.spawn(async move {
+            let res = client.delete_live_surface(&sid).await;
+            let _ = tx.send(res).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |panel, cx| {
+                if panel.deleting_surface_id.as_deref() == Some(&surface_id) {
+                    panel.deleting_surface_id = None;
+                }
+                if panel.state.session_id.as_deref() != Some(&req_sid)
+                    || panel.state.connection_generation != req_conn_gen
+                    || panel.state.active_surface_id.as_deref() != Some(&surface_id)
+                {
+                    return;
+                }
+                match res {
+                    Ok(_) => {
+                        let selected_next = panel.state.remove_surface(&surface_id);
+                        if selected_next {
+                            panel.teardown_stream(cx);
+                            if panel.state.mode != LiveSurfacePanelMode::Hidden {
+                                panel.ensure_stream_connected(cx);
+                            }
+                        } else if panel.state.active_surface_id.is_none()
+                            && let Some(callback) = panel.on_collapse.clone()
+                        {
+                            callback();
+                        }
+                    }
+                    Err(err) => {
+                        panel.state.apply_api_error(&err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_control(&mut self, cx: &mut Context<Self>) {
+        if self.state.holds_local_control_lease {
+            let epoch = self.state.control_epoch;
+            self.state.holds_local_control_lease = false;
+            self.state.pending_claim_request = false;
+            if let Some(stream) = &self.stream {
+                let _ = stream.release_control(epoch);
+            }
+        } else if self.state.can_claim_control() {
+            let req_id = self.next_input_id("ctrl");
+            let expected = Some(self.state.control_epoch);
+            self.state.pending_claim_request = true;
+            if let Some(stream) = &self.stream {
+                let _ = stream.claim_control(&req_id, expected);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_canvas_click(
+        &mut self,
+        pos: Point<Pixels>,
+        bounds: Option<Bounds<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(point) = self.map_event_point(pos, bounds) else {
+            return;
+        };
+        let input_id = self.next_input_id("tap");
+        if let Some(input) = self.state.build_tap_input(point, input_id)
+            && let Some(stream) = &self.stream
+        {
+            let _ = stream.send_input(input);
+        }
+        cx.notify();
+    }
+
+    fn handle_canvas_scroll(
+        &mut self,
+        pos: Point<Pixels>,
+        bounds: Option<Bounds<Pixels>>,
+        delta_x: f64,
+        delta_y: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(point) = self.map_event_point(pos, bounds) else {
+            return;
+        };
+        let input_id = self.next_input_id("scroll");
+        if let Some(input) = self
+            .state
+            .build_scroll_input(point, delta_x, delta_y, input_id)
+            && let Some(stream) = &self.stream
+        {
+            let _ = stream.send_input(input);
+        }
+        cx.notify();
+    }
+
+    fn map_event_point(
+        &self,
+        pos: Point<Pixels>,
+        bounds: Option<Bounds<Pixels>>,
+    ) -> Option<LiveSurfaceNormalizedPoint> {
+        let bounds = bounds?;
+        let frame = self.frame.as_ref()?;
+        let click_x = (pos.x - bounds.origin.x).to_f64();
+        let click_y = (pos.y - bounds.origin.y).to_f64();
+        map_bounds_point_to_normalized(
+            click_x,
+            click_y,
+            bounds.size.width.to_f64(),
+            bounds.size.height.to_f64(),
+            f64::from(frame.width),
+            f64::from(frame.height),
+        )
+    }
+
+    fn send_key(&mut self, key: LiveSurfaceKey, cx: &mut Context<Self>) {
+        let input_id = self.next_input_id("key");
+        if let Some(input) = self.state.build_key_input(key, input_id)
+            && let Some(stream) = &self.stream
+        {
+            let _ = stream.send_input(input);
+        }
+        cx.notify();
+    }
+
+    fn send_text_from_field(&mut self, cx: &mut Context<Self>) {
+        let field = self.text_field.read(cx);
+        let text = field.text().to_owned();
+        let is_composing = field.is_composing();
+        let input_id = self.next_input_id("txt");
+        match self.state.build_text_input(&text, is_composing, input_id) {
+            Ok(input) => {
+                if let Some(stream) = &self.stream {
+                    if stream.send_input(input).is_ok() {
+                        self.state.text_notice = None;
+                        self.text_field
+                            .update(cx, |field, cx| field.set_text("", cx));
+                    } else {
+                        self.state.text_notice =
+                            Some("연결이 끊겨 입력을 보내지 못했어요.".to_owned());
+                    }
+                }
+            }
+            Err(msg) => {
+                self.state.text_notice = Some(msg.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
+    fn status_tone(&self) -> StatusTone {
+        match self.state.state {
+            LiveSurfaceState::Live => StatusTone::Done,
+            LiveSurfaceState::Starting | LiveSurfaceState::Reconnecting => StatusTone::Running,
+            LiveSurfaceState::Paused => StatusTone::Needs,
+            LiveSurfaceState::Error => StatusTone::Failed,
+            LiveSurfaceState::Ended | LiveSurfaceState::Unknown => StatusTone::Idle,
+        }
+    }
+
+    pub fn render_pip(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if !self.state.has_live_surface_capability() {
+            return None;
+        }
+        let active = self.state.active_surface()?;
+        if self.state.mode == LiveSurfacePanelMode::Hidden {
+            let label = format!("실행 화면 열기 · {}", active.display_name);
+            return Some(
+                div()
+                    .id("live-surface-reopen-chip")
+                    .occlude()
+                    .cursor_pointer()
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::PILL))
+                    .border_1()
+                    .border_color(rgb(palette.card_border))
+                    .bg(rgb(palette.surface_card))
+                    .shadow(palette.lift_2())
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.text_primary))
+                    .child(label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reopen_pip(cx);
+                    })),
+            );
+        }
+        if self.state.mode != LiveSurfacePanelMode::Pip {
+            return None;
+        }
+        let kind_label = surface_kind_label_ko(active.kind);
+        let state_label = surface_state_label_ko(self.state.state);
+        let title = active.display_name.clone();
+        let tone = self.status_tone();
+
+        let preview = if self.state.can_render_frame()
+            && let Some(frame) = &self.frame
+        {
+            div()
+                .w_full()
+                .h(px(dim::legacy::D140))
+                .bg(rgb(palette.surface_sunk))
+                .overflow_hidden()
+                .child(frame.render(|_| {}))
+        } else {
+            div()
+                .w_full()
+                .h(px(dim::legacy::D140))
+                .bg(rgb(palette.surface_sunk))
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(space::S2U))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.text_secondary))
+                .text_center()
+                .child(self.state.placeholder_text_ko())
+        };
+
+        let card = div()
+            .id("live-surface-pip")
+            .occlude()
+            .w(px(dim::legacy::D248))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(radius::LG))
+            .border_1()
+            .border_color(rgb(palette.card_border))
+            .bg(rgb(palette.surface_card))
+            .shadow(palette.lift_2())
+            .child(
+                div()
+                    .w_full()
+                    .px(px(space::S2U))
+                    .py(px(space::S1_5U))
+                    .border_b_1()
+                    .border_color(rgb(palette.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S1U))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.text_primary))
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.text_tertiary))
+                                    .child(kind_label),
+                            ),
+                    )
+                    .child(status_pill(palette, "·", state_label, tone)),
+            )
+            .child(preview)
+            .child(
+                div()
+                    .w_full()
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .border_t_1()
+                    .border_color(rgb(palette.border_subtle))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S1U))
+                    .child(
+                        small_action_button("live-surface-pip-expand", "크게 보기", true, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.expand_to_right_panel(cx);
+                            })),
+                    )
+                    .child(
+                        small_action_button("live-surface-pip-close", "닫기", true, palette)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dismiss(cx);
+                            })),
+                    ),
+            );
+        Some(card)
+    }
+
+    pub fn render_right_panel(
+        &mut self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active_title = self
+            .state
+            .active_surface()
+            .map(|s| s.display_name.clone())
+            .unwrap_or_else(|| "실시간 실행 화면".to_owned());
+        let active_subtitle = self
+            .state
+            .active_surface()
+            .and_then(|s| s.subtitle.clone())
+            .unwrap_or_default();
+        let active_kind = self
+            .state
+            .active_surface()
+            .map(|s| surface_kind_label_ko(s.kind))
+            .unwrap_or("실행 화면");
+        let state_label = surface_state_label_ko(self.state.state);
+        let tone = self.status_tone();
+
+        let header = div()
+            .w_full()
+            .px(px(space::S3U))
+            .py(px(space::S2U))
+            .border_b_1()
+            .border_color(rgb(palette.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::BODY))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.text_primary))
+                                    .truncate()
+                                    .child(active_title),
+                            )
+                            .child(status_pill(palette, "·", state_label, tone)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.text_tertiary))
+                            .truncate()
+                            .child(if active_subtitle.is_empty() {
+                                active_kind.to_owned()
+                            } else {
+                                format!("{active_kind} · {active_subtitle}")
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1U))
+                    .flex_shrink_0()
+                    .child(
+                        icon_button("live-surface-reconnect", IconName::Refresh, palette)
+                            .on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))),
+                    )
+                    .child(
+                        small_action_button("live-surface-collapse", "PiP로 접기", true, palette)
+                            .on_click(cx.listener(|this, _, _, cx| this.collapse_to_pip(cx))),
+                    )
+                    .child(
+                        icon_button("live-surface-close", IconName::Close, palette)
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))),
+                    ),
+            );
+
+        let selector_row = (self.state.surfaces.len() > 1).then(|| {
+            let mut row = div()
+                .w_full()
+                .px(px(space::S3U))
+                .py(px(space::S1U))
+                .border_b_1()
+                .border_color(rgb(palette.border_subtle))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1U));
+            let active_id = self.state.active_surface_id.clone();
+            for surface in &self.state.surfaces {
+                let is_active = active_id.as_deref() == Some(surface.surface_id.as_str());
+                let sid = surface.surface_id.clone();
+                let label = surface.display_name.clone();
+                let chip_id: SharedString = format!("live-surface-select-{sid}").into();
+                let chip = div()
+                    .id(chip_id)
+                    .cursor_pointer()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
+                    .rounded(px(radius::PILL))
+                    .border_1()
+                    .border_color(rgb(if is_active {
+                        palette.ring
+                    } else {
+                        palette.border_subtle
+                    }))
+                    .bg(rgb(if is_active {
+                        palette.sel
+                    } else {
+                        palette.surface_card
+                    }))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.text_primary))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_surface(sid.clone(), cx);
+                    }));
+                row = row.child(chip);
+            }
+            row
+        });
+
+        let error_banner = self.state.error_message.as_ref().map(|msg| {
+            div()
+                .w_full()
+                .px(px(space::S3U))
+                .py(px(space::S1_5U))
+                .bg(rgba(palette.refusal))
+                .border_b_1()
+                .border_color(rgb(palette.failed))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.text_primary))
+                .child(msg.clone())
+        });
+
+        let measured = Rc::new(Cell::new(None));
+        let click_bounds = measured.clone();
+        let wheel_bounds = measured.clone();
+        let viewport = if self.state.can_render_frame()
+            && let Some(frame) = &self.frame
+        {
+            let observer = measured.clone();
+            div()
+                .id("live-surface-viewport")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(rgb(palette.surface_sunk))
+                .overflow_hidden()
+                .when(self.state.can_send_input(), |el| el.cursor_pointer())
+                .child(frame.render(move |bounds| {
+                    observer.set(Some(bounds));
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                        this.handle_canvas_click(event.position, click_bounds.get(), cx);
+                    }),
+                )
+                .on_scroll_wheel(
+                    cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
+                        let delta_x = event.delta.pixel_delta(px(type_scale::LH_BODY)).x.to_f64();
+                        let delta_y = event.delta.pixel_delta(px(type_scale::LH_BODY)).y.to_f64();
+                        this.handle_canvas_scroll(
+                            event.position,
+                            wheel_bounds.get(),
+                            -delta_x,
+                            -delta_y,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
+        } else {
+            div()
+                .id("live-surface-viewport-placeholder")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(rgb(palette.surface_sunk))
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(space::S3U))
+                .text_size(px(type_scale::UI))
+                .text_color(rgb(palette.text_secondary))
+                .text_center()
+                .child(self.state.placeholder_text_ko())
+        };
+
+        let remote_control_allowed =
+            self.state.can_control && self.state.has_remote_control_capability();
+        let is_controlling = self.state.holds_local_control_lease;
+        let control_label = if is_controlling {
+            "제어 놓기"
+        } else if self.state.can_claim_control() {
+            "제어 넘겨받기"
+        } else {
+            "보기 전용"
+        };
+        let control_enabled = is_controlling || self.state.can_claim_control();
+        let (action_bg, action_fg) = primary_action_style(palette, control_enabled);
+
+        let control_bar = div()
+            .w_full()
+            .px(px(space::S3U))
+            .py(px(space::S1_5U))
+            .border_t_1()
+            .border_color(rgb(palette.border_subtle))
+            .flex()
+            .items_center()
+            .gap(px(space::S1U))
+            .child(
+                div()
+                    .id("live-surface-control-toggle")
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::MD))
+                    .bg(action_bg)
+                    .text_size(px(type_scale::XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(action_fg)
+                    .when(control_enabled, |el| el.cursor_pointer())
+                    .when(!control_enabled, |el| el.opacity(opacity::DISABLED))
+                    .child(control_label)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_control(cx);
+                    })),
+            )
+            .child(
+                small_action_button("live-surface-delete", "종료", true, palette).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.delete_active_surface(cx);
+                    }),
+                ),
+            );
+
+        let key_bar = remote_control_allowed.then(|| {
+            let can_keys = self.state.can_send_input();
+            let mut row = div()
+                .w_full()
+                .px(px(space::S3U))
+                .py(px(space::S1U))
+                .border_t_1()
+                .border_color(rgb(palette.border_subtle))
+                .flex()
+                .items_center()
+                .gap(px(space::S1U));
+            if self.state.actions.home {
+                row = row.child(
+                    small_action_button("live-surface-key-home", "홈", can_keys, palette).on_click(
+                        cx.listener(|this, _, _, cx| this.send_key(LiveSurfaceKey::Home, cx)),
+                    ),
+                );
+            }
+            if self.state.supports_back_button() {
+                row = row.child(
+                    small_action_button("live-surface-key-back", "뒤로", can_keys, palette)
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.send_key(LiveSurfaceKey::Back, cx)),
+                        ),
+                );
+            }
+            if self.state.actions.enter {
+                row = row.child(
+                    small_action_button("live-surface-key-enter", "엔터", can_keys, palette)
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.send_key(LiveSurfaceKey::Enter, cx)),
+                        ),
+                );
+            }
+            row
+        });
+
+        let text_bar = remote_control_allowed.then(|| {
+            let can_send = self.state.can_send_input() && self.state.actions.unicode_text;
+            let mut col = div()
+                .w_full()
+                .px(px(space::S3U))
+                .py(px(space::S1_5U))
+                .border_t_1()
+                .border_color(rgb(palette.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1U))
+                        .child(div().flex_1().min_w_0().child(self.text_field.clone()))
+                        .child(
+                            small_action_button(
+                                "live-surface-send-text",
+                                "입력",
+                                can_send,
+                                palette,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.send_text_from_field(cx);
+                            })),
+                        ),
+                );
+            if let Some(notice) = &self.state.text_notice {
+                col = col.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.text_secondary))
+                        .child(notice.clone()),
+                );
+            }
+            col
+        });
+
+        div()
+            .id("live-surface-right-panel")
+            .size_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(rgb(palette.s1))
+            .border_l_1()
+            .border_color(rgb(palette.line))
+            .child(header)
+            .when_some(selector_row, |el, row| el.child(row))
+            .when_some(error_banner, |el, banner| el.child(banner))
+            .child(viewport)
+            .child(control_bar)
+            .when_some(key_bar, |el, row| el.child(row))
+            .when_some(text_bar, |el, bar| el.child(bar))
+    }
+}
+
+enum StreamSignal {
+    TicketFailed(desk_protocol::DeskError),
+    ConnectFailed(desk_protocol::DeskError),
+    Opened(Arc<Mutex<Option<LiveSurfaceStream>>>),
+    Event(LiveSurfaceStreamEvent),
+    ChannelEnded,
+}
+
+fn small_action_button(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    palette: &'static ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::MD))
+        .border_1()
+        .border_color(rgb(palette.border_subtle))
+        .bg(rgb(palette.surface_card))
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(palette.text_primary))
+        .when(enabled, |el| el.cursor_pointer())
+        .when(!enabled, |el| el.opacity(opacity::DISABLED))
+        .child(label)
+}
+
+fn icon_button(id: &'static str, icon: IconName, palette: &'static ThemePalette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(border::HAIRLINE + space::S5U))
+        .rounded(px(radius::MD))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .border_1()
+        .border_color(rgb(palette.border_subtle))
+        .bg(rgb(palette.surface_card))
+        .child(icon_svg(
+            icon,
+            space::S3U,
+            rgb(palette.text_secondary).into(),
+        ))
+}

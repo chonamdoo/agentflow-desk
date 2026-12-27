@@ -583,6 +583,7 @@ impl ServerState {
                         opened.seed_initial_provider_policy_before_clients(dir),
                     );
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
+                    crate::session_todos_fallback::cleanup_stale_fallback_todo_mcp_files(dir);
                     crate::work_items::cleanup_stale_side_chat_deliver_mcp_files(dir);
                     crate::work_items::cleanup_stale_secret_request_mcp_files(dir);
                     crate::secret_requests::cleanup_stale_secret_request_files_on_boot(dir);
@@ -1184,20 +1185,6 @@ impl ServerState {
                     shutdown_tx.subscribe(),
                 );
             }
-            if startup_plan.allows(StartupStep::SpawnStorageMaintenance)
-                && std::env::var("AFDESK_DISABLE_STORAGE_MAINTENANCE").as_deref() != Ok("1")
-                && let Some(maint_db) = &db
-            {
-                executed_startup_steps.push(StartupStep::SpawnStorageMaintenance);
-                crate::storage_maintenance_task::spawn_storage_maintenance(
-                    Arc::clone(maint_db),
-                    Arc::clone(&batch4_state),
-                    Arc::clone(&batch3_state.storage_gate),
-                    Arc::clone(&batch3_state.disk_guard),
-                    dir.clone(),
-                    shutdown_tx.subscribe(),
-                );
-            }
         }
         #[cfg(feature = "skills-sync")]
         let skills_sync = match (&data_dir, config.legacy_upstream.is_none()) {
@@ -1225,11 +1212,28 @@ impl ServerState {
         if let Some(ref opened_db) = db {
             let _ = crate::secret_requests::sweep_expired_secret_requests(
                 opened_db,
-                &vault,
+                Some(&vault),
                 boot_now_ms,
             );
         }
         batch3_state.set_vault(Some(Arc::clone(&vault)));
+        if let Some(dir) = &data_dir
+            && config.legacy_upstream.is_none()
+            && startup_plan.allows(StartupStep::SpawnStorageMaintenance)
+            && std::env::var("AFDESK_DISABLE_STORAGE_MAINTENANCE").as_deref() != Ok("1")
+            && let Some(maint_db) = &db
+        {
+            executed_startup_steps.push(StartupStep::SpawnStorageMaintenance);
+            crate::storage_maintenance_task::spawn_storage_maintenance(
+                Arc::clone(maint_db),
+                Arc::clone(&batch4_state),
+                Arc::clone(&batch3_state.storage_gate),
+                Arc::clone(&batch3_state.disk_guard),
+                dir.clone(),
+                Some(Arc::clone(&vault)),
+                shutdown_tx.subscribe(),
+            );
+        }
         if config.legacy_upstream.is_none() {
             let startup_boundaries = crate::personal_host::inspect_host_boundaries(
                 &config.host,

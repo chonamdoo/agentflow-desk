@@ -199,13 +199,13 @@ impl ServerVault {
     }
 }
 
-/// Strips `AFDESK_VAULT_KEY` from a `tokio::process::Command` child environment.
 pub fn secret_request_vault_key(session_id: &str, request_id: &str, field_name: &str) -> String {
     let raw = format!("{session_id}:{request_id}:{field_name}");
     let digest = af_redact::sha256_hex(raw.as_bytes());
     format!("sr.{}", &digest[..24])
 }
 
+/// Strips `AFDESK_VAULT_KEY` from a `tokio::process::Command` child environment.
 pub fn scrub_child_command_env(cmd: &mut tokio::process::Command) {
     cmd.env_remove(AFDESK_VAULT_KEY_ENV);
 }

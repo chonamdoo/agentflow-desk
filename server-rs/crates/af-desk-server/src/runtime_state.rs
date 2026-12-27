@@ -145,7 +145,7 @@ impl ExecEnvState {
 
     pub fn register_runtime_secret(&self, value: &str) {
         let trimmed = value.trim();
-        if trimmed.len() < 4 {
+        if trimmed.len() < 8 {
             return;
         }
         let mut guard = self

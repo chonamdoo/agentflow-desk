@@ -119,6 +119,33 @@ interface WorkspaceApi {
     @GET("/api/sessions/{id}")
     suspend fun session(@Tag host: HostBinding, @Path("id") id: String): Response<SessionDetailResponseDto>
 
+    @GET("/api/af/compositions")
+    suspend fun compositions(@Tag host: HostBinding, @Query("project") project: String): Response<JsonObject>
+
+    @PUT("/api/af/compositions/{id}")
+    suspend fun saveComposition(@Tag host: HostBinding, @Path("id") id: String, @Body body: JsonObject): Response<JsonObject>
+
+    @POST("/api/af/start")
+    suspend fun startRun(@Tag host: HostBinding, @Body body: JsonObject): Response<JsonObject>
+
+    @GET("/api/projects/{id}/github/prs")
+    suspend fun pullRequests(@Tag host: HostBinding, @Path("id") id: String, @Query("state") state: String): Response<JsonObject>
+
+    @POST("/api/projects/{id}/github/sync")
+    suspend fun syncPullRequests(@Tag host: HostBinding, @Path("id") id: String, @Body body: JsonObject): Response<JsonObject>
+
+    @GET("/api/prs/{id}")
+    suspend fun pullRequest(@Tag host: HostBinding, @Path("id") id: String, @Query("projectId") project: String): Response<JsonObject>
+
+    @POST("/api/prs/{id}/merge")
+    suspend fun mergePullRequest(@Tag host: HostBinding, @Path("id") id: String, @Body body: JsonObject): Response<JsonObject>
+
+    @POST("/api/sessions/{id}/git/commit")
+    suspend fun commit(@Tag host: HostBinding, @Path("id") id: String, @Body body: JsonObject): Response<JsonObject>
+
+    @POST("/api/sessions/{id}/git/push")
+    suspend fun push(@Tag host: HostBinding, @Path("id") id: String, @Body body: JsonObject): Response<JsonObject>
+
     @GET("/api/sessions/{id}/git/status")
     suspend fun changes(@Tag host: HostBinding, @Path("id") id: String): Response<WorkspaceStatusDto>
 

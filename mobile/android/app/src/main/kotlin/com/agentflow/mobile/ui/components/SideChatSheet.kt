@@ -16,6 +16,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -51,6 +52,7 @@ internal fun SideChatSheet(
     onNewQuestion: () -> Unit,
     onSend: () -> Unit,
     onDismiss: () -> Unit,
+    onInsertIntoParent: ((String) -> Unit)? = null,
 ) {
     NaraSheet(
         title = "잠깐 물어보기",
@@ -71,6 +73,7 @@ internal fun SideChatSheet(
             onEditDraft = onEditDraft,
             onSelectHistory = onSelectHistory,
             onNewQuestion = onNewQuestion,
+            onInsertIntoParent = onInsertIntoParent,
             modifier = Modifier.weight(1f, fill = false),
         )
     }
@@ -88,6 +91,7 @@ internal fun SideChatSheetBody(
     onSelectHistory: (String) -> Unit,
     onNewQuestion: () -> Unit,
     modifier: Modifier = Modifier,
+    onInsertIntoParent: ((String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val inputShape = RoundedCornerShape(AgentFlowRadius.md)
@@ -152,6 +156,16 @@ internal fun SideChatSheetBody(
                             style = MaterialTheme.typography.bodyMedium,
                             color = tokens.fg,
                         )
+                        if (!isUser && !isErrorMsg && onInsertIntoParent != null && msg.displayContent.isNotBlank()) {
+                            TextButton(
+                                onClick = { onInsertIntoParent(msg.messageId) },
+                                modifier = Modifier
+                                    .heightIn(min = NaraTouchMetrics.touchTarget)
+                                    .testTag("side-chat-insert-${msg.messageId}"),
+                            ) {
+                                Text("본 대화에 넣기", style = MaterialTheme.typography.labelLarge, color = tokens.fg)
+                            }
+                        }
                     }
                 }
             }

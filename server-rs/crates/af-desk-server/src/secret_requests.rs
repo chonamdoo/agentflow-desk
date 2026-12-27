@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use af_desk_db::secret_requests::{
     CreateSecretRequestInput, SECRET_REQUEST_STATUS_CANCELLED, SECRET_REQUEST_STATUS_DECLINED,
-    SECRET_REQUEST_STATUS_SAVED, SECRET_REQUEST_STATUS_TIMED_OUT, SecretRefRecord,
-    SecretRequestFieldSpec, SecretRequestRecord, SecretRequestTransitionOutcome,
+    SECRET_REQUEST_STATUS_PENDING, SECRET_REQUEST_STATUS_SAVED, SECRET_REQUEST_STATUS_TIMED_OUT,
+    SecretRefRecord, SecretRequestFieldSpec, SecretRequestRecord, SecretRequestTransitionOutcome,
     TransitionSecretRequestInput,
 };
 use af_desk_db::{DbError, DeskDb};
@@ -22,15 +22,15 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Map, Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::{RouteRequest, run_db, with_no_store};
 use crate::mcp_contract::{
-    MCP_TOOL_REQUEST_SECRET, SECRET_REQUEST_SCHEMA_ID, ToolAnnotations, envelope_output_schema,
-    err_tool_call_result, ok_tool_call_result,
+    MCP_TOOL_MATERIALIZE_SECRET_REF, MCP_TOOL_REQUEST_SECRET, SECRET_REQUEST_SCHEMA_ID,
+    ToolAnnotations, envelope_output_schema, err_tool_call_result, ok_tool_call_result,
 };
 use crate::recall_scope::RecallProjectScope;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -108,48 +108,118 @@ pub enum ParsedAnswer {
     Save(BTreeMap<String, Zeroizing<String>>),
 }
 
+struct WaiterEntry {
+    tx: watch::Sender<Option<SecretRequestWaitOutcome>>,
+    subscribers: usize,
+}
+
+pub struct SecretWaiterSubscription<'a> {
+    broker: &'a SecretRequestBroker,
+    request_id: String,
+    rx: watch::Receiver<Option<SecretRequestWaitOutcome>>,
+}
+
+impl Drop for SecretWaiterSubscription<'_> {
+    fn drop(&mut self) {
+        self.broker.release_waiter(&self.request_id);
+    }
+}
+
+pub struct AnswerLockGuard<'a> {
+    broker: &'a SecretRequestBroker,
+    key: String,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for AnswerLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self._guard.take();
+        if let Ok(mut map) = self.broker.answer_locks.lock()
+            && let Some(existing) = map.get(&self.key)
+            && Arc::ptr_eq(existing, &self.lock)
+            && Arc::strong_count(existing) == 2
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SecretRequestBroker {
-    waiters: Mutex<HashMap<String, oneshot::Sender<SecretRequestWaitOutcome>>>,
+    waiters: Mutex<HashMap<String, WaiterEntry>>,
     answer_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl SecretRequestBroker {
-    pub fn answer_lock(&self, session_id: &str, request_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub async fn lock_answer(&self, session_id: &str, request_id: &str) -> AnswerLockGuard<'_> {
         let key = format!("{session_id}:{request_id}");
+        let lock = {
+            let mut guard = self
+                .answer_locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Arc::clone(
+                guard
+                    .entry(key.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let owned = Arc::clone(&lock).lock_owned().await;
+        AnswerLockGuard {
+            broker: self,
+            key,
+            lock,
+            _guard: Some(owned),
+        }
+    }
+
+    pub fn subscribe_waiter(&self, request_id: &str) -> SecretWaiterSubscription<'_> {
+        let rx = {
+            let mut guard = self
+                .waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = guard.entry(request_id.to_string()).or_insert_with(|| {
+                let (tx, _rx) = watch::channel(None);
+                WaiterEntry { tx, subscribers: 0 }
+            });
+            entry.subscribers = entry.subscribers.saturating_add(1);
+            entry.tx.subscribe()
+        };
+        SecretWaiterSubscription {
+            broker: self,
+            request_id: request_id.to_string(),
+            rx,
+        }
+    }
+
+    fn release_waiter(&self, request_id: &str) {
         let mut guard = self
-            .answer_locks
+            .waiters
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::clone(
-            guard
-                .entry(key)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
-    }
-
-    pub fn register_waiter(&self, request_id: &str) -> oneshot::Receiver<SecretRequestWaitOutcome> {
-        let (tx, rx) = oneshot::channel();
-        if let Ok(mut guard) = self.waiters.lock() {
-            guard.insert(request_id.to_string(), tx);
-        }
-        rx
-    }
-
-    pub fn remove_waiter(&self, request_id: &str) {
-        if let Ok(mut guard) = self.waiters.lock() {
+        let should_remove = if let Some(entry) = guard.get_mut(request_id) {
+            entry.subscribers = entry.subscribers.saturating_sub(1);
+            entry.subscribers == 0
+        } else {
+            false
+        };
+        if should_remove {
             guard.remove(request_id);
         }
     }
 
     pub fn notify_waiter(&self, request_id: &str, outcome: SecretRequestWaitOutcome) {
-        let sender = self
+        let mut guard = self
             .waiters
             .lock()
-            .ok()
-            .and_then(|mut guard| guard.remove(request_id));
-        if let Some(tx) = sender {
-            let _ = tx.send(outcome);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get(request_id) {
+            entry.tx.send_replace(Some(outcome));
+            if entry.subscribers == 0 {
+                guard.remove(request_id);
+            }
         }
     }
 
@@ -167,6 +237,31 @@ impl SecretRequestBroker {
         let now_rfc3339 = Utc::now().to_rfc3339();
         let cancelled_ids = run_db(db, move |d| {
             d.cancel_pending_secret_requests_for_turn(&sid, &tid, &rsn, &now_rfc3339)
+        })
+        .await
+        .unwrap_or_default();
+        let count = cancelled_ids.len();
+        for request_id in cancelled_ids {
+            self.notify_waiter(&request_id, SecretRequestWaitOutcome::Cancelled);
+        }
+        if count > 0 {
+            sync_db_events_and_notify(db, realtime).await;
+        }
+        count
+    }
+
+    pub async fn cancel_pending_for_session(
+        &self,
+        db: &Arc<DeskDb>,
+        realtime: &Arc<Batch4State>,
+        session_id: &str,
+        reason: &str,
+    ) -> usize {
+        let sid = session_id.to_string();
+        let rsn = reason.to_string();
+        let now_rfc3339 = Utc::now().to_rfc3339();
+        let cancelled_ids = run_db(db, move |d| {
+            d.cancel_pending_secret_requests_for_session(&sid, &rsn, &now_rfc3339)
         })
         .await
         .unwrap_or_default();
@@ -557,9 +652,27 @@ pub fn cleanup_session_secret_request_files(db: &DeskDb, session_id: &str) -> us
     count
 }
 
+pub fn cleanup_session_secret_requests(
+    db: &DeskDb,
+    vault: Option<&ServerVault>,
+    session_id: &str,
+) -> usize {
+    let files_removed = cleanup_session_secret_request_files(db, session_id);
+    if let Some(vault) = vault {
+        let now_ms = now_ms_u64();
+        let keys = db
+            .list_session_secret_ref_vault_keys(session_id)
+            .unwrap_or_default();
+        for key in keys {
+            let _ = vault.delete_secret_request(&key, now_ms);
+        }
+    }
+    files_removed
+}
+
 pub fn sweep_expired_secret_requests(
     db: &DeskDb,
-    vault: &ServerVault,
+    vault: Option<&ServerVault>,
     now_ms: u64,
 ) -> (usize, usize, usize) {
     let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
@@ -578,13 +691,17 @@ pub fn sweep_expired_secret_requests(
     }
     let files_removed = file_handles.len();
     let _ = db.clear_secret_ref_files(&file_handles);
-    let expired_keys = db
-        .list_expired_secret_ref_vault_keys(now_i64)
-        .unwrap_or_default();
-    for key in expired_keys {
-        let _ = vault.delete_secret_request(&key, now_ms);
-    }
-    let vault_removed = vault.sweep_expired_secret_requests(now_ms).unwrap_or(0);
+    let vault_removed = if let Some(vault) = vault {
+        let expired_keys = db
+            .list_expired_secret_ref_vault_keys(now_i64)
+            .unwrap_or_default();
+        for key in expired_keys {
+            let _ = vault.delete_secret_request(&key, now_ms);
+        }
+        vault.sweep_expired_secret_requests(now_ms).unwrap_or(0)
+    } else {
+        0
+    };
     (expired_reqs, files_removed, vault_removed)
 }
 
@@ -887,6 +1004,37 @@ fn map_transition_error(outcome: SecretRequestTransitionOutcome) -> SecretReques
     }
 }
 
+fn refs_to_json(refs: Vec<SecretRefDelivery>) -> Vec<Value> {
+    refs.into_iter()
+        .map(|r| {
+            json!({
+                "field": r.field_name,
+                "secretRef": r.handle,
+                "filePath": r.file_path,
+                "expiresAtMs": r.expires_at_ms,
+            })
+        })
+        .collect()
+}
+
+async fn load_saved_refs_json(db: &Arc<DeskDb>, session_id: &str, request_id: &str) -> Vec<Value> {
+    let sid = session_id.to_string();
+    let rid = request_id.to_string();
+    let rows = run_db(db, move |d| d.list_secret_refs_for_request(&sid, &rid))
+        .await
+        .unwrap_or_default();
+    let deliveries = rows
+        .into_iter()
+        .map(|r| SecretRefDelivery {
+            field_name: r.field_name,
+            handle: r.handle,
+            file_path: r.file_path,
+            expires_at_ms: r.expires_at_ms,
+        })
+        .collect();
+    refs_to_json(deliveries)
+}
+
 pub fn request_secret_tool_descriptor() -> Value {
     let description = if crate::mcp_schema_compat::is_class_b_off() {
         "Request a secret value from the owner via an encrypted host-trusted card."
@@ -981,6 +1129,155 @@ pub fn request_secret_tool_descriptor() -> Value {
             }),
         )
     })
+}
+
+pub fn materialize_secret_ref_tool_descriptor() -> Value {
+    json!({
+        "name": MCP_TOOL_MATERIALIZE_SECRET_REF,
+        "description": "Consume a single-use secret-ref handle bound to this session once and write it to a 0600 temporary file.",
+        "annotations": ToolAnnotations::local_write(true).to_json(),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "secretRef": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                }
+            },
+            "required": ["secretRef"],
+            "additionalProperties": false
+        },
+        "outputSchema": envelope_output_schema(
+            SECRET_REQUEST_SCHEMA_ID,
+            json!({
+                "type": "object",
+                "properties": {
+                    "secretRef": { "type": "string" },
+                    "filePath": { "type": "string" }
+                },
+                "required": ["secretRef", "filePath"],
+                "additionalProperties": false
+            }),
+        )
+    })
+}
+
+pub async fn execute_materialize_secret_ref_mcp_tool(
+    db: &Arc<DeskDb>,
+    vault: Option<&Arc<ServerVault>>,
+    data_dir: &Path,
+    session_id: &str,
+    args: &Value,
+) -> Value {
+    let Some(obj) = args.as_object() else {
+        return err_tool_call_result(
+            SECRET_REQUEST_SCHEMA_ID,
+            "invalid_value",
+            "Arguments must be a JSON object.",
+        );
+    };
+    if let Some(unknown) = obj.keys().find(|k| k.as_str() != "secretRef") {
+        return err_tool_call_result(
+            SECRET_REQUEST_SCHEMA_ID,
+            "invalid_value",
+            &format!("Unknown argument `{unknown}`."),
+        );
+    }
+    let Some(handle) = obj.get("secretRef").and_then(Value::as_str) else {
+        return err_tool_call_result(
+            SECRET_REQUEST_SCHEMA_ID,
+            "invalid_value",
+            "`secretRef` is required.",
+        );
+    };
+    if !is_valid_secret_ref_handle(handle) {
+        return err_tool_call_result(
+            SECRET_REQUEST_SCHEMA_ID,
+            "invalid_value",
+            "Invalid `secretRef` handle format.",
+        );
+    }
+    let Some(vault) = vault else {
+        return err_tool_call_result(
+            SECRET_REQUEST_SCHEMA_ID,
+            "store_failed",
+            "Server vault is unavailable.",
+        );
+    };
+    let sid = session_id.to_string();
+    let project_id = match run_db(db, move |d| Ok(d.get_session(&sid)?.project_id)).await {
+        Ok(pid) => pid,
+        Err(DbError::NotFound { .. }) => {
+            return err_tool_call_result(
+                SECRET_REQUEST_SCHEMA_ID,
+                "not_found",
+                "Session not found.",
+            );
+        }
+        Err(err) => {
+            return err_tool_call_result(
+                SECRET_REQUEST_SCHEMA_ID,
+                "store_failed",
+                &format!("Failed to load session: {err}"),
+            );
+        }
+    };
+    let now_u64 = now_ms_u64();
+    let handle_owned = handle.to_string();
+    let sid_consume = session_id.to_string();
+    let vault_consume = Arc::clone(vault);
+    let consumed = run_db(db, move |d| {
+        Ok(resolve_secret_ref(
+            d,
+            &vault_consume,
+            &handle_owned,
+            &sid_consume,
+            project_id.as_deref(),
+            now_u64,
+        ))
+    })
+    .await;
+    let secret_val = match consumed {
+        Ok(Ok(Some(v))) => v,
+        Ok(Ok(None)) => {
+            return err_tool_call_result(
+                SECRET_REQUEST_SCHEMA_ID,
+                "not_found",
+                "Secret reference not found, expired, or already consumed.",
+            );
+        }
+        Ok(Err(err)) => {
+            return err_tool_call_result(SECRET_REQUEST_SCHEMA_ID, err.code, &err.message);
+        }
+        Err(err) => {
+            return err_tool_call_result(
+                SECRET_REQUEST_SCHEMA_ID,
+                "store_failed",
+                &format!("Failed to consume secret reference: {err}"),
+            );
+        }
+    };
+    let file_path = match write_secret_file_atomic_0600(data_dir, handle, secret_val.as_str()) {
+        Ok(p) => p,
+        Err(err) => {
+            return err_tool_call_result(SECRET_REQUEST_SCHEMA_ID, err.code, &err.message);
+        }
+    };
+    let path_str = file_path.to_string_lossy().to_string();
+    let handle_path = handle.to_string();
+    let path_db = path_str.clone();
+    let _ = run_db(db, move |d| {
+        d.set_secret_ref_file_path(&handle_path, &path_db)
+    })
+    .await;
+    ok_tool_call_result(
+        SECRET_REQUEST_SCHEMA_ID,
+        json!({
+            "secretRef": handle,
+            "filePath": path_str,
+        }),
+    )
 }
 
 pub struct CreateAndWaitSecretRequestParams<'a> {
@@ -1187,7 +1484,7 @@ pub async fn execute_request_secret_mcp_tool(
         reason,
         url,
         placeholder,
-        delivery: delivery.clone(),
+        delivery,
         fields,
         card_json,
         surface_id,
@@ -1196,6 +1493,7 @@ pub async fn execute_request_secret_mcp_tool(
         now_rfc3339,
     };
 
+    let mut sub = params.broker.subscribe_waiter(&request_id);
     let (record, created) = match run_db(params.db, move |d| d.create_secret_request(&input)).await
     {
         Ok(pair) => pair,
@@ -1210,46 +1508,62 @@ pub async fn execute_request_secret_mcp_tool(
 
     if created {
         sync_db_events_and_notify(params.db, params.realtime).await;
+    } else {
+        sub = params.broker.subscribe_waiter(&record.request_id);
+        let sid_check = record.session_id.clone();
+        let rid_check = record.request_id.clone();
+        let latest = run_db(params.db, move |d| {
+            d.get_secret_request(&sid_check, &rid_check)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(record.clone());
+        if latest.status != SECRET_REQUEST_STATUS_PENDING {
+            let refs = if latest.status == SECRET_REQUEST_STATUS_SAVED {
+                load_saved_refs_json(params.db, &latest.session_id, &latest.request_id).await
+            } else {
+                Vec::new()
+            };
+            return ok_tool_call_result(
+                SECRET_REQUEST_SCHEMA_ID,
+                json!({
+                    "requestId": latest.request_id,
+                    "status": latest.status,
+                    "delivery": latest.delivery,
+                    "refs": refs,
+                }),
+            );
+        }
     }
 
-    if record.status != af_desk_db::secret_requests::SECRET_REQUEST_STATUS_PENDING {
-        return ok_tool_call_result(
+    let current_outcome = sub.rx.borrow().clone();
+    let waited = if let Some(existing) = current_outcome {
+        Ok(existing)
+    } else {
+        let mut rx = sub.rx.clone();
+        match tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            rx.wait_for(Option::is_some),
+        )
+        .await
+        {
+            Ok(Ok(val)) => val.clone().ok_or(()),
+            _ => Err(()),
+        }
+    };
+
+    match waited {
+        Ok(SecretRequestWaitOutcome::Saved { delivery, refs }) => ok_tool_call_result(
             SECRET_REQUEST_SCHEMA_ID,
             json!({
                 "requestId": record.request_id,
-                "status": record.status,
-                "delivery": record.delivery,
-                "refs": [],
+                "status": SECRET_REQUEST_STATUS_SAVED,
+                "delivery": delivery,
+                "refs": refs_to_json(refs),
             }),
-        );
-    }
-
-    let rx = params.broker.register_waiter(&record.request_id);
-    let wait_res = tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await;
-    match wait_res {
-        Ok(Ok(SecretRequestWaitOutcome::Saved { delivery, refs })) => {
-            let refs_json: Vec<Value> = refs
-                .into_iter()
-                .map(|r| {
-                    json!({
-                        "field": r.field_name,
-                        "secretRef": r.handle,
-                        "filePath": r.file_path,
-                        "expiresAtMs": r.expires_at_ms,
-                    })
-                })
-                .collect();
-            ok_tool_call_result(
-                SECRET_REQUEST_SCHEMA_ID,
-                json!({
-                    "requestId": record.request_id,
-                    "status": SECRET_REQUEST_STATUS_SAVED,
-                    "delivery": delivery,
-                    "refs": refs_json,
-                }),
-            )
-        }
-        Ok(Ok(SecretRequestWaitOutcome::Declined)) => ok_tool_call_result(
+        ),
+        Ok(SecretRequestWaitOutcome::Declined) => ok_tool_call_result(
             SECRET_REQUEST_SCHEMA_ID,
             json!({
                 "requestId": record.request_id,
@@ -1258,7 +1572,7 @@ pub async fn execute_request_secret_mcp_tool(
                 "refs": [],
             }),
         ),
-        Ok(Ok(SecretRequestWaitOutcome::Cancelled)) => ok_tool_call_result(
+        Ok(SecretRequestWaitOutcome::Cancelled) => ok_tool_call_result(
             SECRET_REQUEST_SCHEMA_ID,
             json!({
                 "requestId": record.request_id,
@@ -1267,13 +1581,21 @@ pub async fn execute_request_secret_mcp_tool(
                 "refs": [],
             }),
         ),
-        Ok(Ok(SecretRequestWaitOutcome::TimedOut)) | Err(_) => {
-            params.broker.remove_waiter(&record.request_id);
+        Ok(SecretRequestWaitOutcome::TimedOut) => ok_tool_call_result(
+            SECRET_REQUEST_SCHEMA_ID,
+            json!({
+                "requestId": record.request_id,
+                "status": SECRET_REQUEST_STATUS_TIMED_OUT,
+                "delivery": record.delivery,
+                "refs": [],
+            }),
+        ),
+        Err(()) => {
             let sid = record.session_id.clone();
             let rid = record.request_id.clone();
             let expire_ms = now_ms_i64();
             let expire_rfc = Utc::now().to_rfc3339();
-            let _ = run_db(params.db, move |d| {
+            let outcome = run_db(params.db, move |d| {
                 d.transition_secret_request_cas(&TransitionSecretRequestInput {
                     session_id: &sid,
                     request_id: &rid,
@@ -1286,21 +1608,51 @@ pub async fn execute_request_secret_mcp_tool(
             })
             .await;
             sync_db_events_and_notify(params.db, params.realtime).await;
-            ok_tool_call_result(
-                SECRET_REQUEST_SCHEMA_ID,
-                json!({
-                    "requestId": record.request_id,
-                    "status": SECRET_REQUEST_STATUS_TIMED_OUT,
-                    "delivery": record.delivery,
-                    "refs": [],
-                }),
-            )
+            match outcome {
+                Ok(SecretRequestTransitionOutcome::AlreadyAnswered(rec))
+                    if rec.status == SECRET_REQUEST_STATUS_SAVED =>
+                {
+                    let refs =
+                        load_saved_refs_json(params.db, &rec.session_id, &rec.request_id).await;
+                    ok_tool_call_result(
+                        SECRET_REQUEST_SCHEMA_ID,
+                        json!({
+                            "requestId": rec.request_id,
+                            "status": SECRET_REQUEST_STATUS_SAVED,
+                            "delivery": rec.delivery,
+                            "refs": refs,
+                        }),
+                    )
+                }
+                Ok(SecretRequestTransitionOutcome::AlreadyAnswered(rec)) => ok_tool_call_result(
+                    SECRET_REQUEST_SCHEMA_ID,
+                    json!({
+                        "requestId": rec.request_id,
+                        "status": rec.status,
+                        "delivery": rec.delivery,
+                        "refs": [],
+                    }),
+                ),
+                Ok(SecretRequestTransitionOutcome::AgentStopped(rec)) => ok_tool_call_result(
+                    SECRET_REQUEST_SCHEMA_ID,
+                    json!({
+                        "requestId": rec.request_id,
+                        "status": SECRET_REQUEST_STATUS_CANCELLED,
+                        "delivery": rec.delivery,
+                        "refs": [],
+                    }),
+                ),
+                _ => ok_tool_call_result(
+                    SECRET_REQUEST_SCHEMA_ID,
+                    json!({
+                        "requestId": record.request_id,
+                        "status": SECRET_REQUEST_STATUS_TIMED_OUT,
+                        "delivery": record.delivery,
+                        "refs": [],
+                    }),
+                ),
+            }
         }
-        Ok(Err(_)) => err_tool_call_result(
-            SECRET_REQUEST_SCHEMA_ID,
-            "agent_stopped",
-            "Secret request waiter dropped.",
-        ),
     }
 }
 
@@ -1402,8 +1754,63 @@ async fn handle_answer_secret_request(
         }
     };
 
-    let answer_lock = deps.broker.answer_lock(&sid, &request_id);
-    let _answer_guard = answer_lock.lock().await;
+    let scope = deps.recall_scope.clone();
+    let actor = ctx.actor.to_string();
+    let data_dir = ctx.data_dir.to_path_buf();
+    let sid_pre = sid.clone();
+    let rid_pre = request_id.clone();
+    let exists_check = run_db(ctx.db, move |db| {
+        let session = db.get_session(&sid_pre)?;
+        let aliases = Registry::aliases(db)?;
+        if let Err(err) = authorize_secret_request_actor(
+            &actor,
+            &data_dir,
+            &scope,
+            session.project_id.as_deref(),
+            &aliases,
+        ) {
+            return Ok(Err(err));
+        }
+        let Some(rec) = db.get_secret_request(&sid_pre, &rid_pre)? else {
+            return Ok(Err(SecretRequestHttpError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Secret request not found.",
+            )));
+        };
+        if rec.template_id != AF_SECRET_REQUEST_TEMPLATE_ID {
+            return Ok(Err(SecretRequestHttpError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Secret request template is untrusted.",
+            )));
+        }
+        Ok(Ok(()))
+    })
+    .await;
+
+    match exists_check {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return err.into_response(ctx.csp_host, ctx.skip_csp),
+        Err(DbError::NotFound { .. }) => {
+            return SecretRequestHttpError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Session not found.",
+            )
+            .into_response(ctx.csp_host, ctx.skip_csp);
+        }
+        Err(err) => {
+            return SecretRequestHttpError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_failed",
+                format!("Failed to load secret request: {err}"),
+            )
+            .into_response(ctx.csp_host, ctx.skip_csp);
+        }
+    }
+
+    let _answer_guard = deps.broker.lock_answer(&sid, &request_id).await;
 
     let scope = deps.recall_scope.clone();
     let actor = ctx.actor.to_string();
@@ -1429,6 +1836,13 @@ async fn handle_answer_secret_request(
                 "Secret request not found.",
             )));
         };
+        if rec.template_id != AF_SECRET_REQUEST_TEMPLATE_ID {
+            return Ok(Err(SecretRequestHttpError::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Secret request template is untrusted.",
+            )));
+        }
         Ok(Ok((session, rec)))
     })
     .await;
@@ -1463,7 +1877,7 @@ async fn handle_answer_secret_request(
     let now_i64 = now_ms_i64();
     let now_rfc3339 = Utc::now().to_rfc3339();
 
-    if record.status != af_desk_db::secret_requests::SECRET_REQUEST_STATUS_PENDING {
+    if record.status != SECRET_REQUEST_STATUS_PENDING {
         let err = match record.status.as_str() {
             SECRET_REQUEST_STATUS_CANCELLED => SecretRequestTransitionOutcome::AgentStopped(record),
             SECRET_REQUEST_STATUS_TIMED_OUT => SecretRequestTransitionOutcome::Expired(record),
@@ -1548,17 +1962,31 @@ async fn handle_answer_secret_request(
                 )
                 .into_response(ctx.csp_host, ctx.skip_csp);
             };
+            let secret_field_names: HashSet<&str> = record
+                .fields
+                .iter()
+                .filter(|f| f.secret)
+                .map(|f| f.name.as_str())
+                .collect();
             let ref_expires_u64 = now_u64.saturating_add(SECRET_REQUEST_TTL_MS);
             let ref_expires_i64 = i64::try_from(ref_expires_u64).unwrap_or(i64::MAX);
+            let is_file_delivery = record.delivery == SECRET_REQUEST_DELIVERY_FILE;
 
             let mut staged_keys: Vec<String> = Vec::with_capacity(values.len());
+            let mut written_files: Vec<PathBuf> = Vec::new();
             let mut ref_records = Vec::with_capacity(values.len());
+
             for (field_name, secret_val) in &values {
-                deps.env.register_runtime_secret(secret_val.as_str());
+                if secret_field_names.contains(field_name.as_str()) {
+                    deps.env.register_runtime_secret(secret_val.as_str());
+                }
                 let vault_key = secret_request_vault_key(&sid, &request_id, field_name);
                 let handle = match generate_secret_ref_handle() {
                     Ok(h) => h,
                     Err(err) => {
+                        for p in &written_files {
+                            remove_file_if_regular(p);
+                        }
                         for k in &staged_keys {
                             let _ = vault.delete_secret_request(k, now_u64);
                         }
@@ -1570,28 +1998,55 @@ async fn handle_answer_secret_request(
                         .into_response(ctx.csp_host, ctx.skip_csp);
                     }
                 };
-                let entry = SecretRequestSecret {
-                    value: secret_val.clone(),
-                    session_id: sid.clone(),
-                    project_id: session.project_id.clone(),
-                    request_id: request_id.clone(),
-                    field_name: field_name.clone(),
-                    expires_at_ms: ref_expires_u64,
-                };
-                if let Err(err) =
-                    vault.put_secret_request(&vault_key, entry, PersistenceMode::Remember, now_u64)
-                {
-                    for k in &staged_keys {
-                        let _ = vault.delete_secret_request(k, now_u64);
+                let (file_path, consumed_at) = if is_file_delivery {
+                    match write_secret_file_atomic_0600(ctx.data_dir, &handle, secret_val.as_str())
+                    {
+                        Ok(path) => {
+                            let path_str = path.to_string_lossy().to_string();
+                            written_files.push(path);
+                            (Some(path_str), Some(now_rfc3339.clone()))
+                        }
+                        Err(err) => {
+                            for p in &written_files {
+                                remove_file_if_regular(p);
+                            }
+                            for k in &staged_keys {
+                                let _ = vault.delete_secret_request(k, now_u64);
+                            }
+                            return err.into_response(ctx.csp_host, ctx.skip_csp);
+                        }
                     }
-                    return SecretRequestHttpError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "store_failed",
-                        format!("Failed to encrypt secret value: {err}"),
-                    )
-                    .into_response(ctx.csp_host, ctx.skip_csp);
-                }
-                staged_keys.push(vault_key.clone());
+                } else {
+                    let entry = SecretRequestSecret {
+                        value: secret_val.clone(),
+                        session_id: sid.clone(),
+                        project_id: session.project_id.clone(),
+                        request_id: request_id.clone(),
+                        field_name: field_name.clone(),
+                        expires_at_ms: ref_expires_u64,
+                    };
+                    if let Err(err) = vault.put_secret_request(
+                        &vault_key,
+                        entry,
+                        PersistenceMode::Remember,
+                        now_u64,
+                    ) {
+                        for p in &written_files {
+                            remove_file_if_regular(p);
+                        }
+                        for k in &staged_keys {
+                            let _ = vault.delete_secret_request(k, now_u64);
+                        }
+                        return SecretRequestHttpError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "store_failed",
+                            format!("Failed to encrypt secret value: {err}"),
+                        )
+                        .into_response(ctx.csp_host, ctx.skip_csp);
+                    }
+                    staged_keys.push(vault_key.clone());
+                    (None, None)
+                };
                 ref_records.push(SecretRefRecord {
                     handle,
                     request_id: request_id.clone(),
@@ -1600,9 +2055,9 @@ async fn handle_answer_secret_request(
                     field_name: field_name.clone(),
                     vault_key,
                     delivery: record.delivery.clone(),
-                    file_path: None,
+                    file_path,
                     expires_at_ms: ref_expires_i64,
-                    consumed_at: None,
+                    consumed_at,
                     created_at: now_rfc3339.clone(),
                 });
             }
@@ -1612,25 +2067,27 @@ async fn handle_answer_secret_request(
             let rfc_c = now_rfc3339.clone();
             let refs_to_save = ref_records.clone();
             let transition_res = run_db(ctx.db, move |db| {
-                let outcome = db.transition_secret_request_cas(&TransitionSecretRequestInput {
-                    session_id: &sid_c,
-                    request_id: &rid_c,
-                    target_status: SECRET_REQUEST_STATUS_SAVED,
-                    close_reason: Some("saved"),
-                    now_ms: now_i64,
-                    now_rfc3339: &rfc_c,
-                    set_answered_at: true,
-                })?;
-                if matches!(outcome, SecretRequestTransitionOutcome::Updated(_)) {
-                    db.record_secret_refs(&refs_to_save)?;
-                }
-                Ok(outcome)
+                db.save_secret_request_with_refs_cas(
+                    &TransitionSecretRequestInput {
+                        session_id: &sid_c,
+                        request_id: &rid_c,
+                        target_status: SECRET_REQUEST_STATUS_SAVED,
+                        close_reason: Some("saved"),
+                        now_ms: now_i64,
+                        now_rfc3339: &rfc_c,
+                        set_answered_at: true,
+                    },
+                    &refs_to_save,
+                )
             })
             .await;
 
             let outcome = match transition_res {
                 Ok(o) => o,
                 Err(err) => {
+                    for p in &written_files {
+                        remove_file_if_regular(p);
+                    }
                     for k in &staged_keys {
                         let _ = vault.delete_secret_request(k, now_u64);
                     }
@@ -1646,6 +2103,9 @@ async fn handle_answer_secret_request(
             let updated = match outcome {
                 SecretRequestTransitionOutcome::Updated(rec) => rec,
                 other => {
+                    for p in &written_files {
+                        remove_file_if_regular(p);
+                    }
                     for k in &staged_keys {
                         let _ = vault.delete_secret_request(k, now_u64);
                     }
@@ -1654,95 +2114,15 @@ async fn handle_answer_secret_request(
                 }
             };
 
-            let mut deliveries = Vec::with_capacity(ref_records.len());
-            if updated.delivery == SECRET_REQUEST_DELIVERY_FILE {
-                let mut written_files: Vec<PathBuf> = Vec::with_capacity(ref_records.len());
-                for ref_rec in &ref_records {
-                    let db_resolve = Arc::clone(ctx.db);
-                    let vault_resolve = Arc::clone(vault);
-                    let handle_resolve = ref_rec.handle.clone();
-                    let sid_resolve = ref_rec.session_id.clone();
-                    let pid_resolve = ref_rec.project_id.clone();
-                    let decrypted_res = run_db(&db_resolve, move |db| {
-                        Ok(resolve_secret_ref(
-                            db,
-                            &vault_resolve,
-                            &handle_resolve,
-                            &sid_resolve,
-                            pid_resolve.as_deref(),
-                            now_u64,
-                        ))
-                    })
-                    .await;
-                    let decrypted = match decrypted_res {
-                        Ok(Ok(Some(v))) => v,
-                        Ok(Ok(None)) => {
-                            for p in &written_files {
-                                remove_file_if_regular(p);
-                            }
-                            return SecretRequestHttpError::new(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "store_failed",
-                                "Secret reference unavailable for file delivery.",
-                            )
-                            .into_response(ctx.csp_host, ctx.skip_csp);
-                        }
-                        Ok(Err(err)) => {
-                            for p in &written_files {
-                                remove_file_if_regular(p);
-                            }
-                            return err.into_response(ctx.csp_host, ctx.skip_csp);
-                        }
-                        Err(err) => {
-                            for p in &written_files {
-                                remove_file_if_regular(p);
-                            }
-                            return SecretRequestHttpError::new(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "store_failed",
-                                format!("Failed to resolve secret reference: {err}"),
-                            )
-                            .into_response(ctx.csp_host, ctx.skip_csp);
-                        }
-                    };
-                    let path = match write_secret_file_atomic_0600(
-                        ctx.data_dir,
-                        &ref_rec.handle,
-                        decrypted.as_str(),
-                    ) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            for prev in &written_files {
-                                remove_file_if_regular(prev);
-                            }
-                            return err.into_response(ctx.csp_host, ctx.skip_csp);
-                        }
-                    };
-                    let path_str = path.to_string_lossy().to_string();
-                    let handle_c = ref_rec.handle.clone();
-                    let path_c = path_str.clone();
-                    let _ = run_db(ctx.db, move |db| {
-                        db.set_secret_ref_file_path(&handle_c, &path_c)
-                    })
-                    .await;
-                    written_files.push(path);
-                    deliveries.push(SecretRefDelivery {
-                        field_name: ref_rec.field_name.clone(),
-                        handle: ref_rec.handle.clone(),
-                        file_path: Some(path_str),
-                        expires_at_ms: ref_rec.expires_at_ms,
-                    });
-                }
-            } else {
-                for ref_rec in &ref_records {
-                    deliveries.push(SecretRefDelivery {
-                        field_name: ref_rec.field_name.clone(),
-                        handle: ref_rec.handle.clone(),
-                        file_path: None,
-                        expires_at_ms: ref_rec.expires_at_ms,
-                    });
-                }
-            }
+            let deliveries: Vec<SecretRefDelivery> = ref_records
+                .into_iter()
+                .map(|r| SecretRefDelivery {
+                    field_name: r.field_name,
+                    handle: r.handle,
+                    file_path: r.file_path,
+                    expires_at_ms: r.expires_at_ms,
+                })
+                .collect();
 
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             deps.broker.notify_waiter(

@@ -101,6 +101,42 @@ impl DeskDb {
         SessionsDb(&self.handle).set_secret_ref_file_path(handle, file_path)
     }
 
+    pub fn save_secret_request_with_refs_cas(
+        &self,
+        input: &TransitionSecretRequestInput<'_>,
+        refs: &[SecretRefRecord],
+    ) -> Result<SecretRequestTransitionOutcome, DbError> {
+        SessionsDb(&self.handle).save_secret_request_with_refs_cas(input, refs)
+    }
+
+    pub fn list_secret_refs_for_request(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<Vec<SecretRefRecord>, DbError> {
+        SessionsDb(&self.handle).list_secret_refs_for_request(session_id, request_id)
+    }
+
+    pub fn cancel_pending_secret_requests_for_session(
+        &self,
+        session_id: &str,
+        reason: &str,
+        now_rfc3339: &str,
+    ) -> Result<Vec<String>, DbError> {
+        SessionsDb(&self.handle).cancel_pending_secret_requests_for_session(
+            session_id,
+            reason,
+            now_rfc3339,
+        )
+    }
+
+    pub fn list_session_secret_ref_vault_keys(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        SessionsDb(&self.handle).list_session_secret_ref_vault_keys(session_id)
+    }
+
     pub fn list_expired_secret_ref_vault_keys(&self, now_ms: i64) -> Result<Vec<String>, DbError> {
         SessionsDb(&self.handle).list_expired_secret_ref_vault_keys(now_ms)
     }

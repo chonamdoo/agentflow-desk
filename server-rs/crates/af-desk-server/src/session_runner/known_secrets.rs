@@ -90,12 +90,7 @@ impl KnownSecrets {
             && let Ok(guard) = live.lock()
         {
             for value in guard.iter() {
-                if !out
-                    .iter()
-                    .any(|existing| existing.as_str() == value.as_str())
-                {
-                    out.push(value.clone());
-                }
+                push_secret_forms(&mut out, value.as_str());
             }
         }
         out
@@ -193,36 +188,36 @@ impl KnownSecrets {
     }
 
     fn add(&mut self, value: &str) {
-        let value = value.trim();
-        self.add_exact(value);
-        for line in value.lines() {
-            self.add_exact(line.trim());
-        }
-        for scheme in AUTH_SCHEMES {
-            if let Some((start, credential)) = value.split_at_checked(scheme.len())
-                && start.eq_ignore_ascii_case(scheme)
-            {
-                self.add_exact(credential.trim());
-            }
+        push_secret_forms(&mut self.static_values, value);
+    }
+}
+
+fn push_secret_forms(out: &mut Vec<Zeroizing<String>>, value: &str) {
+    let value = value.trim();
+    push_exact_secret_form(out, value);
+    for line in value.lines() {
+        push_exact_secret_form(out, line.trim());
+    }
+    for scheme in AUTH_SCHEMES {
+        if let Some((start, credential)) = value.split_at_checked(scheme.len())
+            && start.eq_ignore_ascii_case(scheme)
+        {
+            push_exact_secret_form(out, credential.trim());
         }
     }
+}
 
-    fn add_exact(&mut self, value: &str) {
-        let (joined, _) = without_line_breaks(value);
-        if joined.len() < SHORTEST_VALUE_BYTES {
-            return;
-        }
-        let plain = Zeroizing::new(joined.into_owned());
-        let quoted = Zeroizing::new(plain.replace('\\', "\\\\").replace('"', "\\\""));
-        let slashed = Zeroizing::new(quoted.replace('/', "\\/"));
-        for form in [plain, quoted, slashed] {
-            if !self
-                .static_values
-                .iter()
-                .any(|known| known.as_str() == form.as_str())
-            {
-                self.static_values.push(form);
-            }
+fn push_exact_secret_form(out: &mut Vec<Zeroizing<String>>, value: &str) {
+    let (joined, _) = without_line_breaks(value);
+    if joined.len() < SHORTEST_VALUE_BYTES {
+        return;
+    }
+    let plain = Zeroizing::new(joined.into_owned());
+    let quoted = Zeroizing::new(plain.replace('\\', "\\\\").replace('"', "\\\""));
+    let slashed = Zeroizing::new(quoted.replace('/', "\\/"));
+    for form in [plain, quoted, slashed] {
+        if !out.iter().any(|known| known.as_str() == form.as_str()) {
+            out.push(form);
         }
     }
 }
@@ -657,5 +652,29 @@ mod tests {
         let known = KnownSecrets::holding(&["", "1234567"]);
         assert_eq!(known.hide("1234567 rows"), "1234567 rows");
         assert_hidden(&KnownSecrets::holding(&["12345678"]), "12345678");
+    }
+
+    #[test]
+    fn runtime_secrets_normalize_multiline_pem_and_json_escapes_and_enforce_min_len() {
+        let state = test_session_state();
+        let pem =
+            "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----";
+        let special = r#"tok"with\slash/and-secret"#;
+        state.env.register_runtime_secret("1234567");
+        state.env.register_runtime_secret(pem);
+        state.env.register_runtime_secret(special);
+        let known = KnownSecrets {
+            static_values: Vec::new(),
+            live_values: Some(state.env.runtime_secrets_handle()),
+        };
+        assert_eq!(known.hide("1234567 rows"), "1234567 rows");
+        assert_hidden(&known, "MIIEvgIBADANBgkqhkiG9w0BAQEF");
+        assert_hidden(&known, pem);
+        let escaped = special
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('/', "\\/");
+        assert_hidden(&known, special);
+        assert_hidden(&known, &escaped);
     }
 }

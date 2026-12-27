@@ -5442,9 +5442,17 @@ pub async fn handle(
                     ctx.realtime.pty_sessions.kill_for_session(&sid).await;
                     let db_sr = Arc::clone(ctx.db);
                     let sid_sr = sid.clone();
+                    let vault_sr = ctx.state.vault();
+                    let broker_sr = Arc::clone(&ctx.state.session.secret_requests);
+                    let rt_sr = Arc::clone(ctx.realtime);
+                    let _ = broker_sr
+                        .cancel_pending_for_session(&db_sr, &rt_sr, &sid_sr, "session_archived")
+                        .await;
                     let _ = run_db(&db_sr, move |db| {
-                        let _ = crate::secret_requests::cleanup_session_secret_request_files(
-                            db, &sid_sr,
+                        let _ = crate::secret_requests::cleanup_session_secret_requests(
+                            db,
+                            vault_sr.as_deref(),
+                            &sid_sr,
                         );
                         Ok(())
                     })

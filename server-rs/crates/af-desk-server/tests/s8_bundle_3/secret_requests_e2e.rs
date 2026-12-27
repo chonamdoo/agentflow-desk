@@ -14,8 +14,8 @@ use af_desk_server::config::{Config, HostMode};
 use af_desk_server::secret_requests::{
     AF_SECRET_REQUEST_TEMPLATE_ID, CreateAndWaitSecretRequestParams,
     cleanup_session_secret_request_files, compile_secret_request_card,
-    execute_request_secret_mcp_tool, resolve_secret_ref, sweep_expired_secret_requests,
-    validate_secret_request_url,
+    execute_materialize_secret_ref_mcp_tool, execute_request_secret_mcp_tool, resolve_secret_ref,
+    sweep_expired_secret_requests, validate_secret_request_url,
 };
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::vault::{
@@ -679,12 +679,163 @@ async fn secret_request_end_to_end_encryption_cas_permissions_file_and_single_us
     assert_eq!(cleaned, 1);
     assert!(!Path::new(file_path).exists());
 
-    let _ = sweep_expired_secret_requests(&db, &vault, now_u64 + 90_000_000);
+    let _ = sweep_expired_secret_requests(&db, Some(&vault), now_u64 + 90_000_000);
     let stopped_row = db
         .get_secret_request("sess-a", "sr_stopped")
         .expect("get")
         .expect("row");
     assert_eq!(stopped_row.status, SECRET_REQUEST_STATUS_CANCELLED);
+
+    let live_secrets = srv.batch3_state().env.runtime_secrets_handle();
+    {
+        let guard = live_secrets.lock().expect("lock runtime secrets");
+        assert!(
+            guard.iter().any(|v| v.as_str() == multi_b),
+            "secret:true field must be registered in runtime redaction"
+        );
+        assert!(
+            !guard.iter().any(|v| v.as_str() == multi_a),
+            "secret:false field must NOT be registered in runtime redaction"
+        );
+    }
+
+    let idemp_args = json!({
+        "label": "Materialize Key",
+        "reason": "Test secretRef production consumer and idempotency",
+        "delivery": "secretRef",
+        "clientRequestId": "cid-r2-001",
+        "timeoutMs": 5000
+    });
+    let db_i1 = Arc::clone(&db);
+    let rt_i1 = Arc::clone(&realtime);
+    let br_i1 = Arc::clone(&srv.batch3_state().session.secret_requests);
+    let idemp_args_1 = idemp_args.clone();
+    let w1 = tokio::spawn(async move {
+        execute_request_secret_mcp_tool(CreateAndWaitSecretRequestParams {
+            db: &db_i1,
+            realtime: &rt_i1,
+            broker: &br_i1,
+            session_id: "sess-a",
+            turn_id: "turn-idemp",
+            args: &idemp_args_1,
+        })
+        .await
+    });
+    let mut idemp_req_id = None;
+    for _ in 0..50 {
+        let items = db.list_secret_requests("sess-a").expect("list");
+        if let Some(found) = items
+            .iter()
+            .find(|r| r.client_request_id.as_deref() == Some("cid-r2-001"))
+        {
+            idemp_req_id = Some(found.request_id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let idemp_req_id = idemp_req_id.expect("idemp req created");
+    let mat_secret = "materialize-via-mcp-secret-334455";
+    let (st_mat_ans, mat_ans_body) = send_http(
+        port,
+        Method::POST,
+        &format!("/api/sessions/sess-a/secret-requests/{idemp_req_id}/answer"),
+        &[("authorization", &owner_auth)],
+        Some(json!({ "answer": { "type": "save", "secret": mat_secret } })),
+    )
+    .await;
+    assert_eq!(st_mat_ans, StatusCode::OK, "mat ans={mat_ans_body}");
+    let w1_res = w1.await.expect("w1");
+    assert_eq!(w1_res["structuredContent"]["data"]["status"], "saved");
+    let mat_handle = w1_res["structuredContent"]["data"]["refs"][0]["secretRef"]
+        .as_str()
+        .expect("secretRef handle")
+        .to_string();
+
+    let w2_res = execute_request_secret_mcp_tool(CreateAndWaitSecretRequestParams {
+        db: &db,
+        realtime: &realtime,
+        broker: &srv.batch3_state().session.secret_requests,
+        session_id: "sess-a",
+        turn_id: "turn-idemp",
+        args: &idemp_args,
+    })
+    .await;
+    assert_eq!(w2_res["structuredContent"]["data"]["status"], "saved");
+    assert_eq!(
+        w2_res["structuredContent"]["data"]["refs"][0]["secretRef"],
+        mat_handle
+    );
+
+    let mat_res = execute_materialize_secret_ref_mcp_tool(
+        &db,
+        Some(&vault),
+        dir.path(),
+        "sess-a",
+        &json!({ "secretRef": mat_handle }),
+    )
+    .await;
+    assert_eq!(mat_res["structuredContent"]["ok"], true, "{mat_res}");
+    let mat_path = mat_res["structuredContent"]["data"]["filePath"]
+        .as_str()
+        .expect("materialized path");
+    assert_eq!(fs::read_to_string(mat_path).expect("read"), mat_secret);
+
+    let mat_replay = execute_materialize_secret_ref_mcp_tool(
+        &db,
+        Some(&vault),
+        dir.path(),
+        "sess-a",
+        &json!({ "secretRef": mat_handle }),
+    )
+    .await;
+    assert_eq!(mat_replay["structuredContent"]["ok"], false);
+    assert_eq!(cleanup_session_secret_request_files(&db, "sess-a"), 1);
+    assert!(!Path::new(mat_path).exists());
+
+    let perm = af_desk_server::providers::ResolvedPermission::from_parts(
+        af_desk_server::session_runner::ToolProfile::WriteWorker,
+        af_desk_server::session_runner::TurnPermissionPolicy::FullBypass,
+        false,
+    );
+    assert!(perm.allows_session_work_items_mcp());
+    assert!(perm.allows_secret_request_mcp(af_desk_server::providers::IsolationScope::Session));
+    let wi_active = af_desk_server::work_items::test_prepare_session_work_items_mcp(
+        &db,
+        dir.path(),
+        &srv.batch3_state().session,
+        "sess-a",
+        Some("proj-a"),
+        af_desk_server::providers::SupportedProvider::Claude,
+        af_desk_server::work_items::SessionMcpScope::WorkItems,
+    )
+    .await;
+    let sr_active = af_desk_server::work_items::test_prepare_session_work_items_mcp(
+        &db,
+        dir.path(),
+        &srv.batch3_state().session,
+        "sess-a",
+        Some("proj-a"),
+        af_desk_server::providers::SupportedProvider::Claude,
+        af_desk_server::work_items::SessionMcpScope::SecretRequest,
+    )
+    .await;
+    let wi = wi_active.expect("work_items MCP attached");
+    let sr = sr_active.expect("secret_request MCP attached");
+    assert_ne!(wi.attachment.server_name, sr.attachment.server_name);
+    assert!(
+        sr.attachment
+            .allowed_tool_names
+            .iter()
+            .any(|t| t == "request_secret")
+    );
+    assert!(
+        sr.attachment
+            .allowed_tool_names
+            .iter()
+            .any(|t| t == "materialize_secret_ref")
+    );
+    wi.close().await;
+    sr.close().await;
 
     assert!(validate_secret_request_url("https://example.com/key").is_ok());
     for bad in [

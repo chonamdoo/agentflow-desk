@@ -248,6 +248,15 @@ async fn put_direct_api_binding_checks_owner_before_flag_for_every_malformed_sha
 #[tokio::test]
 async fn put_direct_api_binding_by_owner_is_capability_unavailable_without_writes() {
     let srv = TestServer::start("owner-disabled", |_| {}).await;
+    for runtime in [
+        af_desk_server::direct_api::DirectApiRuntime::AnthropicMessages,
+        af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+        af_desk_server::direct_api::DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        srv.state
+            .direct_api
+            .set_test_runtime_enabled(runtime, false);
+    }
     let before = srv.bindings().await;
     for (harness, capability) in DIRECT_API_HARNESSES {
         let (status, resp) = srv
@@ -561,6 +570,10 @@ async fn direct_api_bound_bot_routes_reject_automation_and_routine_p14() {
         .expect("close seed db");
     })
     .await;
+    srv.state.direct_api.set_test_runtime_enabled(
+        af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+        false,
+    );
     let (status, resp) = srv
         .send(
             "POST",
@@ -662,6 +675,12 @@ async fn a_bot_is_told_why_a_direct_api_binding_could_not_answer() {
                 .expect("close seed db");
         })
         .await;
+        if code == "capability_unavailable" {
+            srv.state.direct_api.set_test_runtime_enabled(
+                af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+                false,
+            );
+        }
         for (clear_bot_model, provider, blocked) in [
             (true, "openai-responses", code),
             (false, "codex", "binding_selection_conflict"),
@@ -2578,6 +2597,9 @@ async fn direct_api_rejects_provider_override_model_and_subscription_conflicts()
 #[tokio::test]
 async fn policy_evaluate_denies_non_owner_actor_for_direct_api() {
     let srv = TestServer::start("policy-non-owner", |_| {}).await;
+    srv.state
+        .direct_api
+        .set_test_runtime_enabled(DirectApiRuntime::OpenaiResponses, false);
     let mobile = srv.pair("mobile:standard").await;
     let (status, resp) = srv
         .send_with(
@@ -2645,7 +2667,7 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
     assert_eq!(st, StatusCode::OK, "{snap_init}");
     assert_eq!(
         snap_init["capabilities"]["items"]["providers.anthropic_messages"],
-        json!({ "state": "unavailable", "reason": "disabled" })
+        json!({ "state": "available" })
     );
     let (st, anth_bind) = srv
         .send(
@@ -2659,13 +2681,21 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
             })),
         )
         .await;
-    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{anth_bind}");
-    assert_eq!(anth_bind["error"]["code"], "capability_unavailable");
-    assert_eq!(anth_bind["error"]["reason"], "disabled");
+    assert_eq!(st, StatusCode::NOT_FOUND, "{anth_bind}");
+    assert_eq!(
+        anth_bind["error"]["code"], "provider_account_not_found",
+        "{anth_bind}"
+    );
 
     let mut hosts = Vec::new();
     let mut allowlist = Vec::new();
     for (runtime, account_id, unpriced_model, cataloged_model) in [
+        (
+            DirectApiRuntime::AnthropicMessages,
+            "acc-pa-anth",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+        ),
         (
             DirectApiRuntime::OpenaiResponses,
             "acc-pa-oai",
@@ -2676,7 +2706,7 @@ async fn direct_api_binding_policy_snapshot_and_execution_agree_on_pricing() {
             DirectApiRuntime::GoogleGenerateContent,
             "acc-pa-goog",
             "gemini-2.5-pro",
-            "gemini-2.5-flash",
+            "gemini-3.5-flash-lite",
         ),
     ] {
         let kind = runtime_id(runtime);

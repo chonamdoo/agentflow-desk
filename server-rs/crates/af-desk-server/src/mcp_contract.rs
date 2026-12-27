@@ -746,7 +746,9 @@ pub const SECRET_REQUEST_MCP_SERVER_NAME: &str = "afdesk_secret";
 pub const SECRET_REQUEST_TOKEN_ENV_VAR: &str = "AFDESK_SECRET_REQUEST_TOKEN";
 pub const SECRET_REQUEST_MCP_FILE_PREFIX: &str = "afdesk-secret-request-mcp";
 pub const MCP_TOOL_REQUEST_SECRET: &str = "request_secret";
-pub const SECRET_REQUEST_MCP_TOOLS: [&str; 1] = [MCP_TOOL_REQUEST_SECRET];
+pub const MCP_TOOL_MATERIALIZE_SECRET_REF: &str = "materialize_secret_ref";
+pub const SECRET_REQUEST_MCP_TOOLS: [&str; 2] =
+    [MCP_TOOL_REQUEST_SECRET, MCP_TOOL_MATERIALIZE_SECRET_REF];
 pub const SECRET_REQUEST_SCHEMA_ID: &str = "afdesk.secret-request/1";
 
 #[cfg(test)]

@@ -260,15 +260,15 @@ export function stopReasonText(stage: FactoryItemStage, reason: string | null): 
 
 /** The revise loop under each review node. */
 export const REVISE_HELP =
-  "The factory doesn't send a pull request back to its builder to revise it, even when a reviewer asks for changes. When CI or a merge check fails, the item stops and waits for you.";
+  "When a reviewer asks for changes, the builder revises the pull request, up to the Revise rounds limit. After that the item stops and waits for you.";
 
 /** The dark factory's scout. */
 export const SCOUT_HELP =
-  "An agent that periodically reviews the app against your vision and files issues for the work worth doing. It only looks when the queue runs low (the threshold is in Settings), or when you click Run scout now.";
+  "An agent that periodically reviews the app against your vision and files issues for the work worth doing. It only looks when the queue runs low, or when you click Run scout now.";
 
 /** One review round of the scout. */
 export const ROUND_HELP =
-  "One pass of the scout: it plans what to look at, its area reviewers review, then it files the findings most worth doing as issues. A round starts on the schedule you set once the queue runs low, or right away with Run scout now.";
+  "One pass of the scout: it plans what to look at, its area reviewers review, then it files the findings most worth doing as issues. A round starts once the queue runs low, or right away with Run scout now.";
 
 /** "Check now" on the factory panel: one run of the loop's regular check. */
 export function checkNowHelp(dark: boolean): string {

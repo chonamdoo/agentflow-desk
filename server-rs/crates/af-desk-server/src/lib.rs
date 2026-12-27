@@ -148,6 +148,7 @@ use af_desk_routes::github_remote;
 #[cfg(test)]
 use af_desk_routes::personal_release;
 pub use af_desk_routes::session_todos;
+pub use af_desk_routes::session_todos_fallback;
 pub use af_desk_routes::timezone;
 pub use af_desk_routes::tool_approvals;
 pub use af_desk_routes::triangulation;

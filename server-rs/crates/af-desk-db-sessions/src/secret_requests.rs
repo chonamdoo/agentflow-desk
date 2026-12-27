@@ -622,6 +622,189 @@ impl SessionsDb<'_> {
         })
     }
 
+    pub fn save_secret_request_with_refs_cas(
+        &self,
+        input: &TransitionSecretRequestInput<'_>,
+        refs: &[SecretRefRecord],
+    ) -> Result<SecretRequestTransitionOutcome, DbError> {
+        let session_id = input.session_id;
+        let request_id = input.request_id;
+        let close_reason = input.close_reason;
+        let now_ms = input.now_ms;
+        let now_rfc3339 = input.now_rfc3339;
+        let answered_at = input.set_answered_at.then_some(now_rfc3339);
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let updated = tx.execute(
+                    "UPDATE session_secret_requests \
+                     SET status = 'saved', close_reason = ?1, updated_at = ?2, answered_at = ?3 \
+                     WHERE request_id = ?4 AND session_id = ?5 \
+                       AND status = 'pending' AND expires_at_ms > ?6",
+                    params![
+                        close_reason,
+                        now_rfc3339,
+                        answered_at,
+                        request_id,
+                        session_id,
+                        now_ms,
+                    ],
+                )?;
+                if updated == 1 {
+                    for item in refs {
+                        tx.execute(
+                            "INSERT INTO session_secret_refs (\
+                                handle, request_id, session_id, project_id, field_name, \
+                                vault_key, delivery, file_path, expires_at_ms, consumed_at, created_at\
+                            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                            params![
+                                item.handle,
+                                item.request_id,
+                                item.session_id,
+                                item.project_id,
+                                item.field_name,
+                                item.vault_key,
+                                item.delivery,
+                                item.file_path,
+                                item.expires_at_ms,
+                                item.consumed_at,
+                                item.created_at,
+                            ],
+                        )?;
+                    }
+                    let rec = select_request_by_id(tx, request_id, session_id)?.ok_or_else(
+                        || DbError::NotFound {
+                            code: "not_found",
+                            message: "updated secret request not found".to_string(),
+                        },
+                    )?;
+                    let payload = secret_request_event_payload(
+                        &rec.session_id,
+                        &rec.request_id,
+                        &rec.status,
+                        &rec.updated_at,
+                    );
+                    append_event_on_conn(
+                        tx,
+                        Some(&rec.session_id),
+                        SECRET_REQUEST_EVENT_UPDATED,
+                        &payload,
+                    )?;
+                    return Ok(SecretRequestTransitionOutcome::Updated(rec));
+                }
+                let Some(existing) = select_request_by_id(tx, request_id, session_id)? else {
+                    return Ok(SecretRequestTransitionOutcome::NotFound);
+                };
+                if existing.status == SECRET_REQUEST_STATUS_PENDING
+                    && existing.expires_at_ms <= now_ms
+                {
+                    let expired_updated = tx.execute(
+                        "UPDATE session_secret_requests \
+                         SET status = 'timed_out', close_reason = 'expired', updated_at = ?1 \
+                         WHERE request_id = ?2 AND session_id = ?3 AND status = 'pending'",
+                        params![now_rfc3339, request_id, session_id],
+                    )?;
+                    if expired_updated == 1 {
+                        let rec = select_request_by_id(tx, request_id, session_id)?
+                            .unwrap_or(existing);
+                        let payload = secret_request_event_payload(
+                            &rec.session_id,
+                            &rec.request_id,
+                            &rec.status,
+                            &rec.updated_at,
+                        );
+                        append_event_on_conn(
+                            tx,
+                            Some(&rec.session_id),
+                            SECRET_REQUEST_EVENT_UPDATED,
+                            &payload,
+                        )?;
+                        return Ok(SecretRequestTransitionOutcome::Expired(rec));
+                    }
+                    let refreshed = select_request_by_id(tx, request_id, session_id)?
+                        .unwrap_or(existing);
+                    return Ok(classify_non_pending(refreshed));
+                }
+                Ok(classify_non_pending(existing))
+            })
+        })
+    }
+
+    pub fn list_secret_refs_for_request(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<Vec<SecretRefRecord>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT handle, request_id, session_id, project_id, field_name, vault_key, \
+                        delivery, file_path, expires_at_ms, consumed_at, created_at \
+                 FROM session_secret_refs \
+                 WHERE session_id = ?1 AND request_id = ?2 \
+                 ORDER BY created_at ASC, field_name ASC",
+            )?;
+            let rows = stmt.query_map(params![session_id, request_id], row_to_secret_ref)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+    }
+
+    pub fn cancel_pending_secret_requests_for_session(
+        &self,
+        session_id: &str,
+        reason: &str,
+        now_rfc3339: &str,
+    ) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let ids: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT request_id FROM session_secret_requests \
+                         WHERE session_id = ?1 AND status = 'pending'",
+                    )?;
+                    let rows = stmt.query_map(params![session_id], |r| r.get(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                if ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+                tx.execute(
+                    "UPDATE session_secret_requests \
+                     SET status = 'cancelled', close_reason = ?1, updated_at = ?2 \
+                     WHERE session_id = ?3 AND status = 'pending'",
+                    params![reason, now_rfc3339, session_id],
+                )?;
+                for req_id in &ids {
+                    let payload = secret_request_event_payload(
+                        session_id,
+                        req_id,
+                        SECRET_REQUEST_STATUS_CANCELLED,
+                        now_rfc3339,
+                    );
+                    append_event_on_conn(
+                        tx,
+                        Some(session_id),
+                        SECRET_REQUEST_EVENT_UPDATED,
+                        &payload,
+                    )?;
+                }
+                Ok(ids)
+            })
+        })
+    }
+
+    pub fn list_session_secret_ref_vault_keys(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT vault_key FROM session_secret_refs \
+                 WHERE session_id = ?1 AND consumed_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![session_id], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+    }
+
     pub fn list_expired_secret_ref_vault_keys(&self, now_ms: i64) -> Result<Vec<String>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(

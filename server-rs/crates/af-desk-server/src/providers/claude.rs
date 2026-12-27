@@ -2121,6 +2121,33 @@ impl ClaudeAdapter {
                         &ir.allowed_tool_names,
                     );
                 }
+                if !crate::mcp_schema_compat::is_class_b_off()
+                    && request
+                        .permission
+                        .allows_fallback_todo_mcp(IsolationScope::Session)
+                    && let Some(fb) = &request.fallback_todo_mcp
+                    && let Some(config_path) = &fb.mcp_config_path
+                {
+                    append_claude_mcp_attachment(
+                        &mut args,
+                        config_path,
+                        &fb.server_name,
+                        &fb.allowed_tool_names,
+                    );
+                }
+                if request
+                    .permission
+                    .allows_secret_request_mcp(IsolationScope::Session)
+                    && let Some(sr) = &request.secret_request_mcp
+                    && let Some(config_path) = &sr.mcp_config_path
+                {
+                    append_claude_mcp_attachment(
+                        &mut args,
+                        config_path,
+                        &sr.server_name,
+                        &sr.allowed_tool_names,
+                    );
+                }
                 if let Some(ro) = &request.readonly_mcp
                     && let Some(config_path) = &ro.mcp_config_path
                 {
@@ -3619,6 +3646,8 @@ mod tests {
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3660,6 +3689,8 @@ mod tests {
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3752,6 +3783,8 @@ mod tests {
                     session_work_items_mcp: None,
                     lsp_bridge_mcp: None,
                     inline_report_mcp: None,
+                    fallback_todo_mcp: None,
+                    secret_request_mcp: None,
                     skill_mcp: None,
                     external_mcp: None,
                     attachments: &[],
@@ -3836,6 +3869,8 @@ mod tests {
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -4028,6 +4063,8 @@ mod tests {
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -4114,6 +4151,8 @@ mod tests {
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -4168,6 +4207,8 @@ mod tests {
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -5101,6 +5142,8 @@ mod tests {
                         session_work_items_mcp: None,
                         lsp_bridge_mcp: None,
                         inline_report_mcp: None,
+                        fallback_todo_mcp: None,
+                        secret_request_mcp: None,
                         skill_mcp: None,
                         external_mcp: None,
                         attachments: &[],

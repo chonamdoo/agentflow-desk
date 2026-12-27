@@ -2,62 +2,23 @@ import {
   type FactoryLimits,
   type FactoryTuning,
   MAX_FACTORY_FIX_ATTEMPTS,
-  type MergePolicy,
   NO_SIZE_LIMIT,
 } from "@codeden/contracts";
 import { useId, useState } from "react";
 import { Field } from "@/components/automations/form-bits";
 import { NumberField } from "@/components/common/number-field";
-import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { isCapabilityAvailable, useCapabilities } from "@/lib/capabilities";
-import { type AgentsDraft, AgentsTuning } from "./agents-tuning";
 import { BudgetFields } from "./budget-fields";
 import { WIP_HELP } from "./meta";
 import { PostMergeWatchEditor } from "./post-merge-watch";
-import { type ScoutDraft, ScoutTuning } from "./scout-tuning";
 import { SpotCheckField } from "./spot-check-tuning";
 
-/**
- * The tuning knobs the editor exposes. It saves them as a patch, so the rest (review areas, the
- * idle grace) keep their saved values.
- */
-export type TuningDraft = AgentsDraft &
-  ScoutDraft &
-  Pick<
-    FactoryTuning,
-    | "requireCi"
-    | "auditCommand"
-    | "maxFixAttempts"
-    | "watchTimeoutMin"
-    | "learnFromReviews"
-    | "spotCheckPercent"
-  >;
+export type TuningDraft = Pick<FactoryTuning, "learnFromReviews" | "spotCheckPercent">;
 
-/** The editable tuning knobs of a saved tuning. */
 export function tuningDraft(t: FactoryTuning): TuningDraft {
-  return {
-    requireCi: t.requireCi,
-    auditCommand: t.auditCommand,
-    maxFixAttempts: t.maxFixAttempts,
-    watchTimeoutMin: t.watchTimeoutMin,
-    learnFromReviews: t.learnFromReviews,
-    spotCheckPercent: t.spotCheckPercent,
-    minBacklog: t.minBacklog,
-    discoveryIntervalMin: t.discoveryIntervalMin,
-    discoveryPerRound: t.discoveryPerRound,
-    maxIssuesPerRound: t.maxIssuesPerRound,
-    scoutProvider: t.scoutProvider,
-    scoutModel: t.scoutModel,
-    builderProvider: t.builderProvider,
-    builderModel: t.builderModel,
-    docsBuilderProvider: t.docsBuilderProvider,
-    docsBuilderModel: t.docsBuilderModel,
-    reviewerProvider: t.reviewerProvider,
-    reviewerModel: t.reviewerModel,
-    reviewerFallback: t.reviewerFallback,
-  };
+  return { learnFromReviews: t.learnFromReviews, spotCheckPercent: t.spotCheckPercent };
 }
 
 /** One GitHub login per line (a leading @ is fine), as the limits store them. */
@@ -72,18 +33,7 @@ export function parseLogins(text: string): string[] {
   ];
 }
 
-const SELECT =
-  "h-9 w-full rounded-md border border-border bg-background px-2.5 text-[13px] disabled:opacity-60";
-
-/** What each merge policy does with a queued pull request that is behind the default branch. */
-const MERGE_POLICY_HELP: Record<MergePolicy, string> = {
-  fast: "A pull request behind the default branch merges on its own green CI as long as GitHub reports no conflict. It is re-tested first only when it and the new commits both changed dependency files or both changed migrations, or while the default branch is red.",
-  strict:
-    "A pull request behind the default branch is always brought up to date and waits for CI to pass again before it merges, one pull request at a time.",
-};
-
-const MERGE_POLICY_HINT =
-  "Re-testing every pull request after each merge costs a full CI run per merge, so pull requests wait minutes instead of seconds. Fast skips it: GitHub reports conflicts, and if post-merge watch is enabled, a confirmed failure pauses the factory and prepares a draft revert pull request when conditions pass.";
+const DEFAULT_MAIN_CI_WATCH_SECONDS = 7200;
 
 function sizeLimit(limit: number): number | null {
   return limit === NO_SIZE_LIMIT ? null : limit;
@@ -91,16 +41,9 @@ function sizeLimit(limit: number): number | null {
 
 /** True when the limits carry the daily budget factory modes require. */
 export function hasBudget(limits: FactoryLimits): boolean {
-  return Boolean(limits.dailyBudget.usd || limits.dailyBudget.tokens);
+  return Boolean(limits.dailyBudget.usd);
 }
 
-/**
- * Factory settings (§10.1), enforced by the server rather than left to agents: who the factory
- * works for (trusted authors) and whether it merges by itself, a daily budget and an optional
- * per-item cap, the agent pool,
- * merges per day, the failure streak that pauses the loop, protected paths and deploys.
- * Optionally the merge-check tuning and, for a dark factory, the scout's limits.
- */
 export function LimitsEditor({
   limits,
   onChange,
@@ -113,9 +56,7 @@ export function LimitsEditor({
   onChange: (l: FactoryLimits) => void;
   tuning?: TuningDraft;
   onTuningChange?: (t: TuningDraft) => void;
-  /** The account CodeDen uses on GitHub (always trusted), when known. */
   githubLogin?: string | null;
-  /** Show the dark factory's scout limits. */
   dark?: boolean;
 }) {
   const id = useId();
@@ -123,39 +64,6 @@ export function LimitsEditor({
   const [authors, setAuthors] = useState(() => limits.trustedAuthors.join("\n"));
   return (
     <div className="space-y-4" data-testid="limits-editor">
-      <div className="flex items-start gap-2.5 text-xs">
-        <Switch
-          checked={limits.autoMerge}
-          aria-label="Merge automatically"
-          onCheckedChange={(autoMerge) => onChange({ ...limits, autoMerge })}
-          className="mt-0.5"
-        />
-        <span>
-          Merge automatically when every check passes
-          <span className="block text-3xs text-muted-foreground">
-            Off (recommended to start): every pull request waits for you to review and merge it.
-            Work let in from an untrusted author always waits for you.
-          </span>
-        </span>
-      </div>
-      {limits.autoMerge && (
-        <Field
-          label="Merge policy"
-          htmlFor={`${id}-policy`}
-          hint={MERGE_POLICY_HINT}
-          help={MERGE_POLICY_HELP[limits.mergePolicy]}
-        >
-          <select
-            id={`${id}-policy`}
-            className={SELECT}
-            value={limits.mergePolicy}
-            onChange={(e) => onChange({ ...limits, mergePolicy: e.target.value as MergePolicy })}
-          >
-            <option value="fast">Fast: merge on its own CI unless GitHub reports a conflict</option>
-            <option value="strict">Strict: always re-test against the default branch</option>
-          </select>
-        </Field>
-      )}
       {tuning && onTuningChange && (
         <SpotCheckField
           value={tuning.spotCheckPercent}
@@ -193,7 +101,7 @@ export function LimitsEditor({
             setAuthors(e.target.value);
             onChange({ ...limits, trustedAuthors: parseLogins(e.target.value) });
           }}
-          className="min-h-16 font-mono text-[12.5px]"
+          className="min-h-16 font-mono text-[length:var(--t-2xs)]"
         />
       </Field>
       <BudgetFields limits={limits} onChange={onChange} />
@@ -208,20 +116,7 @@ export function LimitsEditor({
             min={1}
             value={limits.maxConcurrentSessions}
             onChange={(maxConcurrentSessions) => onChange({ ...limits, maxConcurrentSessions })}
-            className="text-[13px]"
-          />
-        </Field>
-        <Field
-          label="Auto-merges per day"
-          htmlFor={`${id}-merges`}
-          hint="With auto-merge on, the most pull requests Nara merges by itself in a day. Once it's reached, more work waits for tomorrow."
-        >
-          <NumberField
-            id={`${id}-merges`}
-            min={0}
-            value={limits.maxMergesPerDay}
-            onChange={(maxMergesPerDay) => onChange({ ...limits, maxMergesPerDay })}
-            className="text-[13px]"
+            className="text-[length:var(--t-ui)]"
           />
         </Field>
         <Field
@@ -236,11 +131,9 @@ export function LimitsEditor({
             onChange={(pauseAfterConsecutiveFailures) =>
               onChange({ ...limits, pauseAfterConsecutiveFailures })
             }
-            className="text-[13px]"
+            className="text-[length:var(--t-ui)]"
           />
         </Field>
-      </div>
-      <div className="grid gap-3 sm:grid-cols-3">
         <Field
           label="PRs open at most"
           htmlFor={`${id}-open-prs`}
@@ -275,26 +168,9 @@ export function LimitsEditor({
                 .filter(Boolean),
             })
           }
-          className="min-h-20 font-mono text-[12.5px]"
+          className="min-h-20 font-mono text-[length:var(--t-2xs)]"
         />
       </Field>
-      <div className="flex items-start gap-2.5 text-xs">
-        <Switch
-          checked={limits.allowDeploys}
-          aria-label="Allow deploys"
-          onCheckedChange={(allowDeploys) => onChange({ ...limits, allowDeploys })}
-          className="mt-0.5"
-        />
-        <span>
-          Allow deploy and release changes
-          <span className="block text-3xs text-muted-foreground">
-            Off: workflows, Dockerfiles and hosting configs count as protected.
-          </span>
-        </span>
-      </div>
-      {dark && tuning && onTuningChange && (
-        <ScoutTuning tuning={tuning} onChange={onTuningChange} />
-      )}
       <div className="space-y-3 border-t border-border pt-4" data-testid="merge-check-tuning">
         <div>
           <p className="text-[length:var(--t-ui)] font-medium">Merge checks</p>
@@ -344,99 +220,59 @@ export function LimitsEditor({
           A pull request over either number stops and waits for you.
         </p>
       </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field
+          label="Revise rounds"
+          htmlFor={`${id}-fixes`}
+          hint="When a reviewer asks for changes, the builder revises the pull request at most this many times. After that the item stops and waits for you. 0: it waits for you at once."
+        >
+          <NumberField
+            id={`${id}-fixes`}
+            min={0}
+            max={MAX_FACTORY_FIX_ATTEMPTS}
+            value={limits.maxFixAttempts}
+            onChange={(maxFixAttempts) => onChange({ ...limits, maxFixAttempts })}
+            className="text-[length:var(--t-ui)]"
+          />
+        </Field>
+        <Field
+          label="Watch main CI (minutes)"
+          htmlFor={`${id}-watch`}
+          hint="After a merge with post-merge watch enabled, how long the factory watches signals. A confirmed failure pauses the factory and prepares a draft revert pull request when conditions pass for you to review and merge."
+        >
+          <NumberField
+            id={`${id}-watch`}
+            min={1}
+            value={Math.max(
+              1,
+              Math.round((limits.mainCiWatchSeconds ?? DEFAULT_MAIN_CI_WATCH_SECONDS) / 60),
+            )}
+            onChange={(minutes) =>
+              onChange({ ...limits, mainCiWatchSeconds: Math.max(1, Math.round(minutes)) * 60 })
+            }
+            data-testid="factory-post-merge-duration"
+            className="text-[length:var(--t-ui)]"
+          />
+        </Field>
+      </div>
       {tuning && onTuningChange && (
-        <div className="space-y-3">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <Field
-              label="Revise rounds"
-              htmlFor={`${id}-fixes`}
-              hint="The factory doesn't send a pull request back to its builder to revise it, even when a reviewer asks for changes, so this number has no effect now. When CI or a merge check fails, the item stops and waits for you."
-            >
-              <NumberField
-                id={`${id}-fixes`}
-                min={0}
-                max={MAX_FACTORY_FIX_ATTEMPTS}
-                value={tuning.maxFixAttempts}
-                onChange={(maxFixAttempts) => onTuningChange({ ...tuning, maxFixAttempts })}
-                className="text-[13px]"
-              />
-            </Field>
-            <Field
-              label="Watch main CI (minutes)"
-              htmlFor={`${id}-watch`}
-              hint="After a merge with post-merge watch enabled, how long the factory watches signals. A confirmed failure pauses the factory and prepares a draft revert pull request when conditions pass for you to review and merge."
-            >
-              <NumberField
-                id={`${id}-watch`}
-                min={1}
-                value={
-                  limits.mainCiWatchSeconds !== undefined
-                    ? Math.max(1, Math.round(limits.mainCiWatchSeconds / 60))
-                    : tuning.watchTimeoutMin
-                }
-                onChange={(minutes) => {
-                  const clamped = Math.max(1, Math.round(minutes));
-                  onChange({
-                    ...limits,
-                    mainCiWatchSeconds: clamped * 60,
-                  });
-                  onTuningChange({ ...tuning, watchTimeoutMin: clamped });
-                }}
-                data-testid="factory-post-merge-duration"
-                className="text-[13px]"
-              />
-            </Field>
-          </div>
-          <div className="flex items-start gap-2.5 text-xs">
-            <Switch
-              checked={tuning.requireCi}
-              aria-label="Require CI"
-              onCheckedChange={(requireCi) => onTuningChange({ ...tuning, requireCi })}
-            />
-            <span>
-              Require CI
-              <span className="block text-3xs text-muted-foreground">
-                Off: a repository without CI can still merge automatically.
-              </span>
+        <div className="flex items-start gap-2.5 text-xs">
+          <Switch
+            checked={tuning.learnFromReviews}
+            aria-label="Learn from reviews"
+            onCheckedChange={(learnFromReviews) => onTuningChange({ ...tuning, learnFromReviews })}
+            className="mt-0.5"
+          />
+          <span>
+            Learn from reviews
+            <span className="block text-3xs text-muted-foreground">
+              Reviewers record general lessons, and new builders and reviewers get them in their
+              briefs. Off: none are asked for, kept or briefed.
             </span>
-          </div>
-          <div className="flex items-start gap-2.5 text-xs">
-            <Switch
-              checked={tuning.learnFromReviews}
-              aria-label="Learn from reviews"
-              onCheckedChange={(learnFromReviews) =>
-                onTuningChange({ ...tuning, learnFromReviews })
-              }
-            />
-            <span>
-              Learn from reviews
-              <span className="block text-3xs text-muted-foreground">
-                Reviewers record general lessons, and new builders and reviewers get them in their
-                briefs. Off: none are asked for, kept or briefed.
-              </span>
-            </span>
-          </div>
-          <Field
-            label="Audit command"
-            htmlFor={`${id}-audit`}
-            help="Optional security or dependency scan, run in the builder's worktree."
-          >
-            <Input
-              id={`${id}-audit`}
-              value={tuning.auditCommand ?? ""}
-              placeholder="pnpm audit --prod"
-              onChange={(e) =>
-                onTuningChange({ ...tuning, auditCommand: e.target.value.trim() || null })
-              }
-              className="font-mono text-[12.5px]"
-            />
-          </Field>
+          </span>
         </div>
       )}
       {watchAvailable && <PostMergeWatchEditor limits={limits} onChange={onChange} />}
-      {tuning && onTuningChange && (
-        <AgentsTuning value={tuning} onChange={(a) => onTuningChange({ ...tuning, ...a })} />
-      )}
     </div>
   );
 }

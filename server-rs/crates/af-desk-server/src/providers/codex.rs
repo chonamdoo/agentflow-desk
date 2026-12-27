@@ -977,6 +977,37 @@ impl TurnLauncher for CodexAdapter {
                         &ir.allowed_tool_names,
                     );
                 }
+                if !crate::mcp_schema_compat::is_class_b_off()
+                    && request
+                        .permission
+                        .allows_fallback_todo_mcp(IsolationScope::Session)
+                    && let Some(fb) = &request.fallback_todo_mcp
+                {
+                    append_codex_mcp_server_args(
+                        &mut args,
+                        &mut env,
+                        &fb.server_name,
+                        &fb.url,
+                        &fb.token_env_var,
+                        &fb.token,
+                        &fb.allowed_tool_names,
+                    );
+                }
+                if request
+                    .permission
+                    .allows_secret_request_mcp(IsolationScope::Session)
+                    && let Some(sr) = &request.secret_request_mcp
+                {
+                    append_codex_mcp_server_args(
+                        &mut args,
+                        &mut env,
+                        &sr.server_name,
+                        &sr.url,
+                        &sr.token_env_var,
+                        &sr.token,
+                        &sr.allowed_tool_names,
+                    );
+                }
                 if let Some(ro) = &request.readonly_mcp {
                     append_codex_mcp_server_args(
                         &mut args,
@@ -2341,6 +2372,8 @@ mod tests {
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2374,6 +2407,8 @@ mod tests {
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2478,6 +2513,8 @@ mod tests {
                     session_work_items_mcp: None,
                     lsp_bridge_mcp: None,
                     inline_report_mcp: None,
+                    fallback_todo_mcp: None,
+                    secret_request_mcp: None,
                     skill_mcp: None,
                     external_mcp: None,
                     attachments: &[],
@@ -2627,6 +2664,8 @@ mod tests {
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: Some(attachment.clone()),
             attachments: &[],
@@ -2669,6 +2708,8 @@ mod tests {
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: Some(attachment.clone()),
                 attachments: &[],
@@ -2701,6 +2742,8 @@ mod tests {
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
