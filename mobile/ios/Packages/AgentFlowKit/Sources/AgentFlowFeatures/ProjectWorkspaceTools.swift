@@ -256,10 +256,24 @@ private struct ProjectSessionInspector: View {
     @State private var selected: String?
     @State private var revision = 0
     @State private var state = ProjectInspectionState()
+    @State private var commitMessage = ""
+    @State private var stageAll = true
+    @State private var gitBusy = false
+    @State private var gitNotice: String?
+    @State private var gitIsFailure = false
+    @State private var linkedPr: GitHubPrSummary?
+    @State private var projectPrs: [GitHubPrSummary] = []
+    @State private var prDiffTarget: GitHubPrSummary?
+    @State private var prDiff: GitHubPrDiff?
+    @State private var prDiffError: String?
+    @State private var prDiffLoading = false
+    @State private var pendingMergePr: GitHubPrSummary?
 
     var body: some View {
         let sessions = project.sessions.filter { $0.projectId == project.id && !$0.isArchived }
         let session = sessions.first { $0.id == selected } ?? sessions.first
+        let scope = connection.state.activeProfile?.scope
+        let canMutateGit = connection.state.canEditWorkspace && SessionGitActionGate.canMutate(scope: scope)
         let request = ProjectInspectionRequest(
             scope: DirectoryScope(connection.state), projectID: project.id, session: session,
             active: phase == .active && connection.state.health?.ok != false, revision: revision
@@ -287,6 +301,55 @@ private struct ProjectSessionInspector: View {
                                 ("변경", snapshot.changes.label),
                                 ("기록된 명령", "\(snapshot.commandCount)개")
                             ])
+                            if canMutateGit {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                                    TextField("커밋 메시지", text: $commitMessage)
+                                        .textFieldStyle(.roundedBorder)
+                                        .accessibilityIdentifier("project-git-commit-message")
+                                    Toggle("모든 변경 파일 포함", isOn: $stageAll)
+                                        .accessibilityIdentifier("project-git-stage-all")
+                                    HStack(spacing: AgentFlowSpace.u2) {
+                                        Button(gitBusy ? "처리 중…" : "커밋") {
+                                            commitGit(sessionId: session.id, scope: scope)
+                                        }
+                                        .buttonStyle(AchromaticPrimaryButtonStyle())
+                                        .disabled(gitBusy || commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                        .accessibilityIdentifier("project-git-commit-button")
+
+                                        Button("푸시") {
+                                            pushGit(sessionId: session.id, branch: snapshot.branch, scope: scope)
+                                        }
+                                        .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                                        .disabled(gitBusy)
+                                        .accessibilityIdentifier("project-git-push-button")
+                                    }
+                                }
+                                .padding(AgentFlowSpace.u3)
+                                .agentFlowCard()
+                            } else {
+                                NaraNote(
+                                    message: "보기 전용 연결에서는 커밋·푸시·PR 작업을 할 수 없습니다.",
+                                    tone: .neutral
+                                )
+                                .accessibilityIdentifier("project-git-readonly-note")
+                            }
+                            if let gitNotice {
+                                NaraNote(
+                                    message: gitIsFailure ? "Git 오류" : "Git 완료",
+                                    reason: gitNotice,
+                                    tone: gitIsFailure ? .failed : .neutral,
+                                    actionTitle: "닫기",
+                                    onAction: { self.gitNotice = nil }
+                                )
+                                .accessibilityIdentifier("project-git-notice")
+                            }
+                            prSection(canMutateGit: canMutateGit, scope: scope)
+                            NaraNote(
+                                message: "PR 생성 안내",
+                                reason: "이 서버 버전에는 세션 전용 PR 생성 API가 없습니다. 푸시 후 데스크톱 또는 GitHub에서 PR을 열어 주세요.",
+                                tone: .neutral
+                            )
+                            .accessibilityIdentifier("project-git-pr-note")
                         case .failed:
                             NaraNote(
                                 message: "대화와 Git 상태를 읽지 못했습니다.",
@@ -299,7 +362,7 @@ private struct ProjectSessionInspector: View {
                         }
                         Button("새로고침") { revision += 1 }
                             .buttonStyle(SurfaceSecondaryButtonStyle())
-                            .disabled(state.visible(for: request) == nil)
+                            .disabled(state.visible(for: request) == nil || gitBusy)
                     }
                 } else {
                     NaraNote(message: "이 프로젝트에 확인할 대화가 없습니다.", tone: .neutral)
@@ -309,15 +372,249 @@ private struct ProjectSessionInspector: View {
         .task(id: request) {
             guard !Task.isCancelled else { return }
             state.begin(request)
+            linkedPr = nil
+            projectPrs = []
             guard request.active, let session, let client = connection.state.workspace,
                   request.scope == DirectoryScope(connection.state) else { return }
             do {
                 let value = try await client.projectInspection(projectID: request.projectID, session: session)
                 guard request.scope == DirectoryScope(connection.state) else { return }
                 state.finish(.ready(value), for: request)
+                if let links = try? await client.fetchSessionGitHubLinks(sessionId: session.id, projectId: request.projectID),
+                   request.scope == DirectoryScope(connection.state) {
+                    linkedPr = links.linkedPr
+                }
+                if let prs = try? await client.fetchProjectGitHubPrs(projectId: request.projectID),
+                   request.scope == DirectoryScope(connection.state) {
+                    projectPrs = prs
+                }
             } catch {
                 guard !Task.isCancelled, request.scope == DirectoryScope(connection.state) else { return }
                 state.finish(.failed, for: request)
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+            }
+        }
+        .sheet(item: $prDiffTarget) { pr in
+            NaraSheet(title: "PR #\(pr.number) Diff", onClose: { prDiffTarget = nil }) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                    if prDiffLoading {
+                        ProgressView("PR 변경 내용 불러오는 중")
+                    } else if let prDiffError {
+                        NaraNote(message: "Diff를 불러오지 못했습니다", reason: prDiffError, tone: .failed)
+                    } else if let prDiff {
+                        Text("변경 파일 \(prDiff.changedFiles)개")
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                        if let sha = prDiff.headSha, !sha.isEmpty {
+                            Text("HEAD: \(String(sha.prefix(12)))")
+                                .font(AgentFlowFont.xxs.monospaced())
+                        }
+                        ForEach(prDiff.files) { file in
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                Text(file.path)
+                                    .font(AgentFlowFont.ui.monospaced())
+                                    .lineLimit(2)
+                                    .truncationMode(.middle)
+                                Text("+\(file.additions) / -\(file.deletions)")
+                                    .font(AgentFlowFont.xxs)
+                                if let patch = file.patch, !patch.isEmpty {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        Text(verbatim: patch)
+                                            .font(AgentFlowFont.xxs.monospaced())
+                                            .textSelection(.enabled)
+                                    }
+                                    .padding(AgentFlowSpace.u2)
+                                    .agentFlowCard()
+                                }
+                            }
+                            .padding(AgentFlowSpace.u2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .agentFlowCard()
+                        }
+                    }
+                }
+            }
+            .task(id: pr.id) {
+                await loadPrDiff(pr)
+            }
+        }
+        .alert(
+            "PR 병합 확인",
+            isPresented: Binding(
+                get: { pendingMergePr != nil },
+                set: { if !$0 { pendingMergePr = nil } }
+            ),
+            presenting: pendingMergePr
+        ) { pr in
+            Button("스쿼시 병합", role: .destructive) {
+                pendingMergePr = nil
+                mergePr(pr, scope: scope)
+            }
+            Button("취소", role: .cancel) {
+                pendingMergePr = nil
+            }
+        } message: { pr in
+            let base = pr.baseBranch ?? "기본 브랜치"
+            let shortSha = pr.headSha.map { String($0.prefix(12)) } ?? "미확인"
+            Text("PR #\(pr.number)을(를) \(base) 브랜치에 스쿼시 병합할까요?\n고정 커밋 SHA: \(shortSha)")
+        }
+    }
+
+    @ViewBuilder
+    private func prSection(canMutateGit: Bool, scope: MobileScope?) -> some View {
+        let visiblePrs: [GitHubPrSummary] = {
+            var rows: [GitHubPrSummary] = []
+            if let linkedPr { rows.append(linkedPr) }
+            for pr in projectPrs where !rows.contains(where: { $0.number == pr.number && $0.projectId == pr.projectId }) {
+                rows.append(pr)
+            }
+            return rows
+        }()
+        if !visiblePrs.isEmpty {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                SectionHeading(text: "연결된 PR · 프로젝트 PR")
+                ForEach(visiblePrs) { pr in
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
+                        Text("#\(pr.number) \(pr.title)")
+                            .font(AgentFlowFont.ui.weight(.semibold))
+                            .lineLimit(2)
+                        Text("\(pr.state.uppercased()) · \(pr.headBranch ?? "?") → \(pr.baseBranch ?? "?")")
+                            .font(AgentFlowFont.xxs)
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            Button("Diff 보기") {
+                                prDiff = nil
+                                prDiffError = nil
+                                prDiffTarget = pr
+                            }
+                            .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                            .accessibilityIdentifier("project-pr-diff-\(pr.number)")
+
+                            if canMutateGit && pr.isOpen {
+                                Button("병합") {
+                                    if let refusal = SessionGitActionGate.mergeRefusalKo(scope: scope, pr: pr) {
+                                        gitIsFailure = true
+                                        gitNotice = refusal
+                                    } else {
+                                        pendingMergePr = pr
+                                    }
+                                }
+                                .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                                .disabled(gitBusy || pr.headSha?.isEmpty != false)
+                                .accessibilityIdentifier("project-pr-merge-\(pr.number)")
+                            }
+                        }
+                    }
+                    .padding(AgentFlowSpace.u3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .agentFlowCard()
+                }
+            }
+        }
+    }
+
+    private func loadPrDiff(_ pr: GitHubPrSummary) async {
+        prDiffLoading = true
+        prDiffError = nil
+        do {
+            guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+            prDiff = try await client.fetchPrDiff(prNumber: pr.number, projectId: pr.projectId)
+        } catch {
+            prDiffError = SessionGitActionGate.errorMessageKo(for: error)
+        }
+        prDiffLoading = false
+    }
+
+    private func mergePr(_ pr: GitHubPrSummary, scope: MobileScope?) {
+        if let refusal = SessionGitActionGate.mergeRefusalKo(scope: scope, pr: pr) {
+            gitIsFailure = true
+            gitNotice = refusal
+            return
+        }
+        guard let sha = pr.headSha?.trimmingCharacters(in: .whitespacesAndNewlines), !sha.isEmpty else {
+            return
+        }
+        gitBusy = true
+        gitNotice = nil
+        Task {
+            defer { gitBusy = false }
+            do {
+                guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+                let outcome = try await client.mergePr(
+                    prNumber: pr.number,
+                    projectId: pr.projectId,
+                    method: "squash",
+                    sha: sha
+                )
+                gitIsFailure = false
+                if let mergeSha = outcome.sha, !mergeSha.isEmpty {
+                    gitNotice = "PR #\(pr.number) 병합 완료 (\(String(mergeSha.prefix(7))))"
+                } else {
+                    gitNotice = "PR #\(pr.number) 병합 완료"
+                }
+                revision += 1
+            } catch {
+                gitIsFailure = true
+                gitNotice = SessionGitActionGate.errorMessageKo(for: error)
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+            }
+        }
+    }
+
+    private func commitGit(sessionId: String, scope: MobileScope?) {
+        let trimmed = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let refusal = SessionGitActionGate.commitRefusalKo(scope: scope, message: trimmed) {
+            gitIsFailure = true
+            gitNotice = refusal
+            return
+        }
+        gitBusy = true
+        gitNotice = nil
+        Task {
+            defer { gitBusy = false }
+            do {
+                guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+                let outcome = try await client.commitSessionGit(
+                    sessionId: sessionId,
+                    request: SessionGitCommitRequest(message: trimmed, stageAll: stageAll)
+                )
+                commitMessage = ""
+                gitIsFailure = false
+                let shortSha = String(outcome.sha.prefix(7))
+                gitNotice = shortSha.isEmpty ? "커밋을 완료했습니다." : "커밋 완료 (\(shortSha))"
+                revision += 1
+            } catch {
+                gitIsFailure = true
+                gitNotice = SessionGitActionGate.errorMessageKo(for: error)
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+            }
+        }
+    }
+
+    private func pushGit(sessionId: String, branch: String?, scope: MobileScope?) {
+        if let refusal = SessionGitActionGate.pushRefusalKo(scope: scope, branch: branch) {
+            gitIsFailure = true
+            gitNotice = refusal
+            return
+        }
+        gitBusy = true
+        gitNotice = nil
+        Task {
+            defer { gitBusy = false }
+            do {
+                guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+                let outcome = try await client.pushSessionGit(
+                    sessionId: sessionId,
+                    request: SessionGitPushRequest(remote: "origin", branch: branch)
+                )
+                gitIsFailure = false
+                if let pushedBranch = outcome.branch, !pushedBranch.isEmpty {
+                    gitNotice = "\(outcome.remote)/\(pushedBranch) 푸시 완료"
+                } else {
+                    gitNotice = "\(outcome.remote) 푸시 완료"
+                }
+                revision += 1
+            } catch {
+                gitIsFailure = true
+                gitNotice = SessionGitActionGate.errorMessageKo(for: error)
                 if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
             }
         }
