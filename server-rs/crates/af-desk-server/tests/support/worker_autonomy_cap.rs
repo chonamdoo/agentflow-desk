@@ -214,7 +214,6 @@ async fn the_owner_cap_narrows_work_started_on_a_screen() {
     for (owner, unattended, expected) in [
         ("auto", "full", "auto"),
         ("supervised", "full", "supervised"),
-        ("read_only", "full", "supervised"),
         ("full", "read_only", "full"),
     ] {
         cap.set_caps(json!(owner), json!(unattended)).await;
@@ -226,6 +225,25 @@ async fn the_owner_cap_narrows_work_started_on_a_screen() {
                 "ownerCap={owner} unattendedCap={unattended}"
             );
         }
+    }
+
+    cap.set_caps(json!("read_only"), json!("full")).await;
+    for provider in coding_providers() {
+        let before = cap.fx.af.calls_of(("start", "")).len();
+        let card = format!("read-only-full-{}", provider.id());
+        let (status, denied) = cap.screen_start(provider.id(), &card).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(
+            denied["error"]["code"], "owner_autonomy_cap_read_only",
+            "{denied}"
+        );
+        assert!(
+            denied["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("settings.autonomy.ownerCap")),
+            "{denied}"
+        );
+        assert_eq!(cap.fx.af.calls_of(("start", "")).len(), before);
     }
 
     cap.set_project_autonomy("auto").await;
@@ -258,15 +276,143 @@ async fn the_owner_cap_narrows_work_started_on_a_screen() {
 }
 
 #[tokio::test]
+async fn owner_cap_read_only_refuses_screen_and_bot_delegation() {
+    let mut cap = CapFixture::start("cap-ro-deny").await;
+    cap.set_project_autonomy("full").await;
+    cap.set_caps(json!("read_only"), json!("full")).await;
+
+    for provider in coding_providers() {
+        let (status, denied) = cap
+            .screen_start(provider.id(), &format!("ro-screen-{}", provider.id()))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(
+            denied["error"]["code"], "owner_autonomy_cap_read_only",
+            "{denied}"
+        );
+        assert!(
+            denied["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("settings.autonomy.ownerCap")),
+            "{denied}"
+        );
+
+        let bot = format!("bot-ro-{}", provider.id());
+        let (status, created) = cap
+            .fx
+            .request(
+                Method::POST,
+                "/api/bots",
+                json!({ "botId": bot, "slug": bot, "displayName": bot, "role": "coding" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        cap.patch(
+            &format!("/api/bots/{bot}"),
+            json!({ "approvalMode": "do_not_ask", "autonomyLevel": 3 }),
+        )
+        .await;
+        let (status, delegated) = cap
+            .fx
+            .request(
+                Method::POST,
+                &format!("/api/bots/{bot}/delegate-af"),
+                approved_delegation_body!(
+                    cap.fx,
+                    &bot,
+                    json!({
+                        "projectId": cap.project,
+                        "task": "hello",
+                        "provider": provider.id()
+                    })
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{delegated}");
+        assert_eq!(delegated["delegated"], false, "{delegated}");
+        assert_eq!(
+            delegated["fallbackReasonCode"], "owner_autonomy_cap_read_only",
+            "{delegated}"
+        );
+        assert!(
+            delegated["reason"]
+                .as_str()
+                .is_some_and(|m| m.contains("settings.autonomy.ownerCap")),
+            "{delegated}"
+        );
+    }
+
+    assert!(cap.fx.af.calls_of(("start", "")).is_empty());
+    cap.fx.shutdown_server().await;
+}
+
+async fn request_with_bearer(
+    fx: &AttachFixture,
+    method: Method,
+    path: &str,
+    bearer: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let port = fx.server().port();
+    let socket = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+        .await
+        .expect("handshake");
+    tokio::spawn(conn);
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("content-type", "application/json");
+    if !bearer.is_empty() {
+        builder = builder.header("authorization", format!("Bearer {bearer}"));
+    }
+    let req = builder
+        .body(Full::new(Bytes::from(body.to_string())))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes();
+    (status, serde_json::from_slice(&raw).expect("parse json"))
+}
+
+#[tokio::test]
 async fn work_capped_to_supervised_starts_and_says_it_needs_a_person() {
-    let mut cap = CapFixture::start("cap-needs").await;
+    let fx = AttachFixture::start_with(
+        "cap-needs",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    init_git_repo_with_fixed_commit(&fx.af.state);
+    let repo = fx.af.state.clone();
+    let project = register_project(&fx, &repo).await;
+    let mut cap = CapFixture { fx, repo, project };
     cap.set_project_autonomy("full").await;
     cap.set_caps(json!("supervised"), json!("full")).await;
     let mut refusals = Vec::new();
+    let mut cards = Vec::new();
     for provider in coding_providers() {
         let card = format!("needs-{}", provider.id());
-        cap.screen_start_argv(provider, &card).await;
+        let argv = cap.screen_start_argv(provider, &card).await;
+        for bypass in provider.descriptor().af_worker.exec_args.full_bypass {
+            assert!(
+                !argv.iter().any(|arg| arg == bypass),
+                "{} leaked bypass {bypass}: {argv:?}",
+                provider.id()
+            );
+        }
         refusals.push(format!("fake:card:{card}"));
+        cards.push(format!("card:{card}"));
     }
 
     let attach = cap.fx.server().af_attach().expect("attach supervisor");
@@ -281,23 +427,200 @@ async fn work_capped_to_supervised_starts_and_says_it_needs_a_person() {
     let report = attach.tick_once().await;
     assert!(report.attached_runs.is_empty(), "{report:?}");
     assert!(cap.fx.af.calls_of(("scope", "exec")).is_empty());
+
+    let (st, first_inbox) = cap.fx.request(Method::GET, "/api/inbox", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{first_inbox}");
+    let first_items = first_inbox.as_array().expect("inbox items");
+    for card in &cards {
+        let id = format!("af:fake:{card}:attach_needs_interactive");
+        let matches: Vec<&Value> = first_items
+            .iter()
+            .filter(|item| item["id"].as_str() == Some(id.as_str()))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected single dedup item for {id}: {first_items:?}"
+        );
+        let item = matches[0];
+        assert_eq!(item["kind"], "attach_needs_interactive", "{item}");
+        assert_eq!(item["status"], "open", "{item}");
+        assert_eq!(item["priority"], "high", "{item}");
+        assert_eq!(item["notify"], "needs_you", "{item}");
+        assert_eq!(item["projectId"], "fake", "{item}");
+        assert_eq!(
+            item["resolution"]["af"]["reason"], "needs_interactive_session",
+            "{item}"
+        );
+        assert_eq!(item["resolution"]["af"]["cause"], "owner_cap", "{item}");
+        assert_eq!(item["resolution"]["af"]["restartRequired"], true, "{item}");
+        assert_eq!(
+            item["resolution"]["af"]["nextActions"],
+            json!(["raise_owner_cap", "continue_interactively_on_desktop"]),
+            "{item}"
+        );
+        assert!(
+            item["body"]
+                .as_str()
+                .is_some_and(|b| b.contains("새 run") && b.contains("ownerCap")),
+            "{item}"
+        );
+        let (st, one) = cap
+            .fx
+            .request(Method::GET, &format!("/api/inbox/{id}"), json!({}))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{one}");
+        assert_eq!(one["id"], id, "{one}");
+        let (st, resolved) = cap
+            .fx
+            .request(Method::POST, &format!("/api/inbox/{id}/resolve"), json!({}))
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{resolved}");
+        assert_eq!(
+            resolved["error"]["code"], "af_inbox_read_only",
+            "{resolved}"
+        );
+        assert!(
+            resolved["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("resolution.af.cause") && m.contains("new run")),
+            "{resolved}"
+        );
+    }
+
+    let first_timestamps: Vec<(String, Value, Value)> = cards
+        .iter()
+        .map(|card| {
+            let id = format!("af:fake:{card}:attach_needs_interactive");
+            let item = first_items
+                .iter()
+                .find(|item| item["id"].as_str() == Some(id.as_str()))
+                .expect("item");
+            (id, item["createdAt"].clone(), item["updatedAt"].clone())
+        })
+        .collect();
+    attach.tick_once().await;
+    let (_, second_inbox) = cap.fx.request(Method::GET, "/api/inbox", json!({})).await;
+    let second_items = second_inbox.as_array().expect("inbox items");
+    for (id, created_at, updated_at) in first_timestamps {
+        let matches: Vec<&Value> = second_items
+            .iter()
+            .filter(|item| item["id"].as_str() == Some(id.as_str()))
+            .collect();
+        assert_eq!(matches.len(), 1, "{second_items:?}");
+        assert_eq!(matches[0]["createdAt"], created_at);
+        assert_eq!(matches[0]["updatedAt"], updated_at);
+    }
+
+    let (_, snap) = cap
+        .fx
+        .request(Method::GET, "/api/snapshot", json!({}))
+        .await;
+    let snap_items = snap["inbox"].as_array().expect("snapshot inbox");
+    for card in &cards {
+        let id = format!("af:fake:{card}:attach_needs_interactive");
+        assert!(
+            snap_items
+                .iter()
+                .any(|item| item["id"].as_str() == Some(id.as_str())),
+            "{snap_items:?}"
+        );
+    }
+
+    async fn pair_scoped_mobile(
+        fx: &AttachFixture,
+        device_id: &str,
+        project_ids: &[&str],
+    ) -> String {
+        let (st, issued) = fx
+            .request(
+                Method::POST,
+                "/api/network/mobile-pair",
+                json!({
+                    "allowLoopback": true,
+                    "scope": "mobile:standard",
+                    "projectIds": project_ids,
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{issued}");
+        let (st, exchanged) = request_with_bearer(
+            fx,
+            Method::POST,
+            "/api/auth/pair/exchange",
+            "",
+            json!({
+                "code": issued["code"],
+                "env": issued["environmentId"],
+                "deviceId": device_id,
+                "deviceName": device_id,
+                "platform": "ios",
+                "projectIds": project_ids,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{exchanged}");
+        exchanged["sessionToken"]
+            .as_str()
+            .expect("mobile sessionToken")
+            .to_string()
+    }
+    let other_token = pair_scoped_mobile(&cap.fx, "cap-other-phone", &["other-project"]).await;
+    let same_token = pair_scoped_mobile(&cap.fx, "cap-same-phone", &["fake"]).await;
+
+    let target_id = format!("af:fake:{}:attach_needs_interactive", cards[0]);
+    let (st, other_list) =
+        request_with_bearer(&cap.fx, Method::GET, "/api/inbox", &other_token, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{other_list}");
+    assert!(
+        other_list
+            .as_array()
+            .expect("other items")
+            .iter()
+            .all(|item| item["id"].as_str() != Some(target_id.as_str())),
+        "{other_list}"
+    );
+    let (st, _) = request_with_bearer(
+        &cap.fx,
+        Method::GET,
+        &format!("/api/inbox/{target_id}"),
+        &other_token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, same_list) =
+        request_with_bearer(&cap.fx, Method::GET, "/api/inbox", &same_token, json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{same_list}");
+    assert!(
+        same_list
+            .as_array()
+            .expect("same items")
+            .iter()
+            .any(|item| item["id"].as_str() == Some(target_id.as_str())),
+        "{same_list}"
+    );
+
     cap.fx.shutdown_server().await;
 }
 
 #[tokio::test]
 async fn both_caps_narrow_work_a_bot_starts() {
     let mut cap = CapFixture::start("cap-bot").await;
-    for (round, (owner, unattended, expected)) in [
-        ("full", "full", "auto"),
-        ("full", "auto", "auto"),
-        ("full", "supervised", "supervised"),
-        ("full", "read_only", "supervised"),
-        ("supervised", "full", "supervised"),
+    let attach = cap.fx.server().af_attach().expect("attach supervisor");
+    for (round, (owner, unattended, expected, expected_cause)) in [
+        ("full", "full", "auto", None),
+        ("full", "auto", "auto", None),
+        ("full", "supervised", "supervised", Some("unattended_cap")),
+        ("full", "read_only", "supervised", Some("unattended_cap")),
+        ("supervised", "full", "supervised", Some("owner_cap")),
     ]
     .into_iter()
     .enumerate()
     {
         cap.set_caps(json!(owner), json!(unattended)).await;
+        let mut delegated_runs = Vec::new();
         for provider in coding_providers() {
             let bot = format!("bot-cap-{round}-{}", provider.id());
             let run = cap.delegate(provider, &bot, 3).await;
@@ -307,6 +630,35 @@ async fn both_caps_narrow_work_a_bot_starts() {
                 "ownerCap={owner} unattendedCap={unattended} {}",
                 provider.id()
             );
+            delegated_runs.push(run);
+        }
+        if let Some(expected_cause) = expected_cause {
+            wait_until_async("delegated runs report needs_interactive_session", || {
+                let status = attach.attach_status();
+                delegated_runs.iter().all(|run| {
+                    status.runs.get(run).and_then(|s| s.reason.as_deref())
+                        == Some("needs_interactive_session")
+                })
+            })
+            .await;
+            let (st, inbox) = cap.fx.request(Method::GET, "/api/inbox", json!({})).await;
+            assert_eq!(st, StatusCode::OK, "{inbox}");
+            let items = inbox.as_array().expect("inbox items");
+            for run in delegated_runs {
+                let item = items
+                    .iter()
+                    .find(|item| {
+                        item["kind"] == "attach_needs_interactive"
+                            && item["resolution"]["af"]["run"] == run.as_str()
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing attach_needs_interactive for run={run}: {items:?}")
+                    });
+                assert_eq!(
+                    item["resolution"]["af"]["cause"], expected_cause,
+                    "ownerCap={owner} unattendedCap={unattended} item={item}"
+                );
+            }
         }
     }
     cap.fx.shutdown_server().await;

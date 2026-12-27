@@ -368,6 +368,7 @@ struct PassWorkCtx<'a> {
     last_error: &'a mut Option<String>,
     board_dirty: &'a mut bool,
     resume: &'a mut ResumeCursor,
+    live_worker_refusal: &'a mut Option<FactoryWorkerRefusal>,
 }
 
 struct MidPassStopArgs<'a> {
@@ -1275,6 +1276,7 @@ impl FactorySupervisor {
                 let no_merge_wait = HashSet::new();
                 let mut err_slot = None;
                 let mut dirty = false;
+                let mut abort_refusal = None;
                 let mut abort_ctx = PassWorkCtx {
                     project_id,
                     project: &project,
@@ -1295,6 +1297,7 @@ impl FactorySupervisor {
                     last_error: &mut err_slot,
                     board_dirty: &mut dirty,
                     resume: &mut resume,
+                    live_worker_refusal: &mut abort_refusal,
                 };
                 self.abort_unpublished_builds_under_kill_switch(&mut abort_ctx, &mut items)
                     .await?;
@@ -1368,6 +1371,7 @@ impl FactorySupervisor {
             .iter()
             .any(|row| row.state.stage() == ItemStage::Watching)
         {
+            let mut watch_refusal = None;
             let mut watch_ctx = PassWorkCtx {
                 project_id,
                 project: &project,
@@ -1390,6 +1394,7 @@ impl FactorySupervisor {
                 last_error: &mut last_gh_error,
                 board_dirty: &mut false,
                 resume: &mut resume,
+                live_worker_refusal: &mut watch_refusal,
             };
             if let Some(report) = self
                 .process_post_merge_watches(&mut watch_ctx, &mut items)
@@ -2163,6 +2168,7 @@ impl FactorySupervisor {
             (Some(repo_ref), Some(_)) => GhRepoState::Ready(repo_ref),
         };
 
+        let mut live_worker_refusal: Option<FactoryWorkerRefusal> = None;
         {
             let mut work_ctx = PassWorkCtx {
                 project_id,
@@ -2184,6 +2190,7 @@ impl FactorySupervisor {
                 last_error: &mut last_gh_error,
                 board_dirty: &mut board_dirty,
                 resume: &mut resume,
+                live_worker_refusal: &mut live_worker_refusal,
             };
             match self
                 .process_active_board_items(
@@ -2315,6 +2322,7 @@ impl FactorySupervisor {
                 last_error: &mut last_gh_error,
                 board_dirty: &mut board_dirty,
                 resume: &mut resume,
+                live_worker_refusal: &mut live_worker_refusal,
             };
             if let Some(report) = self
                 .process_queued_slots(
@@ -2394,7 +2402,11 @@ impl FactorySupervisor {
                 worker,
             ));
         }
-        let judge = || waiting_worker_refusal(&core_items, &latest_project, &settings, &limits);
+        let judge = || {
+            live_worker_refusal.clone().or_else(|| {
+                waiting_worker_refusal(&core_items, &latest_project, &settings, &limits)
+            })
+        };
         let worker_refusal = if loop_state.effective_pause_reason(&limits).is_some() {
             persisted_worker_refusal(&existing_loop_obj).and_then(|_| judge())
         } else {
@@ -4441,6 +4453,10 @@ impl FactorySupervisor {
             let stop_project_kill = ctx.project.kill_switch;
             let stop_provider = req.provider.clone();
             let stop_repo_path = ctx.project_ref.repo_path.clone();
+            let stop_autonomy = crate::policy_shadow::AfStartAutonomy {
+                requested: af_protocol::policy::AutonomyLevel::WorkspaceAuto,
+                attended: false,
+            };
             let stop_check = run_db(&self.db, move |db| {
                 Ok(crate::policy_shadow::enforce_af_start_policy(
                     crate::policy_shadow::AfStartPolicyParams {
@@ -4452,24 +4468,43 @@ impl FactorySupervisor {
                         explicit_provider: Some(&stop_provider),
                         explicit_model: None,
                         write_target: Some(&stop_repo_path),
+                        autonomy: stop_autonomy,
                     },
                 )
-                .map(|_| ()))
+                .map(|outcome| outcome.effective_autonomy))
             })
             .await
             .map_err(|e| e.to_string())?;
-            if let Err(reason) = stop_check {
-                if let Some(report) = self.mid_pass_stop(ctx).await? {
-                    return Ok(StartCallResult::Stopped(report));
+            let effective_autonomy = match stop_check {
+                Ok(level) => level,
+                Err(af_protocol::policy::PolicyDenyReason::OwnerAutonomyCapReadOnly) => {
+                    if let Some(report) = self.mid_pass_stop(ctx).await? {
+                        return Ok(StartCallResult::Stopped(report));
+                    }
+                    let reason = af_protocol::policy::PolicyDenyReason::OwnerAutonomyCapReadOnly;
+                    *ctx.live_worker_refusal = Some(FactoryWorkerRefusal {
+                        provider: Some(req.provider.clone()),
+                        code: reason.as_str().to_string(),
+                        missing: Some("settings.autonomy.ownerCap".to_string()),
+                        message: crate::policy_shadow::stop_deny_message(reason).to_string(),
+                    });
+                    let event = ItemEvent::StartDeferred {
+                        code: WORKER_REFUSED_CODE.to_string(),
+                    };
+                    let _ = self.apply_row_event(ctx, row, event).await?;
+                    return Ok(StartCallResult::Continued);
                 }
-                return Err(format!(
-                    "{}: {}",
-                    reason.as_str(),
-                    crate::policy_shadow::stop_deny_message(reason)
-                ));
-            }
-        }
-        {
+                Err(reason) => {
+                    if let Some(report) = self.mid_pass_stop(ctx).await? {
+                        return Ok(StartCallResult::Stopped(report));
+                    }
+                    return Err(format!(
+                        "{}: {}",
+                        reason.as_str(),
+                        crate::policy_shadow::stop_deny_message(reason)
+                    ));
+                }
+            };
             let shadow_db = Arc::clone(&self.db);
             let shadow_data_dir = self.data_dir.clone();
             let shadow_host_mode = self.host_mode.current_mode();
@@ -4496,13 +4531,14 @@ impl FactorySupervisor {
                         explicit_provider: Some(&shadow_provider),
                         explicit_model: None,
                         write_target: Some(&shadow_repo_path),
+                        autonomy: stop_autonomy,
                         actual: crate::policy_shadow::ActualExecution {
                             will_start: true,
                             deny_reason: None,
                             provider: Some(shadow_provider.clone()),
                             model: None,
                             account: None,
-                            autonomy: None,
+                            autonomy: Some(effective_autonomy),
                             ask: None,
                         },
                     },
@@ -4695,6 +4731,7 @@ impl FactorySupervisor {
                         let mut err_slot = None;
                         let mut dirty = false;
                         let mut abort_resume = *args.resume;
+                        let mut abort_refusal = None;
                         let mut abort_ctx = PassWorkCtx {
                             project_id: args.project_id,
                             project: &project,
@@ -4715,6 +4752,7 @@ impl FactorySupervisor {
                             last_error: &mut err_slot,
                             board_dirty: &mut dirty,
                             resume: &mut abort_resume,
+                            live_worker_refusal: &mut abort_refusal,
                         };
                         self.abort_unpublished_builds_under_kill_switch(&mut abort_ctx, &mut items)
                             .await?;
@@ -5509,6 +5547,20 @@ fn select_item_worker(
     project: &ProjectRecord,
     settings: &Value,
 ) -> Result<SupportedProvider, FactoryWorkerRefusal> {
+    if crate::policy_shadow::read_owner_cap_level(settings)
+        == af_protocol::policy::AutonomyLevel::ReadOnly
+    {
+        let reason = af_protocol::policy::PolicyDenyReason::OwnerAutonomyCapReadOnly;
+        return Err(FactoryWorkerRefusal {
+            provider: item
+                .provider
+                .clone()
+                .or_else(|| project.default_provider.clone()),
+            code: reason.as_str().to_string(),
+            missing: Some("settings.autonomy.ownerCap".to_string()),
+            message: crate::policy_shadow::stop_deny_message(reason).to_string(),
+        });
+    }
     select_coding_worker(
         item.provider.as_deref(),
         project.default_provider.as_deref(),
@@ -6420,6 +6472,59 @@ mod tests {
                 .filter(|c| matches!(c, AfCallRecord::Start { .. }))
                 .collect();
         assert_eq!(start_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_pass_owner_cap_read_only_defers_with_worker_refusal_instead_of_aborting() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "owner-cap-ro",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        h.db.patch_settings_json(
+            &h.data_dir,
+            &json!({ "autonomy": { "ownerCap": "read_only", "unattendedCap": "full" } }),
+        )
+        .expect("patch settings");
+        let mut issue = sample_issue(1, "maintainer", "Blocked by owner cap", base_ts);
+        issue.labels = vec!["af-factory".to_string()];
+        h.gh.upsert_issue(&h.repo_ref, issue);
+
+        let report = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("ownerCap=read_only must not abort the factory pass");
+        assert_eq!(report.builds_started, 0);
+        assert!(
+            h.af.calls()
+                .into_iter()
+                .all(|c| !matches!(c, AfCallRecord::Start { .. }))
+        );
+        let items = h.db.list_factory_item_states(&h.project_id).expect("items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state.stage(), ItemStage::Queued);
+        let loop_row =
+            h.db.get_factory_loop_row(&h.project_id)
+                .expect("read loop")
+                .expect("loop row");
+        assert_eq!(
+            loop_row.loop_data["workerRefusal"]["code"],
+            "owner_autonomy_cap_read_only"
+        );
+        assert_eq!(
+            loop_row.loop_data["workerRefusal"]["missing"],
+            "settings.autonomy.ownerCap"
+        );
+        assert!(
+            loop_row.loop_data["workerRefusal"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("settings.autonomy.ownerCap")),
+            "{}",
+            loop_row.loop_data
+        );
     }
 
     #[test]

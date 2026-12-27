@@ -76,7 +76,7 @@ gate_tokens = (
     "enforce_provider_policy(",
     "enforce_provider_policy_with_stop(",
     "enforce_af_start_policy(",
-    "enforce_af_start_policy_with_stop(",
+    "enforce_af_start_policy_with_autonomy(",
     "effective_policy(",
 )
 

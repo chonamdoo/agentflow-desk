@@ -8,8 +8,8 @@ use tokio::sync::watch;
 
 use crate::event_hub::Batch4State;
 use crate::features::af_cli::attach::{
-    ATTACH_FAILED_KIND, ATTACH_STALLED_KIND, AfAttachSupervisor, AttachBlockedCard,
-    attach_contract_json, epoch_ms_to_rfc3339,
+    ATTACH_FAILED_KIND, ATTACH_NEEDS_INTERACTIVE_KIND, ATTACH_STALLED_KIND, AfAttachSupervisor,
+    AttachBlockedCard, NeedsInteractiveCause, attach_contract_json, epoch_ms_to_rfc3339,
 };
 use crate::features::af_cli::conflict_inbox::CONFLICT_KIND;
 use crate::features::af_cli::wait_overdue_inbox::{WAIT_OVERDUE_KIND, overdue_wait_items};
@@ -69,6 +69,11 @@ pub fn af_inbox_read_only_message(id: &str) -> String {
             "Inbox item {id} is computed from how long the run has waited and is read-only; it clears when the wait ends, or when its af.progress deadline is raised or set to 0."
         );
     }
+    if id.ends_with(&format!(":{ATTACH_NEEDS_INTERACTIVE_KIND}")) {
+        return format!(
+            "Inbox item {id} is computed by the attach loop and is read-only; check resolution.af.cause, update settings if needed and start a new run (already-started runs keep their launch arguments), or continue interactively on desktop."
+        );
+    }
     let attach_suffixes = [ATTACH_FAILED_KIND, ATTACH_STALLED_KIND];
     if attach_suffixes
         .iter()
@@ -114,6 +119,38 @@ fn computed_item(card: &AttachBlockedCard) -> Option<InboxItemRecord> {
                 "exitCode": card.exit_code,
                 "stderrTail": card.stderr_tail,
                 "backoffUntil": until,
+            }),
+        )
+    } else if kind == ATTACH_NEEDS_INTERACTIVE_KIND {
+        let cause = card
+            .needs_interactive_cause
+            .unwrap_or(NeedsInteractiveCause::ProjectSupervised);
+        let body = match cause {
+            NeedsInteractiveCause::OwnerCap => {
+                "소유자 권한 상한(settings.autonomy.ownerCap) 때문에 비대화형 권한 인자 없이 시작되어 자동 붙이기를 멈췄습니다. 이미 시작한 run의 실행 인자는 바뀌지 않으므로, 설정을 높인 뒤 새 run으로 다시 시작하거나 데스크톱 터미널에서 대화형으로 이어서 진행하세요."
+            }
+            NeedsInteractiveCause::UnattendedCap => {
+                "무인 권한 상한(settings.autonomy.unattendedCap) 때문에 비대화형 권한 인자 없이 시작되어 자동 붙이기를 멈췄습니다. 이미 시작한 run의 실행 인자는 바뀌지 않으므로, 설정을 높인 뒤 새 run으로 다시 시작하거나 데스크톱 터미널에서 대화형으로 이어서 진행하세요."
+            }
+            NeedsInteractiveCause::SettingsUnreadable => {
+                "settings.json을 읽지 못해 비대화형 권한 인자 없이 시작되어 자동 붙이기를 멈췄습니다. 이미 시작한 run의 실행 인자는 바뀌지 않으므로, settings.json을 복구한 뒤 새 run으로 다시 시작하거나 데스크톱 터미널에서 대화형으로 이어서 진행하세요."
+            }
+            NeedsInteractiveCause::ProjectSupervised => {
+                "비대화형 권한 인자가 없는 상태(프로젝트 supervised/read_only 또는 미설정)로 시작되어 자동 붙이기를 멈췄습니다. 이미 시작한 run의 실행 인자는 바뀌지 않으므로, 프로젝트 권한을 확인한 뒤 새 run으로 다시 시작하거나 데스크톱 터미널에서 대화형으로 이어서 진행하세요."
+            }
+        };
+        (
+            "needs_you",
+            format!("워커 붙이기 대기 (대화형 필요): {}", card.card),
+            body.to_string(),
+            json!({
+                "project": card.project,
+                "cardKey": card.card,
+                "run": card.run,
+                "reason": card.code,
+                "cause": cause.as_str(),
+                "restartRequired": true,
+                "nextActions": cause.next_actions(),
             }),
         )
     } else {
@@ -748,5 +785,71 @@ mod tests {
         assert_eq!(first[0]["createdAt"], "2026-12-15T01:02:03Z");
         assert_eq!(first[0]["updatedAt"], "2026-12-15T01:02:03Z");
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn needs_interactive_inbox_item_reports_exact_cause_and_restart_notice() {
+        let cases = [
+            (
+                NeedsInteractiveCause::OwnerCap,
+                "owner_cap",
+                json!(["raise_owner_cap", "continue_interactively_on_desktop"]),
+                "settings.autonomy.ownerCap",
+            ),
+            (
+                NeedsInteractiveCause::UnattendedCap,
+                "unattended_cap",
+                json!(["raise_unattended_cap", "continue_interactively_on_desktop"]),
+                "settings.autonomy.unattendedCap",
+            ),
+            (
+                NeedsInteractiveCause::SettingsUnreadable,
+                "settings_unreadable",
+                json!(["fix_settings_json", "continue_interactively_on_desktop"]),
+                "settings.json",
+            ),
+            (
+                NeedsInteractiveCause::ProjectSupervised,
+                "project_supervised",
+                json!(["continue_interactively_on_desktop"]),
+                "supervised/read_only",
+            ),
+        ];
+        for (cause, expected_cause, expected_actions, expected_needle) in cases {
+            let card = AttachBlockedCard {
+                project: "proj-a".to_string(),
+                card: "card:1".to_string(),
+                run: "run-1".to_string(),
+                code: "needs_interactive_session".to_string(),
+                needs_interactive_cause: Some(cause),
+                until_ms: None,
+                count: None,
+                request_id: None,
+                since_ms: Some(1_000_000),
+                updated_ms: Some(1_000_000),
+                exit_code: None,
+                stderr_tail: None,
+                stalled_fingerprint: None,
+            };
+            let item = computed_item(&card).expect("computed item");
+            let af = &item.resolution.as_ref().expect("resolution")["af"];
+            assert_eq!(af["cause"], expected_cause);
+            assert_eq!(af["restartRequired"], true);
+            assert_eq!(af["nextActions"], expected_actions);
+            let body = item.body.as_deref().expect("body");
+            assert!(body.contains(expected_needle), "{body}");
+            assert!(body.contains("새 run"), "{body}");
+            assert_eq!(
+                af["nextActions"]
+                    .as_array()
+                    .expect("actions")
+                    .iter()
+                    .any(|a| a == "raise_owner_cap"),
+                cause == NeedsInteractiveCause::OwnerCap
+            );
+        }
+        let msg = af_inbox_read_only_message("af:proj-a:card:1:attach_needs_interactive");
+        assert!(msg.contains("resolution.af.cause"), "{msg}");
+        assert!(!msg.contains("raise settings.autonomy.ownerCap"), "{msg}");
     }
 }
