@@ -9117,6 +9117,8 @@ impl DeskApp {
             *self.pack_caps_slot.lock().expect("pack caps") = None;
             self.automations_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.factory_incidents_pane
+                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.settings_pane
                 .update(cx, |pane, cx| pane.reset_capabilities_for_connection(cx));
             self.health_studio_pane
@@ -16371,6 +16373,9 @@ impl DeskApp {
             self.automations_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
             });
+            self.factory_incidents_pane.update(cx, |p, cx| {
+                p.set_capabilities(snap_caps.clone(), cx);
+            });
             self.connections_pane.update(cx, |p, cx| {
                 p.set_capabilities(snap_caps.clone(), cx);
             });
@@ -17044,6 +17049,9 @@ impl DeskApp {
         });
         *self.pack_caps_slot.lock().expect("pack caps") = caps_for_panes.clone();
         self.automations_pane.update(cx, |p, cx| {
+            p.set_capabilities(caps_for_panes.clone(), cx);
+        });
+        self.factory_incidents_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
         self.connections_pane.update(cx, |p, cx| {
