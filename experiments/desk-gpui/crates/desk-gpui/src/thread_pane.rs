@@ -10340,15 +10340,19 @@ impl Render for ThreadPane {
             root = root.child(
                 div()
                     .w_full()
-                    .flex_shrink_0()
+                    .when(sheet_replaces_top_subagent_panel, |el| {
+                        el.flex()
+                            .flex_col()
+                            .min_h_0()
+                            .flex_shrink()
+                            .overflow_hidden()
+                    })
+                    .when(!sheet_replaces_top_subagent_panel, |el| el.flex_shrink_0())
                     .pt(px(space::S2U))
                     .pb(px(space::S1U))
                     .bg(rgb(palette.bg))
-                    .child(centered_reading_row(render_working_card(
-                        &working_card,
-                        &callbacks,
-                        palette,
-                        false,
+                    .child(div().w_full().flex_shrink_0().child(centered_reading_row(
+                        render_working_card(&working_card, &callbacks, palette, false),
                     )))
                     .when(sheet_replaces_top_subagent_panel, |col| {
                         col.children(self.render_subagent_panel(palette, cx).map(|panel| {
@@ -10356,6 +10360,9 @@ impl Render for ThreadPane {
                                 div()
                                     .id("thread-subtasks-sheet-drawer")
                                     .w_full()
+                                    .min_h_0()
+                                    .flex_shrink()
+                                    .overflow_hidden()
                                     .mt(px(space::S1_5U))
                                     .flex()
                                     .flex_col()
@@ -10398,7 +10405,9 @@ impl Render for ThreadPane {
                                             .id("thread-subtasks-sheet-scroll")
                                             .block()
                                             .w_full()
-                                            .max_h(gpui::relative(spacing::SUBAGENT_LIST_FRACTION))
+                                            .max_h(subtasks_sheet_max_height(
+                                                window.viewport_size().height,
+                                            ))
                                             .track_scroll(&self.subagent_scroll_handle)
                                             .overflow_y_scroll()
                                             .child(panel),
@@ -14059,6 +14068,11 @@ pub(crate) fn should_show_queue_send_now_warning(
 
 pub(crate) fn should_render_top_subagent_panel(sheet_open: bool, subtask_count: usize) -> bool {
     !(sheet_open && subtask_count > 0)
+}
+
+pub(crate) fn subtasks_sheet_max_height(viewport_height: Pixels) -> Pixels {
+    let available = viewport_height * 0.25;
+    available.clamp(px(dim::legacy::D96), px(WORK_ITEMS_LIST_MAX_H_PX))
 }
 
 pub(crate) fn resolve_queue_edit_submit_target(

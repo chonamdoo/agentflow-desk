@@ -471,6 +471,14 @@ impl HostAlertSnoozeStore {
         self.entries.remove(device_id);
     }
 
+    pub fn reset_calm_window(&mut self) {
+        for entry in self.entries.values_mut() {
+            if let HostAlertSnoozeMode::UntilClear { calm_since_ms } = &mut entry.mode {
+                *calm_since_ms = None;
+            }
+        }
+    }
+
     pub fn one_hour_expiry_delay_ms(&self, device_id: &str, now_ms: i64) -> Option<u64> {
         let entry = self.entries.get(device_id)?;
         let HostAlertSnoozeMode::OneHour { until_ms } = entry.mode else {

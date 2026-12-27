@@ -10323,7 +10323,6 @@ impl DeskApp {
                 }
                 self.backend.refresh_provider_accounts();
                 self.backend.refresh_usage_limits();
-                self.backend.fetch_host_status();
                 self.setup_state.reset_for_new_connection();
                 self.setup_state.loading = true;
                 self.backend.fetch_setup_status(generation, false);
@@ -10728,9 +10727,11 @@ impl DeskApp {
                         chrono::Utc::now().timestamp_millis(),
                     );
                     self.schedule_host_alert_expiry(cx);
-                    self.surface_state
-                        .set_host_mode(st.mode, st.headless_host, st.reason);
-                    self.sync_safety_gates(cx);
+                    if !(self.surface_state.host_mode.restarting && st.mode == HostMode::BootHold) {
+                        self.surface_state
+                            .set_host_mode(st.mode, st.headless_host, st.reason);
+                        self.sync_safety_gates(cx);
+                    }
                     cx.notify();
                 }
             }
