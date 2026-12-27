@@ -887,7 +887,7 @@ fn measure_rendered_live_settings_pane(
             4
         }
     });
-    let expected_general_cards = 7usize;
+    let expected_general_cards = 8usize;
 
     let outcome = (|| -> Result<(), String> {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
@@ -1008,6 +1008,7 @@ fn measure_rendered_live_settings_pane(
                                 "환경 및 상세 설정",
                                 "외관 · 언어",
                                 "후속 제안 · 세션 동작",
+                                "기억과 스킬 자동 사용",
                                 "Nara 데이터 폴더",
                             ],
                             _ => &["환경 및 상세 설정"],

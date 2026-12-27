@@ -1,3 +1,5 @@
+pub(crate) mod words;
+
 use crate::theme::dim;
 use crate::ui_components::{
     render_danger_notice, render_fixed_wrap_row_tight, render_padded_section_column,
@@ -166,6 +168,7 @@ impl OverlapPolicyOption {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RoutineField {
+    Words,
     #[default]
     Title,
     Prompt,
@@ -233,6 +236,7 @@ pub struct RoutineModalState {
     pub submitting: bool,
     pub confirm_delete: bool,
     pub error_message: Option<String>,
+    pub(crate) words: words::Words,
 }
 
 impl Default for RoutineModalState {
@@ -267,6 +271,7 @@ impl Default for RoutineModalState {
             submitting: false,
             confirm_delete: false,
             error_message: None,
+            words: words::Words::default(),
         }
     }
 }
@@ -288,6 +293,7 @@ impl RoutineModalState {
         self.confirm_delete = false;
         self.error_message = None;
         self.active_field = RoutineField::Title;
+        self.words = words::Words::default();
         self.title_composer.clear();
         self.prompt_composer.clear();
         self.schedule_arg_composer.clear();
@@ -441,6 +447,7 @@ impl RoutineModalState {
 
     pub fn active_composer(&self) -> &ComposerBuffer {
         match self.active_field {
+            RoutineField::Words => &self.words.input,
             RoutineField::Title => &self.title_composer,
             RoutineField::Prompt => &self.prompt_composer,
             RoutineField::ScheduleArg => &self.schedule_arg_composer,
@@ -451,6 +458,7 @@ impl RoutineModalState {
 
     pub fn active_composer_mut(&mut self) -> &mut ComposerBuffer {
         match self.active_field {
+            RoutineField::Words => &mut self.words.input,
             RoutineField::Title => &mut self.title_composer,
             RoutineField::Prompt => &mut self.prompt_composer,
             RoutineField::ScheduleArg => &mut self.schedule_arg_composer,
@@ -688,6 +696,7 @@ impl RoutineModalState {
                     critical: Some(self.critical),
                     skill_ids: None,
                     workflow_id: self.selected_workflow_id.clone(),
+                    deep_drill: self.words.deep_drill.then_some(true),
                 },
             })
         }
@@ -713,11 +722,13 @@ pub struct RoutineModal {
     pub theme_mode: ThemeMode,
     pub state: RoutineModalState,
     cursor_blink: CursorBlink,
+    words_bounds: Option<Bounds<Pixels>>,
     title_bounds: Option<Bounds<Pixels>>,
     prompt_bounds: Option<Bounds<Pixels>>,
     arg_bounds: Option<Bounds<Pixels>>,
     quiet_start_bounds: Option<Bounds<Pixels>>,
     quiet_end_bounds: Option<Bounds<Pixels>>,
+    words_caret_x: Option<Pixels>,
     title_caret_x: Option<Pixels>,
     prompt_caret_x: Option<Pixels>,
     arg_caret_x: Option<Pixels>,
@@ -726,6 +737,7 @@ pub struct RoutineModal {
     pub(crate) body_scroll: ScrollHandle,
     on_submit: SubmitRoutineHandler,
     on_close: CloseRoutineHandler,
+    pub(crate) read_words: words::ReadWordsHandler,
 }
 
 impl RoutineModal {
@@ -739,11 +751,13 @@ impl RoutineModal {
             theme_mode: ThemeMode::Dark,
             state: RoutineModalState::default(),
             cursor_blink: CursorBlink::default(),
+            words_bounds: None,
             title_bounds: None,
             prompt_bounds: None,
             arg_bounds: None,
             quiet_start_bounds: None,
             quiet_end_bounds: None,
+            words_caret_x: None,
             title_caret_x: None,
             prompt_caret_x: None,
             arg_caret_x: None,
@@ -752,6 +766,7 @@ impl RoutineModal {
             body_scroll: ScrollHandle::new(),
             on_submit,
             on_close,
+            read_words: words::not_connected(),
         }
     }
 
@@ -796,42 +811,17 @@ impl RoutineModal {
             }
             "tab" => {
                 self.state.active_composer_mut().unmark_text();
-                let quiet_on = self.state.quiet_hours_enabled;
-                self.state.active_field = if ks.modifiers.shift {
-                    match self.state.active_field {
-                        RoutineField::Title => {
-                            if quiet_on {
-                                RoutineField::QuietEnd
-                            } else {
-                                RoutineField::ScheduleArg
-                            }
-                        }
-                        RoutineField::Prompt => RoutineField::Title,
-                        RoutineField::ScheduleArg => RoutineField::Prompt,
-                        RoutineField::QuietStart => RoutineField::ScheduleArg,
-                        RoutineField::QuietEnd => RoutineField::QuietStart,
-                    }
-                } else {
-                    match self.state.active_field {
-                        RoutineField::Title => RoutineField::Prompt,
-                        RoutineField::Prompt => RoutineField::ScheduleArg,
-                        RoutineField::ScheduleArg => {
-                            if quiet_on {
-                                RoutineField::QuietStart
-                            } else {
-                                RoutineField::Title
-                            }
-                        }
-                        RoutineField::QuietStart => RoutineField::QuietEnd,
-                        RoutineField::QuietEnd => RoutineField::Title,
-                    }
-                };
+                self.state.active_field = self.state.next_field(ks.modifiers.shift);
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
             }
             "enter" => {
-                self.submit(cx);
+                if self.state.active_field == RoutineField::Words {
+                    self.fill_from_words(cx);
+                } else {
+                    self.submit(cx);
+                }
                 cx.stop_propagation();
             }
             "backspace" => {
@@ -987,6 +977,7 @@ impl EntityInputHandler for RoutineModal {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let (bounds, caret_x) = match self.state.active_field {
+            RoutineField::Words => (self.words_bounds, self.words_caret_x),
             RoutineField::Title => (self.title_bounds, self.title_caret_x),
             RoutineField::Prompt => (self.prompt_bounds, self.prompt_caret_x),
             RoutineField::ScheduleArg => (self.arg_bounds, self.arg_caret_x),
@@ -1140,6 +1131,10 @@ impl gpui::Element for RoutineFieldInputHook {
         let caret_x = bounds.left() + px(space::S3U) + shaped.x_for_index(cursor_utf8);
         let field = self.field;
         self.modal.update(cx, |m, _| match field {
+            RoutineField::Words => {
+                m.words_bounds = Some(bounds);
+                m.words_caret_x = Some(caret_x);
+            }
             RoutineField::Title => {
                 m.title_bounds = Some(bounds);
                 m.title_caret_x = Some(caret_x);
@@ -1477,6 +1472,11 @@ impl Render for RoutineModal {
                     .text_color(rgb(palette.needs))
                     .child(reason),
             );
+        }
+
+        if !is_editing {
+            form_scroll =
+                form_scroll.child(self.render_words(palette, is_focused, caret_visible, cx));
         }
 
         form_scroll = form_scroll

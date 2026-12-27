@@ -44,6 +44,8 @@ pub(crate) mod live_approval;
 mod moved_chat;
 #[path = "scenarios/read_only_send.rs"]
 pub(crate) mod read_only_send;
+#[path = "scenarios/think_recent.rs"]
+mod think_recent;
 
 const APPROVAL_BOT_ID: &str = "gpui-891-approval-bot";
 
@@ -3125,7 +3127,10 @@ async fn run_all_journeys(
         );
     }
 
-    let live = live_approval::run(cx, &harness).await;
+    let live = match live_approval::run(cx, &harness).await {
+        Ok(()) => think_recent::run(cx, &harness).await,
+        failed => failed,
+    };
     #[cfg(feature = "gallery-observe")]
     let skill_script = match live {
         Ok(()) => run_skill_script_approval_journey(cx, &harness).await,

@@ -1,15 +1,18 @@
+use std::rc::Rc;
+
 use desk_protocol::{
     CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, ChannelActionTicket,
-    ChannelPairingRecord,
+    ChannelIngressResponse, ChannelPairingRecord,
 };
 use gpui::{AppContext, ParentElement, ScrollHandle, Styled, div, px};
+use serde_json::{Value, json};
 
 use super::{centered_scroll, gallery_entries, sv};
 use crate::channels_ops_view::{ChannelsOpsTab, ChannelsOpsView, TicketsLoadState};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::theme::channels_ops;
 
-const SOURCES: &[&str] = &["channels_ops_view.rs"];
+const SOURCES: &[&str] = &["channels_ops_view.rs", "webhook_ingress_card.rs"];
 const LONG_PAIRING_NAME: &str =
     "매우긴채널페어링표시이름-모바일및외부메신저검토전용워크스페이스-01";
 const LONG_PROJECT_SCOPE: &str = "very-long-workspace-project-slug-alpha-beta-gamma";
@@ -23,6 +26,10 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ChannelsOps, SOURCES;
     "tickets", Dense, tickets, || sv(&["선택된 티켓 상세 · act-ticket-1", "티켓 폐기", "봇 티켓 전달"]), None;
     "tickets-unavailable", Blocked, tickets_unavailable, || sv(&["ActionTicket 대기열 (사용 불가)", "현재 서버에서 ActionTicket 기능을 사용할 수 없습니다.", "지원되지 않음"]), None;
     "tickets-failed", Blocked, tickets_failed, || sv(&["ActionTicket 대기열 (불러오기 실패)", "ActionTicket 목록을 불러오지 못했습니다.", "오류"]), None;
+    "webhook-ready", Typical, webhook_ready, || sv(&["웹훅 주소와 서명", "등록됨", "Desk 서버의 주소예요. 요청에 서명과 Desk 토큰이 모두 있어야 받아요.", "주소 · slack", "/api/webhooks/slack", "서명 방식", "x-agentflow-signature · hmac-sha256", "256KB · 300초"]), None;
+    "webhook-refused", Blocked, webhook_refused, || sv(&["웹훅 주소와 서명", "받을 수 없음", "주소 · slack", "서명 비밀 값이 없어 받지 못합니다.", "주소 · telegram", "멈춘 연결이라 받지 않습니다."]), None;
+    "webhook-none", Empty, webhook_none, || sv(&["웹훅 주소와 서명", "등록 안 됨", "등록된 웹훅이 없습니다.", "연결 찾기"]), None;
+    "webhook-unreadable", Blocked, webhook_unreadable, || sv(&["웹훅 주소와 서명", "웹훅 정보를 불러오지 못했습니다. 새로고침해 주세요."]), None;
     "pairings-long", LongText, pairings_long, || sv(&[LONG_PAIRING_NAME, LONG_SCOPE_LINE, "페어링된 채널 (1)"]), None;
 );
 
@@ -160,6 +167,69 @@ fn ops_notice_view(fx: &mut FixtureCx, tickets_state: TicketsLoadState) -> Galle
     })
 }
 
+fn webhook_ready(fx: &mut FixtureCx) -> GalleryView {
+    webhook_view(
+        fx,
+        registered_webhooks(),
+        vec![
+            messenger("slack", "active", "signingSecret"),
+            messenger("telegram", "active", "webhookSecret"),
+        ],
+    )
+}
+
+fn webhook_refused(fx: &mut FixtureCx) -> GalleryView {
+    webhook_view(
+        fx,
+        registered_webhooks(),
+        vec![
+            messenger("slack", "active", "botToken"),
+            messenger("telegram", "paused", "webhookSecret"),
+        ],
+    )
+}
+
+fn registered_webhooks() -> Value {
+    json!({
+        "configured": true,
+        "endpointBasePath": "/api/webhooks",
+        "configuredProviders": ["slack", "telegram"],
+        "signatureHeader": "x-agentflow-signature",
+        "signatureAlgorithm": "hmac-sha256",
+        "maxBodyBytes": 262_144,
+        "maxReplaySkewSeconds": 300
+    })
+}
+
+fn messenger(kind: &str, state: &str, secret_key: &str) -> Value {
+    json!({ "kind": kind, "state": state, "configuredSecretKeys": [secret_key] })
+}
+
+fn webhook_none(fx: &mut FixtureCx) -> GalleryView {
+    webhook_view(fx, json!({ "configured": false }), Vec::new())
+}
+
+fn webhook_unreadable(fx: &mut FixtureCx) -> GalleryView {
+    webhook_view(fx, Value::Null, Vec::new())
+}
+
+fn webhook_view(fx: &mut FixtureCx, webhook: Value, channels: Vec<Value>) -> GalleryView {
+    let ingress = ChannelIngressResponse {
+        ok: true,
+        channels,
+        webhook_ingress: Some(webhook),
+        ..Default::default()
+    };
+    ops_view_with(
+        fx,
+        ChannelsOpsTab::Inbound,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Some(ingress),
+    )
+}
+
 fn ops_view(
     fx: &mut FixtureCx,
     tab: ChannelsOpsTab,
@@ -167,12 +237,24 @@ fn ops_view(
     pending: Vec<ChannelPairingRecord>,
     tickets: Vec<ChannelActionTicket>,
 ) -> GalleryView {
+    ops_view_with(fx, tab, paired, pending, tickets, None)
+}
+
+fn ops_view_with(
+    fx: &mut FixtureCx,
+    tab: ChannelsOpsTab,
+    paired: Vec<ChannelPairingRecord>,
+    pending: Vec<ChannelPairingRecord>,
+    tickets: Vec<ChannelActionTicket>,
+    ingress: Option<ChannelIngressResponse>,
+) -> GalleryView {
     let theme = fx.theme;
     let view = fx.app.new(|cx| {
         let mut view = ChannelsOpsView::new(cx);
         view.theme_mode = theme;
         view.set_capabilities(Some(all_available_capabilities()), cx);
-        view.set_snapshot_data(paired, pending, tickets, None, cx);
+        view.set_snapshot_data(paired, pending, tickets, ingress, cx);
+        view.set_find_connectors(Rc::new(|_, _| {}));
         view.set_active_tab(tab, cx);
         view
     });

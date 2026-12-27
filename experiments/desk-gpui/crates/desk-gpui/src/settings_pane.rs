@@ -55,6 +55,8 @@ use crate::ui_components::{
     device_scope_summary_ko, format_remote_device_name, render_device_scope_pill,
 };
 
+#[path = "settings_auto_context.rs"]
+pub(crate) mod settings_auto_context;
 #[path = "settings_reply_style.rs"]
 mod settings_reply_style;
 
@@ -4100,6 +4102,7 @@ impl SettingsPane {
                 )
             });
         col = col.child(behavior);
+        col = col.child(self.render_auto_context_card(palette, cx));
 
         let ts_levels = [
             (TokenSaverLevel::Off, ui_lang.text("끄기", "Off")),
