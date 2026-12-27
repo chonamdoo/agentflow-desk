@@ -223,10 +223,23 @@ pub fn ios_simctl_tooling_present_cached() -> bool {
     {
         return *cached_ok;
     }
-    if IOS_SIMCTL_PREWARM_ACTIVE.load(Ordering::Acquire) {
-        return false;
+    if IOS_SIMCTL_PREWARM_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        std::thread::spawn(move || {
+            let outcome = ios_simctl_probe_outcome_with(true, &xcrun, TOOL_PROBE_TIMEOUT);
+            if outcome != ToolProbeOutcome::Timeout {
+                let ok = outcome == ToolProbeOutcome::Available;
+                let cache = IOS_SIMCTL_CACHE.get_or_init(|| Mutex::new(None));
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some((xcrun, mtime, len, ok));
+                }
+            }
+            IOS_SIMCTL_PREWARM_ACTIVE.store(false, Ordering::Release);
+        });
     }
-    ios_simctl_tooling_present()
+    false
 }
 
 pub fn ios_simctl_tooling_present() -> bool {

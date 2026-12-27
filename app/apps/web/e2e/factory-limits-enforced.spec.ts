@@ -254,7 +254,7 @@ test("limits saved in the settings change what the factory lets through", async 
     await expect(lane("other").locator('[data-node="Checks"]')).toContainText("#75Chore");
     await page.getByTestId("autonomy-mode-button").click();
     await page.getByRole("dialog").getByRole("button", { name: "About Revise rounds" }).click();
-    await expect(page.getByRole("tooltip")).toContainText("so this number has no effect now");
+    await expect(page.getByRole("tooltip")).toContainText("at most this many times");
 
     seed(77, {
       stage: "held",
@@ -354,7 +354,7 @@ test("limits saved in the settings change what the factory lets through", async 
       headers,
       data: {
         mode: "software_factory",
-        limits: { dailyBudgetUsd: 15, dailyBudget: { usd: 15 } },
+        limits: { dailyBudgetUsd: 15 },
       },
     });
     expect(seededRes.status(), await seededRes.text()).toBe(200);
@@ -366,7 +366,7 @@ test("limits saved in the settings change what the factory lets through", async 
       headers,
       data: {
         mode: "manual",
-        limits: { dailyBudget: { usd: 15 } },
+        limits: { dailyBudgetUsd: null },
       },
     });
     expect(liveClearedRes.status(), await liveClearedRes.text()).toBe(200);

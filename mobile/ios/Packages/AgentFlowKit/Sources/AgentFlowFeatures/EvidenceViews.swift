@@ -36,7 +36,7 @@ public struct EvidenceListView: View {
     @State private var conversationFilter: ProjectConversationFilter = .all
     @State private var needsYouExpanded = false
     @State private var runningExpanded = false
-    @State private var archiveNotice: String?
+    @State private var archiveNotice: SessionArchiveNotice?
     @State private var attachStops = AttachStopState()
     @FocusState private var searchFocused: Bool
 
@@ -475,7 +475,14 @@ public struct EvidenceListView: View {
                                     Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)
                                 }
                                 if let archiveNotice, page == .overview {
-                                    NaraNote(message: "보관 결과", reason: archiveNotice, tone: .neutral)
+                                    NaraNote(
+                                        message: archiveNotice.titleKo,
+                                        reason: archiveNotice.message,
+                                        tone: archiveNotice.isFailure ? .failed : .neutral,
+                                        actionTitle: "닫기",
+                                        onAction: { self.archiveNotice = nil }
+                                    )
+                                    .accessibilityIdentifier("evidence-archive-worktree-notice")
                                 }
                                 ForEach(projectRuns) { card in
                                     runRowButton(card, palette: palette)

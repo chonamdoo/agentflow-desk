@@ -1098,6 +1098,35 @@ async fn t8_direct_api_runtime_capabilities_track_dependencies_and_vault() {
         "providers.openai_responses",
         "providers.google_generate_content",
     ] {
+        assert_eq!(items[id], json!({ "state": "available" }), "{id}");
+    }
+    h.server.set_test_direct_api_boot_reconciled(false);
+    let items = h.snapshot_items().await;
+    for id in [
+        "providers.anthropic_messages",
+        "providers.openai_responses",
+        "providers.google_generate_content",
+    ] {
+        assert_eq!(
+            items[id],
+            json!({ "state": "unavailable", "reason": "missing_dependency" }),
+            "{id}"
+        );
+    }
+    h.server.set_test_direct_api_boot_reconciled(true);
+    for runtime in [
+        af_desk_server::direct_api::DirectApiRuntime::AnthropicMessages,
+        af_desk_server::direct_api::DirectApiRuntime::OpenaiResponses,
+        af_desk_server::direct_api::DirectApiRuntime::GoogleGenerateContent,
+    ] {
+        h.server.set_test_direct_api_runtime_enabled(runtime, false);
+    }
+    let items = h.snapshot_items().await;
+    for id in [
+        "providers.anthropic_messages",
+        "providers.openai_responses",
+        "providers.google_generate_content",
+    ] {
         assert_eq!(
             items[id],
             json!({ "state": "unavailable", "reason": "disabled" }),
@@ -1112,18 +1141,28 @@ async fn t8_direct_api_runtime_capabilities_track_dependencies_and_vault() {
         h.server.set_test_direct_api_runtime_enabled(runtime, true);
     }
     let items = h.snapshot_items().await;
-    assert_eq!(
-        items["providers.anthropic_messages"],
-        json!({ "state": "unavailable", "reason": "disabled" })
-    );
-    assert_eq!(
-        items["providers.openai_responses"],
-        json!({ "state": "available" })
-    );
-    assert_eq!(
-        items["providers.google_generate_content"],
-        json!({ "state": "available" })
-    );
+    for id in [
+        "providers.anthropic_messages",
+        "providers.openai_responses",
+        "providers.google_generate_content",
+    ] {
+        assert_eq!(items[id], json!({ "state": "available" }), "{id}");
+    }
+    h.server.set_test_direct_api_pricing(std::sync::Arc::new(
+        af_desk_server::direct_api::StaticDirectApiPricingCatalog::default(),
+    ));
+    let items = h.snapshot_items().await;
+    for id in [
+        "providers.anthropic_messages",
+        "providers.openai_responses",
+        "providers.google_generate_content",
+    ] {
+        assert_eq!(
+            items[id],
+            json!({ "state": "unavailable", "reason": "disabled" }),
+            "{id}"
+        );
+    }
     let test_rates = af_desk_db::DirectApiTokenRates {
         rate_revision: 1,
         input_micro_usd_per_m: 1_000_000,

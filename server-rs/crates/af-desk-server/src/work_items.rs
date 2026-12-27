@@ -626,6 +626,7 @@ fn mark_session_compacted_with_flag(
         return;
     }
     invalidate_session_work_items_delivery(session_id);
+    crate::session_todos_fallback::invalidate_active_ai_plan_delivery(session_id);
     let key = compact_pending_flag_key(session_id);
     let now_ms = chrono::Utc::now().timestamp_millis();
     let _ = db.with_conn(|conn| {
@@ -2631,6 +2632,7 @@ mod tests {
             session_work_items_mcp: Some(claude_active.attachment.clone()),
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2682,6 +2684,7 @@ mod tests {
             session_work_items_mcp: Some(claude_active.attachment.clone()),
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2736,6 +2739,7 @@ mod tests {
             session_work_items_mcp: Some(codex_active.attachment.clone()),
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2802,6 +2806,7 @@ mod tests {
             session_work_items_mcp: Some(agy_active.attachment.clone()),
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
+            fallback_todo_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3161,6 +3166,7 @@ mod tests {
                 session_work_items_mcp: Some(active.attachment.clone()),
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],

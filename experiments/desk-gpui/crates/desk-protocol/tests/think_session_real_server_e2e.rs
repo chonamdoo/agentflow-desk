@@ -846,3 +846,352 @@ async fn think_session_real_server_subprocesses_deliver_instructions_reload_and_
 
     srv2.shutdown();
 }
+
+#[tokio::test]
+async fn owner_auto_rotate_and_proactive_pct_roundtrip_real_server() {
+    let (probe_root, _guard) = RealServerSubprocess::prepare_root();
+    let srv = RealServerSubprocess::spawn_at(&probe_root, "owner-rotate").await;
+    let client = DeskClient::new(
+        DeskConfig::new(format!("http://127.0.0.1:{}", srv.port()), TEST_TOKEN).expect("config"),
+    )
+    .expect("client");
+
+    let initial: desk_protocol::SettingsDocument = client
+        .get_settings_document()
+        .await
+        .expect("get initial settings");
+    assert!(!initial.providers.owner_auto_rotate_for("claude"));
+    assert_eq!(
+        initial
+            .providers
+            .proactive_switch_remaining_pct_for("claude"),
+        None
+    );
+
+    let patch_on =
+        desk_protocol::build_account_failover_settings_patch(None, "claude", true, Some(15))
+            .expect("patch on");
+    let updated_on = client
+        .patch_settings_document(&patch_on)
+        .await
+        .expect("patch ownerAutoRotate on");
+    assert!(updated_on.providers.owner_auto_rotate_for("claude"));
+    assert_eq!(
+        updated_on
+            .providers
+            .proactive_switch_remaining_pct_for("claude"),
+        Some(15)
+    );
+
+    let patch_null =
+        desk_protocol::build_account_failover_settings_patch(None, "claude", true, None)
+            .expect("patch null");
+    let updated_null = client
+        .patch_settings_document(&patch_null)
+        .await
+        .expect("patch proactiveSwitchRemainingPct null");
+    assert!(updated_null.providers.owner_auto_rotate_for("claude"));
+    assert_eq!(
+        updated_null
+            .providers
+            .proactive_switch_remaining_pct_for("claude"),
+        None
+    );
+
+    let patch_off =
+        desk_protocol::build_account_failover_settings_patch(None, "claude", false, None)
+            .expect("patch off");
+    let updated_off = client
+        .patch_settings_document(&patch_off)
+        .await
+        .expect("patch ownerAutoRotate off");
+    assert!(!updated_off.providers.owner_auto_rotate_for("claude"));
+    assert_eq!(
+        updated_off
+            .providers
+            .proactive_switch_remaining_pct_for("claude"),
+        None
+    );
+
+    let nth_on =
+        desk_protocol::build_account_failover_settings_patch(None, "fourth_cli", true, Some(20))
+            .expect("nth patch on");
+    let nth_updated_on = client
+        .patch_settings_document(&nth_on)
+        .await
+        .expect("patch fourth_cli ownerAutoRotate on");
+    assert!(nth_updated_on.providers.owner_auto_rotate_for("fourth_cli"));
+    assert_eq!(
+        nth_updated_on
+            .providers
+            .proactive_switch_remaining_pct_for("fourth_cli"),
+        Some(20)
+    );
+
+    let nth_pct_only =
+        desk_protocol::build_account_failover_proactive_pct_patch("fourth_cli", Some(10))
+            .expect("nth pct-only patch");
+    let nth_updated_pct = client
+        .patch_settings_document(&nth_pct_only)
+        .await
+        .expect("patch fourth_cli proactiveSwitchRemainingPct only");
+    assert!(
+        nth_updated_pct
+            .providers
+            .owner_auto_rotate_for("fourth_cli")
+    );
+    assert_eq!(
+        nth_updated_pct
+            .providers
+            .proactive_switch_remaining_pct_for("fourth_cli"),
+        Some(10)
+    );
+
+    let nth_off =
+        desk_protocol::build_account_failover_settings_patch(None, "fourth_cli", false, None)
+            .expect("nth patch off");
+    let nth_updated_off = client
+        .patch_settings_document(&nth_off)
+        .await
+        .expect("patch fourth_cli ownerAutoRotate off");
+    assert!(
+        !nth_updated_off
+            .providers
+            .owner_auto_rotate_for("fourth_cli")
+    );
+    assert_eq!(
+        nth_updated_off
+            .providers
+            .proactive_switch_remaining_pct_for("fourth_cli"),
+        None
+    );
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn live_surface_rest_and_ws_match_real_server_contract() {
+    use desk_protocol::live_surface::{
+        CreateLiveSurfaceRequest, LiveSurfaceApiErrorKind, LiveSurfaceKind,
+        LiveSurfaceServerMessage, LiveSurfaceStream, LiveSurfaceStreamEvent, LiveSurfaceViewerMode,
+        classify_live_surface_error, live_surface_error_message_ko,
+    };
+
+    let (probe_root, _probe_guard) = RealServerSubprocess::prepare_root();
+    let srv = RealServerSubprocess::spawn_at(&probe_root, "live-surface").await;
+    let http = make_http_client();
+    let client = DeskClient::new(DeskConfig::new(srv.base_url(), TEST_TOKEN).expect("DeskConfig"))
+        .expect("DeskClient");
+
+    let (proj_st, proj_resp) = send_request(
+        &http,
+        srv.port(),
+        reqwest::Method::POST,
+        "/api/projects",
+        Some(&json!({
+            "name": "live-surface-proj",
+            "path": probe_root.join("code-proj").to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(proj_st, StatusCode::CREATED, "proj_resp={proj_resp}");
+    let proj_id = proj_resp["project"]["id"]
+        .as_str()
+        .expect("proj id")
+        .to_string();
+
+    let (s1_st, s1_resp) = send_request(
+        &http,
+        srv.port(),
+        reqwest::Method::POST,
+        "/api/sessions",
+        Some(&json!({
+            "projectId": proj_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": probe_root.join("code-proj").to_string_lossy(),
+            "input": { "text": "live surface session 1" }
+        })),
+    )
+    .await;
+    assert_eq!(s1_st, StatusCode::CREATED, "s1_resp={s1_resp}");
+    let sid1 = s1_resp["sessionId"]
+        .as_str()
+        .or_else(|| s1_resp["session"]["id"].as_str())
+        .expect("session 1 id")
+        .to_string();
+
+    let (s2_st, s2_resp) = send_request(
+        &http,
+        srv.port(),
+        reqwest::Method::POST,
+        "/api/sessions",
+        Some(&json!({
+            "projectId": proj_id,
+            "role": "agent",
+            "provider": "claude",
+            "cwd": probe_root.join("code-proj").to_string_lossy(),
+            "input": { "text": "live surface session 2" }
+        })),
+    )
+    .await;
+    assert_eq!(s2_st, StatusCode::CREATED, "s2_resp={s2_resp}");
+    let sid2 = s2_resp["sessionId"]
+        .as_str()
+        .or_else(|| s2_resp["session"]["id"].as_str())
+        .expect("session 2 id")
+        .to_string();
+
+    let initial = client
+        .list_live_surfaces(&sid1)
+        .await
+        .expect("list empty live surfaces");
+    assert!(initial.surfaces.is_empty());
+    assert!(initial.mobile_single_surface_enforced);
+
+    let created = client
+        .create_live_surface(
+            &sid1,
+            &CreateLiveSurfaceRequest {
+                kind: LiveSurfaceKind::Android,
+                target_id: Some("emulator-5554".to_string()),
+                viewer_mode: Some(LiveSurfaceViewerMode::Pip),
+                max_fps: Some(15),
+                url: None,
+            },
+        )
+        .await
+        .expect("create live surface");
+    assert_eq!(created.kind, LiveSurfaceKind::Android);
+    assert_eq!(created.session_id, sid1);
+
+    let listed = client
+        .list_live_surfaces(&sid1)
+        .await
+        .expect("list created live surface");
+    assert_eq!(listed.surfaces.len(), 1);
+    assert_eq!(listed.surfaces[0].surface_id, created.surface_id);
+
+    let conflict = client
+        .create_live_surface(
+            &sid2,
+            &CreateLiveSurfaceRequest {
+                kind: LiveSurfaceKind::Android,
+                target_id: Some("emulator-5554".to_string()),
+                viewer_mode: Some(LiveSurfaceViewerMode::Pip),
+                max_fps: Some(15),
+                url: None,
+            },
+        )
+        .await
+        .expect_err("duplicate target must return 409 in_use");
+    assert_eq!(
+        classify_live_surface_error(&conflict),
+        LiveSurfaceApiErrorKind::InUse
+    );
+    assert!(live_surface_error_message_ko(&conflict).contains("사용 중"));
+
+    let fetched = client
+        .get_live_surface(&created.surface_id)
+        .await
+        .expect("get live surface");
+    assert_eq!(fetched.surface_id, created.surface_id);
+
+    let ticket = client
+        .issue_live_surface_ticket(&created.surface_id)
+        .await
+        .expect("issue live surface ticket");
+    assert!(ticket.has_dedicated_scope());
+    assert!(ticket.can_control);
+
+    let (stream, mut events) =
+        LiveSurfaceStream::connect(&client, &ticket, LiveSurfaceViewerMode::Pip, 15)
+            .await
+            .expect("connect live surface ws");
+    assert_eq!(events.recv().await, Some(LiveSurfaceStreamEvent::Connected));
+    let mut saw_ready = false;
+    for _ in 0..4 {
+        match timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Some(LiveSurfaceStreamEvent::ServerMessage(LiveSurfaceServerMessage::Ready(
+                ev,
+            )))) => {
+                assert_eq!(ev.surface_id, created.surface_id);
+                saw_ready = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            other => panic!("unexpected ws event waiting for ready: {other:?}"),
+        }
+    }
+    assert!(saw_ready, "expected ready event from /ws/live-surface");
+
+    let deleted = client
+        .delete_live_surface(&created.surface_id)
+        .await
+        .expect("delete live surface");
+    assert!(deleted.deleted);
+    assert_eq!(deleted.surface_id, created.surface_id);
+
+    let mut saw_close_or_ended = false;
+    for _ in 0..8 {
+        match timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Some(
+                LiveSurfaceStreamEvent::Closed { .. }
+                | LiveSurfaceStreamEvent::ServerMessage(LiveSurfaceServerMessage::Ended(_)),
+            )) => {
+                saw_close_or_ended = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                saw_close_or_ended = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_close_or_ended,
+        "expected ended/closed event after deleting active surface"
+    );
+    stream.close();
+
+    let after = client
+        .list_live_surfaces(&sid1)
+        .await
+        .expect("list after delete");
+    assert!(after.surfaces.is_empty());
+
+    let (arch_st, arch_resp) = send_request(
+        &http,
+        srv.port(),
+        reqwest::Method::POST,
+        &format!("/api/sessions/{sid2}/archive"),
+        Some(&json!({})),
+    )
+    .await;
+    assert!(
+        arch_st.is_success(),
+        "archive failed {arch_st}: {arch_resp}"
+    );
+    let archived_err = client
+        .create_live_surface(
+            &sid2,
+            &CreateLiveSurfaceRequest {
+                kind: LiveSurfaceKind::Android,
+                target_id: Some("emulator-5554".to_string()),
+                viewer_mode: Some(LiveSurfaceViewerMode::Pip),
+                max_fps: Some(15),
+                url: None,
+            },
+        )
+        .await
+        .expect_err("archived session must reject create");
+    assert_eq!(
+        classify_live_surface_error(&archived_err),
+        LiveSurfaceApiErrorKind::SessionArchived
+    );
+    assert!(live_surface_error_message_ko(&archived_err).contains("보관된 대화"));
+
+    srv.shutdown();
+}

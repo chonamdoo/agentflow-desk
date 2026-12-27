@@ -111,7 +111,7 @@ pub fn detect_android_window_restriction(dumpsys: &str) -> Option<(&'static str,
     let locked_markers = [
         "mdreaminglockscreen=true",
         "iskeyguardshowing=true",
-        "isstatusbarkeyguard",
+        "isstatusbarkeyguard=true",
         "showinglockscreen=true",
     ];
     if locked_markers.iter().any(|m| lower.contains(m)) {
@@ -120,6 +120,7 @@ pub fn detect_android_window_restriction(dumpsys: &str) -> Option<(&'static str,
             "Android device is locked.",
         ));
     }
+    let mut focused_ids = Vec::<String>::new();
     for line in dumpsys.lines() {
         let trimmed = line.trim();
         let l = trimmed.to_ascii_lowercase();
@@ -129,9 +130,31 @@ pub fn detect_android_window_restriction(dumpsys: &str) -> Option<(&'static str,
                 "Android device is locked.",
             ));
         }
-        if l.contains("flag_secure")
-            || (l.contains("mfocusedwindow") && trimmed.contains("SECURE"))
-            || (l.contains("fl=") && trimmed.contains("SECURE"))
+        if l.starts_with("mcurrentfocus=") || l.starts_with("mfocusedwindow=") {
+            if l.contains("flag_secure") || (l.contains("fl=") && trimmed.contains("SECURE")) {
+                return Some((
+                    LIVE_SURFACE_ERROR_SENSITIVE_SCREEN,
+                    "Protected Android screen redacted.",
+                ));
+            }
+            if let Some(id) = extract_window_id(trimmed) {
+                focused_ids.push(id);
+            }
+        }
+    }
+    if focused_ids.is_empty() {
+        return None;
+    }
+    let mut in_focused_window = false;
+    for line in dumpsys.lines() {
+        let trimmed = line.trim();
+        let l = trimmed.to_ascii_lowercase();
+        if l.starts_with("window #") || (trimmed.starts_with("Window{") && trimmed.ends_with(':')) {
+            in_focused_window = focused_ids.iter().any(|id| trimmed.contains(id.as_str()));
+            continue;
+        }
+        if in_focused_window
+            && (l.contains("flag_secure") || (l.contains("fl=") && trimmed.contains("SECURE")))
         {
             return Some((
                 LIVE_SURFACE_ERROR_SENSITIVE_SCREEN,
@@ -140,6 +163,12 @@ pub fn detect_android_window_restriction(dumpsys: &str) -> Option<(&'static str,
         }
     }
     None
+}
+
+fn extract_window_id(line: &str) -> Option<String> {
+    let start = line.find("Window{")?;
+    let end = line[start..].find('}')?;
+    Some(line[start..=start + end].to_owned())
 }
 
 pub fn detect_ios_screen_restriction(text: &str) -> Option<(&'static str, &'static str)> {
@@ -245,7 +274,25 @@ mod tests {
             Some(LIVE_SURFACE_ERROR_DEVICE_LOCKED)
         );
         assert_eq!(
-            detect_android_window_restriction("fl=FLAG_SECURE").map(|x| x.0),
+            detect_android_window_restriction("isStatusBarKeyguard=false"),
+            None
+        );
+        assert_eq!(
+            detect_android_window_restriction("isStatusBarKeyguard=true").map(|x| x.0),
+            Some(LIVE_SURFACE_ERROR_DEVICE_LOCKED)
+        );
+        let bg_secure = "mCurrentFocus=Window{111 u0 com.example.app/Main}\nWindow #0 Window{222 u0 com.systemui/StatusBar}:\n  mAttrs=fl=FLAG_SECURE\nWindow #1 Window{111 u0 com.example.app/Main}:\n  mAttrs=fl=LAYOUT_IN_SCREEN\n";
+        assert_eq!(detect_android_window_restriction(bg_secure), None);
+        let fg_secure = "mCurrentFocus=Window{111 u0 com.example.app/Auth}\nWindow #0 Window{111 u0 com.example.app/Auth}:\n  mAttrs=fl=FLAG_SECURE\n";
+        assert_eq!(
+            detect_android_window_restriction(fg_secure).map(|x| x.0),
+            Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN)
+        );
+        assert_eq!(
+            detect_android_window_restriction(
+                "mCurrentFocus=Window{111 u0 com.app/Auth} fl=FLAG_SECURE"
+            )
+            .map(|x| x.0),
             Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN)
         );
         assert_eq!(

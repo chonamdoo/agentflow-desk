@@ -315,6 +315,7 @@ fn assert_launch_excludes_filesystem(
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
         inline_report_mcp: None,
+        fallback_todo_mcp: None,
         skill_mcp: None,
         external_mcp: Some(attachment),
         attachments: &[],

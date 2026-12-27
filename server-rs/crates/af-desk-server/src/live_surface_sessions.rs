@@ -366,6 +366,7 @@ pub fn encode_binary_frame(
 #[derive(Debug, Clone, Copy)]
 pub struct LiveSurfaceCaptureHint {
     pub state: LiveSurfaceState,
+    pub server_forced_pause: bool,
     pub active_viewers: u32,
     pub max_fps: u8,
     pub shutdown: bool,
@@ -582,10 +583,19 @@ impl LiveSurfaceSlot {
         read_lock(&self.inner).geometry
     }
 
+    pub fn current_forced_pause_reason(&self) -> Option<LiveSurfacePauseReason> {
+        let inner = read_lock(&self.inner);
+        (inner.state == LiveSurfaceState::Paused && is_server_forced_pause(inner.pause_reason))
+            .then_some(inner.pause_reason)
+            .flatten()
+    }
+
     pub fn capture_hint(&self) -> LiveSurfaceCaptureHint {
         let inner = read_lock(&self.inner);
         LiveSurfaceCaptureHint {
             state: inner.state,
+            server_forced_pause: inner.state == LiveSurfaceState::Paused
+                && is_server_forced_pause(inner.pause_reason),
             active_viewers: count_active_viewers(&inner.viewers),
             max_fps: self.default_max_fps.clamp(1, 30),
             shutdown: inner.shutdown_flag,
@@ -1507,6 +1517,43 @@ impl LiveSurfaceSessionManager {
         )
     }
 
+    pub fn fail_surface_and_release(&self, surface_id: &str, reason_code: &str, message: &str) {
+        let removed = {
+            let mut map = write_lock(&self.surfaces);
+            let Some(slot) = map.remove(surface_id) else {
+                return;
+            };
+            let device_key = {
+                let mut inner = write_lock(&slot.inner);
+                if !inner.state.is_terminal() {
+                    inner.state = LiveSurfaceState::Error;
+                    inner.pause_reason = None;
+                    inner.reason_code = Some(reason_code.to_owned());
+                    inner.message = Some(message.to_owned());
+                }
+                inner.device_key.take()
+            };
+            (slot, device_key)
+        };
+        let (slot, device_key) = removed;
+        let err_event = {
+            let inner = read_lock(&slot.inner);
+            SurfaceStateEvent {
+                surface_id: slot.surface_id.clone(),
+                state: inner.state,
+                generation: inner.generation,
+                last_frame_at: inner.last_frame_at.clone(),
+                pause_reason: None,
+                reason_code: Some(reason_code.to_owned()),
+                message: Some(message.to_owned()),
+            }
+        };
+        let _ = slot.control_tx.send(LiveSurfaceBroadcast::Event(
+            LiveSurfaceServerMessage::State(err_event),
+        ));
+        self.finalize_surface_close(&slot, device_key, reason_code, message);
+    }
+
     pub fn clear_server_forced_pause(
         &self,
         surface_id: &str,
@@ -2022,12 +2069,14 @@ impl LiveSurfaceSessionManager {
                 let mut inner = write_lock(&target_slot.inner);
                 if inner.idle_gen != expected_gen
                     || !inner.viewers.is_empty()
-                    || inner.state.is_terminal()
+                    || (inner.state.is_terminal() && inner.state != LiveSurfaceState::Error)
                     || inner.shutdown_flag
                 {
                     return;
                 }
-                inner.state = LiveSurfaceState::Ended;
+                if !inner.state.is_terminal() {
+                    inner.state = LiveSurfaceState::Ended;
+                }
                 inner.pause_reason = None;
                 inner.reason_code = Some("idle_timeout".to_owned());
                 inner.message = Some("Live surface closed after zero active viewers.".to_owned());

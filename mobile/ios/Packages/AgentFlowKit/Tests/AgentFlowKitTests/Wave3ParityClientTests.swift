@@ -549,14 +549,16 @@ final class SessionArchiveClientTests: XCTestCase {
             ),
             seq: 44
         )
-        var notices: [String] = []
+        var notices: [SessionArchiveNotice] = []
         var reloadCount = 0
         SessionArchiveOutcomeHandler.handle(
             preserved,
-            onNotice: { notices.append($0) },
+            onArchiveNotice: { notices.append($0) },
             reload: { reloadCount += 1 }
         )
-        XCTAssertEqual(notices, ["Uncommitted changes preserved"])
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertEqual(notices[0].isFailure, false)
+        XCTAssertTrue(notices[0].message.contains("Uncommitted changes preserved"))
         XCTAssertEqual(reloadCount, 1)
 
         let clean = SessionArchiveOutcome(
@@ -568,7 +570,7 @@ final class SessionArchiveClientTests: XCTestCase {
         reloadCount = 0
         SessionArchiveOutcomeHandler.handle(
             clean,
-            onNotice: { notices.append($0) },
+            onArchiveNotice: { notices.append($0) },
             reload: { reloadCount += 1 }
         )
         XCTAssertTrue(notices.isEmpty)
@@ -598,14 +600,17 @@ final class SessionArchiveClientTests: XCTestCase {
         let outcome = try await fixture.client.archiveSession(id: "s2")
         XCTAssertEqual(outcome.worktree.status, .skippedExternal)
         XCTAssertEqual(outcome.worktree.reason, "external_origin")
-        var notices: [String] = []
+        var notices: [SessionArchiveNotice] = []
         var reloadCount = 0
         SessionArchiveOutcomeHandler.handle(
             outcome,
-            onNotice: { notices.append($0) },
+            onArchiveNotice: { notices.append($0) },
             reload: { reloadCount += 1 }
         )
-        XCTAssertEqual(notices, ["외부 작업 폴더 보존됨 (external_origin)"])
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertEqual(notices[0].isFailure, false)
+        XCTAssertTrue(notices[0].message.contains("외부 작업 폴더 보존됨"))
+        XCTAssertTrue(notices[0].message.contains("외부에서 등록한 폴더"))
         XCTAssertEqual(reloadCount, 1)
 
         let unknownOutcome = SessionArchiveOutcome(
@@ -622,10 +627,13 @@ final class SessionArchiveClientTests: XCTestCase {
         reloadCount = 0
         SessionArchiveOutcomeHandler.handle(
             unknownOutcome,
-            onNotice: { notices.append($0) },
+            onArchiveNotice: { notices.append($0) },
             reload: { reloadCount += 1 }
         )
-        XCTAssertEqual(notices, ["작업 폴더 상태 확인 필요 (new_reason)"])
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertEqual(notices[0].isFailure, false)
+        XCTAssertTrue(notices[0].message.contains("작업 폴더 상태 확인 필요"))
+        XCTAssertTrue(notices[0].message.contains("new_reason"))
         XCTAssertEqual(reloadCount, 1)
     }
 }

@@ -14,20 +14,19 @@ use crate::qa_tooling::idb_companion_present;
 use crate::qa_tooling::tool_path;
 
 use super::{
-    CAPTURE_TIMEOUT, DUMP_TIMEOUT, IDLE_POLL_INTERVAL, INPUT_TIMEOUT, MAX_DUMPSYS_BYTES,
-    RECONNECT_BACKOFF, apply_screen_restriction, image, publish_decoded_frame,
-    record_capture_failure, run_bounded_stdout_command, run_status_command, should_capture_now,
-    sleep_or_cancel, validate,
+    CAPTURE_TIMEOUT, CaptureMode, DUMP_TIMEOUT, IDLE_POLL_INTERVAL, INPUT_TIMEOUT,
+    MAX_DUMPSYS_BYTES, RECONNECT_BACKOFF, apply_screen_restriction, capture_mode,
+    clear_forced_pause, image, publish_decoded_frame, record_capture_failure,
+    run_bounded_stdout_command, run_status_command, sleep_or_cancel, validate,
 };
 
 fn format_point(value: f64) -> String {
-    let rounded = (value * 100.0).round() / 100.0;
-    if rounded.fract().abs() < 1e-6 {
-        format!("{rounded:.0}")
+    let rounded = if value.is_finite() {
+        value.round().max(0.0) as u32
     } else {
-        let s = format!("{rounded:.2}");
-        s.trim_end_matches('0').trim_end_matches('.').to_owned()
-    }
+        0
+    };
+    rounded.to_string()
 }
 
 fn parse_booted_ios_udid(raw: &[u8]) -> Option<String> {
@@ -102,8 +101,8 @@ fn parse_capabilities_scale(raw: &[u8]) -> Option<f64> {
         .filter(|scale| scale.is_finite() && *scale >= 1.0)
 }
 
-fn ios_scale_cache() -> &'static Mutex<HashMap<PathBuf, f64>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, f64>>> = OnceLock::new();
+fn ios_scale_cache() -> &'static Mutex<HashMap<(PathBuf, String), f64>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), f64>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -134,12 +133,18 @@ async fn resolve_ios_scale(
     #[cfg(any(test, feature = "test-support"))] tool_overrides: &Arc<
         Mutex<std::collections::BTreeMap<String, PathBuf>>,
     >,
-) -> f64 {
+) -> Result<f64, String> {
     #[cfg(any(test, feature = "test-support"))]
     let xcrun = super::LiveSurfaceBridgeManager::resolve_tool(tool_overrides, "xcrun");
     #[cfg(not(any(test, feature = "test-support")))]
     let xcrun = tool_path("xcrun");
-    let Ok(raw_devices) = run_bounded_stdout_command(
+    let cache_key = (xcrun.clone(), udid.to_ascii_lowercase());
+    if let Ok(guard) = ios_scale_cache().lock()
+        && let Some(&cached) = guard.get(&cache_key)
+    {
+        return Ok(cached);
+    }
+    let raw_devices = run_bounded_stdout_command(
         &xcrun,
         &[
             "simctl".to_owned(),
@@ -151,13 +156,13 @@ async fn resolve_ios_scale(
         MAX_DUMPSYS_BYTES,
     )
     .await
+    .map_err(|err| format!("failed to list iOS devices: {}", err.message))?;
+    let (_, Some(device_type_id)) = parse_simctl_device_entry(&raw_devices, udid)
+        .ok_or_else(|| "iOS simulator device type unavailable.".to_owned())?
     else {
-        return 1.0;
+        return Err("iOS simulator device type missing.".to_owned());
     };
-    let Some((_, Some(device_type_id))) = parse_simctl_device_entry(&raw_devices, udid) else {
-        return 1.0;
-    };
-    let Ok(raw_types) = run_bounded_stdout_command(
+    let raw_types = run_bounded_stdout_command(
         &xcrun,
         &[
             "simctl".to_owned(),
@@ -169,26 +174,18 @@ async fn resolve_ios_scale(
         MAX_DUMPSYS_BYTES,
     )
     .await
-    else {
-        return 1.0;
-    };
-    let Some(bundle_path) = parse_devicetype_bundle_path(&raw_types, &device_type_id) else {
-        return 1.0;
-    };
+    .map_err(|err| format!("failed to list iOS device types: {}", err.message))?;
+    let bundle_path = parse_devicetype_bundle_path(&raw_types, &device_type_id)
+        .ok_or_else(|| "iOS simulator bundle path unavailable.".to_owned())?;
     let plist_path = bundle_path.join("Contents/Resources/capabilities.plist");
-    if let Ok(guard) = ios_scale_cache().lock()
-        && let Some(&cached) = guard.get(&plist_path)
-    {
-        return cached;
-    }
-    let Some(plist_arg) = plist_path.to_str() else {
-        return 1.0;
-    };
+    let plist_arg = plist_path
+        .to_str()
+        .ok_or_else(|| "iOS simulator capabilities plist path is invalid.".to_owned())?;
     #[cfg(any(test, feature = "test-support"))]
     let plutil = super::LiveSurfaceBridgeManager::resolve_tool(tool_overrides, "plutil");
     #[cfg(not(any(test, feature = "test-support")))]
     let plutil = tool_path("plutil");
-    let Ok(json_bytes) = run_bounded_stdout_command(
+    let json_bytes = run_bounded_stdout_command(
         &plutil,
         &[
             "-convert".to_owned(),
@@ -201,14 +198,13 @@ async fn resolve_ios_scale(
         MAX_DUMPSYS_BYTES,
     )
     .await
-    else {
-        return 1.0;
-    };
-    let scale = parse_capabilities_scale(&json_bytes).unwrap_or(1.0);
+    .map_err(|err| format!("failed to parse iOS capabilities plist: {}", err.message))?;
+    let scale = parse_capabilities_scale(&json_bytes)
+        .ok_or_else(|| "iOS simulator display scale unavailable.".to_owned())?;
     if let Ok(mut guard) = ios_scale_cache().lock() {
-        guard.insert(plist_path, scale);
+        guard.insert(cache_key, scale);
     }
-    scale
+    Ok(scale)
 }
 
 pub(super) async fn run_capture_loop(
@@ -234,15 +230,17 @@ pub(super) async fn run_capture_loop(
         if *cancel_rx.borrow() {
             break;
         }
-        let Some(interval) = should_capture_now(&slot) else {
-            break;
-        };
-        if interval.is_zero() {
-            if sleep_or_cancel(IDLE_POLL_INTERVAL, cancel_rx).await {
-                break;
+        let (interval, forced_check_only) = match capture_mode(&slot) {
+            CaptureMode::Stop => break,
+            CaptureMode::IdleWait => {
+                if sleep_or_cancel(IDLE_POLL_INTERVAL, cancel_rx).await {
+                    break;
+                }
+                continue;
             }
-            continue;
-        }
+            CaptureMode::ForcedPauseCheck => (RECONNECT_BACKOFF, true),
+            CaptureMode::Capture(interval) => (interval, false),
+        };
         #[cfg(any(test, feature = "test-support"))]
         let xcrun = super::LiveSurfaceBridgeManager::resolve_tool(&tool_overrides, "xcrun");
         #[cfg(not(any(test, feature = "test-support")))]
@@ -267,10 +265,14 @@ pub(super) async fn run_capture_loop(
             Ok(bytes) => {
                 if let Ok(decoded) = image::decode_frame(bytes, true) {
                     consecutive_failures = 0;
+                    if forced_check_only {
+                        clear_forced_pause(&slot, &live_surfaces);
+                    }
                     publish_decoded_frame(&slot, &last_dimensions, decoded);
-                } else {
+                } else if !forced_check_only {
                     record_capture_failure(
                         &slot,
+                        &live_surfaces,
                         &mut consecutive_failures,
                         "invalid_frame",
                         "iOS simulator returned an invalid image frame.",
@@ -283,10 +285,11 @@ pub(super) async fn run_capture_loop(
             Err(err) => {
                 let combined = format!("{}\n{}", err.message, err.stderr);
                 if let Some((code, msg)) = validate::detect_ios_screen_restriction(&combined) {
-                    apply_screen_restriction(&live_surfaces, &slot.surface_id, code, msg);
-                } else {
+                    apply_screen_restriction(&slot, &live_surfaces, code, msg);
+                } else if !forced_check_only {
                     record_capture_failure(
                         &slot,
+                        &live_surfaces,
                         &mut consecutive_failures,
                         "capture_failed",
                         "iOS simulator frame capture failed.",
@@ -342,6 +345,7 @@ pub(super) async fn dispatch_input(
             tool_overrides,
         )
         .await
+        .map_err(|msg| ("geometry_unavailable".to_owned(), msg))?
     } else {
         1.0
     };
@@ -364,7 +368,10 @@ fn build_idb_args(
     let eff_scale = if scale.is_finite() && scale >= 1.0 {
         scale
     } else {
-        1.0
+        return Err((
+            "geometry_unavailable".to_owned(),
+            "Invalid iOS display scale.".to_owned(),
+        ));
     };
     match action {
         LiveSurfaceInputAction::Tap { point } => {

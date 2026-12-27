@@ -527,13 +527,15 @@ pub async fn handle(
                                 sup.stop_project_task(&pid_stop);
                             }) as Box<dyn FnOnce() + Send>
                         });
-                    let cleanup_ref = cleanup_state
-                        .as_deref()
-                        .map(|s| s as &dyn crate::features::af_cli::context::ProjectArchiveCleanup);
+                    let cleanup_arc = cleanup_state.map(|s| {
+                        s as std::sync::Arc<
+                            dyn crate::features::af_cli::context::ProjectArchiveCleanup,
+                        >
+                    });
                     let res = crate::features::af_cli::context::archive_project_and_cleanup(
                         ctx.db,
                         &id,
-                        cleanup_ref,
+                        cleanup_arc,
                         on_archived,
                     )
                     .await;

@@ -29,6 +29,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -86,9 +87,17 @@ fun GenUiFrame(
     selectedOptionId: String? = null,
     optionsEnabled: Boolean = true,
     formEnabled: Boolean = true,
+    onComposedReply: ((String) -> Unit)? = null,
 ) {
     when (result) {
-        is GenUiGateResult.DegradedToProse -> {
+        is GenUiGateResult.DegradedToProse -> if (result.reasonKo.isEmpty()) {
+            Text(
+                text = result.plainText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = AgentFlowTokens.colors.fg2,
+                modifier = modifier.testTag("genui_plain_fallback"),
+            )
+        } else {
             BotProseCard(
                 modifier = modifier,
                 headerLabel = "표시할 수 없는 화면을 글로 바꿨습니다 (${result.reasonKo})",
@@ -101,7 +110,12 @@ fun GenUiFrame(
                 if (result.title.isNotBlank() && (result.kind != GenUiAllowedKind.FORM || result.payload.sessionInput)) {
                     Text(result.title, style = MaterialTheme.typography.titleMedium, color = AgentFlowTokens.colors.fg)
                 }
-                AllowedBody(result, formValues, onOptionSelected, onToggleChanged, onOpenFormSheet, onOpenUrl, selectedOptionId, optionsEnabled, formEnabled)
+                val composed = result.payload.composed
+                if (result.kind == GenUiAllowedKind.COMPOSED && composed != null) {
+                    ComposedCardView(result.id, composed, onComposedReply.takeIf { result.isOpen }, onOpenUrl)
+                } else {
+                    AllowedBody(result, formValues, onOptionSelected, onToggleChanged, onOpenFormSheet, onOpenUrl, selectedOptionId, optionsEnabled, formEnabled)
+                }
             }
         }
     }
@@ -197,6 +211,7 @@ private fun AllowedBody(
 ) {
     val tokens = AgentFlowTokens.colors
     when (result.kind) {
+        GenUiAllowedKind.COMPOSED -> Unit
         GenUiAllowedKind.FORM -> {
             val fields = result.payload.fields
             val values = formValues ?: rememberGenUiFormValues(result.id, fields)

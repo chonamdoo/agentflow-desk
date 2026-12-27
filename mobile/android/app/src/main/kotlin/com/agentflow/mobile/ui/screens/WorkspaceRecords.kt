@@ -95,7 +95,7 @@ internal fun RegisteredProject.activeProjectSessions() =
 @Composable
 internal fun SessionRecords(host: HostProfile, project: RegisteredProject, workspace: WorkspaceViewModel) {
     val sessions = project.activeProjectSessions()
-    var sessionId by remember { mutableStateOf(sessions.firstOrNull()?.sessionId) }
+    var sessionId by remember(project.projectId) { mutableStateOf((sessions.firstOrNull { !it.isSideChat } ?: sessions.firstOrNull())?.sessionId) }
     var page by remember { mutableStateOf(RecordPage.GIT) }
     val session = sessions.firstOrNull { it.sessionId == sessionId }
     WorkspaceChoices(RecordPage.entries, page, { it.label }, { page = it })
@@ -109,6 +109,7 @@ internal fun SessionRecords(host: HostProfile, project: RegisteredProject, works
         return
     }
     var retry by remember { mutableIntStateOf(0) }
+    var deliveryNotice by remember(host.id, session.sessionId) { mutableStateOf<String?>(null) }
     val query = ProjectQuery.Session(session.sessionId, page == RecordPage.GIT)
     key(host, project.projectId, query, retry) {
         var result by remember { mutableStateOf<Result<ProjectRecord>?>(null) }
@@ -121,7 +122,21 @@ internal fun SessionRecords(host: HostProfile, project: RegisteredProject, works
         when {
             response == null -> Text("불러오는 중")
             response.isFailure -> NoticeBox("조회 실패", response.exceptionOrNull()?.message.orEmpty())
-            else -> SessionRecordBody(response.getOrThrow())
+            else -> {
+                val record = response.getOrThrow()
+                SessionRecordBody(record)
+                if (record is ProjectRecord.Git && !session.isSideChat) {
+                    GitDeliverySection(
+                        host,
+                        workspace,
+                        project.projectId,
+                        session.sessionId,
+                        record,
+                        deliveryNotice,
+                        { deliveryNotice = it },
+                    ) { retry++ }
+                }
+            }
         }
     }
 }

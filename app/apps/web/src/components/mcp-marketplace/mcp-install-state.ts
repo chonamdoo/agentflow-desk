@@ -70,6 +70,10 @@ export function evaluateMcpInstallState(install: McpMarketplaceInstallView): Mcp
     unusableReason = "비활성화되었거나 권한이 철회되어 사용할 수 없습니다.";
   } else if (install.targetProviders.length === 0) {
     unusableReason = "연결된 제공자가 없어 사용할 수 없습니다.";
+  } else if (install.oauth?.authStatus === "needs_reauth") {
+    unusableReason = "OAuth 토큰을 다시 등록해야 사용할 수 있습니다.";
+  } else if (install.oauth?.authStatus === "expired" && !install.oauth.hasRefreshToken) {
+    unusableReason = "OAuth 토큰이 만료되어 사용할 수 없습니다.";
   } else if (connection === "untested") {
     unusableReason = "연결 시험을 통과하기 전에는 사용할 수 없습니다.";
   } else if (connection === "failed") {

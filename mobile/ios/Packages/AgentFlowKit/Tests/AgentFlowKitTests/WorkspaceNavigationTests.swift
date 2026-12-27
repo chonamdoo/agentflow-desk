@@ -968,7 +968,7 @@ final class WorkspaceNavigationTests: XCTestCase {
         XCTAssertNil(readonlyScreen.element("session-rename-idle-1"))
         XCTAssertNil(readonlyScreen.element("session-archive-idle-1"))
 
-        var notices: [String] = []
+        var notices: [SessionArchiveNotice] = []
         var reloadCount = 0
         SessionArchiveOutcomeHandler.handle(
             SessionArchiveOutcome(
@@ -981,10 +981,12 @@ final class WorkspaceNavigationTests: XCTestCase {
                 ),
                 seq: 1
             ),
-            onNotice: { notices.append($0) },
+            onArchiveNotice: { notices.append($0) },
             reload: { reloadCount += 1 }
         )
-        XCTAssertEqual(notices, ["작업 폴더 정리가 보류됐어요."])
+        XCTAssertEqual(notices.count, 1)
+        XCTAssertEqual(notices[0].isFailure, false)
+        XCTAssertTrue(notices[0].message.contains("작업 폴더 정리가 보류됐어요."))
         XCTAssertEqual(reloadCount, 1)
         #endif
     }

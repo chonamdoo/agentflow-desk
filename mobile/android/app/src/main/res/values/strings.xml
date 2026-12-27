@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Nara</string>
+    <string name="app_name" translatable="false">Nara</string>
+    <string name="update_check_off">확인 안 함</string>
+    <string name="update_check_unconfigured">이 서버는 업데이트를 확인하지 않아요</string>
+    <string name="tool_output_hidden">비밀 값이 있을 수 있어 출력을 가렸어요.</string>
 </resources>

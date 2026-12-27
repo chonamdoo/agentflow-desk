@@ -380,10 +380,8 @@ export function FactoryPanel({ project }: { project: Project }) {
             .filter(Boolean)
             .map((l) => `@${l}`)
             .join(", ") || "the GitHub account"}{" "}
-          · auto-merge {f.limits.autoMerge ? "on" : "off"} · protected:{" "}
-          {f.limits.protectedPaths.join(", ") || "from the vision"} · deploys{" "}
-          {f.limits.allowDeploys ? "allowed" : "off"} · CI{" "}
-          {f.tuning.requireCi ? "required" : "optional"} · {sizeText(f.limits)}
+          · protected: {f.limits.protectedPaths.join(", ") || "from the vision"} ·{" "}
+          {sizeText(f.limits)}
           {/* As of the panel's last refresh: on factory events, every 30 s while work is in
               flight, every 5 min while idle (`useFactoryStatus`). */}
           {f.lastTickAt && ` · last check ${ago(f.lastTickAt, "en")}`}

@@ -17,6 +17,7 @@ pub const ERR_TODO_IDEMPOTENCY_MISMATCH: &str = "todo_idempotency_mismatch";
 pub const ERR_TODO_SINGLE_WRITER_CONFLICT: &str = "todo_single_writer_conflict";
 pub const ERR_TODO_PARENT_NOT_FOUND: &str = "todo_parent_not_found";
 pub const ERR_TODO_SPLIT_PARENT_CHILD_OVERLAP: &str = "todo_split_parent_child_overlap";
+pub const ERR_TODO_SPLIT_SIBLING_CONFLICT: &str = "todo_split_sibling_conflict";
 pub const ERR_TODO_TOO_MANY_ENTRIES: &str = "too_many_entries";
 pub const ERR_TODO_SESSION_ARCHIVED: &str = "session_archived";
 pub const ERR_TODO_WRITE_DISABLED: &str = "todo_write_disabled";
@@ -1024,6 +1025,17 @@ fn apply_change_on_tx(
                         ),
                     });
                 }
+                if let Some(existing_row) = existing_rows.get(&entry.entry_id)
+                    && existing_row.deleted_at.is_none()
+                {
+                    return Err(DbError::Conflict {
+                        code: ERR_TODO_SPLIT_SIBLING_CONFLICT,
+                        message: format!(
+                            "split child entry_id collides with active sibling: {}",
+                            entry.entry_id
+                        ),
+                    });
+                }
             }
             for parent_id in &parent_ids {
                 let Some(parent_row) = existing_rows.get(*parent_id) else {
@@ -1039,22 +1051,72 @@ fn apply_change_on_tx(
                     });
                 }
             }
-            for parent_id in parent_ids {
-                if let Some(parent_row) = existing_rows.get(parent_id) {
+            for parent_id in &parent_ids {
+                if let Some(parent_row) = existing_rows.get(*parent_id) {
                     soft_delete_row(tx, &envelope.session_id, parent_row, &now)?;
                     changed = true;
                 }
             }
+            let mut active_existing: Vec<&StoredTodoRow> = existing_rows
+                .values()
+                .filter(|r| r.deleted_at.is_none())
+                .collect();
+            active_existing.sort_by(|a, b| {
+                a.position
+                    .cmp(&b.position)
+                    .then_with(|| a.todo_id.cmp(&b.todo_id))
+            });
+            let mut children_by_parent: std::collections::BTreeMap<&str, Vec<&TodoPlanEntry>> =
+                std::collections::BTreeMap::new();
             for entry in &envelope.entries {
-                if upsert_entry(
-                    tx,
-                    &envelope.session_id,
-                    &envelope.plan_id,
-                    entry,
-                    existing_rows.get(&entry.entry_id),
-                    &now,
-                )? {
-                    changed = true;
+                if let Some(parent_id) = entry.supersedes_id.as_deref() {
+                    children_by_parent.entry(parent_id).or_default().push(entry);
+                }
+            }
+            let mut next_pos: u32 = 0;
+            for row in active_existing {
+                if let Some(children) = children_by_parent.get(row.todo_id.as_str()) {
+                    for child in children {
+                        let mut placed = (*child).clone();
+                        placed.position = next_pos;
+                        next_pos = next_pos.saturating_add(1);
+                        if upsert_entry(
+                            tx,
+                            &envelope.session_id,
+                            &envelope.plan_id,
+                            &placed,
+                            existing_rows.get(&placed.entry_id),
+                            &now,
+                        )? {
+                            changed = true;
+                        }
+                    }
+                } else {
+                    let pos_i64 = to_i64(u64::from(next_pos), "position")?;
+                    if row.position != next_pos {
+                        let next_entry_rev =
+                            row.entry_revision.checked_add(1).ok_or_else(|| {
+                                DbError::InvalidInput {
+                                    code: ERR_TODO_INVALID_INTEGER,
+                                    message: "entry_revision overflow".to_string(),
+                                }
+                            })?;
+                        let next_entry_rev_i64 = to_i64(next_entry_rev, "entry_revision")?;
+                        tx.execute(
+                            "UPDATE session_todos
+                             SET position = ?3, entry_revision = ?4, updated_at = ?5
+                             WHERE session_id = ?1 AND todo_id = ?2",
+                            params![
+                                envelope.session_id,
+                                row.todo_id,
+                                pos_i64,
+                                next_entry_rev_i64,
+                                now
+                            ],
+                        )?;
+                        changed = true;
+                    }
+                    next_pos = next_pos.saturating_add(1);
                 }
             }
         }

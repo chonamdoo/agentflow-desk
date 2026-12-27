@@ -21,9 +21,9 @@ use af_desk_core::capability::{Capability, DirectApiCapabilityProbe, ProbeCtx, R
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub(crate) const ANTHROPIC_MESSAGES_APPROVED: bool = false;
-pub(crate) const OPENAI_RESPONSES_APPROVED: bool = false;
-pub(crate) const GOOGLE_GENERATE_CONTENT_APPROVED: bool = false;
+pub(crate) const ANTHROPIC_MESSAGES_APPROVED: bool = true;
+pub(crate) const OPENAI_RESPONSES_APPROVED: bool = true;
+pub(crate) const GOOGLE_GENERATE_CONTENT_APPROVED: bool = true;
 
 const fn approved_for_production(runtime: DirectApiRuntime) -> bool {
     match runtime {

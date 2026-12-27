@@ -10,10 +10,10 @@ use crate::live_surface_sessions::{LiveSurfaceSessionManager, LiveSurfaceSlot};
 use crate::qa_tooling::tool_path;
 
 use super::{
-    CAPTURE_TIMEOUT, DUMP_TIMEOUT, IDLE_POLL_INTERVAL, INPUT_TIMEOUT, MAX_DUMPSYS_BYTES,
-    RECONNECT_BACKOFF, apply_screen_restriction, image, publish_decoded_frame,
-    record_capture_failure, run_bounded_stdout_command, run_status_command, should_capture_now,
-    sleep_or_cancel, validate,
+    CAPTURE_TIMEOUT, CaptureMode, DUMP_TIMEOUT, IDLE_POLL_INTERVAL, INPUT_TIMEOUT,
+    MAX_DUMPSYS_BYTES, RECONNECT_BACKOFF, apply_screen_restriction, capture_mode,
+    clear_forced_pause, image, publish_decoded_frame, record_capture_failure,
+    run_bounded_stdout_command, run_status_command, sleep_or_cancel, validate,
 };
 
 pub(super) async fn run_capture_loop(
@@ -45,25 +45,47 @@ pub(super) async fn run_capture_loop(
         if *cancel_rx.borrow() {
             break;
         }
-        let Some(interval) = should_capture_now(&slot) else {
-            break;
-        };
-        if interval.is_zero() {
-            if sleep_or_cancel(IDLE_POLL_INTERVAL, cancel_rx).await {
-                break;
+        let (interval, forced_check_only) = match capture_mode(&slot) {
+            CaptureMode::Stop => break,
+            CaptureMode::IdleWait => {
+                if sleep_or_cancel(IDLE_POLL_INTERVAL, cancel_rx).await {
+                    break;
+                }
+                continue;
             }
-            continue;
-        }
+            CaptureMode::ForcedPauseCheck => (RECONNECT_BACKOFF, true),
+            CaptureMode::Capture(interval) => (interval, false),
+        };
         #[cfg(any(test, feature = "test-support"))]
         let adb = super::LiveSurfaceBridgeManager::resolve_tool(&tool_overrides, "adb");
         #[cfg(not(any(test, feature = "test-support")))]
         let adb = tool_path("adb");
-        if let Ok(dump_bytes) =
-            run_bounded_stdout_command(&adb, &dump_args, DUMP_TIMEOUT, MAX_DUMPSYS_BYTES).await
-        {
-            let dump_text = String::from_utf8_lossy(&dump_bytes);
-            if let Some((code, msg)) = validate::detect_android_window_restriction(&dump_text) {
-                apply_screen_restriction(&live_surfaces, &slot.surface_id, code, msg);
+        match run_bounded_stdout_command(&adb, &dump_args, DUMP_TIMEOUT, MAX_DUMPSYS_BYTES).await {
+            Ok(dump_bytes) => {
+                let dump_text = String::from_utf8_lossy(&dump_bytes);
+                if let Some((code, msg)) = validate::detect_android_window_restriction(&dump_text) {
+                    apply_screen_restriction(&slot, &live_surfaces, code, msg);
+                    if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
+                        break;
+                    }
+                    continue;
+                }
+                if forced_check_only {
+                    consecutive_failures = 0;
+                    clear_forced_pause(&slot, &live_surfaces);
+                    continue;
+                }
+            }
+            Err(_) => {
+                if !forced_check_only {
+                    record_capture_failure(
+                        &slot,
+                        &live_surfaces,
+                        &mut consecutive_failures,
+                        "dumpsys_failed",
+                        "Android window restriction check failed.",
+                    );
+                }
                 if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
                     break;
                 }
@@ -90,6 +112,7 @@ pub(super) async fn run_capture_loop(
                 } else {
                     record_capture_failure(
                         &slot,
+                        &live_surfaces,
                         &mut consecutive_failures,
                         "invalid_frame",
                         "Android returned an invalid image frame.",
@@ -102,6 +125,7 @@ pub(super) async fn run_capture_loop(
             Err(_) => {
                 record_capture_failure(
                     &slot,
+                    &live_surfaces,
                     &mut consecutive_failures,
                     "capture_failed",
                     "Android frame capture failed.",

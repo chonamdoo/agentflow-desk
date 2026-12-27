@@ -11,8 +11,9 @@ use crate::features::browser_live::{LiveBrowserManager, LiveCdpClient};
 use crate::live_surface_sessions::{LiveSurfaceSessionManager, LiveSurfaceSlot};
 
 use super::{
-    DEFAULT_FRAME_QUALITY, IDLE_POLL_INTERVAL, RECONNECT_BACKOFF, apply_screen_restriction, image,
-    publish_decoded_frame, record_capture_failure, should_capture_now, sleep_or_cancel, validate,
+    CaptureMode, DEFAULT_FRAME_QUALITY, IDLE_POLL_INTERVAL, RECONNECT_BACKOFF,
+    apply_screen_restriction, capture_mode, clear_forced_pause, image, publish_decoded_frame,
+    record_capture_failure, sleep_or_cancel, validate,
 };
 
 pub(super) async fn run_capture_loop(
@@ -29,18 +30,26 @@ pub(super) async fn run_capture_loop(
         if *cancel_rx.borrow() {
             break;
         }
-        let Some(interval) = should_capture_now(&slot) else {
-            break;
-        };
-        if interval.is_zero() {
-            if sleep_or_cancel(IDLE_POLL_INTERVAL, cancel_rx).await {
-                break;
+        let (interval, forced_check_only) = match capture_mode(&slot) {
+            CaptureMode::Stop => break,
+            CaptureMode::IdleWait => {
+                if sleep_or_cancel(IDLE_POLL_INTERVAL, cancel_rx).await {
+                    break;
+                }
+                continue;
             }
-            continue;
-        }
+            CaptureMode::ForcedPauseCheck => (RECONNECT_BACKOFF, true),
+            CaptureMode::Capture(interval) => (interval, false),
+        };
         let cdp = match browser.active_workbench_cdp(&session_id).await {
             Some(client) => client,
             None => {
+                if forced_check_only {
+                    if sleep_or_cancel(interval, cancel_rx).await {
+                        break;
+                    }
+                    continue;
+                }
                 if browser.has_browser_binary() {
                     let safe_url = initial_url
                         .as_deref()
@@ -55,6 +64,7 @@ pub(super) async fn run_capture_loop(
                     } else {
                         record_capture_failure(
                             &slot,
+                            &live_surfaces,
                             &mut consecutive_failures,
                             "browser_open_failed",
                             "Failed to open Chrome live surface.",
@@ -67,6 +77,7 @@ pub(super) async fn run_capture_loop(
                 } else {
                     record_capture_failure(
                         &slot,
+                        &live_surfaces,
                         &mut consecutive_failures,
                         "browser_unavailable",
                         "Headless browser binary is unavailable.",
@@ -78,29 +89,52 @@ pub(super) async fn run_capture_loop(
                 }
             }
         };
-        if let Ok(info) = cdp.inspect_page().await
-            && validate::is_sensitive_browser_page(
-                &info.url,
-                &info.title,
-                !info.live_boxes.is_empty(),
-            )
-        {
-            apply_screen_restriction(
-                &live_surfaces,
-                &slot.surface_id,
-                LIVE_SURFACE_ERROR_SENSITIVE_SCREEN,
-                "Sensitive authentication screen redacted.",
-            );
-            if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
-                break;
+        match cdp.inspect_page().await {
+            Ok(info) => {
+                if validate::is_sensitive_browser_page(
+                    &info.url,
+                    &info.title,
+                    !info.live_boxes.is_empty(),
+                ) {
+                    apply_screen_restriction(
+                        &slot,
+                        &live_surfaces,
+                        LIVE_SURFACE_ERROR_SENSITIVE_SCREEN,
+                        "Sensitive authentication screen redacted.",
+                    );
+                    if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
+                        break;
+                    }
+                    continue;
+                }
+                if forced_check_only {
+                    consecutive_failures = 0;
+                    clear_forced_pause(&slot, &live_surfaces);
+                    continue;
+                }
             }
-            continue;
+            Err(_) => {
+                if !forced_check_only {
+                    record_capture_failure(
+                        &slot,
+                        &live_surfaces,
+                        &mut consecutive_failures,
+                        "inspect_failed",
+                        "Chrome sensitive-screen check failed.",
+                    );
+                }
+                if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
+                    break;
+                }
+                continue;
+            }
         }
         let raw_bytes = match capture_cdp_frame(&cdp).await {
             Ok(bytes) => bytes,
             Err(_) => {
                 record_capture_failure(
                     &slot,
+                    &live_surfaces,
                     &mut consecutive_failures,
                     "capture_failed",
                     "Chrome frame capture failed.",
@@ -117,6 +151,7 @@ pub(super) async fn run_capture_loop(
         } else {
             record_capture_failure(
                 &slot,
+                &live_surfaces,
                 &mut consecutive_failures,
                 "invalid_frame",
                 "Chrome returned an invalid image frame.",

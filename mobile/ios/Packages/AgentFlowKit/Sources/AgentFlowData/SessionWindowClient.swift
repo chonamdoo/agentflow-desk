@@ -163,12 +163,17 @@ extension WorkspaceClient {
             messages: detail.messages,
             hasResolvedCardState: resolved,
             reportedTodoLists: detail.reportedTodoLists,
+            activeTodoPlan: detail.activeTodoPlan,
             observedSubagents: detail.observedSubagents,
             userQuestions: detail.userQuestions,
+            followups: detail.followups,
             queuedMessages: detail.queuedMessages,
+            completionChecks: detail.completionChecks,
+            automaticReturns: detail.automaticReturns,
             activeTurnStartedAt: detail.activeTurnStartedAt,
             activeTurnId: detail.activeTurnId,
-            supplements: detail.supplements
+            supplements: detail.supplements,
+            activityCards: detail.activityCards
         )
     }
 }

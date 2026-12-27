@@ -152,6 +152,29 @@ impl InboxItemView {
         !self.is_af_managed() && self.is_approval()
     }
 
+    pub fn factory_spec_target(&self) -> Option<(String, String)> {
+        if !self.kind.trim().eq_ignore_ascii_case("spec_approval") {
+            return None;
+        }
+        let pid = self
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let factory_prefix = format!("factory:{pid}:");
+        let item_id = self
+            .id
+            .strip_prefix(&factory_prefix)
+            .or_else(|| self.id.strip_prefix("inbox:factory-spec:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((pid.to_string(), item_id.to_string()))
+    }
+
+    pub fn redirects_deny_to_factory_spec_feedback(&self, approve: bool) -> bool {
+        !approve && self.factory_spec_target().is_some()
+    }
+
     pub fn can_dismiss(&self) -> bool {
         !self.is_af_managed()
     }
@@ -1819,6 +1842,11 @@ fn render_inbox_detail(
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let item_for_approve = item.clone();
     let item_for_deny = item.clone();
+    let deny_label = if item.redirects_deny_to_factory_spec_feedback(false) {
+        "수정 요청"
+    } else {
+        "거절"
+    };
     let item_for_retry = item.clone();
     let id_for_dismiss = item.id.clone();
     let session_id = item.session_id.clone();
@@ -2121,7 +2149,7 @@ fn render_inbox_detail(
                                 cx.notify();
                             }))
                             .child(icon_svg(IconName::Close, 12.0, Hsla::from(danger_fg)))
-                            .child("거절"),
+                            .child(deny_label),
                     )
                 })
                 .child(
@@ -2292,6 +2320,11 @@ fn render_inbox_row(
     let item_for_open_question = item.id.clone();
     let item_for_approve = item.clone();
     let item_for_deny = item.clone();
+    let deny_label = if item.redirects_deny_to_factory_spec_feedback(false) {
+        "수정 요청"
+    } else {
+        "거절"
+    };
     let item_for_retry = item.clone();
     let id_for_dismiss = item.id.clone();
     let body_preview = if item.body.trim().is_empty() {
@@ -2539,7 +2572,7 @@ fn render_inbox_row(
                                                         this.decide(&item_for_deny, false);
                                                         cx.notify();
                                                     }))
-                                                    .child("거절"),
+                                                    .child(deny_label),
                                             )
                                         })
                                         .when(can_dismiss, |d| {

@@ -27,9 +27,11 @@ test("changing or removing one shared MCP server keeps every other one (#2842)",
     for (const name of ["alpha", "beta", "gamma"]) {
       await expect(row(page, name)).toHaveCount(1);
     }
+    await expect(page.getByTestId("mcp-saved-only")).toContainText("참고용");
 
     await row(page, "alpha").getByRole("button", { name: "Edit alpha" }).click();
     const dialog = page.getByTestId("mcp-server-dialog");
+    await expect(dialog.getByTestId("mcp-provider-only")).toBeVisible();
     await dialog.getByLabel("Arguments (one per line)").fill("alpha-new.js");
     await dialog.getByRole("button", { name: "Review & save" }).click();
     await expect(page.getByTestId("patch-view")).toContainText("alpha-new.js");

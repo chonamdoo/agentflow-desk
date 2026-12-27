@@ -173,6 +173,7 @@ data class ServerDeskUpdateStatus(
     val canRollback: Boolean = false,
     val warning: String? = null,
     val remoteInstallBlockedReason: UpdateRemoteBlockReason? = null,
+    val checkConfigured: Boolean = true,
 ) {
     val hasValidCurrentSemVer: Boolean
         get() = UpdateAccessPolicy.isStrictSemVer(currentVersion)
@@ -183,6 +184,7 @@ data class ServerDeskUpdateStatus(
     val effectiveUpdateAvailable: Boolean
         get() = updateAvailable &&
             checkEnabled &&
+            checkConfigured &&
             checkError.isNullOrBlank() &&
             installError.isNullOrBlank() &&
             hasValidCurrentSemVer &&
@@ -190,6 +192,7 @@ data class ServerDeskUpdateStatus(
 
     val isConfirmedUpToDate: Boolean
         get() = checkEnabled &&
+            checkConfigured &&
             checkError.isNullOrBlank() &&
             installError.isNullOrBlank() &&
             !effectiveUpdateAvailable &&
@@ -795,6 +798,7 @@ object UpdateAccessPolicy {
                 "$base · 설치 완료${status.targetVersion?.let { " ($it)" }.orEmpty()}"
             status.phase == ServerUpdatePhase.RESTARTING ->
                 "$base · 재시작 중"
+            !status.checkConfigured -> "$base · 확인하지 않는 서버"
             status.effectiveUpdateAvailable && !status.latestVersion.isNullOrBlank() ->
                 "$base → ${status.latestVersion} 확인됨"
             !status.checkEnabled -> "$base · 확인 꺼짐"

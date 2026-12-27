@@ -41,6 +41,7 @@ public struct ProjectSessionView: View {
     private let recallClient: (any ConversationRecallClientProtocol)?
     private let projectRepository: (any ProjectRepository)?
     private let onOpenSideChat: ((ProjectSessionSummary) -> Void)?
+    private let onInsertIntoParentMainChat: ((String, String) -> Void)?
     private let hostResourcesStore: HostResourcesStore?
     private let followupsSettings: FollowupsSettings?
     private let hasPendingApproval: Bool
@@ -72,6 +73,7 @@ public struct ProjectSessionView: View {
         recallClient: (any ConversationRecallClientProtocol)? = nil,
         projectRepository: (any ProjectRepository)? = nil,
         onOpenSideChat: ((ProjectSessionSummary) -> Void)? = nil,
+        onInsertIntoParentMainChat: ((String, String) -> Void)? = nil,
         hostResourcesStore: HostResourcesStore? = nil,
         followupsSettings: FollowupsSettings? = nil,
         hasPendingApproval: Bool = false,
@@ -99,6 +101,7 @@ public struct ProjectSessionView: View {
         self.recallClient = recallClient
         self.projectRepository = projectRepository
         self.onOpenSideChat = onOpenSideChat
+        self.onInsertIntoParentMainChat = onInsertIntoParentMainChat
         self.hostResourcesStore = hostResourcesStore
         self.followupsSettings = followupsSettings
         self.hasPendingApproval = hasPendingApproval
@@ -590,6 +593,10 @@ public struct ProjectSessionView: View {
 
                 if state.activeTodoPlan != nil || !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
                     progressCard(state: state)
+                }
+
+                if !state.activityCards.isEmpty {
+                    activityCardsSection(state.activityCards, palette: palette)
                 }
 
                 if state.isOffline, state.errorMessage != nil, !state.accessState.isUnavailable {
@@ -1646,6 +1653,15 @@ public struct ProjectSessionView: View {
             HStack {
                 Spacer(minLength: AgentFlowSpace.u7)
                 VStack(alignment: .trailing, spacing: AgentFlowSpace.u1) {
+                    if let origin = message.sideChatDelivery {
+                        Label(origin.displayLabelKo, systemImage: "arrow.branch")
+                            .font(AgentFlowFont.xxxs.weight(.semibold))
+                            .foregroundStyle(palette.fg2)
+                            .padding(.horizontal, AgentFlowSpace.u2)
+                            .padding(.vertical, AgentFlowSpace.u0_5)
+                            .background(Capsule().fill(palette.s2))
+                            .accessibilityIdentifier("session-msg-side-chat-origin-\(message.id)")
+                    }
                     Text(message.content)
                         .font(AgentFlowFont.body)
                         .foregroundStyle(isMuted ? palette.fg2 : palette.userBubbleFg)
@@ -1708,6 +1724,15 @@ public struct ProjectSessionView: View {
                     Text("어시스턴트")
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
+                    if let deliveryStatus = message.sideChatDeliveryStatus {
+                        Text(deliveryStatus.labelKo)
+                            .font(AgentFlowFont.xxxs.weight(.semibold))
+                            .foregroundStyle(palette.fg2)
+                            .padding(.horizontal, AgentFlowSpace.u1_5)
+                            .padding(.vertical, AgentFlowSpace.u0_5)
+                            .background(Capsule().fill(palette.s2))
+                            .accessibilityIdentifier("session-msg-delivery-status-\(message.id)")
+                    }
                     Spacer(minLength: 0)
                     if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         CopyTextButton(text: message.content)
@@ -1733,9 +1758,63 @@ public struct ProjectSessionView: View {
                         }
                     }
                 }
+                let currentSession = store.state.session ?? cachedSession
+                let trimmedReply = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                let parentId = currentSession?.sideChatParentSessionId
+                let parentLookupKnown = !(projectsStore?.state.projects ?? []).isEmpty
+                let parentSession = parentId.flatMap { id in
+                    projectsStore?.state.projects.flatMap(\.sessions).first { $0.id == id }
+                }
+                if !trimmedReply.isEmpty,
+                   let onInsertIntoParentMainChat,
+                   let parentId,
+                   SideChatComposerInsertPolicy.canInsertIntoMainChat(
+                       isSideChat: currentSession?.isSideChat == true,
+                       parentSessionId: parentId,
+                       parentSession: parentSession,
+                       parentLookupKnown: parentLookupKnown,
+                       hasInsertHandler: true,
+                       canCompose: canCompose,
+                       isDisconnected: isDisconnected,
+                       isArchived: currentSession?.isArchived == true
+                   ) {
+                    Button {
+                        onInsertIntoParentMainChat(parentId, trimmedReply)
+                    } label: {
+                        Label("본 대화에 넣기", systemImage: "arrow.uturn.left")
+                    }
+                    .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                    .accessibilityIdentifier("session-side-chat-insert-main-\(message.id)")
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    @ViewBuilder
+    private func activityCardsSection(_ cards: [SessionActivityCard], palette: AgentFlowPalette) -> some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                ForEach(cards) { card in
+                    SessionActivityCardView(card: card)
+                }
+            }
+            .padding(.top, AgentFlowSpace.u1_5)
+        } label: {
+            Label("명령 · 파일 · 도구 기록 \(cards.count)개", systemImage: "terminal")
+                .font(AgentFlowFont.xxs.weight(.semibold))
+                .foregroundStyle(palette.fg2)
+        }
+        .padding(AgentFlowSpace.u3)
+        .background(
+            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                .fill(palette.s1)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+        )
+        .accessibilityIdentifier("session-activity-cards-section")
     }
 
     @ViewBuilder

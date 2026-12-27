@@ -821,6 +821,7 @@ export const FactoryWorkItem = z.object({
   specApproval: SpecApprovalState.nullable().default(null),
   /** Revise rounds so far. */
   attempts: z.int().nonnegative().default(0),
+  maxFixAttempts: z.int().nonnegative().optional(),
   reason: z.string().nullable(),
   note: z.string().nullable(),
   /** Why it failed, for items that did (see `FactoryFailureKind`). */

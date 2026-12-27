@@ -18,7 +18,7 @@ package struct WorkspaceClient: Sendable {
     let profiles: RemoteProfileStore
     let host: RemoteHostProfile
 
-    private func execute<T: Sendable>(
+    func execute<T: Sendable>(
         write: Bool = false,
         operation: (HostRequestContext) async throws -> T
     ) async throws -> T {
@@ -26,7 +26,7 @@ package struct WorkspaceClient: Sendable {
         return try await profiles.executeIsolated(context: context, operation: operation)
     }
 
-    private func segment(_ id: String) throws -> String {
+    func segment(_ id: String) throws -> String {
         guard let value = RemoteHostProfile.encodePathSegment(id) else { throw DomainError.invalidInput("대상을 확인하세요.") }
         return value
     }

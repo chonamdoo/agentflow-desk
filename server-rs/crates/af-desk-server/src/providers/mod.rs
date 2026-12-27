@@ -2360,6 +2360,20 @@ impl ResolvedPermission {
         }
     }
 
+    pub const fn allows_fallback_todo_mcp(self, isolation: IsolationScope) -> bool {
+        match isolation {
+            IsolationScope::AfWorker | IsolationScope::Bot => false,
+            IsolationScope::Session => {
+                matches!(self.profile, ToolProfile::WriteWorker)
+                    && !matches!(
+                        self.policy,
+                        TurnPermissionPolicy::UnattendedReject | TurnPermissionPolicy::ReadOnly
+                    )
+                    && !self.unattended_non_full
+            }
+        }
+    }
+
     /// Returns `true` when this permission and isolation scope allow attaching read-only `af skill mcp`.
     pub const fn allows_skill_mcp(self, isolation: IsolationScope) -> bool {
         match isolation {
@@ -2724,6 +2738,35 @@ impl SessionWorkItemsMcpAttachment {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct FallbackTodoMcpAttachment {
+    pub url: String,
+    pub token: String,
+    pub server_name: String,
+    pub token_env_var: String,
+    pub allowed_tool_names: Vec<String>,
+    pub mcp_config_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for FallbackTodoMcpAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FallbackTodoMcpAttachment")
+            .field("url", &self.url)
+            .field("token", &"[REDACTED]")
+            .field("server_name", &self.server_name)
+            .field("token_env_var", &self.token_env_var)
+            .field("allowed_tool_names", &self.allowed_tool_names)
+            .field("mcp_config_path", &self.mcp_config_path)
+            .finish()
+    }
+}
+
+impl FallbackTodoMcpAttachment {
+    pub fn acp_server_entry(&self) -> Value {
+        http_acp_server_entry(&self.server_name, &self.url, &self.token)
+    }
+}
+
 /// Per-turn read-only stdio MCP attachment spawning `af skill mcp --pin-manifest <path>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillMcpAttachment {
@@ -3006,6 +3049,7 @@ pub struct TurnRequest<'a> {
     pub session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
     pub lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
     pub inline_report_mcp: Option<crate::inline_report_mcp::InlineReportMcpAttachment>,
+    pub fallback_todo_mcp: Option<FallbackTodoMcpAttachment>,
     pub skill_mcp: Option<SkillMcpAttachment>,
     pub external_mcp: Option<ExternalMcpAttachment>,
     pub attachments: &'a [SavedChatAttachment],
@@ -3949,6 +3993,49 @@ pub(crate) mod tests {
         assert!(!no_tools.allows_inline_report_mcp(IsolationScope::Session));
         assert!(!unattended_reject.allows_inline_report_mcp(IsolationScope::Session));
         assert!(!unattended_non_full.allows_inline_report_mcp(IsolationScope::Session));
+    }
+
+    #[test]
+    fn resolved_permission_gates_fallback_todo_mcp_strictly_to_write_worker_sessions() {
+        let writable = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let write_worker_readonly = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let readonly = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let no_tools = ResolvedPermission::from_parts(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let unattended_reject = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::UnattendedReject,
+            false,
+        );
+        let unattended_non_full = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            true,
+        );
+
+        assert!(writable.allows_fallback_todo_mcp(IsolationScope::Session));
+        assert!(!writable.allows_fallback_todo_mcp(IsolationScope::AfWorker));
+        assert!(!writable.allows_fallback_todo_mcp(IsolationScope::Bot));
+        assert!(!write_worker_readonly.allows_fallback_todo_mcp(IsolationScope::Session));
+        assert!(!readonly.allows_fallback_todo_mcp(IsolationScope::Session));
+        assert!(!no_tools.allows_fallback_todo_mcp(IsolationScope::Session));
+        assert!(!unattended_reject.allows_fallback_todo_mcp(IsolationScope::Session));
+        assert!(!unattended_non_full.allows_fallback_todo_mcp(IsolationScope::Session));
     }
 
     #[test]

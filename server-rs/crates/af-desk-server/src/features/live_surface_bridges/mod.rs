@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_protocol::live_surface::{
-    LIVE_SURFACE_FRAME_VERSION, LiveSurfaceFrameHeader, LiveSurfaceInputAction, LiveSurfaceKind,
-    LiveSurfaceState,
+    LIVE_SURFACE_ERROR_DEVICE_LOCKED, LIVE_SURFACE_FRAME_VERSION, LiveSurfaceFrameHeader,
+    LiveSurfaceInputAction, LiveSurfaceKind, LiveSurfacePauseReason, LiveSurfaceState,
 };
 use tokio::sync::watch;
 
@@ -29,6 +29,14 @@ const RECONNECTING_THRESHOLD: u32 = 2;
 const ERROR_THRESHOLD: u32 = 10;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 const MAX_DUMPSYS_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CaptureMode {
+    Stop,
+    IdleWait,
+    ForcedPauseCheck,
+    Capture(Duration),
+}
 
 #[derive(Clone)]
 struct BridgeEntry {
@@ -254,10 +262,13 @@ async fn run_bridge_loop(entry: BridgeEntry, mut cancel_rx: watch::Receiver<bool
     match entry.kind {
         LiveSurfaceKind::Chrome => {
             let Some(browser) = entry.live_browser.clone() else {
-                entry.slot.note_capture_state(
-                    LiveSurfaceState::Error,
-                    Some("browser_unavailable"),
-                    Some("Live browser manager is unavailable."),
+                let mut failures = ERROR_THRESHOLD;
+                record_capture_failure(
+                    &entry.slot,
+                    &entry.live_surfaces,
+                    &mut failures,
+                    "browser_unavailable",
+                    "Live browser manager is unavailable.",
                 );
                 return;
             };
@@ -275,10 +286,13 @@ async fn run_bridge_loop(entry: BridgeEntry, mut cancel_rx: watch::Receiver<bool
         LiveSurfaceKind::Ios => {
             let udid = entry.target_id.unwrap_or_else(|| "booted".to_owned());
             if validate::validate_ios_udid(&udid).is_err() {
-                entry.slot.note_capture_state(
-                    LiveSurfaceState::Error,
-                    Some("invalid_target_id"),
-                    Some("Invalid iOS simulator UDID."),
+                let mut failures = ERROR_THRESHOLD;
+                record_capture_failure(
+                    &entry.slot,
+                    &entry.live_surfaces,
+                    &mut failures,
+                    "invalid_target_id",
+                    "Invalid iOS simulator UDID.",
                 );
                 return;
             }
@@ -295,18 +309,24 @@ async fn run_bridge_loop(entry: BridgeEntry, mut cancel_rx: watch::Receiver<bool
         }
         LiveSurfaceKind::Android => {
             let Some(serial) = entry.target_id else {
-                entry.slot.note_capture_state(
-                    LiveSurfaceState::Error,
-                    Some("invalid_target_id"),
-                    Some("Android targetId is required."),
+                let mut failures = ERROR_THRESHOLD;
+                record_capture_failure(
+                    &entry.slot,
+                    &entry.live_surfaces,
+                    &mut failures,
+                    "invalid_target_id",
+                    "Android targetId is required.",
                 );
                 return;
             };
             if validate::validate_android_serial(&serial).is_err() {
-                entry.slot.note_capture_state(
-                    LiveSurfaceState::Error,
-                    Some("invalid_target_id"),
-                    Some("Invalid Android serial."),
+                let mut failures = ERROR_THRESHOLD;
+                record_capture_failure(
+                    &entry.slot,
+                    &entry.live_surfaces,
+                    &mut failures,
+                    "invalid_target_id",
+                    "Invalid Android serial.",
                 );
                 return;
             }
@@ -351,13 +371,18 @@ pub(super) fn publish_decoded_frame(
 
 pub(super) fn record_capture_failure(
     slot: &LiveSurfaceSlot,
+    live_surfaces: &Weak<LiveSurfaceSessionManager>,
     consecutive_failures: &mut u32,
     reason_code: &str,
     message: &str,
 ) {
     *consecutive_failures = consecutive_failures.saturating_add(1);
     if *consecutive_failures >= ERROR_THRESHOLD {
-        slot.note_capture_state(LiveSurfaceState::Error, Some(reason_code), Some(message));
+        if let Some(mgr) = live_surfaces.upgrade() {
+            mgr.fail_surface_and_release(&slot.surface_id, reason_code, message);
+        } else {
+            slot.note_capture_state(LiveSurfaceState::Error, Some(reason_code), Some(message));
+        }
     } else if *consecutive_failures >= RECONNECTING_THRESHOLD {
         slot.note_capture_state(
             LiveSurfaceState::Reconnecting,
@@ -368,31 +393,57 @@ pub(super) fn record_capture_failure(
 }
 
 pub(super) fn apply_screen_restriction(
+    slot: &LiveSurfaceSlot,
     live_surfaces: &Weak<LiveSurfaceSessionManager>,
-    surface_id: &str,
     code: &str,
     message: &str,
 ) {
+    let target_reason = if code == LIVE_SURFACE_ERROR_DEVICE_LOCKED {
+        LiveSurfacePauseReason::DeviceLocked
+    } else {
+        LiveSurfacePauseReason::SensitiveScreen
+    };
+    if slot.current_forced_pause_reason() == Some(target_reason) {
+        return;
+    }
     let Some(mgr) = live_surfaces.upgrade() else {
         return;
     };
-    if code == af_protocol::live_surface::LIVE_SURFACE_ERROR_DEVICE_LOCKED {
-        let _ = mgr.pause_for_device_lock(surface_id, message);
+    if target_reason == LiveSurfacePauseReason::DeviceLocked {
+        let _ = mgr.pause_for_device_lock(&slot.surface_id, message);
     } else {
-        let _ = mgr.redact_sensitive_screen(surface_id, message);
+        let _ = mgr.redact_sensitive_screen(&slot.surface_id, message);
     }
 }
 
-pub(super) fn should_capture_now(slot: &LiveSurfaceSlot) -> Option<Duration> {
+pub(super) fn clear_forced_pause(
+    slot: &LiveSurfaceSlot,
+    live_surfaces: &Weak<LiveSurfaceSessionManager>,
+) {
+    if slot.current_forced_pause_reason().is_none() {
+        return;
+    }
+    if let Some(mgr) = live_surfaces.upgrade() {
+        let _ = mgr.clear_server_forced_pause(&slot.surface_id);
+    }
+}
+
+pub(super) fn capture_mode(slot: &LiveSurfaceSlot) -> CaptureMode {
     let hint = slot.capture_hint();
     if hint.shutdown || hint.state.is_terminal() {
-        return None;
+        return CaptureMode::Stop;
     }
-    if hint.state == LiveSurfaceState::Paused || hint.active_viewers == 0 {
-        return Some(Duration::ZERO);
+    if hint.active_viewers == 0 {
+        return CaptureMode::IdleWait;
+    }
+    if hint.server_forced_pause {
+        return CaptureMode::ForcedPauseCheck;
+    }
+    if hint.state == LiveSurfaceState::Paused {
+        return CaptureMode::IdleWait;
     }
     let fps = u64::from(hint.max_fps.clamp(1, 30));
-    Some(Duration::from_millis((1000 / fps).max(33)))
+    CaptureMode::Capture(Duration::from_millis((1000 / fps).max(33)))
 }
 
 pub(super) async fn sleep_or_cancel(
@@ -443,39 +494,45 @@ pub(super) async fn run_bounded_stdout_command(
 
     let cap = max_bytes.saturating_add(1);
     let result = tokio::time::timeout(timeout, async {
-        let mut buf = Vec::new();
-        let mut chunk = vec![0u8; 16 * 1024];
-        loop {
-            let n = stdout.read(&mut chunk).await.map_err(|err| CommandError {
-                message: format!("read failed: {err}"),
-                stderr: String::new(),
-            })?;
-            if n == 0 {
-                break;
-            }
-            if buf.len().saturating_add(n) > cap {
-                return Err(CommandError {
-                    message: "frame exceeds maximum size".to_owned(),
-                    stderr: String::new(),
-                });
-            }
-            buf.extend_from_slice(&chunk[..n]);
-        }
-        let mut err_buf = Vec::new();
-        if let Some(ref mut err_pipe) = stderr {
-            let mut tmp = vec![0u8; 2048];
-            while err_buf.len() < MAX_STDERR_BYTES {
-                let Ok(n) = err_pipe.read(&mut tmp).await else {
-                    break;
-                };
+        let read_stdout = async {
+            let mut buf = Vec::new();
+            let mut chunk = vec![0u8; 16 * 1024];
+            loop {
+                let n = stdout
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|err| format!("read failed: {err}"))?;
                 if n == 0 {
                     break;
                 }
-                let take = (MAX_STDERR_BYTES - err_buf.len()).min(n);
-                err_buf.extend_from_slice(&tmp[..take]);
+                if buf.len().saturating_add(n) > cap {
+                    return Err("frame exceeds maximum size".to_owned());
+                }
+                buf.extend_from_slice(&chunk[..n]);
             }
-        }
-        let stderr_text = String::from_utf8_lossy(&err_buf).into_owned();
+            Ok(buf)
+        };
+        let read_stderr = async {
+            let mut err_buf = Vec::new();
+            if let Some(ref mut err_pipe) = stderr {
+                let mut tmp = vec![0u8; 2048];
+                while let Ok(n) = err_pipe.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if err_buf.len() < MAX_STDERR_BYTES {
+                        let take = (MAX_STDERR_BYTES - err_buf.len()).min(n);
+                        err_buf.extend_from_slice(&tmp[..take]);
+                    }
+                }
+            }
+            String::from_utf8_lossy(&err_buf).into_owned()
+        };
+        let (stdout_res, stderr_text) = tokio::join!(read_stdout, read_stderr);
+        let buf = stdout_res.map_err(|message| CommandError {
+            message,
+            stderr: stderr_text.clone(),
+        })?;
         let status = child.wait().await.map_err(|err| CommandError {
             message: format!("wait failed: {err}"),
             stderr: stderr_text.clone(),

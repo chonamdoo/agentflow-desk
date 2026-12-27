@@ -1,4 +1,4 @@
-const S={tab:'job',at:'chat',hs:[],halt:0,job:'J05',mo:0,cd:'',sc:'',sn:0,dev:'Mac',light:0,pan:'',sheet:'',ov:1,mark:'',st:{},dm:{},pg:{},sf:{},said:{},no:{},open:{},toast:'',q:'',px:0,pm:0,hk:'',sv:'',an:{},sd:{},ls:0,flt:'',wq:{},rd:{},lv:'and',mdv:null,mir:0,mm:'',mt:0,mc:'',mp:'',hx:null,hq:null}
+const S={tab:'job',at:'chat',hs:[],halt:0,job:'J05',mo:0,cd:'',sc:'',sn:0,dev:'Mac',light:0,pan:'',sheet:'',ov:1,mark:'',st:{},dm:{},pg:{},sf:{},said:{},no:{},open:{},toast:'',q:'',px:0,pm:0,hk:'',sv:'',an:{},sd:{},ls:0,flt:'',wq:{},rd:{},lv:'and',mdv:null,mir:0,mm:'',mt:0,mc:'',mp:'',sr:'',sre:{},apv:'codex',nown:0,az:'',hx:null,hq:null}
 const PHD=['iPhone','Android','모바일 웹'],phd=d=>PHD.includes(d)||d=='웹'&&(innerWidth<=700||innerHeight<480),ph=()=>phd(S.dev),mw=()=>ph()&&S.dev!='iPhone'&&S.dev!='Android'
 const dis=()=>S.cd=='off'||S.cd=='lost'
 const BOT={cold:['냉장고 봇','circle','a1'],pay:['입금 봇','cloud','a5'],hear:['받아적기 봇','drop','a3'],cut:['편집 봇','tri','a4'],law:['동의 확인 봇','circle','a5']}
