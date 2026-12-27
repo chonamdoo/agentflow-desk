@@ -1324,7 +1324,10 @@ impl ProviderAdapter for ClaudeAdapter {
         },
         skills: super::SkillSpec {
             user_dir: Some(".claude/skills"),
+            extra_user_dirs: &[],
             project_dir: Some(".claude/skills"),
+            user_command_dirs: &[".claude/commands"],
+            project_command_dirs: &[".claude/commands"],
             subagent_dir: Some(".claude/agents"),
             subagent_format: super::SubagentFormat::MarkdownFrontmatter,
             override_store: Some(super::SkillOverrideStore::SettingsJson),

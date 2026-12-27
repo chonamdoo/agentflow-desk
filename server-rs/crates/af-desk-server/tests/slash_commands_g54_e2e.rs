@@ -445,5 +445,53 @@ async fn home_commands_skill_pinning_and_side_chat_work_end_to_end() {
         "side chat context must include parent assistant reply: {full_log}"
     );
 
+    let (cmd_sess_st, cmd_sess_json) = harness
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "projectId": project_id,
+                "cwd": harness.repo_dir.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(
+        cmd_sess_st,
+        StatusCode::CREATED,
+        "POST /api/sessions: {cmd_sess_json}"
+    );
+    let cmd_sid = cmd_sess_json["sessionId"]
+        .as_str()
+        .expect("project sessionId")
+        .to_string();
+    let (cmd_msg_st, cmd_msg_json) = harness
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{cmd_sid}/messages"),
+            Some(json!({ "text": "/project-check run now" })),
+        )
+        .await;
+    assert_eq!(
+        cmd_msg_st,
+        StatusCode::OK,
+        "POST /sessions/:id/messages: {cmd_msg_json}"
+    );
+    let cmd_snap = harness.wait_for_session_terminal(&cmd_sid).await;
+    assert_eq!(cmd_snap["session"]["status"], "idle");
+    let after_cmd_log = fs::read_to_string(&args_log).expect("read args log after slash cmd");
+    assert!(
+        after_cmd_log.contains("[Slash Command: /project-check]"),
+        "host-expanded slash command header must reach isolated claude CLI: {after_cmd_log}"
+    );
+    assert!(
+        after_cmd_log.contains("Verify project build"),
+        "host-expanded slash command body must reach isolated claude CLI even with --disable-slash-commands: {after_cmd_log}"
+    );
+    assert!(
+        after_cmd_log.contains("--disable-slash-commands"),
+        "expected claude isolation flag to stay enabled: {after_cmd_log}"
+    );
+
     harness.shutdown().await;
 }

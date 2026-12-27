@@ -45,10 +45,9 @@ server-rs/crates/af-desk-db-base/src/settings.rs 10
 server-rs/crates/af-desk-db/src/write_bots.rs 1
 server-rs/crates/af-desk-db/src/write_sessions.rs 1
 server-rs/crates/af-desk-db/src/write_usage.rs 4
-server-rs/crates/af-desk-server/src/agent_instructions.rs 13
+server-rs/crates/af-desk-server/src/agent_instructions.rs 9
 server-rs/crates/af-desk-server/src/features/af_cli/attach.rs 3
 server-rs/crates/af-desk-server/src/features/af_cli/review.rs 4
-server-rs/crates/af-desk-server/src/features/read_api/projects.rs 1
 server-rs/crates/af-desk-server/src/features/read_api/usage.rs 1
 server-rs/crates/af-desk-server/src/features/realtime/ws_hub.rs 1
 server-rs/crates/af-desk-server/src/provider_update/registry.rs 6

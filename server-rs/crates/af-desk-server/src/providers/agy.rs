@@ -267,7 +267,10 @@ impl ProviderAdapter for AgyAdapter {
         },
         skills: super::SkillSpec {
             user_dir: Some(".gemini/antigravity-cli/skills"),
+            extra_user_dirs: &[".gemini/config/skills", ".agents/skills"],
             project_dir: Some(".agents/skills"),
+            user_command_dirs: &[],
+            project_command_dirs: &[],
             subagent_dir: None,
             subagent_format: super::SubagentFormat::None,
             override_store: None,
