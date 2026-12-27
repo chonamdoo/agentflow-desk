@@ -706,6 +706,14 @@ pub async fn handle(
         let data_dir_for_write = data_dir.clone();
         let lsp_patch = body.get("lsp").cloned();
         let desktop_patch = body.get("desktop").is_some();
+        let power_gate_for_write = desktop_patch
+            .then(|| {
+                ctx.server_state
+                    .as_ref()
+                    .map(|srv| std::sync::Arc::clone(&srv.power_gate))
+                    .or_else(|| ctx.state.power_gate())
+            })
+            .flatten();
         let scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
         let write_scope = scope.clone();
         let saves_usage = body.get("usage").is_some();
@@ -732,6 +740,9 @@ pub async fn handle(
                 &body,
                 writer,
             )?;
+            if let Some(pg) = power_gate_for_write {
+                pg.sync_keep_awake_from_settings(&data_dir_for_write);
+            }
             crate::skill_evaluation::notify_settings_changed(
                 &data_dir_for_write,
                 db,
@@ -757,10 +768,6 @@ pub async fn handle(
                     srv.lsp_manager
                         .on_settings_patched(lsp_patch.as_ref())
                         .await;
-                }
-                if desktop_patch && let Some(ref srv) = ctx.server_state {
-                    srv.power_gate
-                        .set_keep_awake_enabled(af_desk_db::read_desktop_keep_awake(&settings));
                 }
                 if scope.is_restricted() {
                     let aliases = match run_db(ctx.db, Registry::aliases).await {

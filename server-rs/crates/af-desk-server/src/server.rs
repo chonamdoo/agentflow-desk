@@ -835,9 +835,7 @@ impl ServerState {
         batch3_state.set_configured_bind_host(config.host.clone());
         let power_gate = Arc::new(crate::power_gate::PowerGate::new());
         if let Some(dir) = &data_dir {
-            power_gate.set_keep_awake_enabled(af_desk_db::read_desktop_keep_awake(
-                &af_desk_db::read_settings_json(dir),
-            ));
+            power_gate.sync_keep_awake_from_settings(dir);
         }
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));

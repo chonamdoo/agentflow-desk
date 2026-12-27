@@ -23754,11 +23754,10 @@ blob=\"$args\n$stdin_data\"\n\
 started=$(printf '%s\\n' \"$blob\" | tr ' \\t\\r\\n\"' '\\n' | sed -n 's/^STARTED=//p' | tail -n 1)\n\
 gate=$(printf '%s\\n' \"$blob\" | tr ' \\t\\r\\n\"' '\\n' | sed -n 's/^GATE=//p' | tail -n 1)\n\
 if [ -n \"$started\" ]; then echo ok > \"$started\"; fi\n\
+trap 'exit 0' TERM INT\n\
 if [ -n \"$gate\" ]; then\n\
-  i=0\n\
-  while [ ! -f \"$gate\" ] && [ $i -lt 400 ]; do\n\
+  while [ ! -f \"$gate\" ]; do\n\
     sleep 0.01\n\
-    i=$((i + 1))\n\
   done\n\
 fi\n\
 if [ -f \"{fail_flag}\" ]; then\n\

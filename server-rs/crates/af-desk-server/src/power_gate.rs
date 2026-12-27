@@ -71,11 +71,40 @@ impl Drop for AwakeHoldGuard {
     }
 }
 
+struct TurnCountRollback {
+    state: Option<Arc<TurnKeepAwake>>,
+}
+
+impl TurnCountRollback {
+    fn disarm(&mut self) {
+        self.state = None;
+    }
+}
+
+impl Drop for TurnCountRollback {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            let dropped = {
+                let mut inner = lock_unpoisoned(&state.inner);
+                inner.active_turns = inner.active_turns.saturating_sub(1);
+                (inner.active_turns == 0)
+                    .then(|| inner.hold.take())
+                    .flatten()
+            };
+            drop(dropped);
+        }
+    }
+}
+
 pub trait PowerStateProvider: Send + Sync {
     fn state(&self) -> (bool, bool, u64);
     fn hold_awake(&self, reason: &str) -> AwakeHoldGuard;
     fn awake_now_ms(&self) -> u64;
     fn wall_now_ms(&self) -> u64;
+
+    fn is_hold_alive(&self) -> bool {
+        true
+    }
 
     fn is_dark_wake(&self) -> bool {
         self.state().0
@@ -440,6 +469,16 @@ struct ProcessHoldPool {
     spawner: ChildSpawner,
 }
 
+struct ReapOnDrop(Option<Child>);
+
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            reap_child_off_runtime(child);
+        }
+    }
+}
+
 impl ProcessHoldPool {
     fn new(spawner: impl Fn() -> Option<Child> + Send + Sync + 'static) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
@@ -449,25 +488,33 @@ impl ProcessHoldPool {
         }))
     }
 
+    fn is_child_alive(pool: &Arc<Mutex<Self>>) -> bool {
+        let mut guard = lock_unpoisoned(pool);
+        guard
+            .child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    }
+
     fn hold(pool: &Arc<Mutex<Self>>) -> AwakeHoldGuard {
         let pool_ref = Arc::clone(pool);
         let stale_child = {
             let mut guard = lock_unpoisoned(pool);
-            guard.active_count = guard.active_count.saturating_add(1);
-            let stale = guard
-                .child
-                .as_mut()
-                .is_some_and(|c| !matches!(c.try_wait(), Ok(None)))
-                .then(|| guard.child.take())
-                .flatten();
+            let stale = ReapOnDrop(
+                guard
+                    .child
+                    .as_mut()
+                    .is_some_and(|c| !matches!(c.try_wait(), Ok(None)))
+                    .then(|| guard.child.take())
+                    .flatten(),
+            );
             if guard.child.is_none() {
                 guard.child = (guard.spawner)();
             }
+            guard.active_count = guard.active_count.saturating_add(1);
             stale
         };
-        if let Some(old) = stale_child {
-            reap_child_off_runtime(old);
-        }
+        drop(stale_child);
         AwakeHoldGuard::new(move || {
             let child = {
                 let mut guard = lock_unpoisoned(&pool_ref);
@@ -662,6 +709,10 @@ impl PowerStateProvider for MacOsPowerStateProvider {
 
     fn hold_awake(&self, _reason: &str) -> AwakeHoldGuard {
         ProcessHoldPool::hold(&self.caffeinate_pool)
+    }
+
+    fn is_hold_alive(&self) -> bool {
+        ProcessHoldPool::is_child_alive(&self.caffeinate_pool)
     }
 
     fn awake_now_ms(&self) -> u64 {
@@ -877,19 +928,46 @@ impl PowerGate {
         }
     }
 
+    fn ensure_hold_locked(&self, reason: &str) {
+        let provider = self.active_provider();
+        let has_hold = lock_unpoisoned(&self.turn_keep_awake.inner).hold.is_some();
+        if !has_hold || !provider.is_hold_alive() {
+            let new_guard = provider.hold_awake(reason);
+            let old_guard = lock_unpoisoned(&self.turn_keep_awake.inner)
+                .hold
+                .replace(new_guard);
+            drop(old_guard);
+        }
+    }
+
+    fn apply_keep_awake_enabled_locked(&self, enabled: bool) {
+        let (dropped, should_ensure) = {
+            let mut inner = lock_unpoisoned(&self.turn_keep_awake.inner);
+            inner.enabled = enabled;
+            if !enabled {
+                (inner.hold.take(), false)
+            } else {
+                (None, inner.active_turns > 0)
+            }
+        };
+        drop(dropped);
+        if should_ensure {
+            self.ensure_hold_locked("active-turn");
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_provider(&self, provider: Option<Arc<dyn PowerStateProvider>>) {
         let _tx = lock_unpoisoned(&self.turn_keep_awake.transition_lock);
         let dropped = lock_unpoisoned(&self.turn_keep_awake.inner).hold.take();
         drop(dropped);
         *lock_unpoisoned(&self.test_provider) = provider;
-        let should_acquire = {
+        let should_ensure = {
             let inner = lock_unpoisoned(&self.turn_keep_awake.inner);
             inner.enabled && inner.active_turns > 0
         };
-        if should_acquire {
-            let guard = self.active_provider().hold_awake("active-turn");
-            lock_unpoisoned(&self.turn_keep_awake.inner).hold = Some(guard);
+        if should_ensure {
+            self.ensure_hold_locked("active-turn");
         }
     }
 
@@ -903,39 +981,33 @@ impl PowerGate {
 
     pub fn set_keep_awake_enabled(&self, enabled: bool) {
         let _tx = lock_unpoisoned(&self.turn_keep_awake.transition_lock);
-        let (dropped, should_acquire) = {
-            let mut inner = lock_unpoisoned(&self.turn_keep_awake.inner);
-            inner.enabled = enabled;
-            if !enabled {
-                (inner.hold.take(), false)
-            } else {
-                (None, inner.active_turns > 0 && inner.hold.is_none())
-            }
-        };
-        drop(dropped);
-        if should_acquire {
-            let guard = self.active_provider().hold_awake("active-turn");
-            lock_unpoisoned(&self.turn_keep_awake.inner).hold = Some(guard);
-        }
+        self.apply_keep_awake_enabled_locked(enabled);
+    }
+
+    pub fn sync_keep_awake_from_settings(&self, data_dir: &std::path::Path) -> bool {
+        let _tx = lock_unpoisoned(&self.turn_keep_awake.transition_lock);
+        let enabled =
+            af_desk_db::read_desktop_keep_awake(&af_desk_db::read_settings_json(data_dir));
+        self.apply_keep_awake_enabled_locked(enabled);
+        enabled
     }
 
     pub fn hold_for_active_turn(&self, reason: &str, setting_enabled: bool) -> AwakeHoldGuard {
         let state = Arc::clone(&self.turn_keep_awake);
-        {
-            let _tx = lock_unpoisoned(&state.transition_lock);
-            let should_acquire = {
-                let mut inner = lock_unpoisoned(&state.inner);
-                if inner.enabled && !setting_enabled {
-                    return AwakeHoldGuard::noop();
-                }
-                inner.active_turns = inner.active_turns.saturating_add(1);
-                inner.enabled && inner.hold.is_none()
-            };
-            if should_acquire {
-                let guard = self.active_provider().hold_awake(reason);
-                lock_unpoisoned(&state.inner).hold = Some(guard);
-            }
+        let _tx = lock_unpoisoned(&state.transition_lock);
+        let should_hold = {
+            let mut inner = lock_unpoisoned(&state.inner);
+            inner.active_turns = inner.active_turns.saturating_add(1);
+            inner.enabled && setting_enabled
+        };
+        let mut rollback = TurnCountRollback {
+            state: Some(Arc::clone(&state)),
+        };
+        if should_hold {
+            self.ensure_hold_locked(reason);
         }
+        rollback.disarm();
+        drop(_tx);
         AwakeHoldGuard::new(move || {
             let _tx = lock_unpoisoned(&state.transition_lock);
             let dropped = {
@@ -2057,33 +2129,39 @@ mod tests {
         let gate = PowerGate::from_provider(Arc::clone(&fake) as Arc<dyn PowerStateProvider>);
 
         let off_guard = gate.hold_for_active_turn("disk-off", false);
-        assert_eq!(gate.active_turn_keep_awake_count(), 0);
+        assert_eq!(gate.active_turn_keep_awake_count(), 1);
         assert_eq!(fake.stats().active_holds, 0);
         assert_eq!(fake.stats().total_holds_acquired, 0);
+        gate.set_keep_awake_enabled(true);
+        assert_eq!(fake.stats().active_holds, 1);
+        assert_eq!(fake.stats().total_holds_acquired, 1);
         drop(off_guard);
+        assert_eq!(gate.active_turn_keep_awake_count(), 0);
+        assert_eq!(fake.stats().active_holds, 0);
+        assert_eq!(fake.stats().total_holds_released, 1);
 
         let g1 = gate.hold_for_active_turn("turn-1", true);
         let g2 = gate.hold_for_active_turn("turn-2", true);
         assert_eq!(gate.active_turn_keep_awake_count(), 2);
         assert_eq!(fake.stats().active_holds, 1);
-        assert_eq!(fake.stats().total_holds_acquired, 1);
+        assert_eq!(fake.stats().total_holds_acquired, 2);
 
         drop(g1);
         assert_eq!(gate.active_turn_keep_awake_count(), 1);
         assert_eq!(fake.stats().active_holds, 1);
-        assert_eq!(fake.stats().total_holds_released, 0);
+        assert_eq!(fake.stats().total_holds_released, 1);
 
         drop(g2);
         assert_eq!(gate.active_turn_keep_awake_count(), 0);
         assert_eq!(fake.stats().active_holds, 0);
-        assert_eq!(fake.stats().total_holds_released, 1);
+        assert_eq!(fake.stats().total_holds_released, 2);
 
         let live = gate.hold_for_active_turn("live-turn", true);
         assert_eq!(fake.stats().active_holds, 1);
         gate.set_keep_awake_enabled(false);
         assert!(!gate.is_keep_awake_enabled());
         assert_eq!(fake.stats().active_holds, 0);
-        assert_eq!(fake.stats().total_holds_released, 2);
+        assert_eq!(fake.stats().total_holds_released, 3);
 
         let stale_read = gate.hold_for_active_turn("stale-true", true);
         assert_eq!(gate.active_turn_keep_awake_count(), 2);
@@ -2091,18 +2169,18 @@ mod tests {
 
         gate.set_keep_awake_enabled(true);
         assert_eq!(fake.stats().active_holds, 1);
-        assert_eq!(fake.stats().total_holds_acquired, 3);
+        assert_eq!(fake.stats().total_holds_acquired, 4);
 
         drop(stale_read);
         assert_eq!(fake.stats().active_holds, 1);
         drop(live);
         assert_eq!(fake.stats().active_holds, 0);
-        assert_eq!(fake.stats().total_holds_released, 3);
+        assert_eq!(fake.stats().total_holds_released, 4);
 
         gate.set_keep_awake_enabled(false);
         gate.set_keep_awake_enabled(true);
         assert_eq!(fake.stats().active_holds, 0);
-        assert_eq!(fake.stats().total_holds_acquired, 3);
+        assert_eq!(fake.stats().total_holds_acquired, 4);
 
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _g = gate.hold_for_active_turn("panic-turn", true);
@@ -2112,7 +2190,7 @@ mod tests {
         assert!(panicked.is_err());
         assert_eq!(gate.active_turn_keep_awake_count(), 0);
         assert_eq!(fake.stats().active_holds, 0);
-        assert_eq!(fake.stats().total_holds_released, 4);
+        assert_eq!(fake.stats().total_holds_released, 5);
 
         let replacement = FakePowerStateProvider::new(false, true, 2);
         let held = gate.hold_for_active_turn("swap-provider", true);
@@ -2122,5 +2200,183 @@ mod tests {
         assert_eq!(replacement.stats().active_holds, 1);
         drop(held);
         assert_eq!(replacement.stats().active_holds, 0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-ka-sync-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"desktop":{"keepAwake":false}}"#,
+        )
+        .expect("write false");
+        let sync_hold = gate.hold_for_active_turn("sync-check", true);
+        assert_eq!(replacement.stats().active_holds, 1);
+        assert!(!gate.sync_keep_awake_from_settings(&dir));
+        assert!(!gate.is_keep_awake_enabled());
+        assert_eq!(replacement.stats().active_holds, 0);
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"desktop":{"keepAwake":true}}"#,
+        )
+        .expect("write true");
+        assert!(gate.sync_keep_awake_from_settings(&dir));
+        assert!(gate.is_keep_awake_enabled());
+        assert_eq!(replacement.stats().active_holds, 1);
+        drop(sync_hold);
+        assert_eq!(replacement.stats().active_holds, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_keep_awake_recovers_failed_spawn_and_exited_child_on_overlap() {
+        struct PoolProvider {
+            pool: Arc<Mutex<ProcessHoldPool>>,
+        }
+
+        impl PowerStateProvider for PoolProvider {
+            fn state(&self) -> (bool, bool, u64) {
+                (false, true, 1)
+            }
+            fn hold_awake(&self, _reason: &str) -> AwakeHoldGuard {
+                ProcessHoldPool::hold(&self.pool)
+            }
+            fn is_hold_alive(&self) -> bool {
+                ProcessHoldPool::is_child_alive(&self.pool)
+            }
+            fn awake_now_ms(&self) -> u64 {
+                0
+            }
+            fn wall_now_ms(&self) -> u64 {
+                current_wall_ms()
+            }
+        }
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_ref = Arc::clone(&attempts);
+        let pool =
+            ProcessHoldPool::new(move || match attempts_ref.fetch_add(1, Ordering::SeqCst) {
+                0 => None,
+                1 => StdCommand::new("/bin/sleep")
+                    .arg("0")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok(),
+                _ => StdCommand::new("/bin/sleep")
+                    .arg("60")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok(),
+            });
+        let gate = PowerGate::from_provider(Arc::new(PoolProvider {
+            pool: Arc::clone(&pool),
+        }));
+
+        let g1 = gate.hold_for_active_turn("fail-spawn", true);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(lock_unpoisoned(&pool).child.is_none());
+
+        let g2 = gate.hold_for_active_turn("short-child", true);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let dead_pid = lock_unpoisoned(&pool).child.as_ref().expect("short").id();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let exited = lock_unpoisoned(&pool)
+                .child
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
+            if exited {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "short child {dead_pid} did not exit"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let g3 = gate.hold_for_active_turn("recover-live", true);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        let live_pid = lock_unpoisoned(&pool).child.as_ref().expect("live").id();
+        assert_ne!(dead_pid, live_pid);
+        assert!(child_alive(live_pid));
+
+        drop(g1);
+        drop(g2);
+        assert!(child_alive(live_pid));
+        drop(g3);
+        assert_eq!(gate.active_turn_keep_awake_count(), 0);
+        assert_eq!(lock_unpoisoned(&pool).active_count, 0);
+        wait_child_exited(live_pid).await;
+    }
+
+    #[test]
+    fn acquire_panic_rolls_back_refcounts_without_leak_or_deadlock() {
+        let should_panic = Arc::new(AtomicBool::new(true));
+        let sp_flag = Arc::clone(&should_panic);
+        let pool = ProcessHoldPool::new(move || {
+            if sp_flag.load(Ordering::SeqCst) {
+                panic!("spawner boom");
+            }
+            None
+        });
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = ProcessHoldPool::hold(&pool);
+        }));
+        assert!(res.is_err());
+        assert_eq!(lock_unpoisoned(&pool).active_count, 0);
+        assert!(lock_unpoisoned(&pool).child.is_none());
+
+        struct PanickingProvider {
+            panic_on_hold: AtomicBool,
+            active_holds: AtomicUsize,
+        }
+
+        impl PowerStateProvider for PanickingProvider {
+            fn state(&self) -> (bool, bool, u64) {
+                (false, true, 1)
+            }
+            fn hold_awake(&self, _reason: &str) -> AwakeHoldGuard {
+                if self.panic_on_hold.load(Ordering::SeqCst) {
+                    panic!("provider hold boom");
+                }
+                self.active_holds.fetch_add(1, Ordering::SeqCst);
+                AwakeHoldGuard::new(|| {})
+            }
+            fn awake_now_ms(&self) -> u64 {
+                0
+            }
+            fn wall_now_ms(&self) -> u64 {
+                current_wall_ms()
+            }
+        }
+
+        let prov = Arc::new(PanickingProvider {
+            panic_on_hold: AtomicBool::new(true),
+            active_holds: AtomicUsize::new(0),
+        });
+        let gate = PowerGate::from_provider(Arc::clone(&prov) as Arc<dyn PowerStateProvider>);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = gate.hold_for_active_turn("boom", true);
+        }));
+        assert!(res.is_err());
+        assert_eq!(gate.active_turn_keep_awake_count(), 0);
+        assert_eq!(prov.active_holds.load(Ordering::SeqCst), 0);
+
+        prov.panic_on_hold.store(false, Ordering::SeqCst);
+        let recovered = gate.hold_for_active_turn("ok", true);
+        assert_eq!(gate.active_turn_keep_awake_count(), 1);
+        assert_eq!(prov.active_holds.load(Ordering::SeqCst), 1);
+        drop(recovered);
+        assert_eq!(gate.active_turn_keep_awake_count(), 0);
     }
 }

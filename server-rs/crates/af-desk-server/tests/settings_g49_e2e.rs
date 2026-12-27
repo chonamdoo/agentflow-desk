@@ -2643,6 +2643,42 @@ async fn desktop_keep_awake_live_settings_patch_toggles_active_turn_hold() {
     assert_eq!(fake.stats().active_holds, 0);
     assert_eq!(fake.stats().total_holds_released, 2);
 
+    let (r1, r2, r3, r4) = tokio::join!(
+        http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "desktop": { "keepAwake": false } })),
+        ),
+        http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "desktop": { "keepAwake": true } })),
+        ),
+        http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "desktop": { "keepAwake": false } })),
+        ),
+        http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "desktop": { "keepAwake": true } })),
+        ),
+    );
+    for (status, body) in [r1, r2, r3, r4] {
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, final_settings) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(status, StatusCode::OK, "{final_settings}");
+    let disk_keep_awake = final_settings["desktop"]["keepAwake"]
+        .as_bool()
+        .expect("desktop.keepAwake bool");
+    assert_eq!(srv.power_gate().is_keep_awake_enabled(), disk_keep_awake);
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
