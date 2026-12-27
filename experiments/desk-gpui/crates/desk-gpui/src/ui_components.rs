@@ -1904,6 +1904,25 @@ pub(crate) fn render_toolbar_icon_button(
         ))
 }
 
+pub(crate) fn render_limit_switch(
+    id: &'static str,
+    label: &'static str,
+    palette: &ThemePalette,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(space::S2U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::SM))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(palette.fg4))
+        .whitespace_nowrap()
+        .child(label)
+}
+
 pub(crate) fn render_settings_detail_row(
     title: impl Into<SharedString>,
     hint: impl Into<SharedString>,

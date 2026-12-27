@@ -330,7 +330,10 @@ fn start_isolated_server(journey: &Journey, token: &str) -> String {
         .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent"))
         .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))
         .env("AGENT_FLOW_STATE_ROOT", &state_root)
-        .env("PATH", format!("{}:{base_path}", root.join("bin").display()))
+        .env(
+            "PATH",
+            format!("{}:{base_path}", root.join("bin").display()),
+        )
         .env_remove("AGY_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -562,9 +565,9 @@ fn format_question_sync_diag(
                     .thread_pending_questions
                     .iter()
                     .any(|m| m.request_id == request_id),
-                cleared_in_inbox: expected.cleared_request_id.is_some_and(|cid| {
-                    inbox.question_metas.values().any(|m| m.request_id == cid)
-                }),
+                cleared_in_inbox: expected
+                    .cleared_request_id
+                    .is_some_and(|cid| inbox.question_metas.values().any(|m| m.request_id == cid)),
                 cleared_in_thread: expected.cleared_request_id.is_some_and(|cid| {
                     app.thread_pending_questions
                         .iter()
@@ -666,7 +669,13 @@ async fn wait_turn_completed(
 ) -> Result<Value, String> {
     let started = Instant::now();
     loop {
-        let (st, snap) = http_json(base_url, "GET", &format!("/api/sessions/{sid}"), HOST_TOKEN, None);
+        let (st, snap) = http_json(
+            base_url,
+            "GET",
+            &format!("/api/sessions/{sid}"),
+            HOST_TOKEN,
+            None,
+        );
         if st == 200 {
             let status = snap["turns"]
                 .as_array()
@@ -677,7 +686,9 @@ async fn wait_turn_completed(
             }
         }
         if started.elapsed() >= WAIT_TIMEOUT {
-            return Err(format!("timed out waiting for turn completion on {sid}: {snap}"));
+            return Err(format!(
+                "timed out waiting for turn completion on {sid}: {snap}"
+            ));
         }
         cx.background_executor()
             .timer(Duration::from_millis(30))
@@ -768,12 +779,8 @@ fn verify_question_card_rendered(
 ) -> Result<Option<Bounds<Pixels>>, String> {
     let surface = check.surface;
     let meta = check.meta;
-    let expected_ids = expected_question_card_selectors(
-        surface,
-        meta,
-        check.custom_open_qid,
-        check.expect_error,
-    );
+    let expected_ids =
+        expected_question_card_selectors(surface, meta, check.custom_open_qid, check.expect_error);
     if expected_ids.is_empty() {
         return Err(format!("no selectors for {surface}/{}", meta.request_id));
     }
@@ -795,8 +802,7 @@ fn verify_question_card_rendered(
         })
         .map_err(|e| format!("read render surface state: {e}"))?;
     if !surface_ok {
-        let diag =
-            format_surface_diag(window, app_entity, &meta.session_id, &meta.request_id, cx)?;
+        let diag = format_surface_diag(window, app_entity, &meta.session_id, &meta.request_id, cx)?;
         return Err(format!(
             "question card surface mismatch for {surface}/{}: {diag}",
             meta.request_id
@@ -1317,17 +1323,9 @@ fn verify_failed_direct_entry_status(
     ]
     .iter()
     .any(|cue| trimmed.contains(cue));
-    let has_user_guidance = [
-        "초안",
-        "유지",
-        "다시",
-        "확인",
-        "연결",
-        "로그인",
-        "재설정",
-    ]
-    .iter()
-    .any(|cue| trimmed.contains(cue));
+    let has_user_guidance = ["초안", "유지", "다시", "확인", "연결", "로그인", "재설정"]
+        .iter()
+        .any(|cue| trimmed.contains(cue));
     if !has_failure_context || !has_user_guidance {
         return Err(format!(
             "{surface_label}: error status is not helpful enough for failed direct entry: {message:?}"
@@ -1380,6 +1378,9 @@ fn text_keystroke(ch: char) -> Keystroke {
     }
 }
 
+#[path = "support/mcp_install_names.rs"]
+mod mcp_install_names;
+
 async fn run_journey(
     cx: &mut AsyncApp,
     window: AnyWindowHandle,
@@ -1391,18 +1392,27 @@ async fn run_journey(
     workspace_dir: &Path,
     logs_dir: &Path,
 ) -> Result<(), String> {
-    let sid_other = create_supervised_session(base_url, project_id, workspace_dir, "미접촉 대조 세션")?;
-    let sid_keep = create_supervised_session(base_url, project_id, workspace_dir, "유지 선택 세션")?;
+    let sid_other =
+        create_supervised_session(base_url, project_id, workspace_dir, "미접촉 대조 세션")?;
+    let sid_keep =
+        create_supervised_session(base_url, project_id, workspace_dir, "유지 선택 세션")?;
 
-    wait_for(cx, "initial sessions loaded in DeskApp", WAIT_TIMEOUT, |cx| {
-        app_entity
-            .read_with(cx, |app, _| {
-                app.sessions_meta.contains_key(&sid_keep)
-                    && app.sessions_meta.contains_key(&sid_other)
-            })
-            .map_err(|e| e.to_string())
-    })
+    wait_for(
+        cx,
+        "initial sessions loaded in DeskApp",
+        WAIT_TIMEOUT,
+        |cx| {
+            app_entity
+                .read_with(cx, |app, _| {
+                    app.sessions_meta.contains_key(&sid_keep)
+                        && app.sessions_meta.contains_key(&sid_other)
+                })
+                .map_err(|e| e.to_string())
+        },
+    )
     .await?;
+
+    mcp_install_names::verify(cx, window, app_entity, ui_tx, base_url).await?;
 
     send_session_message(base_url, &sid_keep, "SCENARIO:KEEP 설정 변경 확인")?;
     ui_tx
@@ -1690,7 +1700,8 @@ async fn run_journey(
         return Err(format!("unexpected keep provider reply log: {keep_log:?}"));
     }
 
-    let sid_two = create_supervised_session(base_url, project_id, workspace_dir, "변경 및 2문항 세션")?;
+    let sid_two =
+        create_supervised_session(base_url, project_id, workspace_dir, "변경 및 2문항 세션")?;
     wait_for(cx, "sid_two loaded in DeskApp", WAIT_TIMEOUT, |cx| {
         app_entity
             .read_with(cx, |app, _| app.sessions_meta.contains_key(&sid_two))
@@ -1872,7 +1883,9 @@ async fn run_journey(
         || two_log[1]["behavior"] != "allow"
         || two_log[1]["updatedInput"]["answers"]["재시작을 진행할까요?"] != "지금 재시작"
     {
-        return Err(format!("unexpected two-question provider reply log: {two_log:?}"));
+        return Err(format!(
+            "unexpected two-question provider reply log: {two_log:?}"
+        ));
     }
 
     let sid_custom =
@@ -1937,15 +1950,7 @@ async fn run_journey(
     }
     let custom_key = custom_meta.draft_key();
 
-    let _ = toggle_custom_via_keyboard(
-        window,
-        app_entity,
-        "thread",
-        &custom_meta,
-        1,
-        "space",
-        cx,
-    )?;
+    let _ = toggle_custom_via_keyboard(window, app_entity, "thread", &custom_meta, 1, "space", cx)?;
     let _ = select_option_via_keyboard(
         window,
         app_entity,
@@ -2015,14 +2020,9 @@ async fn run_journey(
     let line_two = "로그 레벨은 유지";
     let expected_custom = format!("{line_one}\n{line_two}");
 
-    if let Err(err) = focus_custom_input_via_tab_traversal(
-        window,
-        app_entity,
-        "thread",
-        &custom_key,
-        "q1",
-        cx,
-    ) {
+    if let Err(err) =
+        focus_custom_input_via_tab_traversal(window, app_entity, "thread", &custom_key, "q1", cx)
+    {
         let diag = format_surface_diag(window, app_entity, &sid_custom, "req-q-custom-1", cx)
             .unwrap_or_else(|e| format!("diag_err={e}"));
         return Err(format!("{err}: {diag}"));
@@ -2063,10 +2063,9 @@ async fn run_journey(
         .expect("client_slot")
         .clone()
         .ok_or_else(|| "missing connected DeskClient".to_string())?;
-    let bad_client = DeskClient::new(
-        DeskConfig::new(base_url, BAD_RETRY_TOKEN).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let bad_client =
+        DeskClient::new(DeskConfig::new(base_url, BAD_RETRY_TOKEN).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
     *backend.client_slot.lock().expect("client_slot") = Some(bad_client);
 
     window
@@ -2147,12 +2146,11 @@ async fn run_journey(
             failed_snapshot.thread_status_notice, failed_snapshot.inbox_status_notice
         ));
     }
-    let conflict_reference =
-        SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
-            status: 409,
-            message: r#"{"error":{"code":"request_already_settled","message":"already settled"}}"#
-                .to_string(),
-        });
+    let conflict_reference = SessionQuestionRespondError::from_desk_error(&DeskError::HttpStatus {
+        status: 409,
+        message: r#"{"error":{"code":"request_already_settled","message":"already settled"}}"#
+            .to_string(),
+    });
     let auth_retry_error = failed_snapshot
         .thread_inline_error
         .ok_or_else(|| "missing thread inline error after 401 submit".to_string())?;
@@ -2207,14 +2205,9 @@ async fn run_journey(
     }
     #[cfg(not(feature = "gallery-observe"))]
     let _ = retry_input_bounds;
-    if let Err(err) = focus_custom_input_via_tab_traversal(
-        window,
-        app_entity,
-        "thread",
-        &custom_key,
-        "q1",
-        cx,
-    ) {
+    if let Err(err) =
+        focus_custom_input_via_tab_traversal(window, app_entity, "thread", &custom_key, "q1", cx)
+    {
         let diag = format_surface_diag(window, app_entity, &sid_custom, "req-q-custom-1", cx)
             .unwrap_or_else(|e| format!("diag_err={e}"));
         return Err(format!("retry {err}: {diag}"));
@@ -2330,7 +2323,8 @@ async fn run_journey(
         ));
     }
 
-    let sid_cancel = create_supervised_session(base_url, project_id, workspace_dir, "취소 확인 세션")?;
+    let sid_cancel =
+        create_supervised_session(base_url, project_id, workspace_dir, "취소 확인 세션")?;
     wait_for(cx, "sid_cancel loaded in DeskApp", WAIT_TIMEOUT, |cx| {
         app_entity
             .read_with(cx, |app, _| app.sessions_meta.contains_key(&sid_cancel))
@@ -2454,7 +2448,9 @@ async fn run_journey(
         .map_err(|e| e.to_string())?;
     let cancel_notice_text = cancel_notice.as_deref().unwrap_or("");
     if !cancel_notice_text.contains("취소가 저장되었습니다") {
-        return Err(format!("unexpected cancel status notice: {cancel_notice:?}"));
+        return Err(format!(
+            "unexpected cancel status notice: {cancel_notice:?}"
+        ));
     }
 
     let cancel_snap = wait_turn_completed(cx, base_url, &sid_cancel).await?;
@@ -2482,11 +2478,7 @@ async fn run_journey(
         HOST_TOKEN,
         None,
     );
-    if st_other_snap != 200
-        || !other_snap["turns"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
-    {
+    if st_other_snap != 200 || !other_snap["turns"].as_array().is_some_and(Vec::is_empty) {
         return Err(format!(
             "control session {sid_other} was modified: {st_other_snap} {other_snap}"
         ));
@@ -2499,9 +2491,7 @@ async fn run_journey(
         HOST_TOKEN,
         None,
     );
-    if st_other_inbox != 200
-        || !other_inbox.as_array().is_some_and(Vec::is_empty)
-    {
+    if st_other_inbox != 200 || !other_inbox.as_array().is_some_and(Vec::is_empty) {
         return Err(format!(
             "control session {sid_other} inbox not empty: {st_other_inbox} {other_inbox}"
         ));

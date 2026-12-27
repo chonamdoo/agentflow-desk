@@ -152,7 +152,11 @@ def pipe(src, dst):
         except Exception: pass
 while True:
     c, _ = srv.accept()
-    u = socket.create_connection(("127.0.0.1", tp))
+    try:
+        u = socket.create_connection(("127.0.0.1", tp))
+    except OSError:
+        c.close()
+        continue
     threading.Thread(target=pipe, args=(c, u), daemon=True).start()
     threading.Thread(target=pipe, args=(u, c), daemon=True).start()
 ' "$local_port" "{attach_target}"
@@ -358,10 +362,12 @@ async fn wait_for_progress_predicate(
             let summary = app_entity
                 .read_with(cx, |app, _| {
                     format!(
-                        "progress={:?} mode={:?} connected={}",
+                        "progress={:?} mode={:?} connected={} host={:?} notice={:?}",
                         app.remote_attach_progress(),
                         app.connection_mode(),
-                        app.is_connected_health()
+                        app.is_connected_health(),
+                        app.surface_state.host_mode,
+                        app.action_notice
                     )
                 })
                 .unwrap_or_default();
@@ -369,6 +375,165 @@ async fn wait_for_progress_predicate(
         }
         cx.background_executor()
             .timer(Duration::from_millis(20))
+            .await;
+    }
+}
+
+async fn server_host_mode(url: &str, runtime: &tokio::runtime::Handle) -> Option<HostMode> {
+    let url = url.to_string();
+    runtime
+        .spawn(async move { DeskClient::probe_health(&url).await })
+        .await
+        .expect("join health")
+        .ok()
+        .and_then(|health| health.host_mode)
+}
+
+async fn check_host_note(
+    app_entity: &Entity<DeskApp>,
+    win: AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+    url: &str,
+    resume_ready: &Path,
+    resume_held: &Path,
+    resume_log: &Path,
+    allow_connecting: impl Fn(),
+) {
+    let wait = Duration::from_secs(5);
+    let runtime = app_entity
+        .read_with(cx, |app, _| app.backend.runtime.handle().clone())
+        .expect("runtime");
+    let asked = || {
+        fs::read_to_string(resume_log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let held = |app: &DeskApp| {
+        let host = &app.surface_state.host_mode;
+        host.mode == HostMode::BootHold && host.can_resume && !host.resume_in_flight
+    };
+    wait_for_progress_predicate(app_entity, win, cx, wait, "host note", held).await;
+
+    for folded in [true, false] {
+        app_entity
+            .update(cx, |app, cx| app.fold_host_note(folded, cx))
+            .expect("fold");
+        wait_for_progress_predicate(app_entity, win, cx, wait, "folded host note", |app| {
+            held(app) && app.surface_state.host_mode.folded == folded
+        })
+        .await;
+        assert_eq!(
+            server_host_mode(url, &runtime).await,
+            Some(HostMode::BootHold)
+        );
+    }
+    assert_eq!(
+        asked(),
+        0,
+        "folding the note must not ask the server to start"
+    );
+
+    app_entity
+        .update(cx, |app, cx| {
+            app.resume_host(cx);
+            app.resume_host(cx);
+            assert!(app.surface_state.host_mode.resume_in_flight);
+        })
+        .expect("ask to start again");
+    wait_for_progress_predicate(app_entity, win, cx, wait, "refused start", |app| {
+        held(app)
+            && app
+                .surface_state
+                .host_mode
+                .resume_error
+                .as_ref()
+                .is_some_and(|error| error.starts_with("다시 시작하는 명령이 실패했어요"))
+    })
+    .await;
+    assert_eq!(asked(), 1, "pressing twice must ask once");
+    assert_eq!(
+        server_host_mode(url, &runtime).await,
+        Some(HostMode::BootHold)
+    );
+
+    fs::write(resume_held, "").expect("keep the start waiting");
+    app_entity
+        .update(cx, |app, cx| {
+            app.resume_host(cx);
+            app.fold_host_note(true, cx);
+        })
+        .expect("ask and keep it waiting");
+    let deadline = Instant::now() + wait;
+    while asked() < 2 {
+        assert!(Instant::now() < deadline, "the server was not asked again");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+    allow_connecting();
+    let before = app_entity
+        .update(cx, |app, cx| {
+            let connection = app.backend.connection_generation();
+            app.trigger_remote_attach_retry(cx);
+            connection
+        })
+        .expect("connect again before the answer");
+    let untouched = |app: &DeskApp| {
+        let host = &app.surface_state.host_mode;
+        held(app) && host.resume_error.is_none() && !host.folded && !host.restarting
+    };
+    wait_for_progress_predicate(
+        app_entity,
+        win,
+        cx,
+        Duration::from_secs(10),
+        "a note without the answer of the connection before it",
+        |app| {
+            app.backend.connection_generation() > before
+                && app.is_connected_health()
+                && app.remote_attach_progress().is_none()
+                && untouched(app)
+        },
+    )
+    .await;
+    fs::remove_file(resume_held).expect("let the old start end");
+    let settled = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < settled {
+        app_entity
+            .read_with(cx, |app, _| {
+                assert!(
+                    untouched(app),
+                    "a late answer changed the new connection: {:?}",
+                    app.surface_state.host_mode
+                )
+            })
+            .expect("read the new connection");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+
+    fs::write(resume_ready, "").expect("allow the start");
+    app_entity
+        .update(cx, |app, cx| app.resume_host(cx))
+        .expect("ask to start again");
+    wait_for_progress_predicate(app_entity, win, cx, wait, "accepted start", |app| {
+        app.surface_state.host_mode.mode == HostMode::Normal
+            && app
+                .action_notice
+                .as_ref()
+                .is_some_and(|(text, failed)| !failed && text.starts_with("다시 시작을 요청했어요"))
+    })
+    .await;
+    let deadline = Instant::now() + wait;
+    while server_host_mode(url, &runtime).await.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "an accepted start must stop the held server so that it can come back"
+        );
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
             .await;
     }
 }
@@ -392,44 +557,61 @@ pub fn run() {
     fs::write(&host_mode_file, "boot-hold\n").expect("write host mode file");
     let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
 
+    let resume_ready = root.join("resume-ready");
+    let resume_held = root.join("resume-held");
+    let resume_log = root.join("resume-log");
+    let resume_cmd = format!(
+        "echo asked >> '{}'; while test -f '{}'; do sleep 0.05; done; test -f '{}' || {{ echo 'not allowed yet' >&2; exit 1; }}; echo normal > '{}'",
+        resume_log.display(),
+        resume_held.display(),
+        resume_ready.display(),
+        host_mode_file.display()
+    );
+
     let attach_port = reserve_free_port();
     let server_bin = crate::test_server_bin::af_desk_server_bin();
     let migrations_dir = crate::test_server_bin::migrations_dir();
-    let mut child = Command::new(&server_bin)
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--attach-port",
-            &attach_port.to_string(),
-            "--headless-host",
-            "--host-mode",
-            "boot-hold",
-            "--host-mode-file",
-            host_mode_file.to_str().expect("host mode utf8"),
-            "--instance-id",
-            INSTANCE_ID,
-            "--version",
-            SERVER_VERSION,
-            "--lock-home",
-            lock_home.to_str().expect("lock utf8"),
-            "--data-dir",
-            data_dir.to_str().expect("data utf8"),
-            "--migrations-dir",
-            migrations_dir.to_str().expect("migrations utf8"),
-        ])
-        .env("AFDESK_TOKEN", TOKEN)
-        .env("AFDESK_HOME", &root)
-        .env("AF_DESK_HOME", &root)
-        .env("HOME", &fake_home)
-        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
-        .env_remove("AGY_HOME")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn af-desk-server");
+    let server_root = root.clone();
+    let spawn_server = move |host_mode: &str| {
+        Command::new(&server_bin)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--attach-port",
+                &attach_port.to_string(),
+                "--headless-host",
+                "--host-mode",
+                host_mode,
+                "--host-mode-file",
+                host_mode_file.to_str().expect("host mode utf8"),
+                "--resume-cmd",
+                &resume_cmd,
+                "--instance-id",
+                INSTANCE_ID,
+                "--version",
+                SERVER_VERSION,
+                "--lock-home",
+                lock_home.to_str().expect("lock utf8"),
+                "--data-dir",
+                data_dir.to_str().expect("data utf8"),
+                "--migrations-dir",
+                migrations_dir.to_str().expect("migrations utf8"),
+            ])
+            .env("AFDESK_TOKEN", TOKEN)
+            .env("AFDESK_HOME", &server_root)
+            .env("AF_DESK_HOME", &server_root)
+            .env("HOME", &fake_home)
+            .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+            .env_remove("AGY_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn af-desk-server")
+    };
+    let mut child = spawn_server("boot-hold");
 
     let stdout = child.stdout.take().expect("capture stdout");
     let stderr = child.stderr.take().expect("capture stderr");
@@ -574,6 +756,7 @@ pub fn run() {
     let tmp_guard_test = tmp_guard.clone();
     let app_slot_test = app_slot;
     let backend_test = backend.clone();
+    let attach_url_test = attach_url.clone();
 
     Application::new()
         .with_assets(DeskAssets)
@@ -812,18 +995,21 @@ pub fn run() {
                 )
                 .await;
 
-                let (issue_status, issue_body) = runtime_test.block_on(http_post_json(
-                    main_port,
-                    "/api/auth/device/issue",
-                    TOKEN,
-                    &json!({ "deviceLabel": "gpui-real-e2e" }),
-                ));
-                assert_eq!(issue_status, 200, "device issue failed: {issue_body}");
-                fs::write(
-                    &issue_file_test,
-                    serde_json::to_string(&issue_body).expect("encode issued json"),
-                )
-                .expect("write valid issue json");
+                let allow_connecting = || {
+                    let (issue_status, issue_body) = runtime_test.block_on(http_post_json(
+                        main_port,
+                        "/api/auth/device/issue",
+                        TOKEN,
+                        &json!({ "deviceLabel": "gpui-real-e2e" }),
+                    ));
+                    assert_eq!(issue_status, 200, "device issue failed: {issue_body}");
+                    fs::write(
+                        &issue_file_test,
+                        serde_json::to_string(&issue_body).expect("encode issued json"),
+                    )
+                    .expect("write valid issue json");
+                };
+                allow_connecting();
 
                 cx.update(|cx| {
                     win_handle
@@ -849,6 +1035,73 @@ pub fn run() {
                                     if instance_id == INSTANCE_ID
                             )
                             && app.is_connected_health()
+                    },
+                )
+                .await;
+
+                check_host_note(
+                    &app_entity,
+                    win_handle,
+                    cx,
+                    &attach_url_test,
+                    &resume_ready,
+                    &resume_held,
+                    &resume_log,
+                    allow_connecting,
+                )
+                .await;
+                let mut held = server_guard_test
+                    .lock()
+                    .expect("server guard")
+                    .take()
+                    .expect("held server");
+                let stopped = held.0.as_mut().expect("held process").wait();
+                assert!(stopped.expect("wait for the held server").success());
+                let mut restarted = spawn_server("normal");
+                let mut ready_line = String::new();
+                BufReader::new(restarted.stdout.take().expect("restarted stdout"))
+                    .read_line(&mut ready_line)
+                    .expect("read restarted ready line");
+                if ready_line.is_empty() {
+                    let mut said = String::new();
+                    let mut errors = restarted.stderr.take().expect("restarted stderr");
+                    let _ = std::io::Read::read_to_string(&mut errors, &mut said);
+                    panic!("the server did not start again: {said}");
+                }
+                *server_guard_test.lock().expect("server guard") =
+                    Some(ChildGuard(Some(restarted)));
+                let restarted_port = serde_json::from_str::<Value>(ready_line.trim())
+                    .expect("restarted ready json")["port"]
+                    .as_u64()
+                    .expect("restarted port") as u16;
+                app_entity
+                    .read_with(cx, |app, _| {
+                        assert_eq!(app.surface_state.host_mode.mode, HostMode::Normal);
+                    })
+                    .expect("read the app before it comes back");
+
+                let (issue_status, issue_body) = runtime_test.block_on(http_post_json(
+                    restarted_port,
+                    "/api/auth/device/issue",
+                    TOKEN,
+                    &json!({ "deviceLabel": "gpui-real-e2e" }),
+                ));
+                assert_eq!(issue_status, 200, "device issue failed: {issue_body}");
+                fs::write(&issue_file_test, issue_body.to_string()).expect("write new issue json");
+                app_entity
+                    .update(cx, |app, cx| app.trigger_remote_attach_retry(cx))
+                    .expect("attach again");
+                wait_for_progress_predicate(
+                    &app_entity,
+                    win_handle,
+                    cx,
+                    Duration::from_secs(10),
+                    "the restarted server",
+                    |app| {
+                        app.is_connected_health()
+                            && app.surface_state.host_mode.mode == HostMode::Normal
+                            && !app.surface_state.host_mode.restarting
+                            && app.action_notice.is_none()
                     },
                 )
                 .await;
