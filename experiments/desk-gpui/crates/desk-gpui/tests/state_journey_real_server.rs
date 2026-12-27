@@ -563,10 +563,7 @@ fn directory_contains_token(dir: &Path, needle: &str) -> bool {
 fn decode_chunked_body(raw: &str) -> String {
     let mut out = String::new();
     let mut rest = raw;
-    loop {
-        let Some((size_line, after_size)) = rest.split_once("\r\n") else {
-            break;
-        };
+    while let Some((size_line, after_size)) = rest.split_once("\r\n") {
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let Ok(len) = usize::from_str_radix(size_hex, 16) else {
             break;

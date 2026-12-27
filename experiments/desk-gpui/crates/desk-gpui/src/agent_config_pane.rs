@@ -1330,7 +1330,7 @@ impl AgentConfigPane {
                         view.file_was_saved(&sent, &resp.sha256, req_server);
                         view.status_banner = Some(format!(
                             "{path} 저장 완료 (sha256: {})",
-                            &resp.sha256.chars().take(8).collect::<String>()
+                            resp.sha256.chars().take(8).collect::<String>()
                         ));
                         if view.is_open(sent.project_id.as_deref(), &root, &path) {
                             view.open_file(root, path, cx);

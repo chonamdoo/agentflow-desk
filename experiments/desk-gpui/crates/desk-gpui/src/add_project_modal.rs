@@ -739,13 +739,11 @@ impl AddProjectModal {
                     cx.notify();
                 }
             }
-            "end" => {
-                if !self.state.active_composer().is_composing() {
-                    self.state.active_composer_mut().move_end();
-                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
+            "end" if !self.state.active_composer().is_composing() => {
+                self.state.active_composer_mut().move_end();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
             }
             _ => {}
         }

@@ -2709,6 +2709,53 @@ impl gpui::Element for WbFieldHook {
     }
 }
 
+#[cfg(all(unix, feature = "test-support"))]
+impl WorkbenchGitPane {
+    pub(crate) fn open_test_terminal(&mut self, cx: &mut Context<Self>) {
+        self.set_tab(WorkbenchSectionTab::Terminal, cx);
+        self.open_or_attach_pty(true, cx);
+    }
+
+    pub(crate) fn test_terminal_connected(&self) -> bool {
+        self.pty_connected && self.pty_client.is_some()
+    }
+
+    pub(crate) fn send_test_command(&mut self, command: &str, cx: &mut Context<Self>) {
+        set_composer(&mut self.terminal_line_composer, command);
+        self.send_terminal_command_line(cx);
+    }
+
+    #[cfg(feature = "gallery-observe")]
+    pub(crate) fn commit_message_text(&self) -> &str {
+        self.commit_composer.text()
+    }
+
+    #[cfg(feature = "gallery-observe")]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    #[cfg(feature = "gallery-observe")]
+    pub(crate) fn status_message(&self) -> Option<&str> {
+        self.status_message.as_deref()
+    }
+
+    pub(crate) fn assert_terminal_reset(&self) {
+        assert!(!self.pty_connected, "old terminal still connected");
+        assert!(self.pty_client.is_none());
+        assert!(self.pty_id.is_none());
+        assert!(self.pty_pid.is_none());
+        assert!(!self.pty_direct_focus);
+        assert!(self.terminal_line_composer.text().is_empty());
+        assert!(
+            self.terminal_buf
+                .visible_styled_lines(10)
+                .iter()
+                .all(|l| l.text.is_empty())
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3170,52 +3217,5 @@ mod tests {
                 }]
             );
         }
-    }
-}
-
-#[cfg(all(unix, feature = "test-support"))]
-impl WorkbenchGitPane {
-    pub(crate) fn open_test_terminal(&mut self, cx: &mut Context<Self>) {
-        self.set_tab(WorkbenchSectionTab::Terminal, cx);
-        self.open_or_attach_pty(true, cx);
-    }
-
-    pub(crate) fn test_terminal_connected(&self) -> bool {
-        self.pty_connected && self.pty_client.is_some()
-    }
-
-    pub(crate) fn send_test_command(&mut self, command: &str, cx: &mut Context<Self>) {
-        set_composer(&mut self.terminal_line_composer, command);
-        self.send_terminal_command_line(cx);
-    }
-
-    #[cfg(feature = "gallery-observe")]
-    pub(crate) fn commit_message_text(&self) -> &str {
-        self.commit_composer.text()
-    }
-
-    #[cfg(feature = "gallery-observe")]
-    pub(crate) fn is_busy(&self) -> bool {
-        self.busy
-    }
-
-    #[cfg(feature = "gallery-observe")]
-    pub(crate) fn status_message(&self) -> Option<&str> {
-        self.status_message.as_deref()
-    }
-
-    pub(crate) fn assert_terminal_reset(&self) {
-        assert!(!self.pty_connected, "old terminal still connected");
-        assert!(self.pty_client.is_none());
-        assert!(self.pty_id.is_none());
-        assert!(self.pty_pid.is_none());
-        assert!(!self.pty_direct_focus);
-        assert!(self.terminal_line_composer.text().is_empty());
-        assert!(
-            self.terminal_buf
-                .visible_styled_lines(10)
-                .iter()
-                .all(|l| l.text.is_empty())
-        );
     }
 }

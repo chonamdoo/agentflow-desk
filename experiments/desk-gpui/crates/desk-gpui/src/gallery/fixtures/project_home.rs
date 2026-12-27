@@ -127,8 +127,7 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
             "결제 서비스",
             None,
             900.0,
-            Some(&resume),
-            None,
+            (Some(&resume), None),
             palette,
             callbacks(),
         );

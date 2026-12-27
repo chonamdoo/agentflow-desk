@@ -433,8 +433,7 @@ fn gf_mul(a: u8, b: u8) -> u8 {
 
 fn rs_generator_poly(degree: usize) -> Vec<u8> {
     let mut poly = vec![1u8];
-    for i in 0..degree {
-        let root = GF.exp[i];
+    for &root in &GF.exp[..degree] {
         let mut next = vec![0u8; poly.len() + 1];
         for (j, &coef) in poly.iter().enumerate() {
             next[j] ^= coef;
@@ -2257,11 +2256,7 @@ impl MobilePairingView {
     ) -> gpui::Div {
         let ts_enabled = self.tailscale.as_ref().is_some_and(|s| s.enabled);
         let is_remote = self.network.remote;
-        let is_busy = if ts_enabled {
-            self.pair_busy || self.tailscale_busy
-        } else {
-            self.tailscale_busy || self.pair_busy
-        };
+        let is_busy = self.pair_busy || self.tailscale_busy;
         let (action_bg, action_fg) = primary_action_style(palette, !is_busy && !is_remote);
         let on_issue = self.callbacks.on_issue_mobile_pair.clone();
         let on_toggle_ts = self.callbacks.on_toggle_tailscale.clone();
