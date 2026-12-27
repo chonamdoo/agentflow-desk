@@ -226,6 +226,9 @@ case "$command" in
             ;;
           *)
             echo "nextest list $args" >> "$FAKE_DIR/calls"
+            if [ "${FAKE_INVOKE_GROUP:-}" = list ] && [ -n "${FAKE_INVOKE_CLI:-}" ]; then
+              NEXTEST_TEST_NAME="${FAKE_INVOKE_TEST:-}" "$FAKE_INVOKE_CLI" >/dev/null 2>&1 || true
+            fi
             select_tests "$@"
             [ -z "${FAKE_LEAK:-}" ] || echo "$FAKE_LEAK"
             ;;
@@ -250,6 +253,15 @@ case "$command" in
         done
         [ -s "$metadata" ] && [ -s "$binaries" ] || exit 96
         echo "nextest run $group $args" >> "$FAKE_DIR/calls"
+        echo "pathfirst $group ${PATH%%:*}" >> "$FAKE_DIR/calls"
+        env | awk '/^AFDESK_TEST_DISCOVERY_BIN_/ { print }' | LC_ALL=C sort | sed "s/^/discovery $group /" >> "$FAKE_DIR/calls"
+        if [ "${FAKE_INVOKE_GROUP:-}" = "$group" ] && [ -n "${FAKE_INVOKE_CLI:-}" ]; then
+          if [ -n "${FAKE_INVOKE_EXACT:-}" ]; then
+            bash -c 'NEXTEST_TEST_NAME="" "$1" >/dev/null 2>&1 || true' _ "$FAKE_INVOKE_CLI" --exact "$FAKE_INVOKE_EXACT"
+          else
+            NEXTEST_TEST_NAME="${FAKE_INVOKE_TEST:-}" "$FAKE_INVOKE_CLI" >/dev/null 2>&1 || true
+          fi
+        fi
         echo "$group $(command -v git) -> $(readlink "$(command -v git)" || true)" >> "$FAKE_DIR/git"
         case ":$PATH:" in */git-bin:*) echo "path-has-git-bin" >> "$FAKE_DIR/git" ;; esac
         ! compgen -G "$FAKE_ROOT/scratch/af-server-tests.*/git-bin" > /dev/null || echo "git-bin-exists" >> "$FAKE_DIR/git"
@@ -504,8 +516,53 @@ server_layout() {
   merged_list alpha extra qa_codemode_mcp_e2e
 }
 
+provider_registry_fixtures() {
+  local prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  local pol_dir="$FAKE_REPO/server-rs/crates/af-policy/src"
+  rm -rf "$prov_dir" "$pol_dir"
+  mkdir -p "$prov_dir" "$pol_dir"
+  cat > "$prov_dir/mod.rs" <<'RS'
+use self::alpha::AlphaAdapter;
+use self::beta::BetaAdapter;
+
+supported_providers! {
+    Alpha => AlphaAdapter,
+    #[cfg(feature = "extra-provider")]
+    Beta => BetaAdapter,
+}
+RS
+  cat > "$prov_dir/alpha.rs" <<'RS'
+impl ProviderAdapter for AlphaAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "alpha",
+        binary_name: "alpha-cli",
+    };
+}
+RS
+  cat > "$prov_dir/beta.rs" <<'RS'
+impl ProviderAdapter for BetaAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "beta-local",
+        binary_name: "beta-cli",
+    };
+}
+RS
+  cat > "$pol_dir/providers.rs" <<'RS'
+provider_registry! {
+    Alpha => ProviderRegistration {
+        id: "alpha",
+    },
+    #[cfg(feature = "extra-provider")]
+    Beta => ProviderRegistration {
+        id: "beta-local",
+    },
+}
+RS
+}
+
 reset_fixtures() {
   server_layout
+  provider_registry_fixtures
   rm -rf "$FAKE_DIR" "$TMP_DIR/scratch" "$TMP_DIR/volumes" "$TMP_DIR/mem" "$TMP_DIR/mem-link" "$TMP_DIR/elsewhere"
   mkdir -p "$TMP_DIR/scratch" "$TMP_DIR/volumes" "$TMP_DIR/mem" "$TMP_DIR/elsewhere"
   ln -s "$TMP_DIR/mem" "$TMP_DIR/mem-link"
@@ -758,7 +815,7 @@ interrupted() {
     count=$((count + 2))
   done
   set -m
-  "${RUNNER_ENV[@]}" FAKE_HANG="$hang" "$@" perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "${run[@]}" > "$OUT" 2>&1 &
+  "${RUNNER_ENV[@]}" FAKE_HANG="$hang" "$@" perl -e '$SIG{INT} = "DEFAULT"; $SIG{HUP} = "DEFAULT"; exec @ARGV' "${run[@]}" > "$OUT" 2>&1 &
   job=$!
   set +m
   while [ "$(cat "$FAKE_DIR/hung" 2>/dev/null | wc -l | tr -d ' ')" -lt "$count" ]; do
@@ -2535,6 +2592,116 @@ af-desk-db rooms rooms_test' ] || fail "database list differs"
   has "$CALLS" "nextest run server "
   has "$CALLS" "nextest run other "
   rm -rf "$FAKE_REPO/server-rs/crates/af-desk-db"
+
+  CASE="provider CLI shims block registered binaries and report test name"
+  reset_fixtures
+  real_shadow_dir="$TMP_DIR/real-shadow"
+  rm -rf "$real_shadow_dir"
+  mkdir -p "$real_shadow_dir"
+  cat > "$real_shadow_dir/alpha-cli" <<SH
+#!/bin/sh
+echo REAL_CALLED > "$FAKE_DIR/real-cli-called"
+exit 0
+SH
+  chmod +x "$real_shadow_dir/alpha-cli"
+  run_blocked env PATH="$FAKE_BIN:$real_shadow_dir:$PATH" \
+    FAKE_SECRET_TOKEN="secret-never-log-3168" \
+    FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=alpha-cli \
+    FAKE_INVOKE_TEST="alpha::calls_real_cli" \
+    "${run[@]}" run
+  has "$OUT" "차단된 실제 프로바이더 CLI 호출이 감지되었습니다"
+  has "$OUT" "binary=alpha-cli"
+  has "$OUT" "test=alpha::calls_real_cli"
+  lacks "$OUT" "secret-never-log-3168"
+  [ ! -e "$FAKE_DIR/real-cli-called" ] || fail "real CLI behind shim must not execute"
+
+  CASE="provider CLI shim extracts --exact test name when NEXTEST_TEST_NAME is unset"
+  reset_fixtures
+  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=beta-cli \
+    FAKE_INVOKE_EXACT="beta::exact_cli_call" \
+    "${run[@]}" run
+  has "$OUT" "binary=beta-cli"
+  has "$OUT" "test=beta::exact_cli_call"
+
+  CASE="provider CLI shim blocks calls during verify"
+  reset_fixtures
+  run_blocked FAKE_INVOKE_GROUP=list FAKE_INVOKE_CLI=alpha-cli \
+    FAKE_INVOKE_TEST="verify::invokes_cli" \
+    "${run[@]}" verify
+  has "$OUT" "binary=alpha-cli"
+  has "$OUT" "test=verify::invokes_cli"
+
+  CASE="provider CLI block puts shims first and neutralizes discovery env vars"
+  reset_fixtures
+  run_ok "${run[@]}" run
+  grep -qE '^pathfirst server .*/provider-block-bin$' "$CALLS" || fail "shim dir not first in PATH"
+  for disc_key in AFDESK_TEST_DISCOVERY_BIN_ALPHA AFDESK_TEST_DISCOVERY_BIN_BETA-LOCAL; do
+    disc_val="$(awk -v k="$disc_key=" '$1 == "discovery" && $2 == "server" && index($3, k) == 1 { sub(k, "", $3); print $3; exit }' "$CALLS")"
+    [ -n "$disc_val" ] || fail "missing discovery env var $disc_key"
+    [ ! -e "$disc_val" ] || fail "discovery env var $disc_key points to existing path: $disc_val"
+  done
+
+  CASE="newly registered provider CLI is blocked dynamically without editing runner"
+  reset_fixtures
+  prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  pol_dir="$FAKE_REPO/server-rs/crates/af-policy/src"
+  cat > "$prov_dir/mod.rs" <<'RS'
+use self::alpha::AlphaAdapter;
+use self::beta::BetaAdapter;
+use self::gamma::GammaAdapter;
+
+supported_providers! {
+    Alpha => AlphaAdapter,
+    Beta => BetaAdapter,
+    Gamma => GammaAdapter,
+}
+RS
+  cat > "$prov_dir/gamma.rs" <<'RS'
+impl ProviderAdapter for GammaAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "gamma-local",
+        binary_name: "gamma-cli",
+    };
+}
+RS
+  cat > "$pol_dir/providers.rs" <<'RS'
+provider_registry! {
+    Alpha => ProviderRegistration { id: "alpha", },
+    Beta => ProviderRegistration { id: "beta-local", },
+    Gamma => ProviderRegistration { id: "gamma-local", },
+}
+RS
+  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=gamma-cli \
+    FAKE_INVOKE_TEST="gamma::auto_discovered" \
+    "${run[@]}" run
+  has "$OUT" "binary=gamma-cli"
+  has "$OUT" "test=gamma::auto_discovered"
+  gamma_disc="$(awk '$1 == "discovery" && $2 == "server" && index($3, "AFDESK_TEST_DISCOVERY_BIN_GAMMA-LOCAL=") == 1 { sub("AFDESK_TEST_DISCOVERY_BIN_GAMMA-LOCAL=", "", $3); print $3; exit }' "$CALLS")"
+  [ -n "$gamma_disc" ] && [ ! -e "$gamma_disc" ] || fail "new provider discovery env var not neutralized: '$gamma_disc'"
+
+  CASE="missing provider policy entry fails closed before running tests"
+  reset_fixtures
+  cat > "$FAKE_REPO/server-rs/crates/af-policy/src/providers.rs" <<'RS'
+provider_registry! {
+    Alpha => ProviderRegistration { id: "alpha", },
+}
+RS
+  run_blocked "${run[@]}" run
+  has "$OUT" "프로바이더 등록부에서 차단할 CLI 목록을 읽지 못했습니다"
+  lacks "$CALLS" "nextest run"
+
+  CASE="live repository provider registry parses cleanly"
+  reset_fixtures
+  prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  pol_dir="$FAKE_REPO/server-rs/crates/af-policy/src"
+  rm -rf "$prov_dir" "$pol_dir"
+  mkdir -p "$(dirname "$prov_dir")" "$pol_dir"
+  cp -R "$REPO_ROOT/server-rs/crates/af-desk-server/src/providers" "$prov_dir"
+  cp "$REPO_ROOT/server-rs/crates/af-policy/src/providers.rs" "$pol_dir/providers.rs"
+  run_ok "${run[@]}" run
+  has "$OUT" "프로바이더 CLI 차단:"
+  live_disc_count="$(awk '$1 == "discovery" && $2 == "server" { c++ } END { print c + 0 }' "$CALLS")"
+  [ "$live_disc_count" -ge 3 ] || fail "expected at least 3 live discovery env vars, got $live_disc_count"
 
   echo "ok: $SHELL_BIN"
 done
