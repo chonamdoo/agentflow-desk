@@ -1785,6 +1785,7 @@ pub fn try_build_cli_turn_invocation(
         session_work_items_mcp: None,
         lsp_bridge_mcp: None,
         inline_report_mcp: None,
+        fallback_todo_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -10927,6 +10928,7 @@ pub fn spawn_session_turn_with_provenance(
                     session.resume_token = None;
                     instruction_receipts::invalidate_session_turn_context(&session.id);
                     crate::work_items::invalidate_session_work_items_delivery(&session.id);
+                    crate::session_todos_fallback::invalidate_active_ai_plan_delivery(&session.id);
                 }
                 Err(err) => {
                     let session_lock = state.session_lock(&session.id);
@@ -10991,8 +10993,21 @@ pub fn spawn_session_turn_with_provenance(
                 resume_decision.reseed_reason.is_some() || resume_decision.use_structured_handoff,
             )
             .await;
-        let mut effective_prompt = crate::work_items::prepend_open_work_items_block(
+        let (ai_plan_block, mut ai_plan_delivery) =
+            crate::session_todos_fallback::build_active_ai_plan_block(
+                &db,
+                &data_dir,
+                &session,
+                is_compacted_turn(&session, &prompt),
+                resume_decision.reseed_reason.is_some() || resume_decision.use_structured_handoff,
+            )
+            .await;
+        let prompt_with_ai_plan = crate::session_todos_fallback::prepend_active_ai_plan_block(
             &prepared_turn.effective_prompt,
+            ai_plan_block.as_deref(),
+        );
+        let mut effective_prompt = crate::work_items::prepend_open_work_items_block(
+            &prompt_with_ai_plan,
             work_items_block.as_deref(),
         );
         let (mut handoff_context, handoff_floor_position, mut observed_compact_focus_gen) =
@@ -11183,6 +11198,28 @@ pub fn spawn_session_turn_with_provenance(
                 session.project_id.as_deref(),
                 provider,
                 scope,
+            )
+            .await
+        } else {
+            None
+        };
+        let fallback_todo_attempt_id = format!("att-{}", uuid::Uuid::new_v4().simple());
+        let session_fallback_todo_mcp = if !crate::session_todos_fallback::is_class_b_off()
+            && permission.allows_fallback_todo_mcp(IsolationScope::Session)
+        {
+            crate::session_todos_fallback::maybe_prepare_fallback_todo_mcp(
+                crate::session_todos_fallback::PrepareFallbackTodoMcpInput {
+                    db: &db,
+                    data_dir: &data_dir,
+                    state: &state,
+                    session: &session,
+                    root_thread_id: &thread_id,
+                    turn_id: &turn_id,
+                    attempt_id: &fallback_todo_attempt_id,
+                    authorized_estop_epoch,
+                    provider,
+                    actor: crate::session_todos::LIVE_SESSION_TODO_ACTOR,
+                },
             )
             .await
         } else {
@@ -11380,11 +11417,17 @@ pub fn spawn_session_turn_with_provenance(
                     if let Some(active_mcp) = session_work_items_mcp {
                         active_mcp.close().await;
                     }
+                    if let Some(active_fb) = session_fallback_todo_mcp {
+                        active_fb.close().await;
+                    }
                     return;
                 }
                 crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
                     if let Some(active_mcp) = session_work_items_mcp {
                         active_mcp.close().await;
+                    }
+                    if let Some(active_fb) = session_fallback_todo_mcp {
+                        active_fb.close().await;
                     }
                     let session_lock = state.session_lock(&session.id);
                     let _session_guard = session_lock.lock().await;
@@ -11459,6 +11502,9 @@ pub fn spawn_session_turn_with_provenance(
                     inline_report_mcp: session_inline_report_mcp
                         .as_ref()
                         .map(|active| active.attachment.clone()),
+                    fallback_todo_mcp: session_fallback_todo_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
                     skill_mcp: session_skill_mcp
                         .as_ref()
                         .map(|active| active.attachment.clone()),
@@ -11519,6 +11565,9 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(active_mcp) = session_work_items_mcp {
                     active_mcp.close().await;
                 }
+                if let Some(active_fb) = session_fallback_todo_mcp {
+                    active_fb.close().await;
+                }
                 let should_drain = {
                     let session_lock = state.session_lock(&session.id);
                     let _session_guard = session_lock.lock().await;
@@ -11560,6 +11609,9 @@ pub fn spawn_session_turn_with_provenance(
         if cancel_rx.try_recv().is_ok() {
             if let Some(active_mcp) = session_work_items_mcp {
                 active_mcp.close().await;
+            }
+            if let Some(active_fb) = session_fallback_todo_mcp {
+                active_fb.close().await;
             }
             turn_results.finish().await;
             drop(_write_lease);
@@ -11721,6 +11773,9 @@ pub fn spawn_session_turn_with_provenance(
                                         .as_ref()
                                         .map(|active| active.attachment.clone()),
                                     inline_report_mcp,
+                                    fallback_todo_mcp: session_fallback_todo_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
                                     skill_mcp: session_skill_mcp
                                         .as_ref()
                                         .map(|active| active.attachment.clone()),
@@ -11885,9 +11940,24 @@ pub fn spawn_session_turn_with_provenance(
                         true,
                     )
                     .await;
+                let (reseed_ai_plan, reseed_ai_plan_delivery) =
+                    crate::session_todos_fallback::build_active_ai_plan_block(
+                        &db,
+                        &data_dir,
+                        &reseed_session,
+                        is_compacted_turn(&reseed_session, &prompt),
+                        true,
+                    )
+                    .await;
                 work_items_delivery = reseed_wi_delivery;
+                ai_plan_delivery = reseed_ai_plan_delivery;
+                let reseed_with_ai_plan =
+                    crate::session_todos_fallback::prepend_active_ai_plan_block(
+                        &reseed_prepared.effective_prompt,
+                        reseed_ai_plan.as_deref(),
+                    );
                 effective_prompt = crate::work_items::prepend_open_work_items_block(
-                    &reseed_prepared.effective_prompt,
+                    &reseed_with_ai_plan,
                     reseed_work_items.as_deref(),
                 );
                 base_unquoted_effective_prompt = effective_prompt.clone();
@@ -11993,6 +12063,9 @@ pub fn spawn_session_turn_with_provenance(
                                 .as_ref()
                                 .map(|active| active.attachment.clone()),
                             inline_report_mcp: session_inline_report_mcp
+                                .as_ref()
+                                .map(|active| active.attachment.clone()),
+                            fallback_todo_mcp: session_fallback_todo_mcp
                                 .as_ref()
                                 .map(|active| active.attachment.clone()),
                             skill_mcp: session_skill_mcp
@@ -12154,6 +12227,9 @@ pub fn spawn_session_turn_with_provenance(
                         inline_report_mcp: session_inline_report_mcp
                             .as_ref()
                             .map(|active| active.attachment.clone()),
+                        fallback_todo_mcp: session_fallback_todo_mcp
+                            .as_ref()
+                            .map(|active| active.attachment.clone()),
                         skill_mcp: session_skill_mcp
                             .as_ref()
                             .map(|active| active.attachment.clone()),
@@ -12190,6 +12266,9 @@ pub fn spawn_session_turn_with_provenance(
         }
         if let Some(active_mcp) = session_work_items_mcp {
             active_mcp.close().await;
+        }
+        if let Some(active_fb) = session_fallback_todo_mcp {
+            active_fb.close().await;
         }
         drop(session_external_mcp);
         drop(session_lsp_bridge_mcp);
@@ -12500,6 +12579,9 @@ pub fn spawn_session_turn_with_provenance(
                     core_delivery.commit_delivered(delivered_resume_token);
                 }
                 if let Some(delivery) = work_items_delivery {
+                    delivery.commit_delivered(delivered_resume_token);
+                }
+                if let Some(delivery) = ai_plan_delivery {
                     delivery.commit_delivered(delivered_resume_token);
                 }
                 let prompt_dispatched = evidence_sink
@@ -14552,6 +14634,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -14647,6 +14730,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -14793,6 +14877,7 @@ done
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -14935,6 +15020,7 @@ done
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -15003,6 +15089,7 @@ done
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -16357,6 +16444,7 @@ exit 0\n",
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -17503,6 +17591,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -17535,6 +17624,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -20033,6 +20123,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 session_work_items_mcp: None,
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
+                fallback_todo_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -24821,6 +24912,7 @@ sys.stdout.flush()
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: Some(active.attachment.clone()),
+            fallback_todo_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -24853,6 +24945,7 @@ sys.stdout.flush()
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: Some(active.attachment.clone()),
+            fallback_todo_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -24894,6 +24987,7 @@ sys.stdout.flush()
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: Some(active.attachment.clone()),
+            fallback_todo_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -25071,6 +25165,7 @@ sys.stdout.flush()
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: Some(old_active.attachment.clone()),
+            fallback_todo_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -25092,6 +25187,7 @@ sys.stdout.flush()
             session_work_items_mcp: None,
             lsp_bridge_mcp: None,
             inline_report_mcp: Some(old_active.attachment.clone()),
+            fallback_todo_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -25158,6 +25254,7 @@ sys.stdout.flush()
                         session_work_items_mcp: None,
                         lsp_bridge_mcp: None,
                         inline_report_mcp,
+                        fallback_todo_mcp: None,
                         skill_mcp: None,
                         external_mcp: None,
                         attachments: &[],
@@ -25760,5 +25857,22 @@ esac\n",
         assert_eq!(fake_power.stats().total_holds_acquired, 3);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn todo_persist_abort_guard_sets_flag_on_drop_and_not_on_disarm() {
+        let dropped_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let _guard = super::TodoPersistAbortGuard::new(std::sync::Arc::clone(&dropped_flag));
+        }
+        assert!(dropped_flag.load(std::sync::atomic::Ordering::Acquire));
+
+        let disarmed_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let mut guard =
+                super::TodoPersistAbortGuard::new(std::sync::Arc::clone(&disarmed_flag));
+            guard.disarm();
+        }
+        assert!(!disarmed_flag.load(std::sync::atomic::Ordering::Acquire));
     }
 }

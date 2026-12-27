@@ -556,7 +556,7 @@ fn resolve_session_todo_decision_on_conn(
     resolve_session_todo_decision_with_capability_on_conn(conn, settings, actor, session, None)
 }
 
-fn resolve_session_todo_decision_with_capability_on_conn(
+pub(crate) fn resolve_session_todo_decision_with_capability_on_conn(
     conn: &Connection,
     settings: &Value,
     actor: &str,
@@ -599,12 +599,12 @@ fn resolve_session_todo_decision_with_capability_on_conn(
             is_read_only_chat,
             is_role_or_bot,
             plan_mode: session.plan_mode,
-            host_harness_disabled: crate::work_items::is_class_b_work_items_disabled(),
+            host_harness_disabled: crate::session_todos_fallback::is_class_b_off(),
         },
     )
 }
 
-fn settings_fingerprint(settings: &Value) -> Result<String, DbError> {
+pub(crate) fn settings_fingerprint(settings: &Value) -> Result<String, DbError> {
     let bytes = serde_json::to_vec(settings)?;
     Ok(sha256_hex(&bytes))
 }
@@ -616,7 +616,7 @@ fn read_settings_fail_closed_for_read(data_dir: &Path) -> Result<Value, DbError>
     })
 }
 
-fn read_settings_fail_closed_for_write(data_dir: &Path) -> Result<Value, DbError> {
+pub(crate) fn read_settings_fail_closed_for_write(data_dir: &Path) -> Result<Value, DbError> {
     try_read_settings_json(data_dir).map_err(|err| DbError::Forbidden {
         code: ERR_TODO_WRITE_DISABLED,
         message: format!("todo writes are disabled because settings could not be read: {err}"),
@@ -677,7 +677,7 @@ fn decision_allows_todo_writes(decision: TodoTrackingDecision) -> bool {
     )
 }
 
-fn bounded_todo_id(prefix: &str, raw: &str) -> String {
+pub(crate) fn bounded_todo_id(prefix: &str, raw: &str) -> String {
     let candidate = format!("{prefix}-{raw}");
     if is_valid_id(&candidate, SESSION_TODO_MAX_ENTRY_ID_CHARS) {
         return candidate;
@@ -865,9 +865,15 @@ fn advance_source_cursor_on_db(
         if turn_id != ctx.turn_id || attempt_id != ctx.attempt_id {
             tx.execute(
                 "UPDATE session_todo_plans
-                 SET turn_id = ?2, attempt_id = ?3, source_cursor = ?4
+                 SET turn_id = ?2, attempt_id = ?3, tracking_mode = ?4, source_cursor = ?5
                  WHERE session_id = ?1",
-                params![ctx.session_id, ctx.turn_id, ctx.attempt_id, next_cursor],
+                params![
+                    ctx.session_id,
+                    ctx.turn_id,
+                    ctx.attempt_id,
+                    expected_decision.mode.as_str(),
+                    next_cursor
+                ],
             )?;
             tx.commit()?;
             return Ok(true);
@@ -891,7 +897,7 @@ fn advance_source_cursor_on_db(
     })
 }
 
-fn is_turn_running_and_estop_ok_on_conn(
+pub(crate) fn is_turn_running_and_estop_ok_on_conn(
     conn: &Connection,
     session: &SessionRecord,
     turn_id: &str,
@@ -930,7 +936,7 @@ fn entry_semantic_eq(a: &TodoPlanEntry, b: &TodoPlanEntry) -> bool {
         && a.supersedes_id == b.supersedes_id
 }
 
-fn preserve_patch_positions(
+pub(crate) fn preserve_patch_positions(
     existing: Option<&SessionTodoState>,
     envelope: &mut TodoPlanChangeEnvelope,
 ) {
@@ -3093,6 +3099,146 @@ mod tests {
         assert!(
             db.get_session_todos("s-abort")
                 .expect("read s-abort")
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn advance_source_cursor_updates_tracking_mode_after_cleared_fallback_attempt() {
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        let data_dir =
+            std::env::temp_dir().join(format!("af-session-todos-mode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+        seed_live_session_and_turn(&db, "s-mode", "claude", "turn-fb", "completed");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO turns (session_id, id, thread_id, kind, status, started_at)
+                 VALUES ('s-mode', 'turn-nat', 'thr-s-mode', 'messages', 'running', '2026-12-26T00:01:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed native turn");
+
+        let clear_fallback: TodoPlanChangeEnvelope = serde_json::from_value(json!({
+            "sessionId": "s-mode",
+            "rootThreadId": "thr-s-mode",
+            "turnId": "turn-fb",
+            "attemptId": "att-fb",
+            "generation": 1,
+            "planId": "plan-mode",
+            "source": "fallback_mcp",
+            "operationId": "op-fb-clear",
+            "baseRevision": 0,
+            "semantics": "clear",
+            "entries": [],
+            "remove": [],
+            "completeInput": true,
+            "confirmed": true,
+            "correlationId": "corr-fb-clear"
+        }))
+        .expect("clear fallback env");
+        db.apply_session_todo_change(&clear_fallback, TodoTrackingMode::FallbackMcpTodoTool)
+            .expect("apply cleared fallback");
+
+        let epoch = db.get_estop_epoch().expect("epoch");
+        let settings = read_settings_fail_closed_for_write(&data_dir).expect("settings");
+        let settings_sha = settings_fingerprint(&settings).expect("sha");
+        let native_decision = TodoTrackingDecision {
+            mode: TodoTrackingMode::NativeStructuredPlanTool,
+            reason: TodoTrackingReason::NativeStructuredAvailable,
+            expose_fallback_mcp: false,
+            reject_direct_fallback_call: true,
+            preserves_existing_scope_tools: true,
+            allows_read_updates: true,
+        };
+        let ctx = LiveTodoPlanPersistCtx {
+            data_dir: &data_dir,
+            actor: LIVE_SESSION_TODO_ACTOR,
+            session_id: "s-mode",
+            root_thread_id: "thr-s-mode",
+            turn_id: "turn-nat",
+            attempt_id: "att-nat",
+            authorized_estop_epoch: epoch,
+            op_seq: 1,
+            seed_entries: &[],
+            aborted: None,
+        };
+        let advanced =
+            advance_source_cursor_on_db(&db, ctx, &settings_sha, native_decision, 1, "10")
+                .expect("advance cursor with mode update");
+        assert!(advanced);
+        let after = db
+            .get_session_todos("s-mode")
+            .expect("read")
+            .expect("plan exists");
+        assert_eq!(after.snapshot.turn_id, "turn-nat");
+        assert_eq!(after.attempt_id, "att-nat");
+        assert_eq!(
+            after.tracking_mode,
+            TodoTrackingMode::NativeStructuredPlanTool
+        );
+
+        let native_write = sample_change(
+            NormalizedTodoChangeSemantics::ReplaceComplete,
+            vec![crate::providers::live_progress::NormalizedTodoEntry {
+                id: Some("n1".to_string()),
+                text: "Native follow-up".to_string(),
+                status: crate::providers::live_progress::NormalizedTodoStatus::InProgress,
+            }],
+            Vec::new(),
+            true,
+            true,
+            Some("11"),
+        );
+        let outcome = persist_live_todo_plan_change_on_db(&db, ctx, &native_write);
+        assert!(
+            matches!(outcome, LiveTodoPlanPersistOutcome::Persisted(ref o)
+                if o.state.tracking_mode == TodoTrackingMode::NativeStructuredPlanTool
+                    && o.state.snapshot.plan_revision == 2),
+            "expected native write to succeed without single-writer conflict, got {outcome:?}"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn in_tx_abort_check_rejects_commit_when_flag_flips() {
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        let data_dir =
+            std::env::temp_dir().join(format!("af-session-todos-txab-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("create temp data dir");
+        seed_live_session_and_turn(&db, "s-txab", "claude", "turn-txab", "running");
+        let aborted = AtomicBool::new(false);
+        let env = test_todo_envelope("s-txab", "op-txab-1");
+        let err = db
+            .apply_session_todo_change_with_recheck(
+                &env,
+                TodoTrackingMode::NativeStructuredPlanTool,
+                |_tx, _current| {
+                    aborted.store(true, Ordering::Release);
+                    if aborted.load(Ordering::Acquire) {
+                        return Err(DbError::Conflict {
+                            code: ERR_TODO_PERMISSION_CHANGED,
+                            message: "live todo write aborted before commit".to_string(),
+                        });
+                    }
+                    Ok(())
+                },
+            )
+            .expect_err("in-TX abort must roll back commit");
+        assert!(matches!(
+            err,
+            DbError::Conflict {
+                code: ERR_TODO_PERMISSION_CHANGED,
+                ..
+            }
+        ));
+        assert!(
+            db.get_session_todos("s-txab")
+                .expect("read s-txab")
                 .is_none()
         );
         let _ = std::fs::remove_dir_all(&data_dir);
