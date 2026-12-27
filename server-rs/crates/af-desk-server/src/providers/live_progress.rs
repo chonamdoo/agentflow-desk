@@ -1795,7 +1795,9 @@ fn resolve_tool_use_result<'a>(
                 return Some(scoped);
             }
             if let Some(id_val) = map.get("tool_use_id").or_else(|| map.get("toolUseId")) {
-                return value_to_id(id_val)
+                return id_val
+                    .as_str()
+                    .and_then(sanitize_id)
                     .filter(|id| id == tool_use_id)
                     .map(|_| top);
             }
@@ -3615,6 +3617,13 @@ mod tests {
                 "{mismatched}"
             );
         }
+        let numeric_id_payload = json!({ "tool_use_id": 123, "taskId": "existing" });
+        let numeric_req_block =
+            json!({ "type": "tool_result", "tool_use_id": "123", "content": "ok" });
+        assert!(
+            resolve_tool_use_result(Some(&numeric_id_payload), &numeric_req_block, "123", 1)
+                .is_none()
+        );
         let matching = json!({ "tool_use_id": "tu-1", "taskId": "matched" });
         assert_eq!(
             resolve_tool_use_result(Some(&matching), &block, "tu-1", 1),
