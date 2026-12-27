@@ -34,8 +34,8 @@ use evidence::{AdvertisedLspCapabilities, LSP_EVIDENCE_SOURCE, LspCapabilityOp};
 use impact::{PreEditImpact, PreEditImpactInput, summarize_pre_edit_impact};
 use install::{
     BinaryOrigin, CompatibilityState, InstallArtifactSource, InstallBinding, InstallLifecycleState,
-    LspInstallCoordinator, LspLanguage, ManualInstallGuide, VerifiedHttpsArtifactSource,
-    verify_managed_binary_integrity,
+    LspInstallCoordinator, LspLanguage, ManualInstallGuide, PendingProposalSnapshot,
+    VerifiedHttpsArtifactSource, verify_managed_binary_integrity,
 };
 use jsonrpc::{
     DiagnosticsState, DocumentPositionQuery, LspConnection, NormalizedDiagnostic,
@@ -303,6 +303,8 @@ pub struct ServerDiscoverySnapshot {
     pub manual_guide: ManualInstallGuide,
     pub install_state: InstallLifecycleState,
     pub last_install_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_proposal: Option<PendingProposalSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -775,6 +777,15 @@ impl LspManager {
     }
 
     pub async fn status_for_worktree(&self, worktree_root: Option<&Path>) -> LspManagerStatus {
+        self.status_for_worktree_with_binding(worktree_root, None)
+            .await
+    }
+
+    pub async fn status_for_worktree_with_binding(
+        &self,
+        worktree_root: Option<&Path>,
+        binding: Option<&InstallBinding>,
+    ) -> LspManagerStatus {
         let kotlin_starting = self.has_in_flight_kotlin().await;
         let instances_list: Vec<Arc<ManagedInstance>> =
             self.instances.lock().await.values().cloned().collect();
@@ -905,6 +916,7 @@ impl LspManager {
                         manual_guide: lang.manual_install_guide(),
                         install_state: InstallLifecycleState::NotInstalled,
                         last_install_error: self.installs.last_error_for(lang),
+                        pending_proposal: None,
                     }
                 })
                 .collect()
@@ -1002,6 +1014,9 @@ impl LspManager {
                         manual_guide: report.manual_guide,
                         install_state,
                         last_install_error: self.installs.last_error_for(lang),
+                        pending_proposal: binding
+                            .filter(|b| b.policy_generation == self.policy_generation())
+                            .and_then(|b| self.installs.pending_proposal_for(lang, b)),
                     }
                 })
                 .collect()
@@ -1058,9 +1073,20 @@ impl LspManager {
         &self,
         worktree_root: Option<&Path>,
     ) -> Result<LspManagerStatus, LspError> {
+        self.rediscover_for_worktree_with_binding(worktree_root, None)
+            .await
+    }
+
+    pub async fn rediscover_for_worktree_with_binding(
+        &self,
+        worktree_root: Option<&Path>,
+        binding: Option<&InstallBinding>,
+    ) -> Result<LspManagerStatus, LspError> {
         self.ensure_operational().await?;
         self.installs.rediscover_all().await;
-        Ok(self.status_for_worktree(worktree_root).await)
+        Ok(self
+            .status_for_worktree_with_binding(worktree_root, binding)
+            .await)
     }
 
     pub(crate) async fn ensure_operational_for_route(&self) -> Result<(), LspError> {

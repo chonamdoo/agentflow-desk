@@ -207,6 +207,7 @@ fn domain_reducer_applies_session_and_project_mutations() {
         effort: None,
         account_id: None,
         autonomy: Some("auto".to_string()),
+        effective_autonomy: None,
         status: SessionStatus::Running,
         cwd: "/tmp/agentflow".to_string(),
         worktree_path: None,
@@ -2128,4 +2129,160 @@ fn restore_files_request_validation_and_wire_json() {
     assert_eq!(resp.restored, vec!["src/lib.rs"]);
     assert_eq!(resp.deleted, vec!["src/new.rs"]);
     assert!(!resp.lesson_capture_failed);
+}
+
+#[test]
+fn session_effective_autonomy_deserializes_and_updates_via_domain_event() {
+    let capped: Session = serde_json::from_value(json!({
+        "id": "sess-cap-1",
+        "provider": "future-provider-z",
+        "autonomy": "full",
+        "effectiveAutonomy": "supervised",
+        "status": "idle"
+    }))
+    .expect("decode capped session");
+    assert_eq!(capped.autonomy.as_deref(), Some("full"));
+    assert_eq!(capped.effective_autonomy.as_deref(), Some("supervised"));
+
+    let legacy: Session = serde_json::from_value(json!({
+        "id": "sess-legacy-1",
+        "provider": "future-provider-z",
+        "autonomy": "auto",
+        "status": "idle"
+    }))
+    .expect("decode legacy session");
+    assert_eq!(legacy.effective_autonomy, None);
+    let encoded_legacy = serde_json::to_value(&legacy).expect("encode legacy session");
+    assert!(encoded_legacy.get("effectiveAutonomy").is_none());
+
+    let mut snap = sample_snapshot(1);
+    let created = RawEventEnvelope {
+        seq: 2,
+        session_id: Some("sess-cap-1".to_string()),
+        event_type: "session.created".to_string(),
+        payload: json!({ "session": capped }),
+        ts: "2026-12-27T09:00:00.000Z".to_string(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut snap, &created),
+        AppliedEvent::Applied
+    );
+    assert_eq!(
+        snap.sessions[0].effective_autonomy.as_deref(),
+        Some("supervised")
+    );
+
+    let updated = RawEventEnvelope {
+        seq: 3,
+        session_id: Some("sess-cap-1".to_string()),
+        event_type: "session.updated".to_string(),
+        payload: json!({
+            "session": {
+                "id": "sess-cap-1",
+                "provider": "future-provider-z",
+                "autonomy": "full",
+                "effectiveAutonomy": "read_only",
+                "status": "idle"
+            }
+        }),
+        ts: "2026-12-27T09:01:00.000Z".to_string(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut snap, &updated),
+        AppliedEvent::Applied
+    );
+    assert_eq!(snap.sessions[0].autonomy.as_deref(), Some("full"));
+    assert_eq!(
+        snap.sessions[0].effective_autonomy.as_deref(),
+        Some("read_only")
+    );
+
+    let replay_omitted = RawEventEnvelope {
+        seq: 4,
+        session_id: Some("sess-cap-1".to_string()),
+        event_type: "session.updated".to_string(),
+        payload: json!({
+            "session": {
+                "id": "sess-cap-1",
+                "provider": "future-provider-z",
+                "autonomy": "full",
+                "status": "running"
+            }
+        }),
+        ts: "2026-12-27T09:02:00.000Z".to_string(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut snap, &replay_omitted),
+        AppliedEvent::Applied
+    );
+    assert_eq!(snap.sessions[0].status, SessionStatus::Running);
+    assert_eq!(
+        snap.sessions[0].effective_autonomy.as_deref(),
+        Some("read_only")
+    );
+
+    let replay_lowered = RawEventEnvelope {
+        seq: 5,
+        session_id: Some("sess-cap-1".to_string()),
+        event_type: "session.updated".to_string(),
+        payload: json!({
+            "session": {
+                "id": "sess-cap-1",
+                "provider": "future-provider-z",
+                "autonomy": "supervised",
+                "effectiveAutonomy": "auto",
+                "status": "idle"
+            }
+        }),
+        ts: "2026-12-27T09:03:00.000Z".to_string(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut snap, &replay_lowered),
+        AppliedEvent::Applied
+    );
+    let replay_omitted_lower = RawEventEnvelope {
+        seq: 6,
+        session_id: Some("sess-cap-1".to_string()),
+        event_type: "session.updated".to_string(),
+        payload: json!({
+            "session": {
+                "id": "sess-cap-1",
+                "provider": "future-provider-z",
+                "autonomy": "supervised",
+                "status": "idle"
+            }
+        }),
+        ts: "2026-12-27T09:04:00.000Z".to_string(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut snap, &replay_omitted_lower),
+        AppliedEvent::Applied
+    );
+    assert_eq!(
+        snap.sessions[0].effective_autonomy.as_deref(),
+        Some("supervised")
+    );
+
+    let replay_omitted_unknown = RawEventEnvelope {
+        seq: 7,
+        session_id: Some("sess-cap-1".to_string()),
+        event_type: "session.updated".to_string(),
+        payload: json!({
+            "session": {
+                "id": "sess-cap-1",
+                "provider": "future-provider-z",
+                "autonomy": "future-narrow-tier",
+                "status": "idle"
+            }
+        }),
+        ts: "2026-12-27T09:05:00.000Z".to_string(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut snap, &replay_omitted_unknown),
+        AppliedEvent::Applied
+    );
+    assert_eq!(
+        snap.sessions[0].effective_autonomy.as_deref(),
+        Some("read_only")
+    );
 }

@@ -448,23 +448,43 @@ async fn switching_the_bot_browser(cx: &mut AsyncApp, desk: &mut Desk) {
             .cloned()
             .unwrap_or_default()
     };
-    let before = kept(desk.server.ok("GET", &path, None));
-    for (what, readable) in [
-        ("bot permissions when the bot cannot be read", false),
-        ("bot permissions when the bot can be read", true),
+    let before_all = desk.server.ok("GET", &path, None);
+    let before = kept(before_all.clone());
+    for (what, readable, read_enabled, interact_enabled) in [
+        (
+            "bot permissions when the bot cannot be read",
+            false,
+            false,
+            false,
+        ),
+        ("bot permissions when the bot can be read", true, true, true),
     ] {
         if !readable {
             desk.relay.refuse("GET", &format!("/api/bots/{BOT}"));
         }
-        desk.backend
-            .update_bot_browser_capabilities(BOT.to_string(), true, true);
-        desk.answer(cx, "the browser permission", |message| {
-            matches!(message, BackendMsg::BotsActionResult(_)).then_some(())
-        })
-        .await;
+        desk.backend.update_bot_browser_capabilities(
+            BOT.to_string(),
+            read_enabled,
+            interact_enabled,
+        );
+        let outcome = desk
+            .answer(cx, "the browser permission", |message| match message {
+                BackendMsg::BotsActionResult(res) => Some(res),
+                _ => None,
+            })
+            .await;
         desk.relay.allow_all();
-        let after = kept(desk.server.ok("GET", &path, None));
-        desk.judge(what, &before, &after);
+        let after_all = desk.server.ok("GET", &path, None);
+        if !readable {
+            desk.expect(
+                "the reason when bot permissions cannot be read",
+                matches!(&outcome, Err(msg) if !msg.trim().is_empty()),
+            );
+            desk.judge(what, &before_all, &after_all);
+        } else {
+            desk.expect("saving bot permissions after reading", outcome.is_ok());
+            desk.judge(what, &before, &kept(after_all));
+        }
     }
 }
 

@@ -1293,6 +1293,7 @@ pub struct TurnCompletedContext<'a> {
     pub provenance: TurnProvenance,
     pub cwd: &'a Path,
     pub start_fingerprint: Option<Result<String, String>>,
+    pub end_fingerprint: Option<Result<String, String>>,
 }
 
 pub async fn on_turn_completed(ctx: TurnCompletedContext<'_>) {
@@ -1341,11 +1342,17 @@ pub async fn on_turn_completed(ctx: TurnCompletedContext<'_>) {
 
     let end_fp = match start_fingerprint {
         Err(_) => None,
-        Ok(start_fp) => match compute_code_fingerprint(ctx.cwd).await {
-            Ok(end_fp) if end_fp == start_fp => return,
-            Ok(end_fp) => Some(end_fp),
-            Err(_) => None,
-        },
+        Ok(start_fp) => {
+            let observed = match ctx.end_fingerprint {
+                Some(fp) => fp,
+                None => compute_code_fingerprint(ctx.cwd).await,
+            };
+            match observed {
+                Ok(end_fp) if end_fp == start_fp => return,
+                Ok(end_fp) => Some(end_fp),
+                Err(_) => None,
+            }
+        }
     };
     let eval = evaluate_project_checks_config(&project);
     let current_hash = eval

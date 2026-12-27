@@ -1785,6 +1785,7 @@ async fn end_user_turn(
         provenance: TurnProvenance::unattended(ElevationGrant::Owner),
         cwd: repo,
         start_fingerprint: Some(Ok(start_fingerprint.to_string())),
+        end_fingerprint: None,
     })
     .await;
 }
