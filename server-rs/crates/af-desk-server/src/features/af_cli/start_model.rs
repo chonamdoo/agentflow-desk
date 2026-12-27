@@ -4,7 +4,7 @@ use crate::providers::SupportedProvider;
 
 pub(crate) const MANAGED_COST_UNOBSERVED: &str = "managed_cost_unobserved";
 
-const CORE_MODEL_ALIASES: [&str; 3] = ["fable", "opus", "sonnet"];
+const CORE_FAMILY_ALIASES: [&str; 3] = ["fable", "opus", "sonnet"];
 
 pub(crate) type StartModelRefusal = (&'static str, String);
 
@@ -14,16 +14,18 @@ pub(crate) struct StartModelArgs {
     pub(crate) worker_model: String,
 }
 
-pub(crate) fn is_valid_managed_worker_model_name(name: &str) -> bool {
+pub(crate) fn is_valid_managed_worker_model_name(provider: SupportedProvider, name: &str) -> bool {
     let bytes = name.as_bytes();
+    let is_alias = CORE_FAMILY_ALIASES
+        .iter()
+        .chain(provider.provider_id().registration().model_aliases.iter())
+        .any(|alias| alias.eq_ignore_ascii_case(name));
     (3..=128).contains(&bytes.len())
         && bytes[0].is_ascii_alphanumeric()
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(b))
-        && bytes.contains(&b'-')
-        && bytes.iter().any(u8::is_ascii_digit)
-        && !CORE_MODEL_ALIASES.contains(&name)
+        && !is_alias
         && !af_redact::core_token_pattern(name)
 }
 
@@ -69,9 +71,9 @@ pub(crate) fn select_start_model(
             )
         })?;
     let name = resolve(provider, &requested).unwrap_or(requested);
-    if !is_valid_managed_worker_model_name(&name) {
+    if !is_valid_managed_worker_model_name(provider, &name) {
         return Err(invalid_request(format!(
-            "모델 이름 '{name}'은 관리 모드 워커 형식(3–128자, 영숫자로 시작, [A-Za-z0-9._-], `-`와 숫자 포함, 별칭·비밀 모양 금지)에 맞지 않습니다."
+            "모델 이름 '{name}'은 관리 모드 워커 형식(3–128자, 영숫자로 시작, [A-Za-z0-9._-], 별칭·비밀 모양 금지)에 맞지 않습니다."
         )));
     }
     Ok(Some(StartModelArgs {
@@ -198,27 +200,71 @@ mod tests {
             "gpt-5.4",
             "a-1",
             "claude_x-1.0",
+            "claude-fable",
+            "claude5",
+            "carbon",
             &format!("a-1{}", "x".repeat(125)),
         ] {
-            assert!(is_valid_managed_worker_model_name(ok), "{ok}");
+            assert!(
+                is_valid_managed_worker_model_name(SupportedProvider::Claude, ok),
+                "{ok}"
+            );
         }
         for bad in [
             "a1",
             "ab",
             "-claude-1",
             ".claude-1",
-            "claude-fable",
-            "claude5",
             "claude fable-5",
             "claude/fable-5",
             "claude+fable-5",
             "클로드-5",
             "opus",
+            "OPUS",
             "fable",
+            "Fable",
             "sonnet",
+            "SONNET",
+            "haiku",
+            "HAIKU",
+            "best",
+            "BEST",
+            "opusplan",
+            "OpusPlan",
+            "default",
+            "DEFAULT",
             &format!("a-1{}", "x".repeat(126)),
         ] {
-            assert!(!is_valid_managed_worker_model_name(bad), "{bad}");
+            assert!(
+                !is_valid_managed_worker_model_name(SupportedProvider::Claude, bad),
+                "{bad}"
+            );
+        }
+        for ok in ["best", "BEST", "opusplan", "haiku"] {
+            assert!(
+                is_valid_managed_worker_model_name(SupportedProvider::Codex, ok),
+                "codex:{ok}"
+            );
+            assert!(
+                is_valid_managed_worker_model_name(SupportedProvider::Agy, ok),
+                "agy:{ok}"
+            );
+            assert!(
+                !is_valid_managed_worker_model_name(SupportedProvider::Claude, ok),
+                "claude:{ok}"
+            );
+        }
+        for bad in [
+            "default", "DEFAULT", "fable", "Fable", "opus", "OPUS", "sonnet", "SONNET",
+        ] {
+            assert!(
+                !is_valid_managed_worker_model_name(SupportedProvider::Codex, bad),
+                "codex:{bad}"
+            );
+            assert!(
+                !is_valid_managed_worker_model_name(SupportedProvider::Agy, bad),
+                "agy:{bad}"
+            );
         }
     }
 
@@ -243,7 +289,10 @@ mod tests {
             ),
             &format!("m-1-sk-{}", "a".repeat(20)),
         ] {
-            assert!(!is_valid_managed_worker_model_name(bad), "{bad}");
+            assert!(
+                !is_valid_managed_worker_model_name(SupportedProvider::Claude, bad),
+                "{bad}"
+            );
         }
         for ok in [
             &format!("sk-{}-1", "a".repeat(19)),
@@ -251,7 +300,10 @@ mod tests {
             &format!("AKIA{}-1", "a".repeat(16)),
             &format!("eyJ{}.{}-1", "a".repeat(7), "b".repeat(10)),
         ] {
-            assert!(is_valid_managed_worker_model_name(ok), "{ok}");
+            assert!(
+                is_valid_managed_worker_model_name(SupportedProvider::Claude, ok),
+                "{ok}"
+            );
         }
     }
 
