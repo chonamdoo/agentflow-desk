@@ -355,7 +355,7 @@ fn is_quote_gated_path(path: &str, is_read: bool) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BoundResource {
+pub enum BoundResource {
     Project(String),
     Session(String),
     Bot(String),
@@ -398,7 +398,7 @@ impl BoundResource {
         id
     }
 
-    pub(crate) fn not_found(&self) -> Refusal {
+    pub fn not_found(&self) -> Refusal {
         let (code, message) = match self {
             Self::Project(id) => ("project_not_found", format!("No project {id}")),
             Self::Session(id) => ("session_not_found", format!("No such session {id}")),
@@ -416,11 +416,15 @@ impl BoundResource {
     ) -> Result<Binding, DbError> {
         let raw = self.id();
         let decoded = try_decode_uri_component(raw);
-        let first = self.binding_of(db, aliases, scope, raw)?;
-        if decoded == *raw {
-            return Ok(first);
+        let mut binding = self.binding_of(db, aliases, scope, raw)?;
+        if decoded != *raw {
+            binding = binding.or(self.binding_of(db, aliases, scope, &decoded)?);
         }
-        Ok(first.or(self.binding_of(db, aliases, scope, &decoded)?))
+        let trimmed = decoded.trim();
+        if !trimmed.is_empty() && trimmed != raw && trimmed != decoded {
+            binding = binding.or(self.binding_of(db, aliases, scope, trimmed)?);
+        }
+        Ok(binding)
     }
 
     fn binding_of(
@@ -522,5 +526,46 @@ mod tests {
         assert!(scope.is_restricted());
         assert!(!scope.allows(Some("proj-any"), &Registry::default()));
         assert!(!scope.allows(None, &Registry::default()));
+    }
+
+    #[test]
+    fn bound_resource_trims_padded_project_ids_before_binding_lookup() {
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("in-memory db");
+        let root = std::env::temp_dir().join(format!("af-bound-trim-{}", uuid::Uuid::new_v4()));
+        let dir_a = root.join("alpha");
+        let dir_b = root.join("bravo");
+        std::fs::create_dir_all(&dir_a).expect("mkdir alpha");
+        std::fs::create_dir_all(&dir_b).expect("mkdir bravo");
+        db.create_project(&json!({"id": "proj-alpha", "name": "Alpha", "path": dir_a}))
+            .expect("create alpha");
+        db.create_project(&json!({"id": "proj-bravo", "name": "Bravo", "path": dir_b}))
+            .expect("create bravo");
+        let aliases = Registry::aliases(&db).expect("aliases");
+        let scope = RecallProjectScope::from_allowed(Some(vec!["proj-alpha".to_string()]));
+        for foreign in [
+            "proj-bravo",
+            "proj-bravo ",
+            "proj-bravo%20",
+            "%20proj-bravo%20",
+        ] {
+            assert_eq!(
+                BoundResource::Project(foreign.to_string())
+                    .binding(&db, &aliases, &scope)
+                    .expect("binding"),
+                Binding::Foreign,
+                "{foreign}"
+            );
+        }
+        for allowed in ["proj-alpha", "proj-alpha ", "proj-alpha%20"] {
+            assert_eq!(
+                BoundResource::Project(allowed.to_string())
+                    .binding(&db, &aliases, &scope)
+                    .expect("binding"),
+                Binding::Visible,
+                "{allowed}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

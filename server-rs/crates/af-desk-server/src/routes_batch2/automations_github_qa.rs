@@ -3018,7 +3018,7 @@ async fn handle_github(
         if pid.contains('/') {
             return Some(gh_bad_req("Project id is invalid", ctx));
         }
-        let project_id = match decode_path_id(pid, "Project id", false, ctx) {
+        let raw_project_id = match decode_path_id(pid, "Project id", false, ctx) {
             Ok(v) => v,
             Err(resp) => return Some(*resp),
         };
@@ -3026,8 +3026,36 @@ async fn handle_github(
             Ok(aliases) => aliases,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
-        let mut project_id = project_id;
+        let mut project_id = raw_project_id.clone();
         aliases.storage_id(&mut project_id);
+        let is_github_sub = matches!(
+            (method, sub),
+            (&Method::POST, "/sync")
+                | (&Method::GET | &Method::POST, "/issues")
+                | (&Method::GET, "/prs")
+        ) || (is_get
+            && sub
+                .strip_prefix("/issues/")
+                .is_some_and(|n| !n.contains('/')));
+        if is_github_sub
+            && let Some(refusal) = crate::features::af_cli::access::refuse_phone_outside_project(
+                &project_id,
+                &ctx.as_af(),
+            )
+            .await
+        {
+            if refusal.status() == StatusCode::FORBIDDEN {
+                let not_found =
+                    crate::mobile_project_guard::BoundResource::Project(raw_project_id).not_found();
+                return Some(gh_err(
+                    not_found.status,
+                    not_found.code,
+                    &not_found.message,
+                    ctx,
+                ));
+            }
+            return Some(refusal);
+        }
         if sub == "/sync" && *method == Method::POST {
             let repo = match load_project_repo(ctx, &project_id).await {
                 Ok(r) => r,
