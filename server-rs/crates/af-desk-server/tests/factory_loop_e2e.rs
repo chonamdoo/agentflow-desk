@@ -5572,6 +5572,10 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
     assert_eq!(st, StatusCode::OK);
     assert_eq!(item_after_tick1["stage"], "building");
     assert_eq!(item_after_tick1["item"]["specApproval"]["state"], "pending");
+    let v1_requested_at = item_after_tick1["item"]["specApproval"]["requestedAt"]
+        .as_str()
+        .expect("v1 requestedAt")
+        .to_string();
 
     let open_inbox = get_inbox(&env, "open").await;
     assert_eq!(open_inbox.len(), 1);
@@ -5594,6 +5598,20 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
             .any(|c| matches!(c, AfCallRecord::Start { .. }))
     );
 
+    let (st, bad_ver) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/items/{item_id}/spec", env.pid),
+        Some(json!({
+            "decision": "approve",
+            "version": "not-a-timestamp"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_ver}");
+    assert_eq!(bad_ver["error"]["code"], "invalid_request");
+
     let (st, req_changes) = http_req(
         env.srv.port(),
         &env.token,
@@ -5601,7 +5619,8 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
         &format!("/api/projects/{}/factory/items/{item_id}/spec", env.pid),
         Some(json!({
             "decision": "changes_requested",
-            "feedback": "add rollback steps"
+            "feedback": "add rollback steps",
+            "version": v1_requested_at
         })),
     )
     .await;
@@ -5615,6 +5634,7 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
         req_changes["item"]["specApproval"]["feedback"],
         "add rollback steps"
     );
+    assert!(req_changes["item"]["specApproval"].get("sentAt").is_none());
 
     let (st, conflict_again) = http_req(
         env.srv.port(),
@@ -5636,6 +5656,7 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{tick_changes}");
+    assert_eq!(tick_changes["executed"], true);
     assert_eq!(tick_changes["buildsStarted"], 0);
     assert!(
         !env.af
@@ -5643,36 +5664,105 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
             .iter()
             .any(|c| matches!(c, AfCallRecord::Start { .. }))
     );
-    assert!(get_inbox(&env, "open").await.is_empty());
 
-    let (st, retry_resp) = http_req(
+    let (st, item_after_reask) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory/items/{item_id}", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{item_after_reask}");
+    assert_eq!(item_after_reask["stage"], "building");
+    assert_eq!(item_after_reask["item"]["specApproval"]["state"], "pending");
+    assert_eq!(item_after_reask["item"]["specApproval"]["rounds"], 1);
+    assert_eq!(
+        item_after_reask["item"]["specApproval"]["feedback"],
+        "add rollback steps"
+    );
+    let v2_requested_at = item_after_reask["item"]["specApproval"]["requestedAt"]
+        .as_str()
+        .expect("v2 requestedAt")
+        .to_string();
+    assert_ne!(
+        v2_requested_at, v1_requested_at,
+        "re-asked spec must advance requestedAt version"
+    );
+    assert!(
+        item_after_reask["item"]["specApproval"]["sentAt"]
+            .as_str()
+            .is_some(),
+        "re-asked spec must record sentAt"
+    );
+    let reask_inbox = get_inbox(&env, "open").await;
+    assert_eq!(reask_inbox.len(), 1, "{reask_inbox:?}");
+    assert_eq!(reask_inbox[0]["kind"], "spec_approval");
+    assert!(
+        reask_inbox[0]["body"]
+            .as_str()
+            .is_some_and(|b| b.contains("add rollback steps")),
+        "re-opened inbox item must include revision feedback: {:?}",
+        reask_inbox[0]
+    );
+
+    let (st, stale_approve) = http_req(
         env.srv.port(),
         &env.token,
         Method::POST,
-        &format!("/api/projects/{}/factory/items/{item_id}/retry", env.pid),
-        Some(json!({ "mode": "rebuild" })),
+        &format!("/api/projects/{}/factory/items/{item_id}/spec", env.pid),
+        Some(json!({
+            "decision": "approve",
+            "version": v1_requested_at
+        })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{retry_resp}");
-    assert_eq!(retry_resp["stage"], "queued");
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_approve}");
+    assert_eq!(stale_approve["error"]["code"], "spec_changed");
 
-    let (st, tick2) = http_req(
+    let (st, stale_changes) = http_req(
         env.srv.port(),
         &env.token,
         Method::POST,
-        &format!("/api/projects/{}/factory/tick", env.pid),
-        Some(json!({})),
+        &format!("/api/projects/{}/factory/items/{item_id}/spec", env.pid),
+        Some(json!({
+            "decision": "request_changes",
+            "feedback": "stale overwrite",
+            "version": v1_requested_at
+        })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{tick2}");
-    assert_eq!(tick2["buildsStarted"], 0);
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_changes}");
+    assert_eq!(stale_changes["error"]["code"], "spec_changed");
+
+    let (st, still_v2) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory/items/{item_id}", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{still_v2}");
+    assert_eq!(still_v2["item"]["specApproval"]["state"], "pending");
+    assert_eq!(
+        still_v2["item"]["specApproval"]["requestedAt"],
+        v2_requested_at
+    );
+    assert_eq!(
+        still_v2["item"]["specApproval"]["feedback"],
+        "add rollback steps"
+    );
 
     let (st, approved) = http_req(
         env.srv.port(),
         &env.token,
         Method::POST,
         &format!("/api/projects/{}/factory/items/{item_id}/spec", env.pid),
-        Some(json!({ "decision": "approve" })),
+        Some(json!({
+            "decision": "approve",
+            "version": v2_requested_at
+        })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{approved}");
@@ -5688,12 +5778,18 @@ async fn g72_spec_approval_producer_and_consumer_gate_builds_and_reconcile_inbox
     .await;
     assert_eq!(st, StatusCode::OK, "{tick3}");
     assert_eq!(tick3["buildsStarted"], 1);
-    assert!(
-        env.af
-            .calls()
-            .iter()
-            .any(|c| matches!(c, AfCallRecord::Start { .. })),
-        "approved spec must start af build on next pass"
+    let started_req = env
+        .af
+        .calls()
+        .into_iter()
+        .find_map(|c| match c {
+            AfCallRecord::Start { request, .. } => Some(request),
+            _ => None,
+        })
+        .expect("approved spec must start af build on next pass");
+    assert_eq!(
+        started_req.spec_feedback.as_deref(),
+        Some("add rollback steps")
     );
     assert!(get_inbox(&env, "open").await.is_empty());
 

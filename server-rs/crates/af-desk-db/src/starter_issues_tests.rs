@@ -602,6 +602,7 @@ fn verified_factory_work_items_included_only_with_same_repo_and_active_stage() {
             by: None,
             feedback: None,
             rounds: 1,
+            sent_at: None,
         }),
         post_merge: None,
         data: StageData::Queued {

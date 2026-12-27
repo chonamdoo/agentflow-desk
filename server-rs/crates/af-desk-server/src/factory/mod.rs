@@ -1871,6 +1871,29 @@ async fn handle_factory_item_action(
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            let expected_version_ms = match body.get("version") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    match DateTime::parse_from_rfc3339(trimmed) {
+                        Ok(dt) if !trimmed.is_empty() => Some(dt.timestamp_millis()),
+                        _ => {
+                            return Some(ctx.err(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_request",
+                                "version must be a valid RFC3339 timestamp",
+                            ));
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "version must be a valid RFC3339 timestamp",
+                    ));
+                }
+            };
             let actor = if ctx.actor.trim().is_empty() {
                 "user".to_string()
             } else {
@@ -1887,24 +1910,23 @@ async fn handle_factory_item_action(
                         feedback,
                         decided_at: decided_at.clone(),
                     };
-                    if let Err(rejected) = next_factory_item_state(&row.state, event.clone()) {
-                        return Err(match rejected {
+                    if let Err(rejected) = next_factory_item_state(&row.state, event.clone())
+                        && !matches!(
+                            rejected,
                             Rejected::SpecNotPending
-                            | Rejected::InvalidTransition { .. }
-                            | Rejected::TerminalState { .. } => af_desk_db::DbError::Conflict {
-                                code: "spec_not_pending",
-                                message: format!("Item {item_id} has no spec waiting for approval"),
-                            },
-                            other => af_desk_db::DbError::InvalidInput {
-                                code: "invalid_request",
-                                message: other.to_string(),
-                            },
+                                | Rejected::InvalidTransition { .. }
+                                | Rejected::TerminalState { .. }
+                        )
+                    {
+                        return Err(af_desk_db::DbError::InvalidInput {
+                            code: "invalid_request",
+                            message: rejected.to_string(),
                         });
                     }
-                    let updated = db.apply_item_event_for_active_project(
+                    let updated = db.decide_factory_item_spec_for_active_project(
                         &project_id,
                         &row.id,
-                        row.rev,
+                        expected_version_ms,
                         &event,
                         &decided_at,
                     )?;
@@ -1931,6 +1953,17 @@ async fn handle_factory_item_action(
                     .and_then(|s| s.get("requestedAt"))
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
+                if let Some(expected_ms) = expected_version_ms {
+                    let version_ref = requested_at
+                        .as_deref()
+                        .or_else(|| existing.get("updatedAt").and_then(Value::as_str));
+                    if !af_desk_db::factory::spec_version_matches(version_ref, expected_ms) {
+                        return Err(af_desk_db::DbError::Conflict {
+                            code: "spec_changed",
+                            message: "The spec changed since it was shown: read the revised spec, then decide again".to_string(),
+                        });
+                    }
+                }
                 let (next_spec_state, next_rounds) = match spec_decision {
                     SpecDecision::Approve => ("approved", prev_rounds),
                     SpecDecision::ChangesRequested => {
@@ -1948,7 +1981,8 @@ async fn handle_factory_item_action(
                             "decidedAt": now_iso(),
                             "by": actor,
                             "feedback": feedback,
-                            "rounds": next_rounds
+                            "rounds": next_rounds,
+                            "sentAt": Value::Null
                         }
                     }),
                 )

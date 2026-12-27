@@ -922,6 +922,14 @@ fn append_factory_item_event_on_conn(
     Ok(next_seq)
 }
 
+pub fn spec_version_matches(current_requested_at: Option<&str>, expected_ms: i64) -> bool {
+    current_requested_at
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|dt| dt.timestamp_millis() == expected_ms)
+}
+
 pub(crate) fn apply_item_event_on_conn(
     tx: &Connection,
     project_id: &str,
@@ -1929,6 +1937,57 @@ impl crate::DeliveryDb<'_> {
         self.with_write_tx(|tx| {
             let _ = ensure_active_project_on_conn(tx, project_id)?;
             apply_item_event_on_conn(tx, project_id, item_id, expected_rev, event, at)
+        })
+    }
+
+    pub fn decide_factory_item_spec_for_active_project(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        expected_version_ms: Option<i64>,
+        event: &ItemEvent,
+        at: &str,
+    ) -> Result<FactoryItemStateRow, DbError> {
+        self.with_write_tx(|tx| {
+            let _ = ensure_active_project_on_conn(tx, project_id)?;
+            let existing: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT item, rev FROM factory_items \
+                     WHERE id = ?1 AND project_id = ?2 LIMIT 1",
+                    params![item_id, project_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((raw_item, current_rev)) = existing else {
+                return Err(DbError::NotFound {
+                    code: "item_not_found",
+                    message: format!("Factory item {item_id} not found"),
+                });
+            };
+            let mut raw: Value = serde_json::from_str(&raw_item)?;
+            if let Some(obj) = raw.as_object_mut() {
+                let _ = obj.remove("spotCheck");
+            }
+            let current_state: ItemState = serde_json::from_value(raw)?;
+            if !current_state.is_spec_pending() {
+                return Err(DbError::Conflict {
+                    code: "spec_not_pending",
+                    message: format!("Item {item_id} has no spec waiting for approval"),
+                });
+            }
+            if let Some(expected_ms) = expected_version_ms {
+                let current_requested_at = current_state
+                    .spec_approval
+                    .as_ref()
+                    .and_then(|s| s.requested_at.as_deref());
+                if !spec_version_matches(current_requested_at, expected_ms) {
+                    return Err(DbError::Conflict {
+                        code: "spec_changed",
+                        message: "The spec changed since it was shown: read the revised spec, then decide again".to_string(),
+                    });
+                }
+            }
+            apply_item_event_on_conn(tx, project_id, item_id, current_rev, event, at)
         })
     }
 

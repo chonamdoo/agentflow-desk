@@ -8,6 +8,7 @@ pub use af_desk_db_delivery::factory::{
     MAX_FACTORY_LESSONS_PER_VERDICT, SpotCheckFilingReservation,
     factory_learn_from_reviews_enabled, is_factory_autonomy_mode,
     migrate_legacy_project_autonomy_mode_on_conn, normalize_factory_autonomy_mode,
+    spec_version_matches,
 };
 use af_desk_db_delivery::factory::{FactoryCostBreakdown, FactorySessionCostSlice};
 use af_factory_core::{InboxKind, ItemEvent, ItemState};
@@ -190,6 +191,23 @@ impl DeskDb {
             project_id,
             item_id,
             expected_rev,
+            event,
+            at,
+        )
+    }
+
+    pub fn decide_factory_item_spec_for_active_project(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        expected_version_ms: Option<i64>,
+        event: &ItemEvent,
+        at: &str,
+    ) -> Result<FactoryItemStateRow, crate::DbError> {
+        DeliveryDb(&self.handle).decide_factory_item_spec_for_active_project(
+            project_id,
+            item_id,
+            expected_version_ms,
             event,
             at,
         )

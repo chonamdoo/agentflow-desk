@@ -1676,6 +1676,7 @@ fn handle_spec_requested(state: &ItemState, requested_at: &str) -> Result<ItemSt
         .spec_approval
         .as_ref()
         .and_then(|s| s.feedback.clone());
+    let sent_at = state.is_spec_changes_requested().then(|| at.clone());
     let mut next_state = state.clone();
     next_state.spec_approval = Some(SpecApprovalRecord {
         state: SpecApprovalState::Pending,
@@ -1684,6 +1685,7 @@ fn handle_spec_requested(state: &ItemState, requested_at: &str) -> Result<ItemSt
         by: None,
         feedback: prev_feedback,
         rounds: prev_rounds,
+        sent_at,
     });
     next_state.data = StageData::Building {
         request_id,
@@ -1726,6 +1728,7 @@ fn handle_spec_decided(
         by: Some(actor),
         feedback: clean_feedback.or(prev.feedback),
         rounds: next_rounds,
+        sent_at: None,
     });
     Ok(next_state)
 }

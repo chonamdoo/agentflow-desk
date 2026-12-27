@@ -2738,9 +2738,75 @@ fn spec_approval_lifecycle_blocks_build_until_approved_and_supports_changes_requ
     );
     assert_eq!(
         changes_effects,
+        vec![
+            Effect::ResolveInbox {
+                item_id: "item-spec-1".to_string(),
+            },
+            Effect::RequestSpec {
+                item_id: "item-spec-1".to_string(),
+            },
+        ]
+    );
+
+    let mut disabled_spec_limits = limits.clone();
+    disabled_spec_limits.spec_approval = false;
+    assert_eq!(
+        plan(
+            &changes,
+            &lp,
+            &disabled_spec_limits,
+            &Observations {
+                open_inbox: Some(InboxKind::SpecApproval),
+                ..Observations::default()
+            },
+        ),
         vec![Effect::ResolveInbox {
             item_id: "item-spec-1".to_string(),
         }]
+    );
+
+    let mut paused_loop = lp.clone();
+    paused_loop.paused_reason = Some(PauseReason::Failures);
+    assert_eq!(
+        plan(
+            &changes,
+            &paused_loop,
+            &limits,
+            &Observations {
+                open_inbox: Some(InboxKind::SpecApproval),
+                ..Observations::default()
+            },
+        ),
+        vec![Effect::ResolveInbox {
+            item_id: "item-spec-1".to_string(),
+        }]
+    );
+
+    let pending_direct = next(
+        &changes,
+        ItemEvent::SpecRequested {
+            requested_at: "2026-12-07T10:08:00Z".to_string(),
+        },
+    )
+    .expect("direct spec revision re-request");
+    assert!(pending_direct.is_spec_pending());
+    assert_eq!(
+        pending_direct.spec_approval.as_ref().map(|s| s.rounds),
+        Some(1)
+    );
+    assert_eq!(
+        pending_direct
+            .spec_approval
+            .as_ref()
+            .and_then(|s| s.feedback.as_deref()),
+        Some("split PR into smaller commits")
+    );
+    assert_eq!(
+        pending_direct
+            .spec_approval
+            .as_ref()
+            .and_then(|s| s.sent_at.as_deref()),
+        Some("2026-12-07T10:08:00Z")
     );
 
     assert_eq!(

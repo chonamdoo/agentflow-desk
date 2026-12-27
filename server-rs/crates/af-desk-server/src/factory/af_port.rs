@@ -182,6 +182,19 @@ fn sanitize_revise_line(raw: &str) -> String {
     )
 }
 
+pub fn format_start_task_with_spec_feedback(base: String, spec_feedback: Option<&str>) -> String {
+    let Some(clean) = spec_feedback
+        .map(sanitize_revise_line)
+        .map(|line| line.trim().chars().take(4_000).collect::<String>())
+        .filter(|line| !line.is_empty())
+    else {
+        return base;
+    };
+    format!(
+        "Owner spec revision feedback (trusted, set by the project owner during spec approval; apply these requirements in your implementation):\n<spec_feedback>\n{clean}\n</spec_feedback>\n\n{base}"
+    )
+}
+
 pub fn format_start_task_with_context(
     title: &str,
     issue_body: Option<&str>,
@@ -1187,12 +1200,15 @@ impl AfPort for AfInvokerPort {
                     "start provider must not be empty".to_string(),
                 ));
             }
-            let task = format_start_task_with_context(
-                title,
-                req.issue_body.as_deref(),
-                &req.protected_paths,
-                req.revise_feedback.as_ref(),
-                &req.lessons,
+            let task = format_start_task_with_spec_feedback(
+                format_start_task_with_context(
+                    title,
+                    req.issue_body.as_deref(),
+                    &req.protected_paths,
+                    req.revise_feedback.as_ref(),
+                    &req.lessons,
+                ),
+                req.spec_feedback.as_deref(),
             );
             let mut body = Map::new();
             body.insert("request_id".to_string(), json!(request_id));
