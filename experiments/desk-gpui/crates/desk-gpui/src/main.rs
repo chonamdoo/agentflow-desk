@@ -18,6 +18,7 @@ pub use desk_pane_bots;
 pub use desk_pane_chat;
 pub use desk_pane_ops;
 pub use desk_ui_kit::{generated_spacing, generated_tokens};
+pub(crate) mod bot_delegate_af;
 pub(crate) mod bot_genui_skills_view;
 pub(crate) mod bot_import_views;
 pub(crate) mod bot_skill_release;
@@ -102,11 +103,11 @@ pub(crate) mod setup_view;
 pub(crate) mod studios_think_pane;
 mod subscription_rail;
 pub(crate) mod surface_state;
-pub(crate) mod swarm_revise_editor;
 #[cfg(feature = "test-support")]
 pub mod swarm_batches;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod swarm_batches;
+pub(crate) mod swarm_revise_editor;
 #[cfg(feature = "test-support")]
 pub mod swarm_view;
 #[cfg(not(feature = "test-support"))]
@@ -5374,6 +5375,18 @@ impl DeskApp {
             pane.on_install_bot_skill_release = Some(Arc::new(move |bot_id, req| {
                 backend_for_skill_release.install_bot_skill_release(bot_id, req);
             }));
+            let backend_for_delegate_comps = backend.clone();
+            pane.on_load_delegate_compositions = Some(Arc::new(move |conn, req, pid| {
+                backend_for_delegate_comps.load_bot_delegate_compositions(conn, req, pid);
+            }));
+            let backend_for_delegate_bot = backend.clone();
+            pane.on_delegate_bot_af = Some(Arc::new(move |conn, req_id, bot_id, req| {
+                backend_for_delegate_bot.delegate_bot_af(conn, req_id, bot_id, req);
+            }));
+            let backend_for_delegate_room = backend.clone();
+            pane.on_delegate_room_af = Some(Arc::new(move |conn, req_id, room_id, req| {
+                backend_for_delegate_room.delegate_room_af(conn, req_id, room_id, req);
+            }));
             let backend_for_tone_upload = backend.clone();
             pane.on_upload_bot_tone = Some(Arc::new(move |bot_id, filename, content| {
                 backend_for_tone_upload.upload_bot_tone_file(bot_id, filename, content);
@@ -10601,6 +10614,7 @@ impl DeskApp {
                 pane.reset_room_delivery(cx);
                 pane.release_connection_requests(cx);
                 pane.reset_approvals_and_errors_for_connection(cx);
+                pane.sync_delegate_af_connection(generation, cx);
             });
             self.shared_question_in_flight
                 .lock()
@@ -14283,6 +14297,46 @@ impl DeskApp {
                     pane.apply_skill_release_result(&bot_id, result, cx);
                 });
                 cx.notify();
+            }
+            BackendMsg::BotDelegateAfCompositionsLoaded {
+                connection,
+                request,
+                project_id,
+                result,
+            } => {
+                if self.backend.connection_generation() != connection {
+                    return;
+                }
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_delegate_af_compositions(
+                        connection,
+                        request,
+                        &project_id,
+                        result.map(|b| *b),
+                        cx,
+                    );
+                });
+            }
+            BackendMsg::BotDelegateAfCompleted {
+                connection,
+                request,
+                target_is_room,
+                target_id,
+                result,
+            } => {
+                if self.backend.connection_generation() != connection {
+                    return;
+                }
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_delegate_af_result(
+                        connection,
+                        request,
+                        target_is_room,
+                        &target_id,
+                        result,
+                        cx,
+                    );
+                });
             }
             BackendMsg::BotCreateOptionsLoaded {
                 request_seq,
@@ -20034,6 +20088,19 @@ impl DeskApp {
         self.sync_new_session_modal_runtime(cx);
 
         self.projects = project_overviews;
+        let delegate_projects: Vec<crate::bot_delegate_af::DelegateAfProjectOption> = self
+            .projects
+            .iter()
+            .map(|p| crate::bot_delegate_af::DelegateAfProjectOption {
+                id: p.id.clone(),
+                name: p.name.clone(),
+            })
+            .collect();
+        let delegate_conn_gen = self.backend.connection_generation();
+        self.bots_pane.update(cx, |pane, cx| {
+            pane.sync_delegate_af_connection(delegate_conn_gen, cx);
+            pane.sync_delegate_af_projects(delegate_projects, cx);
+        });
         self.recalculate_confirm_counts(cx);
         cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
         let valid_session_ids: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
@@ -33382,6 +33449,7 @@ mod tests {
                 role: "worker".to_string(),
                 origin_template_id: None,
                 conversation_id: None,
+                project_id: None,
                 avatar_seed: None,
                 exec_host_id: None,
                 state: "idle".to_string(),
@@ -33483,6 +33551,7 @@ mod tests {
                 role: "worker".to_string(),
                 origin_template_id: None,
                 conversation_id: None,
+                project_id: None,
                 avatar_seed: None,
                 exec_host_id: None,
                 state: "idle".to_string(),

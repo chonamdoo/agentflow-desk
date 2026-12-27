@@ -2157,7 +2157,10 @@ async fn issue_2878_wiring_contract_covers_role_packs_release_promote_revise_and
             },
         )
         .await;
-    assert!(matches!(err, Err(DeskError::HttpStatus { status: 409, .. })));
+    assert!(matches!(
+        err,
+        Err(DeskError::HttpStatus { status: 409, .. })
+    ));
 
     server_task.await.unwrap();
     let recorded = seen.lock().await;
@@ -2170,4 +2173,358 @@ async fn issue_2878_wiring_contract_covers_role_packs_release_promote_revise_and
     );
     assert_eq!(recorded[4].0, "POST");
     assert_eq!(recorded[4].1, "/api/af/gc");
+}
+
+#[tokio::test]
+async fn delegate_bot_and_room_af_wire_round_trip_and_refusals() {
+    let seen = Arc::new(Mutex::new(Vec::<(String, String, Option<Value>)>::new()));
+    let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        (
+            200u16,
+            json!({
+                "ok": true,
+                "delegated": true,
+                "afRunId": "run-af-1",
+                "branch": "feat/bot-task"
+            }),
+        ),
+        (
+            200u16,
+            json!({
+                "ok": true,
+                "delegated": false,
+                "reason": "Prefill required"
+            }),
+        ),
+        (
+            409u16,
+            json!({
+                "error": {
+                    "code": "approval_required",
+                    "message": "Approval is required"
+                }
+            }),
+        ),
+        (
+            409u16,
+            json!({
+                "error": {
+                    "code": "bot_not_active",
+                    "message": "Bot is paused"
+                }
+            }),
+        ),
+        (
+            403u16,
+            json!({
+                "error": {
+                    "code": "af_delegate_denied",
+                    "message": "Denied by delegation guard"
+                }
+            }),
+        ),
+        (
+            409u16,
+            json!({
+                "error": {
+                    "code": "estop_active",
+                    "message": "Emergency stop active"
+                }
+            }),
+        ),
+        (
+            200u16,
+            json!({
+                "ok": true,
+                "delegated": true,
+                "afRunId": "run-af-room-2",
+                "branch": "feat/room-task"
+            }),
+        ),
+        (
+            409u16,
+            json!({
+                "error": {
+                    "code": "room_archived",
+                    "message": "Room is archived"
+                }
+            }),
+        ),
+        (
+            409u16,
+            json!({
+                "error": {
+                    "code": "tainted_room_confirmation_required",
+                    "message": "Owner confirmation required for tainted room"
+                }
+            }),
+        ),
+        (
+            409u16,
+            json!({
+                "error": {
+                    "code": "scope_paused",
+                    "message": "Bot scope is paused"
+                }
+            }),
+        ),
+    ])));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_srv = seen.clone();
+    let replies_srv = replies.clone();
+    let server = tokio::spawn(async move {
+        for _ in 0..10 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).await.unwrap();
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().unwrap().to_string();
+            let target = parts.next().unwrap().to_string();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut buf = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut buf).await.unwrap();
+            }
+            let body = if buf.is_empty() {
+                None
+            } else {
+                serde_json::from_slice::<Value>(&buf).ok()
+            };
+            seen_srv.lock().await.push((method, target, body));
+            let (status, payload) = replies_srv.lock().await.pop_front().unwrap();
+            let mut stream = reader.into_inner();
+            write_json(&mut stream, status, &payload).await.unwrap();
+        }
+    });
+
+    let client = make_client(&format!("http://127.0.0.1:{}", addr.port()), TEST_TOKEN);
+
+    assert!(matches!(
+        client
+            .delegate_bot_af(
+                "bot-1",
+                &desk_protocol::BotDelegateAfRequest {
+                    task: "   ".to_string(),
+                    project_id: "proj-1".to_string(),
+                    composition: None,
+                    conversation_id: None,
+                },
+            )
+            .await,
+        Err(DeskError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        client
+            .delegate_room_af(
+                "../bad",
+                &desk_protocol::RoomDelegateAfRequest {
+                    task: "Fix bug".to_string(),
+                    project_id: "proj-1".to_string(),
+                    composition: None,
+                    bot_id: None,
+                },
+            )
+            .await,
+        Err(DeskError::InvalidConfig(_))
+    ));
+
+    let bot_ok = client
+        .delegate_bot_af(
+            "bot/1",
+            &desk_protocol::BotDelegateAfRequest {
+                task: "  Implement feature  ".to_string(),
+                project_id: "  proj-1  ".to_string(),
+                composition: Some("  builtin:solo  ".to_string()),
+                conversation_id: Some("  conv-7  ".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bot_ok,
+        desk_protocol::DelegateAfOutcome::Delegated {
+            af_run_id: Some("run-af-1".to_string()),
+            branch: "feat/bot-task".to_string(),
+        }
+    );
+
+    let bot_fallback = client
+        .delegate_bot_af(
+            "bot-1",
+            &desk_protocol::BotDelegateAfRequest {
+                task: "Check logs".to_string(),
+                project_id: "proj-1".to_string(),
+                composition: Some("   ".to_string()),
+                conversation_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        bot_fallback,
+        desk_protocol::DelegateAfOutcome::NotDelegated {
+            reason: "Prefill required".to_string(),
+        }
+    );
+
+    for (expected_status, expected_code) in [
+        (409, "approval_required"),
+        (409, "bot_not_active"),
+        (403, "af_delegate_denied"),
+        (409, "estop_active"),
+    ] {
+        let refused = client
+            .delegate_bot_af(
+                "bot-1",
+                &desk_protocol::BotDelegateAfRequest {
+                    task: "Task".to_string(),
+                    project_id: "proj-1".to_string(),
+                    composition: None,
+                    conversation_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        match refused {
+            desk_protocol::DelegateAfOutcome::Refused { status, code, .. } => {
+                assert_eq!(status, expected_status);
+                assert_eq!(code.as_deref(), Some(expected_code));
+            }
+            other => panic!("expected refused outcome, got {other:?}"),
+        }
+    }
+
+    let room_ok = client
+        .delegate_room_af(
+            "room-9",
+            &desk_protocol::RoomDelegateAfRequest {
+                task: "Fix tests".to_string(),
+                project_id: "proj-2".to_string(),
+                composition: Some("custom:team".to_string()),
+                bot_id: Some("bot-member".to_string()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        room_ok,
+        desk_protocol::DelegateAfOutcome::Delegated {
+            af_run_id: Some("run-af-room-2".to_string()),
+            branch: "feat/room-task".to_string(),
+        }
+    );
+
+    for expected_code in [
+        "room_archived",
+        "tainted_room_confirmation_required",
+        "scope_paused",
+    ] {
+        let refused = client
+            .delegate_room_af(
+                "room-9",
+                &desk_protocol::RoomDelegateAfRequest {
+                    task: "Fix tests".to_string(),
+                    project_id: "proj-2".to_string(),
+                    composition: None,
+                    bot_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        match refused {
+            desk_protocol::DelegateAfOutcome::Refused { status, code, .. } => {
+                assert_eq!(status, 409);
+                assert_eq!(code.as_deref(), Some(expected_code));
+            }
+            other => panic!("expected room refused outcome, got {other:?}"),
+        }
+    }
+
+    server.await.unwrap();
+    let recorded = seen.lock().await;
+    assert_eq!(recorded.len(), 10);
+    assert_eq!(recorded[0].0, "POST");
+    assert_eq!(recorded[0].1, "/api/bots/bot%2F1/delegate-af");
+    assert_eq!(
+        recorded[0].2,
+        Some(json!({
+            "task": "Implement feature",
+            "projectId": "proj-1",
+            "composition": "builtin:solo",
+            "conversationId": "conv-7"
+        }))
+    );
+    assert_eq!(
+        recorded[1].2,
+        Some(json!({
+            "task": "Check logs",
+            "projectId": "proj-1"
+        }))
+    );
+    assert_eq!(recorded[6].0, "POST");
+    assert_eq!(recorded[6].1, "/api/rooms/room-9/delegate-af");
+    assert_eq!(
+        recorded[6].2,
+        Some(json!({
+            "task": "Fix tests",
+            "projectId": "proj-2",
+            "composition": "custom:team",
+            "botId": "bot-member"
+        }))
+    );
+    assert_eq!(
+        recorded[7].2,
+        Some(json!({
+            "task": "Fix tests",
+            "projectId": "proj-2"
+        }))
+    );
+}
+
+#[tokio::test]
+async fn delegate_af_timeout_maps_to_timed_out_transport_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    });
+    let client = make_client(&format!("http://127.0.0.1:{}", addr.port()), TEST_TOKEN);
+    let err = client
+        .delegate_bot_af_with_timeout(
+            "bot-slow",
+            &desk_protocol::BotDelegateAfRequest {
+                task: "Slow call".to_string(),
+                project_id: "proj-1".to_string(),
+                composition: None,
+                conversation_id: None,
+            },
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect_err("delayed server should trigger reqwest timeout");
+    match err {
+        DeskError::Transport(msg) => assert!(
+            msg.contains("timed out"),
+            "expected 'timed out' in transport error, got: {msg}"
+        ),
+        other => panic!("expected Transport timeout error, got {other:?}"),
+    }
+    let _ = server.await;
 }

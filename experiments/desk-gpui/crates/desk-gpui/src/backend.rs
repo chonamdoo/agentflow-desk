@@ -791,6 +791,19 @@ pub enum BackendMsg {
         bot_id: String,
         result: Result<desk_protocol::InstallBotSkillReleaseResponse, String>,
     },
+    BotDelegateAfCompositionsLoaded {
+        connection: u64,
+        request: u64,
+        project_id: String,
+        result: Result<Box<desk_protocol::AfCompositionListResponse>, String>,
+    },
+    BotDelegateAfCompleted {
+        connection: u64,
+        request: u64,
+        target_is_room: bool,
+        target_id: String,
+        result: Result<desk_protocol::DelegateAfOutcome, String>,
+    },
     BotCreateOptionsLoaded {
         request_seq: u64,
         connection_cycle: u64,
@@ -5769,7 +5782,11 @@ impl BackendController {
                     .cloned()
             };
             let result = match client {
-                Some(client) => client.revise_swarm_batch(&project_id, &batch_id, &req).await,
+                Some(client) => {
+                    client
+                        .revise_swarm_batch(&project_id, &batch_id, &req)
+                        .await
+                }
                 None => Err(desk_protocol::DeskError::SessionRevoked),
             };
             let _ = backend
@@ -9936,6 +9953,127 @@ impl BackendController {
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn load_bot_delegate_compositions(
+        &self,
+        connection: u64,
+        request: u64,
+        project_id: String,
+    ) {
+        let slot = self.client_slot.lock().expect("client slot");
+        if self.connection_generation() != connection {
+            return;
+        }
+        let client = slot.clone();
+        drop(slot);
+        let tx = self.ui_tx.clone();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::BotDelegateAfCompositionsLoaded {
+                connection,
+                request,
+                project_id,
+                result: Err("Not connected to server".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .list_af_compositions(&project_id)
+                .await
+                .map(Box::new)
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::BotDelegateAfCompositionsLoaded {
+                    connection,
+                    request,
+                    project_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn delegate_bot_af(
+        &self,
+        connection: u64,
+        request: u64,
+        bot_id: String,
+        req: desk_protocol::BotDelegateAfRequest,
+    ) {
+        let slot = self.client_slot.lock().expect("client slot");
+        if self.connection_generation() != connection {
+            return;
+        }
+        let client = slot.clone();
+        drop(slot);
+        let tx = self.ui_tx.clone();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::BotDelegateAfCompleted {
+                connection,
+                request,
+                target_is_room: false,
+                target_id: bot_id,
+                result: Err("Not connected to server".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .delegate_bot_af(&bot_id, &req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::BotDelegateAfCompleted {
+                    connection,
+                    request,
+                    target_is_room: false,
+                    target_id: bot_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn delegate_room_af(
+        &self,
+        connection: u64,
+        request: u64,
+        room_id: String,
+        req: desk_protocol::RoomDelegateAfRequest,
+    ) {
+        let slot = self.client_slot.lock().expect("client slot");
+        if self.connection_generation() != connection {
+            return;
+        }
+        let client = slot.clone();
+        drop(slot);
+        let tx = self.ui_tx.clone();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::BotDelegateAfCompleted {
+                connection,
+                request,
+                target_is_room: true,
+                target_id: room_id,
+                result: Err("Not connected to server".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .delegate_room_af(&room_id, &req)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::BotDelegateAfCompleted {
+                    connection,
+                    request,
+                    target_is_room: true,
+                    target_id: room_id,
+                    result,
+                })
+                .await;
         });
     }
 

@@ -163,9 +163,9 @@ pub use bots::{
     BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
     BotBrowserWallResolveRequest, BotBrowserWallResolveResponse, BotBundlePreviewRequest,
     BotCapability, BotCapabilityInput, BotChatMessage, BotChatSendRequest, BotChatSendResponse,
-    BotChatWorkRef, BotCreateImportCandidate, BotCreateOptionsResponse, BotDeliverableSummary,
-    BotDetail, BotEphemeralSession, BotExecHostOption, BotGuard, BotImportPreviewMeta,
-    BotImportPreviewResponse, BotIntegrationAuthKind, BotIntegrationRecord,
+    BotChatWorkRef, BotCreateImportCandidate, BotCreateOptionsResponse, BotDelegateAfRequest,
+    BotDeliverableSummary, BotDetail, BotEphemeralSession, BotExecHostOption, BotGuard,
+    BotImportPreviewMeta, BotImportPreviewResponse, BotIntegrationAuthKind, BotIntegrationRecord,
     BotIntegrationsResponse, BotLinkPreviewRequest, BotMemoryNote, BotMessagePhase,
     BotMessagesPage, BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRolePack,
     BotRolePackSkillSummary, BotRoutineDryRunPreview, BotRoutineDryRunResponse, BotRoutineSummary,
@@ -174,14 +174,15 @@ pub use bots::{
     BotTemplatePreviewRequest, BotTemplatePreviewResponse, BotTemplateTrigger,
     BotTemplatesResponse, BotToneFile, BotUsageSummary, BotVaultCredentialRef, BotsStatus,
     CommitPackInstallRequest, CommitPackInstallResponse, CreateBotRequest, CreateBotRoutineRequest,
-    CreateInstallApprovalRequest, EffectiveWriteScopeView, ForcedInstallDefaults,
-    ImportBotSkillZipRequest, ImportBotSkillZipResponse, ImportBundleFile,
+    CreateInstallApprovalRequest, DelegateAfOutcome, DelegateAfResponse, EffectiveWriteScopeView,
+    ForcedInstallDefaults, ImportBotSkillZipRequest, ImportBotSkillZipResponse, ImportBundleFile,
     InstallApprovalApproveResponse, InstallApprovalCreateResponse, InstallApprovalRecord,
     InstallBotSkillReleaseRequest, InstallBotSkillReleaseResponse, InstallIntentPreview,
     InstallLossReport, InstallPackPreviewPayload, InstallPreviewFinding, McpSlotMapping,
-    PatchBotRoutineRequest, RemoveBotToneResponse, RoutineQuietHours, SplitAgentPreview,
-    ToolOutputBlobResponse, UnpinBotSkillResponse, UploadBotToneRequest, UploadBotToneResult,
-    is_final_phase, merge_bot_chat_messages_preserving_revision, should_replace_bot_message,
+    PatchBotRoutineRequest, RemoveBotToneResponse, RoomDelegateAfRequest, RoutineQuietHours,
+    SplitAgentPreview, ToolOutputBlobResponse, UnpinBotSkillResponse, UploadBotToneRequest,
+    UploadBotToneResult, is_final_phase, merge_bot_chat_messages_preserving_revision,
+    should_replace_bot_message,
 };
 pub use client::{
     DeskClient, FactorySettings, SelfImprovementLesson, SelfImprovementProjectState,
@@ -339,9 +340,9 @@ pub use orchestration::{
     HomeProjectRequestResponse, SwarmBatchDecisionAction, SwarmBatchDecisionResponse,
     SwarmBatchDetail, SwarmBatchDispatchError, SwarmBatchIntegration, SwarmBatchListResponse,
     SwarmBatchRealtimeEvent, SwarmBatchRetryResponse, SwarmBatchReviseRequest,
-    SwarmBatchReviseResponse, SwarmBatchReviseSliceRequest, SwarmBatchScope,
-    SwarmBatchSliceDetail, SwarmBatchSliceOutcome, SwarmBatchSliceStatus, SwarmBatchState,
-    SwarmBatchStateFilter, SwarmDecision, normalize_retry_slice_refs,
+    SwarmBatchReviseResponse, SwarmBatchReviseSliceRequest, SwarmBatchScope, SwarmBatchSliceDetail,
+    SwarmBatchSliceOutcome, SwarmBatchSliceStatus, SwarmBatchState, SwarmBatchStateFilter,
+    SwarmDecision, normalize_retry_slice_refs,
 };
 pub use personal_connections::{
     PersonalAffectedLink, PersonalBotSummary, PersonalChatAnswer, PersonalChatItem,
@@ -434,9 +435,7 @@ pub use sessions::{
     SendMessageModelSelection, StartSessionIssueRef, StartSessionOutcome, StartSessionRequest,
     UpdateSessionRequest, WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
 };
-pub use sessions_promote::{
-    PromoteSessionRequest, PromoteSessionResponse, PromoteSessionTarget,
-};
+pub use sessions_promote::{PromoteSessionRequest, PromoteSessionResponse, PromoteSessionTarget};
 pub use settings_ext::{
     ACCOUNT_FAILOVER_MAX_PROACTIVE_PCT, ACCOUNT_FAILOVER_MIN_PROACTIVE_PCT, ActiveImageEngine,
     AppearanceSettings, AutomationsSettings, AutonomySettings, CompactionSettings,
