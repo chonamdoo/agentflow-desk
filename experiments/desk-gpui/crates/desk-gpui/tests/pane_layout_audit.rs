@@ -4434,6 +4434,7 @@ fn measure_inbox_pane(
             project_id: Some("p-1".to_string()),
             session_id: Some("s-1".to_string()),
             request_id: Some("req-1".to_string()),
+            is_factory_paused: false,
         }]);
         pane.selected_item_id = Some("inbox-1".to_string());
         pane

@@ -18632,6 +18632,7 @@ impl DeskApp {
                 project_id: item.project_id.clone(),
                 session_id: item.session_id.clone(),
                 request_id: item.request_id.clone(),
+                is_factory_paused: item.is_factory_paused_notice(),
             })
             .collect();
 
@@ -29365,6 +29366,7 @@ mod tests {
             project_id: None,
             session_id: sid.map(str::to_string),
             request_id: Some(format!("req-{id}")),
+            is_factory_paused: false,
         };
 
         let items = vec![
@@ -31517,6 +31519,7 @@ mod tests {
             project_id: None,
             session_id: None,
             request_id: None,
+            is_factory_paused: false,
         };
         assert!(!has_unread_confirm_notifications(0, &[closed_item]));
 
@@ -31530,6 +31533,7 @@ mod tests {
             project_id: None,
             session_id: None,
             request_id: None,
+            is_factory_paused: false,
         };
         assert!(has_unread_confirm_notifications(0, &[unread_message]));
     }

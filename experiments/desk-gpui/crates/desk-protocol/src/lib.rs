@@ -301,10 +301,12 @@ pub use ops_studios::{
     FactoryWorkerRefusal, FactoryWorkerStatus, GitCommitRequest, GitCommitResponse, GitPushRequest,
     GitPushResponse, GithubConnectionStatus, GithubIssueRecord, GithubIssuesResponse,
     GithubPrRecord, GithubPrsResponse, GithubSyncStatusRecord, IncidentActionResponse,
-    IncidentRecordEntry, IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
-    ProjectVisionResponse, ProjectVisionSave, RunAutomationOutcome, ScorecardParticipantRow,
-    SkippedAutomation, StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord,
-    StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest, parse_vision_conflict,
+    IncidentRecordEntry, IncidentsStoreResponse, MergeGithubPrResponse, PostMergeHumanReason,
+    PostMergeResult, PostMergeRevert, PostMergeRevertCheck, PostMergeSignalSource, PostMergeState,
+    PostMergeWatchSettings, ProjectAutomationSettings, ProjectVisionResponse, ProjectVisionSave,
+    RunAutomationOutcome, ScorecardParticipantRow, SkippedAutomation, StartThinkSessionRequest,
+    StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, UpdateAutomationRequest,
+    UpsertGithubIssueRequest, parse_vision_conflict,
 };
 pub use orchestration::{
     ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestBody,

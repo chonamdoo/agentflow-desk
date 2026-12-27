@@ -522,6 +522,7 @@ fn view_of(record: &SessionToolApprovalRecord) -> InboxItemView {
         project_id: record.project_id.clone(),
         session_id: Some(record.session_id.clone()),
         request_id: Some(record.request_id.clone()),
+        is_factory_paused: false,
     }
 }
 
