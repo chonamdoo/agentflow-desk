@@ -700,6 +700,11 @@ pub enum BackendMsg {
     },
     RoomCreated(Result<RoomSummary, String>),
     RoomActionResult(Result<RoomDetail, String>),
+    RoomMembersSaved {
+        room_id: String,
+        request_id: u64,
+        result: Result<RoomDetail, String>,
+    },
     RoomCardCommitted {
         card_id: String,
         fallback_bot_id: Option<String>,
@@ -841,6 +846,9 @@ pub enum BackendMsg {
         progress: Option<BotChatProgress>,
     },
     BotScopeChanged(String),
+    BotMemoryChanged {
+        bot_id: String,
+    },
     BotPageChanged {
         bot_id: String,
         page_id: String,
@@ -1290,6 +1298,62 @@ pub enum BackendMsg {
     },
 }
 
+const ROOM_MEMBERS_OFFLINE_MESSAGE: &str =
+    "서버와 연결이 끊겨 저장하지 못했어요. 다시 연결되면 저장해 주세요.";
+
+fn room_members_refusal(err: &DeskError) -> String {
+    let reason = match err.api_error_code().as_deref() {
+        Some("room_coordinator_not_member") => {
+            "그룹을 이끄는 봇이 그사이 바뀌었어요. 다시 저장해 주세요."
+        }
+        Some("room_turn_active") => {
+            "지금 답하고 있는 봇은 뺄 수 없어요. 답이 끝난 뒤 다시 저장해 주세요."
+        }
+        Some("room_member_not_found") => {
+            "고른 봇 가운데 없어진 봇이 있어요. 그 봇을 빼고 다시 저장해 주세요."
+        }
+        Some("room_member_not_eligible") => {
+            "그룹에 들어올 수 없는 봇이 있어요. 그 봇을 빼고 다시 저장해 주세요."
+        }
+        Some("scope_paused") => {
+            "그룹을 이끌 봇이 멈춰 있어요. 그 봇을 다시 켜거나 빼고 저장해 주세요."
+        }
+        _ => {
+            return match err.refusal_message() {
+                Some(detail) => format!("그룹을 저장하지 못했어요. {detail}"),
+                None => "그룹을 저장하지 못했어요. 잠시 후 다시 시도해 주세요.".to_string(),
+            };
+        }
+    };
+    reason.to_string()
+}
+
+fn safe_bot_memory_load_error(err: &DeskError) -> String {
+    match err {
+        DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked => {
+            "세션이 만료되었습니다. 다시 연결해 주세요.".to_string()
+        }
+        _ if err.is_forbidden() => "메모리 접근 권한이 없습니다.".to_string(),
+        _ => match err.refusal_message() {
+            Some(detail) => format!("메모리를 불러오지 못했어요. {detail}"),
+            None => "메모리를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.".to_string(),
+        },
+    }
+}
+
+fn safe_room_read_error(err: &DeskError) -> String {
+    match err {
+        DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked => {
+            "세션이 만료되었습니다. 다시 연결해 주세요.".to_string()
+        }
+        _ if err.is_forbidden() => "이 방에 접근할 권한이 없습니다.".to_string(),
+        _ => match err.refusal_message() {
+            Some(detail) => format!("그룹 정보를 불러오지 못했어요. {detail}"),
+            None => "그룹 정보를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.".to_string(),
+        },
+    }
+}
+
 impl BackendMsg {
     fn is_connection_scoped(&self) -> bool {
         matches!(
@@ -1315,12 +1379,14 @@ impl BackendMsg {
                 | Self::RoomRead { .. }
                 | Self::RoomHoldResult(..)
                 | Self::RoomActionResult(_)
+                | Self::RoomMembersSaved { .. }
                 | Self::RoomMessagesPageLoaded { .. }
                 | Self::RoomCardCommitted { .. }
                 | Self::RoomCreated(_)
                 | Self::RoomArchived { .. }
                 | Self::BotModelPatchFailed { .. }
                 | Self::BotPagesLoaded { .. }
+                | Self::BotMemoryChanged { .. }
                 | Self::BotPageChanged { .. }
                 | Self::BotPageRevoked { .. }
                 | Self::BotDashboardLoaded { .. }
@@ -7886,7 +7952,7 @@ impl BackendController {
                     Ok(list) => (Ok(list), false),
                     Err(err) => {
                         let forbidden = err.is_forbidden();
-                        (Err(err.to_string()), forbidden)
+                        (Err(safe_bot_memory_load_error(&err)), forbidden)
                     }
                 },
                 None => (Err("Nara 서버에 연결되지 않았습니다.".to_string()), false),
@@ -10841,12 +10907,7 @@ impl BackendController {
                     })
                     .await;
             }
-            let result = res.map_err(|e| match e {
-                DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked => {
-                    "세션이 만료되었습니다. 다시 연결해 주세요.".to_string()
-                }
-                error => error.to_string(),
-            });
+            let result = res.map_err(|e| safe_room_read_error(&e));
             let can_read_page = result.is_ok();
             let message = match revision {
                 Some(revision) => BackendMsg::RoomRead {
@@ -11140,17 +11201,30 @@ impl BackendController {
         });
     }
 
-    pub fn update_room(&self, room_id: String, req: UpdateRoomRequest) {
+    pub fn update_room_members(&self, room_id: String, req: UpdateRoomRequest, request_id: u64) {
         let (client, tx) = self.scoped_client();
-        let Some(client) = client else {
-            return;
-        };
         self.runtime.spawn(async move {
-            let res = client
+            let Some(client) = client else {
+                let _ = tx
+                    .send(BackendMsg::RoomMembersSaved {
+                        room_id,
+                        request_id,
+                        result: Err(ROOM_MEMBERS_OFFLINE_MESSAGE.to_string()),
+                    })
+                    .await;
+                return;
+            };
+            let result = client
                 .update_room(&room_id, &req)
                 .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::RoomActionResult(res)).await;
+                .map_err(|err| room_members_refusal(&err));
+            let _ = tx
+                .send(BackendMsg::RoomMembersSaved {
+                    room_id,
+                    request_id,
+                    result,
+                })
+                .await;
             if let Ok(rooms) = client.list_rooms(None).await {
                 let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
             }
@@ -13001,6 +13075,10 @@ pub fn map_realtime_notice_to_backend_msg(
                 page_id,
                 revoked,
             }),
+        }),
+        RealtimeNotice::BotMemoryUpdated { bot_id, .. } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::BotMemoryChanged { bot_id }),
         }),
         RealtimeNotice::BotBrowserStep(ev) => Some(BackendMsg::Scoped {
             connection,
@@ -17647,6 +17725,107 @@ Idle: 2
     }
 
     #[test]
+    fn bot_memory_updated_notice_is_scoped_to_connection_epoch() {
+        let notice = || RealtimeNotice::BotMemoryUpdated {
+            bot_id: "bot-2".to_string(),
+            event_type: "bot.memory.changed".to_string(),
+        };
+        let mapped = map_realtime_notice_to_backend_msg(notice(), 7).expect("mapped notice");
+        assert!(matches!(
+            &mapped,
+            BackendMsg::Scoped { connection: 7, msg }
+                if matches!(
+                    msg.as_ref(),
+                    BackendMsg::BotMemoryChanged { bot_id } if bot_id == "bot-2"
+                )
+        ));
+        assert!(mapped.for_connection(8).is_none());
+        let same = map_realtime_notice_to_backend_msg(notice(), 7).expect("mapped notice");
+        assert!(matches!(
+            same.for_connection(7),
+            Some(BackendMsg::BotMemoryChanged { bot_id }) if bot_id == "bot-2"
+        ));
+    }
+
+    #[test]
+    fn room_members_refusal_maps_codes_and_masks_raw_http_errors() {
+        let http = |status, message: &str| DeskError::HttpStatus {
+            status,
+            message: message.to_string(),
+        };
+        assert_eq!(
+            room_members_refusal(&http(
+                400,
+                r#"{"error":{"code":"room_member_not_found","message":"missing"}}"#
+            )),
+            "고른 봇 가운데 없어진 봇이 있어요. 그 봇을 빼고 다시 저장해 주세요."
+        );
+        assert_eq!(
+            room_members_refusal(&http(
+                409,
+                r#"{"error":{"code":"room_turn_active","message":"active"}}"#
+            )),
+            "지금 답하고 있는 봇은 뺄 수 없어요. 답이 끝난 뒤 다시 저장해 주세요."
+        );
+        assert_eq!(
+            room_members_refusal(&http(500, "<html>secret stack trace</html>")),
+            "그룹을 저장하지 못했어요. 잠시 후 다시 시도해 주세요."
+        );
+        let sanitized = room_members_refusal(&http(
+            400,
+            r#"{"error":{"code":"invalid_request","message":"그룹 이름이 너무 길어요"}}"#,
+        ));
+        assert_eq!(
+            sanitized,
+            "그룹을 저장하지 못했어요. 그룹 이름이 너무 길어요"
+        );
+    }
+
+    #[test]
+    fn auto_refetch_errors_mask_malformed_json_html_and_secrets() {
+        let http = |status, message: &str| DeskError::HttpStatus {
+            status,
+            message: message.to_string(),
+        };
+        let secret = "sk-secret-token-value-12345";
+        for err in [
+            http(500, &format!("<html>trace {secret}</html>")),
+            http(502, &format!("{{bad-json {secret}")),
+            http(
+                400,
+                &format!(r#"{{"error":{{"code":"internal","message":"Bearer {secret}"}}}}"#),
+            ),
+            http(
+                403,
+                &format!(r#"{{"error":{{"code":"forbidden","message":"{secret}"}}}}"#),
+            ),
+        ] {
+            let room_msg = safe_room_read_error(&err);
+            let mem_msg = safe_bot_memory_load_error(&err);
+            assert!(!room_msg.contains(secret), "{room_msg}");
+            assert!(!mem_msg.contains(secret), "{mem_msg}");
+            assert!(!room_msg.contains("<html"), "{room_msg}");
+            assert!(!mem_msg.contains("<html"), "{mem_msg}");
+        }
+        assert_eq!(
+            safe_room_read_error(&http(500, "{broken")),
+            "그룹 정보를 불러오지 못했어요. 잠시 후 다시 시도해 주세요."
+        );
+        assert_eq!(
+            safe_bot_memory_load_error(&http(500, "{broken")),
+            "메모리를 불러오지 못했어요. 잠시 후 다시 시도해 주세요."
+        );
+        assert_eq!(
+            safe_room_read_error(&DeskError::SessionRevoked),
+            "세션이 만료되었습니다. 다시 연결해 주세요."
+        );
+        assert_eq!(
+            safe_bot_memory_load_error(&http(403, "forbidden raw")),
+            "메모리 접근 권한이 없습니다."
+        );
+    }
+
+    #[test]
     fn personal_capability_changed_notice_maps_and_respects_connection_epoch() {
         let mapped =
             map_realtime_notice_to_backend_msg(RealtimeNotice::PersonalCapabilityChanged, 7);
@@ -19370,6 +19549,11 @@ Idle: 2
             BackendMsg::RoomsLoaded(old_result()),
             BackendMsg::RoomDetailLoaded(old_result()),
             BackendMsg::RoomActionResult(old_result()),
+            BackendMsg::RoomMembersSaved {
+                room_id: "room-1".to_string(),
+                request_id: 1,
+                result: old_result(),
+            },
             BackendMsg::RoomMessagesPageLoaded {
                 room_id: "room-1".to_string(),
                 before_seq: None,
@@ -19388,6 +19572,9 @@ Idle: 2
             BackendMsg::BotModelPatchFailed {
                 bot_id: "bot-1".to_string(),
                 message: "old connection".to_string(),
+            },
+            BackendMsg::BotMemoryChanged {
+                bot_id: "bot-1".to_string(),
             },
             BackendMsg::BotPageChanged {
                 bot_id: "bot-1".to_string(),

@@ -95,6 +95,9 @@ pub mod review_slots_layout;
 #[path = "../room_composer_layout.rs"]
 pub mod room_composer_layout;
 #[cfg(unix)]
+#[path = "../room_name_edit_real_server_journey.rs"]
+pub mod room_name_edit_real_server_journey;
+#[cfg(unix)]
 #[path = "../room_status_meta_real_server_journey.rs"]
 pub mod room_status_meta_real_server_journey;
 #[cfg(unix)]

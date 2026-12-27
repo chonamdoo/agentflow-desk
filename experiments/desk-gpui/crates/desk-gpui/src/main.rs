@@ -69,6 +69,7 @@ mod realtime_sync_regressions;
 pub(crate) mod remote_attach;
 pub(crate) mod reports_pane;
 mod review_outcomes;
+pub(crate) mod room_name_edit;
 pub(crate) mod room_outbox;
 pub(crate) mod routine_modal;
 #[cfg(feature = "test-support")]
@@ -4534,8 +4535,8 @@ impl DeskApp {
                     on_halt_room: Arc::new(move |room_id| {
                         backend_for_room_halt.stop_room(room_id);
                     }),
-                    on_update_room: Arc::new(move |room_id, req| {
-                        backend_for_room_update.update_room(room_id, req);
+                    on_update_room: Arc::new(move |room_id, req, request_id| {
+                        backend_for_room_update.update_room_members(room_id, req, request_id);
                     }),
                     on_archive_room: Arc::new(move |room_id| {
                         backend_for_room_archive.archive_room(room_id);
@@ -12779,6 +12780,23 @@ impl DeskApp {
                     self.handle_backend_msg(BackendMsg::RoomDetailLoaded(detail), session_slot, cx);
                 }
             }
+            BackendMsg::RoomMembersSaved {
+                room_id,
+                request_id,
+                result,
+            } => {
+                let refused = result.as_ref().err().cloned();
+                let refresh_room = result.is_err() && self.surface_state.connection.connected;
+                if result.is_ok() {
+                    self.handle_backend_msg(BackendMsg::RoomActionResult(result), session_slot, cx);
+                }
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.finish_room_members_save(&room_id, request_id, refused, cx);
+                });
+                if refresh_room {
+                    self.read_room(room_id, cx);
+                }
+            }
             BackendMsg::RoomDetailLoaded(result) | BackendMsg::RoomActionResult(result) => {
                 match result {
                     Ok(detail) => {
@@ -13628,6 +13646,14 @@ impl DeskApp {
                 forbidden,
                 patch_receipt,
             } => {
+                let load_succeeded = result.is_ok();
+                let can_refresh_mem =
+                    SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+                        self.center_mode,
+                        self.active_bot_id.as_deref(),
+                        &bot_id,
+                    );
+                let mut follow_up_serial = None;
                 self.bots_pane.update(cx, |pane, cx| {
                     let mapped = result.map_err(|msg| {
                         if forbidden {
@@ -13645,8 +13671,20 @@ impl DeskApp {
                         mapped,
                         patch_receipt,
                     );
+                    if load_succeeded && can_refresh_mem && pane.viewing_page_library_for(&bot_id) {
+                        follow_up_serial = pane
+                            .memory_panel
+                            .take_pending_realtime_refresh(&bot_id, serial);
+                    } else if pane.memory_panel.bot_id.as_deref() == Some(bot_id.as_str())
+                        && pane.memory_panel.serial == serial
+                    {
+                        pane.memory_panel.pending_realtime_refresh = false;
+                    }
                     cx.notify();
                 });
+                if let Some(next_serial) = follow_up_serial {
+                    self.backend.load_bot_memory(bot_id, true, next_serial);
+                }
             }
             BackendMsg::BotMemoryMutationFailed {
                 bot_id,
@@ -13677,6 +13715,12 @@ impl DeskApp {
                         edit_note_id.as_deref(),
                         &err,
                     );
+                    if refetch_serial.is_none()
+                        && pane.memory_panel.bot_id.as_deref() == Some(bot_id.as_str())
+                        && pane.memory_panel.serial == serial
+                    {
+                        pane.memory_panel.pending_realtime_refresh = false;
+                    }
                     cx.notify();
                 });
                 if let Some(next_serial) = refetch_serial {
@@ -14683,6 +14727,22 @@ impl DeskApp {
                     &bot_id,
                 ) {
                     self.backend.refresh_bot_scope(bot_id);
+                } else {
+                    self.hydration.bots_dirty = true;
+                }
+            }
+            BackendMsg::BotMemoryChanged { bot_id } => {
+                if SecondaryHydrationTracker::should_fetch_bot_scope_in_background(
+                    self.center_mode,
+                    self.active_bot_id.as_deref(),
+                    &bot_id,
+                ) {
+                    let memory_refresh = self
+                        .bots_pane
+                        .update(cx, |pane, _| pane.begin_memory_refresh_for_bot(&bot_id));
+                    if let Some(serial) = memory_refresh {
+                        self.backend.load_bot_memory(bot_id, true, serial);
+                    }
                 } else {
                     self.hydration.bots_dirty = true;
                 }
