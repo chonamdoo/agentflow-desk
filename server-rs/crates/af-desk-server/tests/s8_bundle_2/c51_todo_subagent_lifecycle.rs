@@ -1375,6 +1375,52 @@ async fn spawn_subagent_server(root: &Path, cli: &Path) -> (tokio::process::Chil
 }
 
 #[cfg(unix)]
+fn stop_recorded_pids(pid_file: &Path) {
+    let Ok(raw) = fs::read_to_string(pid_file) else {
+        return;
+    };
+    let pids: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && line.chars().all(|c| c.is_ascii_digit()))
+        .map(ToString::to_string)
+        .collect();
+    let is_alive = |pid: &str| {
+        std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let wait_dead = |pid: &str, timeout: Duration| {
+        let deadline = std::time::Instant::now() + timeout;
+        while is_alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    for pid in &pids {
+        if !is_alive(pid) {
+            continue;
+        }
+        wait_dead(pid, Duration::from_millis(500));
+        if is_alive(pid) {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", pid])
+                .stderr(std::process::Stdio::null())
+                .status();
+            wait_dead(pid, Duration::from_secs(2));
+        }
+        if is_alive(pid) {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", pid])
+                .stderr(std::process::Stdio::null())
+                .status();
+            wait_dead(pid, Duration::from_secs(2));
+        }
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn subagent_snapshot_tracks_failure_interrupt_and_restart() {
     for (action, expected) in [
@@ -1388,6 +1434,7 @@ async fn subagent_snapshot_tracks_failure_interrupt_and_restart() {
         write_executable(
             &cli,
             r#"#!/bin/sh
+printf '%s\n' "$$" >> "$0.pids"
 for id in done a b; do
     printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"use-%s","name":"Agent","input":{"description":"Worker %s"}}]}}\n' "$id" "$id"
     printf '{"type":"system","subtype":"task_started","task_id":"task-%s","tool_use_id":"use-%s","task_type":"local_agent"}\n' "$id" "$id"
@@ -1470,6 +1517,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"D
             .expect("reopen");
         let events = db.list_events_after(0, 1000).expect("replay");
         db.close().expect("close");
+        stop_recorded_pids(&cli.with_extension("pids"));
         fs::remove_dir_all(root).expect("cleanup");
         if action == "complete" {
             for item in &mut initial[1..] {

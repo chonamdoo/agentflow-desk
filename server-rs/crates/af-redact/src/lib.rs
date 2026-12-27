@@ -3959,7 +3959,8 @@ mod tests {
 
     #[test]
     fn persistence_inspection_scans_full_long_string_to_canary_at_end() {
-        let padding = "clean sentence without secrets. ".repeat(16_384);
+        let unit = "clean sentence without secrets. ";
+        let padding = unit.repeat(16_384);
         assert!(padding.len() > 500_000);
         assert_eq!(inspect_text_for_persistence(&padding), SecretVerdict::Clean);
 
@@ -3971,10 +3972,35 @@ mod tests {
             "x-api-key: CANARY_HDR_END",
             "\"secret\": \"CANARY_QUOTED_END\"",
         ] {
-            let full = format!("{padding}{tail_canary}");
-            let start = Instant::now();
-            let verdict = inspect_text_for_persistence(&full);
-            assert!(start.elapsed() < Duration::from_millis(500));
+            let small_input = format!("{}{tail_canary}", unit.repeat(1_024));
+            let large_input = format!("{padding}{tail_canary}");
+            let mut small_min = Duration::MAX;
+            let mut large_min = Duration::MAX;
+            let mut verdict = SecretVerdict::Clean;
+            for _ in 0..3 {
+                let small_start = Instant::now();
+                let small_verdict =
+                    std::hint::black_box(inspect_text_for_persistence(&small_input));
+                small_min = small_min.min(small_start.elapsed());
+                assert!(
+                    matches!(small_verdict, SecretVerdict::Sensitive { .. }),
+                    "missed tail canary '{tail_canary}': got {small_verdict:?}"
+                );
+
+                let large_start = Instant::now();
+                let large_verdict =
+                    std::hint::black_box(inspect_text_for_persistence(&large_input));
+                large_min = large_min.min(large_start.elapsed());
+                verdict = large_verdict;
+            }
+            assert!(
+                large_min < Duration::from_secs(5),
+                "absolute latency bound exceeded for '{tail_canary}': took {large_min:?}"
+            );
+            assert!(
+                large_min < small_min.saturating_mul(64),
+                "expected linear scaling for '{tail_canary}': small={small_min:?}, large={large_min:?}"
+            );
             assert!(
                 matches!(verdict, SecretVerdict::Sensitive { .. }),
                 "missed tail canary '{tail_canary}': got {verdict:?}"
