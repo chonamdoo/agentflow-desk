@@ -1155,6 +1155,9 @@ impl DeskDb {
                     return Ok((PreStartTurnOutcome::BlockedByHeld, false));
                 }
                 if !allow_held {
+                    if session.status == "stopped" {
+                        return Ok((PreStartTurnOutcome::BlockedByHeld, false));
+                    }
                     if held_state.as_deref() == Some(HELD_STATE_HELD) {
                         return Ok((PreStartTurnOutcome::Held, false));
                     }

@@ -5756,6 +5756,45 @@ fn queued_input(body: Value) -> Value {
     input
 }
 
+fn lift_queue_metadata(
+    body: &Value,
+    raw_input: &mut Value,
+    include_cmid: bool,
+) -> Result<(), DbError> {
+    let top_cmid = include_cmid
+        .then(|| {
+            body.get("clientMessageId")
+                .or_else(|| body.get("client_message_id"))
+                .cloned()
+        })
+        .flatten();
+    let top_quote_refs = body.get("quoteRefs").cloned();
+    let top_exclude_memory_ids = body.get("excludeMemoryIds").cloned();
+    if let Some(raw_quotes) = top_quote_refs.as_ref().filter(|v| !v.is_null()) {
+        af_desk_db::conversation_recall::parse_and_validate_quote_refs(raw_quotes)?;
+    }
+    if top_exclude_memory_ids.is_some() {
+        af_desk_db::approved_recall::parse_exclude_memory_ids(top_exclude_memory_ids.as_ref())?;
+    }
+    let has_metadata =
+        top_cmid.is_some() || top_quote_refs.is_some() || top_exclude_memory_ids.is_some();
+    if has_metadata && let Value::String(text) = raw_input.clone() {
+        *raw_input = json!({ "text": text });
+    }
+    if let Some(obj) = raw_input.as_object_mut() {
+        if let Some(cmid) = top_cmid {
+            obj.entry("clientMessageId".to_string()).or_insert(cmid);
+        }
+        if let Some(qr) = top_quote_refs {
+            obj.entry("quoteRefs".to_string()).or_insert(qr);
+        }
+        if let Some(ex) = top_exclude_memory_ids {
+            obj.entry("excludeMemoryIds".to_string()).or_insert(ex);
+        }
+    }
+    Ok(())
+}
+
 async fn handle_queue(
     method: &Method,
     sid: String,
@@ -5792,23 +5831,10 @@ async fn handle_queue(
             .get("sender")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        let top_client_message_id = body
-            .get("clientMessageId")
-            .or_else(|| body.get("client_message_id"))
-            .cloned();
-        let top_quote_refs = body.get("quoteRefs").cloned();
-        let top_exclude_memory_ids = body.get("excludeMemoryIds").cloned();
+        let body_meta = body.clone();
         let mut raw_input = queued_input(body);
-        if let Some(obj) = raw_input.as_object_mut() {
-            if let Some(cmid) = top_client_message_id {
-                obj.entry("clientMessageId".to_string()).or_insert(cmid);
-            }
-            if let Some(qr) = top_quote_refs {
-                obj.entry("quoteRefs".to_string()).or_insert(qr);
-            }
-            if let Some(ex) = top_exclude_memory_ids {
-                obj.entry("excludeMemoryIds".to_string()).or_insert(ex);
-            }
+        if let Err(err) = lift_queue_metadata(&body_meta, &mut raw_input, true) {
+            return Some(db_error_response(err, &b1));
         }
         if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&raw_input)
         {
@@ -6142,16 +6168,10 @@ async fn handle_queue(
             if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&body) {
                 return Some(db_error_response(err, &b1));
             }
-            let top_quote_refs = body.get("quoteRefs").cloned();
-            let top_exclude_memory_ids = body.get("excludeMemoryIds").cloned();
+            let body_meta = body.clone();
             let mut raw_input = queued_input(body);
-            if let Some(obj) = raw_input.as_object_mut() {
-                if let Some(qr) = top_quote_refs {
-                    obj.entry("quoteRefs".to_string()).or_insert(qr);
-                }
-                if let Some(ex) = top_exclude_memory_ids {
-                    obj.entry("excludeMemoryIds".to_string()).or_insert(ex);
-                }
+            if let Err(err) = lift_queue_metadata(&body_meta, &mut raw_input, false) {
+                return Some(db_error_response(err, &b1));
             }
             if let Err(resp) = accept_session_material(ctx, &mut raw_input, &sid).await {
                 return Some(*resp);

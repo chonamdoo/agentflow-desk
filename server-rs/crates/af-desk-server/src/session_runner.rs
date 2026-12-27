@@ -2622,7 +2622,6 @@ pub async fn drain_next_queued_turn(
         let sid_next = session_id.to_string();
         tokio::spawn(async move {
             let mut stale_only_redrains = 0usize;
-            const MAX_STALE_ONLY_REDRAINS: usize = 4;
             loop {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 let mut again = false;
@@ -2637,20 +2636,29 @@ pub async fn drain_next_queued_turn(
                     &mut progressed,
                 )
                 .await;
-                if !again {
+                if !next_redrain_allowed(again, progressed, &mut stale_only_redrains) {
                     break;
-                }
-                if progressed {
-                    stale_only_redrains = 0;
-                } else {
-                    stale_only_redrains += 1;
-                    if stale_only_redrains >= MAX_STALE_ONLY_REDRAINS {
-                        break;
-                    }
                 }
             }
         });
     }
+}
+
+pub fn next_redrain_allowed(
+    again: bool,
+    progressed: bool,
+    stale_only_redrains: &mut usize,
+) -> bool {
+    const MAX_STALE_ONLY_REDRAINS: usize = 4;
+    if !again {
+        return false;
+    }
+    if progressed {
+        *stale_only_redrains = 0;
+        return true;
+    }
+    *stale_only_redrains += 1;
+    *stale_only_redrains < MAX_STALE_ONLY_REDRAINS
 }
 
 async fn drain_next_queued_turn_once(

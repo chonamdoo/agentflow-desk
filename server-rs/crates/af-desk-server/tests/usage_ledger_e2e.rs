@@ -2089,6 +2089,171 @@ async fn queued_message_drain_r3_fifo_archive_effort_cmid_and_events() {
 }
 
 #[tokio::test]
+async fn queued_message_drain_r4_stopped_auto_drain_string_input_and_stale_cap() {
+    use std::collections::HashSet;
+
+    use af_desk_db::held_queue::PreStartTurnOutcome;
+
+    let fx = Fixture::start("2026-12-01T00:00:00Z").await;
+    let data_dir = fx.root.join("data");
+    let repo_dir = fx.root.join("repo-drain-r4");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
+    let server_state = fx.server.state();
+    let db = server_state.db.as_ref().expect("db");
+    let session_state = &server_state.batch3_state.session;
+    let realtime = &server_state.batch4_state;
+    let cwd = repo_dir.display().to_string();
+
+    let (s_stopped, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_stopped");
+    let tid = uuid::Uuid::new_v4().to_string();
+    let iid = uuid::Uuid::new_v4().to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET status = 'stopped' WHERE id = ?1",
+            [&s_stopped.id],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) VALUES (?1, ?2, ?3, 'queued', '2026-12-01T10:00:00Z', 'messages')",
+            af_desk_db::rusqlite::params![&s_stopped.id, &tid, &s_stopped.id],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, 'user_message', 'completed', ?5, '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z')",
+            af_desk_db::rusqlite::params![
+                &s_stopped.id,
+                &iid,
+                &s_stopped.id,
+                &tid,
+                json!({ "id": &iid, "kind": "user_message", "status": "completed", "input": { "text": "stopped-auto", "attachments": [], "origin": "owner" } }).to_string()
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed stopped auto turn");
+    let (auto_outcome, _) = db
+        .start_queued_session_turn_checked(
+            (&s_stopped.id, &s_stopped.id, &tid),
+            false,
+            &HashSet::new(),
+            false,
+            None,
+        )
+        .expect("auto drain on stopped session");
+    assert_eq!(auto_outcome, PreStartTurnOutcome::BlockedByHeld);
+    assert_eq!(
+        db.list_turns(&s_stopped.id).expect("turns")[0].status,
+        "queued"
+    );
+    af_desk_server::session_runner::drain_next_queued_turn(
+        db,
+        session_state,
+        realtime,
+        &data_dir,
+        &s_stopped.id,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        db.list_turns(&s_stopped.id).expect("turns")[0].status,
+        "queued"
+    );
+
+    let (s_str, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_str");
+    for bad_body in [
+        json!({ "input": "hello", "excludeMemoryIds": 123 }),
+        json!({ "input": "hello", "quoteRefs": 123 }),
+    ] {
+        let (st, resp) = fx
+            .request(
+                Method::POST,
+                &format!("/api/sessions/{}/queue", s_str.id),
+                Some(bad_body),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    }
+    assert!(
+        db.list_queued_messages(&s_str.id)
+            .expect("empty")
+            .is_empty()
+    );
+    let (st_ok, created_ok) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{}/queue", s_str.id),
+            Some(json!({ "input": "hello" })),
+        )
+        .await;
+    assert_eq!(st_ok, StatusCode::CREATED, "{created_ok}");
+    let qid = created_ok["message"]["id"]
+        .as_str()
+        .expect("qid")
+        .to_string();
+    for bad_patch in [
+        json!({ "input": "hello edited", "excludeMemoryIds": 123 }),
+        json!({ "input": "hello edited", "quoteRefs": 123 }),
+    ] {
+        let (st, resp) = fx
+            .request(
+                Method::PATCH,
+                &format!("/api/sessions/{}/queue/{qid}", s_str.id),
+                Some(bad_patch),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    }
+    assert_eq!(
+        db.list_queued_messages(&s_str.id).expect("kept")[0].input,
+        json!("hello")
+    );
+
+    let mut stale_count = 0usize;
+    assert!(af_desk_server::session_runner::next_redrain_allowed(
+        true,
+        false,
+        &mut stale_count
+    ));
+    assert!(af_desk_server::session_runner::next_redrain_allowed(
+        true,
+        false,
+        &mut stale_count
+    ));
+    assert!(af_desk_server::session_runner::next_redrain_allowed(
+        true,
+        false,
+        &mut stale_count
+    ));
+    assert!(!af_desk_server::session_runner::next_redrain_allowed(
+        true,
+        false,
+        &mut stale_count
+    ));
+    assert_eq!(stale_count, 4);
+    assert!(af_desk_server::session_runner::next_redrain_allowed(
+        true,
+        true,
+        &mut stale_count
+    ));
+    assert_eq!(stale_count, 0);
+    assert!(!af_desk_server::session_runner::next_redrain_allowed(
+        false,
+        true,
+        &mut stale_count
+    ));
+
+    fx.finish().await;
+}
+
+#[tokio::test]
 async fn codex_interrupt_then_resume_records_usage_deltas_end_to_end() {
     let fx = Fixture::start("2026-12-01T00:00:00Z").await;
     let repo_dir = fx.root.join("repo");
