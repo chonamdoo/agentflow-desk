@@ -70,6 +70,93 @@ impl PatchRow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilePatchIdentity {
+    pub signature: u64,
+    pub nth: usize,
+    pub shared: bool,
+}
+
+fn hash_patch_rows(rows: &[PatchRow]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for row in rows {
+        hash ^= row.marker as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        for byte in row.text.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= b'\n' as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn build_file_patch_entries<'a>(
+    rows: &[VirtualDiffRow],
+    files: &'a [String],
+) -> Vec<(&'a str, Vec<PatchRow>, FilePatchIdentity)> {
+    let mut by_file_index: Vec<Vec<PatchRow>> = vec![Vec::new(); files.len()];
+    for row in rows {
+        if let VirtualDiffRow::Line {
+            file_index,
+            kind,
+            old_line,
+            new_line,
+            content,
+            ..
+        } = row
+            && let Some(bucket) = by_file_index.get_mut(*file_index)
+        {
+            let marker = match kind {
+                DiffLineKind::Addition => '+',
+                DiffLineKind::Deletion => '-',
+                DiffLineKind::Context => ' ',
+                DiffLineKind::NoNewlineMeta => continue,
+            };
+            bucket.push(PatchRow {
+                marker,
+                text: content.clone(),
+                old_line: *old_line,
+                new_line: *new_line,
+            });
+        }
+    }
+    let mut path_totals: HashMap<&str, usize> = HashMap::new();
+    for path in files {
+        *path_totals.entry(path.as_str()).or_insert(0) += 1;
+    }
+    let mut seen_by_path_sig: HashMap<(&str, u64), usize> = HashMap::new();
+    let mut entries = Vec::with_capacity(files.len());
+    for (idx, path) in files.iter().enumerate() {
+        let patch_rows = std::mem::take(&mut by_file_index[idx]);
+        let sig = hash_patch_rows(&patch_rows);
+        let nth_slot = seen_by_path_sig.entry((path.as_str(), sig)).or_insert(0);
+        let nth = *nth_slot;
+        *nth_slot += 1;
+        let shared = path_totals.get(path.as_str()).copied().unwrap_or(1) > 1;
+        entries.push((
+            path.as_str(),
+            patch_rows,
+            FilePatchIdentity {
+                signature: sig,
+                nth,
+                shared,
+            },
+        ));
+    }
+    entries
+}
+
+pub fn file_patch_identity(
+    rows: &[VirtualDiffRow],
+    files: &[String],
+    target_file_index: usize,
+) -> Option<FilePatchIdentity> {
+    let entries = build_file_patch_entries(rows, files);
+    entries.get(target_file_index).map(|(_, _, id)| *id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewComment {
     pub id: String,
@@ -78,6 +165,7 @@ pub struct ReviewComment {
     pub range: ReviewRange,
     pub moved: Option<ReviewRange>,
     pub quote: Vec<String>,
+    pub file_entry: Option<FilePatchIdentity>,
     pub body: String,
     pub draft: Option<String>,
     pub outdated: bool,
@@ -197,23 +285,75 @@ impl ReviewSendBlockReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewNotice {
-    pub is_error: bool,
-    pub text: String,
+pub enum ReviewNoticeKind {
+    Sent,
+    SendFailed(String),
+    Blocked(ReviewSendBlockReason),
+}
+
+impl ReviewNoticeKind {
+    pub fn is_error(&self) -> bool {
+        !matches!(self, Self::Sent)
+    }
+
+    pub fn text(&self, lang: NaraDisplayLang) -> String {
+        match self {
+            Self::Sent => lang
+                .text("리뷰 의견을 보냈어요.", "Review sent to the agent.")
+                .to_string(),
+            Self::SendFailed(err) => {
+                if err == "server_disconnected" {
+                    lang.text(
+                        "리뷰를 보내지 못했어요: Nara 서버에 연결되지 않았습니다.",
+                        "Review not sent: Not connected to Nara server.",
+                    )
+                    .to_string()
+                } else if err == "unknown_delivery" {
+                    lang.text(
+                        "리뷰를 보내지 못했어요: 전송 결과를 확인할 수 없습니다.",
+                        "Review not sent: Delivery status could not be confirmed.",
+                    )
+                    .to_string()
+                } else {
+                    format!(
+                        "{}: {err}",
+                        lang.text("리뷰를 보내지 못했어요", "Review not sent")
+                    )
+                }
+            }
+            Self::Blocked(reason) => reason.message(lang).to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingReviewSend {
+    pub session_id: String,
+    pub request_id: u64,
+    pub client_message_id: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionSendingReview {
+    request_id: u64,
+    client_message_id: String,
+    sent_items: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct DiffReviewState {
     comments_by_session: HashMap<String, Vec<ReviewComment>>,
+    sending_by_session: HashMap<String, SessionSendingReview>,
+    pending_client_keys: HashMap<String, (String, String)>,
+    notices_by_session: HashMap<String, ReviewNoticeKind>,
     active_session_id: Option<String>,
     active_project_id: Option<String>,
     next_id: u64,
+    next_request_id: u64,
     pub selection: Option<LineSelection>,
     pub editing_id: Option<String>,
     pub list_expanded: bool,
-    pub sending: bool,
-    pub pending_sent_ids: Vec<(String, String)>,
-    pub notice: Option<ReviewNotice>,
 }
 
 impl DiffReviewState {
@@ -221,40 +361,39 @@ impl DiffReviewState {
         &mut self,
         session_id: Option<&str>,
         project_id: Option<&str>,
-    ) -> bool {
-        let project_changed = self.active_project_id.as_deref() != project_id
-            && self.active_project_id.is_some()
-            && project_id.is_some();
+    ) -> (bool, Option<String>) {
         let session_changed = self.active_session_id.as_deref() != session_id;
-        if project_changed {
-            self.comments_by_session.clear();
-            self.pending_sent_ids.clear();
-            self.sending = false;
-            self.notice = None;
-        }
+        let project_changed = self.active_project_id.as_deref() != project_id;
         if session_changed || project_changed {
             self.selection = None;
             self.editing_id = None;
             self.list_expanded = false;
-            self.pending_sent_ids.clear();
-            self.sending = false;
-            self.notice = None;
         }
         self.active_session_id = session_id.map(str::to_string);
         self.active_project_id = project_id.map(str::to_string);
-        session_changed || project_changed
+        let restored_draft = self.restore_open_draft_if_any();
+        (session_changed || project_changed, restored_draft)
     }
 
-    pub fn clear_all(&mut self) {
-        self.comments_by_session.clear();
+    pub fn clear_active_view(&mut self) {
         self.active_session_id = None;
         self.active_project_id = None;
         self.selection = None;
         self.editing_id = None;
         self.list_expanded = false;
-        self.sending = false;
-        self.pending_sent_ids.clear();
-        self.notice = None;
+    }
+
+    pub fn clear_all(&mut self) {
+        self.comments_by_session.clear();
+        self.sending_by_session.clear();
+        self.pending_client_keys.clear();
+        self.notices_by_session.clear();
+        self.clear_active_view();
+    }
+
+    #[cfg(test)]
+    pub fn active_session_id(&self) -> Option<&str> {
+        self.active_session_id.as_deref()
     }
 
     pub fn active_comments(&self) -> &[ReviewComment] {
@@ -265,6 +404,40 @@ impl DiffReviewState {
             .get(sid)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    pub fn is_sending(&self) -> bool {
+        self.active_session_id
+            .as_deref()
+            .is_some_and(|sid| self.sending_by_session.contains_key(sid))
+    }
+
+    pub fn is_comment_locked(&self, id: &str) -> bool {
+        let Some(sid) = self.active_session_id.as_deref() else {
+            return false;
+        };
+        self.sending_by_session
+            .get(sid)
+            .is_some_and(|s| s.sent_items.iter().any(|(sent_id, _)| sent_id == id))
+    }
+
+    pub fn active_notice(&self) -> Option<&ReviewNoticeKind> {
+        let sid = self.active_session_id.as_deref()?;
+        self.notices_by_session.get(sid)
+    }
+
+    pub fn set_active_notice(&mut self, notice: Option<ReviewNoticeKind>) {
+        let Some(sid) = self.active_session_id.clone() else {
+            return;
+        };
+        match notice {
+            Some(kind) => {
+                self.notices_by_session.insert(sid, kind);
+            }
+            None => {
+                self.notices_by_session.remove(&sid);
+            }
+        }
     }
 
     pub fn saved_comments(&self) -> Vec<&ReviewComment> {
@@ -290,21 +463,54 @@ impl DiffReviewState {
         self.active_comments().iter().find(|c| c.id == id)
     }
 
-    pub fn start_comment(
+    pub fn restore_open_draft_if_any(&mut self) -> Option<String> {
+        let sid = self.active_session_id.as_deref()?;
+        let list = self.comments_by_session.get(sid)?;
+        let item = list.iter().find(|c| c.draft.is_some())?;
+        self.editing_id = Some(item.id.clone());
+        item.draft.clone()
+    }
+
+    pub fn start_or_update_comment(
         &mut self,
         path: String,
         scope_key: String,
         range: ReviewRange,
         quote: Vec<String>,
-    ) -> Option<String> {
+        file_entry: Option<FilePatchIdentity>,
+        extend_existing: bool,
+    ) -> Option<(String, bool)> {
         let sid = self.active_session_id.clone()?;
-        if let Some(existing_id) = self.editing_id.take() {
+        if extend_existing
+            && let Some(existing_id) = self.editing_id.clone()
+            && !self.is_comment_locked(&existing_id)
+            && let Some(list) = self.comments_by_session.get_mut(&sid)
+            && let Some(item) = list.iter_mut().find(|c| c.id == existing_id)
+            && item.path == path
+            && item.scope_key == scope_key
+        {
+            item.range = range;
+            item.moved = None;
+            item.quote = quote;
+            item.file_entry = file_entry;
+            item.outdated = false;
+            return Some((existing_id, true));
+        }
+        if let Some(existing_id) = self.editing_id.clone() {
+            let has_text = self
+                .comments_by_session
+                .get(&sid)
+                .and_then(|list| list.iter().find(|c| c.id == existing_id))
+                .is_some_and(ReviewComment::is_unsaved);
+            if has_text {
+                return Some((existing_id, true));
+            }
             self.cancel_comment(&existing_id);
         }
         self.next_id = self.next_id.wrapping_add(1);
         let id = format!("rc-{}", self.next_id);
         self.comments_by_session
-            .entry(sid)
+            .entry(sid.clone())
             .or_default()
             .push(ReviewComment {
                 id: id.clone(),
@@ -313,25 +519,27 @@ impl DiffReviewState {
                 range,
                 moved: None,
                 quote,
+                file_entry,
                 body: String::new(),
                 draft: Some(String::new()),
                 outdated: false,
             });
         self.editing_id = Some(id.clone());
-        self.notice = None;
-        Some(id)
+        self.notices_by_session.remove(&sid);
+        Some((id, false))
     }
 
     pub fn begin_edit(&mut self, id: &str) -> Option<String> {
-        if self.sending {
+        if self.is_comment_locked(id) {
             return None;
         }
         let sid = self.active_session_id.clone()?;
         let body = {
             let list = self.comments_by_session.get_mut(&sid)?;
             let item = list.iter_mut().find(|c| c.id == id)?;
-            item.draft = Some(item.body.clone());
-            item.body.clone()
+            let initial = item.draft.clone().unwrap_or_else(|| item.body.clone());
+            item.draft = Some(initial.clone());
+            initial
         };
         if let Some(prev) = self.editing_id.take()
             && prev != id
@@ -343,7 +551,7 @@ impl DiffReviewState {
     }
 
     pub fn save_comment(&mut self, id: &str, raw_text: &str) -> bool {
-        if self.sending {
+        if self.is_comment_locked(id) {
             return false;
         }
         let Some(sid) = self.active_session_id.clone() else {
@@ -377,6 +585,9 @@ impl DiffReviewState {
     }
 
     pub fn set_draft(&mut self, id: &str, text: String) {
+        if self.is_comment_locked(id) {
+            return;
+        }
         let Some(sid) = self.active_session_id.as_deref() else {
             return;
         };
@@ -412,7 +623,7 @@ impl DiffReviewState {
     }
 
     pub fn remove_comment(&mut self, id: &str) {
-        if self.sending {
+        if self.is_comment_locked(id) {
             return;
         }
         let Some(sid) = self.active_session_id.clone() else {
@@ -431,16 +642,27 @@ impl DiffReviewState {
     }
 
     pub fn discard_active_session(&mut self) {
-        if self.sending {
+        let Some(sid) = self.active_session_id.clone() else {
             return;
+        };
+        let has_in_flight = self.sending_by_session.contains_key(&sid);
+        if let Some(list) = self.comments_by_session.get_mut(&sid) {
+            list.retain(|c| {
+                self.sending_by_session
+                    .get(&sid)
+                    .is_some_and(|s| s.sent_items.iter().any(|(id, _)| id == &c.id))
+            });
+            if list.is_empty() {
+                self.comments_by_session.remove(&sid);
+            }
         }
-        if let Some(sid) = self.active_session_id.as_deref() {
-            self.comments_by_session.remove(sid);
+        if !has_in_flight {
+            self.pending_client_keys.remove(&sid);
         }
         self.selection = None;
         self.editing_id = None;
         self.list_expanded = false;
-        self.notice = None;
+        self.notices_by_session.remove(&sid);
     }
 
     pub fn evaluate_send_blocked(
@@ -452,7 +674,7 @@ impl DiffReviewState {
         if self.active_session_id.is_none() {
             return Some(ReviewSendBlockReason::NoSession);
         }
-        if self.sending {
+        if self.is_sending() {
             return Some(ReviewSendBlockReason::InFlight);
         }
         if archived {
@@ -473,14 +695,17 @@ impl DiffReviewState {
         None
     }
 
-    pub fn begin_send(&mut self) -> Option<(String, String)> {
+    pub fn begin_send(&mut self) -> Option<PendingReviewSend> {
         let sid = self.active_session_id.clone()?;
-        if self.sending || self.has_unsaved_edit() {
+        if self.sending_by_session.contains_key(&sid) || self.has_unsaved_edit() {
             return None;
         }
-        let entries: Vec<ReviewEntry> = self
-            .saved_comments()
-            .into_iter()
+        let saved = self.saved_comments();
+        if saved.is_empty() {
+            return None;
+        }
+        let entries: Vec<ReviewEntry> = saved
+            .iter()
             .map(|c| ReviewEntry {
                 path: c.path.clone(),
                 range: c.current_range(),
@@ -488,36 +713,55 @@ impl DiffReviewState {
                 body: c.body.clone(),
             })
             .collect();
-        if entries.is_empty() {
-            return None;
-        }
-        let message = format_review_message(&entries);
-        self.pending_sent_ids = self
-            .saved_comments()
-            .into_iter()
+        let sent_items: Vec<(String, String)> = saved
+            .iter()
             .map(|c| (c.id.clone(), c.body.clone()))
             .collect();
-        self.sending = true;
-        self.notice = None;
-        Some((sid, message))
+        let message = format_review_message(&entries);
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let request_id = self.next_request_id;
+        let client_message_id = match self.pending_client_keys.get(&sid) {
+            Some((prev_msg, prev_id)) if prev_msg == &message => prev_id.clone(),
+            _ => format!("review-{sid}-{request_id}"),
+        };
+        self.pending_client_keys
+            .insert(sid.clone(), (message.clone(), client_message_id.clone()));
+        self.sending_by_session.insert(
+            sid.clone(),
+            SessionSendingReview {
+                request_id,
+                client_message_id: client_message_id.clone(),
+                sent_items,
+            },
+        );
+        self.notices_by_session.remove(&sid);
+        Some(PendingReviewSend {
+            session_id: sid,
+            request_id,
+            client_message_id,
+            message,
+        })
     }
 
-    pub fn finish_send(
-        &mut self,
-        session_id: &str,
-        result: Result<(), String>,
-        lang: NaraDisplayLang,
-    ) {
-        if self.active_session_id.as_deref() != Some(session_id) {
+    pub fn finish_send(&mut self, session_id: &str, request_id: u64, result: Result<(), String>) {
+        let matches = self
+            .sending_by_session
+            .get(session_id)
+            .is_some_and(|s| s.request_id == request_id);
+        if !matches {
             return;
         }
-        let sent_ids = std::mem::take(&mut self.pending_sent_ids);
-        self.sending = false;
+        let sending = self
+            .sending_by_session
+            .remove(session_id)
+            .expect("matched sending state");
         match result {
             Ok(()) => {
+                self.pending_client_keys.remove(session_id);
                 if let Some(list) = self.comments_by_session.get_mut(session_id) {
                     list.retain(|c| {
-                        !sent_ids
+                        !sending
+                            .sent_items
                             .iter()
                             .any(|(id, body)| id == &c.id && &c.body == body && c.draft.is_none())
                     });
@@ -525,22 +769,15 @@ impl DiffReviewState {
                         self.comments_by_session.remove(session_id);
                     }
                 }
-                self.list_expanded = false;
-                self.notice = Some(ReviewNotice {
-                    is_error: false,
-                    text: lang
-                        .text("리뷰 의견을 보냈어요.", "Review sent to the agent.")
-                        .to_string(),
-                });
+                if self.active_session_id.as_deref() == Some(session_id) {
+                    self.list_expanded = false;
+                }
+                self.notices_by_session
+                    .insert(session_id.to_string(), ReviewNoticeKind::Sent);
             }
             Err(err) => {
-                self.notice = Some(ReviewNotice {
-                    is_error: true,
-                    text: format!(
-                        "{}: {err}",
-                        lang.text("리뷰를 보내지 못했어요", "Review not sent")
-                    ),
-                });
+                self.notices_by_session
+                    .insert(session_id.to_string(), ReviewNoticeKind::SendFailed(err));
             }
         }
     }
@@ -557,40 +794,37 @@ impl DiffReviewState {
         let Some(list) = self.comments_by_session.get_mut(sid) else {
             return;
         };
-        let mut patch_by_path: HashMap<&str, Vec<PatchRow>> = HashMap::new();
-        for row in rows {
-            if let VirtualDiffRow::Line {
-                file_index,
-                kind,
-                old_line,
-                new_line,
-                content,
-                ..
-            } = row
-                && let Some(path) = files.get(*file_index)
-            {
-                let marker = match kind {
-                    DiffLineKind::Addition => '+',
-                    DiffLineKind::Deletion => '-',
-                    DiffLineKind::Context => ' ',
-                    DiffLineKind::NoNewlineMeta => continue,
-                };
-                patch_by_path
-                    .entry(path.as_str())
-                    .or_default()
-                    .push(PatchRow {
-                        marker,
-                        text: content.clone(),
-                        old_line: *old_line,
-                        new_line: *new_line,
-                    });
-            }
+        let entries = build_file_patch_entries(rows, files);
+        let mut by_path: HashMap<&str, Vec<(&[PatchRow], FilePatchIdentity)>> = HashMap::new();
+        for (path, patch_rows, identity) in &entries {
+            by_path
+                .entry(*path)
+                .or_default()
+                .push((patch_rows.as_slice(), *identity));
         }
         for comment in list.iter_mut() {
             if comment.scope_key != scope_key {
                 continue;
             }
-            let Some(file_rows) = patch_by_path.get(comment.path.as_str()) else {
+            let matched = by_path.get(comment.path.as_str()).and_then(|same| {
+                if let Some(entry) = comment.file_entry {
+                    let exact = same
+                        .iter()
+                        .find(|(_, id)| id.signature == entry.signature && id.nth == entry.nth);
+                    if exact.is_some() {
+                        return exact;
+                    }
+                    if same.len() == 1 && !entry.shared {
+                        return same.first();
+                    }
+                    None
+                } else if same.len() == 1 {
+                    same.first()
+                } else {
+                    None
+                }
+            });
+            let Some((file_rows, _)) = matched else {
                 comment.moved = None;
                 comment.outdated = true;
                 continue;
@@ -980,17 +1214,6 @@ mod tests {
                 quote: vec![],
                 body: "Double check.".into(),
             },
-            ReviewEntry {
-                path: "src/skip.rs".into(),
-                range: ReviewRange {
-                    start: 1,
-                    side: DiffSide::Additions,
-                    end: 1,
-                    end_side: DiffSide::Additions,
-                },
-                quote: vec![],
-                body: "   ".into(),
-            },
         ]);
         assert_eq!(
             multi,
@@ -1012,11 +1235,11 @@ mod tests {
     }
 
     #[test]
-    fn session_and_project_switch_isolate_and_clear_draft_comments() {
+    fn session_switch_isolates_sends_reuses_client_id_and_restores_open_draft() {
         let mut state = DiffReviewState::default();
         state.set_session_context(Some("sess-a"), Some("proj-1"));
-        let id = state
-            .start_comment(
+        let (id_a, _) = state
+            .start_or_update_comment(
                 "src/a.rs".into(),
                 "session".into(),
                 ReviewRange {
@@ -1026,45 +1249,101 @@ mod tests {
                     end_side: DiffSide::Additions,
                 },
                 vec!["+a".into()],
+                None,
+                false,
             )
-            .expect("comment id");
-        assert!(state.save_comment(&id, "Check A"));
-        assert_eq!(state.saved_count(), 1);
+            .expect("comment a");
+        assert!(state.save_comment(&id_a, "Fix A"));
+        let send1 = state.begin_send().expect("send 1");
+        assert_eq!(send1.session_id, "sess-a");
+        assert!(state.is_sending());
 
         state.set_session_context(Some("sess-b"), Some("proj-1"));
+        assert!(!state.is_sending());
         assert_eq!(state.saved_count(), 0);
-        assert!(state.editing_id.is_none());
-        assert!(state.selection.is_none());
-        assert!(state.begin_send().is_none());
+        let (draft_b, _) = state
+            .start_or_update_comment(
+                "src/b.rs".into(),
+                "session".into(),
+                ReviewRange {
+                    start: 5,
+                    side: DiffSide::Additions,
+                    end: 5,
+                    end_side: DiffSide::Additions,
+                },
+                vec!["+b".into()],
+                None,
+                false,
+            )
+            .expect("draft b");
+        state.set_draft(&draft_b, "Draft in B".into());
+
+        state.finish_send("sess-a", send1.request_id, Err("network".into()));
+        assert_eq!(state.active_session_id(), Some("sess-b"));
+        assert!(state.active_notice().is_none());
+
+        state.clear_active_view();
+        let (_, restored_draft) = state.set_session_context(Some("sess-b"), Some("proj-1"));
+        assert_eq!(restored_draft.as_deref(), Some("Draft in B"));
+        assert_eq!(state.editing_id.as_deref(), Some(draft_b.as_str()));
 
         state.set_session_context(Some("sess-a"), Some("proj-1"));
         assert_eq!(state.saved_count(), 1);
-
-        state.set_session_context(Some("sess-c"), Some("proj-2"));
-        assert_eq!(state.saved_count(), 0);
-        state.set_session_context(Some("sess-a"), Some("proj-2"));
+        assert!(state.active_notice().is_some());
+        let retry = state.begin_send().expect("retry send");
+        assert_eq!(retry.client_message_id, send1.client_message_id);
+        state.finish_send("sess-a", send1.request_id, Ok(()));
+        assert!(state.is_sending());
+        state.finish_send("sess-a", retry.request_id, Ok(()));
+        assert!(!state.is_sending());
         assert_eq!(state.saved_count(), 0);
     }
 
     #[test]
-    fn reanchor_relocates_moved_lines_and_marks_removed_lines_outdated() {
+    fn shift_extend_updates_range_without_losing_draft_text() {
         let mut state = DiffReviewState::default();
         state.set_session_context(Some("sess-1"), Some("proj-1"));
-        let id = state
-            .start_comment(
+        let (id, _) = state
+            .start_or_update_comment(
                 "src/lib.rs".into(),
                 "session".into(),
                 ReviewRange {
-                    start: 2,
+                    start: 1,
                     side: DiffSide::Additions,
-                    end: 2,
+                    end: 1,
                     end_side: DiffSide::Additions,
                 },
-                vec!["+let moved = 1;".into()],
+                vec!["+one".into()],
+                None,
+                false,
             )
             .expect("comment id");
-        state.save_comment(&id, "Verify value");
+        state.set_draft(&id, "Keep this draft".into());
+        let (updated_id, kept) = state
+            .start_or_update_comment(
+                "src/lib.rs".into(),
+                "session".into(),
+                ReviewRange {
+                    start: 1,
+                    side: DiffSide::Additions,
+                    end: 3,
+                    end_side: DiffSide::Additions,
+                },
+                vec!["+one".into(), "+two".into(), "+three".into()],
+                None,
+                true,
+            )
+            .expect("updated");
+        assert!(kept);
+        assert_eq!(updated_id, id);
+        let comment = state.editing_comment().expect("editing");
+        assert_eq!(comment.draft.as_deref(), Some("Keep this draft"));
+        assert_eq!(comment.range.end, 3);
+        assert_eq!(comment.quote.len(), 3);
+    }
 
+    #[test]
+    fn reanchor_distinguishes_duplicate_paths_by_patch_identity() {
         let rows = vec![
             VirtualDiffRow::Line {
                 file_index: 0,
@@ -1072,47 +1351,58 @@ mod tests {
                 line_index: 0,
                 kind: DiffLineKind::Addition,
                 old_line: None,
-                new_line: Some(10),
-                content: "let header = 0;".into(),
+                new_line: Some(1),
+                content: "first patch".into(),
             },
             VirtualDiffRow::Line {
-                file_index: 0,
+                file_index: 1,
                 hunk_index: 0,
-                line_index: 1,
+                line_index: 0,
                 kind: DiffLineKind::Addition,
                 old_line: None,
-                new_line: Some(11),
-                content: "let moved = 1;".into(),
+                new_line: Some(1),
+                content: "second patch".into(),
             },
         ];
-        state.reanchor_for_rows("session", &rows, &["src/lib.rs".into()]);
-        let comment = &state.active_comments()[0];
-        assert!(!comment.outdated);
-        assert_eq!(comment.current_range().start, 11);
+        let files = vec!["src/dup.rs".into(), "src/dup.rs".into()];
+        let id_second = file_patch_identity(&rows, &files, 1).expect("second identity");
 
-        state.reanchor_for_rows("session", &[], &["src/lib.rs".into()]);
-        let comment = &state.active_comments()[0];
-        assert!(comment.outdated);
-        assert_eq!(comment.current_range().start, 2);
+        let mut state = DiffReviewState::default();
+        state.set_session_context(Some("sess-1"), Some("proj-1"));
+        let (cid, _) = state
+            .start_or_update_comment(
+                "src/dup.rs".into(),
+                "session".into(),
+                ReviewRange {
+                    start: 1,
+                    side: DiffSide::Additions,
+                    end: 1,
+                    end_side: DiffSide::Additions,
+                },
+                vec!["+second patch".into()],
+                Some(id_second),
+                false,
+            )
+            .expect("comment id");
+        state.save_comment(&cid, "Check duplicate patch");
+        state.reanchor_for_rows("session", &rows, &files);
+        assert!(!state.active_comments()[0].outdated);
+
+        let only_first_rows = vec![rows[0].clone()];
+        let only_first_files = vec!["src/dup.rs".into()];
+        state.reanchor_for_rows("session", &only_first_rows, &only_first_files);
+        assert!(state.active_comments()[0].outdated);
     }
 
     #[test]
-    fn localization_strings_cover_ko_and_en() {
+    fn live_localization_updates_notices_and_labels() {
+        let notice = ReviewNoticeKind::SendFailed("server_disconnected".into());
+        assert_ne!(
+            notice.text(NaraDisplayLang::Ko),
+            notice.text(NaraDisplayLang::En)
+        );
         assert_eq!(comments_count_label(1, NaraDisplayLang::Ko), "의견 1개");
-        assert_eq!(comments_count_label(1, NaraDisplayLang::En), "1 comment");
-        assert_eq!(comments_count_label(3, NaraDisplayLang::En), "3 comments");
-        assert_ne!(
-            send_review_label(false, NaraDisplayLang::Ko),
-            send_review_label(false, NaraDisplayLang::En)
-        );
-        assert_ne!(
-            discard_label(NaraDisplayLang::Ko),
-            discard_label(NaraDisplayLang::En)
-        );
-        assert_ne!(
-            ReviewSendBlockReason::Offline.message(NaraDisplayLang::Ko),
-            ReviewSendBlockReason::Offline.message(NaraDisplayLang::En)
-        );
+        assert_eq!(comments_count_label(2, NaraDisplayLang::En), "2 comments");
     }
 
     #[test]

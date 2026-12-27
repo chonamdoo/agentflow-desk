@@ -187,9 +187,9 @@ pub struct TreeRow {
 pub type DiffReloadHandler = Arc<dyn Fn(DiffScopeChoice, Option<String>) + Send + Sync>;
 pub type DiffRefreshAllHandler = Arc<dyn Fn(DiffScopeChoice, Option<String>) + Send + Sync>;
 pub type DiffReadFileHandler = Arc<dyn Fn(String, String) + Send + Sync>;
-pub type DiffSendReviewHandler = Arc<dyn Fn(String, String) + Send + Sync>;
+pub type DiffSendReviewHandler = Arc<dyn Fn(String, u64, String, String) + Send + Sync>;
 pub type DiffRestoreFilesHandler =
-    Arc<dyn Fn(String, desk_protocol::RestoreFilesRequest) + Send + Sync>;
+    Arc<dyn Fn(String, u64, desk_protocol::RestoreFilesRequest) + Send + Sync>;
 
 pub struct DiffPaneCallbacks {
     pub on_reload: DiffReloadHandler,
@@ -255,6 +255,7 @@ pub struct DiffPane {
     session_archived: bool,
     session_read_only: bool,
     session_turn_running: bool,
+    connection_generation: u64,
     on_send_review: Option<DiffSendReviewHandler>,
     on_restore_files: Option<DiffRestoreFilesHandler>,
     files_scroll: UniformListScrollHandle,
@@ -386,6 +387,7 @@ impl DiffPane {
             session_archived: false,
             session_read_only: false,
             session_turn_running: false,
+            connection_generation: 0,
             on_send_review: None,
             on_restore_files: None,
             files_scroll: UniformListScrollHandle::new(),
@@ -429,10 +431,11 @@ impl DiffPane {
         if changed {
             self.clear_analysis();
             self.cancel_live();
-            self.review
+            let (_, restored_draft) = self
+                .review
                 .set_session_context(Some(sid), self.browser_project.as_deref());
+            self.sync_review_composer_from_draft(restored_draft);
             self.restore.reset();
-            self.review_composer = ComposerBuffer::new();
             self.review_input_focused = false;
             self.displayed_session_id = None;
             self.files.clear();
@@ -509,7 +512,7 @@ impl DiffPane {
     pub fn clear_session(&mut self) {
         self.clear_analysis();
         self.cancel_live();
-        self.review.clear_all();
+        self.review.clear_active_view();
         self.restore.reset();
         self.review_composer = ComposerBuffer::new();
         self.review_input_focused = false;
@@ -680,8 +683,13 @@ impl DiffPane {
         self.selected_file_index = 0;
         self.loading = false;
         self.error_message = None;
-        self.review
+        self.restore.cancel_confirm();
+        let (_, restored_draft) = self
+            .review
             .set_session_context(Some(&sid), self.browser_project.as_deref());
+        if !self.review_input_focused {
+            self.sync_review_composer_from_draft(restored_draft);
+        }
         let file_paths: Vec<String> = self.files.iter().map(|f| f.path.clone()).collect();
         let scope_key = diff_review::diff_scope_key(self.scope, self.selected_turn_id.as_deref());
         self.review
@@ -755,7 +763,9 @@ impl DiffPane {
 
     pub fn toggle_file_picker(&mut self, cx: &mut Context<Self>) {
         self.file_picker_open = !self.file_picker_open;
-        if !self.file_picker_open {
+        if self.file_picker_open {
+            self.review_input_focused = false;
+        } else {
             self.filter_focused = false;
         }
         cx.notify();
@@ -887,15 +897,44 @@ impl DiffPane {
 
     pub fn set_session_guard_context(
         &mut self,
+        connection_generation: u64,
         connected: bool,
         archived: bool,
         read_only: bool,
         turn_running: bool,
     ) {
+        self.connection_generation = connection_generation;
         self.session_connected = connected;
         self.session_archived = archived;
         self.session_read_only = read_only;
         self.session_turn_running = turn_running;
+        let selected_turn_id = self.selected_turn_id.clone();
+        let ctx = restore::RestoreContext {
+            has_session: self.session_id.is_some(),
+            connected: self.session_connected,
+            archived: self.session_archived,
+            read_only: self.session_read_only,
+            capability_available: self
+                .is_capability_available(desk_protocol::CapabilityId::SessionsCheckpoints),
+            turn_running: self.session_turn_running,
+            in_flight: self.restore.in_flight,
+            scope: self.scope,
+            selected_turn_id: selected_turn_id.as_deref(),
+            file_count: self.files.len(),
+        };
+        let sid = self.session_id.as_deref();
+        self.restore
+            .revalidate_confirm(sid, connection_generation, &ctx);
+    }
+
+    fn sync_review_composer_from_draft(&mut self, draft: Option<String>) {
+        let mut buf = ComposerBuffer::new();
+        if let Some(text) = draft
+            && !text.is_empty()
+        {
+            buf.replace_text_in_range(None, &text.replace(['\r', '\n'], " "));
+        }
+        self.review_composer = buf;
     }
 
     pub fn restore_context(&self) -> restore::RestoreContext<'_> {
@@ -916,13 +955,13 @@ impl DiffPane {
 
     pub fn request_restore_all(&mut self, cx: &mut Context<Self>) {
         let Some(sid) = self.session_id.clone() else {
-            self.restore.notice = Some(restore::RestoreNotice::from_block(
+            self.restore.notice = Some(restore::RestoreNoticeKind::Blocked(
                 restore::RestoreBlockReason::NoSession,
-                self.display_lang,
             ));
             cx.notify();
             return;
         };
+        let explicit_paths: Vec<String> = self.files.iter().map(|f| f.path.clone()).collect();
         let selected_turn_id = self.selected_turn_id.clone();
         let ctx = restore::RestoreContext {
             has_session: true,
@@ -939,11 +978,11 @@ impl DiffPane {
         };
         let _ = self.restore.request_confirm(
             sid,
+            self.connection_generation,
             &ctx,
             &self.turns,
-            Vec::new(),
+            explicit_paths,
             false,
-            self.display_lang,
         );
         cx.notify();
     }
@@ -973,11 +1012,11 @@ impl DiffPane {
         };
         let _ = self.restore.request_confirm(
             sid,
+            self.connection_generation,
             &ctx,
             &self.turns,
             vec![path],
             removes_file,
-            self.display_lang,
         );
         cx.notify();
     }
@@ -988,16 +1027,37 @@ impl DiffPane {
     }
 
     pub fn confirm_restore(&mut self, cx: &mut Context<Self>) {
-        let Some((sid, req)) = self.restore.take_confirmed() else {
-            return;
+        let selected_turn_id = self.selected_turn_id.clone();
+        let ctx = restore::RestoreContext {
+            has_session: self.session_id.is_some(),
+            connected: self.session_connected,
+            archived: self.session_archived,
+            read_only: self.session_read_only,
+            capability_available: self
+                .is_capability_available(desk_protocol::CapabilityId::SessionsCheckpoints),
+            turn_running: self.session_turn_running,
+            in_flight: self.restore.in_flight,
+            scope: self.scope,
+            selected_turn_id: selected_turn_id.as_deref(),
+            file_count: self.files.len(),
+        };
+        let (sid, req_gen, req) = match self.restore.take_confirmed(
+            self.session_id.as_deref(),
+            self.connection_generation,
+            &ctx,
+        ) {
+            Ok(confirmed) => confirmed,
+            Err(_) => {
+                cx.notify();
+                return;
+            }
         };
         if let Some(handler) = self.on_restore_files.as_ref() {
-            handler(sid, req);
+            handler(sid, req_gen, req);
         } else {
             self.restore.in_flight = false;
-            self.restore.notice = Some(restore::RestoreNotice::from_block(
+            self.restore.notice = Some(restore::RestoreNoticeKind::Blocked(
                 restore::RestoreBlockReason::Offline,
-                self.display_lang,
             ));
         }
         cx.notify();
@@ -1006,29 +1066,23 @@ impl DiffPane {
     pub fn finish_restore_files(
         &mut self,
         session_id: &str,
+        connection_generation: u64,
         result: Result<desk_protocol::RestoreFilesResponse, String>,
         cx: &mut Context<Self>,
     ) {
-        if self.session_id.as_deref() != Some(session_id) {
+        if self.session_id.as_deref() != Some(session_id)
+            || self.connection_generation != connection_generation
+        {
             return;
         }
         self.restore.in_flight = false;
         match result {
             Ok(resp) => {
-                let changed = !resp.restored.is_empty() || !resp.deleted.is_empty();
-                self.restore.notice = Some(restore::RestoreNotice::from_response(
-                    &resp,
-                    self.display_lang,
-                ));
-                if changed {
-                    self.switch_scope(DiffScopeChoice::Uncommitted, None, cx);
-                } else {
-                    self.trigger_refresh_all(cx);
-                }
+                self.restore.notice = Some(restore::RestoreNoticeKind::from_response(&resp));
+                self.trigger_refresh_all(cx);
             }
             Err(err) => {
-                self.restore.notice =
-                    Some(restore::RestoreNotice::from_error(&err, self.display_lang));
+                self.restore.notice = Some(restore::RestoreNoticeKind::Error(err));
             }
         }
         cx.notify();
@@ -1037,11 +1091,11 @@ impl DiffPane {
     pub fn finish_review_send(
         &mut self,
         session_id: &str,
+        request_id: u64,
         result: Result<(), String>,
         cx: &mut Context<Self>,
     ) {
-        self.review
-            .finish_send(session_id, result, self.display_lang);
+        self.review.finish_send(session_id, request_id, result);
         cx.notify();
     }
 
@@ -1060,6 +1114,9 @@ impl DiffPane {
         };
         let path = file.path.clone();
         let scope_key = diff_review::diff_scope_key(self.scope, self.selected_turn_id.as_deref());
+        let file_paths: Vec<String> = self.files.iter().map(|f| f.path.clone()).collect();
+        let file_entry =
+            diff_review::file_patch_identity(&self.rows, &file_paths, anchor.file_index);
         let selection = if extend_range
             && let Some(existing) = self.review.selection
             && existing.file_index == anchor.file_index
@@ -1074,12 +1131,18 @@ impl DiffPane {
             cx.notify();
             return;
         };
-        if self
-            .review
-            .start_comment(path, scope_key, range, quote)
-            .is_some()
-        {
-            self.review_composer = ComposerBuffer::new();
+        if let Some((_, kept_existing)) = self.review.start_or_update_comment(
+            path,
+            scope_key,
+            range,
+            quote,
+            file_entry,
+            extend_range,
+        ) {
+            if !kept_existing {
+                self.review_composer = ComposerBuffer::new();
+            }
+            self.file_picker_open = false;
             self.review_input_focused = true;
             self.filter_focused = false;
             self.focus_handle.focus(window);
@@ -1147,25 +1210,26 @@ impl DiffPane {
             self.session_archived,
             self.session_read_only,
         ) {
-            self.review.notice = Some(diff_review::ReviewNotice {
-                is_error: true,
-                text: reason.message(self.display_lang).to_string(),
-            });
+            self.review
+                .set_active_notice(Some(diff_review::ReviewNoticeKind::Blocked(reason)));
             cx.notify();
             return;
         }
-        let Some((sid, message)) = self.review.begin_send() else {
+        let Some(pending) = self.review.begin_send() else {
             return;
         };
         if let Some(handler) = self.on_send_review.as_ref() {
-            handler(sid, message);
+            handler(
+                pending.session_id,
+                pending.request_id,
+                pending.client_message_id,
+                pending.message,
+            );
         } else {
             self.review.finish_send(
-                &sid,
-                Err(diff_review::ReviewSendBlockReason::Offline
-                    .message(self.display_lang)
-                    .to_string()),
-                self.display_lang,
+                &pending.session_id,
+                pending.request_id,
+                Err("server_disconnected".to_string()),
             );
         }
         cx.notify();
@@ -1184,10 +1248,11 @@ impl DiffPane {
         self.inspector_visible = visible;
         if self.browser_project.as_deref() != project {
             self.clear_analysis();
-            self.review
+            let (_, restored_draft) = self
+                .review
                 .set_session_context(self.session_id.as_deref(), project);
+            self.sync_review_composer_from_draft(restored_draft);
             self.restore.reset();
-            self.review_composer = ComposerBuffer::new();
             self.review_input_focused = false;
             self.browser_project = project.map(str::to_owned);
         }
@@ -1461,7 +1526,7 @@ impl DiffPane {
 
     fn accept_input(&mut self, text: &str) -> Option<String> {
         if self.review_input_focused && self.review.editing_id.is_some() {
-            return Some(text.replace("\r\n", "\n"));
+            return Some(text.replace(['\r', '\n'], " "));
         }
         if self.editing_analysis_draft() {
             if !code_analysis::is_single_line(text) {
@@ -1502,7 +1567,9 @@ impl DiffPane {
             && crate::theme::is_primary_shortcut_modifier(&ks.modifiers)
             && ks.key == "enter"
         {
-            self.save_active_review_comment(cx);
+            if !self.review_composer.is_composing() {
+                self.save_active_review_comment(cx);
+            }
             cx.stop_propagation();
             return;
         }
@@ -2988,10 +3055,7 @@ impl DiffPane {
                 }));
         } else if let Err(reason) = eligible {
             btn = btn.on_click(cx.listener(move |this, _, _, cx| {
-                this.restore.notice = Some(restore::RestoreNotice::from_block(
-                    reason,
-                    this.display_lang,
-                ));
+                this.restore.notice = Some(restore::RestoreNoticeKind::Blocked(reason));
                 cx.notify();
             }));
         }
@@ -3005,7 +3069,7 @@ impl DiffPane {
     ) -> Option<gpui::Div> {
         let lang = self.display_lang;
         let saved_count = self.review.saved_count();
-        let notice = self.review.notice.clone();
+        let notice = self.review.active_notice().cloned();
         if saved_count == 0 && notice.is_none() {
             return None;
         }
@@ -3095,7 +3159,10 @@ impl DiffPane {
                                     this.submit_review(cx);
                                 }))
                             })
-                            .child(diff_review::send_review_label(self.review.sending, lang)),
+                            .child(diff_review::send_review_label(
+                                self.review.is_sending(),
+                                lang,
+                            )),
                     ),
             );
 
@@ -3114,9 +3181,10 @@ impl DiffPane {
 
             if expanded {
                 let mut list = div()
+                    .id("diff-review-list")
                     .w_full()
                     .max_h(px(dim::legacy::D180))
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .px(px(space::S2_5U))
                     .pb(px(space::S1_5U))
                     .flex()
@@ -3217,28 +3285,29 @@ impl DiffPane {
         }
 
         if let Some(n) = notice {
+            let is_error = n.is_error();
             bar = bar.child(
                 div()
                     .px(px(space::S2_5U))
                     .py(px(space::S1U))
-                    .bg(if n.is_error {
+                    .bg(if is_error {
                         danger_bg
                     } else {
                         palette.tint_bg(palette.done)
                     })
                     .border_t_1()
-                    .border_color(if n.is_error {
+                    .border_color(if is_error {
                         danger_border
                     } else {
                         palette.tint_border(palette.done)
                     })
                     .text_size(px(type_scale::XS3))
-                    .text_color(if n.is_error {
+                    .text_color(if is_error {
                         danger_fg
                     } else {
                         rgb(palette.done)
                     })
-                    .child(n.text),
+                    .child(n.text(lang)),
             );
         }
 
@@ -3359,6 +3428,7 @@ impl DiffPane {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
+                                this.file_picker_open = false;
                                 this.review_input_focused = true;
                                 this.filter_focused = false;
                                 this.focus_handle.focus(window);
@@ -4838,19 +4908,21 @@ impl DiffPane {
 
         if let Some(notice) = self.restore.notice.clone() {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+            let is_error = notice.is_error();
+            let lang = self.display_lang;
             root = root.child(
                 div()
                     .flex_shrink_0()
                     .w_full()
                     .px(px(space::S2_5U))
                     .py(px(space::S1U))
-                    .bg(if notice.is_error {
+                    .bg(if is_error {
                         danger_bg
                     } else {
                         palette.tint_bg(palette.done)
                     })
                     .border_b_1()
-                    .border_color(if notice.is_error {
+                    .border_color(if is_error {
                         danger_border
                     } else {
                         palette.tint_border(palette.done)
@@ -4863,12 +4935,12 @@ impl DiffPane {
                             .flex_1()
                             .min_w_0()
                             .text_size(px(type_scale::XS3))
-                            .text_color(if notice.is_error {
+                            .text_color(if is_error {
                                 danger_fg
                             } else {
                                 rgb(palette.done)
                             })
-                            .child(notice.text),
+                            .child(notice.text(lang)),
                     )
                     .child(
                         div()

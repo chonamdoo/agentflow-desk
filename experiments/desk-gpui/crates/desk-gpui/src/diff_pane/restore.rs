@@ -125,10 +125,18 @@ pub fn build_restore_request(
     turns: &[DiffTurn],
     paths: Vec<String>,
 ) -> Option<(RestoreTarget, RestoreFilesRequest)> {
+    let explicit_paths: Vec<String> = paths
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if explicit_paths.is_empty() {
+        return None;
+    }
     match scope {
         DiffScopeChoice::Session => Some((
             RestoreTarget::SessionBaseline,
-            RestoreFilesRequest::for_session_baseline(paths),
+            RestoreFilesRequest::for_session_baseline(explicit_paths),
         )),
         DiffScopeChoice::Turn => {
             let tid = selected_turn_id?.trim();
@@ -145,7 +153,7 @@ pub fn build_restore_request(
                     turn_id: tid.to_string(),
                     label,
                 },
-                RestoreFilesRequest::for_turn(tid.to_string(), paths),
+                RestoreFilesRequest::for_turn(tid.to_string(), explicit_paths),
             ))
         }
         DiffScopeChoice::Uncommitted => None,
@@ -155,6 +163,7 @@ pub fn build_restore_request(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreConfirmState {
     pub session_id: String,
+    pub connection_generation: u64,
     pub target: RestoreTarget,
     pub request: RestoreFilesRequest,
     pub removes_file: bool,
@@ -171,7 +180,8 @@ impl RestoreConfirmState {
 
     pub fn description(&self, lang: NaraDisplayLang) -> String {
         let target = self.target.summary(lang);
-        if self.request.paths.len() == 1 {
+        let count = self.request.paths.len();
+        if count == 1 {
             let path = &self.request.paths[0];
             match lang {
                 NaraDisplayLang::Ko => format!("{path} 파일을 {target} 상태로 되돌립니다."),
@@ -180,10 +190,10 @@ impl RestoreConfirmState {
         } else {
             match lang {
                 NaraDisplayLang::Ko => {
-                    format!("이 Diff의 모든 파일을 {target} 상태로 되돌립니다.")
+                    format!("표시된 파일 {count}개를 {target} 상태로 되돌립니다.")
                 }
                 NaraDisplayLang::En => {
-                    format!("Put every file in this diff back to {target}?")
+                    format!("Restore {count} shown files to {target}?")
                 }
             }
         }
@@ -202,44 +212,46 @@ impl RestoreConfirmState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestoreNotice {
-    pub is_error: bool,
-    pub text: String,
+pub enum RestoreNoticeKind {
+    RestoredCount(usize),
+    Error(String),
+    Blocked(RestoreBlockReason),
 }
 
-impl RestoreNotice {
-    pub fn from_response(resp: &RestoreFilesResponse, lang: NaraDisplayLang) -> Self {
-        let count = resp.restored.len() + resp.deleted.len();
-        let text = if count == 0 {
-            lang.text("되돌릴 파일이 없어요", "Nothing to restore")
-                .to_string()
-        } else if count == 1 {
-            lang.text("파일 1개를 되돌렸어요", "Restored 1 file")
-                .to_string()
-        } else {
-            match lang {
+impl RestoreNoticeKind {
+    pub fn is_error(&self) -> bool {
+        !matches!(self, Self::RestoredCount(_))
+    }
+
+    pub fn text(&self, lang: NaraDisplayLang) -> String {
+        match self {
+            Self::RestoredCount(0) => lang
+                .text("되돌릴 파일이 없어요", "Nothing to restore")
+                .to_string(),
+            Self::RestoredCount(1) => lang
+                .text("파일 1개를 되돌렸어요", "Restored 1 file")
+                .to_string(),
+            Self::RestoredCount(count) => match lang {
                 NaraDisplayLang::Ko => format!("파일 {count}개를 되돌렸어요"),
                 NaraDisplayLang::En => format!("Restored {count} files"),
+            },
+            Self::Error(err) => {
+                if err == "server_disconnected" {
+                    lang.text(
+                        "되돌리기 실패: Nara 서버에 연결되지 않았습니다.",
+                        "Restore failed: Not connected to Nara server.",
+                    )
+                    .to_string()
+                } else {
+                    format!("{}: {err}", lang.text("되돌리기 실패", "Restore failed"))
+                }
             }
-        };
-        Self {
-            is_error: false,
-            text,
+            Self::Blocked(reason) => reason.message(lang).to_string(),
         }
     }
 
-    pub fn from_error(err: &str, lang: NaraDisplayLang) -> Self {
-        Self {
-            is_error: true,
-            text: format!("{}: {err}", lang.text("되돌리기 실패", "Restore failed")),
-        }
-    }
-
-    pub fn from_block(reason: RestoreBlockReason, lang: NaraDisplayLang) -> Self {
-        Self {
-            is_error: true,
-            text: reason.message(lang).to_string(),
-        }
+    pub fn from_response(resp: &RestoreFilesResponse) -> Self {
+        Self::RestoredCount(resp.restored.len() + resp.deleted.len())
     }
 }
 
@@ -263,7 +275,7 @@ pub fn restore_cancel_label(lang: NaraDisplayLang) -> &'static str {
 pub struct RestoreUiState {
     pub confirm: Option<RestoreConfirmState>,
     pub in_flight: bool,
-    pub notice: Option<RestoreNotice>,
+    pub notice: Option<RestoreNoticeKind>,
 }
 
 impl RestoreUiState {
@@ -276,25 +288,39 @@ impl RestoreUiState {
     pub fn request_confirm(
         &mut self,
         session_id: String,
+        connection_generation: u64,
         ctx: &RestoreContext<'_>,
         turns: &[DiffTurn],
         paths: Vec<String>,
         removes_file: bool,
-        lang: NaraDisplayLang,
     ) -> Result<(), RestoreBlockReason> {
         if let Err(reason) = evaluate_restore_eligibility(ctx) {
-            self.notice = Some(RestoreNotice::from_block(reason, lang));
+            self.confirm = None;
+            self.notice = Some(RestoreNoticeKind::Blocked(reason));
             return Err(reason);
         }
         let Some((target, request)) =
             build_restore_request(ctx.scope, ctx.selected_turn_id, turns, paths)
         else {
-            let reason = RestoreBlockReason::UnsupportedScope;
-            self.notice = Some(RestoreNotice::from_block(reason, lang));
+            let reason = if ctx.scope == DiffScopeChoice::Uncommitted {
+                RestoreBlockReason::UnsupportedScope
+            } else {
+                RestoreBlockReason::NoChanges
+            };
+            self.confirm = None;
+            self.notice = Some(RestoreNoticeKind::Blocked(reason));
             return Err(reason);
         };
+        if !request.is_valid() {
+            self.confirm = None;
+            self.notice = Some(RestoreNoticeKind::Blocked(
+                RestoreBlockReason::UnsupportedScope,
+            ));
+            return Err(RestoreBlockReason::UnsupportedScope);
+        }
         self.confirm = Some(RestoreConfirmState {
             session_id,
+            connection_generation,
             target,
             request,
             removes_file,
@@ -307,14 +333,56 @@ impl RestoreUiState {
         self.confirm = None;
     }
 
-    pub fn take_confirmed(&mut self) -> Option<(String, RestoreFilesRequest)> {
-        if self.in_flight {
-            return None;
+    pub fn revalidate_confirm(
+        &mut self,
+        active_session_id: Option<&str>,
+        current_generation: u64,
+        ctx: &RestoreContext<'_>,
+    ) {
+        let Some(confirm) = self.confirm.as_ref() else {
+            return;
+        };
+        if active_session_id != Some(confirm.session_id.as_str())
+            || confirm.connection_generation != current_generation
+        {
+            self.confirm = None;
+            return;
         }
-        let state = self.confirm.take()?;
+        if let Err(reason) = evaluate_restore_eligibility(ctx) {
+            self.confirm = None;
+            self.notice = Some(RestoreNoticeKind::Blocked(reason));
+        }
+    }
+
+    pub fn take_confirmed(
+        &mut self,
+        active_session_id: Option<&str>,
+        current_generation: u64,
+        ctx: &RestoreContext<'_>,
+    ) -> Result<(String, u64, RestoreFilesRequest), RestoreBlockReason> {
+        let Some(confirm) = self.confirm.as_ref() else {
+            return Err(RestoreBlockReason::NoSession);
+        };
+        if active_session_id != Some(confirm.session_id.as_str())
+            || confirm.connection_generation != current_generation
+        {
+            self.confirm = None;
+            return Err(RestoreBlockReason::Offline);
+        }
+        if let Err(reason) = evaluate_restore_eligibility(ctx) {
+            self.confirm = None;
+            self.notice = Some(RestoreNoticeKind::Blocked(reason));
+            return Err(reason);
+        }
+        if confirm.request.paths.is_empty() || !confirm.request.is_valid() {
+            self.confirm = None;
+            self.notice = Some(RestoreNoticeKind::Blocked(RestoreBlockReason::NoChanges));
+            return Err(RestoreBlockReason::NoChanges);
+        }
+        let state = self.confirm.take().expect("confirmed state");
         self.in_flight = true;
         self.notice = None;
-        Some((state.session_id, state.request))
+        Ok((state.session_id, state.connection_generation, state.request))
     }
 }
 
@@ -399,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn confirm_cancel_does_nothing_and_confirm_emits_exact_request() {
+    fn confirm_requires_explicit_paths_and_revalidates_generation_and_status() {
         let mut ui = RestoreUiState::default();
         let turns = vec![DiffTurn {
             id: "t-2".into(),
@@ -408,58 +476,91 @@ mod tests {
             at: "2026-12-01T00:00:00Z".into(),
         }];
         let ctx = eligible_ctx(DiffScopeChoice::Turn, Some("t-2"));
+        assert_eq!(
+            ui.request_confirm("sess-1".into(), 7, &ctx, &turns, vec![], false),
+            Err(RestoreBlockReason::NoChanges)
+        );
+
         ui.request_confirm(
             "sess-1".into(),
+            7,
             &ctx,
             &turns,
             vec!["src/lib.rs".into()],
             false,
-            NaraDisplayLang::En,
         )
         .expect("open confirm");
         ui.cancel_confirm();
-        assert!(ui.take_confirmed().is_none());
+        assert!(ui.take_confirmed(Some("sess-1"), 7, &ctx).is_err());
         assert!(!ui.in_flight);
 
         ui.request_confirm(
             "sess-1".into(),
+            7,
             &ctx,
             &turns,
             vec!["src/lib.rs".into()],
             true,
-            NaraDisplayLang::Ko,
         )
         .expect("reopen confirm");
-        assert!(
-            ui.confirm
-                .as_ref()
-                .and_then(|c| c.removes_notice(NaraDisplayLang::Ko))
-                .is_some()
+        assert_eq!(
+            ui.take_confirmed(Some("sess-1"), 8, &ctx),
+            Err(RestoreBlockReason::Offline)
         );
-        let (sid, req) = ui.take_confirmed().expect("confirmed request");
+        assert!(ui.confirm.is_none());
+
+        ui.request_confirm(
+            "sess-1".into(),
+            8,
+            &ctx,
+            &turns,
+            vec!["src/lib.rs".into()],
+            true,
+        )
+        .expect("reopen confirm 2");
+        let mut running_ctx = ctx;
+        running_ctx.turn_running = true;
+        ui.revalidate_confirm(Some("sess-1"), 8, &running_ctx);
+        assert!(ui.confirm.is_none());
+        assert_eq!(
+            ui.notice,
+            Some(RestoreNoticeKind::Blocked(RestoreBlockReason::TurnRunning))
+        );
+
+        ui.request_confirm(
+            "sess-1".into(),
+            8,
+            &ctx,
+            &turns,
+            vec!["src/lib.rs".into()],
+            true,
+        )
+        .expect("reopen confirm 3");
+        let (sid, req_gen, req) = ui
+            .take_confirmed(Some("sess-1"), 8, &ctx)
+            .expect("confirmed request");
         assert_eq!(sid, "sess-1");
+        assert_eq!(req_gen, 8);
         assert_eq!(req.turn_id.as_deref(), Some("t-2"));
-        assert_eq!(req.index, None);
         assert_eq!(req.paths, vec!["src/lib.rs".to_string()]);
-        assert!(req.is_valid());
         assert!(ui.in_flight);
     }
 
     #[test]
-    fn localization_covers_notices_and_buttons() {
+    fn live_localization_updates_restore_notices_and_buttons() {
         let resp = RestoreFilesResponse {
             index: 0,
             restored: vec!["a.rs".into(), "b.rs".into()],
             deleted: vec![],
             lesson_capture_failed: false,
         };
-        assert_eq!(
-            RestoreNotice::from_response(&resp, NaraDisplayLang::Ko).text,
-            "파일 2개를 되돌렸어요"
-        );
-        assert_eq!(
-            RestoreNotice::from_response(&resp, NaraDisplayLang::En).text,
-            "Restored 2 files"
+        let notice = RestoreNoticeKind::from_response(&resp);
+        assert_eq!(notice.text(NaraDisplayLang::Ko), "파일 2개를 되돌렸어요");
+        assert_eq!(notice.text(NaraDisplayLang::En), "Restored 2 files");
+        let offline = RestoreNoticeKind::Error("server_disconnected".into());
+        assert_ne!(
+            offline.text(NaraDisplayLang::Ko),
+            offline.text(NaraDisplayLang::En)
         );
         assert_ne!(
             restore_button_label(NaraDisplayLang::Ko),

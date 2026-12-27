@@ -40,6 +40,9 @@ pub mod composer_real_server_journey;
 #[cfg(unix)]
 #[path = "../connection_status_real_server_journey.rs"]
 pub mod connection_status_real_server_journey;
+#[cfg(unix)]
+#[path = "../diff_review_restore_real_server_journey.rs"]
+pub mod diff_review_restore_real_server_journey;
 #[path = "../evidence_decision_card_layout.rs"]
 pub mod evidence_decision_card_layout;
 #[cfg(unix)]

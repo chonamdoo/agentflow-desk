@@ -737,10 +737,12 @@ pub enum BackendMsg {
     },
     DiffReviewSent {
         session_id: String,
+        request_id: u64,
         result: Result<(), String>,
     },
     SessionFilesRestored {
         session_id: String,
+        connection_generation: u64,
         result: Result<RestoreFilesResponse, String>,
     },
     OpenRestoreConfirm {
@@ -3398,18 +3400,30 @@ impl BackendController {
         });
     }
 
-    pub fn send_diff_review(&self, session_id: String, text: String) {
+    pub fn send_diff_review(
+        &self,
+        session_id: String,
+        request_id: u64,
+        client_message_id: String,
+        text: String,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::DiffReviewSent {
                 session_id,
-                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+                request_id,
+                result: Err("server_disconnected".to_string()),
             });
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let result = match client
-                .send_session_message(&session_id, &text, desk_protocol::WhenBusy::Queue)
+                .send_session_message_with_client_id(
+                    &session_id,
+                    &text,
+                    desk_protocol::WhenBusy::Queue,
+                    &client_message_id,
+                )
                 .await
             {
                 Ok(resp) => match resp.status {
@@ -3417,22 +3431,32 @@ impl BackendController {
                     | desk_protocol::SendMessageStatus::Steered
                     | desk_protocol::SendMessageStatus::Queued => Ok(()),
                     desk_protocol::SendMessageStatus::Unknown => {
-                        Err("전송 결과를 확인할 수 없습니다.".to_string())
+                        Err("unknown_delivery".to_string())
                     }
                 },
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx
-                .send(BackendMsg::DiffReviewSent { session_id, result })
+                .send(BackendMsg::DiffReviewSent {
+                    session_id,
+                    request_id,
+                    result,
+                })
                 .await;
         });
     }
 
-    pub fn restore_session_files(&self, session_id: String, req: RestoreFilesRequest) {
+    pub fn restore_session_files(
+        &self,
+        session_id: String,
+        connection_generation: u64,
+        req: RestoreFilesRequest,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionFilesRestored {
                 session_id,
-                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+                connection_generation,
+                result: Err("server_disconnected".to_string()),
             });
             return;
         };
@@ -3443,7 +3467,11 @@ impl BackendController {
                 .await
                 .map_err(|err| err.to_string());
             let _ = tx
-                .send(BackendMsg::SessionFilesRestored { session_id, result })
+                .send(BackendMsg::SessionFilesRestored {
+                    session_id,
+                    connection_generation,
+                    result,
+                })
                 .await;
         });
     }

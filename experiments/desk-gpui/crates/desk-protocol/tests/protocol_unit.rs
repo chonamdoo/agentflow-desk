@@ -2106,6 +2106,15 @@ fn restore_files_request_validation_and_wire_json() {
         }
         .is_valid()
     );
+    assert!(!RestoreFilesRequest::for_turn("   ".into(), vec!["src/lib.rs".into()]).is_valid());
+    assert!(
+        !RestoreFilesRequest {
+            turn_id: None,
+            index: Some((i64::MAX as u64) + 1),
+            paths: vec!["src/lib.rs".into()],
+        }
+        .is_valid()
+    );
     assert!(!RestoreFilesRequest::for_session_baseline(vec!["  ".into()]).is_valid());
     let resp: RestoreFilesResponse = serde_json::from_value(serde_json::json!({
         "index": 1,

@@ -54,6 +54,8 @@ struct SendMessageBody<'a> {
     input: SendMessageInput<'a>,
     when_busy: WhenBusy,
     #[serde(skip_serializing_if = "Option::is_none")]
+    client_message_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     model_selection: Option<&'a SendMessageModelSelection>,
     #[serde(flatten)]
     recall: Option<&'a crate::recall::RecallSelection>,
@@ -1240,6 +1242,33 @@ impl DeskClient {
         .await
     }
 
+    pub async fn send_session_message_with_client_id(
+        &self,
+        session_id: &str,
+        text: &str,
+        when_busy: WhenBusy,
+        client_message_id: &str,
+    ) -> Result<SendMessageResponse, DeskError> {
+        let trimmed = client_message_id.trim();
+        if trimmed.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "client_message_id must not be empty".to_string(),
+            ));
+        }
+        let url = self.session_url(session_id, "messages")?;
+        let body = SendMessageBody {
+            input: SendMessageInput {
+                text,
+                attachments: &[],
+            },
+            when_busy,
+            client_message_id: Some(trimmed),
+            model_selection: None,
+            recall: None,
+        };
+        self.post_url_json(url, &body).await
+    }
+
     pub async fn send_session_message_with_recall(
         &self,
         session_id: &str,
@@ -1253,6 +1282,7 @@ impl DeskClient {
         let body = SendMessageBody {
             input: SendMessageInput { text, attachments },
             when_busy,
+            client_message_id: None,
             model_selection,
             recall,
         };
