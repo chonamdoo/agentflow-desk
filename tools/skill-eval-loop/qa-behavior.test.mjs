@@ -460,6 +460,59 @@ test("declared arm versions need the matching QA load before a saving is shown",
   assert.throws(() => rollupQa([], { baseline: { version: "9.9.9" } }), /unverified_version:9.9.9/);
 });
 
+test("delivery-declared and version-none arms match compareQa delivery checks in rollupQa", () => {
+  const [skill110, behavior110] = procedureParts("1.1.0");
+  const fullDelivered = `qa/SKILL.md\n${skill110}\n\nqa/references/behavior-verification.md\n${behavior110}`;
+  const fullFiles = ["SKILL.md", "references/behavior-verification.md"];
+  const skillOnlyDelivered = `qa/SKILL.md\n${skill110}`;
+  const skillOnlyFiles = ["SKILL.md"];
+  const total = (pairs, arms) => {
+    const [g] = rollupQa(pairs, arms);
+    return [g.unmatched, g.metrics.endToEndMs.pairs, g.metrics.endToEndMs.saving, g.metrics.endToEndMs.withheld];
+  };
+  const armsAC = { baseline: { version: "none", policy: "A" }, candidate: { version: "1.1.0", policy: "C", delivery: "full" } };
+  const armsBC = {
+    baseline: { version: "1.1.0", policy: "B", delivery: "skill_only" },
+    candidate: { version: "1.1.0", policy: "C", delivery: "full" }
+  };
+  const receiptOnlyAC = () => samples().map(({ baseline, candidate }) => ({
+    baseline: { ...baseline, policy: "A", loadedReceipt: [], delivered: "", deliveredFiles: [] },
+    candidate: { ...candidate, policy: "C", loadedReceipt: run("x", "1.1.0").loadedReceipt }
+  }));
+  assert.equal(compareQa(receiptOnlyAC(), armsAC).compared, 0);
+  assert.deepEqual(total(receiptOnlyAC(), armsAC), [30, 0, null, "incomplete"]);
+  const leakedNoneAC = () => samples().map(({ baseline, candidate }) => ({
+    baseline: { ...baseline, policy: "A", loadedReceipt: run("x", "1.1.0").loadedReceipt, delivered: "", deliveredFiles: [] },
+    candidate: { ...candidate, policy: "C", loadedReceipt: run("x", "1.1.0").loadedReceipt, delivered: fullDelivered, deliveredFiles: fullFiles }
+  }));
+  assert.equal(compareQa(leakedNoneAC(), armsAC).compared, 0);
+  assert.deepEqual(total(leakedNoneAC(), armsAC), [30, 0, null, "incomplete"]);
+  const leakedDeliveryAC = () => samples().map(({ baseline, candidate }) => ({
+    baseline: { ...baseline, policy: "A", loadedReceipt: [], delivered: "qa/SKILL.md", deliveredFiles: [] },
+    candidate: { ...candidate, policy: "C", loadedReceipt: run("x", "1.1.0").loadedReceipt, delivered: fullDelivered, deliveredFiles: fullFiles }
+  }));
+  assert.equal(compareQa(leakedDeliveryAC(), armsAC).compared, 0);
+  assert.deepEqual(total(leakedDeliveryAC(), armsAC), [30, 0, null, "incomplete"]);
+  const validAC = () => samples().map(({ baseline, candidate }) => ({
+    baseline: { ...baseline, policy: "A", loadedReceipt: [], delivered: "", deliveredFiles: [] },
+    candidate: { ...candidate, policy: "C", loadedReceipt: run("x", "1.1.0").loadedReceipt, delivered: fullDelivered, deliveredFiles: fullFiles }
+  }));
+  assert.equal(compareQa(validAC(), armsAC).compared, 30);
+  assert.deepEqual(total(validAC(), armsAC), [0, 30, 50 / 114.5, null]);
+  const receiptOnlyBC = () => samples().map(({ baseline, candidate }) => ({
+    baseline: { ...baseline, policy: "B", loadedReceipt: run("x", "1.1.0").loadedReceipt },
+    candidate: { ...candidate, policy: "C", loadedReceipt: run("x", "1.1.0").loadedReceipt }
+  }));
+  assert.equal(compareQa(receiptOnlyBC(), armsBC).compared, 0);
+  assert.deepEqual(total(receiptOnlyBC(), armsBC), [30, 0, null, "incomplete"]);
+  const validBC = () => samples().map(({ baseline, candidate }) => ({
+    baseline: { ...baseline, policy: "B", loadedReceipt: run("x", "1.1.0").loadedReceipt, delivered: skillOnlyDelivered, deliveredFiles: skillOnlyFiles },
+    candidate: { ...candidate, policy: "C", loadedReceipt: run("x", "1.1.0").loadedReceipt, delivered: fullDelivered, deliveredFiles: fullFiles }
+  }));
+  assert.equal(compareQa(validBC(), armsBC).compared, 30);
+  assert.deepEqual(total(validBC(), armsBC), [0, 30, 50 / 114.5, null]);
+});
+
 test("declared arms must be valid and distinct, and undeclared arms still compare equal conditions", () => {
   const none = { policy: "none" };
   const pinned = { version: "1.1.0" };
@@ -546,6 +599,35 @@ test("kinds and models are never pooled", () => {
   const pairs = samples(60);
   for (const p of pairs.slice(30)) for (const r of [p.baseline, p.candidate]) r.kind = "parser";
   assert.deepEqual(rollupQa(pairs, policies).map(g => [g.kind, g.metrics.endToEndMs.pairs]), [["docs", 30], ["parser", 30]]);
+});
+
+test("effort levels and missing efforts are never pooled", () => {
+  const mixed = samples(30);
+  for (const [i, p] of mixed.entries()) {
+    const effort = i < 15 ? "low" : "high";
+    for (const r of [p.baseline, p.candidate]) r.effort = effort;
+  }
+  assert.deepEqual(
+    rollupQa(mixed, policies).map(g => [g.effort, g.metrics.endToEndMs.pairs, g.metrics.endToEndMs.saving, g.metrics.endToEndMs.withheld]),
+    [["low", 15, null, "few_pairs"], ["high", 15, null, "few_pairs"]]
+  );
+  const missingAndKnown = samples(30);
+  for (const p of missingAndKnown.slice(15)) for (const r of [p.baseline, p.candidate]) r.effort = "low";
+  assert.deepEqual(
+    rollupQa(missingAndKnown, policies).map(g => [g.effort, g.metrics.endToEndMs.pairs, g.metrics.endToEndMs.saving, g.metrics.endToEndMs.withheld]),
+    [[undefined, 15, null, "few_pairs"], ["low", 15, null, "few_pairs"]]
+  );
+  const nullAndMissing = samples(31);
+  for (const r of [nullAndMissing[30].baseline, nullAndMissing[30].candidate]) r.effort = null;
+  assert.deepEqual(
+    rollupQa(nullAndMissing, policies).map(g => [g.effort, g.unmatched, g.metrics.endToEndMs.pairs, g.metrics.endToEndMs.withheld]),
+    [[undefined, 0, 30, null], [null, 1, 0, "incomplete"]]
+  );
+  const homogeneous = samples(30);
+  for (const p of homogeneous) for (const r of [p.baseline, p.candidate]) r.effort = "low";
+  const [g] = rollupQa(homogeneous, policies);
+  assert.deepEqual([g.effort, g.unmatched, g.metrics.endToEndMs.pairs, g.metrics.endToEndMs.saving, g.metrics.endToEndMs.withheld],
+    ["low", 0, 30, 50 / 114.5, null]);
 });
 
 async function lockedCopy(t, change) {
