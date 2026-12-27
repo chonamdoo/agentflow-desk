@@ -126,6 +126,7 @@ const GIT_FIXED_PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
 static ORIGINAL_PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
 static GIT_PROGRAM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+#[cfg(any(test, feature = "test-support"))]
 pub fn capture_original_path() {
     ORIGINAL_PATH.get_or_init(|| std::env::var_os("PATH"));
 }
