@@ -68,7 +68,6 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.usage.subscription": "구독 사용량",
   "settings.usage.accounts": "계정 {count}개",
   "settings.usage.unavailable": "한도 정보 미제공",
-  "settings.usage.noReset": "초기화 시각 미제공",
   "settings.usage.budget": "예산 및 알림",
   "settings.usage.loading": "구독 한도를 불러오는 중…",
   "settings.usage.current": "대화 중",

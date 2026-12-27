@@ -79,6 +79,7 @@ function QueuedRow({
   canSendNow,
   offline,
   blockedReason,
+  warningId,
   primary = false,
 }: {
   session: Session;
@@ -88,12 +89,12 @@ function QueuedRow({
   canSendNow: boolean;
   offline: boolean;
   blockedReason: string | null;
+  warningId?: string;
   primary?: boolean;
 }) {
   const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
-  const warningId = useId();
   const [draft, setDraft] = useState<string | null>(null);
   const [afterTurn, setAfterTurn] = useState(true);
   const actionInFlightRef = useRef(false);
@@ -306,62 +307,51 @@ function QueuedRow({
       </div>
 
       {draft === null && (
-        <div className="flex flex-col gap-1">
-          <div className="flex flex-wrap items-center gap-1.5 text-[length:var(--t-2xs)]">
-            <span role="status" className="mr-auto text-[var(--fg3)]">
-              {afterTurn ? t("thread.queue.statusAfterTurn") : t("thread.queue.statusWaiting")}
-            </span>
-            {canSendNow && (
-              <button
-                type="button"
-                data-testid="queued-send-now-btn"
-                aria-describedby={running ? warningId : undefined}
-                title={
-                  blockedReason ?? t(running ? "thread.queue.sendNowStops" : "thread.queue.sendNow")
-                }
-                disabled={locked}
-                onClick={handleSendNow}
-                className="nara-focus-inset min-h-8 rounded-[var(--r-md)] bg-[var(--s2)] px-2.5 font-medium text-[var(--fg)] hover:bg-[var(--s3)] disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]"
-              >
-                {t("thread.queue.sendNow")}
-              </button>
-            )}
+        <div className="flex flex-wrap items-center gap-1.5 text-[length:var(--t-2xs)]">
+          <span role="status" className="mr-auto text-[var(--fg3)]">
+            {afterTurn ? t("thread.queue.statusAfterTurn") : t("thread.queue.statusWaiting")}
+          </span>
+          {canSendNow && (
             <button
               type="button"
-              data-testid="queued-after-turn-btn"
-              aria-pressed={afterTurn}
-              title={blockedReason ?? undefined}
+              data-testid="queued-send-now-btn"
+              aria-describedby={warningId}
+              title={
+                blockedReason ?? t(running ? "thread.queue.sendNowStops" : "thread.queue.sendNow")
+              }
               disabled={locked}
-              onClick={() => setAfterTurn((prev) => !prev)}
-              className={cn(
-                "nara-focus-inset min-h-8 rounded-[var(--r-md)] px-2.5 font-medium disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]",
-                afterTurn
-                  ? "bg-[var(--sel)] text-[var(--fg)]"
-                  : "bg-transparent text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
-              )}
+              onClick={handleSendNow}
+              className="nara-focus-inset min-h-8 rounded-[var(--r-md)] bg-[var(--s3)] px-2.5 font-medium text-[var(--fg)] hover:bg-[var(--sel)] disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]"
             >
-              {t("thread.queue.afterTurn")}
+              {t("thread.queue.sendNow")}
             </button>
-            <button
-              type="button"
-              data-testid="queued-cancel-btn"
-              title={blockedReason ?? undefined}
-              disabled={locked}
-              onClick={handleRemove}
-              className="nara-focus-inset min-h-8 rounded-[var(--r-md)] bg-transparent px-2.5 font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]"
-            >
-              {t("thread.queue.cancel")}
-            </button>
-          </div>
-          {running && canSendNow && (
-            <p
-              id={warningId}
-              data-testid="queued-send-now-warning"
-              className="text-[length:var(--t-2xs)] text-[var(--fg3)]"
-            >
-              {t("thread.queue.sendNowWarning")}
-            </p>
           )}
+          <button
+            type="button"
+            data-testid="queued-after-turn-btn"
+            aria-pressed={afterTurn}
+            title={blockedReason ?? undefined}
+            disabled={locked}
+            onClick={() => setAfterTurn((prev) => !prev)}
+            className={cn(
+              "nara-focus-inset min-h-8 rounded-[var(--r-md)] px-2.5 font-medium disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]",
+              afterTurn
+                ? "bg-[var(--sel)] text-[var(--fg)]"
+                : "bg-transparent text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
+            )}
+          >
+            {t("thread.queue.afterTurn")}
+          </button>
+          <button
+            type="button"
+            data-testid="queued-cancel-btn"
+            title={blockedReason ?? undefined}
+            disabled={locked}
+            onClick={handleRemove}
+            className="nara-focus-inset min-h-8 rounded-[var(--r-md)] bg-transparent px-2.5 font-medium text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)] disabled:opacity-40 max-md:min-h-[var(--sz-control-lg)]"
+          >
+            {t("thread.queue.cancel")}
+          </button>
         </div>
       )}
     </li>
@@ -385,6 +375,8 @@ function QueuedMessagesTray({
 }) {
   const { t } = useI18n();
   const [earlierOpen, setEarlierOpen] = useState(false);
+  const sendNowWarningId = useId();
+  const warningId = running && canSendNow ? sendNowWarningId : undefined;
   const latestIndex = messages.length - 1;
   const latest = messages[latestIndex];
   const earlier = messages.slice(0, latestIndex);
@@ -396,6 +388,15 @@ function QueuedMessagesTray({
       data-offline={offline ? "true" : undefined}
       className="mx-auto w-full max-w-[46rem] space-y-1.5 px-3 pb-2 sm:px-6"
     >
+      {warningId && (
+        <p
+          id={warningId}
+          data-testid="queued-send-now-warning"
+          className="px-1 text-[length:var(--t-2xs)] text-[var(--fg3)]"
+        >
+          {t("thread.queue.sendNowWarning")}
+        </p>
+      )}
       {blockedReason ? (
         <p
           role="status"
@@ -437,6 +438,7 @@ function QueuedMessagesTray({
                   canSendNow={canSendNow}
                   offline={offline}
                   blockedReason={blockedReason}
+                  warningId={warningId}
                 />
               ))}
             </ul>
@@ -454,6 +456,7 @@ function QueuedMessagesTray({
             canSendNow={canSendNow}
             offline={offline}
             blockedReason={blockedReason}
+            warningId={warningId}
             primary
           />
         </ul>

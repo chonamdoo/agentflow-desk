@@ -10,6 +10,7 @@ import { RateLimitMeters } from "@/components/usage/rate-limits";
 import { costIsCurrent } from "@/components/usage/subagent-cost";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey, useSnapshot } from "@/lib/queries";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 function SnapshotStatusProbe() {
@@ -155,43 +156,61 @@ describe("usage components", () => {
     renderWithClient(<RateLimitMeters data={parsed} />);
     expect(screen.getAllByTestId("limit-window")).toHaveLength(4);
     expect(screen.getByText("Expired")).toBeTruthy();
-    expect(screen.getByText("Restricted")).toBeTruthy();
-    expect(screen.getByText("reset since")).toBeTruthy();
+    expect(screen.getByText("Awaiting new reading")).toBeTruthy();
     expect(screen.queryByText("아직 값이 없어요")).toBeNull();
     expect(screen.queryByText("42%")).toBeNull();
-    expect(screen.getByText("12%")).toBeTruthy();
-    expect(screen.queryByText("12% used")).toBeNull();
+    expect(screen.getByText("88% left")).toBeTruthy();
+    expect(screen.getAllByRole("progressbar")).toHaveLength(1);
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("88");
+    expect(screen.getByRole("progressbar").getAttribute("style")).toBeNull();
     const restrictedCard = screen
       .getAllByTestId("limit-window")
-      .find((el) => el.textContent?.includes("Restricted"));
+      .find((el) => el.textContent?.includes("Limit reached"));
     expect(restrictedCard?.getAttribute("data-tone")).toBe("limited");
-    expect(restrictedCard?.querySelector("svg")).not.toBeNull();
-    expect(restrictedCard?.querySelector("[data-part='num']")?.className).toContain(
-      "text-[var(--failed)]",
-    );
   });
 
-  it("does not duplicate 'Close to the limit' when warning window has null percentage", () => {
-    const now = new Date().toISOString();
-    const parsed = RateLimitsResponse.parse({
-      windows: [
-        {
-          provider: "claude",
-          windowId: "5h",
-          label: "5-hour window",
-          status: "warning",
-          usedPercent: null,
-          usedPercentAt: null,
-          resetsAt: null,
-          observedAt: now,
-          stale: false,
-        },
-      ],
-      warnPercent: 85,
-      billing: { claude: "subscription" },
-    });
-    renderWithClient(<RateLimitMeters data={parsed} />);
-    expect(screen.getAllByText("Close to the limit")).toHaveLength(1);
+  it("shows what is left and the time to reset, and turns red only at the limit", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-27T00:00:00Z"));
+    useLocaleStore.getState().setLanguage("ko");
+    try {
+      const at = "2026-12-26T23:57:00.000Z";
+      const window = (over: Partial<RateLimitWindow>): RateLimitWindow => ({
+        provider: "never-seen",
+        windowId: "weekly",
+        label: "Weekly",
+        status: "warning",
+        usedPercent: 38,
+        usedPercentAt: at,
+        resetsAt: "2026-12-27T07:41:00.000Z",
+        observedAt: at,
+        stale: false,
+        ...over,
+      });
+      renderWithClient(
+        <RateLimitMeters
+          data={{
+            windows: [
+              window({}),
+              window({ windowId: "5h", usedPercent: 100, resetsAt: "2026-12-29T11:00:00.000Z" }),
+            ],
+            warnPercent: 30,
+            billing: {},
+          }}
+        />,
+      );
+      const [open, reached] = screen.getAllByTestId("limit-window");
+      expect(open?.textContent).toBe("이번 주 · 62% 남음 · 7시간 41분 뒤 초기화3분 전 기준");
+      expect(open?.dataset.tone).toBe("ok");
+      expect(reached?.textContent).toBe("5시간 · 0% 남음 · 2일 11시간 뒤 초기화3분 전 기준");
+      expect(reached?.dataset.tone).toBe("limited");
+      const [openBar, reachedBar] = screen.getAllByRole("progressbar");
+      expect(openBar?.getAttribute("style")).toBeNull();
+      expect(reachedBar?.getAttribute("style")).toContain("--failed");
+    } finally {
+      useLocaleStore.getState().setLanguage("en");
+      vi.useRealTimers();
+    }
   });
 
   it("distinguishes measured 0% from unmeasured limited, restricted, stale, and expired windows", () => {

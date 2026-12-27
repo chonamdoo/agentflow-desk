@@ -51,6 +51,10 @@ export function resolveHostPressureKind(
   return null;
 }
 
+export function withoutHostLoadPressure(resources: HostResourcesSnapshot): HostResourcesSnapshot {
+  return { ...resources, overloaded: false, pressureKind: resources.diskLow ? "disk" : null };
+}
+
 export function formatHostPressureAlert(
   resources: HostResourcesSnapshot | null | undefined,
   lang: HostResourcesLocale,

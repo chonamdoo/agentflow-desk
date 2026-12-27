@@ -33,6 +33,11 @@ export const enShell = {
   "nav.filterProjects": "Filter projects",
   "nav.showProjects": "View all {count} projects",
   "nav.foldProjects": "Collapse projects",
+  "hostConnection.computer": "the computer",
+  "hostConnection.reconnecting": "Reconnecting to {host}",
+  "hostConnection.lost": "Connection lost",
+  "hostConnection.last": "Last connected {time}",
+  "hostConnection.retry": "Reconnect",
   "hostHold.title": "Stopped after the computer restarted",
   "hostHold.body":
     "Check it and start again. Until then, no new tasks, bots or schedules start. You can still read, cancel and approve.",
@@ -354,6 +359,11 @@ export const enShell = {
   "workItems.error.conflictOther":
     "Can't apply this change right now. Loaded the latest list. ({code})",
   "hostResources.view": "View",
+  "hostResources.more": "More",
+  "hostResources.less": "Less",
+  "hostResources.hideHere": "Hide on this device",
+  "hostResources.untilClear": "Until it clears",
+  "hostResources.oneHour": "1 hour",
   "hostResources.sheetTitle": "Host status and servers",
   "hostServers.title": "Running servers",
   "hostServers.none": "None",

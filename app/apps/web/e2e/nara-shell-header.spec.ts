@@ -481,7 +481,7 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await panelToggle.click();
 
   await page.context().setOffline(true);
-  await expect(page.getByTestId("host-disconnect-banner")).toBeVisible();
+  await expect(page.getByTestId("host-disconnect-banner")).toContainText("연결이 끊겼어요");
   await expect(header.locator("h1")).toContainText(longTitle);
   await page.context().setOffline(false);
 });

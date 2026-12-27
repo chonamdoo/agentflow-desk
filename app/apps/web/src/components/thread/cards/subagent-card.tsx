@@ -13,6 +13,7 @@ import { subagentCostLines, subagentCostText } from "@/components/usage/format";
 import { useSubagentCost } from "@/components/usage/subagent-cost";
 import { subagentStatsParts, subagentStatsTitle } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { useLiveConnectionLost } from "@/lib/live-connection";
 import { threadItems } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
@@ -53,6 +54,7 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
   const { cost, billing } = useSubagentCost(sessionId, item);
   const { canStop, stopPhase, requestStop } = useSubagentStop(sessionId, item);
   const { lang, t } = useI18n();
+  const connectionLost = useLiveConnectionLost();
   const running = item.status === "in_progress";
   const failed = item.status === "failed";
   const finished = item.status === "completed";
@@ -104,7 +106,12 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
             )}
           >
             {running ? (
-              <Loader2 className="size-3 shrink-0 animate-spin text-status-running" />
+              <Loader2
+                className={cn(
+                  "size-3 shrink-0 text-status-running",
+                  !connectionLost && "animate-spin",
+                )}
+              />
             ) : failed ? (
               <XCircle className="size-3 shrink-0 text-status-failed" />
             ) : finished ? (
@@ -112,7 +119,7 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
             ) : (
               <CircleSlash className="size-3 shrink-0 text-muted-foreground" />
             )}
-            <span className={cn("truncate", running && "text-shine")}>
+            <span className={cn("truncate", running && !connectionLost && "text-shine")}>
               {running ? (line ?? statusText) : (item.summary ?? statusText)}
             </span>
             {stats.length > 0 ? (

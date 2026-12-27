@@ -180,9 +180,16 @@ test("PR 08 paired quota display on real af-desk-server without route mocking", 
     await page.goto(`${server.url}/reports`);
     const meters = page.getByTestId("rate-limit-meters");
     await expect(meters).toBeVisible();
-    await expect(meters).toContainText("90% used");
-    await expect(meters).toContainText("Restricted");
-    await expect(meters).toContainText("reset since");
+    const leftThisWeek = /이번 주 · 10% 남음 · [67]시간( \d+분)? 뒤 초기화/;
+    await expect(meters).toContainText(leftThisWeek);
+    await expect(meters).toContainText("사용 제한 중");
+    await expect(meters).toContainText("새 정보 대기 중");
+    await expect(meters).not.toContainText(/used|Restricted|reset/i);
+
+    await page.goto(`${server.url}/settings/usage`);
+    const usage = page.getByTestId("settings-usage");
+    await usage.getByRole("button", { name: "계정 알파" }).click();
+    await expect(usage).toContainText(leftThisWeek);
 
     expect(pageErrors).toEqual([]);
   } finally {

@@ -3,12 +3,23 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
 import { ThreadView } from "@/components/thread/thread-view";
+import { formatWorkingElapsed } from "@/components/thread/working-card";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { snapshotKey } from "@/lib/queries";
 import { renderWithClient } from "./utils";
 
 describe("WorkingCard", () => {
+  it.each([
+    [40_000, "40초"],
+    [760_000, "12분 40초"],
+    [3_599_999, "59분 59초"],
+    [3_600_000, "1시간 0분"],
+    [20_860_000, "5시간 47분"],
+  ])("formats %i ms of work as %s", (elapsedMs, label) => {
+    expect(formatWorkingElapsed(elapsedMs)).toBe(label);
+  });
+
   it("synchronizes snapshot inbox state immediately when approving an inline ApprovalCard", async () => {
     const baseClient = createMockClient();
     const baseSnap = await baseClient.getSnapshot();

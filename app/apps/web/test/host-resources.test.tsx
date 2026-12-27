@@ -9,6 +9,11 @@ import type { HostLocalServer, HostResourcesSnapshot } from "@/generated/contrac
 import { createMockClient } from "@/lib/api/mock";
 import { formatHostPressureAlert, sortAndFilterHostServers } from "@/lib/host-resources";
 import { useConnectionStore } from "@/stores/connection";
+import {
+  HOST_ALERT_CLEAR_HOLD_MS,
+  HOST_ALERT_HOUR_MS,
+  useHostAlertMuteStore,
+} from "@/stores/host-alert-mute";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -227,6 +232,89 @@ describe("host resources formatting and WS state transitions (§57)", () => {
     expect(useConnectionStore.getState().hostResources).toBeNull();
     expect(useConnectionStore.getState().hostServers).toEqual([]);
     expect(useConnectionStore.getState().hostServersLoaded).toBe(false);
+  });
+});
+
+describe("hiding a busy-computer alert on this device", () => {
+  const show = (over: Partial<HostResourcesSnapshot>) =>
+    act(() =>
+      useConnectionStore.getState().setHostResources({ hostResources: makeResources(over) }),
+    );
+  const cpu = { overloaded: true, pressureKind: "cpu" } as const;
+  const memory = { pressureKind: "memory" } as const;
+  const shownKind = () =>
+    screen.queryByTestId("host-resource-alert")?.parentElement?.dataset.pressureKind ?? null;
+  const openMuteChoices = () => {
+    fireEvent.click(screen.getByTestId("host-resource-bar-view"));
+    fireEvent.click(screen.getByTestId("host-alert-more"));
+  };
+  const advance = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    act(() => useHostAlertMuteStore.setState({ mute: null }));
+    show(cpu);
+    renderWithClient(
+      <HostResourcesBar
+        rightOverviewVisible={false}
+        inlineDockOpen={false}
+        sessionId={null}
+        hasWorkbench={false}
+      />,
+      createMockClient(),
+    );
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it("stays hidden through short dips and returns only after two calm minutes", () => {
+    openMuteChoices();
+    fireEvent.click(screen.getByTestId("host-alert-mute-clear"));
+    expect(shownKind()).toBeNull();
+    show({});
+    advance(HOST_ALERT_CLEAR_HOLD_MS - 1);
+    show(cpu);
+    expect(shownKind()).toBeNull();
+    show({});
+    advance(HOST_ALERT_CLEAR_HOLD_MS);
+    show(cpu);
+    expect(shownKind()).toBe("cpu");
+  });
+
+  it("returns after an hour, and at once when the kind of pressure changes", () => {
+    openMuteChoices();
+    fireEvent.click(screen.getByTestId("host-alert-mute-hour"));
+    advance(HOST_ALERT_HOUR_MS - 1);
+    expect(shownKind()).toBeNull();
+    advance(2_000);
+    expect(shownKind()).toBe("cpu");
+
+    fireEvent.click(screen.getByTestId("host-alert-more"));
+    fireEvent.click(screen.getByTestId("host-alert-mute-hour"));
+    expect(shownKind()).toBeNull();
+    show(memory);
+    expect(shownKind()).toBe("memory");
+    show(cpu);
+    expect(shownKind()).toBe("cpu");
+  });
+
+  it("never hides low disk space, even under a hidden cpu alert or a tampered record", async () => {
+    openMuteChoices();
+    fireEvent.click(screen.getByTestId("host-alert-mute-hour"));
+    show({ ...cpu, diskLow: true });
+    expect(shownKind()).toBe("disk");
+    expect(screen.queryByTestId("host-alert-more")).toBeNull();
+
+    localStorage.setItem(
+      "agentflow.host-alert-mute",
+      JSON.stringify({
+        state: { mute: { mode: "until-clear", kind: "disk", calmSince: null } },
+        version: 0,
+      }),
+    );
+    await act(async () => useHostAlertMuteStore.persist.rehydrate());
+    expect(useHostAlertMuteStore.getState().mute).toBeNull();
+    show({ pressureKind: "disk", diskLow: true });
+    expect(shownKind()).toBe("disk");
   });
 });
 

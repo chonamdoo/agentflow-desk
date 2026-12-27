@@ -21,6 +21,12 @@ import { useClientDisconnected } from "@/lib/offline-guard";
 import { cn } from "@/lib/utils";
 import { useViewport, useWindowWidth } from "@/lib/viewport";
 import { useConnectionStore } from "@/stores/connection";
+import {
+  isMutableHostPressure,
+  type MutableHostPressure,
+  useHostAlertMuteStore,
+  useShownHostResources,
+} from "@/stores/host-alert-mute";
 import { useLayoutStore } from "@/stores/layout";
 
 const INITIAL_SERVER_COUNT = 3;
@@ -28,6 +34,61 @@ const INITIAL_SERVER_COUNT = 3;
 function ServerSourceIcon({ source }: { source: HostServerSource }) {
   const Icon = source === "project" ? Folder : source === "agent" ? Sparkles : Monitor;
   return <Icon className="size-4 shrink-0 text-[var(--fg3)]" aria-hidden="true" />;
+}
+
+const MUTE_BUTTON_CLASS =
+  "nara-focus-inset inline-flex min-h-8 items-center rounded-[var(--r-md)] px-2.5 text-[length:var(--t-2xs)] font-medium max-md:min-h-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)]";
+
+function HostAlertMuteActions({ kind }: { kind: MutableHostPressure }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const muteUntilClear = useHostAlertMuteStore((s) => s.muteUntilClear);
+  const muteForHour = useHostAlertMuteStore((s) => s.muteForHour);
+  return (
+    <div className="mt-[var(--s1u)] flex flex-wrap items-center gap-[var(--s1u)]">
+      <button
+        type="button"
+        data-testid="host-alert-more"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        className={cn(
+          MUTE_BUTTON_CLASS,
+          "text-[var(--fg3)] hover:bg-[var(--hov)] hover:text-[var(--fg)]",
+        )}
+      >
+        {t(open ? "hostResources.less" : "hostResources.more")}
+      </button>
+      {open && (
+        <fieldset className="flex min-w-0 flex-wrap items-center gap-[var(--s1u)]">
+          <legend className="mb-[calc(var(--s1u)/2)] text-[length:var(--t-2xs)] text-[var(--fg3)]">
+            {t("hostResources.hideHere")}
+          </legend>
+          <button
+            type="button"
+            data-testid="host-alert-mute-clear"
+            onClick={() => muteUntilClear(kind)}
+            className={cn(
+              MUTE_BUTTON_CLASS,
+              "bg-[var(--s3)] text-[var(--fg)] hover:bg-[var(--sel)]",
+            )}
+          >
+            {t("hostResources.untilClear")}
+          </button>
+          <button
+            type="button"
+            data-testid="host-alert-mute-hour"
+            onClick={() => muteForHour(kind)}
+            className={cn(
+              MUTE_BUTTON_CLASS,
+              "bg-[var(--s3)] text-[var(--fg)] hover:bg-[var(--sel)]",
+            )}
+          >
+            {t("hostResources.oneHour")}
+          </button>
+        </fieldset>
+      )}
+    </div>
+  );
 }
 
 export function HostResourceNote({
@@ -54,10 +115,11 @@ export function HostResourceNote({
     alert.metrics ? (
       <span className="tabular-nums">{alert.metrics}</span>
     ) : undefined
-  ) : alert.reason || alert.metrics ? (
+  ) : alert.reason || alert.metrics || isMutableHostPressure(alert.kind) ? (
     <>
       {alert.reason && <p className="mt-[calc(var(--s1u)/2)]">{alert.reason}</p>}
       {alert.metrics && <p className="mt-[calc(var(--s1u)/2)] tabular-nums">{alert.metrics}</p>}
+      {isMutableHostPressure(alert.kind) && <HostAlertMuteActions kind={alert.kind} />}
     </>
   ) : undefined;
 
@@ -294,7 +356,7 @@ export function HostResourcesBar({
   const viewport = useViewport();
   const viewportWidth = useWindowWidth();
   const offline = useClientDisconnected();
-  const hostResources = useConnectionStore((s) => s.hostResources);
+  const hostResources = useShownHostResources();
   const hostServers = useConnectionStore((s) => s.hostServers);
   const hostServersLoaded = useConnectionStore((s) => s.hostServersLoaded);
   const toggleRight = useLayoutStore((s) => s.toggleRight);

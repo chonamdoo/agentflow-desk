@@ -202,6 +202,33 @@ test("1747 web stops only target claude subagent, preserves sibling and parent, 
     await expect(child1Card.getByTestId("subagent-stop-button")).toBeVisible({ timeout: 15_000 });
     await expect(child2Card.getByTestId("subagent-stop-button")).toBeVisible({ timeout: 15_000 });
 
+    const subtasks = page.getByTestId("working-subtasks");
+    await expect(subtasks).toHaveText("하위 작업 2");
+    await subtasks.click();
+    const subtaskRows = page.getByTestId("subtasks-sheet").getByTestId("subtask-row");
+    await expect(subtaskRows).toHaveCount(2);
+    await subtaskRows.filter({ hasText: "Worker child2" }).click();
+    await expect(page.getByTestId("subtasks-sheet")).toHaveCount(0);
+    await expect(page.getByTestId("child-thread-stop-button")).toHaveAttribute(
+      "aria-label",
+      "Worker child2 멈추기",
+    );
+    await page.getByRole("button", { name: "Close panel" }).click();
+
+    const movingMarks = () =>
+      page.evaluate(
+        () =>
+          document
+            .getAnimations()
+            .filter((a) => a.effect?.getComputedTiming().iterations === Infinity).length,
+      );
+    expect(await movingMarks()).toBeGreaterThan(0);
+    await page.context().setOffline(true);
+    await expect(page.getByTestId("host-disconnect-banner")).toHaveCount(1);
+    await expect.poll(movingMarks).toBe(0);
+    await page.context().setOffline(false);
+    await expect(page.getByTestId("host-disconnect-banner")).toHaveCount(0);
+
     const stopRequestPromise = page.waitForRequest(
       (req) =>
         req.method() === "POST" && req.url().endsWith(`/api/sessions/${session.id}/subagents/stop`),

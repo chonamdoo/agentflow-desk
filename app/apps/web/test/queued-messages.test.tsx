@@ -74,8 +74,13 @@ describe("QueuedMessages", () => {
       withQueue({ list: async () => items, edit, remove }),
     );
     expect(await screen.findAllByTestId("queued-message")).toHaveLength(1);
-    expect(screen.getByTestId("queued-send-now-warning")).toBeTruthy();
     fireEvent.click(screen.getByTestId("queued-waiting-toggle"));
+    const warning = screen.getByTestId("queued-send-now-warning");
+    expect(
+      screen
+        .getAllByTestId("queued-send-now-btn")
+        .map((button) => button.getAttribute("aria-describedby")),
+    ).toEqual([warning.id, warning.id]);
     const [first] = await screen.findAllByTestId("queued-message");
     fireEvent.click(within(first as HTMLElement).getByRole("button", { name: /^(Edit|수정)$/ }));
     const box = screen.getByRole("textbox", { name: /Edit queued message|대기 메시지 수정/ });
