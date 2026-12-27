@@ -2494,32 +2494,43 @@ pub mod fix_turn {
         out
     }
 
-    pub fn client_message_id_prefix(inbox_item_id: &str) -> String {
+    pub fn client_message_id_prefix(inbox_item_id: &str, attempts: i64) -> String {
         let item_hash = digest_hex(inbox_item_id);
-        format!("pr-feedback-fix:{item_hash}:")
+        format!(
+            "{}{item_hash}:a{}:",
+            af_desk_db::write_sessions::RESERVED_PR_FEEDBACK_FIX_PREFIX,
+            attempts.max(0)
+        )
     }
 
-    pub fn derive_client_message_id(
-        inbox_item_id: &str,
-        repository: &str,
-        pr_number: i64,
-        head_sha: &str,
-        category: &str,
-        summary_json: &Value,
-        request_id: Option<&str>,
-    ) -> String {
-        let key_part = if let Some(rid) = request_id {
+    #[derive(Debug, Clone, Copy)]
+    pub struct ClientMessageIdInput<'a> {
+        pub inbox_item_id: &'a str,
+        pub attempts: i64,
+        pub repository: &'a str,
+        pub pr_number: i64,
+        pub head_sha: &'a str,
+        pub category: &'a str,
+        pub summary_json: &'a Value,
+        pub request_id: Option<&'a str>,
+    }
+
+    pub fn derive_client_message_id(input: &ClientMessageIdInput<'_>) -> String {
+        let key_part = if let Some(rid) = input.request_id {
             format!("req:{rid}")
         } else {
-            let reviews = sorted_string_field(summary_json, "reviewIds").join(",");
-            let comments = sorted_string_field(summary_json, "commentIds").join(",");
-            let checks = sorted_string_field(summary_json, "failingChecks").join(",");
+            let reviews = sorted_string_field(input.summary_json, "reviewIds").join(",");
+            let comments = sorted_string_field(input.summary_json, "commentIds").join(",");
+            let checks = sorted_string_field(input.summary_json, "failingChecks").join(",");
             format!(
-                "fb:{}|{pr_number}|{head_sha}|{category}|{reviews}|{comments}|{checks}",
-                repository.to_ascii_lowercase()
+                "fb:{}|{}|{}|{}|{reviews}|{comments}|{checks}",
+                input.repository.to_ascii_lowercase(),
+                input.pr_number,
+                input.head_sha,
+                input.category
             )
         };
-        let prefix = client_message_id_prefix(inbox_item_id);
+        let prefix = client_message_id_prefix(input.inbox_item_id, input.attempts);
         let key_hash = digest_hex(&key_part);
         format!("{prefix}{key_hash}")
     }

@@ -2549,55 +2549,80 @@ fn fix_turn_client_message_id_is_deterministic_and_ignores_summary_updates() {
         "summary": "enriched summary",
         "updatedAt": "2026-12-27T01:00:00Z",
     });
-    let id_a = fix_turn::derive_client_message_id(
-        "inbox-1",
-        "acme/demo",
-        10,
-        "sha-1",
-        "ci_failure",
-        &base_a,
-        None,
-    );
-    let id_b = fix_turn::derive_client_message_id(
-        "inbox-1",
-        "ACME/DEMO",
-        10,
-        "sha-1",
-        "ci_failure",
-        &base_b,
-        None,
-    );
-    let id_other_item = fix_turn::derive_client_message_id(
-        "inbox-2",
-        "acme/demo",
-        10,
-        "sha-1",
-        "ci_failure",
-        &base_a,
-        None,
-    );
-    let id_req_1 = fix_turn::derive_client_message_id(
-        "inbox-1",
-        "acme/demo",
-        10,
-        "sha-1",
-        "ci_failure",
-        &base_a,
-        Some("click-1"),
-    );
-    let id_req_2 = fix_turn::derive_client_message_id(
-        "inbox-1",
-        "acme/demo",
-        10,
-        "sha-1",
-        "ci_failure",
-        &base_a,
-        Some("click-2"),
-    );
+    let id_a = fix_turn::derive_client_message_id(&fix_turn::ClientMessageIdInput {
+        inbox_item_id: "inbox-1",
+        attempts: 1,
+        repository: "acme/demo",
+        pr_number: 10,
+        head_sha: "sha-1",
+        category: "ci_failure",
+        summary_json: &base_a,
+        request_id: None,
+    });
+    let id_b = fix_turn::derive_client_message_id(&fix_turn::ClientMessageIdInput {
+        inbox_item_id: "inbox-1",
+        attempts: 1,
+        repository: "ACME/DEMO",
+        pr_number: 10,
+        head_sha: "sha-1",
+        category: "ci_failure",
+        summary_json: &base_b,
+        request_id: None,
+    });
+    let id_attempt_2 = fix_turn::derive_client_message_id(&fix_turn::ClientMessageIdInput {
+        inbox_item_id: "inbox-1",
+        attempts: 2,
+        repository: "acme/demo",
+        pr_number: 10,
+        head_sha: "sha-1",
+        category: "ci_failure",
+        summary_json: &base_a,
+        request_id: None,
+    });
+    let id_other_item = fix_turn::derive_client_message_id(&fix_turn::ClientMessageIdInput {
+        inbox_item_id: "inbox-2",
+        attempts: 1,
+        repository: "acme/demo",
+        pr_number: 10,
+        head_sha: "sha-1",
+        category: "ci_failure",
+        summary_json: &base_a,
+        request_id: None,
+    });
+    let id_req_1 = fix_turn::derive_client_message_id(&fix_turn::ClientMessageIdInput {
+        inbox_item_id: "inbox-1",
+        attempts: 1,
+        repository: "acme/demo",
+        pr_number: 10,
+        head_sha: "sha-1",
+        category: "ci_failure",
+        summary_json: &base_a,
+        request_id: Some("click-1"),
+    });
+    let id_req_2 = fix_turn::derive_client_message_id(&fix_turn::ClientMessageIdInput {
+        inbox_item_id: "inbox-1",
+        attempts: 1,
+        repository: "acme/demo",
+        pr_number: 10,
+        head_sha: "sha-1",
+        category: "ci_failure",
+        summary_json: &base_a,
+        request_id: Some("click-2"),
+    });
     assert_eq!(id_a, id_b);
+    assert_ne!(id_a, id_attempt_2);
     assert_ne!(id_a, id_other_item);
     assert_ne!(id_req_1, id_req_2);
     assert_ne!(id_a, id_req_1);
+    assert!(af_desk_db::write_sessions::is_reserved_client_message_id(
+        &id_a
+    ));
+    assert!(af_desk_db::write_sessions::is_reserved_client_message_id(
+        "  PR-FEEDBACK-FIX:abc:a1:def"
+    ));
+    assert!(!af_desk_db::write_sessions::is_reserved_client_message_id(
+        "user-msg-1"
+    ));
 }
 
 #[test]

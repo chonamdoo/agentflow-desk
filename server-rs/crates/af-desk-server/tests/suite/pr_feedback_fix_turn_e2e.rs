@@ -982,13 +982,16 @@ async fn pr_feedback_fix_turn_recovers_existing_turn_without_duplicate_or_confli
             }),
         );
         let saved_cmid = af_desk_server::session_pr_feedback::fix_turn::derive_client_message_id(
-            &inbox_id,
-            "acme/rec",
-            pr_num,
-            &format!("sha-{label}"),
-            "ci_failure",
-            &json!({}),
-            Some("orig-req"),
+            &af_desk_server::session_pr_feedback::fix_turn::ClientMessageIdInput {
+                inbox_item_id: &inbox_id,
+                attempts: 1,
+                repository: "acme/rec",
+                pr_number: pr_num,
+                head_sha: &format!("sha-{label}"),
+                category: "ci_failure",
+                summary_json: &json!({}),
+                request_id: Some("orig-req"),
+            },
         );
         let saved = db
             .append_session_turn_message(
@@ -1042,8 +1045,201 @@ async fn pr_feedback_fix_turn_recovers_existing_turn_without_duplicate_or_confli
             })
             .expect("count events");
         assert_eq!(event_count, 1, "{label}: missing inbox.updated");
+
+        if label == "diff" {
+            let (st_other_retry, other_retry) = http_call(
+                port,
+                Method::POST,
+                &format!("/api/inbox/{inbox_id}/pr-feedback/fix"),
+                Some(json!({ "requestId": "other-req" })),
+            )
+            .await;
+            assert_eq!(st_other_retry, StatusCode::OK, "{other_retry}");
+            assert_eq!(other_retry["duplicate"], true, "{other_retry}");
+            assert_eq!(other_retry["clientMessageId"], saved_cmid);
+
+            let (st_orig_retry, orig_retry) = http_call(
+                port,
+                Method::POST,
+                &format!("/api/inbox/{inbox_id}/pr-feedback/fix"),
+                Some(json!({ "requestId": "orig-req" })),
+            )
+            .await;
+            assert_eq!(st_orig_retry, StatusCode::OK, "{orig_retry}");
+            assert_eq!(orig_retry["duplicate"], true, "{orig_retry}");
+            assert_eq!(orig_retry["clientMessageId"], saved_cmid);
+
+            let (st_third, third) = http_call(
+                port,
+                Method::POST,
+                &format!("/api/inbox/{inbox_id}/pr-feedback/fix"),
+                Some(json!({ "requestId": "third-req" })),
+            )
+            .await;
+            assert_eq!(
+                (st_third, &third["error"]["code"]),
+                (StatusCode::CONFLICT, &json!("inbox_item_not_open")),
+                "{third}"
+            );
+        }
     }
     assert_eq!(call_count(&fake_state), 0);
+}
+
+#[tokio::test]
+async fn pr_feedback_fix_turn_reserves_prefix_and_allows_retry_reopen_round() {
+    let root = TempDirGuard::new("prefix-retry");
+    let repo = root.path().join("repo");
+    init_git_repo(&repo);
+    let (srv, fake_state) = spawn_test_server(root.path(), "prefix-retry").await;
+    let port = srv.port();
+    let ss = srv.state();
+    let db = ss.db.as_ref().expect("db");
+
+    let (st, proj) = http_call(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "PR", "path": repo, "kind": "repo" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let pid = proj["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, sess) = http_call(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "projectId": pid,
+            "cwd": repo,
+            "title": "Prefix and Retry",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let sid = sess["session"]["id"].as_str().expect("sid").to_string();
+
+    let inbox_id = seed_pr_feedback_item(
+        &srv,
+        &sid,
+        Some(&pid),
+        "acme/pr",
+        77,
+        "sha-pr-77",
+        json!({
+            "category": "ci_failure",
+            "checksState": "failure",
+            "failingChecks": ["test"],
+            "changesRequested": [],
+            "inlineComments": [],
+            "issueComments": [],
+            "reviewIds": [],
+            "commentIds": [],
+            "untrustedExternal": true,
+            "autoMutate": false,
+            "dispatchState": "pending",
+        }),
+    );
+
+    let spoofed_id = af_desk_server::session_pr_feedback::fix_turn::derive_client_message_id(
+        &af_desk_server::session_pr_feedback::fix_turn::ClientMessageIdInput {
+            inbox_item_id: &inbox_id,
+            attempts: 1,
+            repository: "acme/pr",
+            pr_number: 77,
+            head_sha: "sha-pr-77",
+            category: "ci_failure",
+            summary_json: &json!({}),
+            request_id: Some("spoof"),
+        },
+    );
+    let (st, spoof_msg) = http_call(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": { "text": "spoof attempt" },
+            "clientMessageId": spoofed_id,
+        })),
+    )
+    .await;
+    assert_eq!(
+        (st, &spoof_msg["error"]["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_client_message_id")),
+        "{spoof_msg}"
+    );
+    let (st, spoof_q) = http_call(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/queue"),
+        Some(json!({
+            "input": { "text": "spoof queue" },
+            "clientMessageId": format!("  {}", spoofed_id.to_ascii_uppercase()),
+        })),
+    )
+    .await;
+    assert_eq!(
+        (st, &spoof_q["error"]["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_client_message_id")),
+        "{spoof_q}"
+    );
+    assert_eq!(call_count(&fake_state), 0);
+
+    let (st, round1) = http_call(
+        port,
+        Method::POST,
+        &format!("/api/inbox/{inbox_id}/pr-feedback/fix"),
+        Some(json!({ "requestId": "round-req" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{round1}");
+    assert_eq!(round1["inboxItem"]["status"], "resolved");
+    assert_eq!(round1["inboxItem"]["attempts"], 1);
+    let turn1_id = round1["turn"]["turnId"].as_str().expect("t1").to_string();
+    wait_idle(&srv, &sid).await;
+    assert_eq!(call_count(&fake_state), 1);
+
+    let (st, retried) = http_call(
+        port,
+        Method::POST,
+        &format!("/api/inbox/{inbox_id}/retry"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{retried}");
+    assert_eq!(retried["status"], "open");
+    assert_eq!(retried["attempts"], 2);
+
+    let (st, round2) = http_call(
+        port,
+        Method::POST,
+        &format!("/api/inbox/{inbox_id}/pr-feedback/fix"),
+        Some(json!({ "requestId": "round-req" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{round2}");
+    assert_eq!(round2["duplicate"], false, "{round2}");
+    assert_eq!(round2["inboxItem"]["status"], "resolved");
+    assert_eq!(round2["inboxItem"]["attempts"], 2);
+    let turn2_id = round2["turn"]["turnId"].as_str().expect("t2").to_string();
+    assert_ne!(turn1_id, turn2_id);
+    wait_idle(&srv, &sid).await;
+    assert_eq!(call_count(&fake_state), 2);
+
+    let total_turns: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id = ?1",
+                [&sid],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("count turns");
+    assert_eq!(total_turns, 2);
 }
 
 #[tokio::test]
@@ -1316,6 +1512,12 @@ async fn pr_feedback_fix_turn_supports_every_provider_uniformly() {
         assert_eq!(resp["inboxItem"]["status"], "resolved");
         assert_eq!(resp["isRunDoneTruth"], false);
         wait_idle(&srv, &sid).await;
+        assert_eq!(
+            call_count(&fake_state),
+            1,
+            "{}: expected exactly 1 CLI invocation",
+            provider.id()
+        );
         let prompt = logged_prompt(&fake_state, 1);
         assert!(prompt.contains("verify"), "{}: {prompt}", provider.id());
         assert!(

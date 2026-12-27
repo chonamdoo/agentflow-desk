@@ -4143,6 +4143,11 @@ pub async fn handle(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                if let Err(err) =
+                    af_desk_db::write_sessions::reject_reserved_client_message_id(&body)
+                {
+                    return Some(db_error_response(err, &b1));
+                }
                 if matches!(action, "messages" | "steer") {
                     if let Err(resp) = accept_session_material(ctx, &mut body, &sid).await {
                         return Some(*resp);
@@ -5485,6 +5490,10 @@ async fn handle_queue(
         let mut raw_input = queued_input(body);
         if let (Some(cmid), Some(obj)) = (top_client_message_id, raw_input.as_object_mut()) {
             obj.entry("clientMessageId".to_string()).or_insert(cmid);
+        }
+        if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&raw_input)
+        {
+            return Some(db_error_response(err, &b1));
         }
         let sender_device = match super::queued_turns::verified_sender_device_for_ctx(ctx) {
             Ok(device) => device,

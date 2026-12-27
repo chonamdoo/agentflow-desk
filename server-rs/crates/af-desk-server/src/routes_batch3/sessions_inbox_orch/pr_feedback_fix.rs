@@ -21,8 +21,8 @@ use crate::http_primitives::{SCOPE_MOBILE_STANDARD, run_db};
 use crate::routes_batch3::{Batch3Context, recall_scope_for_request};
 use crate::routes_wave0::json_response_opts;
 use crate::session_pr_feedback::fix_turn::{
-    self, FixTurnPromptInput, client_message_id_prefix, derive_client_message_id,
-    validate_request_id, validate_when_busy,
+    self, ClientMessageIdInput, FixTurnPromptInput, client_message_id_prefix,
+    derive_client_message_id, validate_request_id, validate_when_busy,
 };
 
 use super::{
@@ -56,6 +56,7 @@ struct ExistingFixTurn {
 
 struct DispatchTarget {
     session_id: String,
+    attempts: i64,
     repository: String,
     pr_number: i64,
     head_sha: String,
@@ -235,8 +236,9 @@ fn find_existing_fix_turn_by_prefix(
     db: &DeskDb,
     session_id: &str,
     inbox_id: &str,
+    attempts: i64,
 ) -> Result<Option<ExistingFixTurn>, DbError> {
-    let prefix_pattern = format!("{}%", client_message_id_prefix(inbox_id));
+    let prefix_pattern = format!("{}%", client_message_id_prefix(inbox_id, attempts));
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT i.id, i.thread_id, i.turn_id, COALESCE(t.status, 'completed'),
@@ -344,6 +346,41 @@ fn ensure_dispatch_preconditions(
     Ok(())
 }
 
+fn fix_turn_accepts_client_message_id(
+    existing_fix: &Value,
+    attempts: i64,
+    candidate_cmid: &str,
+    request_id: Option<&str>,
+) -> bool {
+    let recorded_attempts = existing_fix
+        .get("attempts")
+        .and_then(Value::as_i64)
+        .unwrap_or(attempts);
+    if recorded_attempts != attempts {
+        return false;
+    }
+    if request_id.is_none() {
+        return existing_fix
+            .get("clientMessageId")
+            .and_then(Value::as_str)
+            .is_some();
+    }
+    if existing_fix.get("clientMessageId").and_then(Value::as_str) == Some(candidate_cmid) {
+        return true;
+    }
+    if existing_fix
+        .get("recoveredClientMessageId")
+        .and_then(Value::as_str)
+        == Some(candidate_cmid)
+    {
+        return true;
+    }
+    existing_fix
+        .get("acceptedClientMessageIds")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(candidate_cmid)))
+}
+
 fn load_fix_plan(
     db: &DeskDb,
     data_dir: &Path,
@@ -401,20 +438,27 @@ fn load_fix_plan(
         }));
     }
 
-    let client_message_id = derive_client_message_id(
-        inbox_id,
-        &delivery.repository,
-        delivery.pr_number,
-        &delivery.head_sha,
-        &delivery.category,
-        &delivery.summary_json,
+    let attempts = item.attempts.max(0);
+    let client_message_id = derive_client_message_id(&ClientMessageIdInput {
+        inbox_item_id: inbox_id,
+        attempts,
+        repository: &delivery.repository,
+        pr_number: delivery.pr_number,
+        head_sha: &delivery.head_sha,
+        category: &delivery.category,
+        summary_json: &delivery.summary_json,
         request_id,
-    );
+    });
 
     if let Some(existing_fix) = delivery.summary_json.get("fixTurn")
         && let Some(existing_cmid) = existing_fix.get("clientMessageId").and_then(Value::as_str)
         && item.status == "resolved"
-        && (existing_cmid == client_message_id || request_id.is_none())
+        && fix_turn_accepts_client_message_id(
+            existing_fix,
+            attempts,
+            &client_message_id,
+            request_id,
+        )
     {
         return Ok(FixPlan::Duplicate {
             item: Box::new(item),
@@ -448,6 +492,7 @@ fn load_fix_plan(
 
     let target = Box::new(DispatchTarget {
         session_id: delivery.session_id.clone(),
+        attempts,
         repository: delivery.repository.clone(),
         pr_number: delivery.pr_number,
         head_sha: delivery.head_sha.clone(),
@@ -459,7 +504,7 @@ fn load_fix_plan(
     });
 
     if let Some(existing_turn) =
-        find_existing_fix_turn_by_prefix(db, &delivery.session_id, inbox_id)?
+        find_existing_fix_turn_by_prefix(db, &delivery.session_id, inbox_id, attempts)?
     {
         return Ok(FixPlan::Recover {
             target,
@@ -474,10 +519,12 @@ fn load_fix_plan(
 struct ResolveFixInput {
     inbox_id: String,
     session_id: String,
+    attempts: i64,
     repository: String,
     pr_number: i64,
     head_sha: String,
     client_message_id: String,
+    recovered_client_message_id: Option<String>,
     request_id: Option<String>,
     turn_id: Option<String>,
     approved_by: String,
@@ -489,8 +536,17 @@ fn resolve_after_dispatch(
     input: ResolveFixInput,
 ) -> Result<af_desk_db::InboxItemRecord, DbError> {
     let now = af_desk_db::write::now_iso();
+    let mut accepted_ids = vec![input.client_message_id.clone()];
+    if let Some(ref recovered) = input.recovered_client_message_id
+        && recovered != &input.client_message_id
+    {
+        accepted_ids.push(recovered.clone());
+    }
     let fix_turn_json = json!({
         "clientMessageId": input.client_message_id,
+        "recoveredClientMessageId": input.recovered_client_message_id,
+        "acceptedClientMessageIds": accepted_ids,
+        "attempts": input.attempts,
         "requestId": input.request_id,
         "turnId": input.turn_id,
         "by": input.approved_by,
@@ -502,6 +558,8 @@ fn resolve_after_dispatch(
         "byKind": input.approved_by_kind,
         "action": "pr_feedback_fix_turn",
         "clientMessageId": input.client_message_id,
+        "recoveredClientMessageId": input.recovered_client_message_id,
+        "attempts": input.attempts,
         "requestId": input.request_id,
         "turnId": input.turn_id,
     });
@@ -679,7 +737,7 @@ pub(super) async fn handle(raw_iid: &str, ctx: &Batch3Context<'_>) -> Option<Rep
     };
 
     let session_lock = ctx.state.session.session_lock(&session_id);
-    let (target, is_duplicate, turn_val) = {
+    let (target, is_duplicate, turn_val, recovered_client_message_id) = {
         let _session_guard = session_lock.lock().await;
         crate::session_cli_process::refresh_unverified_for_session(ctx.db, &session_id).await;
 
@@ -728,7 +786,10 @@ pub(super) async fn handle(raw_iid: &str, ctx: &Batch3Context<'_>) -> Option<Rep
                 mut target,
                 existing_turn,
             } => {
-                let recovered_cmid = existing_turn.client_message_id.clone();
+                let caller_cmid = target.client_message_id.clone();
+                let saved_cmid = existing_turn.client_message_id.clone();
+                let recovered_cmid =
+                    (request_id.is_some() && caller_cmid != saved_cmid).then_some(caller_cmid);
                 let turn_val = json!({
                     "ok": true,
                     "duplicate": true,
@@ -737,10 +798,10 @@ pub(super) async fn handle(raw_iid: &str, ctx: &Batch3Context<'_>) -> Option<Rep
                     "turnId": existing_turn.turn_id,
                     "itemId": existing_turn.item_id,
                     "status": existing_turn.status,
-                    "clientMessageId": recovered_cmid,
+                    "clientMessageId": saved_cmid,
                 });
-                target.client_message_id = recovered_cmid;
-                (target, true, turn_val)
+                target.client_message_id = saved_cmid;
+                (target, true, turn_val, recovered_cmid)
             }
             FixPlan::Dispatch(target) => {
                 let prompt = fix_turn::build_fix_prompt(&FixTurnPromptInput {
@@ -784,7 +845,7 @@ pub(super) async fn handle(raw_iid: &str, ctx: &Batch3Context<'_>) -> Option<Rep
                     Err(err) => return Some(session_turn_error_response(ctx, err, &b1)),
                 };
                 let is_dup = turn_val.get("duplicate").and_then(Value::as_bool) == Some(true);
-                (target, is_dup, turn_val)
+                (target, is_dup, turn_val, None)
             }
         }
     };
@@ -798,10 +859,12 @@ pub(super) async fn handle(raw_iid: &str, ctx: &Batch3Context<'_>) -> Option<Rep
     let resolve_input = ResolveFixInput {
         inbox_id: inbox_id.clone(),
         session_id: target.session_id,
+        attempts: target.attempts,
         repository: target.repository,
         pr_number: target.pr_number,
         head_sha: target.head_sha,
         client_message_id: client_message_id.clone(),
+        recovered_client_message_id,
         request_id,
         turn_id,
         approved_by: caller.approved_by,
