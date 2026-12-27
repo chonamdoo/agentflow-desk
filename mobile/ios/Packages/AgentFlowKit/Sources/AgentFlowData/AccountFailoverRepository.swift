@@ -23,7 +23,9 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
             }
             let accountsDto: ProviderAccountsResponseDTO = try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/provider-accounts", bearerToken: context.token)
             try await profileStore.verifyContextActive(context)
-            let limitsDto = try? await apiClient.get(baseURL: context.profile.baseURL, path: "/api/usage/limits", bearerToken: context.token) as UsageLimitsDTO
+            let limitsDto = try await OptionalRead.value {
+                try await apiClient.get(baseURL: context.profile.baseURL, path: "/api/usage/limits", bearerToken: context.token) as UsageLimitsDTO
+            }
             try await profileStore.verifyContextActive(context)
             let windows = limitsDto?.windows ?? []
             let providers = ProviderDirectory(descriptors: snapshot.providers)

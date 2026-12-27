@@ -2278,6 +2278,16 @@ public final class AppStores {
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
                 }
+            case .compactSession(let sessionId, let focus, let sendToken):
+                Task {
+                    do {
+                        try await projectRepo.compactSession(sessionId: sessionId, focus: focus)
+                        dispatch(.compactSucceeded(sessionId: sessionId, sendToken: sendToken))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.sendFailed(sessionId: sessionId, message: Self.errorMessage(error), sendToken: sendToken, preserveClientMessageId: false))
+                    }
+                }
             case .postMessage(let sessionId, let text, let sendToken, let model, let attachments, let clientMessageId):
                 Task {
                     do {

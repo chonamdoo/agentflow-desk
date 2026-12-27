@@ -1,0 +1,62 @@
+import Foundation
+
+package struct ComposerDirectoryEntry: Hashable, Sendable {
+    package enum Kind: String, Hashable, Sendable {
+        case skill
+        case command
+        case file
+    }
+
+    package let name: String
+    package let kind: Kind
+
+    package init(name: String, kind: Kind) {
+        self.name = name
+        self.kind = kind
+    }
+}
+
+struct SlashDirectoryWireEntry: Decodable, Sendable {
+    let name: String
+    let kind: String
+    let provider: String?
+}
+
+enum SlashDirectoryCompat {
+    static let reservedNames: Set<String> = ["compact", "restore", "btw", "side", "side-chat", "skill", "dry-run"]
+    static let maxSegmentBytes = 64
+    static let maxNameBytes = 128
+
+    static func isSafeName(_ name: String) -> Bool {
+        guard !name.isEmpty, name.utf8.count <= maxNameBytes else { return false }
+        let segments = name.split(separator: ":", omittingEmptySubsequences: false)
+        guard let head = segments.first, !reservedNames.contains(head.lowercased()) else { return false }
+        return segments.allSatisfy { segment in
+            !segment.isEmpty && segment.utf8.count <= maxSegmentBytes && segment.utf8.allSatisfy(isSlugByte)
+        }
+    }
+
+    static func entries(from wire: [SlashDirectoryWireEntry], provider requested: String?) -> [ComposerDirectoryEntry] {
+        var seen = Set<ComposerDirectoryEntry>()
+        return wire.compactMap { row in
+            if let requested, let owner = row.provider, owner.caseInsensitiveCompare(requested) != .orderedSame {
+                return nil
+            }
+            guard let kind = ComposerDirectoryEntry.Kind(rawValue: row.kind), kind != .file else { return nil }
+            let name = kind == .skill && row.name.hasPrefix("skill:") ? String(row.name.dropFirst("skill:".count)) : row.name
+            guard isSafeName(name) else { return nil }
+            let entry = ComposerDirectoryEntry(name: name, kind: kind)
+            return seen.insert(entry).inserted ? entry : nil
+        }
+    }
+
+    private static func isSlugByte(_ byte: UInt8) -> Bool {
+        switch byte {
+        case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"),
+             UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "-"), UInt8(ascii: "_"):
+            return true
+        default:
+            return false
+        }
+    }
+}

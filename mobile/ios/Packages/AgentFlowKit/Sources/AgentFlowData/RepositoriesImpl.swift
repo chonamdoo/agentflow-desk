@@ -1316,7 +1316,19 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         }
     }
 
+    public func compactSession(sessionId: String, focus: String?) async throws {
+        let (profile, _) = try await profileStore.roomCredentials()
+        try await compact(ComposerUsageScope(profile: profile, sessionID: sessionId), focus: focus)
+    }
+
     public func compactSessionNow(for scope: ComposerUsageScope) async throws {
+        try await compact(scope, focus: nil)
+    }
+
+    private func compact(_ scope: ComposerUsageScope, focus: String?) async throws {
+        struct CompactBody: Encodable, Sendable {
+            let focus: String?
+        }
         struct CompactReceipt: Decodable, Sendable {
             let ok: Bool?
         }
@@ -1335,7 +1347,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
         let _: CompactReceipt = try await apiClient.post(
             baseURL: profile.baseURL,
             path: "/api/sessions/\(encoded)/compact",
-            body: EmptyBody(),
+            body: CompactBody(focus: focus),
             bearerToken: token
         )
         guard let active = await profileStore.activeProfile(),

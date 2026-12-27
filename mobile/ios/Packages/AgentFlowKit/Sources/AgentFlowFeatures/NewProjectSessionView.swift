@@ -932,6 +932,11 @@ public struct NewProjectSessionView: View {
                     isInputDisabled: viewModel.isSending || recallController.isVerifyingQuotes,
                     isFocused: $composerFocused,
                     directoryTarget: .project(projectId),
+                    directoryProvider: NewChatAccountOverride.resolve(
+                        defaultProvider: projectsStore?.state.projects.first { $0.id == projectId }?.defaultProvider,
+                        selected: selectedNewChatAccounts,
+                        providers: providers
+                    )?.provider,
                     onRecallQuote: canOpenRecallSearch ? { showRecallSearch = true } : nil,
                     attachments: Binding(
                         get: { viewModel.attachments },

@@ -296,6 +296,7 @@ struct UnifiedChatComposer: View {
     let onStop: (() -> Void)?
     var isFocused: FocusState<Bool>.Binding
     let directoryTarget: WorkspaceClient.ComposerDestination?
+    let directoryProvider: String?
     let candidateTitle: String?
     let candidates: [ComposerCandidate]
     let quickActions: [HomeComposerQuickAction]
@@ -333,6 +334,7 @@ struct UnifiedChatComposer: View {
         onStop: (() -> Void)? = nil,
         isFocused: FocusState<Bool>.Binding,
         directoryTarget: WorkspaceClient.ComposerDestination? = nil,
+        directoryProvider: String? = nil,
         candidateTitle: String? = nil,
         candidates: [ComposerCandidate] = [],
         quickActions: [HomeComposerQuickAction] = [],
@@ -369,6 +371,7 @@ struct UnifiedChatComposer: View {
         self.onStop = onStop
         self.isFocused = isFocused
         self.directoryTarget = directoryTarget
+        self.directoryProvider = directoryProvider
         self.candidateTitle = candidateTitle
         self.candidates = candidates
         self.quickActions = quickActions
@@ -393,6 +396,19 @@ struct UnifiedChatComposer: View {
     }
 
     @Environment(\.composerUsageSource) private var usageSource
+    @Environment(\.providerDirectory) private var providers
+
+    static func slashProvider(
+        target: WorkspaceClient.ComposerDestination?,
+        selected: String?,
+        explicit: String?,
+        current: String?,
+        providers: ProviderDirectory
+    ) -> String? {
+        let chosen = providers.id(for: selected ?? explicit ?? current)
+        if case .session = target, chosen == providers.id(for: current) { return nil }
+        return chosen?.wire
+    }
 
     private var voiceDestination: VoiceDestination {
         VoiceDestination(
@@ -463,6 +479,13 @@ struct UnifiedChatComposer: View {
             if canEditDraft, let directoryTarget {
                 ComposerDirectorySuggestions(
                     target: directoryTarget,
+                    provider: Self.slashProvider(
+                        target: directoryTarget,
+                        selected: modelConfig?.selection.wrappedValue?.provider,
+                        explicit: directoryProvider,
+                        current: modelConfig?.currentProvider,
+                        providers: providers
+                    ),
                     text: $text,
                     choosingSkill: $choosingSkill,
                     bots: candidates,
