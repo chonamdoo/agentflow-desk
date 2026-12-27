@@ -1163,6 +1163,10 @@ async fn handle_get_mobile_devices(ctx: &Batch3Context<'_>) -> Response<Full<Byt
         }
     }
     let push_cfg = ctx.state.mobile_parity.push_config();
+    let allow_account_mgmt =
+        af_desk_db::read_mobile_allow_account_management_from_dir(ctx.data_dir);
+    let allow_conv_switch =
+        af_desk_db::read_mobile_allow_conversation_account_switch_from_dir(ctx.data_dir);
     json_response_opts(
         StatusCode::OK,
         &json!({
@@ -1170,6 +1174,10 @@ async fn handle_get_mobile_devices(ctx: &Batch3Context<'_>) -> Response<Full<Byt
             "push": {
                 "apns": push_cfg.apns.is_some(),
                 "fcm": push_cfg.fcm.is_some(),
+            },
+            "mobile": {
+                "allowAccountManagement": allow_account_mgmt,
+                "allowConversationAccountSwitch": allow_conv_switch,
             }
         }),
         ctx.csp_host,

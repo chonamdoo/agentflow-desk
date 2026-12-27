@@ -69,6 +69,7 @@ pub(crate) use af_desk_routes::mcp_caller;
 pub use af_desk_routes::mcp_contract;
 pub use af_desk_routes::mcp_marketplace_runtime;
 pub use af_desk_routes::mcp_schema_compat;
+pub mod mobile_oauth_callback_relay;
 use af_desk_routes::mobile_project_guard;
 pub use af_desk_routes::mobile_project_scope;
 pub use af_desk_routes::model_discovery;

@@ -133,6 +133,7 @@ impl ProviderAdapter for SyntheticAdapter {
             login_args: &["login"],
             login_verification: LoginVerification::DeferredToSession,
             legacy_account_aliases: REGISTRATION.legacy_account_aliases,
+            oauth_origins: &[],
             sdk_required: false,
         },
         instructions: InstructionPolicy {
@@ -368,6 +369,7 @@ impl ProviderAdapter for SyntheticLocalAdapter {
             login_args: &[],
             login_verification: LoginVerification::NotRequired,
             legacy_account_aliases: LOCAL_REGISTRATION.legacy_account_aliases,
+            oauth_origins: &[],
             sdk_required: false,
         },
         limit_scope: LOCAL_REGISTRATION.limit_scope,

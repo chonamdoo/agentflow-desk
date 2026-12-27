@@ -4059,6 +4059,12 @@ async fn handle_http_request(
     let cds_check = |token: &str, host: &str| -> Option<String> {
         state.batch2_state.verify_cds_token_for_host(token, host)
     };
+    let mobile_account_mgmt_check = || -> bool {
+        state
+            .data_dir
+            .as_deref()
+            .is_some_and(af_desk_db::read_mobile_allow_account_management_from_dir)
+    };
     let attach_check = |token: &str| state.ssh_attach.verify_cookie_token(token);
     let verifiers = if state.upstream.is_none() && state.db.is_some() {
         AuthVerifiers {
@@ -4066,6 +4072,7 @@ async fn handle_http_request(
             live_surface_ticket: Some(&live_surface_ticket_check),
             cds_bearer: Some(&cds_check),
             attach_cookie: Some(&attach_check),
+            mobile_account_management: Some(&mobile_account_mgmt_check),
         }
     } else if state.upstream.is_none() {
         AuthVerifiers {
@@ -4073,6 +4080,7 @@ async fn handle_http_request(
             live_surface_ticket: None,
             cds_bearer: None,
             attach_cookie: Some(&attach_check),
+            mobile_account_management: None,
         }
     } else {
         AuthVerifiers::default()
