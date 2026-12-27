@@ -194,7 +194,7 @@ Next steps (GCP Seoul ${ZONE}, zero public ingress + zero VM GCP creds):
 3. Inside the VM (first boot only when formatting a fresh /data disk):
    sudo mkfs.ext4 -L afdesk-data /dev/disk/by-id/google-${DEVICE_NAME}
    lsblk -ndo SERIAL /dev/disk/by-id/google-${DEVICE_NAME}
-   sudo /opt/afdesk/provision.sh --init-binding --data-device /dev/disk/by-id/google-${DEVICE_NAME}
+   sudo /opt/afdesk/provision.sh --gcp-iap-ssh --init-binding --data-device /dev/disk/by-id/google-${DEVICE_NAME}
 4. Verify zero GCP credentials on VM and host posture:
    sudo /opt/afdesk/gcp/backup-status.sh --check-vm-no-gcp-creds --check-metadata
    sudo /opt/afdesk/provision.sh --check

@@ -9,6 +9,7 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 CHECK_ONLY=0
 INIT_BINDING=0
 LIMA_REHEARSAL=0
+GCP_IAP_SSH=0
 DATA_DEVICE=""
 FIRST_RELEASE=""
 SERVER_VERSION=""
@@ -18,6 +19,7 @@ while [ "$#" -gt 0 ]; do
     --check)          CHECK_ONLY=1 ;;
     --init-binding)   INIT_BINDING=1 ;;
     --lima-rehearsal) LIMA_REHEARSAL=1 ;;
+    --gcp-iap-ssh)    GCP_IAP_SSH=1 ;;
     --data-device)
       shift
       DATA_DEVICE="${1:-}"
@@ -34,7 +36,7 @@ while [ "$#" -gt 0 ]; do
       [ -n "$SERVER_VERSION" ] || { echo "provision.sh: --server-version requires a value" >&2; exit 2; }
       ;;
     *)
-      echo "Usage: provision.sh [--check] [--init-binding] [--lima-rehearsal] [--data-device <dev>] [--first-release <dir>] [--server-version <version>]" >&2
+      echo "Usage: provision.sh [--check] [--init-binding] [--lima-rehearsal] [--gcp-iap-ssh] [--data-device <dev>] [--first-release <dir>] [--server-version <version>]" >&2
       exit 2
       ;;
   esac
@@ -77,6 +79,12 @@ render_nftables_rules() {
 
 # Lima rehearsal management SSH only (never enabled in production EC2 mode).
 add rule inet afdesk_filter input ip saddr 192.168.5.2 tcp dport 22 accept
+EOF
+  fi
+  if [ "$GCP_IAP_SSH" -eq 1 ]; then
+    cat <<'EOF'
+
+add rule inet afdesk_filter input ip saddr 35.235.240.0/20 tcp dport 22 accept
 EOF
   fi
 }
@@ -300,6 +308,12 @@ systemctl daemon-reload
 systemctl enable afdesk-boot-guard.service >/dev/null
 exec 9>&-
 systemctl start afdesk-boot-guard.service
+
+BOOT_MODE=$(cat /run/afdesk/mode 2>/dev/null || echo unknown)
+if [ "$BOOT_MODE" = "quarantine" ] || [ "$BOOT_MODE" = "adopting" ]; then
+  echo "provision.sh: host is in $BOOT_MODE; skipping af scope init and server start (complete host adopt before resuming)"
+  exit 0
+fi
 
 systemctl start "user@${AFDESK_UID}.service"
 if [ -x /usr/local/bin/af ]; then

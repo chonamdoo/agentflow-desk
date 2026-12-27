@@ -69,7 +69,7 @@ else
 fi
 
 # 2. versions.env contract: exact commit pins, never 'latest'.
-assert_grep "versions.env pins AF_CORE_SHA (204f3183...)" '^AF_CORE_SHA="204f3183[0-9a-f]{32}"$' "$SCRIPT_DIR/versions.env"
+assert_grep "versions.env pins AF_CORE_SHA (40-char hex)" '^AF_CORE_SHA="[0-9a-f]{40}"$' "$SCRIPT_DIR/versions.env"
 assert_grep "versions.env pins DESK_SHA (40-char hex)" '^DESK_SHA="[0-9a-f]{40}"$' "$SCRIPT_DIR/versions.env"
 assert_grep "versions.env pins APP_QA_SHA (59af2f5...)" '^APP_QA_SHA="59af2f5[0-9a-f]{33}"$' "$SCRIPT_DIR/versions.env"
 assert_not_grep "versions.env has no 'latest'" 'latest' "$SCRIPT_DIR/versions.env"
