@@ -3043,6 +3043,33 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
         ));
     }
 
+    while ui_rx.try_recv().is_ok() {}
+    desk_app.update(cx, |app, cx| {
+        app.handle_backend_msg(
+            crate::backend::BackendMsg::RealtimeConnectionBound,
+            &app_session_slot,
+            cx,
+        );
+        app.handle_backend_msg(
+            crate::backend::BackendMsg::RealtimeGapResynced,
+            &app_session_slot,
+            cx,
+        );
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    while let Ok(msg) = ui_rx.try_recv() {
+        if matches!(
+            msg,
+            crate::backend::BackendMsg::ConnectionSnapshotUpdated(_, _)
+                | crate::backend::BackendMsg::StateUpdated(_)
+        ) {
+            failures.push(
+                "issue3309: RealtimeConnectionBound/RealtimeGapResynced emitted redundant snapshot"
+                    .to_string(),
+            );
+        }
+    }
+
     desk_app.update(cx, |app, cx| {
         app.thread_pane.update(cx, |p, cx| {
             p.trigger_manual_compact(cx);

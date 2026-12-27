@@ -563,9 +563,7 @@ impl RealtimeLoop {
 
         let (mut write, mut read) = ws_stream.split();
         let mut subscribed = false;
-        let mut heartbeat_ticker = tokio::time::interval(self.options.heartbeat_interval);
-        heartbeat_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        heartbeat_ticker.tick().await;
+        let mut heartbeat_deadline = tokio::time::Instant::now() + self.options.heartbeat_interval;
         let mut ping_seq: u64 = 0;
         let mut pending_ping_id: Option<String> = None;
         let mut missed_heartbeats: u32 = 0;
@@ -577,7 +575,8 @@ impl RealtimeLoop {
             }
             let incoming = tokio::select! {
                 msg = read.next() => msg,
-                _ = heartbeat_ticker.tick() => {
+                _ = tokio::time::sleep_until(heartbeat_deadline) => {
+                    heartbeat_deadline = tokio::time::Instant::now() + self.options.heartbeat_interval;
                     if subscribed {
                         if pending_ping_id.is_some() {
                             missed_heartbeats = missed_heartbeats.saturating_add(1);
@@ -624,6 +623,10 @@ impl RealtimeLoop {
                     return subscribed;
                 }
             };
+
+            if !matches!(message, Message::Close(_)) {
+                heartbeat_deadline = tokio::time::Instant::now() + self.options.heartbeat_interval;
+            }
 
             match message {
                 Message::Text(text) => {
@@ -2459,5 +2462,121 @@ mod tests {
             ts: String::new(),
         };
         assert!(classify_realtime_event_notices(&memory_missing_bot).is_empty());
+    }
+
+    #[tokio::test]
+    async fn ws_ping_deadline_resets_on_incoming_frames_and_fires_when_idle() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let active_pings = Arc::new(AtomicUsize::new(0));
+        let idle_pings = Arc::new(AtomicUsize::new(0));
+        let active_pings_srv = Arc::clone(&active_pings);
+        let idle_pings_srv = Arc::clone(&idle_pings);
+        let go_idle = Arc::new(tokio::sync::Notify::new());
+        let go_idle_srv = Arc::clone(&go_idle);
+
+        let server = tokio::spawn(async move {
+            let (mut http_stream, _) = listener.accept().await.expect("accept http");
+            let mut buf = [0u8; 2048];
+            let _ = http_stream.read(&mut buf).await.expect("read http");
+            let snap_body = serde_json::json!({
+                "seq": 1,
+                "runner": { "state": "connected" },
+                "projects": [],
+                "sessions": [],
+                "inbox": []
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{snap_body}",
+                snap_body.len()
+            );
+            http_stream
+                .write_all(resp.as_bytes())
+                .await
+                .expect("write snap");
+            drop(http_stream);
+
+            let (ws_tcp, _) = listener.accept().await.expect("accept ws");
+            let mut ws = accept_async(ws_tcp).await.expect("ws handshake");
+            let hello = serde_json::json!({
+                "type": "hello",
+                "protocolVersion": 1,
+                "serverVersion": "0.1.0",
+                "seq": 1,
+                "connectionId": "wsc_ping_reset_test"
+            })
+            .to_string();
+            ws.send(Message::Text(hello.into())).await.expect("hello");
+
+            let _ = ws.next().await;
+
+            let in_idle = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(320);
+            let mut tick = tokio::time::interval(Duration::from_millis(30));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            while tokio::time::Instant::now() < deadline {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        let ev = serde_json::json!({
+                            "type": "events",
+                            "events": []
+                        }).to_string();
+                        if ws.send(Message::Text(ev.into())).await.is_err() {
+                            return;
+                        }
+                    }
+                    msg = ws.next() => {
+                        if let Some(Ok(Message::Text(text))) = msg
+                            && text.contains("\"type\":\"ping\"")
+                        {
+                            active_pings_srv.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+            }
+
+            in_idle.store(true, Ordering::Release);
+            go_idle_srv.notify_one();
+            let idle_deadline = tokio::time::Instant::now() + Duration::from_millis(240);
+            while tokio::time::Instant::now() < idle_deadline {
+                match tokio::time::timeout(Duration::from_millis(60), ws.next()).await {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        if text.contains("\"type\":\"ping\"") {
+                            idle_pings_srv.fetch_add(1, Ordering::AcqRel);
+                            break;
+                        }
+                    }
+                    Ok(None) | Ok(Some(Err(_))) => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let token = "t".repeat(32);
+        let cfg = crate::config::DeskConfig::new(format!("http://{addr}"), token).expect("cfg");
+        let client = DeskClient::new(cfg).expect("client");
+        let opts = RealtimeOptions {
+            initial_backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_millis(100),
+            agent_events: None,
+            heartbeat_interval: Duration::from_millis(80),
+        };
+        let handle = RealtimeClient::with_options(client, opts)
+            .start()
+            .await
+            .expect("start");
+        go_idle.notified().await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        handle.shutdown().await;
+        let _ = server.await;
+
+        assert_eq!(active_pings.load(Ordering::Acquire), 0);
+        assert!(idle_pings.load(Ordering::Acquire) >= 1);
     }
 }
