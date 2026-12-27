@@ -108,6 +108,7 @@ dependencies = [
  "icu_properties",
  "libc",
  "mime_guess",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

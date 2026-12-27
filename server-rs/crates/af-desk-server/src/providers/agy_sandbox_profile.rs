@@ -941,7 +941,7 @@ fn is_scoped_attachment_leaf_ci(candidate: &Path, desk_dir: &Path) -> bool {
         return false;
     };
     match rel.first().map(String::as_str) {
-        Some("sessions") => rel.len() >= 2 && !rel[1].is_empty(),
+        Some("sessions" | "sessions-v2") => rel.len() >= 2 && !rel[1].is_empty(),
         Some("rooms") => rel.len() >= 2 && !rel[1].is_empty(),
         Some("bots") => rel.len() >= 3 && !rel[1].is_empty() && !rel[2].is_empty(),
         _ => false,
@@ -1962,6 +1962,9 @@ mod tests {
         let clone_ws = data_dir.join("clones/c-1");
         let qa_browser = data_dir.join("qa-browser-profiles/p-1");
         let my_session_att = data_dir.join("chat-attachments/sessions/s-mine");
+        let my_session_v2_att = data_dir.join(
+            "chat-attachments/sessions-v2/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
         let my_bot_att = data_dir.join("chat-attachments/bots/b-1/conv-1");
         let my_skill_mcp = data_dir.join("tmp/af-skill-mcp-xyz");
         let active_profile_dir = data_dir.join("profiles/acc-mine");
@@ -1972,6 +1975,7 @@ mod tests {
             &clone_ws,
             &qa_browser,
             &my_session_att,
+            &my_session_v2_att,
             &my_bot_att,
             &my_skill_mcp,
             &active_profile_dir,
@@ -1995,10 +1999,12 @@ mod tests {
             extra_readable_dirs: vec![
                 data_dir.join("chat-attachments"),
                 data_dir.join("chat-attachments/sessions"),
+                data_dir.join("chat-attachments/sessions-v2"),
                 data_dir.join("chat-attachments/bots"),
                 data_dir.join("chat-attachments/bots/b-1"),
                 data_dir.join("chat-attachments/rooms"),
                 my_session_att.clone(),
+                my_session_v2_att.clone(),
                 my_bot_att.clone(),
             ],
             skill_mcp_args: vec![
@@ -2134,6 +2140,8 @@ mod tests {
 
         let canon_att =
             resolve_default_allowed_read_subpath(&my_session_att).expect("canon session att");
+        let canon_v2_att =
+            resolve_default_allowed_read_subpath(&my_session_v2_att).expect("canon session v2 att");
         let canon_bot_att =
             resolve_default_allowed_read_subpath(&my_bot_att).expect("canon bot att");
         let canon_skill_mcp =
@@ -2148,6 +2156,12 @@ mod tests {
                 .allowed_read_subpaths
                 .iter()
                 .any(|p| path_eq_ci(p, &canon_att))
+        );
+        assert!(
+            policy
+                .allowed_read_subpaths
+                .iter()
+                .any(|p| path_eq_ci(p, &canon_v2_att))
         );
         assert!(
             policy
@@ -2176,6 +2190,7 @@ mod tests {
         for forbidden_container in [
             canon_data.join("chat-attachments"),
             canon_data.join("chat-attachments/sessions"),
+            canon_data.join("chat-attachments/sessions-v2"),
             canon_data.join("chat-attachments/bots"),
             canon_data.join("chat-attachments/bots/b-1"),
             canon_data.join("chat-attachments/rooms"),

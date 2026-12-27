@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::auth::try_decode_uri_component;
 use crate::batch1_context::db_error_response;
 use crate::chat_attachments::{
-    AttachmentError, PendingUploads, SavedChatAttachment, ingest_chat_attachments,
+    AttachmentError, PendingUploads, SavedChatAttachment,
     register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
     rehydrate_saved_attachments_from_body, stage_session_uploads, validate_chat_attachments,
 };
@@ -3237,23 +3237,24 @@ pub async fn handle(
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let sid_att = session.id.clone();
             let raw_body = body;
-            let (sanitized_body, saved_attachments) = match tokio::task::spawn_blocking(move || {
-                ingest_chat_attachments(&data_dir_for_att, "sessions", &sid_att, &raw_body)
-            })
-            .await
-            {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(att_err)) => {
-                    return Some(ctx.err(att_err.status, att_err.code, &att_err.message));
-                }
-                Err(err) => {
-                    return Some(ctx.err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal_error",
-                        &err.to_string(),
-                    ));
-                }
-            };
+            let (sanitized_body, mut pending_uploads) =
+                match tokio::task::spawn_blocking(move || {
+                    stage_session_uploads(&data_dir_for_att, &sid_att, &raw_body)
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(att_err)) => {
+                        return Some(ctx.err(att_err.status, att_err.code, &att_err.message));
+                    }
+                    Err(err) => {
+                        return Some(ctx.err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            &err.to_string(),
+                        ));
+                    }
+                };
             let prompt = extract_prompt_text(&sanitized_body).unwrap_or_default();
             let lock = ctx.state.session_lock(&session.id);
             let _guard = lock.lock().await;
@@ -3266,13 +3267,15 @@ pub async fn handle(
                 .ok()
                 .map(|()| ctx.actor.to_owned());
             let turn_res = run_db(ctx.db, move |db| {
-                let turn_val = db.append_initial_session_turn(
+                let turn_val = db.append_initial_session_turn_publishing(
                     &sid_c,
                     &sanitized_body,
                     initial_guard.as_ref(),
                     turn_force.as_ref(),
                     turn_owner.as_deref(),
+                    Some(&mut || pending_uploads.publish()),
                 )?;
+                let saved_attachments = pending_uploads.finish();
                 let is_dup = turn_val.get("duplicate").and_then(Value::as_bool) == Some(true);
                 let mut planned_memory_ids = Vec::new();
                 if !is_dup {

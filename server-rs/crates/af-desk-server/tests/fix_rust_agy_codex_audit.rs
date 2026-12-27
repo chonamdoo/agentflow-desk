@@ -10,7 +10,7 @@ use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::params;
 use af_desk_server::agy_acp::{extract_executor_error_frame, guard_non_user_slash_commands};
 use af_desk_server::bot_chat_runner::resolve_mentioned_bot;
-use af_desk_server::chat_attachments::{ingest_chat_attachments, validate_chat_attachments};
+use af_desk_server::chat_attachments::{stage_session_uploads, validate_chat_attachments};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::readonly_brief_mcp::{DeskProjectBriefBackend, ReadOnlyBriefMcpServer};
 use af_desk_server::room_runner::resolve_room_mentioned_bots;
@@ -638,8 +638,9 @@ fn p3_1_utf16_bom_text_attachments_transcode_to_utf8_and_reject_invalid() {
             }]
         });
         validate_chat_attachments(&body).expect("utf16 bom text should validate");
-        let (_, saved) =
-            ingest_chat_attachments(&root, "session", "s-utf16", &body).expect("ingest utf16");
+        let (_, mut pending) = stage_session_uploads(&root, "s-utf16", &body).expect("stage utf16");
+        pending.publish().expect("publish utf16");
+        let saved = pending.finish();
         assert_eq!(saved.len(), 1);
         let persisted = fs::read_to_string(&saved[0].path).expect("persisted utf8");
         assert_eq!(persisted, sample_text);
