@@ -41,6 +41,7 @@ pub struct ProviderLoginSpec {
     pub cwd: PathBuf,
     pub interaction: ProviderLoginInteraction,
     pub rebind: bool,
+    pub allowed_oauth_origins: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -410,7 +411,20 @@ fn detect_untrusted_http_url(cleaned: &str) -> bool {
     false
 }
 
-fn is_safe_non_root_callback_path(path: &str) -> bool {
+pub fn extract_raw_path_before_parse(raw_url: &str) -> Option<&str> {
+    let after_scheme = raw_url.split_once("://")?.1;
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let rest = &after_scheme[authority_end..];
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    Some(&rest[..path_end])
+}
+
+pub fn is_safe_non_root_callback_path(path: &str) -> bool {
     if !path.starts_with('/') || path == "/" || path.starts_with("//") {
         return false;
     }
@@ -424,8 +438,28 @@ fn is_safe_non_root_callback_path(path: &str) -> bool {
     !path.split('/').any(|seg| seg == "..")
 }
 
+fn is_allowed_oauth_authorize_url(
+    parsed: &url::Url,
+    allowed_oauth_origins: &[(String, String)],
+) -> bool {
+    if allowed_oauth_origins.is_empty() {
+        return false;
+    }
+    let Some(url::Host::Domain(host)) = parsed.host() else {
+        return false;
+    };
+    let path = parsed.path();
+    allowed_oauth_origins.iter().any(|(allowed_host, prefix)| {
+        host.eq_ignore_ascii_case(allowed_host) && path.starts_with(prefix.as_str())
+    })
+}
+
 fn parse_loopback_listener_parts(candidate: &str) -> Option<(u16, String)> {
     if candidate.contains('\\') || candidate.chars().any(|c| c.is_control() || c == '\0') {
+        return None;
+    }
+    let raw_path = extract_raw_path_before_parse(candidate)?;
+    if !is_safe_non_root_callback_path(raw_path) {
         return None;
     }
     let parsed = url::Url::parse(candidate).ok()?;
@@ -445,7 +479,7 @@ fn parse_loopback_listener_parts(candidate: &str) -> Option<(u16, String)> {
     }
     let port = parsed.port().filter(|&p| p > 0)?;
     let path = parsed.path();
-    if !is_safe_non_root_callback_path(path) {
+    if path != raw_path || !is_safe_non_root_callback_path(path) {
         return None;
     }
     Some((port, path.to_owned()))
@@ -453,7 +487,10 @@ fn parse_loopback_listener_parts(candidate: &str) -> Option<(u16, String)> {
 
 type OAuthRedirectTarget = (String, u16, String);
 
-fn extract_oauth_redirect_from_line(cleaned: &str) -> Option<OAuthRedirectTarget> {
+fn extract_oauth_redirect_from_line(
+    cleaned: &str,
+    allowed_oauth_origins: &[(String, String)],
+) -> Option<OAuthRedirectTarget> {
     let lower = cleaned.to_ascii_lowercase();
     for (idx, _) in lower.match_indices("https://") {
         let candidate = slice_http_url_candidate(&cleaned[idx..]);
@@ -464,7 +501,7 @@ fn extract_oauth_redirect_from_line(cleaned: &str) -> Option<OAuthRedirectTarget
             && parsed.scheme() == "https"
             && parsed.username().is_empty()
             && parsed.password().is_none()
-            && parsed.host().is_some()
+            && is_allowed_oauth_authorize_url(&parsed, allowed_oauth_origins)
         {
             for (k, v) in parsed.query_pairs() {
                 if (k == "redirect_uri" || k == "callback_url")
@@ -579,16 +616,18 @@ struct OutputScanState {
     pending_line: String,
     line_overflowed: bool,
     untrusted_url_detected: bool,
+    allowed_oauth_origins: Vec<(String, String)>,
 }
 
 impl OutputScanState {
-    fn new() -> Self {
+    fn new(allowed_oauth_origins: Vec<(String, String)>) -> Self {
         Self {
             buf: Vec::new(),
             truncated: false,
             pending_line: String::new(),
             line_overflowed: false,
             untrusted_url_detected: false,
+            allowed_oauth_origins,
         }
     }
 
@@ -654,7 +693,7 @@ impl OutputScanState {
         let oauth_redirect = if bad_url || overflowed {
             None
         } else {
-            extract_oauth_redirect_from_line(&cleaned)
+            extract_oauth_redirect_from_line(&cleaned, &self.allowed_oauth_origins)
         };
         let code = if bad_url || overflowed {
             None
@@ -698,6 +737,7 @@ fn spawn_bounded_output_reader<R>(
     inner: Arc<Mutex<ManagerInner>>,
     attempt_id: String,
     untrusted_tx: watch::Sender<bool>,
+    allowed_oauth_origins: Vec<(String, String)>,
 ) -> tokio::task::JoinHandle<String>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -706,7 +746,7 @@ where
 
     tokio::spawn(async move {
         let mut chunk = [0_u8; 2048];
-        let mut scanner = OutputScanState::new();
+        let mut scanner = OutputScanState::new(allowed_oauth_origins);
         loop {
             match reader.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
@@ -1147,6 +1187,31 @@ impl ProviderLoginSessionManager {
                 rec.callback_relay_completed = true;
             }
         }
+    }
+
+    pub fn is_awaiting_user_for_relay(
+        &self,
+        attempt_id: &str,
+        owner_session: &str,
+        expected_generation: u64,
+    ) -> Result<(), ProviderLoginError> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = inner.sweep_expired(now);
+        let rec = inner
+            .attempts
+            .get(attempt_id)
+            .ok_or(ProviderLoginError::NotFound)?;
+        if rec.owner_session != owner_session {
+            return Err(ProviderLoginError::Forbidden);
+        }
+        if rec.auth_generation != expected_generation {
+            return Err(ProviderLoginError::StaleAttempt);
+        }
+        if rec.state != ProviderLoginAttemptState::AwaitingUser {
+            return Err(ProviderLoginError::Conflict("login_session_not_active"));
+        }
+        Ok(())
     }
 
     pub async fn start(
@@ -1643,12 +1708,14 @@ impl ProviderLoginSessionManager {
         let _done_guard = DoneSignalGuard { done_tx };
 
         let (untrusted_tx, mut untrusted_rx) = watch::channel(false);
+        let allowed_origins = ctx.spec.allowed_oauth_origins.clone();
         let mut stdout_task = child.as_mut().and_then(|c| c.stdout.take()).map(|out| {
             spawn_bounded_output_reader(
                 out,
                 Arc::clone(&inner),
                 attempt_id.clone(),
                 untrusted_tx.clone(),
+                allowed_origins.clone(),
             )
         });
         let mut stderr_task = child.as_mut().and_then(|c| c.stderr.take()).map(|err| {
@@ -1657,6 +1724,7 @@ impl ProviderLoginSessionManager {
                 Arc::clone(&inner),
                 attempt_id.clone(),
                 untrusted_tx.clone(),
+                allowed_origins,
             )
         });
         drop(untrusted_tx);
@@ -2081,6 +2149,7 @@ mod tests {
                 cwd: std::env::temp_dir(),
                 interaction: ProviderLoginInteraction::HostBrowser,
                 rebind: false,
+                allowed_oauth_origins: Vec::new(),
             },
         }
     }
@@ -2896,18 +2965,19 @@ mod tests {
         ] {
             assert!(!detect_untrusted_http_url(ok), "should allow: {ok}");
         }
-        let mut long_scan = OutputScanState::new();
+        let mut long_scan = OutputScanState::new(Vec::new());
         let long_payload = format!("{} http://evil.com/login", "a".repeat(1200));
         let (_, _, bad_during) = long_scan.push_bytes(long_payload.as_bytes());
         let (_, _, bad_after, _) = long_scan.finish();
         assert!(bad_during || bad_after, "long line bypass not caught");
 
-        let mut split_scan = OutputScanState::new();
+        let mut split_scan = OutputScanState::new(Vec::new());
         let split_payload = format!("{} http://evil.com/login\n", "b".repeat(1018));
         let (_, _, bad_split) = split_scan.push_bytes(split_payload.as_bytes());
         assert!(bad_split, "boundary-spanning untrusted URL not caught");
 
-        let mut codex_scan = OutputScanState::new();
+        let allowed = vec![("auth.openai.com".to_owned(), "/oauth/authorize".to_owned())];
+        let mut codex_scan = OutputScanState::new(allowed);
         let (_, bare_redir, bare_bad) =
             codex_scan.push_bytes(b"Starting local login server on http://localhost:1455\n");
         assert!(!bare_bad);
@@ -2915,12 +2985,28 @@ mod tests {
             bare_redir.is_none(),
             "bare localhost stdout must not bind callback listener"
         );
+        let (_, spoof_redir, spoof_bad) = codex_scan.push_bytes(
+            b"https://evil.example/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
+        );
+        assert!(!spoof_bad);
+        assert!(
+            spoof_redir.is_none(),
+            "non-allowlisted OAuth origin must be rejected"
+        );
+        let (_, trav_redir, trav_bad) = codex_scan.push_bytes(
+            b"https://auth.openai.com/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2F..%2Fauth%2Fcallback\n",
+        );
+        assert!(!trav_bad);
+        assert!(
+            trav_redir.is_none(),
+            "traversal redirect_uri must be rejected before normalization"
+        );
         let (_, official_redir, official_bad) = codex_scan.push_bytes(
-            b"https://auth.example.test/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
+            b"https://auth.openai.com/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback\n",
         );
         assert!(!official_bad);
         let (auth_url, port, path) = official_redir.expect("official redirect_uri captured");
-        assert!(auth_url.starts_with("https://auth.example.test/oauth/authorize"));
+        assert!(auth_url.starts_with("https://auth.openai.com/oauth/authorize"));
         assert_eq!(port, 1455);
         assert_eq!(path, "/auth/callback");
 

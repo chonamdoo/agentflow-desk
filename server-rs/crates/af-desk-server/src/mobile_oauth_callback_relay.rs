@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use http::header::LOCATION;
 use http::{Method, Request, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
@@ -12,11 +13,14 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use url::{Host, Url};
 
-use crate::provider_login_sessions::{ProviderLoginError, ProviderLoginSessionManager};
+use crate::provider_login_sessions::{
+    ProviderLoginError, ProviderLoginSessionManager, extract_raw_path_before_parse,
+    is_safe_non_root_callback_path,
+};
 use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
-const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
+const RELAY_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CALLBACK_URL_LEN: usize = 4096;
 const MAX_CODE_LEN: usize = 2048;
 const MAX_STATE_LEN: usize = 1024;
@@ -121,36 +125,74 @@ fn has_forbidden_char(value: &str) -> bool {
         .any(|ch| ch.is_control() || ch == '\\' || ch == '\0')
 }
 
-fn is_safe_non_root_callback_path(path: &str) -> bool {
-    if !path.starts_with('/') || path == "/" || path.starts_with("//") || has_forbidden_char(path) {
-        return false;
-    }
-    let lower = path.to_ascii_lowercase();
-    if lower.contains("%2e") || lower.contains("%5c") || lower.contains("%2f%2f") {
-        return false;
-    }
-    !path.split('/').any(|seg| seg == "..")
-}
-
-fn extract_raw_path_before_parse(raw_url: &str) -> Option<&str> {
-    let after_scheme = raw_url.split_once("://")?.1;
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let rest = &after_scheme[authority_end..];
-    if !rest.starts_with('/') {
-        return None;
-    }
-    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
-    Some(&rest[..path_end])
-}
-
 fn is_allowed_loopback_host(parsed: &Url) -> bool {
     match parsed.host() {
         Some(Host::Ipv4(ip)) => ip.octets() == [127, 0, 0, 1],
         Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
         _ => false,
     }
+}
+
+fn is_allowed_success_redirect_host(parsed: &Url) -> bool {
+    match parsed.host() {
+        Some(Host::Ipv4(ip)) => ip.octets() == [127, 0, 0, 1],
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+pub fn validate_success_redirect_uri(location: &str, assigned_port: u16) -> Option<String> {
+    if assigned_port == 0 {
+        return None;
+    }
+    let trimmed = location.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CALLBACK_URL_LEN
+        || has_forbidden_char(trimmed)
+        || trimmed.contains('#')
+    {
+        return None;
+    }
+    if trimmed.starts_with('/') {
+        if trimmed.starts_with("//") {
+            return None;
+        }
+        let path_end = trimmed.find('?').unwrap_or(trimmed.len());
+        let raw_path = &trimmed[..path_end];
+        if raw_path != "/success" || !is_safe_non_root_callback_path(raw_path) {
+            return None;
+        }
+        return Some(trimmed.to_owned());
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !is_allowed_success_redirect_host(&parsed)
+        || parsed.port() != Some(assigned_port)
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    let raw_path = extract_raw_path_before_parse(trimmed)?;
+    if raw_path != "/success" || !is_safe_non_root_callback_path(raw_path) {
+        return None;
+    }
+    if parsed.path() != "/success" {
+        return None;
+    }
+    Some(match parsed.query() {
+        Some(q) if !q.is_empty() && q.len() <= MAX_QUERY_LEN && !has_forbidden_char(q) => {
+            format!("/success?{q}")
+        }
+        Some(q) if !q.is_empty() => return None,
+        _ => "/success".to_owned(),
+    })
 }
 
 pub fn validate_and_build_forward_url(
@@ -209,8 +251,7 @@ pub fn validate_and_build_forward_url(
         if !is_safe_non_root_callback_path(raw_path) || raw_path != assigned_path {
             return Err(RelayValidationError::InvalidPath);
         }
-        let parsed_path = parsed.path();
-        if parsed_path != assigned_path {
+        if parsed.path() != assigned_path {
             return Err(RelayValidationError::InvalidPath);
         }
         return Ok(match parsed.query() {
@@ -267,7 +308,10 @@ pub fn validate_and_build_forward_url(
     ))
 }
 
-async fn send_loopback_get(assigned_port: u16, target_uri: &str) -> Result<u16, ()> {
+async fn send_loopback_get(
+    assigned_port: u16,
+    target_uri: &str,
+) -> Result<(u16, Option<String>), ()> {
     tokio::time::timeout(RELAY_TIMEOUT, async move {
         let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, assigned_port))
             .await
@@ -286,16 +330,54 @@ async fn send_loopback_get(assigned_port: u16, target_uri: &str) -> Result<u16, 
             .body(Full::new(Bytes::new()))
             .map_err(|_| ())?;
         let resp = sender.send_request(req).await.map_err(|_| ())?;
-        Ok(resp.status().as_u16())
+        let status = resp.status().as_u16();
+        let location = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        Ok((status, location))
     })
     .await
     .map_err(|_| ())?
+}
+
+async fn record_relay_audit(
+    ctx: &Batch2Context<'_>,
+    provider: &str,
+    account_id: &str,
+    device_id: Option<&str>,
+    outcome: &'static str,
+    reason_code: Option<&'static str>,
+    auth_generation: i64,
+) {
+    let actor = ctx.actor.to_string();
+    let dev = device_id.map(ToOwned::to_owned);
+    let prov = provider.to_string();
+    let aid = account_id.to_string();
+    let _ = crate::http_primitives::run_db(ctx.db, move |db| {
+        let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+            actor_kind: &actor,
+            device_id: dev.as_deref(),
+            provider: &prov,
+            account_id: Some(&aid),
+            project_id: None,
+            session_id: None,
+            action: "login_callback_relay",
+            outcome,
+            reason_code,
+            auth_generation: Some(auth_generation),
+        });
+        Ok(())
+    })
+    .await;
 }
 
 pub async fn handle_callback_relay(
     ctx: &Batch2Context<'_>,
     attempt_id: &str,
     owner_session: &str,
+    device_id: Option<&str>,
 ) -> Response<Full<Bytes>> {
     if is_class_b_disabled() {
         return json_error_opts(
@@ -391,9 +473,24 @@ pub async fn handle_callback_relay(
             }
         };
 
+    let provider_kind = acc
+        .get("providerKind")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
     let enabled = acc.get("enabled").and_then(Value::as_bool) == Some(true);
     let archived = acc.get("archivedAt").is_some_and(|v| !v.is_null());
     if !enabled || archived {
+        record_relay_audit(
+            ctx,
+            &provider_kind,
+            &session.account_id,
+            device_id,
+            "denied",
+            Some("account_unavailable"),
+            session.auth_generation as i64,
+        )
+        .await;
         return json_error_opts(
             StatusCode::CONFLICT,
             "account_unavailable",
@@ -406,6 +503,16 @@ pub async fn handle_callback_relay(
     let is_subscription_cli =
         acc.get("authMode").and_then(Value::as_str) == Some("subscription_cli");
     if !is_subscription_cli {
+        record_relay_audit(
+            ctx,
+            &provider_kind,
+            &session.account_id,
+            device_id,
+            "denied",
+            Some("owner_required"),
+            session.auth_generation as i64,
+        )
+        .await;
         return json_error_opts(
             StatusCode::FORBIDDEN,
             "owner_required",
@@ -420,6 +527,16 @@ pub async fn handle_callback_relay(
         .and_then(Value::as_i64)
         .and_then(|g| u64::try_from(g).ok());
     if live_gen != Some(session.auth_generation) {
+        record_relay_audit(
+            ctx,
+            &provider_kind,
+            &session.account_id,
+            device_id,
+            "denied",
+            Some("login_attempt_stale"),
+            session.auth_generation as i64,
+        )
+        .await;
         return json_error_opts(
             StatusCode::CONFLICT,
             "login_attempt_stale",
@@ -429,6 +546,15 @@ pub async fn handle_callback_relay(
         );
     }
 
+    if let Err(err) = ctx
+        .state
+        .provider_login_sessions
+        .is_awaiting_user_for_relay(&session.attempt_id, owner_session, session.auth_generation)
+    {
+        let (status, code, msg) = err.status_and_code();
+        return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
+    }
+
     let forward_url = match validate_and_build_forward_url(
         &parsed_req,
         session.assigned_port,
@@ -436,6 +562,16 @@ pub async fn handle_callback_relay(
     ) {
         Ok(url) => url,
         Err(err) => {
+            record_relay_audit(
+                ctx,
+                &provider_kind,
+                &session.account_id,
+                device_id,
+                "denied",
+                Some(err.code()),
+                session.auth_generation as i64,
+            )
+            .await;
             return json_error_opts(
                 StatusCode::BAD_REQUEST,
                 err.code(),
@@ -457,21 +593,126 @@ pub async fn handle_callback_relay(
         );
     };
 
+    if let Err(err) = ctx
+        .state
+        .provider_login_sessions
+        .is_awaiting_user_for_relay(&session.attempt_id, owner_session, session.auth_generation)
+    {
+        let (status, code, msg) = err.status_and_code();
+        return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
+    }
+
     match send_loopback_get(session.assigned_port, target_uri).await {
-        Ok(code_num) if (200..300).contains(&code_num) => {
-            flight_guard.accepted = true;
+        Ok((code_num, _)) if (200..300).contains(&code_num) => {
+            record_relay_audit(
+                ctx,
+                &provider_kind,
+                &session.account_id,
+                device_id,
+                "allowed",
+                Some("forwarded"),
+                session.auth_generation as i64,
+            )
+            .await;
             json_response_opts(
                 StatusCode::OK,
                 &json!({
                     "ok": true,
                     "attemptId": session.attempt_id,
+                    "outcome": "forwarded",
                     "forwardedStatus": code_num,
                 }),
                 ctx.csp_host,
                 ctx.skip_csp,
             )
         }
-        Ok(code_num) => json_response_opts(
+        Ok((code_num, Some(location))) if is_redirect_status(code_num) => {
+            let Some(success_uri) = validate_success_redirect_uri(&location, session.assigned_port)
+            else {
+                record_relay_audit(
+                    ctx,
+                    &provider_kind,
+                    &session.account_id,
+                    device_id,
+                    "denied",
+                    Some("callback_relay_failed"),
+                    session.auth_generation as i64,
+                )
+                .await;
+                return json_response_opts(
+                    StatusCode::BAD_GATEWAY,
+                    &json!({
+                        "error": {
+                            "code": "callback_relay_failed",
+                            "message": "Loopback callback listener returned a disallowed redirect.",
+                        },
+                        "attemptId": session.attempt_id,
+                        "forwardedStatus": code_num,
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            };
+            if let Err(err) = ctx
+                .state
+                .provider_login_sessions
+                .is_awaiting_user_for_relay(
+                    &session.attempt_id,
+                    owner_session,
+                    session.auth_generation,
+                )
+            {
+                let (status, code, msg) = err.status_and_code();
+                return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
+            }
+            match send_loopback_get(session.assigned_port, &success_uri).await {
+                Ok((success_status, _)) if (200..300).contains(&success_status) => {
+                    flight_guard.accepted = true;
+                    record_relay_audit(
+                        ctx,
+                        &provider_kind,
+                        &session.account_id,
+                        device_id,
+                        "allowed",
+                        Some("relayed"),
+                        session.auth_generation as i64,
+                    )
+                    .await;
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({
+                            "ok": true,
+                            "attemptId": session.attempt_id,
+                            "outcome": "relayed",
+                            "forwardedStatus": success_status,
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
+                Ok((success_status, _)) => json_response_opts(
+                    StatusCode::BAD_GATEWAY,
+                    &json!({
+                        "error": {
+                            "code": "callback_relay_failed",
+                            "message": "Loopback success completion ping was not accepted.",
+                        },
+                        "attemptId": session.attempt_id,
+                        "forwardedStatus": success_status,
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+                Err(()) => json_error_opts(
+                    StatusCode::BAD_GATEWAY,
+                    "callback_relay_failed",
+                    "Failed to complete loopback success ping.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
+            }
+        }
+        Ok((code_num, _)) => json_response_opts(
             StatusCode::BAD_GATEWAY,
             &json!({
                 "error": {
@@ -547,6 +788,39 @@ mod tests {
             validate_and_build_forward_url(&req_query, 41234, "/auth/callback"),
             Ok("http://127.0.0.1:41234/auth/callback?code=q1&state=s1".to_owned())
         );
+    }
+
+    #[test]
+    fn validates_single_hop_success_redirect_strictly() {
+        assert_eq!(
+            validate_success_redirect_uri("http://localhost:41234/success?id_token=jwt", 41234),
+            Some("/success?id_token=jwt".to_owned())
+        );
+        assert_eq!(
+            validate_success_redirect_uri("http://127.0.0.1:41234/success", 41234),
+            Some("/success".to_owned())
+        );
+        assert_eq!(
+            validate_success_redirect_uri("http://[::1]:41234/success", 41234),
+            Some("/success".to_owned())
+        );
+        assert_eq!(
+            validate_success_redirect_uri("/success?ok=1", 41234),
+            Some("/success?ok=1".to_owned())
+        );
+        for bad in [
+            "http://169.254.169.254:41234/success",
+            "http://localhost:9999/success",
+            "http://localhost:41234/other",
+            "http://localhost:41234/success/extra",
+            "http://localhost:41234/auth/../success",
+            "http://localhost:41234/%2e%2e/success",
+            "https://localhost:41234/success",
+            "http://localhost:41234/success#frag",
+            "//evil.example/success",
+        ] {
+            assert_eq!(validate_success_redirect_uri(bad, 41234), None, "bad={bad}");
+        }
     }
 
     #[test]
@@ -663,7 +937,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_client_forwards_to_loopback_and_does_not_follow_redirects() {
+    async fn relay_client_forwards_to_loopback_and_returns_redirect_without_following() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let server = tokio::spawn(async move {
@@ -679,10 +953,14 @@ mod tests {
             req_line
         });
 
-        let status = send_loopback_get(port, "/auth/callback?code=c1&state=s1")
+        let (status, location) = send_loopback_get(port, "/auth/callback?code=c1&state=s1")
             .await
             .expect("send");
         assert_eq!(status, 302);
+        assert_eq!(
+            location.as_deref(),
+            Some("http://169.254.169.254/latest/meta-data/")
+        );
         let req_line = server.await.expect("join");
         assert!(req_line.starts_with("GET /auth/callback?code=c1&state=s1 HTTP/1.1"));
     }

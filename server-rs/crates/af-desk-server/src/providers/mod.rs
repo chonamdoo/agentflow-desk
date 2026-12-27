@@ -1003,6 +1003,12 @@ impl ProviderDescriptor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OAuthOriginSpec {
+    pub host: &'static str,
+    pub path_prefix: &'static str,
+}
+
 /// Setup probe and login command metadata for a provider.
 #[derive(Debug, Clone, Copy)]
 pub struct SetupSpec {
@@ -1013,6 +1019,7 @@ pub struct SetupSpec {
     pub login_args: &'static [&'static str],
     pub login_verification: LoginVerification,
     pub legacy_account_aliases: &'static [&'static str],
+    pub oauth_origins: &'static [OAuthOriginSpec],
     pub sdk_required: bool,
 }
 
@@ -3526,6 +3533,7 @@ pub(crate) mod tests {
                     login_args: &["login"],
                     login_verification: LoginVerification::DeferredToSession,
                     legacy_account_aliases: &[],
+                    oauth_origins: &[],
                     sdk_required: false,
                 },
                 ..<CodexAdapter as ProviderAdapter>::DESCRIPTOR
@@ -3599,6 +3607,7 @@ pub(crate) mod tests {
                     login_args: &["login"],
                     login_verification: LoginVerification::DeferredToSession,
                     legacy_account_aliases: &[],
+                    oauth_origins: &[],
                     sdk_required: false,
                 },
                 account_env: AccountEnvSpec {

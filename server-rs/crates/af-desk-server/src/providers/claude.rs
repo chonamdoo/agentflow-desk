@@ -1191,6 +1191,16 @@ impl ProviderAdapter for ClaudeAdapter {
             login_args: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_ARGS,
             login_verification: LoginVerification::CliStatusCommand,
             legacy_account_aliases: REGISTRATION.legacy_account_aliases,
+            oauth_origins: &[
+                super::OAuthOriginSpec {
+                    host: "claude.ai",
+                    path_prefix: "/oauth/authorize",
+                },
+                super::OAuthOriginSpec {
+                    host: "console.anthropic.com",
+                    path_prefix: "/oauth/authorize",
+                },
+            ],
             sdk_required: true,
         },
         instructions: InstructionPolicy {

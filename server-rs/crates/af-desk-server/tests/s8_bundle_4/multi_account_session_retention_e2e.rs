@@ -3364,11 +3364,52 @@ async fn mobile_m_acc_02_permission_gate_and_session_create_bypass_fix() {
             format!("/api/provider-accounts/{owner_api_key_id}/impact"),
             None,
         ),
+        (
+            Method::POST,
+            format!("/api/provider-accounts/{owner_api_key_id}/logout"),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            format!("/api/provider-accounts/{owner_api_key_id}/login-command"),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            format!("/api/provider-accounts/{owner_api_key_id}/login-command"),
+            Some(json!({ "action": "start", "requestId": "mob-secret-start" })),
+        ),
     ] {
         let (st, err) = fx.api_bearer(method, &path, body, &std_tok).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {err}");
         assert_eq!(err["error"]["code"], "owner_required", "{path}: {err}");
     }
+
+    let (en_sw_again_st, _) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "mobile": { "allowConversationAccountSwitch": true } })),
+        )
+        .await;
+    assert_eq!(en_sw_again_st, StatusCode::OK);
+    let (patch_bad_acc_st, patch_bad_acc_err) = fx
+        .api_bearer(
+            Method::PATCH,
+            &format!("/api/sessions/{}", primary_sessions[0].3),
+            Some(json!({
+                "provider": providers[1],
+                "accountId": primary_sessions[0].1
+            })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(
+        patch_bad_acc_st,
+        StatusCode::CONFLICT,
+        "{patch_bad_acc_err}"
+    );
+    assert_eq!(patch_bad_acc_err["error"]["code"], "account_unavailable");
 
     let (auto_st, auto_body) = fx
         .api(
@@ -3376,38 +3417,57 @@ async fn mobile_m_acc_02_permission_gate_and_session_create_bypass_fix() {
             "/api/automations",
             Some(json!({
                 "name": "SecretProjBAuto",
-                "trigger": { "kind": "manual" },
+                "trigger": { "kind": "schedule", "cron": "0 * * * *" },
                 "action": { "kind": "prompt", "text": "noop", "accountId": primary_sessions[0].1 },
                 "target": { "projectId": _pid_b, "accountId": primary_sessions[0].1 }
             })),
         )
         .await;
-    if auto_st == StatusCode::CREATED || auto_st == StatusCode::OK {
-        let (imp_sc_st, imp_sc_body) = fx
-            .api_bearer(
-                Method::GET,
-                &format!("/api/provider-accounts/{}/impact", primary_sessions[0].1),
-                None,
-                &std_tok,
-            )
-            .await;
-        assert_eq!(imp_sc_st, StatusCode::OK, "{imp_sc_body}");
-        let imp_raw = serde_json::to_string(&imp_sc_body).unwrap_or_default();
-        assert!(
-            !imp_raw.contains("SecretProjBAuto"),
-            "foreign project automation leaked: {imp_raw}"
-        );
-        assert!(
-            !imp_raw.contains("Mobile Acc B"),
-            "foreign project name leaked: {imp_raw}"
-        );
-        assert!(
-            !imp_raw.contains(&_pid_b),
-            "foreign project id leaked: {imp_raw}"
-        );
-    } else {
-        let _ = auto_body;
-    }
+    assert!(
+        auto_st == StatusCode::CREATED || auto_st == StatusCode::OK,
+        "automation create must succeed: status={auto_st}, body={auto_body}"
+    );
+    let (owner_imp_st, owner_imp_body) = fx
+        .api(
+            Method::GET,
+            &format!("/api/provider-accounts/{}/impact", primary_sessions[0].1),
+            None,
+        )
+        .await;
+    assert_eq!(owner_imp_st, StatusCode::OK, "{owner_imp_body}");
+    let owner_imp_raw = serde_json::to_string(&owner_imp_body).unwrap_or_default();
+    assert!(
+        owner_imp_raw.contains("SecretProjBAuto"),
+        "owner impact must contain created automation: {owner_imp_raw}"
+    );
+    assert!(
+        owner_imp_body["affectedScheduledJobs"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "owner impact must contain scheduled job: {owner_imp_body}"
+    );
+    let (imp_sc_st, imp_sc_body) = fx
+        .api_bearer(
+            Method::GET,
+            &format!("/api/provider-accounts/{}/impact", primary_sessions[0].1),
+            None,
+            &std_tok,
+        )
+        .await;
+    assert_eq!(imp_sc_st, StatusCode::OK, "{imp_sc_body}");
+    let imp_raw = serde_json::to_string(&imp_sc_body).unwrap_or_default();
+    assert!(
+        !imp_raw.contains("SecretProjBAuto"),
+        "foreign project automation leaked: {imp_raw}"
+    );
+    assert!(
+        !imp_raw.contains("Mobile Acc B"),
+        "foreign project name leaked: {imp_raw}"
+    );
+    assert!(
+        !imp_raw.contains(&_pid_b),
+        "foreign project id leaked: {imp_raw}"
+    );
 
     let target_acc = &primary_sessions[0].1;
     for (method, path, body) in [
@@ -3461,10 +3521,18 @@ async fn mobile_m_acc_02_loopback_oauth_callback_relay_and_ssrf_guards() {
 
     let provider = SupportedProvider::ALL
         .into_iter()
-        .find(|p| p.account_capabilities().official_login)
-        .expect("at least one official_login provider");
+        .find(|p| {
+            p.account_capabilities().official_login
+                && !p.descriptor().setup.oauth_origins.is_empty()
+        })
+        .expect("at least one official_login provider with oauth_origins");
     let pid = provider.id();
     let bin_name = provider.descriptor().binary_name;
+    let oauth_origin = provider.descriptor().setup.oauth_origins[0];
+    let oauth_url = format!(
+        "https://{}{}?client_id=test&redirect_uri=",
+        oauth_origin.host, oauth_origin.path_prefix
+    );
 
     let fx = ServerFx::start("m-acc-02-relay", &[]).await;
     let project_id = fx.create_project("Relay Proj", "proj-a").await;
@@ -3474,11 +3542,19 @@ async fn mobile_m_acc_02_loopback_oauth_callback_relay_and_ssrf_guards() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let cb_port = listener.local_addr().expect("addr").port();
     let wrong_port = cb_port.saturating_add(1).max(1025);
+    let jwt_canary = "secret-jwt-canary-99";
+
+    let success_marker = fx.sub("relay-success-received");
+    let started_marker = fx.sub("relay-attempt1-started");
+    let release_marker = fx.sub("relay-attempt1-release");
+    let success_marker_bg = success_marker.clone();
+    let login_args_joined = provider.descriptor().setup.login_args.join(" ");
 
     let received = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
     let received_bg = Arc::clone(&received);
     let listener_task = tokio::spawn(async move {
-        for idx in 0..3 {
+        let mut idx = 0_usize;
+        loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
@@ -3486,20 +3562,35 @@ async fn mobile_m_acc_02_loopback_oauth_callback_relay_and_ssrf_guards() {
             let n = sock.read(&mut buf).await.unwrap_or(0);
             let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
             let first_line = req_text.lines().next().unwrap_or("").to_owned();
-            received_bg.lock().await.push(first_line);
-            let resp = if idx == 2 {
-                "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            received_bg.lock().await.push(first_line.clone());
+            let resp = if idx == 0 {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://localhost:{cb_port}/success?id_token={jwt_canary}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else if idx == 1 {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned()
+            } else if idx == 2 || idx == 3 {
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nretry-page"
+                    .to_owned()
             } else {
-                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
             };
             let _ = sock.write_all(resp.as_bytes()).await;
+            if idx == 1 {
+                let _ = fs::write(&success_marker_bg, b"ok");
+            }
+            idx += 1;
         }
     });
 
     write_exec(
         &fx.sub(&format!("bin/{bin_name}")),
         &format!(
-            "#!/bin/sh\necho 'Starting local login server on http://localhost:{cb_port}'\necho 'https://auth.example.test/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A{cb_port}%2Fauth%2Fcallback'\nsleep 30\n"
+            "#!/bin/sh\ncase \"$*\" in\n  *\"{login_args_joined}\"*) \n    echo 'Starting local login server on http://localhost:{cb_port}'\n    echo '{oauth_url}http%3A%2F%2Flocalhost%3A{cb_port}%2Fauth%2Fcallback'\n    if [ ! -f '{}' ]; then\n      : > '{}'\n      while [ ! -f '{}' ] || [ ! -f '{}' ]; do\n        sleep 0.05\n      done\n      exit 0\n    fi\n    sleep 30\n    ;;\n  *)\n    exit 0\n    ;;\nesac\n",
+            started_marker.display(),
+            started_marker.display(),
+            success_marker.display(),
+            release_marker.display(),
         ),
     );
 
@@ -3551,7 +3642,10 @@ async fn mobile_m_acc_02_loopback_oauth_callback_relay_and_ssrf_guards() {
             .await;
         assert_eq!(st_status, StatusCode::OK, "{status_body}");
         if let Some(url) = status_body["authorizationUrl"].as_str() {
-            assert!(url.starts_with("https://auth.example.test/oauth/authorize"));
+            assert!(url.starts_with(&format!(
+                "https://{}{}",
+                oauth_origin.host, oauth_origin.path_prefix
+            )));
             auth_url_seen = true;
             break;
         }
@@ -3651,10 +3745,12 @@ async fn mobile_m_acc_02_loopback_oauth_callback_relay_and_ssrf_guards() {
         .await;
     assert_eq!(st_ok_1, StatusCode::OK, "{body_ok_1}");
     assert_eq!(body_ok_1["ok"], true);
+    assert_eq!(body_ok_1["outcome"], "relayed");
     assert_eq!(body_ok_1["forwardedStatus"], 200);
     let raw_1 = serde_json::to_string(&body_ok_1).unwrap_or_default();
     assert!(!raw_1.contains(secret_code_1));
     assert!(!raw_1.contains(secret_state_1));
+    assert!(!raw_1.contains(jwt_canary));
 
     let (st_replay, err_replay) = fx
         .api_bearer(
@@ -3667,15 +3763,38 @@ async fn mobile_m_acc_02_loopback_oauth_callback_relay_and_ssrf_guards() {
     assert_eq!(st_replay, StatusCode::CONFLICT, "{err_replay}");
     assert_eq!(err_replay["error"]["code"], "callback_already_relayed");
 
-    let (st_cancel_1, _) = fx
-        .api_bearer(
-            Method::POST,
-            &format!("/api/provider-accounts/{acc_id}/login-command"),
-            Some(json!({ "action": "cancel", "attemptId": attempt_id })),
-            &std_tok,
-        )
-        .await;
-    assert_eq!(st_cancel_1, StatusCode::OK);
+    assert!(
+        success_marker.exists(),
+        "listener must have received GET /success before releasing fake CLI"
+    );
+    fs::write(&release_marker, b"go").expect("write release marker");
+    let mut final_state = String::new();
+    let mut settled = false;
+    let deadline_done = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline_done {
+        let (st_done, done_body) = fx
+            .api_bearer(
+                Method::POST,
+                &format!("/api/provider-accounts/{acc_id}/login-command"),
+                Some(json!({ "action": "status", "attemptId": attempt_id })),
+                &std_tok,
+            )
+            .await;
+        assert_eq!(st_done, StatusCode::OK, "{done_body}");
+        final_state = done_body["state"].as_str().unwrap_or("").to_string();
+        if !matches!(
+            final_state.as_str(),
+            "starting" | "awaiting_user" | "verifying"
+        ) {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        settled && final_state != "cancelled",
+        "attempt 1 must settle after GET /success CLI exit without cancel, got={final_state}"
+    );
 
     let (st_start_2, started_2) = fx
         .api_bearer(
@@ -3706,6 +3825,7 @@ async fn mobile_m_acc_02_loopback_oauth_callback_relay_and_ssrf_guards() {
             )
             .await;
         if st_code == StatusCode::OK {
+            assert_eq!(body_code["outcome"], "forwarded");
             assert_eq!(body_code["forwardedStatus"], 200);
             delivered_2 = true;
             break;
@@ -3717,6 +3837,17 @@ async fn mobile_m_acc_02_loopback_oauth_callback_relay_and_ssrf_guards() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(delivered_2, "second attempt callback not delivered");
+
+    let (st_retry_2, body_retry_2) = fx
+        .api_bearer(
+            Method::POST,
+            &relay_path_2,
+            Some(json!({ "code": "retry-after-200-code", "state": "retry-state" })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(st_retry_2, StatusCode::OK, "{body_retry_2}");
+    assert_eq!(body_retry_2["outcome"], "forwarded");
 
     let (st_cancel_2, _) = fx
         .api_bearer(
@@ -3822,6 +3953,18 @@ async fn mobile_m_acc_02_loopback_oauth_callback_relay_and_ssrf_guards() {
             }),
             "expected mobile device_id on account_disconnect audit: {audits:?}"
         );
+        for action in [
+            "login_session_start",
+            "login_callback_relay",
+            "login_session_cancel",
+        ] {
+            assert!(
+                audits.iter().any(|a| {
+                    a.action == action && a.device_id.as_deref() == Some(std_dev_a.as_str())
+                }),
+                "expected mobile device_id on {action} audit: {audits:?}"
+            );
+        }
     }
 
     listener_task.abort();
@@ -3830,6 +3973,10 @@ async fn mobile_m_acc_02_loopback_oauth_callback_relay_and_ssrf_guards() {
         seen.iter()
             .any(|l| l.starts_with(&format!("GET /auth/callback?code={secret_code_1}"))),
         "first callback missing: {seen:?}"
+    );
+    assert!(
+        seen.iter().any(|l| l.starts_with("GET /success?id_token=")),
+        "single-hop /success ping missing: {seen:?}"
     );
     assert!(
         seen.iter()
@@ -3843,6 +3990,7 @@ async fn mobile_m_acc_02_loopback_oauth_callback_relay_and_ssrf_guards() {
         secret_state_1,
         secret_code_2,
         secret_state_2,
+        jwt_canary,
         "phone-b-hijack-99",
         "ssrf-probe-99",
         "wrong-port-99",

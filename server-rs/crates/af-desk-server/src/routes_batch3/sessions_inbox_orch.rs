@@ -2813,11 +2813,13 @@ pub async fn handle(
         let create_mobile_device_id = create_mobile_verified
             .as_ref()
             .map(|v| v.session_id.clone());
-        let create_mobile_allowed_projects = create_mobile_verified
-            .as_ref()
-            .map(|v| v.allowed_project_ids.clone());
         let create_audit_actor_ok = create_actor_label.clone();
         let create_audit_device_ok = create_mobile_device_id.clone();
+        let create_mobile_verified_for_db = create_mobile_verified.clone();
+        let create_body_has_explicit_account = matches!(
+            parse_explicit_account_id(&body_create),
+            Ok(ExplicitAccountId::Value(_))
+        );
         let provider_update_create = Arc::clone(&ctx.state.env.provider_update);
         let resolved_res = run_db(ctx.db, move |db| {
             if has_initial_turn
@@ -2895,16 +2897,11 @@ pub async fn handle(
             {
                 let allow_setting =
                     af_desk_db::read_mobile_allow_conversation_account_switch_from_dir(&data_dir);
-                let project_allowed = match create_mobile_allowed_projects.as_deref() {
-                    Some(allowed) if !allowed.is_empty() => project_id.is_some_and(|storage_pid| {
-                        let mut public_pid = storage_pid.to_string();
-                        registry.public_id(&mut public_pid);
-                        allowed
-                            .iter()
-                            .any(|p| p == storage_pid || *p == public_pid)
-                    }),
-                    _ => true,
-                };
+                let project_allowed = mobile_project_allowed_fail_closed(
+                    create_mobile_verified_for_db.as_ref(),
+                    project_id,
+                    &registry,
+                );
                 if !allow_setting || !project_allowed {
                     let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
                         actor_kind: &create_actor_label,
@@ -3321,6 +3318,7 @@ pub async fn handle(
                 return Ok(start);
             };
             if is_mobile_standard_create
+                && create_body_has_explicit_account
                 && let Some(selected_account) = session.account_id.as_deref()
             {
                 let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
@@ -4646,6 +4644,27 @@ fn parse_explicit_account_id(body: &Value) -> Result<ExplicitAccountId, DbError>
     }
 }
 
+fn mobile_project_allowed_fail_closed(
+    verified: Option<&crate::http_primitives::VerifiedMobileSession>,
+    project_id: Option<&str>,
+    registry: &Registry,
+) -> bool {
+    let Some(verified) = verified else {
+        return false;
+    };
+    if verified.allowed_project_ids.is_empty() {
+        return false;
+    }
+    project_id.is_some_and(|storage_pid| {
+        let mut public_pid = storage_pid.to_string();
+        registry.public_id(&mut public_pid);
+        verified
+            .allowed_project_ids
+            .iter()
+            .any(|p| p == storage_pid || *p == public_pid)
+    })
+}
+
 async fn account_change_in_patch(
     ctx: &Batch3Context<'_>,
     sid: &str,
@@ -4658,6 +4677,11 @@ async fn account_change_in_patch(
         ExplicitAccountId::Value(id) => Some(id),
     };
     let requested = requested_owned.as_deref();
+    let multi_account_enabled =
+        crate::capability::misc::is_multi_account_login_available(None, Some(ctx.data_dir));
+    let next_provider = body
+        .get("provider")
+        .map(|raw| raw.as_str().and_then(normalize_session_provider_id));
     let is_mobile_standard = ctx.actor == crate::http_primitives::SCOPE_MOBILE_STANDARD
         || ctx.actor.starts_with("mobile:standard:");
     if is_mobile_standard && requested.is_some() {
@@ -4669,25 +4693,18 @@ async fn account_change_in_patch(
         let data_dir = ctx.data_dir.to_path_buf();
         let actor_label = ctx.actor.to_string();
         let device_id = mobile_verified.as_ref().map(|v| v.session_id.clone());
-        let allowed_projects = mobile_verified
-            .as_ref()
-            .map(|v| v.allowed_project_ids.clone());
         let req_acc = requested_owned.clone();
+        let next_prov_for_check = next_provider.clone();
         let current_check = run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_check)?;
             let registry = session_registry(db, &current)?;
             let allow_setting =
                 af_desk_db::read_mobile_allow_conversation_account_switch_from_dir(&data_dir);
-            let project_allowed = match allowed_projects.as_deref() {
-                Some(allowed) if !allowed.is_empty() => {
-                    current.project_id.as_deref().is_some_and(|storage_pid| {
-                        let mut public_pid = storage_pid.to_string();
-                        registry.public_id(&mut public_pid);
-                        allowed.iter().any(|p| p == storage_pid || *p == public_pid)
-                    })
-                }
-                _ => true,
-            };
+            let project_allowed = mobile_project_allowed_fail_closed(
+                mobile_verified.as_ref(),
+                current.project_id.as_deref(),
+                &registry,
+            );
             if !allow_setting || !project_allowed {
                 let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
                     actor_kind: &actor_label,
@@ -4708,17 +4725,75 @@ async fn account_change_in_patch(
                             .to_string(),
                 });
             }
+            let effective_provider_raw = next_prov_for_check
+                .as_ref()
+                .and_then(|p| p.as_deref())
+                .unwrap_or(&current.provider);
+            let effective_provider_norm = effective_provider_raw.trim().to_ascii_lowercase();
+            let norm_prov = af_desk_db::normalize_provider_id(&effective_provider_norm);
+            let Some(ref target_id) = req_acc else {
+                return Ok(());
+            };
+            let matched = db.get_provider_account(target_id).ok();
+            let valid_active = matched.as_ref().is_some_and(|acc| {
+                acc.get("enabled").and_then(Value::as_bool) == Some(true)
+                    && acc.get("archivedAt").is_none_or(Value::is_null)
+                    && acc
+                        .get("providerKind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| {
+                            af_desk_db::normalize_provider_id(&k.trim().to_ascii_lowercase())
+                                == norm_prov
+                        })
+            });
+            if !valid_active {
+                let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+                    actor_kind: &actor_label,
+                    device_id: device_id.as_deref(),
+                    provider: norm_prov,
+                    account_id: Some(target_id.as_str()),
+                    project_id: current.project_id.as_deref(),
+                    session_id: Some(&sid_check),
+                    action: "session_switch_account",
+                    outcome: "denied",
+                    reason_code: Some("account_unavailable"),
+                    auth_generation: None,
+                });
+                return Err(DbError::Conflict {
+                    code: "account_unavailable",
+                    message: format!(
+                        "Selected account '{target_id}' is unavailable for '{norm_prov}'"
+                    ),
+                });
+            }
+            let provider_changes = next_prov_for_check
+                .as_ref()
+                .and_then(|p| p.as_deref())
+                .is_some_and(|next| {
+                    normalize_session_provider_id(&current.provider).as_deref() != Some(next)
+                });
+            if provider_changes || !multi_account_enabled {
+                let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+                    actor_kind: &actor_label,
+                    device_id: device_id.as_deref(),
+                    provider: norm_prov,
+                    account_id: Some(target_id.as_str()),
+                    project_id: current.project_id.as_deref(),
+                    session_id: Some(&sid_check),
+                    action: "session_switch_account",
+                    outcome: "allowed",
+                    reason_code: None,
+                    auth_generation: None,
+                });
+            }
             Ok(())
         })
         .await;
         current_check?;
     }
-    if !crate::capability::misc::is_multi_account_login_available(None, Some(ctx.data_dir)) {
+    if !multi_account_enabled {
         return Ok(false);
     }
-    let next_provider = body
-        .get("provider")
-        .map(|raw| raw.as_str().and_then(normalize_session_provider_id));
     if next_provider == Some(None) {
         return Ok(false);
     }

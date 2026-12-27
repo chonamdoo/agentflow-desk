@@ -180,6 +180,10 @@ impl ProviderAdapter for AgyAdapter {
             login_args: &["acp", "--login"],
             login_verification: LoginVerification::DeferredToSession,
             legacy_account_aliases: REGISTRATION.legacy_account_aliases,
+            oauth_origins: &[super::OAuthOriginSpec {
+                host: "accounts.google.com",
+                path_prefix: "/o/oauth2/",
+            }],
             sdk_required: false,
         },
         instructions: InstructionPolicy {

@@ -917,11 +917,13 @@ pub async fn handle(
             Ok(s) => s,
             Err(resp) => return Some(*resp),
         };
+        let device_id = resolve_mobile_device_session_id(ctx);
         return Some(
             crate::mobile_oauth_callback_relay::handle_callback_relay(
                 ctx,
                 attempt_id,
                 &owner_session,
+                device_id.as_deref(),
             )
             .await,
         );
@@ -976,9 +978,6 @@ pub async fn handle(
                             ctx.csp_host,
                             ctx.skip_csp,
                         ));
-                    }
-                    if is_any_mobile_actor(ctx.actor) && account_uses_api_key_or_vault(&existing) {
-                        return Some(mobile_secret_account_forbidden(ctx));
                     }
                     if is_direct_api_account(&existing) {
                         return Some(direct_api::patch(ctx, serial, id, existing, body).await);
@@ -1104,9 +1103,10 @@ pub async fn handle(
                         })
                         .unwrap_or(0);
                     let impact_scope = crate::mobile_project_guard::read_scope(&b1.recall_scope);
+                    let caller_is_mobile = is_any_mobile_actor(ctx.actor);
                     let res = run_db(ctx.db, move |db| {
                         let existing = db.get_provider_account(&lookup_id)?;
-                        if impact_scope.is_restricted() && account_uses_api_key_or_vault(&existing) {
+                        if caller_is_mobile && account_uses_api_key_or_vault(&existing) {
                             return Err(DbError::Forbidden {
                                 code: "owner_required",
                                 message: "Only the Nara owner can inspect API key or secret-backed accounts.".to_string(),
@@ -1845,6 +1845,10 @@ pub async fn handle(
                     let res = stored_account;
                     return Some(match res {
                         Ok(acc) => {
+                            if is_any_mobile_actor(ctx.actor) && account_uses_api_key_or_vault(&acc)
+                            {
+                                return Some(mobile_secret_account_forbidden(ctx));
+                            }
                             if let Some(raw) = acc["providerKind"].as_str()
                                 && let Some(rejection) =
                                     direct_api_account_capability_rejection(raw, ctx).await
@@ -5339,6 +5343,13 @@ fn build_login_spec_from_payload(
     } else {
         af_protocol::provider_login::ProviderLoginInteraction::HostBrowser
     };
+    let allowed_oauth_origins = provider
+        .descriptor()
+        .setup
+        .oauth_origins
+        .iter()
+        .map(|origin| (origin.host.to_string(), origin.path_prefix.to_string()))
+        .collect();
     Some(crate::provider_login_sessions::ProviderLoginSpec {
         provider_id: provider.id().to_string(),
         official_login_enabled: provider.account_capabilities().official_login,
@@ -5349,6 +5360,7 @@ fn build_login_spec_from_payload(
         cwd,
         interaction,
         rebind,
+        allowed_oauth_origins,
     })
 }
 
@@ -5584,6 +5596,14 @@ async fn handle_provider_login_session(
         Ok(s) => s,
         Err(resp) => return *resp,
     };
+    if is_any_mobile_actor(ctx.actor)
+        && account_opt
+            .as_ref()
+            .is_some_and(account_uses_api_key_or_vault)
+    {
+        return mobile_secret_account_forbidden(ctx);
+    }
+    let audit_device_id = resolve_mobile_device_session_id(ctx);
 
     match req {
         ProviderLoginCommandRequest::CopyCommand { .. } => json_error_opts(
@@ -5614,7 +5634,29 @@ async fn handle_provider_login_session(
                 .cancel(&acc_id, &attempt_id, &owner_session, auth_generation)
                 .await
             {
-                Ok(resp) => json_response_opts(StatusCode::OK, &resp, ctx.csp_host, ctx.skip_csp),
+                Ok(resp) => {
+                    let actor_label = ctx.actor.to_string();
+                    let prov_label = kind.clone();
+                    let acc_label = acc_id.clone();
+                    let dev_label = audit_device_id.clone();
+                    let _ = run_db(ctx.db, move |db| {
+                        let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+                            actor_kind: &actor_label,
+                            device_id: dev_label.as_deref(),
+                            provider: &prov_label,
+                            account_id: Some(&acc_label),
+                            project_id: None,
+                            session_id: None,
+                            action: "login_session_cancel",
+                            outcome: "allowed",
+                            reason_code: None,
+                            auth_generation: Some(auth_generation as i64),
+                        });
+                        Ok(())
+                    })
+                    .await;
+                    json_response_opts(StatusCode::OK, &resp, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => {
                     let (status, code, msg) = err.status_and_code();
                     json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp)
@@ -5775,6 +5817,27 @@ async fn handle_provider_login_session(
                         &acc_id,
                         PROVIDER_LOGIN_DEFAULT_TTL_SECS,
                     );
+                    let actor_label = ctx.actor.to_string();
+                    let prov_label = provider.id().to_string();
+                    let acc_label = acc_id.clone();
+                    let dev_label = audit_device_id.clone();
+                    let gen_val = resp.auth_generation.unwrap_or(auth_generation) as i64;
+                    let _ = run_db(ctx.db, move |db| {
+                        let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+                            actor_kind: &actor_label,
+                            device_id: dev_label.as_deref(),
+                            provider: &prov_label,
+                            account_id: Some(&acc_label),
+                            project_id: None,
+                            session_id: None,
+                            action: "login_session_start",
+                            outcome: "allowed",
+                            reason_code: None,
+                            auth_generation: Some(gen_val),
+                        });
+                        Ok(())
+                    })
+                    .await;
                     json_response_opts(StatusCode::OK, &resp, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => {
@@ -5810,6 +5873,9 @@ async fn handle_provider_account_logout(
         Ok(acc) => acc,
         Err(err) => return db_error_response(err, b1),
     };
+    if is_any_mobile_actor(ctx.actor) && account_uses_api_key_or_vault(&acc) {
+        return mobile_secret_account_forbidden(ctx);
+    }
     let kind = acc
         .get("providerKind")
         .and_then(Value::as_str)
