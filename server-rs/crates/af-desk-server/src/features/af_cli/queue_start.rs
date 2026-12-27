@@ -365,18 +365,30 @@ impl QueueRound {
                 });
                 true
             }
-            Some(out) => {
-                eprintln!(
-                    "af_queue: queued request {} was not aborted after workflow change (code={:?}, timed_out={})",
-                    start.request_id, out.code, out.timed_out
-                );
-                false
-            }
-            None => {
-                eprintln!(
-                    "af_queue: queued request {} was not aborted after workflow change (af call failed)",
-                    start.request_id
-                );
+            outcome => {
+                if let Some(fresh_board) = self.read_board(project).await
+                    && fresh_board["requests"].as_array().is_some_and(|requests| {
+                        requests.iter().any(|one| {
+                            text(one, "request_id") == Some(start.request_id.as_str())
+                                && text(one, "state") == Some("cancelled")
+                        })
+                    })
+                {
+                    lock(held).retain(|old, one| {
+                        old != &start.request_id && one.request_id != start.request_id
+                    });
+                    return true;
+                }
+                match outcome {
+                    Some(out) => eprintln!(
+                        "af_queue: queued request {} was not aborted after workflow change (code={:?}, timed_out={})",
+                        start.request_id, out.code, out.timed_out
+                    ),
+                    None => eprintln!(
+                        "af_queue: queued request {} was not aborted after workflow change (af call failed)",
+                        start.request_id
+                    ),
+                }
                 false
             }
         }
@@ -1372,6 +1384,59 @@ esac
         );
         assert!(lock(&held).is_empty());
         assert!(!desk.root.join("abort-calls").exists());
+        let _ = std::fs::remove_dir_all(&desk.root);
+    }
+
+    #[tokio::test]
+    async fn release_queued_request_recovers_when_abort_fails_but_board_shows_cancelled() {
+        let desk = Desk::new();
+        desk.write(
+            "board.json",
+            &json!({
+                "requests": [{
+                    "request_id": "req-timeout-1",
+                    "origin": "card:slice-1",
+                    "host": HOST,
+                    "start_args": ["--provider", "claude"],
+                    "state": "queued",
+                    "refused": null,
+                }]
+            })
+            .to_string(),
+        );
+        desk.write(
+            "af",
+            "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\ncase \"$1\" in\nstate-root) printf '{\"resolved\":\"%s/state-root\",\"source\":\"env\"}\\n' \"$(pwd)\" ;;\nstatus) cat board.json ;;\nabort)\n  printf '%s\\n' \"$*\" >> abort-calls\n  sed 's/\"queued\"/\"cancelled\"/' board.json > board.json.tmp && mv board.json.tmp board.json\n  exit 1\n  ;;\n*) exit 1 ;;\nesac\n",
+        );
+        std::fs::set_permissions(desk.root.join("af"), std::fs::Permissions::from_mode(0o755))
+            .expect("mode");
+        let round = QueueRound {
+            all_board: String::new(),
+            host_id: HOST.to_string(),
+            home_dir: desk.root.clone(),
+            db: Some(Arc::clone(&desk.db)),
+            orchestration: Some(desk.rt.clone()),
+            host_mode: HostRuntimeState::new(HostMode::Normal).mode_handle(),
+            publish_credential: None,
+            stops: [
+                tokio::sync::watch::channel(false).1,
+                tokio::sync::watch::channel(false).1,
+            ],
+            wake: Arc::new(Notify::new()),
+        };
+        let project = ProjectQueue {
+            path: desk.root.join("repo"),
+            starts: Vec::new(),
+        };
+        let start = QueuedStart {
+            request_id: "req-timeout-1".to_string(),
+            origin: Some("card:slice-1".to_string()),
+            start_args: vec!["--provider".to_string(), "claude".to_string()],
+        };
+        let held = Replacements::default();
+        assert!(round.release_queued_request(&project, &start, &held).await);
+        let logged = std::fs::read_to_string(desk.root.join("abort-calls")).expect("abort-calls");
+        assert_eq!(logged.trim(), "abort --request req-timeout-1");
         let _ = std::fs::remove_dir_all(&desk.root);
     }
 }

@@ -298,6 +298,7 @@ provider_registry! {
 }
 
 pub const HOST_DEFAULT_ACCOUNT_ID: &str = "default";
+pub const HOST_ALIAS_ACCOUNT_ID: &str = "host";
 pub const HOST_ACCOUNT_ID_PREFIXES: &[&str] = &["default:", "host:"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,7 +321,9 @@ pub fn is_host_login_account_id(raw: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.eq_ignore_ascii_case(HOST_DEFAULT_ACCOUNT_ID) {
+    if trimmed.eq_ignore_ascii_case(HOST_DEFAULT_ACCOUNT_ID)
+        || trimmed.eq_ignore_ascii_case(HOST_ALIAS_ACCOUNT_ID)
+    {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -890,6 +893,9 @@ mod tests {
         for reserved in [
             "default",
             "DEFAULT",
+            "host",
+            "HOST",
+            " host ",
             "default:claude",
             "DEFAULT:CLAUDE",
             "default:codex",

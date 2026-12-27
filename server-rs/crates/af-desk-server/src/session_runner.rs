@@ -2645,45 +2645,35 @@ fn match_session_account(
         subscription_only || requested_is_registered || !is_default_host_account_alias(provider, s)
     });
     if let Some(req_id) = explicit_id {
-        if !subscription_only
-            && !requested_is_registered
-            && provider
-                .descriptor()
-                .setup
-                .matches_legacy_account_alias(req_id)
+        let Some(found) = accounts.iter().find(|a| {
+            a.get("id").and_then(Value::as_str) == Some(req_id)
+                && !af_protocol::providers::account_source_is_host(
+                    a.get("source").and_then(Value::as_str),
+                )
+        }) else {
+            return Err(CliTurnError::new(
+                "account_unavailable",
+                format!("선택한 계정({req_id})을 찾을 수 없습니다."),
+            ));
+        };
+        let enabled = found.get("enabled").and_then(Value::as_bool) == Some(true);
+        let archived = found.get("archivedAt").is_some_and(|v| !v.is_null());
+        let kind = found
+            .get("providerKind")
+            .and_then(Value::as_str)
+            .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
+            .unwrap_or_default();
+        if !enabled
+            || archived
+            || kind != provider.id()
+            || (subscription_only && found["authMode"] != "subscription_cli")
         {
-            Ok(None)
-        } else {
-            let Some(found) = accounts.iter().find(|a| {
-                a.get("id").and_then(Value::as_str) == Some(req_id)
-                    && !af_protocol::providers::account_source_is_host(
-                        a.get("source").and_then(Value::as_str),
-                    )
-            }) else {
-                return Err(CliTurnError::new(
-                    "account_unavailable",
-                    format!("선택한 계정({req_id})을 찾을 수 없습니다."),
-                ));
-            };
-            let enabled = found.get("enabled").and_then(Value::as_bool) == Some(true);
-            let archived = found.get("archivedAt").is_some_and(|v| !v.is_null());
-            let kind = found
-                .get("providerKind")
-                .and_then(Value::as_str)
-                .map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
-                .unwrap_or_default();
-            if !enabled
-                || archived
-                || kind != provider.id()
-                || (subscription_only && found["authMode"] != "subscription_cli")
-            {
-                return Err(CliTurnError::new(
-                    "account_unavailable",
-                    format!("선택한 계정({req_id})을 사용할 수 없습니다."),
-                ));
-            }
-            Ok(Some(found.clone()))
+            return Err(CliTurnError::new(
+                "account_unavailable",
+                format!("선택한 계정({req_id})을 사용할 수 없습니다."),
+            ));
         }
+        Ok(Some(found.clone()))
     } else if subscription_only {
         Ok(None)
     } else {

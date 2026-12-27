@@ -25,7 +25,8 @@ use tokio::net::TcpStream;
 use url::Url;
 
 use crate::account_selection::{
-    PROBE_CACHE_LOCK, normalize_account_provider_kind, write_private_json_file,
+    AccountLookup, PROBE_CACHE_LOCK, lookup_requested_account_for_provider,
+    normalize_account_provider_kind, write_private_json_file,
 };
 pub use crate::account_selection::{
     account_matches_enabled_provider, persist_probe_entry, select_active_account_for_provider,
@@ -364,11 +365,27 @@ pub async fn handle(
         let accounts = run_db(ctx.db, |db| db.list_provider_accounts())
             .await
             .unwrap_or_default();
-        let matched = select_active_account_for_provider(
+        let matched = match lookup_requested_account_for_provider(
             &accounts,
             &provider,
             requested_account_id.as_deref(),
-        );
+        ) {
+            AccountLookup::Registered(acc) => Some(acc),
+            AccountLookup::RegisteredUnavailable(unavail_id) => {
+                return Some(json_error_opts(
+                    StatusCode::CONFLICT,
+                    "account_unavailable",
+                    &format!("선택한 계정({unavail_id})을 사용할 수 없습니다."),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            AccountLookup::HostOrDefault => select_active_account_for_provider(
+                &accounts,
+                &provider,
+                requested_account_id.as_deref(),
+            ),
+        };
         let resolved_id = matched
             .as_ref()
             .and_then(|a| a.get("id").and_then(Value::as_str))
@@ -1092,7 +1109,7 @@ pub async fn handle(
                             ctx.skip_csp,
                         ));
                     }
-                    let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
+                    let res = stored_account;
                     return Some(match res {
                         Ok(acc) => {
                             if let Some(rejection) =
@@ -7469,6 +7486,9 @@ exit 1
         let reserved_ids = [
             "default",
             "DEFAULT",
+            "host",
+            "HOST",
+            " host ",
             "default:claude",
             "default:codex",
             "default:agy",
@@ -7667,5 +7687,65 @@ exit 1
         assert_eq!(codex_without_collision.len(), 1);
         assert!(codex_without_collision[0].2.is_none());
         assert_eq!(codex_without_collision[0].1, "default:codex");
+    }
+
+    #[tokio::test]
+    async fn active_env_refuses_disabled_colliding_registered_account_instead_of_host_fallback() {
+        let dir =
+            std::env::temp_dir().join(format!("af-active-env-{}", af_desk_db::write::new_uuid()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let db = std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(None).expect("db"));
+        db.create_provider_account(&serde_json::json!({
+            "id": "default:agy",
+            "providerKind": "agy",
+            "label": "Disabled Legacy",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/default:agy",
+            "enabled": false,
+        }))
+        .expect("insert disabled legacy row");
+        let state = std::sync::Arc::new(crate::batch2_state::Batch2State::default());
+        let host_state =
+            crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+        let ingress = crate::auth::IngressMode::Local;
+        let ctx = crate::routes_batch2::Batch2Context {
+            db: &db,
+            state: &state,
+            server_state: None,
+            tailscale_serve: None,
+            ssh_attach: None,
+            ingress_mode: &ingress,
+            attach_session: None,
+            actor: "desktop_owner:local-human",
+            origin: None,
+            peer_ip: None,
+            bearer_token: None,
+            tailscale_ingress_host: None,
+            tailscale_authenticated: false,
+            data_dir: &dir,
+            host_state: &host_state,
+            model_discovery: None,
+            install_token: "",
+            version: "test",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: Some("provider=agy&accountId=default:agy"),
+            content_type: None,
+            body: &[],
+        };
+        let res = super::handle(&http::Method::GET, "/provider-accounts/active-env", &ctx)
+            .await
+            .expect("handled");
+        assert_eq!(res.status(), http::StatusCode::CONFLICT);
+        let bytes = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .expect("body")
+            .to_bytes();
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(payload["error"]["code"], "account_unavailable");
+        let _ = db.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

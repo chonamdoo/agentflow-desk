@@ -709,6 +709,10 @@ pub struct AgyResolvedEnv {
 }
 
 /// Returns `true` when `id` is a legacy `agy` alias such as `default:agy` or `legacy:agy`.
+pub fn is_legacy_agy_alias(id: &str) -> bool {
+    matches!(id.trim(), "default:agy" | "legacy:agy")
+}
+
 pub fn is_host_login_agy_account(account: Option<&Value>) -> bool {
     match account {
         None => true,
@@ -716,10 +720,6 @@ pub fn is_host_login_agy_account(account: Option<&Value>) -> bool {
             acc.get("source").and_then(Value::as_str),
         ),
     }
-}
-
-pub fn is_legacy_agy_alias(id: &str) -> bool {
-    matches!(id.trim(), "default:agy" | "legacy:agy")
 }
 
 pub enum AgyDir {

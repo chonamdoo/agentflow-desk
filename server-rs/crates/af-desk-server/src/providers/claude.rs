@@ -104,72 +104,29 @@ fn is_claude_af_bash_tool_spec(spec: &str) -> bool {
     matches!(inner.trim(), "*" | "af *" | "af:*")
 }
 
-fn read_claude_flag_value<'a>(
-    args: &'a [String],
-    index: usize,
-    names: &[&str],
-) -> Option<(&'a str, usize)> {
-    let token = args.get(index)?;
-    for name in names {
-        if token == name {
-            let value = args.get(index + 1)?;
-            return Some((value.as_str(), index + 1));
-        }
-        if let Some(rest) = token.strip_prefix(name)
-            && let Some(value) = rest.strip_prefix('=')
-        {
-            return Some((value, index));
-        }
-    }
-    None
-}
-
 pub fn claude_exec_args_non_interactive(exec_args: &[String]) -> bool {
     let mut permission_mode: Option<&str> = None;
     let mut dangerously_skip = false;
     let mut allows_bash_tool = false;
-    let mut i = 0usize;
-    while i < exec_args.len() {
-        let tok = exec_args[i].as_str();
-        if tok == "--dangerously-skip-permissions" {
+    for_each_claude_option_token(exec_args, |flag, values| {
+        if flag == "--dangerously-skip-permissions" && values.is_empty() {
             dangerously_skip = true;
-            i += 1;
-            continue;
-        }
-        if let Some((val, next)) = read_claude_flag_value(exec_args, i, &["--permission-mode"]) {
+        } else if flag == "--permission-mode"
+            && let Some(val) = values.first()
+        {
             permission_mode = Some(val.trim());
             dangerously_skip = false;
-            i = next + 1;
-            continue;
-        }
-        if tok == "--allowedTools" || tok == "--allowed-tools" {
-            i += 1;
-            while i < exec_args.len() && !exec_args[i].starts_with('-') {
-                if split_claude_tool_specs(&exec_args[i])
+        } else if matches!(flag, "--allowedTools" | "--allowed-tools") {
+            for val in values {
+                if split_claude_tool_specs(val)
                     .into_iter()
                     .any(is_claude_af_bash_tool_spec)
                 {
                     allows_bash_tool = true;
                 }
-                i += 1;
             }
-            continue;
         }
-        if let Some(val) = tok
-            .strip_prefix("--allowedTools=")
-            .or_else(|| tok.strip_prefix("--allowed-tools="))
-        {
-            if split_claude_tool_specs(val)
-                .into_iter()
-                .any(is_claude_af_bash_tool_spec)
-            {
-                allows_bash_tool = true;
-            }
-            i += 1;
-            continue;
-        }
-        i += 1;
-    }
+    });
     if dangerously_skip {
         return true;
     }
@@ -1668,10 +1625,49 @@ enum ClaudeOptionValue {
     Inline(usize),
 }
 
-fn for_each_claude_option_value(
-    args: &[String],
-    option: &str,
-    mut visit: impl FnMut(ClaudeOptionValue),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeFlagArity {
+    None,
+    Single,
+    Variadic,
+}
+
+fn claude_flag_arity(arg: &str) -> ClaudeFlagArity {
+    if matches!(
+        arg,
+        "--tools"
+            | "--allowedTools"
+            | "--allowed-tools"
+            | "--disallowedTools"
+            | "--disallowed-tools"
+            | "--add-dir"
+            | "--mcp-config"
+    ) {
+        ClaudeFlagArity::Variadic
+    } else if matches!(
+        arg,
+        "--append-system-prompt"
+            | "--system-prompt"
+            | "--resume"
+            | "--model"
+            | "--effort"
+            | "--output-format"
+            | "--input-format"
+            | "--permission-prompt-tool"
+            | "--settings"
+            | "--permission-mode"
+            | "--setting-sources"
+            | "--max-turns"
+    ) {
+        ClaudeFlagArity::Single
+    } else {
+        ClaudeFlagArity::None
+    }
+}
+
+fn for_each_claude_option_raw<'a>(
+    args: &'a [String],
+    mut visit: impl FnMut(&'a str, usize, Option<&'a str>, &'a [String]),
 ) {
     let mut at = 0;
     while at < args.len() {
@@ -1679,53 +1675,66 @@ fn for_each_claude_option_value(
         if arg == "--" {
             break;
         }
-        if arg == option && at + 1 < args.len() {
-            visit(ClaudeOptionValue::Separate(at + 1));
-            at += 2;
-            continue;
-        }
-        if arg
-            .strip_prefix(option)
-            .is_some_and(|rest| rest.starts_with('='))
+        if arg.starts_with('-')
+            && let Some((flag, value)) = arg.split_once('=')
         {
-            visit(ClaudeOptionValue::Inline(at));
+            visit(flag, at, Some(value), &[]);
             at += 1;
             continue;
         }
-        let is_variadic_value_flag = matches!(
-            arg,
-            "--tools"
-                | "--allowedTools"
-                | "--allowed-tools"
-                | "--disallowedTools"
-                | "--disallowed-tools"
-                | "--add-dir"
-                | "--mcp-config"
-        );
-        if is_variadic_value_flag {
-            at += 2;
-            while at < args.len() && !args[at].starts_with('-') {
+        match claude_flag_arity(arg) {
+            ClaudeFlagArity::Variadic => {
+                let start = (at + 1).min(args.len());
+                let mut end = (at + 2).min(args.len());
+                while end < args.len() && !args[end].starts_with('-') && args[end] != "--" {
+                    end += 1;
+                }
+                visit(arg, at, None, &args[start..end]);
+                at = end;
+            }
+            ClaudeFlagArity::Single => {
+                let end = (at + 2).min(args.len());
+                let start = (at + 1).min(args.len());
+                visit(arg, at, None, &args[start..end]);
+                at = end;
+            }
+            ClaudeFlagArity::None => {
+                visit(arg, at, None, &[]);
                 at += 1;
             }
-            continue;
         }
-        let skips_value = matches!(
-            arg,
-            "--append-system-prompt"
-                | "--system-prompt"
-                | "--resume"
-                | "--model"
-                | "--effort"
-                | "--output-format"
-                | "--input-format"
-                | "--permission-prompt-tool"
-                | "--settings"
-                | "--permission-mode"
-                | "--setting-sources"
-                | "--max-turns"
-        );
-        at += if skips_value { 2 } else { 1 };
     }
+}
+
+fn for_each_claude_option_token<'a>(
+    args: &'a [String],
+    mut visit: impl FnMut(&'a str, &[&'a str]),
+) {
+    for_each_claude_option_raw(args, |flag, _, inline, sep| {
+        if let Some(value) = inline {
+            visit(flag, &[value]);
+        } else {
+            let borrowed: Vec<&'a str> = sep.iter().map(String::as_str).collect();
+            visit(flag, &borrowed);
+        }
+    });
+}
+
+fn for_each_claude_option_value(
+    args: &[String],
+    option: &str,
+    mut visit: impl FnMut(ClaudeOptionValue),
+) {
+    for_each_claude_option_raw(args, |flag, at, inline, sep| {
+        if flag != option {
+            return;
+        }
+        if inline.is_some() {
+            visit(ClaudeOptionValue::Inline(at));
+        } else if !sep.is_empty() {
+            visit(ClaudeOptionValue::Separate(at + 1));
+        }
+    });
 }
 
 fn has_claude_option(args: &[String], option: &str) -> bool {
@@ -5098,6 +5107,48 @@ mod tests {
         assert_eq!(seen_modes, vec!["auto"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_exec_args_non_interactive_ignores_flag_values_and_post_separator_args() {
+        let args = |raw: &[&str]| -> Vec<String> { raw.iter().map(|s| (*s).to_string()).collect() };
+        assert!(!super::claude_exec_args_non_interactive(&args(&[
+            "--system-prompt",
+            "--permission-mode=auto",
+        ])));
+        assert!(!super::claude_exec_args_non_interactive(&args(&[
+            "--system-prompt",
+            "--dangerously-skip-permissions",
+        ])));
+        assert!(!super::claude_exec_args_non_interactive(&args(&[
+            "--",
+            "--dangerously-skip-permissions",
+        ])));
+        assert!(!super::claude_exec_args_non_interactive(&args(&[
+            "--",
+            "--permission-mode",
+            "auto",
+        ])));
+        assert!(super::claude_exec_args_non_interactive(&args(&[
+            "--system-prompt",
+            "decoy",
+            "--permission-mode",
+            "auto",
+        ])));
+        assert!(super::claude_exec_args_non_interactive(&args(&[
+            "--permission-mode",
+            "acceptEdits",
+            "--allowedTools",
+            "Read",
+            "Bash(af *)",
+        ])));
+        assert!(super::claude_exec_args_non_interactive(&args(&[
+            "--allowedTools=Bash",
+            "--permission-mode=dontAsk",
+        ])));
+        assert!(super::claude_exec_args_non_interactive(&args(&[
+            "--dangerously-skip-permissions",
+        ])));
     }
 
     fn test_transport_with_args(args: Vec<String>) -> crate::providers::TurnTransport {

@@ -169,6 +169,37 @@ case "${1:-}" in
   project)
     if [ "${2:-}" = "add" ]; then cat "__ROOT__/project-add.json"; fi
     ;;
+  abort)
+    if [ "${2:-}" = "--request" ] && [ -n "${3:-}" ]; then
+      python3 - "__ROOT__" "$3" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+req_id = sys.argv[2]
+for name in ("project-board.json", "board.json"):
+    path = root / name
+    if not path.exists():
+        continue
+    data = json.loads(path.read_text())
+    def patch(reqs):
+        for r in reqs:
+            if r.get("request_id") == req_id:
+                r["state"] = "cancelled"
+    if isinstance(data.get("requests"), list):
+        patch(data["requests"])
+    for proj in data.get("projects", []):
+        if isinstance(proj.get("requests"), list):
+            patch(proj["requests"])
+        board = proj.get("board")
+        if isinstance(board, dict) and isinstance(board.get("requests"), list):
+            patch(board["requests"])
+    path.write_text(json.dumps(data))
+PY
+    fi
+    if [ -f "__ROOT__/timeout-abort-once" ]; then
+      rm -f "__ROOT__/timeout-abort-once"
+      exit 1
+    fi
+    ;;
   --version) printf '%s\n' 'af 2.5.0' ;;
   decl)
     printf '%s\n' '{"ok":true,"expanded":{"nodes":[{"name":"work","kind":"agent_step"},{"name":"done","kind":"done","params":{"disposition":"pr"}}],"edges":[]},"errors":[]}'
@@ -2989,6 +3020,7 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
         }],
     });
     fs::write(fx.root.join("project-board.json"), queued_board.to_string()).expect("project board");
+    fs::write(fx.root.join("timeout-abort-once"), "").expect("simulate abort failure once");
     fx.write_board(json!([{
         "id": desk.project_id,
         "path": desk.dir.display().to_string(),
@@ -3013,18 +3045,14 @@ async fn a_queued_start_is_not_called_again_after_its_workflow_changed() {
         "{aborts:?}"
     );
 
-    fs::write(
-        fx.root.join("project-board.json"),
-        json!({ "cards": [], "runs": [], "requests": [] }).to_string(),
+    let after_abort: Value = serde_json::from_str(
+        &fs::read_to_string(fx.root.join("project-board.json")).expect("read project board"),
     )
-    .expect("clear project board");
-    fx.write_board(json!([{
-        "id": desk.project_id,
-        "path": desk.dir.display().to_string(),
-        "cards": [],
-        "runs": [],
-        "requests": [],
-    }]));
+    .expect("json");
+    assert_eq!(
+        after_abort["requests"][0]["state"], "cancelled",
+        "{after_abort}"
+    );
     write_ad_flow(&desk, "id: ad-copy\n");
     let retry = format!(
         "/api/projects/{}/swarm/batches/{}/retry",

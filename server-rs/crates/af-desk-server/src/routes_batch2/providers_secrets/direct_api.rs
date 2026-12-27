@@ -531,7 +531,15 @@ mod tests {
             content_type: Some("application/json"),
             body: &[],
         };
-        for reserved in ["default:claude", "host:codex", "DEFAULT", " default "] {
+        for reserved in [
+            "default:claude",
+            "host:codex",
+            "DEFAULT",
+            " default ",
+            "host",
+            "HOST",
+            " host ",
+        ] {
             let body = json!({
                 "id": reserved,
                 "providerKind": "openai-responses",
