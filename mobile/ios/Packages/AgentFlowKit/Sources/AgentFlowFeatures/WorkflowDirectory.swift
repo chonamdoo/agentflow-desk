@@ -88,6 +88,7 @@ func workflowRunProgressLabel(_ run: WorkflowRunSummary) -> String {
 struct WorkflowDirectory: View {
     let connection: ConnectionStore
     let bots: [BotSummary]
+    var projects: [ProjectSummary] = []
     let router: AppRouter
     let channels: () -> Void
     @State private var page: Page?
@@ -121,7 +122,7 @@ struct WorkflowDirectory: View {
                     Group {
                         switch destination {
                         case .plan:
-                            PlanBrowser(connection: connection, bots: bots, draft: $draft) { action in
+                            PlanBrowser(connection: connection, bots: bots, projects: projects, draft: $draft) { action in
                                 pending = action
                                 page = nil
                             }
@@ -192,6 +193,7 @@ private struct PlanBrowser: View {
     @Environment(\.deskRealtimeSignals) private var realtimeSignals
     let connection: ConnectionStore
     let bots: [BotSummary]
+    let projects: [ProjectSummary]
     @Binding var draft: PlanningDraft
     let open: (WorkflowAction) -> Void
     @State private var tab = Panel.coding
@@ -316,6 +318,8 @@ private struct PlanBrowser: View {
     }
 
     @ViewBuilder private var coding: some View {
+        WorkflowCompositionSection(connection: connection, projects: projects)
+        Divider()
         Text("단계와 실행 순서를 정리하세요. 초안은 이 설정 화면을 벗어나면 사라지며 실행 중인 작업에 영향을 주지 않습니다.")
             .font(.footnote).foregroundStyle(.secondary)
         Button("작업 흐름 편집") { editing = true }.buttonStyle(SurfaceSecondaryButtonStyle())

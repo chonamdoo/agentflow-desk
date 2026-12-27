@@ -256,10 +256,17 @@ private struct ProjectSessionInspector: View {
     @State private var selected: String?
     @State private var revision = 0
     @State private var state = ProjectInspectionState()
+    @State private var commitMessage = ""
+    @State private var stageAll = true
+    @State private var gitBusy = false
+    @State private var gitNotice: String?
+    @State private var gitIsFailure = false
 
     var body: some View {
         let sessions = project.sessions.filter { $0.projectId == project.id && !$0.isArchived }
         let session = sessions.first { $0.id == selected } ?? sessions.first
+        let scope = connection.state.activeProfile?.scope
+        let canMutateGit = connection.state.canEditWorkspace && SessionGitActionGate.canMutate(scope: scope)
         let request = ProjectInspectionRequest(
             scope: DirectoryScope(connection.state), projectID: project.id, session: session,
             active: phase == .active && connection.state.health?.ok != false, revision: revision
@@ -287,6 +294,54 @@ private struct ProjectSessionInspector: View {
                                 ("변경", snapshot.changes.label),
                                 ("기록된 명령", "\(snapshot.commandCount)개")
                             ])
+                            if canMutateGit {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                                    TextField("커밋 메시지", text: $commitMessage)
+                                        .textFieldStyle(.roundedBorder)
+                                        .accessibilityIdentifier("project-git-commit-message")
+                                    Toggle("모든 변경 파일 포함", isOn: $stageAll)
+                                        .accessibilityIdentifier("project-git-stage-all")
+                                    HStack(spacing: AgentFlowSpace.u2) {
+                                        Button(gitBusy ? "처리 중…" : "커밋") {
+                                            commitGit(sessionId: session.id, scope: scope)
+                                        }
+                                        .buttonStyle(AchromaticPrimaryButtonStyle())
+                                        .disabled(gitBusy || commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                        .accessibilityIdentifier("project-git-commit-button")
+
+                                        Button("푸시") {
+                                            pushGit(sessionId: session.id, branch: snapshot.branch, scope: scope)
+                                        }
+                                        .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false))
+                                        .disabled(gitBusy)
+                                        .accessibilityIdentifier("project-git-push-button")
+                                    }
+                                }
+                                .padding(AgentFlowSpace.u3)
+                                .agentFlowCard()
+                            } else {
+                                NaraNote(
+                                    message: "보기 전용 연결에서는 커밋·푸시·PR 작업을 할 수 없습니다.",
+                                    tone: .neutral
+                                )
+                                .accessibilityIdentifier("project-git-readonly-note")
+                            }
+                            if let gitNotice {
+                                NaraNote(
+                                    message: gitIsFailure ? "Git 오류" : "Git 완료",
+                                    reason: gitNotice,
+                                    tone: gitIsFailure ? .failed : .neutral,
+                                    actionTitle: "닫기",
+                                    onAction: { self.gitNotice = nil }
+                                )
+                                .accessibilityIdentifier("project-git-notice")
+                            }
+                            NaraNote(
+                                message: "PR 생성 안내",
+                                reason: "이 서버 버전에는 세션 전용 PR 생성 API가 없습니다. 푸시 후 데스크톱 또는 GitHub에서 PR을 열어 주세요.",
+                                tone: .neutral
+                            )
+                            .accessibilityIdentifier("project-git-pr-note")
                         case .failed:
                             NaraNote(
                                 message: "대화와 Git 상태를 읽지 못했습니다.",
@@ -299,7 +354,7 @@ private struct ProjectSessionInspector: View {
                         }
                         Button("새로고침") { revision += 1 }
                             .buttonStyle(SurfaceSecondaryButtonStyle())
-                            .disabled(state.visible(for: request) == nil)
+                            .disabled(state.visible(for: request) == nil || gitBusy)
                     }
                 } else {
                     NaraNote(message: "이 프로젝트에 확인할 대화가 없습니다.", tone: .neutral)
@@ -318,6 +373,67 @@ private struct ProjectSessionInspector: View {
             } catch {
                 guard !Task.isCancelled, request.scope == DirectoryScope(connection.state) else { return }
                 state.finish(.failed, for: request)
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+            }
+        }
+    }
+
+    private func commitGit(sessionId: String, scope: MobileScope?) {
+        let trimmed = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let refusal = SessionGitActionGate.commitRefusalKo(scope: scope, message: trimmed) {
+            gitIsFailure = true
+            gitNotice = refusal
+            return
+        }
+        gitBusy = true
+        gitNotice = nil
+        Task {
+            defer { gitBusy = false }
+            do {
+                guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+                let outcome = try await client.commitSessionGit(
+                    sessionId: sessionId,
+                    request: SessionGitCommitRequest(message: trimmed, stageAll: stageAll)
+                )
+                commitMessage = ""
+                gitIsFailure = false
+                let shortSha = String(outcome.sha.prefix(7))
+                gitNotice = shortSha.isEmpty ? "커밋을 완료했습니다." : "커밋 완료 (\(shortSha))"
+                revision += 1
+            } catch {
+                gitIsFailure = true
+                gitNotice = SessionGitActionGate.errorMessageKo(for: error)
+                if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
+            }
+        }
+    }
+
+    private func pushGit(sessionId: String, branch: String?, scope: MobileScope?) {
+        if let refusal = SessionGitActionGate.pushRefusalKo(scope: scope, branch: branch) {
+            gitIsFailure = true
+            gitNotice = refusal
+            return
+        }
+        gitBusy = true
+        gitNotice = nil
+        Task {
+            defer { gitBusy = false }
+            do {
+                guard let client = connection.state.workspace else { throw DomainError.noActiveProfile }
+                let outcome = try await client.pushSessionGit(
+                    sessionId: sessionId,
+                    request: SessionGitPushRequest(remote: "origin", branch: branch)
+                )
+                gitIsFailure = false
+                if let pushedBranch = outcome.branch, !pushedBranch.isEmpty {
+                    gitNotice = "\(outcome.remote)/\(pushedBranch) 푸시 완료"
+                } else {
+                    gitNotice = "\(outcome.remote) 푸시 완료"
+                }
+                revision += 1
+            } catch {
+                gitIsFailure = true
+                gitNotice = SessionGitActionGate.errorMessageKo(for: error)
                 if case DomainError.unauthorized = error { connection.send(.sessionUnauthorized) }
             }
         }

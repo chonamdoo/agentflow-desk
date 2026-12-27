@@ -799,6 +799,21 @@ public struct RootView: View {
                         created.id
                     )
                 },
+                onInsertIntoParentMainChat: { parentId, reply in
+                    let existingDraft = stores.projectSession.state.draftsBySessionId[parentId]
+                    let merged = SideChatComposerInsertPolicy.appendReply(reply, into: existingDraft?.text ?? "")
+                    stores.projectSession.send(
+                        .adoptDraft(
+                            sessionId: parentId,
+                            draft: ComposerDraftSnapshot(
+                                text: merged,
+                                attachments: existingDraft?.attachments ?? [],
+                                attachedMaterial: existingDraft?.attachedMaterial
+                            )
+                        )
+                    )
+                    openProjectSession(projectId, projectName, parentId)
+                },
                 hostResourcesStore: stores.hostResources,
                 hasPendingApproval: stores.inbox.state.approvals.contains { $0.source == .sessionTool && $0.botId == sessionId },
                 liveSurfaceClient: stores.connection.state.workspace?.liveSurfaceClient()

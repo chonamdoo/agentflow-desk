@@ -41,7 +41,7 @@ struct ProjectWorkspace: View {
     let open: ((ProjectSessionSummary, ProjectSummary) -> Void)?
     var onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)? = nil
     let onNewSession: ((ProjectSummary) -> Void)?
-    var onArchiveNotice: ((String) -> Void)? = nil
+    var onArchiveNotice: ((SessionArchiveNotice) -> Void)? = nil
     @Binding var page: ProjectPage
     var contextOverride: ProjectWorkspaceContext? = nil
     @State private var action = WorkspaceAction()
@@ -57,17 +57,17 @@ struct ProjectWorkspace: View {
     @State private var sessionQuery = ""
     @State private var needsYouExpanded = false
     @State private var runningExpanded = false
-    @State private var localArchiveNotice: String?
+    @State private var localArchiveNotice: SessionArchiveNotice?
 
     private var activeContext: ProjectWorkspaceContext {
         contextOverride ?? envContext
     }
 
-    private func handleArchiveNotice(_ message: String) {
+    private func handleArchiveNotice(_ notice: SessionArchiveNotice) {
         if let onArchiveNotice {
-            onArchiveNotice(message)
+            onArchiveNotice(notice)
         } else {
-            localArchiveNotice = message
+            localArchiveNotice = notice
         }
     }
 
@@ -189,7 +189,14 @@ struct ProjectWorkspace: View {
                     }
                 }
                 if let localArchiveNotice {
-                    NaraNote(message: "보관 결과", reason: localArchiveNotice, tone: .neutral)
+                    NaraNote(
+                        message: localArchiveNotice.titleKo,
+                        reason: localArchiveNotice.message,
+                        tone: localArchiveNotice.isFailure ? .failed : .neutral,
+                        actionTitle: "닫기",
+                        onAction: { self.localArchiveNotice = nil }
+                    )
+                    .accessibilityIdentifier("project-archive-worktree-notice")
                 }
                 let hasActiveSessionFilter = conversationFilter != .all || !sessionQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let regularItems = projection.items.filter { !$0.needsYou && !$0.isRunning }
@@ -418,6 +425,15 @@ struct ProjectWorkspace: View {
     }
 }
 
+struct SessionArchiveNotice: Sendable, Equatable {
+    let message: String
+    let isFailure: Bool
+
+    var titleKo: String {
+        isFailure ? "작업 폴더 정리 실패" : "보관 결과"
+    }
+}
+
 enum SessionArchiveOutcomeHandler {
     static func handle(
         _ outcome: SessionArchiveOutcome,
@@ -436,18 +452,29 @@ enum SessionArchiveOutcomeHandler {
         }
         reload()
     }
+
+    static func handle(
+        _ outcome: SessionArchiveOutcome,
+        onArchiveNotice: (SessionArchiveNotice) -> Void,
+        reload: () -> Void
+    ) {
+        if let noticeText = outcome.worktree.noticeKo {
+            onArchiveNotice(SessionArchiveNotice(message: noticeText, isFailure: outcome.worktree.isFailure))
+        }
+        reload()
+    }
 }
 
 struct SessionActions: View {
     let session: ProjectSessionSummary
     let connection: ConnectionStore
-    var onArchiveNotice: ((String) -> Void)? = nil
+    var onArchiveNotice: ((SessionArchiveNotice) -> Void)? = nil
     let reload: @MainActor @Sendable () -> Void
     @State private var action = WorkspaceAction()
     @State private var title = ""
     @State private var renaming = false
     @State private var confirming = false
-    @State private var archiveNotice: String?
+    @State private var archiveNotice: SessionArchiveNotice?
     @State private var archivedLocally = false
 
     var body: some View {
@@ -485,7 +512,14 @@ struct SessionActions: View {
             .frame(minHeight: AgentFlowComponentSize.controlMd)
             .disabled(action.busy)
             if let archiveNotice {
-                NaraNote(message: "보관 결과", reason: archiveNotice, tone: .neutral)
+                NaraNote(
+                    message: archiveNotice.titleKo,
+                    reason: archiveNotice.message,
+                    tone: archiveNotice.isFailure ? .failed : .neutral,
+                    actionTitle: "닫기",
+                    onAction: { self.archiveNotice = nil }
+                )
+                .accessibilityIdentifier("session-archive-worktree-notice")
             }
             if let failure = action.failure {
                 NaraNote(message: "대화를 확인하세요", reason: failure, tone: .failed)
@@ -503,11 +537,11 @@ struct SessionActions: View {
             }
             SessionArchiveOutcomeHandler.handle(
                 outcome,
-                onNotice: { message in
+                onArchiveNotice: { notice in
                     if let onArchiveNotice {
-                        onArchiveNotice(message)
+                        onArchiveNotice(notice)
                     } else {
-                        archiveNotice = message
+                        archiveNotice = notice
                     }
                 },
                 reload: reload
@@ -523,12 +557,19 @@ private struct ArchivedSessions: View {
     @State private var sessions: [ProjectSessionSummary]?
     @State private var revision = 0
     @State private var failure: String?
-    @State private var archiveNotice: String?
+    @State private var archiveNotice: SessionArchiveNotice?
 
     var body: some View {
         VStack(alignment: .leading) {
             if let archiveNotice {
-                InlineNotice(tone: .needs, icon: "folder", title: "보관 결과", detail: archiveNotice)
+                NaraNote(
+                    message: archiveNotice.titleKo,
+                    reason: archiveNotice.message,
+                    tone: archiveNotice.isFailure ? .failed : .neutral,
+                    actionTitle: "닫기",
+                    onAction: { self.archiveNotice = nil }
+                )
+                .accessibilityIdentifier("archived-sessions-worktree-notice")
             }
             if let failure {
                 EmptyStateCard(title: "보관함을 불러오지 못했습니다", detail: failure, actionTitle: "다시 불러오기") { revision += 1 }

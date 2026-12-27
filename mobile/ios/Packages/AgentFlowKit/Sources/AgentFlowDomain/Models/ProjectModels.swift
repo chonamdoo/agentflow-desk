@@ -14,6 +14,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
     public let archivedAt: String?
     public let createdAt: String?
     public let isSideChat: Bool
+    public let sideChatParentSessionId: String?
     public let autonomy: SessionAutonomy?
 
     public var isArchived: Bool {
@@ -35,6 +36,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         archivedAt: String? = nil,
         createdAt: String? = nil,
         isSideChat: Bool = false,
+        sideChatParentSessionId: String? = nil,
         autonomy: SessionAutonomy? = nil
     ) {
         self.autonomy = autonomy
@@ -51,6 +53,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
         self.archivedAt = archivedAt
         self.createdAt = createdAt
         self.isSideChat = isSideChat
+        self.sideChatParentSessionId = sideChatParentSessionId
     }
 
     public static func isActiveTurnStatus(_ rawStatus: String?) -> Bool {
@@ -127,6 +130,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             archivedAt: archivedAt,
             createdAt: createdAt,
             isSideChat: isSideChat,
+            sideChatParentSessionId: sideChatParentSessionId,
             autonomy: autonomy
         )
     }
@@ -146,6 +150,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             archivedAt: archivedAt,
             createdAt: createdAt,
             isSideChat: isSideChat,
+            sideChatParentSessionId: sideChatParentSessionId,
             autonomy: autonomy
         )
     }
@@ -165,6 +170,7 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             archivedAt: archivedAt,
             createdAt: createdAt,
             isSideChat: isSideChat,
+            sideChatParentSessionId: sideChatParentSessionId,
             autonomy: autonomy
         )
     }
@@ -285,6 +291,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
     public let genuiBlocksJson: String?
     public let turnState: SessionMessageTurnState
     public let hasAttachments: Bool
+    public let sideChatDelivery: SideChatDeliveryOrigin?
+    public let sideChatDeliveryStatus: SideChatDeliveryStatus?
 
     public var restorableUnsentText: String? {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -303,7 +311,9 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         isError: Bool = false,
         genuiBlocksJson: String? = nil,
         turnState: SessionMessageTurnState = .sent,
-        hasAttachments: Bool? = nil
+        hasAttachments: Bool? = nil,
+        sideChatDelivery: SideChatDeliveryOrigin? = nil,
+        sideChatDeliveryStatus: SideChatDeliveryStatus? = nil
     ) {
         self.id = id
         self.turnId = turnId
@@ -317,6 +327,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         self.genuiBlocksJson = genuiBlocksJson
         self.turnState = turnState
         self.hasAttachments = hasAttachments ?? !attachments.isEmpty
+        self.sideChatDelivery = sideChatDelivery
+        self.sideChatDeliveryStatus = sideChatDeliveryStatus
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -332,6 +344,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         case genuiBlocksJson
         case turnState
         case hasAttachments
+        case sideChatDelivery
+        case sideChatDeliveryStatus
     }
 
     public init(from decoder: Decoder) throws {
@@ -348,6 +362,8 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
         let genuiBlocksJson = try container.decodeIfPresent(String.self, forKey: .genuiBlocksJson)
         let turnState = try container.decodeIfPresent(SessionMessageTurnState.self, forKey: .turnState) ?? .sent
         let hasAttachments = try container.decodeIfPresent(Bool.self, forKey: .hasAttachments) ?? !attachments.isEmpty
+        let sideChatDelivery = try container.decodeIfPresent(SideChatDeliveryOrigin.self, forKey: .sideChatDelivery)
+        let sideChatDeliveryStatus = try container.decodeIfPresent(SideChatDeliveryStatus.self, forKey: .sideChatDeliveryStatus)
         self.init(
             id: id,
             turnId: turnId,
@@ -360,7 +376,9 @@ public struct ProjectSessionMessage: Identifiable, Codable, Sendable, Equatable,
             isError: isError,
             genuiBlocksJson: genuiBlocksJson,
             turnState: turnState,
-            hasAttachments: hasAttachments
+            hasAttachments: hasAttachments,
+            sideChatDelivery: sideChatDelivery,
+            sideChatDeliveryStatus: sideChatDeliveryStatus
         )
     }
 }
@@ -845,6 +863,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
     public let activeTurnStartedAt: Date?
     public let activeTurnId: String?
     public let supplements: SessionDetailSupplements?
+    public let activityCards: [SessionActivityCard]
 
     public init(
         session: ProjectSessionSummary,
@@ -860,7 +879,8 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         automaticReturns: [AutomaticReturn] = [],
         activeTurnStartedAt: Date? = nil,
         activeTurnId: String? = nil,
-        supplements: SessionDetailSupplements? = nil
+        supplements: SessionDetailSupplements? = nil,
+        activityCards: [SessionActivityCard] = []
     ) {
         self.supplements = supplements
         self.session = session
@@ -876,6 +896,7 @@ public struct ProjectSessionDetail: Codable, Sendable, Equatable, Hashable {
         self.automaticReturns = automaticReturns
         self.activeTurnStartedAt = activeTurnStartedAt
         self.activeTurnId = activeTurnId
+        self.activityCards = activityCards
     }
 
     public func resolvingCardState(session: ProjectSessionSummary, isResolved: Bool) -> ProjectSessionDetail {

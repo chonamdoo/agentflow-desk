@@ -534,6 +534,14 @@ public struct SnapshotResponseDTO: Decodable, Sendable {
             forkedFrom?.objectValue?["kind"]?.stringValue == "side_chat"
         }
 
+        public var sideChatParentSessionId: String? {
+            guard isSideChat else { return nil }
+            let raw = (forkedFrom?.objectValue?["sessionId"]?.stringValue
+                ?? forkedFrom?.objectValue?["session_id"]?.stringValue)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (raw?.isEmpty == false) ? raw : nil
+        }
+
         public init(
             id: String,
             projectId: String?,
@@ -2170,6 +2178,7 @@ extension DtoMapper {
             archivedAt: dto.archivedAt,
             createdAt: dto.createdAt?.text,
             isSideChat: dto.isSideChat,
+            sideChatParentSessionId: dto.sideChatParentSessionId,
             autonomy: ServerMetaMapper.autonomy(requested: dto.autonomy, effective: dto.effectiveAutonomy)
         )
     }
@@ -2334,6 +2343,7 @@ extension DtoMapper {
             sortedItems.compactMap(mapSessionSubagent),
             sessionId: session.id
         )
+        let activityCards = sortedItems.compactMap(mapSessionActivityCard)
         let followups = mapSessionFollowups(from: sortedItems, turnStatesById: turnStatesById)
         let queuedMessages = (dto.queuedMessages ?? []).map {
             mapQueuedMessage($0, fallbackSessionId: session.id)
@@ -2370,7 +2380,8 @@ extension DtoMapper {
             ),
             activeTurnStartedAt: SessionTurnDTO.activeStart(in: dto.turns ?? []),
             activeTurnId: SessionTurnDTO.activeTurnId(in: dto.turns ?? []),
-            supplements: ServerMetaMapper.supplements(dto)
+            supplements: ServerMetaMapper.supplements(dto),
+            activityCards: activityCards
         )
     }
 
@@ -2633,6 +2644,9 @@ extension DtoMapper {
             let hasAttachments = (attachments?.arrayValue?.isEmpty == false)
             let structuredAttachments = extractStructuredAttachments(attachments)
             guard let content = formatSessionMessageContent(text, attachments: attachments) else { return nil }
+            let deliveryOrigin = mapSideChatDeliveryOrigin(obj["sideChatDelivery"], fallbackText: text)
+            let deliveryStatus = SideChatDeliveryStatus(wire: obj["deliveryStatus"]?.stringValue)
+                ?? SideChatDeliveryStatus(wire: obj["sideChatDelivery"]?.objectValue?["deliveryStatus"]?.stringValue)
             return ProjectSessionMessage(
                 id: id,
                 turnId: cleanTurnId,
@@ -2643,7 +2657,9 @@ extension DtoMapper {
                 attachments: structuredAttachments,
                 createdAt: createdAt,
                 turnState: resolvedTurnState,
-                hasAttachments: hasAttachments
+                hasAttachments: hasAttachments,
+                sideChatDelivery: deliveryOrigin,
+                sideChatDeliveryStatus: deliveryStatus
             )
         case "assistant_message", "agent_message":
             let text = [
@@ -2657,6 +2673,8 @@ extension DtoMapper {
             let hasAttachments = (attachments?.arrayValue?.isEmpty == false)
             let structuredAttachments = extractStructuredAttachments(attachments)
             guard let content = formatSessionMessageContent(text, attachments: attachments) else { return nil }
+            let deliveryStatus = SideChatDeliveryStatus(wire: obj["deliveryStatus"]?.stringValue)
+                ?? SideChatDeliveryStatus(wire: obj["sideChatDelivery"]?.objectValue?["deliveryStatus"]?.stringValue)
             return ProjectSessionMessage(
                 id: id,
                 turnId: cleanTurnId,
@@ -2668,7 +2686,8 @@ extension DtoMapper {
                 createdAt: createdAt,
                 genuiBlocksJson: genuiBlocksJson(of: entry, decoded: obj["genuiBlocks"]),
                 turnState: resolvedTurnState,
-                hasAttachments: hasAttachments
+                hasAttachments: hasAttachments,
+                sideChatDeliveryStatus: deliveryStatus
             )
         case "error":
             let text = [
@@ -2682,6 +2701,101 @@ extension DtoMapper {
         default:
             return nil
         }
+    }
+
+    private static func mapSideChatDeliveryOrigin(
+        _ value: JsonValue?,
+        fallbackText: String?
+    ) -> SideChatDeliveryOrigin? {
+        if let obj = value?.objectValue,
+           let sessionId = obj["sessionId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sessionId.isEmpty {
+            let title = obj["title"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let turnId = obj["turnId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return SideChatDeliveryOrigin(
+                sessionId: sessionId,
+                title: title,
+                turnId: (turnId?.isEmpty == false) ? turnId : nil
+            )
+        }
+        guard let fallbackText else { return nil }
+        return SideChatDeliveryOrigin.parseFallbackPrefix(from: fallbackText)
+    }
+
+    package static func mapSessionActivityCard(_ entry: SessionItemDTO) -> SessionActivityCard? {
+        guard let obj = entry.item?.objectValue else { return nil }
+        let rawKind = (obj["kind"]?.stringValue ?? obj["type"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let kind: SessionActivityCardKind
+        switch rawKind {
+        case "command_execution", "commandexecution", "command":
+            kind = .command
+        case "file_change", "filechange":
+            kind = .fileChange
+        case "tool_call", "toolcall", "mcp_tool_call", "mcptoolcall":
+            kind = .toolCall
+        default:
+            return nil
+        }
+        let id = obj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? obj["id"]!.stringValue!
+            : "\(entry.turnId ?? "turn")-\(kind.rawValue)-\(entry.position ?? 0)"
+        let cleanTurnId = entry.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let status = obj["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let exitCode = obj["exitCode"]?.intValue ?? obj["exit_code"]?.intValue
+        let rawTitle: String
+        let rawDetail: String?
+        switch kind {
+        case .command:
+            rawTitle = [obj["command"]?.stringValue, obj["title"]?.stringValue, obj["name"]?.stringValue, "명령 실행"]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? "명령 실행"
+            rawDetail = [obj["aggregatedOutput"]?.stringValue, obj["output"]?.stringValue, obj["stdout"]?.stringValue, obj["stderr"]?.stringValue]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+        case .fileChange:
+            let paths: [String] = (obj["changes"]?.arrayValue ?? []).compactMap {
+                $0.objectValue?["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty }
+            rawTitle = [
+                paths.isEmpty ? nil : paths.joined(separator: ", "),
+                obj["path"]?.stringValue,
+                obj["title"]?.stringValue,
+                "파일 변경"
+            ]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? "파일 변경"
+            rawDetail = [obj["diff"]?.stringValue, obj["summary"]?.stringValue, obj["output"]?.stringValue]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+        case .toolCall:
+            let toolName = [obj["tool"]?.stringValue, obj["name"]?.stringValue, obj["title"]?.stringValue, "도구 호출"]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? "도구 호출"
+            rawTitle = toolName
+            let deliveryStatus = obj["result"]?.objectValue?["structuredContent"]?.objectValue?["data"]?.objectValue?["deliveryStatus"]?.stringValue
+                ?? obj["deliveryStatus"]?.stringValue
+            if let mappedDelivery = SideChatDeliveryStatus(wire: deliveryStatus) {
+                rawDetail = "전달 상태: \(mappedDelivery.labelKo)"
+            } else {
+                rawDetail = [obj["output"]?.stringValue, obj["text"]?.stringValue, obj["summary"]?.stringValue, obj["error"]?.objectValue?["message"]?.stringValue]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty }
+            }
+        }
+        let flaggedRedacted = obj["redacted"]?.boolValue == true
+        return SessionActivityCard(
+            id: id,
+            turnId: (cleanTurnId?.isEmpty == false) ? cleanTurnId : nil,
+            position: entry.position,
+            kind: kind,
+            title: rawTitle,
+            detail: rawDetail,
+            status: (status?.isEmpty == false) ? status : nil,
+            exitCode: exitCode,
+            hasRedaction: flaggedRedacted
+        )
     }
 
     private static func mapSessionTodoList(_ entry: SessionItemDTO) -> SessionReportedTodoList? {
