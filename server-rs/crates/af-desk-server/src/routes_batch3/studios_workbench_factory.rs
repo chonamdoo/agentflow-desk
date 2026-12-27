@@ -3926,6 +3926,13 @@ async fn is_configured_git_remote(workdir: &Path, remote: &str) -> bool {
             .any(|name| name == remote)
 }
 
+fn sanitize_diagnostic_error(raw: &str) -> String {
+    af_redact::redact_sensitive_text(raw)
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
 async fn emit_git_updated(
     ctx: &Batch3Context<'_>,
     session_id: &str,
@@ -3951,9 +3958,9 @@ async fn emit_git_updated(
             crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         Err(err) => {
-            eprintln!(
-                "Failed to append git.updated ({action}) event for session {session_id}: {err}"
-            );
+            let summary = sanitize_diagnostic_error(&err.to_string());
+            let sid = sanitize_diagnostic_error(session_id);
+            eprintln!("Failed to append git.updated ({action}) event for session {sid}: {summary}");
         }
     }
 }
@@ -4066,11 +4073,14 @@ async fn workbench_git_push(
             {
                 return Err((StatusCode::CONFLICT, "worktree_retiring", err.to_string()));
             }
+            let mut push_source_ref = branch.clone();
             if from_phone {
                 require_registered_remote(&workdir, &remote).await?;
                 if branch.is_none() {
                     let current = current_branch(&workdir).await?;
-                    args.push(format!("refs/heads/{current}:refs/heads/{current}"));
+                    let full_ref = format!("refs/heads/{current}");
+                    args.push(format!("{full_ref}:{full_ref}"));
+                    push_source_ref = Some(full_ref);
                     branch = Some(current);
                 }
             }
@@ -4085,7 +4095,7 @@ async fn workbench_git_push(
                         Some(b) => Some(b),
                         None => current_branch(&workdir).await.ok().or(fallback_branch),
                     };
-                    let ev_sha = match resolve_push_source_ref(branch.as_deref()) {
+                    let ev_sha = match resolve_push_source_ref(push_source_ref.as_deref()) {
                         Some(src_ref) => {
                             let rev_arg = format!("{src_ref}^{{commit}}");
                             run_git_readonly(&workdir, &["rev-parse", "--verify", &rev_arg])
@@ -5334,6 +5344,146 @@ mod workbench_subpath_tests {
         );
         assert_eq!(super::resolve_push_source_ref(Some("a:b:c")), None);
         assert_eq!(super::resolve_push_source_ref(Some("src:")), None);
+
+        let sanitized = super::sanitize_diagnostic_error("line1\nline2\r\x1b[31merr");
+        assert!(!sanitized.chars().any(char::is_control));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn mobile_default_push_uses_full_branch_ref_when_tag_shares_name() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let base = std::env::temp_dir().join(format!("af-wb-git-tag-{}", new_uuid()));
+        let repo = base.join("repo");
+        let bare = base.join("remote.git");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&bare).expect("mkdir bare");
+
+        let git_in = |dir: &std::path::Path, args: &[&str]| {
+            let out = crate::git_env::git_std_command()
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).expect("utf8")
+        };
+        git_in(&repo, &["init", "-b", "same-name"]);
+        git_in(&repo, &["config", "user.name", "Test"]);
+        git_in(&repo, &["config", "user.email", "test@example.com"]);
+        git_in(&repo, &["config", "commit.gpgsign", "false"]);
+        fs::write(repo.join("a.txt"), "tag\n").expect("write tag commit");
+        git_in(&repo, &["add", "a.txt"]);
+        git_in(&repo, &["commit", "-m", "tag commit"]);
+        let tag_sha = git_in(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        git_in(&repo, &["tag", "same-name"]);
+
+        fs::write(repo.join("a.txt"), "branch\n").expect("write branch commit");
+        git_in(&repo, &["add", "a.txt"]);
+        git_in(&repo, &["commit", "-m", "branch commit"]);
+        let branch_sha = git_in(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        assert_ne!(tag_sha, branch_sha);
+
+        git_in(&bare, &["init", "--bare"]);
+        git_in(&repo, &["remote", "add", "origin", &bare.to_string_lossy()]);
+
+        let (proj, _) = db
+            .create_project(&serde_json::json!({
+                "name": "git-tag-proj",
+                "path": repo.display().to_string()
+            }))
+            .expect("create project");
+        let (sess, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "cwd": repo.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+
+        let mobile_token = "cds_test_mobile_tag_collision";
+        fs::write(
+            base.join("remote-access.json"),
+            serde_json::json!({
+                "devices": [{
+                    "id": "dev-tag-collision",
+                    "tokenHash": af_desk_db::write::sha256_lower_hex(mobile_token.as_bytes()),
+                    "label": "Phone tag test",
+                    "scope": crate::http_primitives::SCOPE_MOBILE_STANDARD,
+                    "boundHost": "127.0.0.1:0",
+                    "expiresAt": "2099-01-01T00:00:00Z",
+                    "projectIds": [proj.id]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("write remote-access");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        b2.load_mobile_sessions(&base);
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let body = serde_json::to_vec(&serde_json::json!({ "remote": "origin" })).unwrap();
+        let ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &base,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: crate::http_primitives::SCOPE_MOBILE_STANDARD,
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            bearer_token: Some(mobile_token),
+            raw_query: None,
+            body: &body,
+        };
+        let cursor = db.head_seq().expect("head");
+        let push_path = format!("/api/sessions/{}/git/push", sess.id);
+        let resp = try_handle_batch3(&Method::POST, &push_path, &ctx)
+            .await
+            .expect("handled");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp_body: Value = serde_json::from_slice(
+            &resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect")
+                .to_bytes(),
+        )
+        .expect("json");
+        assert_eq!(resp_body["branch"], "same-name");
+
+        let head_after = db.head_seq().expect("head");
+        let events = db
+            .list_events_in_range(cursor, head_after, 50)
+            .expect("events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "git.updated");
+        assert_eq!(events[0].payload["branch"], "same-name");
+        assert_eq!(events[0].payload["commitSha"], branch_sha);
+        assert_ne!(events[0].payload["commitSha"], tag_sha);
 
         let _ = fs::remove_dir_all(&base);
     }
