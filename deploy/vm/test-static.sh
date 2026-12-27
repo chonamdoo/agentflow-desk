@@ -221,7 +221,7 @@ assert len(cmds) >= 4
 for c in cmds:
     assert c.startswith("/usr/local/sbin/afdesk-hostctl "), f"disallowed sudo command: {c}"
     assert "boot-guard" not in c, "afdesk must not invoke boot-guard via sudo"
-    assert c.split()[1] not in ("deploy", "rollback", "deploy-recover"), f"afdesk must not change the server release: {c}"
+    assert c.split()[1] not in ("deploy", "rollback", "deploy-recover", "sync-secret-mounts"), f"afdesk must not change the server release or secret mounts: {c}"
 PY
 then
   pass "sudoers strict single-binary allowlist verified"
@@ -333,22 +333,25 @@ fi
 if python3 - "$H3" <<'PY'
 import os, stat, sys
 root = sys.argv[1]
-profiles_root = os.path.join(root, "var/lib/afdesk/profiles")
-profiles_target = os.path.join(root, "home/afdesk/.agentflow-desk/profiles")
-assert os.path.isdir(profiles_root), "missing profiles root dir"
-assert os.path.isdir(profiles_target), "missing profiles bind target dir"
-assert stat.S_IMODE(os.stat(profiles_root).st_mode) == 0o700, oct(os.stat(profiles_root).st_mode)
-assert stat.S_IMODE(os.stat(profiles_target).st_mode) == 0o700, oct(os.stat(profiles_target).st_mode)
 binds = open(os.path.join(root, "mock-binds.log"), encoding="utf-8").read().splitlines()
 desk_line = f"{root}/data/desk-home -> {root}/home/afdesk/.agentflow-desk (rw)"
-prof_line = f"{profiles_root} -> {profiles_target} (rw)"
-assert desk_line in binds and prof_line in binds, binds
-assert binds.index(desk_line) < binds.index(prof_line), binds
+priv_line = f"make-private {root}/home/afdesk/.agentflow-desk"
+assert desk_line in binds and priv_line in binds, binds
+assert binds.index(desk_line) < binds.index(priv_line), binds
+for name in ("profiles", "agy-gated"):
+    secret_root = os.path.join(root, f"var/lib/afdesk/{name}")
+    secret_target = os.path.join(root, f"home/afdesk/.agentflow-desk/{name}")
+    assert os.path.isdir(secret_root), f"missing {secret_root}"
+    assert os.path.isdir(secret_target), f"missing {secret_target}"
+    assert stat.S_IMODE(os.stat(secret_root).st_mode) == 0o700, oct(os.stat(secret_root).st_mode)
+    secret_line = f"{secret_root} -> {secret_target} (rw)"
+    assert secret_line in binds, binds
+    assert binds.index(priv_line) < binds.index(secret_line), binds
 PY
 then
-  pass "hostctl boot-guard: binds profiles root (0700) after desk-home (rw)"
+  pass "hostctl boot-guard: makes desk-home private and binds profiles and agy-gated (0700, rw)"
 else
-  fail "hostctl boot-guard: binds profiles root (0700) after desk-home (rw)"
+  fail "hostctl boot-guard: makes desk-home private and binds profiles and agy-gated (0700, rw)"
 fi
 
 # 8e. status --json reports accurate mode and startOk; resume succeeds in boot-hold -> normal.
@@ -414,7 +417,8 @@ fi
 
 H5="$TMP_DIR/h5-quarantine-ro-existing-profiles"
 setup_mock_host "$H5" "mid-1" "vol-snap-5" "mid-1" "vol-orig-5"
-mkdir -p "$H5/var/lib/afdesk/profiles" "$H5/home/afdesk/.agentflow-desk/profiles"
+mkdir -p "$H5/var/lib/afdesk/profiles" "$H5/var/lib/afdesk/agy-gated" \
+  "$H5/home/afdesk/.agentflow-desk/profiles" "$H5/home/afdesk/.agentflow-desk/agy-gated"
 chmod 0555 "$H5/home/afdesk/.agentflow-desk"
 run_hostctl "$H5" boot-guard 2>/dev/null
 chmod 0755 "$H5/home/afdesk/.agentflow-desk"
@@ -426,29 +430,34 @@ import os, sys
 root = sys.argv[1]
 binds = open(os.path.join(root, "mock-binds.log"), encoding="utf-8").read().splitlines()
 desk_line = f"{root}/data/desk-home -> {root}/home/afdesk/.agentflow-desk (ro)"
-prof_line = f"{root}/var/lib/afdesk/profiles -> {root}/home/afdesk/.agentflow-desk/profiles (ro)"
-assert desk_line in binds and prof_line in binds, binds
-assert binds.index(desk_line) < binds.index(prof_line), binds
+priv_line = f"make-private {root}/home/afdesk/.agentflow-desk"
+assert desk_line in binds and priv_line in binds, binds
+assert binds.index(desk_line) < binds.index(priv_line), binds
+for name in ("profiles", "agy-gated"):
+    secret_line = f"{root}/var/lib/afdesk/{name} -> {root}/home/afdesk/.agentflow-desk/{name} (ro)"
+    assert secret_line in binds, binds
+    assert binds.index(priv_line) < binds.index(secret_line), binds
 PY
 then
-  pass "hostctl quarantine: binds profiles (ro) over read-only desk-home"
+  pass "hostctl quarantine: binds profiles and agy-gated (ro) over read-only desk-home"
 else
-  fail "hostctl quarantine: binds profiles (ro) over read-only desk-home"
+  fail "hostctl quarantine: binds profiles and agy-gated (ro) over read-only desk-home"
 fi
 
 H6="$TMP_DIR/h6-quarantine-ro-missing-profiles"
 setup_mock_host "$H6" "mid-1" "vol-snap-6" "mid-1" "vol-orig-6"
-mkdir -p "$H6/var/lib/afdesk/profiles" "$H6/home/afdesk/.agentflow-desk"
+mkdir -p "$H6/var/lib/afdesk/profiles" "$H6/var/lib/afdesk/agy-gated" "$H6/home/afdesk/.agentflow-desk"
 chmod 0555 "$H6/home/afdesk/.agentflow-desk"
 run_hostctl "$H6" boot-guard 2>/dev/null
 chmod 0755 "$H6/home/afdesk/.agentflow-desk"
 if [ "$(cat "$H6/run/afdesk/mode")" = "quarantine" ] && \
    [ ! -e "$H6/run/afdesk/start-ok" ] && \
    [ -f "$H6/mock-tailscale-reset" ] && \
-   ! grep -Fq "$H6/var/lib/afdesk/profiles ->" "$H6/mock-binds.log"; then
-  pass "hostctl quarantine: skips missing profiles mountpoint on read-only desk-home without failing"
+   ! grep -Fq "$H6/var/lib/afdesk/profiles ->" "$H6/mock-binds.log" && \
+   ! grep -Fq "$H6/var/lib/afdesk/agy-gated ->" "$H6/mock-binds.log"; then
+  pass "hostctl quarantine: skips missing secret mountpoints on read-only desk-home without failing"
 else
-  fail "hostctl quarantine: skips missing profiles mountpoint on read-only desk-home without failing"
+  fail "hostctl quarantine: skips missing secret mountpoints on read-only desk-home without failing"
 fi
 
 run_hostctl "$H6" adopt-begin --original-retired i-0old6
@@ -456,66 +465,210 @@ if [ "$(cat "$H6/run/afdesk/mode")" = "adopting" ] && \
    python3 - "$H6" <<'PY'
 import os, stat, sys
 root = sys.argv[1]
-profiles_root = os.path.join(root, "var/lib/afdesk/profiles")
-profiles_target = os.path.join(root, "home/afdesk/.agentflow-desk/profiles")
-assert stat.S_IMODE(os.stat(profiles_root).st_mode) == 0o700, oct(os.stat(profiles_root).st_mode)
-assert stat.S_IMODE(os.stat(profiles_target).st_mode) == 0o700, oct(os.stat(profiles_target).st_mode)
 binds = open(os.path.join(root, "mock-binds.log"), encoding="utf-8").read().splitlines()
 desk_rw = f"{root}/data/desk-home -> {root}/home/afdesk/.agentflow-desk (rw)"
-prof_rw = f"{profiles_root} -> {profiles_target} (rw)"
-assert desk_rw in binds and prof_rw in binds, binds
-assert binds.index(desk_rw) < binds.index(prof_rw), binds
+priv_line = f"make-private {root}/home/afdesk/.agentflow-desk"
+assert desk_rw in binds and priv_line in binds, binds
+desk_idx = len(binds) - 1 - binds[::-1].index(desk_rw)
+priv_idx = len(binds) - 1 - binds[::-1].index(priv_line)
+assert desk_idx < priv_idx, binds
+for name in ("profiles", "agy-gated"):
+    secret_root = os.path.join(root, f"var/lib/afdesk/{name}")
+    secret_target = os.path.join(root, f"home/afdesk/.agentflow-desk/{name}")
+    assert stat.S_IMODE(os.stat(secret_root).st_mode) == 0o700, oct(os.stat(secret_root).st_mode)
+    assert os.path.isdir(secret_target)
+    secret_rw = f"{secret_root} -> {secret_target} (rw)"
+    assert secret_rw in binds, binds
+    assert priv_idx < len(binds) - 1 - binds[::-1].index(secret_rw), binds
 PY
 then
-  pass "hostctl adopt-begin: creates and binds profiles (rw, 0700) after quarantine"
+  pass "hostctl adopt-begin: creates and binds profiles and agy-gated (rw, 0700) after quarantine"
 else
-  fail "hostctl adopt-begin: creates and binds profiles (rw, 0700) after quarantine"
+  fail "hostctl adopt-begin: creates and binds profiles and agy-gated (rw, 0700) after quarantine"
 fi
 
-PROV_CHECK_FNS="$TMP_DIR/provision-profiles-check.sh"
-sed -n '/^check_profiles_root_dir() {$/,/^}$/p; /^check_profiles_off_data_mount() {$/,/^}$/p' \
-  "$SCRIPT_DIR/provision.sh" > "$PROV_CHECK_FNS"
-PROV_ROOT_MOCK="$TMP_DIR/prov-profiles-root"
-mkdir -p "$PROV_ROOT_MOCK"
+grep -Fv "$H6/var/lib/afdesk/agy-gated ->" "$H6/mock-mounts.log" > "$H6/mock-mounts.log.tmp"
+mv "$H6/mock-mounts.log.tmp" "$H6/mock-mounts.log"
+if run_hostctl "$H6" adopt-commit 2>/dev/null; then
+  fail "hostctl adopt-commit: must fail closed when secret mount verification fails"
+elif [ "$(cat "$H6/run/afdesk/mode")" = "adopting" ] && [ ! -e "$H6/run/afdesk/start-ok" ]; then
+  pass "hostctl adopt-commit: fails closed when secret mount verification fails"
+else
+  fail "hostctl adopt-commit: state corrupted after verification failure"
+fi
+
+run_hostctl "$H6" adopt-begin --original-retired i-0old6
+run_hostctl "$H6" adopt-commit
+if [ "$(cat "$H6/run/afdesk/mode")" = "boot-hold" ] && [ -f "$H6/run/afdesk/start-ok" ]; then
+  pass "hostctl adopt-commit: succeeds once both secret mounts verify"
+else
+  fail "hostctl adopt-commit: succeeds once both secret mounts verify"
+fi
+
+H_SYM="$TMP_DIR/h-symlink-victim"
+setup_mock_host "$H_SYM" "mid-1" "vol-sym-1" "mid-1" "vol-sym-1"
+mkdir -p "$H_SYM/victim" "$H_SYM/home/afdesk/.agentflow-desk"
+chmod 0755 "$H_SYM/victim"
+ln -s "$H_SYM/victim" "$H_SYM/home/afdesk/.agentflow-desk/profiles"
+if run_hostctl "$H_SYM" boot-guard 2>/dev/null; then
+  fail "hostctl boot-guard: must reject symlink at profiles target"
+elif [ ! -e "$H_SYM/run/afdesk/start-ok" ] && \
+     python3 -c 'import os, stat, sys; assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o755' "$H_SYM/victim"; then
+  pass "hostctl boot-guard: rejects symlink at profiles target without touching victim mode or start-ok"
+else
+  fail "hostctl boot-guard: symlink rejection modified victim or wrote start-ok"
+fi
+
+H_DSYM="$TMP_DIR/h-dangling-symlink"
+setup_mock_host "$H_DSYM" "mid-1" "vol-dsym-1" "mid-1" "vol-dsym-1"
+mkdir -p "$H_DSYM/home/afdesk/.agentflow-desk"
+ln -s "$H_DSYM/does-not-exist" "$H_DSYM/home/afdesk/.agentflow-desk/agy-gated"
+if run_hostctl "$H_DSYM" boot-guard 2>/dev/null; then
+  fail "hostctl boot-guard: must reject dangling symlink at agy-gated target"
+elif [ ! -e "$H_DSYM/run/afdesk/start-ok" ]; then
+  pass "hostctl boot-guard: rejects dangling symlink at agy-gated target without start-ok"
+else
+  fail "hostctl boot-guard: dangling symlink rejection wrote start-ok"
+fi
+
+H_NE_PROF="$TMP_DIR/h-nonempty-profiles"
+setup_mock_host "$H_NE_PROF" "mid-1" "vol-nep-1" "mid-1" "vol-nep-1"
+mkdir -p "$H_NE_PROF/home/afdesk/.agentflow-desk/profiles"
+printf '{"token":"legacy"}\n' > "$H_NE_PROF/home/afdesk/.agentflow-desk/profiles/oauth.json"
+NE_PROF_ERR="$TMP_DIR/ne-prof.err"
+if run_hostctl "$H_NE_PROF" boot-guard 2>"$NE_PROF_ERR"; then
+  fail "hostctl boot-guard: must refuse non-empty profiles mountpoint"
+elif [ ! -e "$H_NE_PROF/run/afdesk/start-ok" ] && \
+     grep -q 'non-empty' "$NE_PROF_ERR" && \
+     grep -q '28-day' "$NE_PROF_ERR"; then
+  pass "hostctl boot-guard: refuses non-empty profiles dir with snapshot revocation guidance"
+else
+  fail "hostctl boot-guard: non-empty profiles refusal missing guidance or wrote start-ok"
+fi
+
+H_NE_AGY="$TMP_DIR/h-nonempty-agy"
+setup_mock_host "$H_NE_AGY" "mid-1" "vol-nea-1" "mid-1" "vol-nea-1"
+mkdir -p "$H_NE_AGY/home/afdesk/.agentflow-desk/agy-gated"
+printf '{"session":"legacy"}\n' > "$H_NE_AGY/home/afdesk/.agentflow-desk/agy-gated/state.json"
+NE_AGY_ERR="$TMP_DIR/ne-agy.err"
+if run_hostctl "$H_NE_AGY" boot-guard 2>"$NE_AGY_ERR"; then
+  fail "hostctl boot-guard: must refuse non-empty agy-gated mountpoint"
+elif [ ! -e "$H_NE_AGY/run/afdesk/start-ok" ] && grep -q 'non-empty' "$NE_AGY_ERR"; then
+  pass "hostctl boot-guard: refuses non-empty agy-gated dir without start-ok"
+else
+  fail "hostctl boot-guard: non-empty agy-gated refusal failed check"
+fi
+
+H_QFAIL="$TMP_DIR/h-quarantine-remount-fail"
+setup_mock_host "$H_QFAIL" "mid-1" "vol-snap-q" "mid-1" "vol-orig-q"
+mkdir -p "$H_QFAIL/var/lib/afdesk/profiles" "$H_QFAIL/home/afdesk/.agentflow-desk/profiles"
+if AFDESK_HOSTCTL_MOCK_REMOUNT_FAIL=1 run_hostctl "$H_QFAIL" boot-guard 2>/dev/null && \
+   [ "$(cat "$H_QFAIL/run/afdesk/mode")" = "quarantine" ] && \
+   [ ! -e "$H_QFAIL/run/afdesk/start-ok" ] && \
+   [ -f "$H_QFAIL/mock-tailscale-reset" ]; then
+  pass "hostctl quarantine: stays resilient when mount/remount fails"
+else
+  fail "hostctl quarantine: stays resilient when mount/remount fails"
+fi
+
+H_SYNC="$TMP_DIR/h-sync-secret-mounts"
+setup_mock_host "$H_SYNC" "mid-1" "vol-sync-1" "mid-1" "vol-sync-1"
+mkdir -p "$H_SYNC/run/afdesk" "$H_SYNC/home/afdesk/.agentflow-desk"
+printf 'boot-hold\n' > "$H_SYNC/run/afdesk/mode"
+if SUDO_USER=afdesk run_hostctl "$H_SYNC" sync-secret-mounts 2>/dev/null; then
+  fail "hostctl sync-secret-mounts: must reject SUDO_USER"
+else
+  pass "hostctl sync-secret-mounts: rejects SUDO_USER"
+fi
+
+printf 'quarantine\n' > "$H_SYNC/run/afdesk/mode"
+if env -u SUDO_USER AFDESK_HOSTCTL_TEST_MODE=1 AFDESK_HOSTCTL_TEST_ROOT="$H_SYNC" \
+    bash "$SCRIPT_DIR/afdesk-hostctl" sync-secret-mounts 2>/dev/null; then
+  fail "hostctl sync-secret-mounts: must refuse quarantine mode"
+else
+  pass "hostctl sync-secret-mounts: refuses quarantine mode"
+fi
+
+printf 'normal\n' > "$H_SYNC/run/afdesk/mode"
+if env -u SUDO_USER AFDESK_HOSTCTL_TEST_MODE=1 AFDESK_HOSTCTL_TEST_ROOT="$H_SYNC" \
+    bash "$SCRIPT_DIR/afdesk-hostctl" sync-secret-mounts && \
+   python3 - "$H_SYNC" <<'PY'
+import os, stat, sys
+root = sys.argv[1]
+binds = open(os.path.join(root, "mock-binds.log"), encoding="utf-8").read().splitlines()
+priv_line = f"make-private {root}/home/afdesk/.agentflow-desk"
+assert priv_line in binds, binds
+for name in ("profiles", "agy-gated"):
+    secret_root = os.path.join(root, f"var/lib/afdesk/{name}")
+    secret_target = os.path.join(root, f"home/afdesk/.agentflow-desk/{name}")
+    assert stat.S_IMODE(os.stat(secret_root).st_mode) == 0o700
+    assert f"{secret_root} -> {secret_target} (rw)" in binds
+PY
+then
+  pass "hostctl sync-secret-mounts: mounts and verifies profiles and agy-gated on already-booted VM"
+else
+  fail "hostctl sync-secret-mounts: mounts and verifies profiles and agy-gated on already-booted VM"
+fi
+
+PROV_VERIFY_FN="$TMP_DIR/provision-verify-secret.sh"
+sed -n '/^verify_secret_dir_mount() {$/,/^}$/p' "$SCRIPT_DIR/provision.sh" > "$PROV_VERIFY_FN"
+PROV_MOCK="$TMP_DIR/prov-verify-mock"
+mkdir -p "$PROV_MOCK/root-dir" "$PROV_MOCK/bind-target" "$PROV_MOCK/data"
+ln -s "$PROV_MOCK/root-dir" "$PROV_MOCK/link-root"
+ln -s "$PROV_MOCK/bind-target" "$PROV_MOCK/link-target"
 if bash -euo pipefail -c '
   . "$1"
-  PROFILES_ROOT_DIR="$2"
-  PROFILES_BIND_TARGET="/home/afdesk/.agentflow-desk/profiles"
-  AFDESK_DATA_MOUNT="/data"
-  findmnt() {
-    case "$*" in
-      *"$PROFILES_BIND_TARGET"*) printf "%s\n" "$MOCK_PROFILES_SRC" ;;
-      *"$AFDESK_DATA_MOUNT"*) printf "%s\n" "$MOCK_DATA_SRC" ;;
+  AFDESK_DATA_MOUNT="$2/data"
+  ROOT_DIR="$2/root-dir"
+  TARGET_DIR="$2/bind-target"
+  mountpoint() {
+    test "${MOCK_MOUNTED:-1}" = "1"
+  }
+  stat() {
+    local fmt="$2"
+    local path="$3"
+    case "$fmt:$path" in
+      "%u:%g %a:$ROOT_DIR") printf "%s\n" "$MOCK_ROOT_META" ;;
+      "%d:%i:$ROOT_DIR") printf "%s\n" "$MOCK_ROOT_ID" ;;
+      "%d:%i:$TARGET_DIR") printf "%s\n" "$MOCK_TARGET_ID" ;;
+      "%d:$TARGET_DIR") printf "%s\n" "$MOCK_TARGET_DEV" ;;
+      "%d:$AFDESK_DATA_MOUNT") printf "%s\n" "$MOCK_DATA_DEV" ;;
       *) return 1 ;;
     esac
   }
-  stat() {
-    printf "%s\n" "$MOCK_STAT_OUT"
+  assert_pass() {
+    if ! "$@"; then
+      echo "expected pass: $*" >&2
+      exit 1
+    fi
   }
-  MOCK_PROFILES_SRC="/dev/nvme0n1p1[/var/lib/afdesk/profiles]" MOCK_DATA_SRC="/dev/nvme1n1" check_profiles_off_data_mount
-  MOCK_PROFILES_SRC="/dev/sda1" MOCK_DATA_SRC="/dev/sdb" check_profiles_off_data_mount
-  ! MOCK_PROFILES_SRC="/dev/nvme1n1[/desk-home/profiles]" MOCK_DATA_SRC="/dev/nvme1n1" check_profiles_off_data_mount
-  ! MOCK_PROFILES_SRC="/dev/nvme1n1" MOCK_DATA_SRC="/dev/nvme1n1" check_profiles_off_data_mount
-  ! MOCK_PROFILES_SRC="" MOCK_DATA_SRC="/dev/nvme1n1" check_profiles_off_data_mount
-  ! MOCK_PROFILES_SRC="/dev/nvme0n1p1" MOCK_DATA_SRC="" check_profiles_off_data_mount
-  MOCK_STAT_OUT="1001:1001 700" check_profiles_root_dir 1001 1001
-  ! MOCK_STAT_OUT="1001:1001 755" check_profiles_root_dir 1001 1001
-  ! MOCK_STAT_OUT="0:0 700" check_profiles_root_dir 1001 1001
-  PROFILES_ROOT_DIR="$2/missing"
-  ! MOCK_STAT_OUT="1001:1001 700" check_profiles_root_dir 1001 1001
-' _ "$PROV_CHECK_FNS" "$PROV_ROOT_MOCK" && \
-   python3 - "$SCRIPT_DIR/provision.sh" <<'PY'
-import sys
-text = open(sys.argv[1], encoding="utf-8").read()
-check_block = text[text.index("run_check() {"):text.index('if [ "$CHECK_ONLY" -eq 1 ]; then')]
-assert 'check_profiles_root_dir "$uid" "$gid"' in check_block
-assert 'mountpoint -q "$PROFILES_BIND_TARGET"' in check_block
-assert 'check_profiles_off_data_mount' in check_block
-PY
+  assert_fail() {
+    if "$@"; then
+      echo "expected fail: $*" >&2
+      exit 1
+    fi
+  }
+  MOCK_MOUNTED=1 MOCK_ROOT_META="1001:1001 700" MOCK_ROOT_ID="2049:999" MOCK_TARGET_ID="2049:999" MOCK_TARGET_DEV="2049" MOCK_DATA_DEV="2064" \
+    assert_pass verify_secret_dir_mount "$ROOT_DIR" "$TARGET_DIR" 1001 1001
+  MOCK_MOUNTED=1 MOCK_ROOT_META="1001:1001 700" MOCK_ROOT_ID="2049:999" MOCK_TARGET_ID="2049:888" MOCK_TARGET_DEV="2049" MOCK_DATA_DEV="2064" \
+    assert_fail verify_secret_dir_mount "$ROOT_DIR" "$TARGET_DIR" 1001 1001
+  MOCK_MOUNTED=1 MOCK_ROOT_META="1001:1001 700" MOCK_ROOT_ID="2064:999" MOCK_TARGET_ID="2064:999" MOCK_TARGET_DEV="2064" MOCK_DATA_DEV="2064" \
+    assert_fail verify_secret_dir_mount "$ROOT_DIR" "$TARGET_DIR" 1001 1001
+  MOCK_MOUNTED=1 MOCK_ROOT_META="1001:1001 755" MOCK_ROOT_ID="2049:999" MOCK_TARGET_ID="2049:999" MOCK_TARGET_DEV="2049" MOCK_DATA_DEV="2064" \
+    assert_fail verify_secret_dir_mount "$ROOT_DIR" "$TARGET_DIR" 1001 1001
+  MOCK_MOUNTED=1 MOCK_ROOT_META="0:0 700" MOCK_ROOT_ID="2049:999" MOCK_TARGET_ID="2049:999" MOCK_TARGET_DEV="2049" MOCK_DATA_DEV="2064" \
+    assert_fail verify_secret_dir_mount "$ROOT_DIR" "$TARGET_DIR" 1001 1001
+  MOCK_MOUNTED=0 MOCK_ROOT_META="1001:1001 700" MOCK_ROOT_ID="2049:999" MOCK_TARGET_ID="2049:999" MOCK_TARGET_DEV="2049" MOCK_DATA_DEV="2064" \
+    assert_fail verify_secret_dir_mount "$ROOT_DIR" "$TARGET_DIR" 1001 1001
+  MOCK_MOUNTED=1 MOCK_ROOT_META="1001:1001 700" MOCK_ROOT_ID="2049:999" MOCK_TARGET_ID="2049:999" MOCK_TARGET_DEV="2049" MOCK_DATA_DEV="2064" \
+    assert_fail verify_secret_dir_mount "$2/link-root" "$TARGET_DIR" 1001 1001
+  MOCK_MOUNTED=1 MOCK_ROOT_META="1001:1001 700" MOCK_ROOT_ID="2049:999" MOCK_TARGET_ID="2049:999" MOCK_TARGET_DEV="2049" MOCK_DATA_DEV="2064" \
+    assert_fail verify_secret_dir_mount "$ROOT_DIR" "$2/link-target" 1001 1001
+' _ "$PROV_VERIFY_FN" "$PROV_MOCK"
 then
-  pass "provision.sh --check: verifies profiles root mode/owner and off-/data backing device"
+  pass "provision.sh verify_secret_dir_mount: enforces inode match, off-/data device, mode 700, mountpoint, and non-symlink"
 else
-  fail "provision.sh --check: verifies profiles root mode/owner and off-/data backing device"
+  fail "provision.sh verify_secret_dir_mount: enforces inode match, off-/data device, mode 700, mountpoint, and non-symlink"
 fi
 
 while IFS= read -r line; do

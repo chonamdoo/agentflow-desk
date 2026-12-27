@@ -63,6 +63,8 @@ BOOT_GUARD_DST="/etc/systemd/system/afdesk-boot-guard.service"
 BINDING_FILE="/var/lib/afdesk/binding.json"
 PROFILES_ROOT_DIR="/var/lib/afdesk/profiles"
 PROFILES_BIND_TARGET="$AFDESK_HOME/.agentflow-desk/profiles"
+AGY_GATED_ROOT_DIR="/var/lib/afdesk/agy-gated"
+AGY_GATED_BIND_TARGET="$AFDESK_HOME/.agentflow-desk/agy-gated"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -107,17 +109,24 @@ read_data_disk_serial() {
   printf '%s' "$serial"
 }
 
-check_profiles_root_dir() {
-  local uid="$1"
-  local gid="$2"
-  test -d "$PROFILES_ROOT_DIR" && test "$(stat -c '%u:%g %a' "$PROFILES_ROOT_DIR")" = "${uid}:${gid} 700"
-}
-
-check_profiles_off_data_mount() {
-  local profiles_src data_src
-  profiles_src=$(findmnt -n -o SOURCE --target "$PROFILES_BIND_TARGET" 2>/dev/null || true)
-  data_src=$(findmnt -n -o SOURCE --target "$AFDESK_DATA_MOUNT" 2>/dev/null || true)
-  test -n "$profiles_src" && test -n "$data_src" && test "${profiles_src%%\[*}" != "${data_src%%\[*}"
+verify_secret_dir_mount() {
+  local root_dir="$1"
+  local bind_target="$2"
+  local uid="${3:-$(id -u "$AFDESK_USER" 2>/dev/null || true)}"
+  local gid="${4:-$(id -g "$AFDESK_USER" 2>/dev/null || true)}"
+  local root_meta root_id target_id target_dev data_dev
+  test -n "$uid" && test -n "$gid" || return 1
+  test ! -L "$root_dir" && test -d "$root_dir" || return 1
+  test ! -L "$bind_target" && test -d "$bind_target" || return 1
+  root_meta=$(stat -c '%u:%g %a' "$root_dir" 2>/dev/null || true)
+  test "$root_meta" = "${uid}:${gid} 700" || return 1
+  mountpoint -q "$bind_target" || return 1
+  root_id=$(stat -c '%d:%i' "$root_dir" 2>/dev/null || true)
+  target_id=$(stat -c '%d:%i' "$bind_target" 2>/dev/null || true)
+  test -n "$root_id" && test "$root_id" = "$target_id" || return 1
+  target_dev=$(stat -c '%d' "$bind_target" 2>/dev/null || true)
+  data_dev=$(stat -c '%d' "$AFDESK_DATA_MOUNT" 2>/dev/null || true)
+  test -n "$target_dev" && test -n "$data_dev" && test "$target_dev" != "$data_dev"
 }
 
 run_check() {
@@ -175,9 +184,8 @@ run_check() {
   check_item "/data mounted" mountpoint -q "$AFDESK_DATA_MOUNT"
   check_item "af-state bind mounted" mountpoint -q "$AFDESK_HOME/.local/state/agent-flow"
   check_item "desk-home bind mounted" mountpoint -q "$AFDESK_HOME/.agentflow-desk"
-  check_item "profiles root dir (0700 ${AFDESK_USER}:${AFDESK_USER})" check_profiles_root_dir "$uid" "$gid"
-  check_item "profiles bind mounted" mountpoint -q "$PROFILES_BIND_TARGET"
-  check_item "profiles backing device off /data" check_profiles_off_data_mount
+  check_item "profiles root-volume bind mount verified (0700, off /data)" verify_secret_dir_mount "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET" "$uid" "$gid"
+  check_item "agy-gated root-volume bind mount verified (0700, off /data)" verify_secret_dir_mount "$AGY_GATED_ROOT_DIR" "$AGY_GATED_BIND_TARGET" "$uid" "$gid"
   check_item "/run/afdesk/mode present" test -f /run/afdesk/mode
   check_item "data volume serial non-empty" test -n "$(read_data_disk_serial)"
   check_item "binding.json present" test -f "$BINDING_FILE"
@@ -241,12 +249,16 @@ python3 -I "$SCRIPT_DIR/afdesk-release.py" init-layout "${LAYOUT_ARGS[@]}"
 install -d -m 0750 -o root -g "$AFDESK_USER" /etc/afdesk
 install -d -m 0755 -o "$AFDESK_USER" -g "$AFDESK_USER" \
   "$AFDESK_HOME/.local" \
-  "$AFDESK_HOME/.local/state" \
-  "$AFDESK_HOME/.local/state/agent-flow" \
-  "$AFDESK_HOME/.agentflow-desk"
+  "$AFDESK_HOME/.local/state"
+if ! mountpoint -q "$AFDESK_HOME/.local/state/agent-flow" 2>/dev/null; then
+  install -d -m 0755 -o "$AFDESK_USER" -g "$AFDESK_USER" "$AFDESK_HOME/.local/state/agent-flow"
+fi
+if ! mountpoint -q "$AFDESK_HOME/.agentflow-desk" 2>/dev/null; then
+  install -d -m 0755 -o "$AFDESK_USER" -g "$AFDESK_USER" "$AFDESK_HOME/.agentflow-desk"
+fi
 install -d -m 0700 -o "$AFDESK_USER" -g "$AFDESK_USER" \
   "$PROFILES_ROOT_DIR" \
-  "$PROFILES_BIND_TARGET"
+  "$AGY_GATED_ROOT_DIR"
 
 if [ ! -f "$AUTHKEYS_FILE" ]; then
   install -m 0644 -o root -g root /dev/null "$AUTHKEYS_FILE"
@@ -335,6 +347,17 @@ BOOT_MODE=$(cat /run/afdesk/mode 2>/dev/null || echo unknown)
 if [ "$BOOT_MODE" = "quarantine" ] || [ "$BOOT_MODE" = "adopting" ]; then
   echo "provision.sh: host is in $BOOT_MODE; skipping af scope init and server start (complete host adopt before resuming)"
   exit 0
+fi
+
+AFDESK_GID=$(id -g "$AFDESK_USER")
+if ! verify_secret_dir_mount "$PROFILES_ROOT_DIR" "$PROFILES_BIND_TARGET" "$AFDESK_UID" "$AFDESK_GID" >/dev/null 2>&1 || \
+   ! verify_secret_dir_mount "$AGY_GATED_ROOT_DIR" "$AGY_GATED_BIND_TARGET" "$AFDESK_UID" "$AFDESK_GID" >/dev/null 2>&1; then
+  if sudo -u "$AFDESK_USER" env HOME="$AFDESK_HOME" XDG_RUNTIME_DIR="/run/user/$AFDESK_UID" \
+      systemctl --user is-active --quiet afdesk-server.service 2>/dev/null; then
+    sudo -u "$AFDESK_USER" env HOME="$AFDESK_HOME" XDG_RUNTIME_DIR="/run/user/$AFDESK_UID" \
+      systemctl --user stop afdesk-server.service
+  fi
+  env -u SUDO_USER "$HOSTCTL_DST" sync-secret-mounts
 fi
 
 systemctl start "user@${AFDESK_UID}.service"

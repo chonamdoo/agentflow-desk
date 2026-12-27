@@ -107,7 +107,7 @@
 | OS·서비스 로그 | `systemd-journald` | 로테이션 권장 | `SystemMaxUse=2G`, `MaxRetentionSec=30day` 등으로 로테이션해도 원장·세션 DB 기록은 사라지지 않는다. |
 | 장애 복구 스냅샷·오프사이트 백업 | AWS DLM / GCP 스냅샷 / 외부 백업 저장소 | 주기별 순환 | 스냅샷 보관 주기(28일)는 "시점 복구 창"이지 라이브 DB 삭제 주기가 아니다. 6개월 이상 과거 시점 복구가 필요하면 월 1회 SQLite `VACUUM INTO` 사본과 `/data/af-state` 암호화 아카이브를 6~12개월 별도 보관한다. |
 
-- **루트 볼륨 제외 원칙 유지**: 월간 아카이브나 스냅샷에는 `/data/af-state`와 `/data/desk-home/agentflow.db`만 포함하고, 루트 볼륨의 `/etc/afdesk/git-credential`·`/etc/ssh/authorized_keys.d/afdesk`·`/var/lib/afdesk/binding.json`·`/var/lib/afdesk/profiles`는 제외한다. `/home/afdesk/.agentflow-desk/profiles`는 부팅 시 루트 볼륨 `/var/lib/afdesk/profiles`(`0700`)에서 바인드 마운트되므로 N-계정 CLI 자격증명이 `/data` 스냅샷에 포함되지 않는다.
+- **루트 볼륨 제외 원칙 유지**: 월간 아카이브나 스냅샷에는 `/data/af-state`와 `/data/desk-home/agentflow.db`만 포함하고, 루트 볼륨의 `/etc/afdesk/git-credential`·`/etc/ssh/authorized_keys.d/afdesk`·`/var/lib/afdesk/binding.json`·`/var/lib/afdesk/profiles`·`/var/lib/afdesk/agy-gated`는 제외한다. 기본 `/home/afdesk/.agentflow-desk/profiles`와 `/home/afdesk/.agentflow-desk/agy-gated`는 부팅 시 루트 볼륨 `/var/lib/afdesk/{profiles,agy-gated}`(`0700`)에서 바인드 마운트되므로 N-계정 CLI 자격증명이 `/data` 스냅샷에 포함되지 않는다. 사용자 정의 `profileDir`을 `/data` 하위로 지정하면 스냅샷에 포함되므로 기본 경로 밖 `/data` 지정은 금지한다. 기존 VM의 `/data/desk-home/{profiles,agy-gated}`가 비어 있지 않으면 `afdesk-hostctl`이 마운트를 거부하므로 `afdesk-server.service`를 중지한 뒤 파일을 `/var/lib/afdesk/{profiles,agy-gated}`(`afdesk:afdesk 0700`)로 옮기고 `/data/desk-home/{profiles,agy-gated}`를 비운 다음 `provision.sh`를 재실행하며, 기존 28일 `/data` 스냅샷에 남아 있을 수 있는 자격증명은 폐기·재로그인한다.
 
 ---
 
@@ -120,7 +120,7 @@ AWS 서울 리전(`ap-northeast-2`)에 단일 소유자 Ubuntu 24.04 EC2 인스�
 1. **인바운드 0 Security Group**: 인바운드 규칙을 **0개**로 비우고 아웃바운드만 허용한다. 접속은 Tailscale(`tailscale0` TCP `22`/`443`)으로만 받는다.
 2. **IAM Instance Profile 미부착**: VM에 IAM 역할을 붙이지 않고 `~/.aws`·`AWS_*` 환경 변수도 두지 않는다(VM 내부 AWS 자격증명 0건).
 3. **EBS `/data` 볼륨 분리**:
-   - 루트 볼륨: 30GB 암호화 `gp3` (OS, `systemd`, `/etc/afdesk/`, `/var/lib/afdesk/profiles`, SSH 키 — 스냅샷 제외).
+   - 루트 볼륨: 30GB 암호화 `gp3` (OS, `systemd`, `/etc/afdesk/`, `/var/lib/afdesk/profiles`, `/var/lib/afdesk/agy-gated`, SSH 키 — 스냅샷 제외).
    - 데이터 볼륨(`/data`): 100GB 이상 암호화 `gp3`, 태그 `AgentFlowDeskRole=data-volume` 부착(인스턴스 종료 시 유지).
 4. **DLM 28일 스냅샷 정책 연결**: 운영자 워크스테이션에서 [`aws/dlm-iam-policy.json`](aws/dlm-iam-policy.json) 전용 서비스 역할을 만들고 [`aws/dlm-snapshot-policy.json`](aws/dlm-snapshot-policy.json)(일 7회 + 주 4회 = 28일 보관)을 적용한다.
 
