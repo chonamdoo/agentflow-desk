@@ -71,7 +71,7 @@ export function HostDisconnectBanner() {
       <span className="g">
         <WifiOff className="size-4" aria-hidden="true" />
       </span>
-      <span className="min-w-0 truncate">
+      <span className={failed ? "shrink-0" : "min-w-0 truncate"}>
         {failed
           ? t("hostConnection.lost")
           : t("hostConnection.reconnecting", { host: hostName || t("hostConnection.computer") })}
@@ -79,7 +79,10 @@ export function HostDisconnectBanner() {
       {lastHealthyAt !== null && (
         <span
           data-testid="host-disconnect-last"
-          className="shrink-0 text-[var(--fg4)] tabular-nums"
+          className={cn(
+            "text-[var(--fg4)] tabular-nums",
+            failed ? "min-w-0 truncate" : "shrink-0 max-md:hidden",
+          )}
         >
           {t("hostConnection.last", { time: formatDisconnectClock(lastHealthyAt) })}
         </span>

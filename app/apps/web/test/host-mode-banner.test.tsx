@@ -283,7 +283,7 @@ describe("Host Mode Banner & 15s Disconnect Banner (§7.4, §4.4)", () => {
       });
 
       const disconnectBanner = screen.getByTestId("host-disconnect-banner");
-      expect(disconnectBanner.textContent).toBe("연결이 끊겼어요마지막 연결 09:41:27다시 연결");
+      expect(disconnectBanner.textContent).toBe("연결이 끊겼어요마지막 09:41:27다시 연결");
       expect(dotMotion()).toBeNull();
       expect(screen.getByTestId<HTMLButtonElement>("af-action-new-task").disabled).toBe(true);
       const workingCard = within(screen.getByTestId("af-card-card:1"));

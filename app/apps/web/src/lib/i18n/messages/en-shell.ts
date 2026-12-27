@@ -36,7 +36,7 @@ export const enShell = {
   "hostConnection.computer": "the computer",
   "hostConnection.reconnecting": "Reconnecting to {host}",
   "hostConnection.lost": "Connection lost",
-  "hostConnection.last": "Last connected {time}",
+  "hostConnection.last": "Last {time}",
   "hostConnection.retry": "Reconnect",
   "hostHold.title": "Stopped after the computer restarted",
   "hostHold.body":

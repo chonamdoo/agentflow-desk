@@ -2405,15 +2405,17 @@
     flex: none;
     display: inline-flex;
     align-items: center;
+    margin-inline: calc(var(--s1u) * -1);
+    padding-inline: var(--s2u);
     border-radius: var(--r-sm);
     font-size: var(--t-2xs);
     font-weight: 600;
     color: var(--fg2);
     font-variant-numeric: tabular-nums;
   }
-  .wk-hd .sub::before {
+  .wk-hd .el:has(+ .sub)::after {
     content: "·";
-    margin-right: var(--s2u);
+    margin-left: var(--s2u);
     color: var(--fg4);
   }
   .wk-hd .sub:hover {

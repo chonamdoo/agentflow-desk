@@ -483,5 +483,11 @@ test("nara shell and single-row chat header across 320, 390, 1024, 1440", async 
   await page.context().setOffline(true);
   await expect(page.getByTestId("host-disconnect-banner")).toContainText("연결이 끊겼어요");
   await expect(header.locator("h1")).toContainText(longTitle);
+  await page.setViewportSize({ width: 320, height: 844 });
+  const clippedWidth = await page
+    .getByTestId("host-disconnect-banner")
+    .getByText("연결이 끊겼어요")
+    .evaluate((el) => el.scrollWidth - el.clientWidth);
+  expect(clippedWidth).toBeLessThanOrEqual(0);
   await page.context().setOffline(false);
 });

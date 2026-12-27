@@ -41,7 +41,7 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "hostConnection.computer": "컴퓨터",
   "hostConnection.reconnecting": "{host}에 다시 연결하는 중",
   "hostConnection.lost": "연결이 끊겼어요",
-  "hostConnection.last": "마지막 연결 {time}",
+  "hostConnection.last": "마지막 {time}",
   "hostConnection.retry": "다시 연결",
   "hostHold.title": "컴퓨터를 다시 켠 뒤 멈춰 있어요",
   "hostHold.body":
