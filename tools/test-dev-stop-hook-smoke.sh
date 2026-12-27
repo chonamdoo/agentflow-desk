@@ -87,7 +87,17 @@ const globToRegex = (glob) => {
   return new RegExp(re + "$");
 };
 
+const allowedDestructiveBashDenies = new Set([
+  "Bash(git push --force*)",
+  "Bash(git push -f*)",
+  "Bash(git reset --hard*)",
+  "Bash(rm -rf /*)",
+]);
+
 for (const rule of deny) {
+  if (allowedDestructiveBashDenies.has(String(rule))) {
+    continue;
+  }
   const m = /^(Read|Edit|Write)\(\.\/([^)]+)\)$/.exec(String(rule));
   if (!m) {
     fail("deny rule must stay project-scoped with ./ prefix: " + rule);
@@ -262,6 +272,19 @@ fs.writeFileSync(p, JSON.stringify(data, null, 2));
 ' "$REPO_TMP/.claude/settings.json"
 if validate_project_config "$REPO_TMP" >/dev/null 2>&1; then
   echo "FAIL: Read(./server-rs/**) blocking tracked source passed unexpectedly" >&2
+  exit 1
+fi
+cp "$TMP_DIR/settings.orig.json" "$REPO_TMP/.claude/settings.json"
+
+node -e '
+const fs = require("node:fs");
+const p = process.argv[1];
+const data = JSON.parse(fs.readFileSync(p, "utf8"));
+data.permissions.deny.push("Bash(git push*)");
+fs.writeFileSync(p, JSON.stringify(data, null, 2));
+' "$REPO_TMP/.claude/settings.json"
+if validate_project_config "$REPO_TMP" >/dev/null 2>&1; then
+  echo "FAIL: broad Bash(git push*) deny passed unexpectedly" >&2
   exit 1
 fi
 cp "$TMP_DIR/settings.orig.json" "$REPO_TMP/.claude/settings.json"
