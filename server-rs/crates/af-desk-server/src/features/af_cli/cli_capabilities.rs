@@ -381,7 +381,14 @@ impl AfCliCapabilityProbe {
     }
 
     pub fn cached_version(&self) -> Option<String> {
-        self.cached_capabilities().map(|caps| caps.version)
+        let caps = self.cached_capabilities()?;
+        if caps.executable_path.as_os_str().is_empty()
+            || caps.version.trim().is_empty()
+            || caps.has_probe_failure()
+        {
+            return None;
+        }
+        Some(caps.version)
     }
 
     pub fn cached_summary(self: &Arc<Self>) -> Option<AfCliCapabilitySummary> {
@@ -2137,5 +2144,53 @@ mod tests {
         assert_eq!(after_stale.gc_run, FeatureSupport::Supported);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_version_rejects_unavailable_empty_and_probe_failure_entries() {
+        let probe = AfCliCapabilityProbe::new(None);
+        assert_eq!(probe.cached_version(), None);
+
+        let gen1 = probe.allocate_generation();
+        let err = AfInvokeError {
+            code: "tools_lock_missing",
+            message: "missing".to_string(),
+        };
+        probe.store_launch_unavailable(&err, gen1);
+        assert_eq!(probe.cached_version(), None);
+
+        let gen2 = probe.allocate_generation();
+        let key = CacheKey {
+            executable_path: PathBuf::from("/usr/local/bin/af"),
+            state_root: None,
+        };
+        let empty_ver = AfCliCapabilities::unavailable_all(
+            PathBuf::from("/usr/local/bin/af"),
+            "abc".to_string(),
+            "   ".to_string(),
+            FeatureSupport::Unsupported,
+        );
+        probe.store_cache(key.clone(), None, empty_ver, gen2);
+        assert_eq!(probe.cached_version(), None);
+
+        let gen3 = probe.allocate_generation();
+        let failed_ver = AfCliCapabilities::unavailable_all(
+            PathBuf::from("/usr/local/bin/af"),
+            "abc".to_string(),
+            "2.9.0".to_string(),
+            FeatureSupport::ProbeFailed,
+        );
+        probe.store_cache(key.clone(), None, failed_ver, gen3);
+        assert_eq!(probe.cached_version(), None);
+
+        let gen4 = probe.allocate_generation();
+        let healthy = AfCliCapabilities::unavailable_all(
+            PathBuf::from("/usr/local/bin/af"),
+            "abc".to_string(),
+            "2.9.0".to_string(),
+            FeatureSupport::Unsupported,
+        );
+        probe.store_cache(key, None, healthy, gen4);
+        assert_eq!(probe.cached_version().as_deref(), Some("2.9.0"));
     }
 }

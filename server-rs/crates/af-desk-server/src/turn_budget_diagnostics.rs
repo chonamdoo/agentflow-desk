@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::{DeskDb, TurnRecord};
@@ -12,34 +14,54 @@ use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::disk_guard::DiskGuard;
+use crate::disk_guard::{DiskGuard, MIN_FREE_DISK_BYTES};
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::Batch2Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
-pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/turn_budget_diagnostics.rs, its export in lib.rs, its call sites in features/read_api/sessions.rs and routes_batch2/mod.rs, the /api/diagnostics/harness entries in auth.rs and mobile_project_scope.rs, and the CD-G6 contract notes once provider CLIs natively expose bounded turn elapsed/remaining timing and read-only harness environment health or quarterly ADR-0023 §2.5/§2.6 audits confirm zero operator reliance. Behavior after removal must equal AFDESK_B_OFF=1: session read payloads omit turnTiming and GET /api/diagnostics/harness reports classBDisabled=true without mutating DB, af ledger, or run.done.";
+pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/turn_budget_diagnostics.rs, its export in lib.rs, its call sites in features/read_api/sessions.rs and routes_batch2/mod.rs, AfCliCapabilityProbe::cached_version() in features/af_cli/cli_capabilities.rs (and its unit test), the /api/diagnostics/harness entries in auth.rs and mobile_project_scope.rs, the cd_g6_* tests in tests/batch1_reads.rs, and CONTRACTS.md §60 once provider CLIs natively expose bounded turn elapsed/remaining timing and read-only harness environment health or quarterly ADR-0023 §2.5/§2.6 audits confirm zero operator reliance. Restore pub(crate) on cli_output::inactivity_timeout_duration if unused elsewhere. After removal, session read payloads omit turnTiming (matching AFDESK_B_OFF=1) and GET /api/diagnostics/harness is removed (404 / route absent) without mutating DB, af ledger, or run.done.";
 pub const SCHEMA_ID: &str = "afdesk.harness-diagnostics.v1";
 pub const NEARING_BUDGET_NUMERATOR: u64 = 4;
 pub const NEARING_BUDGET_DENOMINATOR: u64 = 5;
 pub const NEARING_BUDGET_THRESHOLD_PCT: u64 = 80;
-pub const DISK_LOW_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DISK_LOW_THRESHOLD_BYTES: u64 = MIN_FREE_DISK_BYTES;
 pub const DISK_CRITICAL_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_BUDGET_SOURCE: &str = "default_turn_timeout";
 const ENV_BUDGET_SOURCE: &str = "env:AFDESK_TURN_TIMEOUT_SECS";
+const QUEUED_BUDGET_SOURCE: &str = "queued_not_started";
+const EXEC_STARTED_SOURCE: &str = "agent.turn.started";
+const TURN_STARTED_AT_SOURCE: &str = "turn.started_at";
 const AF_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const BLOCKING_DIAG_TIMEOUT: Duration = Duration::from_secs(2);
+const KILL_REAP_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_PROBE_VERSION_BYTES: usize = 256;
+const MAX_VERSION_TOKEN_BYTES: usize = 64;
 const MAX_ACTIVE_TURN_SUMMARIES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTurnTiming {
+    pub turn_id: String,
+    pub started_at_ms: i64,
+    pub started_at_source: &'static str,
+    pub budget_ms: Option<u64>,
+    pub inactivity_budget_ms: Option<u64>,
+    pub budget_source: &'static str,
+    pub is_run_done_truth: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnTiming {
     pub turn_id: String,
     pub started_at_ms: i64,
+    pub started_at_source: &'static str,
     pub elapsed_ms: u64,
-    pub budget_ms: u64,
-    pub remaining_ms: u64,
+    pub budget_ms: Option<u64>,
+    pub inactivity_budget_ms: Option<u64>,
+    pub remaining_ms: Option<u64>,
     pub budget_source: &'static str,
     pub nearing_budget: bool,
     pub is_run_done_truth: bool,
@@ -90,6 +112,7 @@ pub struct ActiveTurnSummary {
 pub struct TurnBudgetSummary {
     pub turn_timing_enabled: bool,
     pub budget_ms: u64,
+    pub inactivity_budget_ms: u64,
     pub budget_source: &'static str,
     pub nearing_budget_threshold_pct: u64,
     pub active_turn_count: usize,
@@ -119,6 +142,14 @@ struct ActiveTurnRow {
     turn_id: String,
     status: String,
     started_at: String,
+    exec_started_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TurnBudgetConfig {
+    pub budget_ms: u64,
+    pub inactivity_budget_ms: u64,
+    pub budget_source: &'static str,
 }
 
 pub fn is_class_b_disabled_value(raw: Option<&str>) -> bool {
@@ -129,46 +160,124 @@ pub fn is_class_b_disabled() -> bool {
     is_class_b_disabled_value(std::env::var(CLASS_B_OFF_ENV).ok().as_deref())
 }
 
-pub fn current_turn_budget() -> (u64, &'static str) {
+pub fn current_turn_budget_config() -> TurnBudgetConfig {
     let has_env_override = std::env::var("AFDESK_TURN_TIMEOUT_SECS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .is_some_and(|secs| secs > 0);
     let budget_ms = u64::try_from(crate::cli_turn_types::turn_timeout_duration().as_millis())
         .unwrap_or(u64::MAX);
-    let source = if has_env_override {
+    let raw_inactivity_ms =
+        u64::try_from(af_desk_routes::cli_output::inactivity_timeout_duration().as_millis())
+            .unwrap_or(u64::MAX);
+    let inactivity_budget_ms = raw_inactivity_ms.min(budget_ms);
+    let budget_source = if has_env_override {
         ENV_BUDGET_SOURCE
     } else {
         DEFAULT_BUDGET_SOURCE
     };
-    (budget_ms, source)
+    TurnBudgetConfig {
+        budget_ms,
+        inactivity_budget_ms,
+        budget_source,
+    }
+}
+
+fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+fn resolve_started_at(
+    status: &str,
+    turn_started_at: &str,
+    exec_started_at: Option<&str>,
+) -> Option<(i64, &'static str)> {
+    if status != "queued"
+        && let Some(raw) = exec_started_at
+        && let Some(ms) = parse_rfc3339_ms(raw)
+    {
+        return Some((ms, EXEC_STARTED_SOURCE));
+    }
+    parse_rfc3339_ms(turn_started_at).map(|ms| (ms, TURN_STARTED_AT_SOURCE))
+}
+
+pub fn compute_session_turn_timing(
+    turn_id: &str,
+    status: &str,
+    turn_started_at: &str,
+    exec_started_at: Option<&str>,
+    budget: TurnBudgetConfig,
+) -> Option<SessionTurnTiming> {
+    if status != "queued" && budget.budget_ms == 0 {
+        return None;
+    }
+    let (started_at_ms, started_at_source) =
+        resolve_started_at(status, turn_started_at, exec_started_at)?;
+    if status == "queued" {
+        return Some(SessionTurnTiming {
+            turn_id: turn_id.to_string(),
+            started_at_ms,
+            started_at_source,
+            budget_ms: None,
+            inactivity_budget_ms: None,
+            budget_source: QUEUED_BUDGET_SOURCE,
+            is_run_done_truth: false,
+        });
+    }
+    Some(SessionTurnTiming {
+        turn_id: turn_id.to_string(),
+        started_at_ms,
+        started_at_source,
+        budget_ms: Some(budget.budget_ms),
+        inactivity_budget_ms: Some(budget.inactivity_budget_ms),
+        budget_source: budget.budget_source,
+        is_run_done_truth: false,
+    })
 }
 
 pub fn compute_turn_timing(
     turn_id: &str,
-    started_at_raw: &str,
+    status: &str,
+    turn_started_at: &str,
+    exec_started_at: Option<&str>,
     now_ms: i64,
-    budget_ms: u64,
-    budget_source: &'static str,
+    budget: TurnBudgetConfig,
 ) -> Option<TurnTiming> {
-    if budget_ms == 0 {
+    if status != "queued" && budget.budget_ms == 0 {
         return None;
     }
-    let started_at_ms = chrono::DateTime::parse_from_rfc3339(started_at_raw.trim())
-        .ok()?
-        .timestamp_millis();
+    let (started_at_ms, started_at_source) =
+        resolve_started_at(status, turn_started_at, exec_started_at)?;
     let elapsed_ms = u64::try_from(now_ms.saturating_sub(started_at_ms)).unwrap_or(0);
-    let remaining_ms = budget_ms.saturating_sub(elapsed_ms);
+    if status == "queued" {
+        return Some(TurnTiming {
+            turn_id: turn_id.to_string(),
+            started_at_ms,
+            started_at_source,
+            elapsed_ms,
+            budget_ms: None,
+            inactivity_budget_ms: None,
+            remaining_ms: None,
+            budget_source: QUEUED_BUDGET_SOURCE,
+            nearing_budget: false,
+            is_run_done_truth: false,
+        });
+    }
+    let remaining_ms = budget.budget_ms.saturating_sub(elapsed_ms);
     let nearing_budget = u128::from(elapsed_ms)
         .saturating_mul(u128::from(NEARING_BUDGET_DENOMINATOR))
-        >= u128::from(budget_ms).saturating_mul(u128::from(NEARING_BUDGET_NUMERATOR));
+        >= u128::from(budget.budget_ms).saturating_mul(u128::from(NEARING_BUDGET_NUMERATOR));
     Some(TurnTiming {
         turn_id: turn_id.to_string(),
         started_at_ms,
+        started_at_source,
         elapsed_ms,
-        budget_ms,
-        remaining_ms,
-        budget_source,
+        budget_ms: Some(budget.budget_ms),
+        inactivity_budget_ms: Some(budget.inactivity_budget_ms),
+        remaining_ms: Some(remaining_ms),
+        budget_source: budget.budget_source,
         nearing_budget,
         is_run_done_truth: false,
     })
@@ -183,39 +292,113 @@ fn active_turn_priority(status: &str) -> Option<u8> {
     }
 }
 
-pub fn compute_active_turn_timing(
-    turns: &[TurnRecord],
-    now_ms: i64,
-    budget_ms: u64,
-    budget_source: &'static str,
-    class_b_disabled: bool,
-) -> Option<TurnTiming> {
-    if class_b_disabled {
-        return None;
-    }
-    let chosen = turns
+fn pick_active_turn(turns: &[TurnRecord]) -> Option<&TurnRecord> {
+    turns
         .iter()
         .enumerate()
         .filter_map(|(idx, turn)| active_turn_priority(&turn.status).map(|prio| (prio, idx, turn)))
         .min_by_key(|(prio, idx, _)| (*prio, std::cmp::Reverse(*idx)))
-        .map(|(_, _, turn)| turn)?;
-    compute_turn_timing(
-        &chosen.id,
-        &chosen.started_at,
-        now_ms,
-        budget_ms,
-        budget_source,
-    )
+        .map(|(_, _, turn)| turn)
 }
 
-pub fn compute_active_turn_timing_now(turns: &[TurnRecord]) -> Option<TurnTiming> {
-    let class_b_disabled = is_class_b_disabled();
-    if class_b_disabled {
+fn load_exec_started_at_for_turn(db: &DeskDb, session_id: &str, turn_id: &str) -> Option<String> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(payload, '$.turn.startedAt'), ts \
+             FROM events \
+             WHERE type = 'agent.turn.started' \
+               AND session_id = ?1 \
+               AND json_extract(payload, '$.turnId') = ?2 \
+             ORDER BY seq DESC \
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query(af_desk_db::rusqlite::params![session_id, turn_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let payload_ts: Option<String> = row.get(0)?;
+        let event_ts: String = row.get(1)?;
+        if let Some(ts) = payload_ts
+            && parse_rfc3339_ms(&ts).is_some()
+        {
+            return Ok(Some(ts));
+        }
+        Ok(parse_rfc3339_ms(&event_ts).map(|_| event_ts))
+    })
+    .ok()
+    .flatten()
+}
+
+fn load_exec_start_map(
+    conn: &af_desk_db::rusqlite::Connection,
+    session_ids: &[String],
+) -> Result<BTreeMap<(String, String), String>, af_desk_db::DbError> {
+    let mut map = BTreeMap::new();
+    if session_ids.is_empty() {
+        return Ok(map);
+    }
+    let placeholders = std::iter::repeat_n("?", session_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT session_id, json_extract(payload, '$.turnId'), \
+                json_extract(payload, '$.turn.startedAt'), ts \
+         FROM events \
+         WHERE type = 'agent.turn.started' \
+           AND session_id IN ({placeholders}) \
+         ORDER BY seq DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let params = af_desk_db::rusqlite::params_from_iter(session_ids.iter());
+    let rows = stmt.query_map(params, |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (Some(sid), Some(tid), payload_ts, event_ts) = row? else {
+            continue;
+        };
+        let key = (sid, tid);
+        if map.contains_key(&key) {
+            continue;
+        }
+        if let Some(ts) = payload_ts
+            && parse_rfc3339_ms(&ts).is_some()
+        {
+            map.insert(key, ts);
+        } else if parse_rfc3339_ms(&event_ts).is_some() {
+            map.insert(key, event_ts);
+        }
+    }
+    Ok(map)
+}
+
+pub fn compute_session_turn_timing_on_db(
+    db: &DeskDb,
+    session_id: &str,
+    turns: &[TurnRecord],
+) -> Option<SessionTurnTiming> {
+    if is_class_b_disabled() {
         return None;
     }
-    let (budget_ms, budget_source) = current_turn_budget();
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    compute_active_turn_timing(turns, now_ms, budget_ms, budget_source, false)
+    let chosen = pick_active_turn(turns)?;
+    let exec_started_at = if chosen.status == "queued" {
+        None
+    } else {
+        load_exec_started_at_for_turn(db, session_id, &chosen.id)
+    };
+    let budget = current_turn_budget_config();
+    compute_session_turn_timing(
+        &chosen.id,
+        &chosen.status,
+        &chosen.started_at,
+        exec_started_at.as_deref(),
+        budget,
+    )
 }
 
 pub fn collect_provider_diagnostics(
@@ -240,7 +423,65 @@ pub fn collect_provider_diagnostics(
         .collect()
 }
 
-fn sanitize_version_output(raw: &str) -> (Option<String>, bool) {
+fn is_valid_version_token(token: &str) -> bool {
+    if token.is_empty() || token.len() > MAX_VERSION_TOKEN_BYTES {
+        return false;
+    }
+    if token
+        .bytes()
+        .any(|b| matches!(b, b'/' | b'\\' | b'@' | b'='))
+    {
+        return false;
+    }
+    let body = token
+        .strip_prefix('v')
+        .or_else(|| token.strip_prefix('V'))
+        .unwrap_or(token);
+    let bytes = body.as_bytes();
+    let mut idx = 0usize;
+    let major_start = idx;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == major_start || idx >= bytes.len() || bytes[idx] != b'.' {
+        return false;
+    }
+    idx += 1;
+    let minor_start = idx;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == minor_start {
+        return false;
+    }
+    if idx < bytes.len() && bytes[idx] == b'.' {
+        idx += 1;
+        let patch_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == patch_start {
+            return false;
+        }
+    }
+    if idx == bytes.len() {
+        return true;
+    }
+    if !matches!(bytes[idx], b'-' | b'+') {
+        return false;
+    }
+    idx += 1;
+    let suffix = &bytes[idx..];
+    if suffix.is_empty() {
+        return false;
+    }
+    suffix
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b'+'))
+        && suffix.last().is_some_and(u8::is_ascii_alphanumeric)
+}
+
+fn extract_version_token(raw: &str) -> (Option<String>, bool) {
     let first_line = raw.lines().next().unwrap_or("").trim();
     if first_line.is_empty() {
         return (None, false);
@@ -255,27 +496,42 @@ fn sanitize_version_output(raw: &str) -> (Option<String>, bool) {
     } else {
         first_line
     };
-    let redacted = af_redact::redact_sensitive_text(slice);
-    let trimmed = redacted.trim();
-    if trimmed.is_empty() {
-        (None, truncated)
-    } else {
-        (Some(trimmed.to_string()), truncated)
-    }
+    let found = slice
+        .split(|c: char| {
+            c.is_ascii_whitespace()
+                || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"' | '\'')
+        })
+        .find(|token| is_valid_version_token(token))
+        .map(str::to_string);
+    (found, truncated)
 }
 
-async fn probe_af_cli_version_exec(
+async fn kill_and_reap_version_probe(child: &mut tokio::process::Child, pgid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pgid) = pgid {
+        let _ = af_desk_routes::process_group::signal_process_group(pgid, "KILL");
+    }
+    #[cfg(not(unix))]
+    let _ = pgid;
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(KILL_REAP_WAIT_TIMEOUT, child.wait()).await;
+}
+
+async fn probe_af_cli_version_exec_until(
     exe_path: &std::path::Path,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
     max_bytes: usize,
     isolation_active: bool,
 ) -> AfCliDiagnostic {
     let mut cmd = Command::new(exe_path);
     cmd.arg("--version")
+        .env_remove("AF_HUMAN_SURFACE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     crate::publish_credential::strip_publish_credential_env_with_isolation(
         &mut cmd,
         isolation_active,
@@ -292,8 +548,9 @@ async fn probe_af_cli_version_exec(
             };
         }
     };
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill().await;
+    let pgid = child.id();
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_and_reap_version_probe(&mut child, pgid).await;
         return AfCliDiagnostic {
             available: false,
             version: None,
@@ -305,13 +562,19 @@ async fn probe_af_cli_version_exec(
     let read_fut = async {
         let mut buf = Vec::with_capacity(max_bytes.min(MAX_PROBE_VERSION_BYTES).saturating_add(1));
         let limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
-        let read_res = stdout.take(limit).read_to_end(&mut buf).await;
+        let read_res = (&mut stdout).take(limit).read_to_end(&mut buf).await;
+        drop(stdout);
+        let byte_truncated = buf.len() > max_bytes;
+        if byte_truncated {
+            kill_and_reap_version_probe(&mut child, pgid).await;
+            return (read_res, None, buf, true);
+        }
         let status = child.wait().await;
-        (read_res, status, buf)
+        (read_res, Some(status), buf, false)
     };
-    match tokio::time::timeout(timeout, read_fut).await {
+    match tokio::time::timeout_at(deadline, read_fut).await {
         Err(_) => {
-            let _ = child.kill().await;
+            kill_and_reap_version_probe(&mut child, pgid).await;
             AfCliDiagnostic {
                 available: false,
                 version: None,
@@ -320,30 +583,52 @@ async fn probe_af_cli_version_exec(
                 truncated: false,
             }
         }
-        Ok((Ok(_), Ok(status), buf)) if status.success() => {
-            let byte_truncated = buf.len() > max_bytes;
+        Ok((Ok(_), status_opt, buf, byte_truncated)) => {
+            if let Some(Ok(status)) = status_opt
+                && !status.success()
+            {
+                return AfCliDiagnostic {
+                    available: false,
+                    version: None,
+                    source: "unavailable",
+                    timed_out: false,
+                    truncated: byte_truncated,
+                };
+            }
+            if matches!(status_opt, Some(Err(_))) {
+                return AfCliDiagnostic {
+                    available: false,
+                    version: None,
+                    source: "unavailable",
+                    timed_out: false,
+                    truncated: byte_truncated,
+                };
+            }
             let capped = if byte_truncated {
                 &buf[..max_bytes]
             } else {
                 &buf[..]
             };
             let text = String::from_utf8_lossy(capped);
-            let (version, line_truncated) = sanitize_version_output(&text);
+            let (version, line_truncated) = extract_version_token(&text);
             AfCliDiagnostic {
-                available: true,
+                available: version.is_some(),
                 version,
                 source: "version_probe",
                 timed_out: false,
                 truncated: byte_truncated || line_truncated,
             }
         }
-        Ok(_) => AfCliDiagnostic {
-            available: false,
-            version: None,
-            source: "unavailable",
-            timed_out: false,
-            truncated: false,
-        },
+        Ok(_) => {
+            kill_and_reap_version_probe(&mut child, pgid).await;
+            AfCliDiagnostic {
+                available: false,
+                version: None,
+                source: "unavailable",
+                timed_out: false,
+                truncated: false,
+            }
+        }
     }
 }
 
@@ -353,34 +638,64 @@ pub async fn probe_af_cli_readonly(
     isolation_active: bool,
 ) -> AfCliDiagnostic {
     if let Some(raw_ver) = cached_version {
-        let (version, truncated) = sanitize_version_output(raw_ver);
-        return AfCliDiagnostic {
-            available: true,
-            version,
-            source: "cached_probe",
-            timed_out: false,
-            truncated,
+        let (version, truncated) = extract_version_token(raw_ver);
+        return match version {
+            Some(ver) => AfCliDiagnostic {
+                available: true,
+                version: Some(ver),
+                source: "cached_probe",
+                timed_out: false,
+                truncated,
+            },
+            None => AfCliDiagnostic {
+                available: false,
+                version: None,
+                source: "unavailable",
+                timed_out: false,
+                truncated,
+            },
         };
     }
-    let Ok((exe_path, _state_root)) = af_desk_routes::af_exec::resolve_af_launch_for_probe(
-        data_dir,
-        data_dir,
-        None,
-        isolation_active,
+    let deadline = tokio::time::Instant::now() + AF_VERSION_PROBE_TIMEOUT;
+    let data_dir_owned = data_dir.to_path_buf();
+    let resolve_res = tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || {
+            let (af_bin_env, state_root_env) =
+                af_desk_routes::af_exec::read_effective_af_env(&data_dir_owned, None)?;
+            af_desk_routes::af_exec::resolve_af_executable_with_env(
+                &data_dir_owned,
+                None,
+                af_bin_env.as_deref(),
+                state_root_env.as_deref(),
+            )
+        }),
     )
-    .await
-    else {
-        return AfCliDiagnostic {
-            available: false,
-            version: None,
-            source: "unavailable",
-            timed_out: false,
-            truncated: false,
-        };
+    .await;
+    let exe_path = match resolve_res {
+        Ok(Ok(Ok(path))) => path,
+        Err(_) => {
+            return AfCliDiagnostic {
+                available: false,
+                version: None,
+                source: "unavailable",
+                timed_out: true,
+                truncated: false,
+            };
+        }
+        _ => {
+            return AfCliDiagnostic {
+                available: false,
+                version: None,
+                source: "unavailable",
+                timed_out: false,
+                truncated: false,
+            };
+        }
     };
-    probe_af_cli_version_exec(
+    probe_af_cli_version_exec_until(
         &exe_path,
-        AF_VERSION_PROBE_TIMEOUT,
+        deadline,
         MAX_PROBE_VERSION_BYTES,
         isolation_active,
     )
@@ -420,6 +735,16 @@ pub fn collect_storage_diagnostic(
     }
 }
 
+fn unknown_storage_diagnostic() -> StorageDiagnostic {
+    StorageDiagnostic {
+        data_dir_free_bytes: None,
+        temp_dir_free_bytes: None,
+        pressure: "unknown",
+        disk_low_threshold_bytes: DISK_LOW_THRESHOLD_BYTES,
+        disk_critical_threshold_bytes: DISK_CRITICAL_THRESHOLD_BYTES,
+    }
+}
+
 fn load_active_turn_rows(db: &DeskDb) -> Result<Vec<ActiveTurnRow>, af_desk_db::DbError> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -428,32 +753,52 @@ fn load_active_turn_rows(db: &DeskDb) -> Result<Vec<ActiveTurnRow>, af_desk_db::
              WHERE status IN ('running', 'starting', 'queued') \
              ORDER BY started_at ASC, rowid ASC",
         )?;
-        let rows = stmt
+        let raw_rows: Vec<(String, String, String, String)> = stmt
             .query_map([], |row| {
-                Ok(ActiveTurnRow {
-                    session_id: row.get(0)?,
-                    turn_id: row.get(1)?,
-                    status: row.get(2)?,
-                    started_at: row.get(3)?,
-                })
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let mut session_ids = Vec::new();
+        for (sid, _, status, _) in &raw_rows {
+            if status != "queued" && !session_ids.iter().any(|existing| existing == sid) {
+                session_ids.push(sid.clone());
+            }
+        }
+        let exec_starts = load_exec_start_map(conn, &session_ids)?;
+        Ok(raw_rows
+            .into_iter()
+            .map(|(session_id, turn_id, status, started_at)| {
+                let exec_started_at = if status == "queued" {
+                    None
+                } else {
+                    exec_starts
+                        .get(&(session_id.clone(), turn_id.clone()))
+                        .cloned()
+                };
+                ActiveTurnRow {
+                    session_id,
+                    turn_id,
+                    status,
+                    started_at,
+                    exec_started_at,
+                }
+            })
+            .collect())
     })
 }
 
 fn build_turn_budget_summary(
     rows: &[ActiveTurnRow],
     now_ms: i64,
-    budget_ms: u64,
-    budget_source: &'static str,
+    budget: TurnBudgetConfig,
     class_b_disabled: bool,
 ) -> TurnBudgetSummary {
     if class_b_disabled {
         return TurnBudgetSummary {
             turn_timing_enabled: false,
-            budget_ms,
-            budget_source,
+            budget_ms: budget.budget_ms,
+            inactivity_budget_ms: budget.inactivity_budget_ms,
+            budget_source: budget.budget_source,
             nearing_budget_threshold_pct: NEARING_BUDGET_THRESHOLD_PCT,
             active_turn_count: 0,
             nearing_budget_count: 0,
@@ -467,10 +812,11 @@ fn build_turn_budget_summary(
     for row in rows {
         let Some(timing) = compute_turn_timing(
             &row.turn_id,
+            &row.status,
             &row.started_at,
+            row.exec_started_at.as_deref(),
             now_ms,
-            budget_ms,
-            budget_source,
+            budget,
         ) else {
             continue;
         };
@@ -490,8 +836,9 @@ fn build_turn_budget_summary(
     let active_turns_truncated = active_turn_count > active_turns.len();
     TurnBudgetSummary {
         turn_timing_enabled: true,
-        budget_ms,
-        budget_source,
+        budget_ms: budget.budget_ms,
+        inactivity_budget_ms: budget.inactivity_budget_ms,
+        budget_source: budget.budget_source,
         nearing_budget_threshold_pct: NEARING_BUDGET_THRESHOLD_PCT,
         active_turn_count,
         nearing_budget_count,
@@ -501,36 +848,48 @@ fn build_turn_budget_summary(
 }
 
 pub struct HarnessDiagnosticsOptions<'a> {
-    pub db: &'a std::sync::Arc<DeskDb>,
+    pub db: &'a Arc<DeskDb>,
     pub data_dir: &'a std::path::Path,
-    pub disk_guard: &'a DiskGuard,
+    pub disk_guard: Arc<DiskGuard>,
     pub cached_af_version: Option<&'a str>,
     pub isolation_active: bool,
     pub class_b_disabled: bool,
     pub now_ms: i64,
-    pub budget_ms: u64,
-    pub budget_source: &'static str,
+    pub budget: TurnBudgetConfig,
 }
 
 pub async fn collect_harness_diagnostics_with_options(
     opts: HarnessDiagnosticsOptions<'_>,
 ) -> Result<HarnessDiagnosticsReport, af_desk_db::DbError> {
-    let providers = collect_provider_diagnostics(Some(opts.data_dir));
-    let af_cli =
-        probe_af_cli_readonly(opts.data_dir, opts.cached_af_version, opts.isolation_active).await;
-    let storage = collect_storage_diagnostic(opts.disk_guard, opts.data_dir);
+    let prov_dir = opts.data_dir.to_path_buf();
+    let stor_dir = opts.data_dir.to_path_buf();
+    let disk_guard = Arc::clone(&opts.disk_guard);
+    let providers_fut = tokio::time::timeout(
+        BLOCKING_DIAG_TIMEOUT,
+        tokio::task::spawn_blocking(move || collect_provider_diagnostics(Some(&prov_dir))),
+    );
+    let storage_fut = tokio::time::timeout(
+        BLOCKING_DIAG_TIMEOUT,
+        tokio::task::spawn_blocking(move || collect_storage_diagnostic(&disk_guard, &stor_dir)),
+    );
+    let af_fut =
+        probe_af_cli_readonly(opts.data_dir, opts.cached_af_version, opts.isolation_active);
+    let (providers_res, storage_res, af_cli) = tokio::join!(providers_fut, storage_fut, af_fut);
+    let providers = match providers_res {
+        Ok(Ok(entries)) => entries,
+        _ => Vec::new(),
+    };
+    let storage = match storage_res {
+        Ok(Ok(diag)) => diag,
+        _ => unknown_storage_diagnostic(),
+    };
     let rows = if opts.class_b_disabled {
         Vec::new()
     } else {
         run_db(opts.db, load_active_turn_rows).await?
     };
-    let turn_budget = build_turn_budget_summary(
-        &rows,
-        opts.now_ms,
-        opts.budget_ms,
-        opts.budget_source,
-        opts.class_b_disabled,
-    );
+    let turn_budget =
+        build_turn_budget_summary(&rows, opts.now_ms, opts.budget, opts.class_b_disabled);
     Ok(HarnessDiagnosticsReport {
         schema: SCHEMA_ID,
         read_only: true,
@@ -562,7 +921,7 @@ pub async fn handle_http(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         ));
     }
     let class_b_disabled = is_class_b_disabled();
-    let (budget_ms, budget_source) = current_turn_budget();
+    let budget = current_turn_budget_config();
     let cached_af_version = ctx
         .server_state
         .as_ref()
@@ -571,13 +930,9 @@ pub async fn handle_http(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         .server_state
         .as_ref()
         .is_some_and(|state| state.publish_credential.is_some());
-    let fallback_guard;
     let disk_guard = match ctx.server_state.as_ref() {
-        Some(state) => state.batch3_state.disk_guard.as_ref(),
-        None => {
-            fallback_guard = DiskGuard::new();
-            &fallback_guard
-        }
+        Some(state) => Arc::clone(&state.batch3_state.disk_guard),
+        None => Arc::new(DiskGuard::new()),
     };
     let report = match collect_harness_diagnostics_with_options(HarnessDiagnosticsOptions {
         db: ctx.db,
@@ -587,8 +942,7 @@ pub async fn handle_http(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         isolation_active,
         class_b_disabled,
         now_ms: chrono::Utc::now().timestamp_millis(),
-        budget_ms,
-        budget_source,
+        budget,
     })
     .await
     {
@@ -618,6 +972,14 @@ mod tests {
 
     use super::*;
 
+    fn test_budget(budget_ms: u64, budget_source: &'static str) -> TurnBudgetConfig {
+        TurnBudgetConfig {
+            budget_ms,
+            inactivity_budget_ms: budget_ms.min(600_000),
+            budget_source,
+        }
+    }
+
     fn sample_turn(id: &str, status: &str, started_at: &str) -> TurnRecord {
         TurnRecord {
             session_id: "s1".to_string(),
@@ -637,6 +999,8 @@ mod tests {
     fn unship_trigger_and_class_b_switch_parsing() {
         assert!(!UNSHIP_TRIGGER.trim().is_empty());
         assert!(UNSHIP_TRIGGER.contains("AFDESK_B_OFF=1"));
+        assert!(UNSHIP_TRIGGER.contains("cached_version()"));
+        assert!(UNSHIP_TRIGGER.contains("404"));
         assert!(is_class_b_disabled_value(Some("1")));
         assert!(is_class_b_disabled_value(Some(" 1 ")));
         assert!(!is_class_b_disabled_value(Some("0")));
@@ -649,122 +1013,165 @@ mod tests {
         let base_ms = chrono::DateTime::parse_from_rfc3339("2026-12-27T00:00:00Z")
             .expect("parse base")
             .timestamp_millis();
-        let budget_ms = 10_000;
+        let budget = test_budget(10_000, DEFAULT_BUDGET_SOURCE);
 
         let below = compute_turn_timing(
             "t-below",
+            "running",
             "2026-12-27T00:00:00Z",
+            None,
             base_ms + 7_999,
-            budget_ms,
-            DEFAULT_BUDGET_SOURCE,
+            budget,
         )
         .expect("timing below");
         assert_eq!(below.elapsed_ms, 7_999);
-        assert_eq!(below.remaining_ms, 2_001);
+        assert_eq!(below.remaining_ms, Some(2_001));
+        assert_eq!(below.budget_ms, Some(10_000));
+        assert_eq!(below.inactivity_budget_ms, Some(10_000));
+        assert_eq!(below.started_at_source, TURN_STARTED_AT_SOURCE);
         assert!(!below.nearing_budget);
         assert!(!below.is_run_done_truth);
 
         let at_threshold = compute_turn_timing(
             "t-80",
+            "running",
             "2026-12-27T00:00:00Z",
+            None,
             base_ms + 8_000,
-            budget_ms,
-            ENV_BUDGET_SOURCE,
+            test_budget(10_000, ENV_BUDGET_SOURCE),
         )
         .expect("timing 80%");
         assert_eq!(at_threshold.elapsed_ms, 8_000);
-        assert_eq!(at_threshold.remaining_ms, 2_000);
+        assert_eq!(at_threshold.remaining_ms, Some(2_000));
         assert!(at_threshold.nearing_budget);
         assert_eq!(at_threshold.budget_source, ENV_BUDGET_SOURCE);
         assert!(!at_threshold.is_run_done_truth);
 
         let over = compute_turn_timing(
             "t-over",
+            "running",
             "2026-12-27T00:00:00Z",
+            None,
             base_ms + 15_000,
-            budget_ms,
-            DEFAULT_BUDGET_SOURCE,
+            budget,
         )
         .expect("timing over");
         assert_eq!(over.elapsed_ms, 15_000);
-        assert_eq!(over.remaining_ms, 0);
+        assert_eq!(over.remaining_ms, Some(0));
         assert!(over.nearing_budget);
         assert!(!over.is_run_done_truth);
 
         let future = compute_turn_timing(
             "t-future",
+            "running",
             "2026-12-27T00:00:00Z",
+            None,
             base_ms - 5_000,
-            budget_ms,
-            DEFAULT_BUDGET_SOURCE,
+            budget,
         )
         .expect("timing future");
         assert_eq!(future.elapsed_ms, 0);
-        assert_eq!(future.remaining_ms, budget_ms);
+        assert_eq!(future.remaining_ms, Some(10_000));
         assert!(!future.nearing_budget);
 
         assert!(
-            compute_turn_timing(
-                "t-bad",
-                "not-a-timestamp",
-                base_ms,
-                budget_ms,
-                DEFAULT_BUDGET_SOURCE
-            )
-            .is_none()
+            compute_turn_timing("t-bad", "running", "not-a-timestamp", None, base_ms, budget)
+                .is_none()
         );
         assert!(
             compute_turn_timing(
                 "t-zero",
+                "running",
                 "2026-12-27T00:00:00Z",
+                None,
                 base_ms,
-                0,
-                DEFAULT_BUDGET_SOURCE
+                test_budget(0, DEFAULT_BUDGET_SOURCE)
             )
             .is_none()
         );
     }
 
     #[test]
-    fn compute_active_turn_timing_respects_kill_switch_and_status_priority() {
-        let base_ms = chrono::DateTime::parse_from_rfc3339("2026-12-27T00:00:10Z")
-            .expect("parse base")
+    fn queued_turn_omits_budget_and_waited_turn_uses_agent_turn_started_timestamp() {
+        let queued_at_str = "2026-12-27T00:00:00Z";
+        let exec_started_str = "2026-12-27T00:55:00Z";
+        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-12-27T01:00:00Z")
+            .expect("parse now")
             .timestamp_millis();
+        let exec_started_ms = chrono::DateTime::parse_from_rfc3339(exec_started_str)
+            .expect("parse exec start")
+            .timestamp_millis();
+        let budget = test_budget(3_600_000, DEFAULT_BUDGET_SOURCE);
+
+        let queued = compute_turn_timing("t-q", "queued", queued_at_str, None, now_ms, budget)
+            .expect("queued timing");
+        assert_eq!(queued.budget_ms, None);
+        assert_eq!(queued.inactivity_budget_ms, None);
+        assert_eq!(queued.remaining_ms, None);
+        assert!(!queued.nearing_budget);
+        assert_eq!(queued.budget_source, QUEUED_BUDGET_SOURCE);
+        assert_eq!(queued.started_at_source, TURN_STARTED_AT_SOURCE);
+
+        let queued_session =
+            compute_session_turn_timing("t-q", "queued", queued_at_str, None, budget)
+                .expect("queued session timing");
+        assert_eq!(queued_session.budget_ms, None);
+        assert_eq!(queued_session.inactivity_budget_ms, None);
+        assert_eq!(queued_session.budget_source, QUEUED_BUDGET_SOURCE);
+
+        let running = compute_turn_timing(
+            "t-run",
+            "running",
+            queued_at_str,
+            Some(exec_started_str),
+            now_ms,
+            budget,
+        )
+        .expect("running timing");
+        assert_eq!(running.started_at_ms, exec_started_ms);
+        assert_eq!(running.started_at_source, EXEC_STARTED_SOURCE);
+        assert_eq!(running.elapsed_ms, 300_000);
+        assert_eq!(running.remaining_ms, Some(3_300_000));
+        assert_eq!(running.inactivity_budget_ms, Some(600_000));
+        assert!(!running.nearing_budget);
+        assert!(!running.is_run_done_truth);
+    }
+
+    #[test]
+    fn pick_active_turn_prefers_running_over_starting_and_queued() {
         let turns = vec![
             sample_turn("t-done", "completed", "2026-12-27T00:00:00Z"),
             sample_turn("t-queued", "queued", "2026-12-27T00:00:02Z"),
             sample_turn("t-running", "running", "2026-12-27T00:00:05Z"),
             sample_turn("t-failed", "failed", "2026-12-27T00:00:08Z"),
         ];
-
-        assert!(
-            compute_active_turn_timing(&turns, base_ms, 60_000, DEFAULT_BUDGET_SOURCE, true)
-                .is_none()
-        );
-        let picked =
-            compute_active_turn_timing(&turns, base_ms, 60_000, DEFAULT_BUDGET_SOURCE, false)
-                .expect("running turn picked");
-        assert_eq!(picked.turn_id, "t-running");
-        assert_eq!(picked.elapsed_ms, 5_000);
-        assert_eq!(picked.remaining_ms, 55_000);
-        assert!(!picked.is_run_done_truth);
+        let picked = pick_active_turn(&turns).expect("running turn picked");
+        assert_eq!(picked.id, "t-running");
     }
 
     #[test]
-    fn sanitize_version_output_caps_and_redacts_secrets() {
-        let (clean, trunc) = sanitize_version_output("af 1.2.3\nextra-line");
-        assert_eq!(clean.as_deref(), Some("af 1.2.3"));
+    fn extract_version_token_blocks_paths_and_secrets() {
+        let (clean, trunc) = extract_version_token("af 1.2.3\nextra-line");
+        assert_eq!(clean.as_deref(), Some("1.2.3"));
         assert!(!trunc);
 
-        let long = format!("af {}", "x".repeat(MAX_PROBE_VERSION_BYTES + 40));
-        let (capped, long_trunc) = sanitize_version_output(&long);
-        assert!(long_trunc);
-        assert!(capped.expect("capped").len() <= MAX_PROBE_VERSION_BYTES);
+        let (with_path, _) = extract_version_token("af 1.2.3 (/Users/example/bin/af)");
+        assert_eq!(with_path.as_deref(), Some("1.2.3"));
+        assert!(!with_path.as_deref().unwrap_or("").contains("/Users/"));
 
-        let fake_token = format!("af {}", "sk-ant-api03-1234567890abcdef1234567890abcdef");
-        let (redacted, _) = sanitize_version_output(&fake_token);
-        let text = redacted.expect("redacted text");
-        assert!(!text.contains("sk-ant-api03-1234567890abcdef1234567890abcdef"));
+        let (semver_pre, _) = extract_version_token("cli v0.14.2-rc.1+build.5");
+        assert_eq!(semver_pre.as_deref(), Some("v0.14.2-rc.1+build.5"));
+
+        let (only_path, _) = extract_version_token("/Users/example/bin/af");
+        assert_eq!(only_path, None);
+
+        let (secret, _) = extract_version_token("af sk-ant-api03-1234567890abcdef1234567890abcdef");
+        assert_eq!(secret, None);
+
+        let long = format!("af 1.2.3 {}", "x".repeat(MAX_PROBE_VERSION_BYTES + 40));
+        let (capped, long_trunc) = extract_version_token(&long);
+        assert!(long_trunc);
+        assert_eq!(capped.as_deref(), Some("1.2.3"));
     }
 
     #[test]
@@ -779,7 +1186,8 @@ mod tests {
     }
 
     #[test]
-    fn storage_pressure_classification_handles_thresholds() {
+    fn storage_pressure_classification_aligns_with_disk_guard_2_gib() {
+        assert_eq!(DISK_LOW_THRESHOLD_BYTES, 2 * 1024 * 1024 * 1024);
         assert_eq!(classify_storage_pressure(None, None), "unknown");
         assert_eq!(
             classify_storage_pressure(Some(DISK_CRITICAL_THRESHOLD_BYTES - 1), Some(u64::MAX)),
@@ -800,11 +1208,30 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn af_version_probe_enforces_truncation_and_timeout() {
+    async fn af_version_probe_enforces_truncation_path_stripping_and_timeout() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!("af-cd-g6-probe-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("mkdir");
+
+        let path_script = dir.join("with_path.sh");
+        fs::write(
+            &path_script,
+            "#!/bin/sh\nprintf 'af 1.2.3 (/Users/example/bin/af)\\n'\n",
+        )
+        .expect("write path script");
+        fs::set_permissions(&path_script, fs::Permissions::from_mode(0o755))
+            .expect("chmod path script");
+        let parsed = probe_af_cli_version_exec_until(
+            &path_script,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            64,
+            true,
+        )
+        .await;
+        assert!(parsed.available);
+        assert_eq!(parsed.version.as_deref(), Some("1.2.3"));
+        assert!(!parsed.version.unwrap_or_default().contains("/Users/"));
 
         let fast_script = dir.join("fast.sh");
         fs::write(
@@ -813,17 +1240,28 @@ mod tests {
         )
         .expect("write fast");
         fs::set_permissions(&fast_script, fs::Permissions::from_mode(0o755)).expect("chmod fast");
-        let fast = probe_af_cli_version_exec(&fast_script, Duration::from_secs(2), 10, true).await;
+        let fast = probe_af_cli_version_exec_until(
+            &fast_script,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            10,
+            true,
+        )
+        .await;
         assert!(fast.available);
         assert!(fast.truncated);
         assert!(!fast.timed_out);
-        assert_eq!(fast.version.as_deref(), Some("af 9.9.9-v"));
+        assert_eq!(fast.version.as_deref(), Some("9.9.9-v"));
 
         let slow_script = dir.join("slow.sh");
         fs::write(&slow_script, "#!/bin/sh\nsleep 5\n").expect("write slow");
         fs::set_permissions(&slow_script, fs::Permissions::from_mode(0o755)).expect("chmod slow");
-        let slow =
-            probe_af_cli_version_exec(&slow_script, Duration::from_millis(80), 64, true).await;
+        let slow = probe_af_cli_version_exec_until(
+            &slow_script,
+            tokio::time::Instant::now() + Duration::from_millis(80),
+            64,
+            true,
+        )
+        .await;
         assert!(!slow.available);
         assert!(slow.timed_out);
         assert!(slow.version.is_none());
@@ -832,7 +1270,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collect_diagnostics_is_readonly_and_respects_class_b_off() {
+    async fn collect_diagnostics_is_readonly_and_uses_exec_start_event() {
         let dir = std::env::temp_dir().join(format!("af-cd-g6-diag-{}", uuid::Uuid::new_v4()));
         let proj_dir = dir.join("proj");
         fs::create_dir_all(&proj_dir).expect("mkdir proj");
@@ -857,6 +1295,9 @@ mod tests {
         let base_ms = chrono::DateTime::parse_from_rfc3339("2026-12-27T00:00:00Z")
             .expect("parse base")
             .timestamp_millis();
+        let exec_ms = chrono::DateTime::parse_from_rfc3339("2026-12-27T00:55:00Z")
+            .expect("parse exec")
+            .timestamp_millis();
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO threads (session_id, id, created_at) VALUES ('s1', 'th1', '2026-12-27T00:00:00Z')",
@@ -866,60 +1307,81 @@ mod tests {
                 "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES ('s1', 't1', 'th1', 'running', '2026-12-27T00:00:00Z')",
                 [],
             )?;
+            conn.execute(
+                "INSERT INTO events (session_id, type, payload, ts) VALUES ('s1', 'agent.turn.started', ?1, '2026-12-27T00:55:00Z')",
+                [json!({
+                    "type": "turn.started",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "t1",
+                    "turn": {
+                        "id": "t1",
+                        "startedAt": "2026-12-27T00:55:00Z"
+                    }
+                }).to_string()],
+            )?;
             Ok(())
         })
-        .expect("seed turn");
+        .expect("seed turn and exec start event");
 
-        let disk_guard = DiskGuard::new();
+        let disk_guard = Arc::new(DiskGuard::new());
         disk_guard.set_override_free_bytes(Some(2 * DISK_LOW_THRESHOLD_BYTES));
         let counts_before: (i64, i64, i64) = db
             .with_conn(|conn| {
-                let sessions: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-                let turns: i64 = conn.query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0))?;
-                let events: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
-                Ok((sessions, turns, events))
+                Ok((
+                    conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?,
+                    conn.query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0))?,
+                    conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?,
+                ))
             })
             .expect("counts before");
 
         let enabled = collect_harness_diagnostics_with_options(HarnessDiagnosticsOptions {
             db: &db,
             data_dir: &dir,
-            disk_guard: &disk_guard,
-            cached_af_version: Some("af 1.0.0"),
+            disk_guard: Arc::clone(&disk_guard),
+            cached_af_version: Some("af 1.0.0 (/Users/example/bin/af)"),
             isolation_active: true,
             class_b_disabled: false,
-            now_ms: base_ms + 8_500,
-            budget_ms: 10_000,
-            budget_source: DEFAULT_BUDGET_SOURCE,
+            now_ms: base_ms + 3_600_000,
+            budget: test_budget(3_600_000, DEFAULT_BUDGET_SOURCE),
         })
         .await
         .expect("enabled report");
         assert!(enabled.read_only);
         assert!(!enabled.is_run_done_truth);
         assert!(!enabled.class_b_disabled);
+        assert_eq!(enabled.af_cli.version.as_deref(), Some("1.0.0"));
         assert!(enabled.turn_budget.turn_timing_enabled);
         assert_eq!(enabled.turn_budget.active_turn_count, 1);
-        assert_eq!(enabled.turn_budget.nearing_budget_count, 1);
+        assert_eq!(enabled.turn_budget.nearing_budget_count, 0);
+        assert_eq!(
+            enabled.turn_budget.active_turns[0].timing.started_at_ms,
+            exec_ms
+        );
+        assert_eq!(
+            enabled.turn_budget.active_turns[0].timing.started_at_source,
+            EXEC_STARTED_SOURCE
+        );
         assert_eq!(
             enabled.turn_budget.active_turns[0].timing.remaining_ms,
-            1_500
+            Some(3_300_000)
         );
+        assert!(!enabled.turn_budget.active_turns[0].timing.nearing_budget);
         assert!(!enabled.turn_budget.active_turns[0].timing.is_run_done_truth);
         let serialized = serde_json::to_string(&enabled).expect("serialize");
         assert!(!serialized.contains(&dir.display().to_string()));
+        assert!(!serialized.contains("/Users/example/bin/af"));
 
         let disabled = collect_harness_diagnostics_with_options(HarnessDiagnosticsOptions {
             db: &db,
             data_dir: &dir,
-            disk_guard: &disk_guard,
+            disk_guard,
             cached_af_version: Some("af 1.0.0"),
             isolation_active: true,
             class_b_disabled: true,
-            now_ms: base_ms + 8_500,
-            budget_ms: 10_000,
-            budget_source: DEFAULT_BUDGET_SOURCE,
+            now_ms: base_ms + 3_600_000,
+            budget: test_budget(3_600_000, DEFAULT_BUDGET_SOURCE),
         })
         .await
         .expect("disabled report");
@@ -930,12 +1392,11 @@ mod tests {
 
         let counts_after: (i64, i64, i64) = db
             .with_conn(|conn| {
-                let sessions: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
-                let turns: i64 = conn.query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0))?;
-                let events: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
-                Ok((sessions, turns, events))
+                Ok((
+                    conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?,
+                    conn.query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0))?,
+                    conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?,
+                ))
             })
             .expect("counts after");
         assert_eq!(counts_before, counts_after);

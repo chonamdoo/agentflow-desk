@@ -4961,23 +4961,28 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ## 60. 코딩 턴 경과·남은 시간 표시 및 읽기 전용 환경·하네스 진단 (`CD-G6`)
 
-삭제 가능 Class B 격리 모듈(`server-rs/crates/af-desk-server/src/turn_budget_diagnostics.rs`)이 실행 중 코딩 턴의 비권위 경과·남은 시간 메타데이터와 소유자 전용 읽기 전용 환경·하네스 진단을 제공한다. 완료 판정(`run.done`)·`af` 원장·DB 쓰기 권한은 0건이다.
+삭제 가능 Class B 격리 모듈(`server-rs/crates/af-desk-server/src/turn_budget_diagnostics.rs`)이 실행 중 코딩 턴의 비권위 시간 메타데이터와 소유자 전용 읽기 전용 환경·하네스 진단을 제공한다. 완료 판정(`run.done`)·`af` 원장·DB 쓰기 권한은 0건이다.
 
-- **턴 경과·남은 시간 (`turnTiming`)**:
-  - `GET /api/sessions/:id`와 `GET /api/sessions/:id/snapshot`은 Class B 활성 상태에서 `running`·`starting`·`queued` 턴이 있을 때만 `turnTiming`을 포함한다.
-  - 필드: `turnId`, `startedAtMs`, `elapsedMs`(0 하한 클램프), `budgetMs`(`AFDESK_TURN_TIMEOUT_SECS` 또는 기본 `turn_timeout_duration()`), `remainingMs`(0 하한 클램프), `budgetSource`(`default_turn_timeout` | `env:AFDESK_TURN_TIMEOUT_SECS`), `nearingBudget`(80% 이상 정수 판정), `isRunDoneTruth`(`false` 고정).
-  - `turnTiming`이 포함된 응답은 `Cache-Control: no-store`를 설정해 오래된 ETag 캐시 응답을 막는다.
-- **읽기 전용 환경·하네스 진단 (`GET /api/diagnostics/harness`)**:
+- **세션·스냅숏 안정 필드 (`GET /api/sessions/:id`, `GET /api/sessions/:id/snapshot`)**:
+  - Class B 활성 상태에서 응답(또는 페이지) 내 `turns` 배열에 `running`·`starting`·`queued` 턴이 있을 때만 `turnTiming`을 포함한다.
+  - 강한 `ETag`/`304 Not Modified` 보존을 위해 매 조회마다 변하는 `elapsedMs`·`remainingMs`·`nearingBudget`를 포함하지 않으며 강제 `Cache-Control: no-store`를 설정하지 않는다.
+  - 필드: `turnId`, `startedAtMs`, `startedAtSource`(`agent.turn.started` | `turn.started_at`), `budgetMs`(`AFDESK_TURN_TIMEOUT_SECS` 또는 기본 `turn_timeout_duration()`, `queued` 턴은 `null`), `inactivityBudgetMs`(무활동 600초 기본 조기 종료 상한·`budgetMs` 이하, `queued` 턴은 `null`), `budgetSource`(`default_turn_timeout` | `env:AFDESK_TURN_TIMEOUT_SECS` | `queued_not_started`), `isRunDoneTruth`(`false` 고정).
+  - `running`·`starting` 턴의 `startedAtMs`는 `agent.turn.started` 이벤트 시각을 우선 사용해 큐 대기 시간을 실행 경과에 합산하지 않으며, 이벤트가 없을 때만 `turns.started_at`으로 폴백한다.
+- **읽기 전용 환경·하네스 진단 (`GET`/`HEAD /api/diagnostics/harness`)**:
   - **권한**: `mobile:standard`·`mobile:readonly`·`qa:node` 토큰은 `auth.rs`와 `mobile_project_scope.rs`(`DeniedForMobile`)에서 fail-closed 거부하고, 핸들러도 `is_owner_approval_actor`가 아닌 모든 호출자에 `403 owner_required`를 반환한다.
-  - **응답(`afdesk.harness-diagnostics.v1`, `Cache-Control: no-store`)**: `readOnly: true`, `isRunDoneTruth: false`, `classBOffEnv: "AFDESK_B_OFF"`, `classBDisabled`, `unshipTriggerDefined`, `providers`(`SupportedProvider::ALL` 설명자 레지스트리 기반, 프로바이더 이름 분기 0건), `afCli`(캐시된 프로브 또는 2초·256바이트 상한 읽기 전용 `--version` 프로브, `af_redact` 적용), `storage`(여유 바이트·압력 등급 `ok` | `low` | `critical` | `unknown`), `turnBudget`(활성 턴 최대 64건 요약).
+  - **응답(`afdesk.harness-diagnostics.v1`, `Cache-Control: no-store`)**: `readOnly: true`, `isRunDoneTruth: false`, `classBOffEnv: "AFDESK_B_OFF"`, `classBDisabled`, `unshipTriggerDefined`, `providers`(`SupportedProvider::ALL` 설명자 레지스트리 기반, 프로바이더 이름 분기 0건, `spawn_blocking` + 2초 상한), `afCli`(실패·빈 값 제외 캐시 또는 단일 2초 데드라인·경량 실행 파일 확인·프로세스 그룹 정리·`AF_HUMAN_SURFACE` 제거·256바이트 상한 읽기 전용 `--version` 프로브, 허용 버전 토큰만 추출해 절대 경로·비밀 원천 차단), `storage`(`spawn_blocking` + 2초 상한, `diskLowThresholdBytes`는 `disk_guard.rs`·`§57`과 동일한 `2 GiB`, 압력 등급 `ok` | `low` | `critical` | `unknown`), `turnBudget`(활성 턴 최대 64건 요약; `timing`에 안정 필드에 더해 실시간 `elapsedMs`, `remainingMs`(0 하한 클램프, `queued` 턴은 `null`), `nearingBudget`(80% 이상 정수 판정, `queued` 턴은 `false`) 포함).
   - 환경변수 값, 토큰, vault 항목, 실행 파일·데이터·임시 디렉터리 절대 경로를 응답에 노출하지 않는다.
 - **끄기 및 삭제 조건 (`AFDESK_B_OFF=1`)**:
-  - `AFDESK_B_OFF=1`이면 세션 조회 응답에서 `turnTiming`을 생략하고, `GET /api/diagnostics/harness`는 `classBDisabled: true`, `turnTimingEnabled: false`, `activeTurnCount: 0`, `activeTurns: []`를 반환한다.
-  - Unship 조건과 3~6개월 정기 감사 기준선은 `docs/adr/0002-deletable-harness-working-bots-and-rust-core.md` §2.3 및 `docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md` §2.5/§2.6을 따른다.
+  - `AFDESK_B_OFF=1`이면 세션 조회 응답에서 `turnTiming`을 생략하고, `GET`/`HEAD /api/diagnostics/harness`는 `classBDisabled: true`, `turnTimingEnabled: false`, `activeTurnCount: 0`, `activeTurns: []`를 반환한다.
+  - Unship 시 세션 조회에서 `turnTiming`이 생략(`AFDESK_B_OFF=1`과 동일)되고 `/api/diagnostics/harness` 라우트는 제거(`404`)된다. 세부 목록과 3~6개월 정기 감사 기준선은 `docs/adr/0002-deletable-harness-working-bots-and-rust-core.md` §2.3 및 `docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md` §2.5/§2.6을 따른다.
 
 ---
 
 ## 변경 기록
+
+### 2026-12-27 · CD-G6 코딩 턴 시간 메타데이터 및 읽기 전용 진단 (`ADR-0002` §2.3 · `ADR-0023` §2.5/§2.6)
+
+`§60`을 추가했다. Class B 격리 모듈(`turn_budget_diagnostics.rs`)에서 세션·스냅숏 경로는 `ETag`/`304` 보존을 위해 안정 필드(`turnId`, `startedAtMs`, `startedAtSource`, `budgetMs`, `inactivityBudgetMs`, `budgetSource`, `isRunDoneTruth`)만 내보내고, 실시간 `elapsedMs`·`remainingMs`·`nearingBudget`는 `Cache-Control: no-store` 소유자 전용 `GET`/`HEAD /api/diagnostics/harness`에서만 제공한다. `running`·`starting` 턴은 `agent.turn.started` 이벤트 시각을 우선 사용하며 `queued` 턴에는 예산을 부여하지 않는다. `afCli` 프로브는 실패·빈 캐시 배제, 단일 2초 데드라인, 프로세스 그룹 정리, 허용 버전 토큰 추출로 경로·비밀 노출을 차단하고, 디스크 `low` 임계값은 `MIN_FREE_DISK_BYTES`(2 GiB)에 맞췄다.
 
 ### 2026-12-27 · #3360 에이전트의 끝냄 보고 `doneReport`
 

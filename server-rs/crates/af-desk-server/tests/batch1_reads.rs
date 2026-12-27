@@ -2368,8 +2368,9 @@ async fn check_project_review_outcomes(port: u16, data: &std::path::Path, root: 
     );
 }
 
-async fn send_get_with_bearer(
+async fn send_method_with_bearer(
     port: u16,
+    method: &str,
     path_and_query: &str,
     bearer: &str,
 ) -> (StatusCode, Vec<(String, String)>, Vec<u8>) {
@@ -2384,7 +2385,7 @@ async fn send_get_with_bearer(
         let _ = conn.await;
     });
     let req = Request::builder()
-        .method("GET")
+        .method(method)
         .uri(path_and_query)
         .header("host", format!("127.0.0.1:{port}"))
         .header("authorization", format!("Bearer {bearer}"))
@@ -2407,10 +2408,46 @@ async fn send_get_with_bearer(
     (status, headers, body)
 }
 
+async fn send_get_with_etag(
+    port: u16,
+    path_and_query: &str,
+    bearer: &str,
+    if_none_match: &str,
+) -> StatusCode {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(path_and_query)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("if-none-match", if_none_match)
+        .body(Empty::<bytes::Bytes>::new())
+        .expect("build req");
+    sender.send_request(req).await.expect("send req").status()
+}
+
+struct ChildProcessGuard(tokio::process::Child);
+
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        let _ = self.0.start_kill();
+    }
+}
+
 #[tokio::test]
 async fn cd_g6_turn_timing_and_readonly_harness_diagnostics_enforce_scope_and_kill_switch() {
     use af_desk_server::routes_batch2::{
-        PairExchangeInput, SCOPE_MOBILE_READONLY, SCOPE_MOBILE_STANDARD,
+        PairExchangeInput, QaNodeGrantScope, SCOPE_MOBILE_READONLY, SCOPE_MOBILE_STANDARD,
+        SCOPE_QA_NODE,
     };
 
     let root = temp_dir("cd-g6");
@@ -2452,7 +2489,11 @@ async fn cd_g6_turn_timing_and_readonly_harness_diagnostics_enforce_scope_and_ki
     let state = server.state();
     let db = state.db.as_ref().expect("db handle");
     let proj_str = proj_dir.display().to_string();
-    let started_at = chrono::Utc::now().to_rfc3339();
+    let queued_at = "2026-12-27T00:00:00Z";
+    let exec_started_at = "2026-12-27T00:55:00Z";
+    let exec_started_ms = chrono::DateTime::parse_from_rfc3339(exec_started_at)
+        .expect("parse exec started")
+        .timestamp_millis();
     let provider_id = af_desk_server::providers::SupportedProvider::ALL[0].id();
     db.with_conn(|conn| {
         conn.execute(
@@ -2471,7 +2512,21 @@ async fn cd_g6_turn_timing_and_readonly_harness_diagnostics_enforce_scope_and_ki
         )?;
         conn.execute(
             "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES ('s1', 'tu1', 'th1', 'running', ?1)",
-            [&started_at],
+            [queued_at],
+        )?;
+        conn.execute(
+            "INSERT INTO events (session_id, type, payload, ts) VALUES ('s1', 'agent.turn.started', ?1, ?2)",
+            [
+                serde_json::json!({
+                    "type": "turn.started",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "tu1",
+                    "turn": { "id": "tu1", "startedAt": exec_started_at }
+                })
+                .to_string(),
+                exec_started_at.to_string(),
+            ],
         )?;
         Ok(())
     })
@@ -2491,36 +2546,62 @@ async fn cd_g6_turn_timing_and_readonly_harness_diagnostics_enforce_scope_and_ki
     assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
 
     let host_authority = format!("127.0.0.1:{port}");
-    for scope in [SCOPE_MOBILE_READONLY, SCOPE_MOBILE_STANDARD] {
-        let code = state.batch2_state.issue_pair_code(
+    for scope in [SCOPE_MOBILE_READONLY, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE] {
+        let qa_grant = if scope == SCOPE_QA_NODE {
+            QaNodeGrantScope {
+                node_id: Some("qa-node-1".to_string()),
+                ..QaNodeGrantScope::default()
+            }
+        } else {
+            QaNodeGrantScope::default()
+        };
+        let code = state.batch2_state.issue_pair_code_with_qa_grant(
             host_authority.clone(),
             "env-test".to_string(),
             scope.to_string(),
+            qa_grant,
         );
         let exchanged = state
             .batch2_state
             .exchange_pair_code(PairExchangeInput {
                 code: code.code,
-                device_name: "Phone".to_string(),
+                device_name: "Device".to_string(),
                 platform: Some("ios".to_string()),
                 requested_scope: Some(scope.to_string()),
                 env: Some("env-test".to_string()),
                 host: Some(host_authority.clone()),
                 biometric_public_key: None,
-                node_id: None,
+                node_id: (scope == SCOPE_QA_NODE).then(|| "qa-node-1".to_string()),
                 requested_project_ids: None,
                 requested_platforms: None,
             })
             .expect("exchange pair code");
-        let (st_mobile, _, body_mobile) =
-            send_get_with_bearer(port, "/api/diagnostics/harness", &exchanged.session_token).await;
-        assert_eq!(
-            st_mobile,
-            StatusCode::FORBIDDEN,
-            "scope={scope} body={}",
-            String::from_utf8_lossy(&body_mobile)
-        );
+        for method in ["GET", "HEAD"] {
+            let (st_denied, _, body_denied) = send_method_with_bearer(
+                port,
+                method,
+                "/api/diagnostics/harness",
+                &exchanged.session_token,
+            )
+            .await;
+            assert_eq!(
+                st_denied,
+                StatusCode::FORBIDDEN,
+                "method={method} scope={scope} body={}",
+                String::from_utf8_lossy(&body_denied)
+            );
+        }
     }
+
+    let (st_head, head_headers, head_body) =
+        send_method_with_bearer(port, "HEAD", "/api/diagnostics/harness", TEST_TOKEN).await;
+    assert_eq!(st_head, StatusCode::OK);
+    assert!(head_body.is_empty());
+    assert!(
+        head_headers
+            .iter()
+            .any(|(k, v)| k == "cache-control" && v.contains("no-store"))
+    );
 
     let (st_diag, diag_headers, diag_body) = send_get(port, "/api/diagnostics/harness", true).await;
     assert_eq!(
@@ -2542,9 +2623,21 @@ async fn cd_g6_turn_timing_and_readonly_harness_diagnostics_enforce_scope_and_ki
     assert_eq!(diag["readOnly"], true);
     assert_eq!(diag["isRunDoneTruth"], false);
     assert_eq!(diag["classBDisabled"], false);
+    assert_eq!(
+        diag["storage"]["diskLowThresholdBytes"],
+        2 * 1024 * 1024 * 1024_u64
+    );
     assert_eq!(diag["turnBudget"]["turnTimingEnabled"], true);
     assert_eq!(diag["turnBudget"]["activeTurnCount"], 1);
     assert_eq!(diag["turnBudget"]["activeTurns"][0]["turnId"], "tu1");
+    assert_eq!(
+        diag["turnBudget"]["activeTurns"][0]["timing"]["startedAtMs"],
+        exec_started_ms
+    );
+    assert_eq!(
+        diag["turnBudget"]["activeTurns"][0]["timing"]["startedAtSource"],
+        "agent.turn.started"
+    );
     assert_eq!(
         diag["turnBudget"]["activeTurns"][0]["timing"]["isRunDoneTruth"],
         false
@@ -2561,29 +2654,38 @@ async fn cd_g6_turn_timing_and_readonly_harness_diagnostics_enforce_scope_and_ki
         .collect();
     assert_eq!(actual_providers, expected_providers);
 
-    for session_route in ["/api/sessions/s1", "/api/sessions/s1/snapshot"] {
-        let (st, headers, body) = send_get(port, session_route, true).await;
-        assert_eq!(st, StatusCode::OK, "{session_route}");
-        assert!(
-            headers
-                .iter()
-                .any(|(k, v)| k == "cache-control" && v.contains("no-store")),
-            "{session_route}"
-        );
-        let payload: Value = serde_json::from_slice(&body).expect("session payload");
-        let timing = &payload["turnTiming"];
-        assert_eq!(timing["turnId"], "tu1", "{session_route}");
-        assert_eq!(timing["isRunDoneTruth"], false, "{session_route}");
-        assert!(
-            timing["budgetMs"].as_u64().unwrap_or(0) > 0,
-            "{session_route}"
-        );
-        assert!(
-            timing["remainingMs"].as_u64().unwrap_or(u64::MAX)
-                <= timing["budgetMs"].as_u64().unwrap_or(0),
-            "{session_route}"
-        );
-    }
+    let (st_det, det_headers, det_body) = send_get(port, "/api/sessions/s1", true).await;
+    assert_eq!(st_det, StatusCode::OK);
+    let etag = det_headers
+        .iter()
+        .find(|(k, _)| k == "etag")
+        .map(|(_, v)| v.clone())
+        .expect("session detail must preserve ETag");
+    assert_eq!(
+        send_get_with_etag(port, "/api/sessions/s1", TEST_TOKEN, &etag).await,
+        StatusCode::NOT_MODIFIED
+    );
+    let detail_payload: Value = serde_json::from_slice(&det_body).expect("detail payload");
+    let detail_timing = &detail_payload["turnTiming"];
+    assert_eq!(detail_timing["turnId"], "tu1");
+    assert_eq!(detail_timing["startedAtMs"], exec_started_ms);
+    assert_eq!(detail_timing["startedAtSource"], "agent.turn.started");
+    assert_eq!(detail_timing["isRunDoneTruth"], false);
+    assert!(detail_timing["budgetMs"].as_u64().unwrap_or(0) > 0);
+    assert!(detail_timing["inactivityBudgetMs"].as_u64().unwrap_or(0) > 0);
+    assert!(detail_timing.get("elapsedMs").is_none());
+    assert!(detail_timing.get("remainingMs").is_none());
+    assert!(detail_timing.get("nearingBudget").is_none());
+
+    let (st_snap, _, snap_body) = send_get(port, "/api/sessions/s1/snapshot", true).await;
+    assert_eq!(st_snap, StatusCode::OK);
+    let snap_payload: Value = serde_json::from_slice(&snap_body).expect("snap payload");
+    let snap_timing = &snap_payload["turnTiming"];
+    assert_eq!(snap_timing["turnId"], "tu1");
+    assert_eq!(snap_timing["startedAtMs"], exec_started_ms);
+    assert!(snap_timing.get("elapsedMs").is_none());
+    assert!(snap_timing.get("remainingMs").is_none());
+    assert!(snap_timing.get("nearingBudget").is_none());
 
     let counts_after: (i64, i64, i64) = db
         .with_conn(|conn| {
@@ -2603,10 +2705,10 @@ async fn cd_g6_turn_timing_and_readonly_harness_diagnostics_enforce_scope_and_ki
 #[cfg(unix)]
 #[tokio::test]
 async fn cd_g6_class_b_off_subprocess_omits_turn_timing_and_reports_disabled() {
-    use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, BufReader};
 
     let root = temp_dir("cd-g6-off");
     let data_dir = root.join("data");
@@ -2621,7 +2723,7 @@ async fn cd_g6_class_b_off_subprocess_omits_turn_timing_and_reports_disabled() {
     fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
 
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env("HOME", &home_dir)
         .env("AFDESK_B_OFF", "1")
         .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
@@ -2640,13 +2742,19 @@ async fn cd_g6_class_b_off_subprocess_omits_turn_timing_and_reports_disabled() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().expect("spawn server");
-    let stdout = child.stdout.take().expect("stdout");
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut guard = ChildProcessGuard(cmd.spawn().expect("spawn server"));
+    let stdout = guard.0.stdout.take().expect("stdout");
     let mut line = String::new();
-    BufReader::new(stdout)
-        .read_line(&mut line)
-        .expect("read ready");
+    let read_res = tokio::time::timeout(
+        Duration::from_secs(10),
+        BufReader::new(stdout).read_line(&mut line),
+    )
+    .await
+    .expect("ready line timeout")
+    .expect("read ready");
+    assert!(read_res > 0, "af-desk-server exited before ready line");
     let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
     let port = ready["port"].as_u64().expect("port") as u16;
 
@@ -2706,7 +2814,7 @@ async fn cd_g6_class_b_off_subprocess_omits_turn_timing_and_reports_disabled() {
         assert!(payload.get("turnTiming").is_none(), "{session_route}");
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = guard.0.kill().await;
+    let _ = guard.0.wait().await;
     let _ = fs::remove_dir_all(&root);
 }
