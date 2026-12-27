@@ -1269,6 +1269,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
     - `plan_slices`가 받은 흐름은 `{selector, label, disposition, sha256}`으로 계획 본문에 저장하고 `plan_sha`에 포함한다. 승인 카드는 이 값을 표시한다. 승인할 때와 시작 직전에 파일의 `sha256`이 다르면 `composition_changed`이고 시작 0이다.
     - 흐름이 든 계획은 승인 요청에 `compositionsShown: true`가 없으면 `composition_not_shown`이고 승인되지 않는다. 앱은 승인 카드에 그 계획의 흐름을 보여 줄 때만 이 값을 보낸다. 흐름이 없는 계획의 승인 요청은 전과 같다.
     - 흐름은 조각마다 고른다. 고르지 않은 조각은 계획 본문에 `composition`이 없고 `plan_sha`가 전과 같다. 승인이 `409 composition_changed`면 계획은 승인되지 않고 남는다. 수정(`PATCH`)에서 `composition`을 보내지 않은 조각은 지금 값을 그대로 두고, `null`은 값을 지우고, `selector`는 지금 파일 내용으로 다시 묶는다. 다시 시도도 시작하기 전에 같은 `sha256`을 확인한다.
+    - **팀 흐름 고정(`.agent-flow/team.yaml`의 `composition`, #2874).** `GET /api/af/compositions`와 `GET /api/af/compositions/:id`는 기존 필드를 유지한 채 최상위 `pinnedComposition`(`null` 또는 `{kind: "id" | "path" | "invalid", label, routable, reason, source, ...}`)과 항목별 `pinned`, `selectable`, 충돌 시 `blockedReason` 및 `teamPinConflict`(`code: "composition_conflicts_team_pin"`)를 더한다. PM의 `get_project_status(filter: "workflow")`는 고정된 내장 흐름을 `(pinned)`로 표시하고, 핀과 어긋나는 흐름·`path` 핀·손상되거나 심볼릭 링크인 `team.yaml`을 `blocked_by_team_pin` 상태와 까닭으로 표시한다. `id` 핀이 opt-in 흐름(`parallel@1`, `orchestrate@1`, `doc-stage1@1`)이거나 저장소에 없는 판이면 `routable: false`이고 `composition`을 생략한 시작은 거절한다(명시 `doc-stage1`만 핀과 같으면 허용). `start_session`·`plan_slices`·`revise_batch`·`dispatch_slice`는 슬라이스 생성·슬롯 예약 전에 `composition_conflicts_team_pin`(`409 Conflict`)으로 거절하며, 수정 시 기존 명시 `composition`도 현재 핀으로 다시 검사한다. 승인 뒤 `pm_work`와 `queue_start`에서 `composition_conflicts_team_pin`이 나면 `composition_changed`와 똑같이 `refuse_pm_slice_start`로 조각을 닫고 대기 요청을 해제한다.
   - **작업 세션(`#2631`, §54, 표지 `sessions.pm_work_tasks`).** 표지가 켜져 있으면 `plan_slices`의 항목은 `kind`, `title`, `completion`, `dependsOn`을 더 받는다. 검사 명령이 없는 항목은 부모 대화에 묶인 작업 세션으로 실행하고 사람만 완료로 만든다. 앞 작업과 자리를 기다리는 `approved`는 닫지 않고 남긴다. `composition_changed`일 때는 예외(§54.2). 도구 수(5), `K >= 2` 사람 승인, `plan_sha` 결속은 바뀌지 않는다. 표지가 꺼져 있으면 이 절의 나머지 규칙 그대로다.
   - **정직한 4-힌트 `annotations`:** 읽기 2종(`get_project_status`, `read_worker_digest`)은 `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`, 쓰기 3종(`start_session`, `message_session`, `plan_slices`)은 `readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false`를 선언한다.
   - **단일 봉투 및 이중 응답:** 모든 도구 응답은 `{schema, ok, error, data}` 단일 봉투를 사용하며 `structuredContent`와 `content[0].text`를 함께 반환한다.
@@ -2424,7 +2425,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 - **REST · WebSocket 경로.**
   - `GET /api/sessions/:sid/live-surfaces`: 세션의 실행 화면 목록과 모바일 단일 화면 강제 여부(`mobileSingleSurfaceEnforced`).
-  - `POST /api/sessions/:sid/live-surfaces`: 실행 화면 생성(`CreateLiveSurfaceRequest`: `kind`, 선택 `targetId`·`viewerMode`·`maxFps`(1–30)·`url`(Chrome 전용)).
+  - `POST /api/sessions/:sid/live-surfaces`: 실행 화면 생성(`CreateLiveSurfaceRequest`: `kind`, 선택 `targetId`·`viewerMode`·`maxFps`(1–30)·`url`(Chrome 전용)). 동일 `(kind, normalized targetId)`를 이미 다른 surface가 점유 중이면 타 세션·프로젝트 식별자를 노출하지 않는 `409 in_use`로 거절한다. 세션 또는 프로젝트가 보관 상태면 각각 `409 session_archived`·`409 project_archived`로 거절한다(제한된 모바일 스코프는 스코프 밖 대상을 먼저 `404`로 가린다).
   - `GET /api/live-surfaces/:id`: 단건 상태 조회(`LiveSurfaceSummary`).
   - `DELETE /api/live-surfaces/:id`: 실행 화면 종료·정리.
   - `POST /api/live-surfaces/:id/ticket`: 전용 단기 티켓 발급(`LiveSurfaceTicketResponse`: `ticket`, `wsPath`, `expiresAt`, `ttlSecs: 30`, `ticketScope: "live_surface"`, `canControl`). `mobile:readonly`는 허용 프로젝트 활성 세션에 한해 `canControl: false` 관측 전용 티켓만 발급한다.
@@ -2443,7 +2444,8 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 - **백프레셔와 제어권 펜싱.**
   - 대상 기기·브라우저당 캡처 파이프라인은 하나만 둔다.
   - 뷰어별 `frame.ack` 기반 최신 1장(`maxInFlightFrames: 1`)만 유지하고 중간 프레임은 버린다. 오래된 `generation` 또는 일치하지 않는 `frameSeq`에 대한 `ack`는 현재 대기 프레임을 해제하지 않는다.
-  - 백그라운드·접힘 시 자동 일시정지하며, 활성 뷰어가 `0`이면 `2000ms` 안에 캡처를 중단한다.
+  - 백그라운드·접힘 시 자동 일시정지하며, 활성 뷰어가 `0`이면 `2000ms` 안에 캡처를 중단한다. 생성 뒤 뷰어가 한 번도 붙지 않으면 티켓 유효기간(`30`초) 유예 후 자동 해제해 기기 점유가 고착되지 않게 한다.
+  - 세션 보관·삭제, 프로젝트 보관, `start-fresh` 역할 세션 교체 시 해당 세션에 묶인 실행 화면과 워크벤치 브라우저를 자동 정리한다. 기기 점유 해제는 티켓 철회·리스 해제·종료 브로드캐스트 완료 뒤에 수행한다.
   - 제어권은 단일 배타 임대(`controlEpoch`)로 관리한다. `input`의 `controlEpoch`가 없거나(`None`) 현재 임대 세대와 다르면 fail-closed로 거절(`stale_control_epoch`)한다.
 - **모바일·로컬 서버 화면 정책 (소유자 결정).**
   - 모바일에서는 한 번에 활성 실행 화면 1개(`One device open`, `mobile_single`)만 연다. 기기 전환은 기존 스트림을 교체하거나 일시정지하며 시트·덮는 화면을 겹쳐 쌓지 않는다. 입력창 위 칩 문구(`docs/design/nara/mirror.js`)는 세션에 열린 화면 수를 함께 보여 줄 수 있다.

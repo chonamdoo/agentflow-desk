@@ -89,6 +89,10 @@ impl<'a> Batch2Context<'a> {
             af_projector: server.and_then(|state| state.af_projector.clone()),
             af_cli_probe: server.map(|state| Arc::clone(&state.af_cli_probe)),
             pty_sessions: server.map(|state| Arc::clone(&state.batch4_state.pty_sessions)),
+            session_cleanup: server.map(|state| {
+                Arc::clone(&state.batch3_state)
+                    as Arc<dyn crate::features::af_cli::context::ProjectArchiveCleanup>
+            }),
             publish_credential: server.and_then(|state| state.publish_credential.clone()),
             composition_locks: Arc::clone(&self.state.composition_locks),
             csp_host: self.csp_host,

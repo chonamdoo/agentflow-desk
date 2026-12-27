@@ -27,6 +27,52 @@ pub trait MobileTokenVerifier: Send + Sync {
     fn verify_cds_token(&self, token: &str) -> Option<VerifiedMobileSession>;
 }
 
+pub type ProjectArchiveCleanupFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+
+pub trait ProjectArchiveCleanup: Send + Sync {
+    fn cleanup_archived_project<'a>(
+        &'a self,
+        db: Arc<DeskDb>,
+        project_id: String,
+        pre_sids: Vec<String>,
+    ) -> ProjectArchiveCleanupFuture<'a>;
+}
+
+pub async fn archive_project_and_cleanup(
+    db: &Arc<DeskDb>,
+    project_id: &str,
+    cleanup: Option<&dyn ProjectArchiveCleanup>,
+    on_archived: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<(), af_desk_db::DbError> {
+    let pid_pre = project_id.to_owned();
+    let pre_sids = match crate::http_primitives::run_db(db, move |db| {
+        Ok(db
+            .list_sessions(Some(&pid_pre), None, None, true)?
+            .into_iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>())
+    })
+    .await
+    {
+        Ok(ids) => ids,
+        Err(err) => {
+            eprintln!("project archive: failed to pre-list sessions for {project_id}: {err}");
+            Vec::new()
+        }
+    };
+    let pid_arch = project_id.to_owned();
+    crate::http_primitives::run_db(db, move |db| db.archive_project(&pid_arch)).await?;
+    if let Some(cb) = on_archived {
+        cb();
+    }
+    if let Some(hook) = cleanup {
+        hook.cleanup_archived_project(Arc::clone(db), project_id.to_owned(), pre_sids)
+            .await;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct DiagnosticsState {
     pub enabled: bool,
@@ -52,6 +98,7 @@ pub struct AfHttpContext<'a> {
     pub af_projector: Option<Arc<AfProjector>>,
     pub af_cli_probe: Option<Arc<AfCliCapabilityProbe>>,
     pub pty_sessions: Option<Arc<crate::pty_registry::PtySessionRegistry>>,
+    pub session_cleanup: Option<Arc<dyn ProjectArchiveCleanup>>,
     pub publish_credential: Option<Arc<PublishCredentialHandle>>,
     pub composition_locks: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
     pub csp_host: Option<&'a str>,

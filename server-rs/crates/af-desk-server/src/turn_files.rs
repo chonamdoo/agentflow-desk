@@ -90,6 +90,12 @@ pub struct FileEvidence {
     pending_acp: std::collections::BTreeMap<String, (Action, State)>,
 }
 
+impl FileEvidence {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.pending_acp.is_empty() && !self.truncated
+    }
+}
+
 fn field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key)?.as_str()
 }

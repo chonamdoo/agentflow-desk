@@ -1722,7 +1722,7 @@ pub fn sanitize_bounded_todo_token(raw: &str, max_chars: usize) -> Option<String
     Some(trimmed.to_string())
 }
 
-fn passthrough_or_sanitize_todo_token(raw: &str, max_chars: usize) -> Option<String> {
+pub fn passthrough_or_sanitize_todo_token(raw: &str, max_chars: usize) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;

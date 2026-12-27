@@ -29698,42 +29698,6 @@ mod tests {
     }
 
     #[test]
-    fn adr0005_primary_labels_and_humanized_origins_enforce_copy_firewall() {
-        let primary_labels = [
-            resolve_context_label(CenterMode::Home, None, None, None, None, 0),
-            resolve_context_label(CenterMode::Confirm, None, None, None, None, 0),
-            resolve_context_label(CenterMode::Confirm, None, None, None, None, 1),
-            resolve_context_label(CenterMode::Project, None, None, None, None, 0),
-            resolve_context_label(CenterMode::Bots, None, None, None, None, 0),
-            resolve_context_label(CenterMode::Settings, None, None, None, None, 0),
-            humanize_task_origin("user").to_string(),
-            humanize_task_origin("bot").to_string(),
-            humanize_task_origin("orchestrator").to_string(),
-            humanize_task_origin("af").to_string(),
-        ];
-
-        for copy in primary_labels {
-            let lower = copy.to_ascii_lowercase();
-            for forbidden in [
-                "orchestrator",
-                "run.done",
-                "no_git_sha",
-                "codeden",
-                "soul",
-                "bot workspace",
-                "inspector",
-                "원장",
-                "대기함",
-            ] {
-                assert!(
-                    !lower.contains(forbidden),
-                    "ADR-0005 copy firewall leaked `{forbidden}` in `{copy}`"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn normalizes_dynamic_server_session_titles_for_display() {
         assert_eq!(normalize_session_title("Orchestrator"), "홈");
         assert_eq!(

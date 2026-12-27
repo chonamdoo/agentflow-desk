@@ -1246,22 +1246,6 @@ pub struct AfState {
     pub attach: Option<AfAttachState>,
 }
 
-impl AfState {
-    /// Looks up the PR head commit SHA for a given `af` run strictly from the `af` projection.
-    pub fn pr_sha_for_run(&self, run_id: &str) -> Option<String> {
-        for proj in &self.projects {
-            for pr in proj.pr_rows() {
-                if pr.run.as_deref() == Some(run_id)
-                    && let Some(sha) = pr.sha.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                {
-                    return Some(sha.to_string());
-                }
-            }
-        }
-        None
-    }
-}
-
 fn deserialize_event_ts<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,

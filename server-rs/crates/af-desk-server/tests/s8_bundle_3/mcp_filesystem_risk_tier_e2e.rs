@@ -347,6 +347,16 @@ fn assert_launch_excludes_filesystem(
             }
             TurnTransport::OneShotCli { .. } => panic!("agy must use AcpSession"),
         },
+        #[cfg(feature = "synthetic-provider")]
+        SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+            let args = &transport.spawn_spec().args;
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a == "--mcp-config" || a.contains("mcp_servers.filesystem")),
+                "{provider:?} {isolation:?} must not attach filesystem mcp: {args:?}"
+            );
+        }
     }
 }
 

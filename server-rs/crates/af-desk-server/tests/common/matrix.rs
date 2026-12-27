@@ -101,8 +101,28 @@ pub const fn worker_preset_index(preset: WorkerAutonomyPreset) -> usize {
     }
 }
 
-pub fn af_delegation_providers() -> Vec<SupportedProvider> {
+pub fn matrix_providers() -> Vec<SupportedProvider> {
     SupportedProvider::ALL
+        .into_iter()
+        .filter(|p| {
+            #[cfg(feature = "synthetic-provider")]
+            {
+                !matches!(
+                    p,
+                    SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal
+                )
+            }
+            #[cfg(not(feature = "synthetic-provider"))]
+            {
+                let _ = p;
+                true
+            }
+        })
+        .collect()
+}
+
+pub fn af_delegation_providers() -> Vec<SupportedProvider> {
+    matrix_providers()
         .into_iter()
         .filter(|p| p.descriptor().capabilities.af_coding_delegation)
         .collect()
@@ -148,7 +168,8 @@ pub struct D3bRow {
 }
 
 pub fn d1_pairwise_rows() -> Vec<D1Row> {
-    let provider_len = SupportedProvider::ALL.len();
+    let providers = matrix_providers();
+    let provider_len = providers.len();
     let role_len = SessionRoleAxis::ALL.len();
     let trigger_len = SessionTrigger::ALL.len();
     let when_busy_len = WhenBusyMode::ALL.len();
@@ -156,7 +177,7 @@ pub fn d1_pairwise_rows() -> Vec<D1Row> {
     for (f, &fault) in D1Fault::ALL.iter().enumerate() {
         for (a, &autonomy) in SessionAutonomy::ALL.iter().enumerate() {
             rows.push(D1Row {
-                provider: SupportedProvider::ALL[(a + (provider_len - 1) * f) % provider_len],
+                provider: providers[(a + (provider_len - 1) * f) % provider_len],
                 role: SessionRoleAxis::ALL[(a + f / role_len) % role_len],
                 autonomy,
                 trigger: SessionTrigger::ALL[(a / trigger_len + f) % trigger_len],
@@ -169,9 +190,10 @@ pub fn d1_pairwise_rows() -> Vec<D1Row> {
 }
 
 pub fn d2a_pairwise_rows() -> Vec<D2aRow> {
-    let mut rows = Vec::with_capacity(D2aFault::ALL.len() * SupportedProvider::ALL.len());
+    let providers = matrix_providers();
+    let mut rows = Vec::with_capacity(D2aFault::ALL.len() * providers.len());
     for (f, &fault) in D2aFault::ALL.iter().enumerate() {
-        for (p, &provider) in SupportedProvider::ALL.iter().enumerate() {
+        for (p, &provider) in providers.iter().enumerate() {
             rows.push(D2aRow {
                 provider,
                 origin: BotOriginAxis::ALL[(p + f) % BotOriginAxis::ALL.len()],
@@ -184,10 +206,11 @@ pub fn d2a_pairwise_rows() -> Vec<D2aRow> {
 }
 
 pub fn d2b_pairwise_rows() -> Vec<D2bRow> {
+    let providers = matrix_providers();
     let send_len = RoomSendMode::ALL.len();
     let fault_len = D2bFault::ALL.len();
-    let mut rows = Vec::with_capacity(SupportedProvider::ALL.len() * RoomModeAxis::ALL.len());
-    for (p, &provider) in SupportedProvider::ALL.iter().enumerate() {
+    let mut rows = Vec::with_capacity(providers.len() * RoomModeAxis::ALL.len());
+    for (p, &provider) in providers.iter().enumerate() {
         for (k, &room_mode) in RoomModeAxis::ALL.iter().enumerate() {
             rows.push(D2bRow {
                 provider,
@@ -255,7 +278,7 @@ impl SafetyPin {
 
 pub fn class_a_safety_pins() -> Vec<SafetyPin> {
     let mut pins = Vec::with_capacity(TOTAL_PIN_ROWS);
-    for p in SupportedProvider::ALL {
+    for p in matrix_providers() {
         for a in SessionAutonomy::ALL {
             let clamped = a != SessionAutonomy::Full;
             pins.push(SafetyPin::T1UnattendedClamp(p, a, clamped));
@@ -292,6 +315,10 @@ pub fn verify_production_enum_exhaustiveness() {
         let can_delegate = match p {
             SupportedProvider::Claude | SupportedProvider::Codex => true,
             SupportedProvider::Agy => false,
+            #[cfg(feature = "synthetic-provider")]
+            SupportedProvider::Synthetic => true,
+            #[cfg(feature = "synthetic-provider")]
+            SupportedProvider::SyntheticLocal => false,
         };
         assert_eq!(
             p.descriptor().capabilities.af_coding_delegation,

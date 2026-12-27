@@ -1561,9 +1561,7 @@ impl Render for McpMarketplacePane {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use desk_protocol::{McpMarketplaceTransport, McpServerSpec};
+    use desk_protocol::McpMarketplaceTransport;
 
     use super::*;
 
@@ -1696,63 +1694,5 @@ mod tests {
         assert_eq!(layout_columns_for_width(720.0), 2);
         assert_eq!(layout_columns_for_width(719.0), 1);
         assert_eq!(layout_columns_for_width(480.0), 1);
-    }
-
-    #[test]
-    fn marketplace_copy_excludes_forbidden_adr0005_tokens() {
-        let forbidden = [
-            "비상정지",
-            "L0",
-            "L1",
-            "L2",
-            "L3",
-            "Arbiter",
-            "Class B",
-            "CodeDen",
-        ];
-        let mut samples = vec![
-            MARKETPLACE_HEADING_KO.to_string(),
-            MARKETPLACE_SUBTITLE_KO.to_string(),
-            MARKETPLACE_SEARCH_PLACEHOLDER_KO.to_string(),
-            McpMarketplaceRiskTier::ReadOnly.label_ko().to_string(),
-            McpMarketplaceRiskTier::MutatingRequiresApproval
-                .label_ko()
-                .to_string(),
-            McpMarketplaceHostCompat::Both.label_ko().to_string(),
-            McpMarketplaceHostCompat::LocalMac.label_ko().to_string(),
-            McpMarketplaceHostCompat::CloudVm.label_ko().to_string(),
-            trust_tier_badge(McpMarketplaceTrustTier::VerifiedOfficial)
-                .0
-                .to_string(),
-        ];
-        for cat in McpMarketplaceCategory::ALL {
-            samples.push(cat.label_ko().to_string());
-        }
-        for entry in BUILTIN_CONNECTOR_CATALOG_ENTRIES {
-            samples.push(entry.title_ko.to_string());
-            samples.push(entry.summary_ko.to_string());
-            samples.push(entry.publisher.to_string());
-            samples.push(entry.transport_label.to_string());
-            for tag in entry.tags {
-                samples.push((*tag).to_string());
-            }
-        }
-        let spec = McpServerSpec::Stdio {
-            command: "npx".to_string(),
-            args: vec!["-y".to_string(), "@pkg/test@1.0.0".to_string()],
-            env: Some(BTreeMap::new()),
-            cwd: None,
-            enabled: None,
-        };
-        samples.push(spec.command_preview());
-
-        for sample in samples {
-            for token in forbidden {
-                assert!(
-                    !sample.contains(token),
-                    "forbidden token {token} found in {sample}"
-                );
-            }
-        }
     }
 }

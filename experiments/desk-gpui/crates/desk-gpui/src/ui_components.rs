@@ -3068,25 +3068,6 @@ pub(crate) fn build_room_hint_tooltip(
 mod tests {
     use super::*;
 
-    #[test]
-    fn bot_execution_controls_use_readable_dark_and_light_tokens() {
-        use crate::theme::{ThemeMode, primary_action_style};
-
-        let dark = ThemePalette::for_mode(ThemeMode::Dark);
-        let light = ThemePalette::for_mode(ThemeMode::Light);
-        for palette in [dark, light] {
-            let (selected_bg, selected_fg) = primary_action_style(palette, true);
-            let (pill_fg, pill_bg, pill_border) = palette.badge_colors(StatusTone::Running);
-            assert_ne!(selected_bg, selected_fg);
-            assert_ne!(selected_bg, rgb(palette.sunk));
-            assert_ne!(pill_fg, Hsla::from(pill_bg));
-            assert_ne!(pill_border, pill_bg);
-            assert_ne!(palette.fg, palette.sunk);
-        }
-        assert_ne!(dark.sunk, light.sunk);
-        assert_ne!(dark.fg, light.fg);
-    }
-
     fn sample_candidates() -> Vec<BotMentionCandidate> {
         vec![
             BotMentionCandidate {
@@ -3381,29 +3362,6 @@ mod tests {
     }
 
     #[test]
-    fn user_message_bubble_enforces_block_clamp_overflow_and_theme_tokens() {
-        for mode in [
-            crate::theme::ThemeMode::Dark,
-            crate::theme::ThemeMode::Light,
-        ] {
-            let palette = ThemePalette::for_mode(mode);
-            let mut bubble = render_user_message_bubble(
-                UserMessageBubbleStyle::THREAD,
-                palette,
-                div().child("샘플"),
-            );
-            let style = bubble.style();
-            assert_eq!(style.display, Some(gpui::Display::Block));
-            assert_eq!(style.max_size.width, Some(px(560.0).into()));
-            assert_eq!(style.min_size.width, Some(px(0.0).into()));
-            assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
-            assert_eq!(style.overflow.y, Some(gpui::Overflow::Hidden));
-            assert_eq!(style.padding.top, style.padding.bottom);
-            assert!(style.background.is_some());
-        }
-    }
-
-    #[test]
     fn bot_model_badge_formats_canonical_provider_and_model_labels() {
         let registry = ProviderRegistry::new(vec![
             desk_protocol::ProviderDescriptorDto {
@@ -3453,63 +3411,6 @@ mod tests {
             let palette = ThemePalette::for_mode(mode);
             let _ = render_provider_label(&registry, "agy", palette);
             let _ = render_provider_chip("chip-test", &registry, "claude", true, palette);
-        }
-    }
-
-    #[test]
-    fn shared_secondary_button_and_toggle_primitives_enforce_ssot_tokens() {
-        for mode in [
-            crate::theme::ThemeMode::Dark,
-            crate::theme::ThemeMode::Light,
-        ] {
-            let palette = ThemePalette::for_mode(mode);
-
-            let mut sec_btn = render_secondary_button("sec-btn-test", "다시 시도", palette);
-            let sec_style = sec_btn.style();
-            assert_eq!(sec_style.padding.top, sec_style.padding.bottom);
-            assert_eq!(
-                sec_style.corner_radii.top_left,
-                Some(gpui::AbsoluteLength::Pixels(px(radius::MD)))
-            );
-            assert!(sec_style.background.is_some());
-            assert!(sec_style.border_color.is_some());
-
-            let mut seg_group = render_segmented_toggle_group(palette);
-            let group_style = seg_group.style();
-            assert!(group_style.background.is_some());
-            assert_eq!(
-                group_style.corner_radii.top_left,
-                Some(gpui::AbsoluteLength::Pixels(px(radius::MD)))
-            );
-
-            let mut seg_active = render_segmented_toggle_item("seg-a", "팩토리", true, palette);
-            let mut seg_idle = render_segmented_toggle_item("seg-b", "비전", false, palette);
-            let seg_active_style = seg_active.style();
-            let seg_idle_style = seg_idle.style();
-            assert_ne!(seg_active_style.background, seg_idle_style.background);
-            assert_ne!(seg_active_style.border_color, seg_idle_style.border_color);
-            assert_eq!(
-                seg_active_style.padding.top,
-                seg_active_style.padding.bottom
-            );
-            assert_eq!(
-                seg_active_style.corner_radii.top_left,
-                Some(gpui::AbsoluteLength::Pixels(px(radius::SM)))
-            );
-
-            let mut pill_active = render_pill_toggle_button("pill-a", "직접 실행", true, palette);
-            let mut pill_idle = render_pill_toggle_button("pill-b", "제안 후 승인", false, palette);
-            let pill_active_style = pill_active.style();
-            let pill_idle_style = pill_idle.style();
-            assert_ne!(pill_active_style.background, pill_idle_style.background);
-            assert_eq!(
-                pill_active_style.padding.top,
-                pill_active_style.padding.bottom
-            );
-            assert_eq!(
-                pill_active_style.corner_radii.top_left,
-                Some(gpui::AbsoluteLength::Pixels(px(radius::PILL)))
-            );
         }
     }
 

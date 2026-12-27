@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import type { BotsStatusPayload } from "@/components/bots/bots-api";
 import { isMockMode, serverOrigin } from "@/lib/api";
+import { BOTS_STATUS_KEY } from "@/lib/bots-status-key";
 
-export const BOTS_STATUS_KEY = ["shell", "bots-status"] as const;
+export { BOTS_STATUS_KEY };
 export const LIVE_BOTS_STATUS = !isMockMode && import.meta.env.MODE !== "test";
 
 async function fetchShellBotsStatus(): Promise<BotsStatusPayload> {
