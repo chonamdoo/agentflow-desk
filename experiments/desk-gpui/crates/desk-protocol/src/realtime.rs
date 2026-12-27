@@ -254,6 +254,11 @@ pub enum RealtimeNotice {
         approval_id: Option<String>,
         event_type: String,
     },
+    SessionSecretRequestUpdated {
+        session_id: String,
+        request_id: Option<String>,
+        status: crate::secret_requests::SecretRequestStatus,
+    },
     SessionQueueUpdated {
         session_id: String,
         message_id: Option<String>,
@@ -1462,6 +1467,22 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
                 .into_iter()
                 .collect()
         }
+        "session.secret_request.updated" => extract_non_empty_str(payload, &["sessionId"])
+            .or_else(|| {
+                raw.session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .map(|session_id| RealtimeNotice::SessionSecretRequestUpdated {
+                session_id,
+                request_id: extract_non_empty_str(payload, &["requestId"]),
+                status: serde_json::from_value(payload["status"].clone())
+                    .unwrap_or(crate::secret_requests::SecretRequestStatus::Unknown),
+            })
+            .into_iter()
+            .collect(),
         ty @ ("session.queue.added"
         | "session.queue.updated"
         | "session.queue.sent_now"

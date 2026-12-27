@@ -74,6 +74,12 @@ screens! {
         frame: Center,
         required: [Typical, Blocked],
     },
+    ThreadSecretRequest => {
+        key: "thread.secret-request",
+        entries: fixtures::thread_secret_request::ENTRIES,
+        frame: Center,
+        required: [Typical, Busy, Blocked],
+    },
     TodoList => {
         key: "thread.todo-list",
         entries: fixtures::todo_list::ENTRIES,
@@ -675,7 +681,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
 });
 
 navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {
-    Chat => [ThreadComposer, ThreadWorkingCard, ThreadApprovals, TodoList, CompletionCheck],
+    Chat => [ThreadComposer, ThreadWorkingCard, ThreadApprovals, ThreadSecretRequest, TodoList, CompletionCheck],
     TasksPr => [],
     Qa => [QaPane, QaBrowserPanel],
 });

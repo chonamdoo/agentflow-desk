@@ -82,6 +82,7 @@ use crate::host_pool::{
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::{NewSessionSubmit, StarterIssueRevalidationRequest};
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
+use crate::secret_request_card::{SecretAnswerTicket, SecretRequestFailure, SecretRequestLoad};
 use crate::server_host::leftover::keep_or_replace;
 use crate::server_host::{
     ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
@@ -556,6 +557,17 @@ pub enum BackendMsg {
         >,
     },
     SessionToolApprovalChanged {
+        session_id: String,
+    },
+    SecretRequestsLoaded {
+        load: SecretRequestLoad,
+        result: Result<Vec<desk_protocol::SecretRequest>, SecretRequestFailure>,
+    },
+    SecretRequestAnswered {
+        ticket: SecretAnswerTicket,
+        result: Result<desk_protocol::SecretRequestStatus, SecretRequestFailure>,
+    },
+    SessionSecretRequestChanged {
         session_id: String,
     },
     SessionQueueLoaded {
@@ -1600,6 +1612,9 @@ impl BackendMsg {
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::InboxRechecked { .. }
                 | Self::ToolApprovalsLoaded { .. }
+                | Self::SecretRequestsLoaded { .. }
+                | Self::SecretRequestAnswered { .. }
+                | Self::SessionSecretRequestChanged { .. }
                 | Self::AllToolApprovalsLoaded { .. }
                 | Self::ToolApprovalDecided { .. }
                 | Self::SessionToolApprovalChanged { .. }
@@ -4506,6 +4521,51 @@ impl BackendController {
                 });
             let _ = tx
                 .send(BackendMsg::ToolApprovalDecided { approval, result })
+                .await;
+        });
+    }
+
+    pub fn load_secret_requests(&self, load: SecretRequestLoad) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::SecretRequestsLoaded {
+                load,
+                result: Err(SecretRequestFailure::Unconfirmed),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .list_secret_requests(&load.session_id)
+                .await
+                .map_err(|err| SecretRequestFailure::from(&err));
+            let _ = tx
+                .send(BackendMsg::SecretRequestsLoaded { load, result })
+                .await;
+        });
+    }
+
+    pub fn answer_secret_request(
+        &self,
+        ticket: SecretAnswerTicket,
+        answer: desk_protocol::SecretRequestAnswer,
+    ) {
+        let tx = self.scoped_tx(ticket.connection_generation);
+        let Some(client) = self.client_for_view(ticket.connection_generation) else {
+            let _ = tx.try_send(BackendMsg::SecretRequestAnswered {
+                ticket,
+                result: Err(SecretRequestFailure::NotSaved),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .answer_secret_request(&ticket.session_id, &ticket.request_id, answer)
+                .await
+                .map(|answered| answered.status)
+                .map_err(|err| SecretRequestFailure::from(&err));
+            let _ = tx
+                .send(BackendMsg::SecretRequestAnswered { ticket, result })
                 .await;
         });
     }
@@ -14637,6 +14697,12 @@ pub fn map_realtime_notice_to_backend_msg(
             connection,
             msg: Box::new(BackendMsg::SessionToolApprovalChanged { session_id }),
         }),
+        RealtimeNotice::SessionSecretRequestUpdated { session_id, .. } => {
+            Some(BackendMsg::Scoped {
+                connection,
+                msg: Box::new(BackendMsg::SessionSecretRequestChanged { session_id }),
+            })
+        }
         RealtimeNotice::SessionQueueUpdated {
             session_id, reason, ..
         } => Some(BackendMsg::Scoped {
@@ -16891,6 +16957,57 @@ mod tests {
                 ..
             }) if project_id == "p-on"
         ));
+    }
+
+    #[test]
+    fn secret_request_answer_is_never_sent_to_a_replacement_connection() {
+        use crate::secret_request_card::{SecretRequestGate, SecretRequests};
+
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(runtime.clone(), tx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let client = DeskClient::new(DeskConfig::new(server, "t".repeat(32)).unwrap()).unwrap();
+        let answer = |generation: u64| {
+            let gate = SecretRequestGate {
+                connected: true,
+                visible: true,
+                ..SecretRequestGate::default()
+            };
+            let mut card = SecretRequests::default();
+            let load = card.sync(Some("s-1"), generation, gate, None).unwrap();
+            let request = serde_json::from_value(serde_json::json!({
+                "requestId": "a",
+                "sessionId": "s-1",
+                "turnId": "turn-a",
+                "label": "배포 키",
+                "reason": "",
+                "fields": [{ "name": "key", "label": "API 키" }],
+                "status": "pending",
+                "templateId": "af.secret.request"
+            }))
+            .unwrap();
+            card.loaded(&load, Ok(vec![request]));
+            let (ticket, answer) = card.begin_decline().unwrap();
+            assert_eq!(ticket.connection_generation, generation);
+            backend.answer_secret_request(ticket, answer);
+            runtime.block_on(async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            });
+            listener.accept().is_ok()
+        };
+        let old = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        let new = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        assert!(!answer(old));
+        assert!(rx.try_recv().is_err());
+        assert!(answer(new));
     }
 
     #[test]
@@ -19613,6 +19730,11 @@ Idle: 2
                 session_id: "s-1".to_string(),
                 approval_id: None,
                 event_type: "session.tool_approval.created".to_string(),
+            },
+            RealtimeNotice::SessionSecretRequestUpdated {
+                session_id: "s-1".to_string(),
+                request_id: None,
+                status: desk_protocol::SecretRequestStatus::Pending,
             },
             RealtimeNotice::SessionQueueUpdated {
                 session_id: "s-1".to_string(),

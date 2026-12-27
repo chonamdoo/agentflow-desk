@@ -14,6 +14,7 @@ pub mod session_tool_approvals;
 pub mod slash_commands;
 #[path = "turn_diff.rs"]
 mod turn_diff;
+use crate::secret_request_card::SecretRequestCard;
 use crate::theme::{border, component_size, dim};
 use crate::ui_components::{
     render_fill_column_clip, render_note_panel, render_ui_title_semibold, render_wrap_row_between,
@@ -2576,6 +2577,7 @@ pub struct ThreadPane {
     pub pending_approvals: Vec<InboxItemView>,
     pub folded_approvals: Vec<FoldedApprovalRecord>,
     tool_approvals: ToolApprovals,
+    pub(crate) secret_requests: Entity<SecretRequestCard>,
     on_decide_tool_approval: Option<ToolApprovalDecideHandler>,
     pub queued_messages: Vec<QueuedMessageRecord>,
     preserved_queue_message_ids: HashSet<String>,
@@ -2792,6 +2794,13 @@ impl ThreadPane {
         on_interrupt: InterruptHandler,
         on_stop_session: StopSessionHandler,
     ) -> Self {
+        let focus_handle = cx.focus_handle().tab_stop(true);
+        let secret_requests = {
+            let return_focus = focus_handle.clone();
+            cx.new(|cx| SecretRequestCard::new(return_focus, cx))
+        };
+        cx.observe(&secret_requests, |_, _, cx| cx.notify())
+            .detach();
         let (a2ui_action_tx, a2ui_action_rx) = async_channel::unbounded::<A2UiThreadAction>();
         let a2ui_action_task = cx.spawn(async move |this, cx| {
             while let Ok(action) = a2ui_action_rx.recv().await {
@@ -2806,7 +2815,7 @@ impl ThreadPane {
             }
         });
         Self {
-            focus_handle: cx.focus_handle().tab_stop(true),
+            focus_handle,
             theme_mode: ThemeMode::Dark,
             display_lang: crate::ui_components::nara::NaraDisplayLang::Ko,
             completion_checks_available: false,
@@ -2847,6 +2856,7 @@ impl ThreadPane {
             pending_approvals: Vec::new(),
             folded_approvals: Vec::new(),
             tool_approvals: ToolApprovals::default(),
+            secret_requests,
             on_decide_tool_approval: None,
             queued_messages: Vec::new(),
             preserved_queue_message_ids: HashSet::new(),
@@ -10480,12 +10490,14 @@ impl Render for ThreadPane {
                 )
         } else {
             let pane_entity = cx.entity().clone();
-            let (top, bottom) =
-                if self.visible_subagents().is_some() && self.has_tool_approval_surface() {
-                    (space::S1U, space::S1U)
-                } else {
-                    (space::S4U, spacing::CHAT_TAIL_BREATHING_PX)
-                };
+            let (top, bottom) = if self.visible_subagents().is_some()
+                && (self.has_tool_approval_surface()
+                    || self.secret_requests.read(cx).shows_anything())
+            {
+                (space::S1U, space::S1U)
+            } else {
+                (space::S4U, spacing::CHAT_TAIL_BREATHING_PX)
+            };
             render_fill_column_clip()
                 .when_some(self.layout_probe.clone(), |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
@@ -11788,6 +11800,22 @@ impl Render for ThreadPane {
                     .bg(rgb(palette.bg))
                     .child(centered_reading_row(approvals_col)),
             );
+        }
+
+        if self.secret_requests.read(cx).shows_anything() {
+            let theme_mode = self.theme_mode;
+            self.secret_requests
+                .update(cx, |card, _| card.set_theme_mode(theme_mode));
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .pt(px(space::S2U))
+                    .bg(rgb(palette.bg))
+                    .child(centered_reading_row(self.secret_requests.clone())),
+            );
+        } else if self.secret_requests.focus_handle(cx).is_focused(window) {
+            self.focus_handle.focus(window);
         }
 
         let is_turn_active = self.sending() || can_interrupt_session(&self.session_status);

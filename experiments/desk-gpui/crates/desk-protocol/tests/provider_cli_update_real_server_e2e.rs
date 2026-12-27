@@ -12,6 +12,9 @@ use desk_protocol::{
 };
 use serde_json::json;
 
+#[path = "support/secret_requests_real_server.rs"]
+mod secret_requests_real_server;
+
 struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
