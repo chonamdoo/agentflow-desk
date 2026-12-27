@@ -9330,11 +9330,13 @@ impl DeskApp {
                     cx.notify();
                 });
                 self.thread_pane.update(cx, |pane, cx| {
-                    pane.work_items_device_read_only = false;
-                    pane.on_work_items_connection_reset();
+                    pane.reset_work_items_for_server_change();
                     cx.notify();
                 });
                 self.sync_thread_work_items_writable(cx);
+                if let Some(active_sid) = self.active_session_id.clone() {
+                    self.backend.load_session_work_items(active_sid);
+                }
                 let ready_client = self.backend.current_desk_client();
                 self.diff_pane.update(cx, |pane, cx| {
                     pane.set_workbench_client(ready_client, cx);
@@ -11356,7 +11358,8 @@ impl DeskApp {
                                 q.status == desk_protocol::ItemStatus::InProgress
                                     && !q.questions.is_empty()
                             });
-                        let (pane_was_active, new_settled_turn_item) =
+                        let snapshot_work_items_req_seq = self.backend.advance_work_items_req_seq();
+                        let (pane_was_active, new_settled_turn_item, should_refresh_history) =
                             self.thread_pane.update(cx, |pane, cx| {
                                 let same_pane_session =
                                     pane.session_id.as_deref() == Some(session_id.as_str());
@@ -11389,17 +11392,30 @@ impl DeskApp {
                                 pane.sync_last_user_prompt(payload.last_user_prompt);
                                 pane.work_items_connection_writable =
                                     self.surface_state.can_mutate();
-                                pane.apply_ordered_work_items(
+                                let prev_work_items = pane.work_items.clone();
+                                let applied_work_items = pane.apply_ordered_work_items(
                                     session_id.clone(),
                                     Some(payload.seq),
-                                    None,
-                                    payload.work_items,
+                                    Some(snapshot_work_items_req_seq),
+                                    payload.work_items.clone(),
                                 );
+                                let work_items_changed = prev_work_items != payload.work_items;
+                                let should_refresh_history = applied_work_items
+                                    && work_items_changed
+                                    && pane.work_items_history_open;
                                 pane.sync_working_timer(cx);
                                 pane.error_message = None;
                                 cx.notify();
-                                (pane_was_active, new_settled_turn_item)
+                                (
+                                    pane_was_active,
+                                    new_settled_turn_item,
+                                    should_refresh_history,
+                                )
                             });
+                        if should_refresh_history {
+                            self.backend
+                                .load_session_work_item_history(session_id.clone());
+                        }
                         if self.thread_transcript_user_questions != user_questions {
                             self.thread_transcript_user_questions = user_questions;
                             cx.notify();
@@ -11452,6 +11468,7 @@ impl DeskApp {
                 request_seq,
                 kind,
                 target_item_id,
+                idempotency_key,
                 result,
             } => {
                 if self.active_session_id.as_deref() != Some(session_id.as_str()) {
@@ -11470,6 +11487,7 @@ impl DeskApp {
                             request_seq,
                             kind,
                             target_item_id.as_deref(),
+                            idempotency_key.as_deref(),
                             result,
                         );
                         cx.notify();

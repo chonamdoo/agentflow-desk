@@ -116,8 +116,12 @@ pub mod state_journey_contract;
 pub mod state_journey_real_server;
 #[path = "../ui_layout_audit.rs"]
 pub mod ui_layout_audit;
+#[cfg(unix)]
 #[path = "../ux_reliability_layout.rs"]
 pub mod ux_reliability_layout;
+#[cfg(all(unix, feature = "gallery-observe"))]
+#[path = "../work_items_real_server_journey.rs"]
+pub mod work_items_real_server_journey;
 #[cfg(unix)]
 pub use crate::diff_pane::code_analysis::journey as lsp_real_server_journey;
 #[path = "../support/mac_settings_profiles.rs"]

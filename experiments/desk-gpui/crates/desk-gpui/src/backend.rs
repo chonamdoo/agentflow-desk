@@ -507,6 +507,7 @@ pub enum BackendMsg {
         request_seq: u64,
         kind: WorkItemsUpdateKind,
         target_item_id: Option<String>,
+        idempotency_key: Option<String>,
         result: Result<(Vec<SessionWorkItem>, Option<u64>), WorkItemOpError>,
     },
     WorkItemHistoryLoaded {
@@ -3315,6 +3316,10 @@ impl BackendController {
         });
     }
 
+    pub fn advance_work_items_req_seq(&self) -> u64 {
+        self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     pub fn load_session_work_items(&self, session_id: String) {
         self.load_session_work_items_with_kind(session_id, WorkItemsUpdateKind::Load);
     }
@@ -3332,6 +3337,7 @@ impl BackendController {
                 request_seq,
                 kind,
                 target_item_id: None,
+                idempotency_key: None,
                 result: Err(work_item_disconnected_error()),
             });
             return;
@@ -3348,6 +3354,7 @@ impl BackendController {
                     request_seq,
                     kind,
                     target_item_id: None,
+                    idempotency_key: None,
                     result: res,
                 })
                 .await;
@@ -3369,6 +3376,7 @@ impl BackendController {
                 request_seq,
                 kind: WorkItemsUpdateKind::Create,
                 target_item_id: None,
+                idempotency_key: Some(idempotency_key),
                 result: Err(work_item_disconnected_error()),
             });
             return;
@@ -3390,6 +3398,7 @@ impl BackendController {
                     request_seq,
                     kind: WorkItemsUpdateKind::Create,
                     target_item_id: None,
+                    idempotency_key: Some(idempotency_key),
                     result: res,
                 })
                 .await;
@@ -3445,6 +3454,7 @@ impl BackendController {
                 request_seq,
                 kind: WorkItemsUpdateKind::Transition,
                 target_item_id: Some(item_id),
+                idempotency_key: None,
                 result: Err(work_item_disconnected_error()),
             });
             return;
@@ -3468,6 +3478,7 @@ impl BackendController {
                     request_seq,
                     kind: WorkItemsUpdateKind::Transition,
                     target_item_id,
+                    idempotency_key: None,
                     result: res,
                 })
                 .await;
@@ -19559,6 +19570,7 @@ Idle: 2
             request_seq: 1,
             kind: WorkItemsUpdateKind::Load,
             target_item_id: None,
+            idempotency_key: None,
             result: Ok((Vec::new(), Some(5))),
         };
         let stale_history = BackendMsg::WorkItemHistoryLoaded {
