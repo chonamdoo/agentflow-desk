@@ -1268,6 +1268,7 @@ async fn dispatch_session_turn_action_locked_inner(
         } else {
             Vec::new()
         };
+        let mut pending_rotation_commit: Option<(String, i64, bool)> = None;
         let (role_guard, turn_grant) = if is_control {
             (None, None)
         } else {
@@ -1336,10 +1337,15 @@ async fn dispatch_session_turn_action_locked_inner(
                 )
                 && (db.session_has_client_message(&sid_c, &body)?
                     || crate::session_runner::calls_a_bot(db, &body)?);
+            let session_owner_initiator = db
+                .session_usage_attribution(&sid_c)
+                .ok()
+                .flatten()
+                .is_some_and(|attr| attr.initiator_kind == af_desk_db::UsageInitiatorKind::Owner);
             let actor_is_strict_owner = is_owner
+                && session_owner_initiator
                 && crate::policy_shadow::elevation_grant_for_actor(&actor_for_db)
                     == af_protocol::policy::ElevationGrant::Owner;
-            let mut pending_rotation_commit: Option<(String, i64, bool)> = None;
             if chat_account_unavailable
                 && !skip_chat_account_readiness
                 && actor_is_strict_owner
@@ -1446,20 +1452,6 @@ async fn dispatch_session_turn_action_locked_inner(
                     code: "account_unavailable",
                     message: crate::session_runner::CHAT_ACCOUNT_UNAVAILABLE.to_string(),
                 });
-            }
-            if let Some((fallback_id, expected_ver, has_prior_turns)) = pending_rotation_commit {
-                let swapped = db.compare_and_swap_session_account_for_rotation(
-                    &sid_c,
-                    expected_ver,
-                    &fallback_id,
-                    has_prior_turns.then_some("pending"),
-                )?;
-                if swapped.is_none() {
-                    return Err(DbError::Conflict {
-                        code: "account_switch_conflict",
-                        message: "Session account changed concurrently".to_string(),
-                    });
-                }
             }
             if crate::capability::misc::is_multi_account_login_available(
                 None,
@@ -1601,6 +1593,20 @@ async fn dispatch_session_turn_action_locked_inner(
         } else {
             None
         };
+        if let Some((fallback_id, expected_ver, has_prior_turns)) = pending_rotation_commit {
+            let swapped = db.compare_and_swap_session_account_for_rotation(
+                &sid_c,
+                expected_ver,
+                &fallback_id,
+                has_prior_turns.then_some("pending"),
+            )?;
+            if swapped.is_none() {
+                return Err(DbError::Conflict {
+                    code: "account_switch_conflict",
+                    message: "Session account changed concurrently".to_string(),
+                });
+            }
+        }
         let calls_bot = !is_control
             && selection.is_some()
             && crate::session_runner::calls_a_bot(db, &body)?;

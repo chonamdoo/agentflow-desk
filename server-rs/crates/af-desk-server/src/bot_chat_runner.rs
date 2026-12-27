@@ -5768,7 +5768,11 @@ async fn run_pass_with_failover_and_evidence(
         && !live_class_b_disabled
         && crate::account_failover::provider_supports_owner_auto_rotation(provider_caps)
         && live_settings.is_owner_auto_rotate_enabled(&norm_primary_provider);
-    let evidence_zero_side_effects = |ev: &TurnExecutionEvidence| ev.is_side_effect_free();
+    let evidence_zero_side_effects =
+        |ev: &TurnExecutionEvidence, sink: Option<&FileEvidenceSink>| {
+            ev.is_side_effect_free()
+                && sink.is_none_or(|fs| fs.lock().ok().is_some_and(|f| f.is_empty()))
+        };
     let mut attempted_account_ids: Vec<String> = Vec::new();
     if let Some(ref fid) = effective_failed_account {
         attempted_account_ids.push(fid.clone());
@@ -5782,18 +5786,22 @@ async fn run_pass_with_failover_and_evidence(
     let mut last_err = first_err;
     let mut last_evidence = first_evidence;
     let mut any_backup_attempted = false;
-    if owner_rotation_eligible && evidence_zero_side_effects(&last_evidence) {
+    if owner_rotation_eligible
+        && evidence_zero_side_effects(&last_evidence, primary_cli.file_sink.as_ref())
+    {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let data_dir_for_db = runtime.data_dir.clone();
-        let (accounts, windows) = run_db(&runtime.db, move |db| {
-            let mut accounts = db.list_provider_accounts().unwrap_or_default();
+        let Ok((accounts, _windows)) = run_db(&runtime.db, move |db| {
+            let mut accounts = db.list_provider_accounts()?;
             let probes = crate::provider_secrets_store::read_probes_map(&data_dir_for_db);
             crate::account_failover::merge_probe_snapshots_into_accounts(&mut accounts, &probes);
-            let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
+            let windows = db.usage_limits()?.windows;
             Ok((accounts, windows))
         })
         .await
-        .unwrap_or_default();
+        else {
+            return Err(Box::new((last_err, last_evidence)));
+        };
         let max_attempts = accounts.len().min(16);
         let mut attempts_done = 0usize;
         let mut current_cursor_account = effective_failed_account
@@ -5814,18 +5822,20 @@ async fn run_pass_with_failover_and_evidence(
                 break;
             }
             let data_dir_iter = runtime.data_dir.clone();
-            let (iter_accounts, iter_windows) = run_db(&runtime.db, move |db| {
-                let mut accounts = db.list_provider_accounts().unwrap_or_default();
+            let Ok((iter_accounts, iter_windows)) = run_db(&runtime.db, move |db| {
+                let mut accounts = db.list_provider_accounts()?;
                 let probes = crate::provider_secrets_store::read_probes_map(&data_dir_iter);
                 crate::account_failover::merge_probe_snapshots_into_accounts(
                     &mut accounts,
                     &probes,
                 );
-                let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
+                let windows = db.usage_limits()?.windows;
                 Ok((accounts, windows))
             })
             .await
-            .unwrap_or_else(|_| (accounts.clone(), windows.clone()));
+            else {
+                break;
+            };
             let candidates = crate::account_failover::ordered_rotation_candidates_for_provider(
                 &iter_accounts,
                 &norm_primary_provider,
@@ -5907,6 +5917,7 @@ async fn run_pass_with_failover_and_evidence(
                 attempted_account_ids.push(cand_id);
                 continue;
             }
+            let cand_auth_gen = acc.get("authGeneration").and_then(Value::as_i64);
             let Ok(resolved_runtime_env) = resolve_account_runtime_env_with_generation(
                 &runtime.db,
                 &runtime.data_dir,
@@ -5920,6 +5931,10 @@ async fn run_pass_with_failover_and_evidence(
                 attempted_account_ids.push(cand_id);
                 continue;
             };
+            if cand_auth_gen.is_some() && cand_auth_gen != resolved_runtime_env.auth_generation {
+                attempted_account_ids.push(cand_id);
+                continue;
+            }
             let backup_agy_env = if SupportedProvider::from_id(&norm_primary_provider)
                 .is_ok_and(|p| p.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome)
             {
@@ -6075,7 +6090,10 @@ async fn run_pass_with_failover_and_evidence(
                     last_err = b_err;
                     last_evidence = b_ev;
                     if !is_rate_limit_turn_error(&last_err)
-                        || !evidence_zero_side_effects(&last_evidence)
+                        || !evidence_zero_side_effects(
+                            &last_evidence,
+                            backup_cli.file_sink.as_ref(),
+                        )
                     {
                         break;
                     }

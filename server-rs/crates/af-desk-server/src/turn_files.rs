@@ -92,7 +92,7 @@ pub struct FileEvidence {
 
 impl FileEvidence {
     pub fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.pending_acp.is_empty()
+        self.files.is_empty() && self.pending_acp.is_empty() && !self.truncated
     }
 }
 
