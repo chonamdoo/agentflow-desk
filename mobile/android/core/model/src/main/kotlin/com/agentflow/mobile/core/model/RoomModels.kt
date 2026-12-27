@@ -700,6 +700,30 @@ sealed interface DeskRealtimeEvent {
         val reason: String?,
         override val timestampEpochMs: Long,
     ) : DeskRealtimeEvent
+
+    @Immutable
+    data class SessionLifecycleChanged(
+        val sessionId: String,
+        val projectId: String?,
+        val eventType: String,
+        val status: String? = null,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class BotUpdated(
+        val botId: String?,
+        val eventType: String,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
+    data class WorkspaceDomainUpdated(
+        val eventType: String,
+        val projectId: String?,
+        val sessionId: String?,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
 }
 
 fun formatProviderModelBadge(provider: String?, model: String?): String? {

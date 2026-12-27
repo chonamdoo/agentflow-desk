@@ -30,6 +30,7 @@ import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.time.Instant
 import javax.inject.Inject
+import kotlin.random.Random
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
@@ -117,9 +118,18 @@ data class LiveSurfaceUiState(
 private val TERMINAL_SURFACE_STATES: Set<LiveSurfaceState> = setOf(LiveSurfaceState.ENDED, LiveSurfaceState.ERROR)
 
 @HiltViewModel
-class LiveSurfaceViewModel @Inject constructor(
+class LiveSurfaceViewModel internal constructor(
     private val repository: LiveSurfaceRepository,
+    private val jitterRandom: () -> Double = { Random.nextDouble() },
 ) : ViewModel() {
+
+    @Inject
+    constructor(
+        repository: LiveSurfaceRepository,
+    ) : this(
+        repository = repository,
+        jitterRandom = { Random.nextDouble() },
+    )
     private val _state = MutableStateFlow(LiveSurfaceUiState())
     val state: StateFlow<LiveSurfaceUiState> = _state.asStateFlow()
 
@@ -1118,7 +1128,7 @@ class LiveSurfaceViewModel @Inject constructor(
             return
         }
         reconnectAttempt = attempt + 1
-        val delayMs = (BASE_RECONNECT_DELAY_MS shl attempt.coerceAtMost(4)).coerceAtMost(MAX_RECONNECT_DELAY_MS)
+        val delayMs = computeReconnectDelayMs(attempt)
         val expectedSessionGen = sessionGeneration
         val expectedStreamGen = streamGeneration
         _state.update {
@@ -1215,9 +1225,17 @@ class LiveSurfaceViewModel @Inject constructor(
         activeStream = null
     }
 
+    internal fun computeReconnectDelayMs(attempt: Int): Long {
+        val base = (BASE_RECONNECT_DELAY_MS shl attempt.coerceAtMost(4)).coerceAtMost(MAX_RECONNECT_DELAY_MS)
+        val safeUnit = jitterRandom().coerceIn(0.0, 1.0)
+        val multiplier = 1.0 + (safeUnit * 2.0 - 1.0) * RECONNECT_JITTER_FRACTION
+        return (base * multiplier).toLong().coerceIn(1L, MAX_RECONNECT_DELAY_MS)
+    }
+
     companion object {
         const val BASE_RECONNECT_DELAY_MS: Long = 1_000L
         const val MAX_RECONNECT_DELAY_MS: Long = 15_000L
+        const val RECONNECT_JITTER_FRACTION: Double = 0.2
         const val MAX_RECONNECT_ATTEMPTS: Int = 5
         const val IDLE_DELETE_REFRESH_DELAY_MS: Long = 2_500L
         private const val READ_ONLY_OPEN_MESSAGE: String = "이 휴대폰은 보기만 할 수 있어요. 화면은 허용한 컴퓨터에서 열어 주세요."

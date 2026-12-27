@@ -357,7 +357,7 @@ class LiveSurfaceViewModelAndUiTest {
     @Test
     fun disconnectSchedulesBackoffReconnectAndCancelsCleanlyOnClose() = runTest {
         val repo = FakeLiveSurfaceRepo(listOf(surface()))
-        val vm = LiveSurfaceViewModel(repo)
+        val vm = LiveSurfaceViewModel(repo, jitterRandom = { 0.5 })
         vm.attachSession("sess-1", capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
         runCurrent()
         vm.openOverlay()

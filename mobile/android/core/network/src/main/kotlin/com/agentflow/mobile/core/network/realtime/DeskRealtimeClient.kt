@@ -1,6 +1,7 @@
 package com.agentflow.mobile.core.network.realtime
 
 import com.agentflow.mobile.core.agui.AgUiEventParser
+import com.agentflow.mobile.core.agui.AgUiReconnectPolicy
 import com.agentflow.mobile.core.model.BotToolActivity
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomMessage
@@ -16,20 +17,30 @@ import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.core.network.interceptor.RealtimeConnectionIdStore
 import java.time.Instant
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.random.Random
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -530,7 +541,90 @@ object DeskRealtimeEventParser {
                 timestampEpochMs = timestampMs,
             )
 
+            "session.created",
+            "session.archived",
+            "session.finished",
+            "session.failed",
+            "session.needs_input",
+            "session.todo_plan.changed",
+            "session.pr_feedback",
+            "message.queued",
+            "message.dequeued",
+            "message.edited",
+            "agent.turn.started",
+            "conflict.resolved",
+            "checkpoint.created",
+            -> {
+                val sessionObj = payload["session"] as? JsonObject
+                DeskRealtimeEvent.SessionLifecycleChanged(
+                    sessionId = sessionObj?.optionalString("id")
+                        ?: payload.optionalString("sessionId")
+                        ?: envelopeSessionId.orEmpty(),
+                    projectId = payload.optionalString("projectId") ?: sessionObj?.optionalString("projectId"),
+                    eventType = type,
+                    status = sessionObj?.optionalString("status") ?: payload.optionalString("status"),
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "bot.created",
+            "bot.updated",
+            -> {
+                val botObj = payload["bot"] as? JsonObject
+                DeskRealtimeEvent.BotUpdated(
+                    botId = botObj?.optionalString("botId")
+                        ?: botObj?.optionalString("id")
+                        ?: payload.optionalString("botId"),
+                    eventType = type,
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
+            "projects.reordered",
+            "project.created",
+            "project.archived",
+            "project.removed",
+            "project.github_disconnected",
+            "github.updated",
+            "git.updated",
+            -> {
+                val projectObj = payload["project"] as? JsonObject
+                DeskRealtimeEvent.WorkspaceDomainUpdated(
+                    eventType = type,
+                    projectId = projectObj?.optionalString("id") ?: payload.optionalString("projectId"),
+                    sessionId = payload.optionalString("sessionId") ?: envelopeSessionId,
+                    timestampEpochMs = timestampMs,
+                )
+            }
+
             else -> when {
+                type.startsWith("session.queue.") -> DeskRealtimeEvent.SessionLifecycleChanged(
+                    sessionId = payload.optionalString("sessionId") ?: envelopeSessionId.orEmpty(),
+                    projectId = payload.optionalString("projectId"),
+                    eventType = type,
+                    status = payload.optionalString("status"),
+                    timestampEpochMs = timestampMs,
+                )
+                type.startsWith("bot.run.") -> {
+                    val botObj = payload["bot"] as? JsonObject
+                    DeskRealtimeEvent.BotUpdated(
+                        botId = botObj?.optionalString("botId")
+                            ?: botObj?.optionalString("id")
+                            ?: payload.optionalString("botId"),
+                        eventType = type,
+                        timestampEpochMs = timestampMs,
+                    )
+                }
+                type.startsWith("af.delegation.") ||
+                    type.startsWith("issue.") ||
+                    type.startsWith("pr.") ||
+                    type.startsWith("qa.") ||
+                    type.startsWith("factory.") -> DeskRealtimeEvent.WorkspaceDomainUpdated(
+                    eventType = type,
+                    projectId = payload.optionalString("projectId"),
+                    sessionId = payload.optionalString("sessionId") ?: envelopeSessionId,
+                    timestampEpochMs = timestampMs,
+                )
                 type.startsWith("bot.dashboard.") -> {
                     val botId = payload.optionalString("botId") ?: return null
                     DeskRealtimeEvent.BotDashboardChanged(
@@ -658,6 +752,9 @@ class DeskRealtimeClient(
     private val connectionIdStore: RealtimeConnectionIdStore? = null,
     private val initialReconnectDelayMs: Long = 1_000L,
     private val maxReconnectDelayMs: Long = 15_000L,
+    private val jitterRandom: () -> Double = { Random.nextDouble() },
+    private val hubScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    internal val eventBufferCapacity: Int = DEFAULT_EVENT_BUFFER_CAPACITY,
 ) {
     private val hostResourcesBus = MutableSharedFlow<TaggedHostResourcesEvent>(
         extraBufferCapacity = 32,
@@ -665,10 +762,53 @@ class DeskRealtimeClient(
     private val hostReconnectedBus = MutableSharedFlow<TaggedHostReconnectEvent>(
         extraBufferCapacity = 16,
     )
+    private val hubsLock = Any()
+    private val hubs = mutableMapOf<SharedStreamKey, SharedWsHub>()
+
+    private data class SharedStreamKey(
+        val wsUrl: String,
+        val bearerToken: String?,
+        val binding: HostBinding?,
+    ) {
+        override fun toString(): String =
+            "SharedStreamKey(wsUrl=$wsUrl, hasToken=${!bearerToken.isNullOrBlank()}, hasBinding=${binding != null})"
+    }
+
+    private sealed interface HubSignal {
+        data class Event(
+            val event: DeskRealtimeEvent,
+            val isInitialConnect: Boolean = false,
+            val isDisconnect: Boolean = false,
+            val rawConnectionId: String? = null,
+        ) : HubSignal
+        data object Terminated : HubSignal
+    }
+
+    private class SharedWsHub(
+        val key: SharedStreamKey,
+        val baseUrl: String,
+        bufferCapacity: Int,
+    ) {
+        val hubOwner = Any()
+        val stateLock = Any()
+        val events = MutableSharedFlow<HubSignal>(extraBufferCapacity = bufferCapacity.coerceAtLeast(1))
+        val terminated = CompletableDeferred<Unit>()
+        val isOpenFlow = MutableStateFlow(false)
+        var latestConnectionId: String? = null
+        var sessionPublisherCount: Int = 0
+        val unauthorizedCallbacks = CopyOnWriteArrayList<() -> Unit>()
+        val activeSocket = AtomicReference<WebSocket?>(null)
+        var refCount: Int = 0
+        @Volatile
+        var stopped: Boolean = false
+        var job: Job? = null
+    }
 
     fun hostResourcesEvents(): SharedFlow<TaggedHostResourcesEvent> = hostResourcesBus.asSharedFlow()
 
     fun hostReconnectedEvents(): SharedFlow<TaggedHostReconnectEvent> = hostReconnectedBus.asSharedFlow()
+
+    internal fun activeHubCount(): Int = synchronized(hubsLock) { hubs.size }
 
     fun clearConnectionId() {
         connectionIdStore?.clearAll()
@@ -722,6 +862,67 @@ class DeskRealtimeClient(
         allowConnectionId = allowConnectionId,
     ).buffer(Channel.UNLIMITED)
 
+    private fun acquireHub(
+        key: SharedStreamKey,
+        baseUrl: String,
+    ): SharedWsHub = synchronized(hubsLock) {
+        val existing = hubs[key]
+        if (existing != null && !existing.stopped) {
+            existing.refCount += 1
+            return@synchronized existing
+        }
+        val created = SharedWsHub(key = key, baseUrl = baseUrl, bufferCapacity = eventBufferCapacity)
+        created.refCount = 1
+        hubs[key] = created
+        created.job = hubScope.launch {
+            runHubLoop(created)
+        }
+        created
+    }
+
+    private fun resetHubConnectionState(hub: SharedWsHub, clearBinding: Boolean = false) {
+        synchronized(hub.stateLock) {
+            hub.isOpenFlow.value = false
+            hub.latestConnectionId = null
+            connectionIdStore?.clearForOwner(hub.hubOwner)
+            if (clearBinding) {
+                connectionIdStore?.clearForBinding(hub.key.binding)
+            }
+        }
+    }
+
+    private fun releaseHub(hub: SharedWsHub) {
+        val toCancelJob: Job?
+        val toCancelSocket: WebSocket?
+        synchronized(hubsLock) {
+            hub.refCount = (hub.refCount - 1).coerceAtLeast(0)
+            if (hub.refCount > 0 || hub.stopped) {
+                return
+            }
+            hub.stopped = true
+            if (hubs[hub.key] === hub) {
+                hubs.remove(hub.key)
+            }
+            toCancelJob = hub.job
+            toCancelSocket = hub.activeSocket.getAndSet(null)
+        }
+        resetHubConnectionState(hub)
+        toCancelSocket?.cancel()
+        toCancelJob?.cancel()
+    }
+
+    private fun markHubStopped(hub: SharedWsHub) {
+        synchronized(hubsLock) {
+            hub.stopped = true
+            if (hubs[hub.key] === hub) {
+                hubs.remove(hub.key)
+            }
+        }
+        resetHubConnectionState(hub)
+        hub.events.tryEmit(HubSignal.Terminated)
+        hub.terminated.complete(Unit)
+    }
+
     private fun observeStream(
         baseUrl: String,
         bearerToken: String?,
@@ -735,7 +936,113 @@ class DeskRealtimeClient(
         if (!bearerToken.isNullOrBlank() && !TailscaleHostValidator.isSecureForBearer(baseUrl)) {
             return@channelFlow
         }
+        val key = SharedStreamKey(
+            wsUrl = wsUrl,
+            bearerToken = bearerToken,
+            binding = binding,
+        )
+        val isSessionPublisher = publishConnectionId && allowConnectionId
+        var hub: SharedWsHub? = null
+        var callbackRegistered = false
+        var publisherRegistered = false
+        var collectorJob: Job? = null
+        try {
+            val acquired = acquireHub(key = key, baseUrl = baseUrl)
+            hub = acquired
+            acquired.unauthorizedCallbacks.add(onUnauthorized)
+            callbackRegistered = true
+            if (isSessionPublisher) {
+                synchronized(acquired.stateLock) {
+                    acquired.sessionPublisherCount += 1
+                    publisherRegistered = true
+                    val currentConnId = acquired.latestConnectionId
+                    if (currentConnId != null && acquired.isOpenFlow.value && !acquired.stopped) {
+                        connectionIdStore?.update(
+                            owner = acquired.hubOwner,
+                            binding = binding,
+                            rawConnectionId = currentConnId,
+                        )
+                    }
+                }
+            }
+            val emittedInitialOpen = AtomicBoolean(false)
+            val sawLifecycleSignal = AtomicBoolean(false)
+            val streamDone = CompletableDeferred<Unit>()
+            collectorJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                acquired.events.collect { signal ->
+                    when (signal) {
+                        is HubSignal.Terminated -> {
+                            streamDone.complete(Unit)
+                        }
+                        is HubSignal.Event -> {
+                            if (signal.isDisconnect) {
+                                sawLifecycleSignal.set(true)
+                                if (includeConnectionLifecycle) {
+                                    trySend(signal.event)
+                                }
+                            } else if (signal.isInitialConnect) {
+                                sawLifecycleSignal.set(true)
+                                if (includeConnectionLifecycle && emittedInitialOpen.compareAndSet(false, true)) {
+                                    val reconnected = signal.event as DeskRealtimeEvent.Reconnected
+                                    val hasConn = isSessionPublisher && signal.rawConnectionId != null
+                                    trySend(reconnected.copy(hasConnectionId = hasConn))
+                                }
+                            } else if (signal.event is DeskRealtimeEvent.Reconnected && !signal.event.sameConnection) {
+                                sawLifecycleSignal.set(true)
+                                val hasConn = isSessionPublisher && signal.rawConnectionId != null
+                                trySend(signal.event.copy(hasConnectionId = hasConn))
+                            } else {
+                                trySend(signal.event)
+                            }
+                        }
+                    }
+                }
+            }
+            val initialOpenConnId: Pair<Boolean, String?> = synchronized(acquired.stateLock) {
+                if (includeConnectionLifecycle && acquired.isOpenFlow.value && !acquired.stopped && !sawLifecycleSignal.get()) {
+                    true to acquired.latestConnectionId
+                } else {
+                    false to null
+                }
+            }
+            if (initialOpenConnId.first && emittedInitialOpen.compareAndSet(false, true)) {
+                trySend(
+                    DeskRealtimeEvent.Reconnected(
+                        reason = "ws_connected",
+                        timestampEpochMs = System.currentTimeMillis(),
+                        hasConnectionId = isSessionPublisher && initialOpenConnId.second != null,
+                    ),
+                )
+            }
+            select {
+                streamDone.onAwait { }
+                acquired.terminated.onAwait { }
+            }
+        } finally {
+            collectorJob?.cancel()
+            val attached = hub
+            if (attached != null) {
+                if (callbackRegistered) {
+                    attached.unauthorizedCallbacks.remove(onUnauthorized)
+                }
+                if (publisherRegistered) {
+                    synchronized(attached.stateLock) {
+                        attached.sessionPublisherCount = (attached.sessionPublisherCount - 1).coerceAtLeast(0)
+                        if (attached.sessionPublisherCount == 0) {
+                            connectionIdStore?.clearForOwner(attached.hubOwner)
+                        }
+                    }
+                }
+                releaseHub(attached)
+            }
+        }
+    }
 
+    private suspend fun runHubLoop(hub: SharedWsHub) {
+        val baseUrl = hub.baseUrl
+        val wsUrl = hub.key.wsUrl
+        val bearerToken = hub.key.bearerToken
+        val binding = hub.key.binding
         val wsClient = httpClient.newBuilder()
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
@@ -745,205 +1052,249 @@ class DeskRealtimeClient(
         val lastSeenSeq = AtomicReference<Long?>(null)
         val hasCompletedHandshake = AtomicBoolean(false)
         val stopReconnect = AtomicBoolean(false)
-        while (currentCoroutineContext().isActive && !stopReconnect.get()) {
-            val closedSignal = Channel<Unit>(Channel.CONFLATED)
-            val socketClosed = AtomicBoolean(false)
-            val socketOwner = Any()
-            val requestBuilder = Request.Builder().url(wsUrl)
-            if (!bearerToken.isNullOrBlank()) {
-                requestBuilder.header("Authorization", "Bearer $bearerToken")
-            }
-            if (binding != null) {
-                requestBuilder.tag(HostBinding::class.java, binding)
-            }
+        try {
+            while (hubScope.isActive && !stopReconnect.get() && !hub.stopped) {
+                val closedSignal = Channel<Unit>(Channel.CONFLATED)
+                val socketClosed = AtomicBoolean(false)
+                val requestBuilder = Request.Builder().url(wsUrl)
+                if (!bearerToken.isNullOrBlank()) {
+                    requestBuilder.header("Authorization", "Bearer $bearerToken")
+                }
+                if (binding != null) {
+                    requestBuilder.tag(HostBinding::class.java, binding)
+                }
 
-            val socket = wsClient.newWebSocket(
-                requestBuilder.build(),
-                object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        if (socketClosed.get()) return
-                        attempt.set(0)
-                    }
+                val socket = wsClient.newWebSocket(
+                    requestBuilder.build(),
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            if (socketClosed.get()) return
+                            attempt.set(0)
+                        }
 
-                    override fun onMessage(webSocket: WebSocket, text: String) {
-                        if (socketClosed.get()) return
-                        val hello = DeskRealtimeEventParser.parseHello(text)
-                        if (hello != null) {
-                            val effectiveConnectionId = if (publishConnectionId && allowConnectionId) {
-                                hello.connectionId
-                            } else {
-                                null
+                        private fun emitOrForceResync(signal: HubSignal.Event): Boolean {
+                            if (hub.events.tryEmit(signal)) {
+                                return true
                             }
-                            val hasConnectionId = if (publishConnectionId && !socketClosed.get()) {
-                                connectionIdStore?.update(
-                                    owner = socketOwner,
-                                    binding = binding,
-                                    rawConnectionId = effectiveConnectionId,
-                                ) ?: (effectiveConnectionId != null)
-                            } else {
-                                false
+                            if (socketClosed.compareAndSet(false, true)) {
+                                resetHubConnectionState(hub)
+                                hub.events.tryEmit(
+                                    HubSignal.Event(
+                                        event = DeskRealtimeEvent.Disconnected(
+                                            reason = "ws_buffer_overflow",
+                                            timestampEpochMs = System.currentTimeMillis(),
+                                        ),
+                                        isDisconnect = true,
+                                    ),
+                                )
+                                closedSignal.trySend(Unit)
                             }
-                            if (socketClosed.get()) {
-                                if (publishConnectionId) {
-                                    connectionIdStore?.clearForOwner(socketOwner)
+                            return false
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            if (socketClosed.get()) return
+                            val hello = DeskRealtimeEventParser.parseHello(text)
+                            if (hello != null) {
+                                val aborted = synchronized(hub.stateLock) {
+                                    if (socketClosed.get() || hub.stopped) {
+                                        hub.latestConnectionId = null
+                                        hub.isOpenFlow.value = false
+                                        connectionIdStore?.clearForOwner(hub.hubOwner)
+                                        true
+                                    } else {
+                                        hub.latestConnectionId = hello.connectionId
+                                        if (hub.sessionPublisherCount > 0) {
+                                            connectionIdStore?.update(
+                                                owner = hub.hubOwner,
+                                                binding = binding,
+                                                rawConnectionId = hello.connectionId,
+                                            )
+                                        }
+                                        hub.isOpenFlow.value = true
+                                        false
+                                    }
                                 }
+                                if (aborted) return
+                                val previousSeq = lastSeenSeq.get()
+                                val subscribeFromSeq = if (previousSeq != null && hello.seq >= previousSeq) {
+                                    previousSeq
+                                } else {
+                                    hello.seq
+                                }
+                                if (previousSeq == null || hello.seq < previousSeq) {
+                                    lastSeenSeq.set(hello.seq)
+                                }
+                                webSocket.send("""{"type":"subscribe","fromSeq":$subscribeFromSeq}""")
+                                val hadHandshake = hasCompletedHandshake.getAndSet(true)
+                                if (hadHandshake) {
+                                    hostReconnectedBus.tryEmit(
+                                        TaggedHostReconnectEvent(
+                                            baseUrl = baseUrl.trim().trimEnd('/'),
+                                            binding = binding,
+                                        ),
+                                    )
+                                }
+                                emitOrForceResync(
+                                    HubSignal.Event(
+                                        event = DeskRealtimeEvent.Reconnected(
+                                            reason = if (hadHandshake) "ws_reconnected" else "ws_connected",
+                                            timestampEpochMs = System.currentTimeMillis(),
+                                            hasConnectionId = hello.connectionId != null,
+                                        ),
+                                        isInitialConnect = !hadHandshake,
+                                        rawConnectionId = hello.connectionId,
+                                    ),
+                                )
                                 return
                             }
-                            val previousSeq = lastSeenSeq.get()
-                            val subscribeFromSeq = if (previousSeq != null && hello.seq >= previousSeq) {
-                                previousSeq
-                            } else {
-                                hello.seq
-                            }
-                            if (previousSeq == null || hello.seq < previousSeq) {
-                                lastSeenSeq.set(hello.seq)
-                            }
-                            webSocket.send("""{"type":"subscribe","fromSeq":$subscribeFromSeq}""")
-                            val hadHandshake = hasCompletedHandshake.getAndSet(true)
-                            if (hadHandshake) {
+                            val resync = DeskRealtimeEventParser.parseResync(text)
+                            if (resync != null) {
+                                resync.resumeSeq?.let { seq ->
+                                    if (resync.reason == "server_restarted") {
+                                        lastSeenSeq.set(seq)
+                                    } else {
+                                        lastSeenSeq.updateAndGet { prev -> if (prev == null) seq else maxOf(prev, seq) }
+                                    }
+                                }
                                 hostReconnectedBus.tryEmit(
                                     TaggedHostReconnectEvent(
                                         baseUrl = baseUrl.trim().trimEnd('/'),
                                         binding = binding,
                                     ),
                                 )
-                            }
-                            if (hadHandshake || includeConnectionLifecycle) {
-                                trySend(
-                                    DeskRealtimeEvent.Reconnected(
-                                        reason = if (hadHandshake) "ws_reconnected" else "ws_connected",
-                                        timestampEpochMs = System.currentTimeMillis(),
-                                        hasConnectionId = hasConnectionId,
+                                emitOrForceResync(
+                                    HubSignal.Event(
+                                        event = DeskRealtimeEvent.Reconnected(
+                                            reason = resync.reason,
+                                            timestampEpochMs = resync.timestampEpochMs,
+                                            sameConnection = true,
+                                        ),
                                     ),
                                 )
+                                return
                             }
-                            return
-                        }
-                        val resync = DeskRealtimeEventParser.parseResync(text)
-                        if (resync != null) {
-                            resync.resumeSeq?.let { seq ->
-                                if (resync.reason == "server_restarted") {
-                                    lastSeenSeq.set(seq)
-                                } else {
-                                    lastSeenSeq.updateAndGet { prev -> if (prev == null) seq else maxOf(prev, seq) }
+                            val events = DeskRealtimeEventParser.parseFrame(text)
+                            for (event in events) {
+                                if (!emitOrForceResync(HubSignal.Event(event = event))) {
+                                    return
                                 }
                             }
-                            hostReconnectedBus.tryEmit(
-                                TaggedHostReconnectEvent(
-                                    baseUrl = baseUrl.trim().trimEnd('/'),
-                                    binding = binding,
-                                ),
-                            )
-                            trySend(
-                                DeskRealtimeEvent.Reconnected(
-                                    reason = resync.reason,
-                                    timestampEpochMs = resync.timestampEpochMs,
-                                    sameConnection = true,
-                                ),
-                            )
-                            return
-                        }
-                        DeskRealtimeEventParser.parseMaxEventSeq(text)?.let { seq ->
-                            lastSeenSeq.updateAndGet { prev -> if (prev == null) seq else maxOf(prev, seq) }
-                        }
-                        val events = DeskRealtimeEventParser.parseFrame(text)
-                        events.forEach { event -> trySend(event) }
-                        val normalizedBase = baseUrl.trim().trimEnd('/')
-                        val resourceEvents = HostResourcesRealtimeParser.parseFrames(text)
-                        resourceEvents.forEach { resourceEvent ->
-                            hostResourcesBus.tryEmit(
-                                TaggedHostResourcesEvent(
-                                    baseUrl = normalizedBase,
-                                    binding = binding,
-                                    event = resourceEvent,
-                                ),
-                            )
-                        }
-                    }
-
-                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                        webSocket.close(code, reason)
-                        if (socketClosed.compareAndSet(false, true)) {
-                            connectionIdStore?.clearForOwner(socketOwner)
-                            if (isAuthRevokedCloseCode(code)) {
-                                connectionIdStore?.clearForBinding(binding)
-                                stopReconnect.set(true)
-                                onUnauthorized()
+                            DeskRealtimeEventParser.parseMaxEventSeq(text)?.let { seq ->
+                                lastSeenSeq.updateAndGet { prev -> if (prev == null) seq else maxOf(prev, seq) }
                             }
-                            if (includeConnectionLifecycle) {
-                                trySend(
-                                    DeskRealtimeEvent.Disconnected(
-                                        reason = "ws_closing",
-                                        timestampEpochMs = System.currentTimeMillis(),
+                            val normalizedBase = baseUrl.trim().trimEnd('/')
+                            val resourceEvents = HostResourcesRealtimeParser.parseFrames(text)
+                            resourceEvents.forEach { resourceEvent ->
+                                hostResourcesBus.tryEmit(
+                                    TaggedHostResourcesEvent(
+                                        baseUrl = normalizedBase,
+                                        binding = binding,
+                                        event = resourceEvent,
                                     ),
                                 )
                             }
-                            closedSignal.trySend(Unit)
                         }
-                    }
 
-                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        if (socketClosed.compareAndSet(false, true)) {
-                            connectionIdStore?.clearForOwner(socketOwner)
-                            if (isAuthRevokedCloseCode(code)) {
-                                connectionIdStore?.clearForBinding(binding)
-                                stopReconnect.set(true)
-                                onUnauthorized()
-                            }
-                            if (includeConnectionLifecycle) {
-                                trySend(
-                                    DeskRealtimeEvent.Disconnected(
-                                        reason = "ws_closed",
-                                        timestampEpochMs = System.currentTimeMillis(),
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            webSocket.close(code, reason)
+                            if (socketClosed.compareAndSet(false, true)) {
+                                val authRevoked = isAuthRevokedCloseCode(code)
+                                resetHubConnectionState(hub, clearBinding = authRevoked)
+                                if (authRevoked) {
+                                    stopReconnect.set(true)
+                                    hub.unauthorizedCallbacks.forEach { it() }
+                                }
+                                hub.events.tryEmit(
+                                    HubSignal.Event(
+                                        event = DeskRealtimeEvent.Disconnected(
+                                            reason = "ws_closing",
+                                            timestampEpochMs = System.currentTimeMillis(),
+                                        ),
+                                        isDisconnect = true,
                                     ),
                                 )
+                                closedSignal.trySend(Unit)
                             }
-                            closedSignal.trySend(Unit)
                         }
-                    }
 
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        if (socketClosed.compareAndSet(false, true)) {
-                            connectionIdStore?.clearForOwner(socketOwner)
-                            if (response?.code == 401) {
-                                connectionIdStore?.clearForBinding(binding)
-                                stopReconnect.set(true)
-                                onUnauthorized()
-                            } else if (response?.code == 403) {
-                                connectionIdStore?.clearForBinding(binding)
-                            } else if (t.message == DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE) {
-                                stopReconnect.set(true)
-                            }
-                            if (includeConnectionLifecycle) {
-                                trySend(
-                                    DeskRealtimeEvent.Disconnected(
-                                        reason = "ws_failure",
-                                        timestampEpochMs = System.currentTimeMillis(),
+                        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                            if (socketClosed.compareAndSet(false, true)) {
+                                val authRevoked = isAuthRevokedCloseCode(code)
+                                resetHubConnectionState(hub, clearBinding = authRevoked)
+                                if (authRevoked) {
+                                    stopReconnect.set(true)
+                                    hub.unauthorizedCallbacks.forEach { it() }
+                                }
+                                hub.events.tryEmit(
+                                    HubSignal.Event(
+                                        event = DeskRealtimeEvent.Disconnected(
+                                            reason = "ws_closed",
+                                            timestampEpochMs = System.currentTimeMillis(),
+                                        ),
+                                        isDisconnect = true,
                                     ),
                                 )
+                                closedSignal.trySend(Unit)
                             }
-                            closedSignal.trySend(Unit)
                         }
-                    }
-                },
-            )
 
-            try {
-                closedSignal.receive()
-            } finally {
-                socketClosed.set(true)
-                connectionIdStore?.clearForOwner(socketOwner)
-                socket.cancel()
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                            if (socketClosed.compareAndSet(false, true)) {
+                                val is401 = response?.code == 401
+                                val is403 = response?.code == 403
+                                resetHubConnectionState(hub, clearBinding = is401 || is403)
+                                if (is401) {
+                                    stopReconnect.set(true)
+                                    hub.unauthorizedCallbacks.forEach { it() }
+                                } else if (t.message == DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE) {
+                                    stopReconnect.set(true)
+                                }
+                                hub.events.tryEmit(
+                                    HubSignal.Event(
+                                        event = DeskRealtimeEvent.Disconnected(
+                                            reason = "ws_failure",
+                                            timestampEpochMs = System.currentTimeMillis(),
+                                        ),
+                                        isDisconnect = true,
+                                    ),
+                                )
+                                closedSignal.trySend(Unit)
+                            }
+                        }
+                    },
+                )
+                hub.activeSocket.set(socket)
+
+                try {
+                    closedSignal.receive()
+                } finally {
+                    socketClosed.set(true)
+                    hub.activeSocket.compareAndSet(socket, null)
+                    resetHubConnectionState(hub)
+                    socket.cancel()
+                }
+
+                if (stopReconnect.get() || hub.stopped) {
+                    break
+                }
+
+                val currentAttempt = attempt.getAndIncrement()
+                delay(computeReconnectBackoffMs(currentAttempt))
             }
-
-            if (stopReconnect.get()) {
-                break
-            }
-
-            val currentAttempt = attempt.getAndIncrement()
-            val backoffMs = (initialReconnectDelayMs shl currentAttempt.coerceAtMost(4)).coerceAtMost(maxReconnectDelayMs)
-            delay(backoffMs)
+        } finally {
+            markHubStopped(hub)
         }
+    }
+
+    internal fun computeReconnectBackoffMs(attempt: Int): Long {
+        val base = (initialReconnectDelayMs shl attempt.coerceAtMost(4)).coerceAtMost(maxReconnectDelayMs)
+        return AgUiReconnectPolicy.applyBackoffJitter(
+            baseDelayMs = base,
+            maxDelayMs = maxReconnectDelayMs,
+            randomUnit = jitterRandom(),
+            jitterFraction = RECONNECT_JITTER_FRACTION,
+        )
     }
 
     internal fun isAuthRevokedCloseCode(code: Int): Boolean =
@@ -962,5 +1313,10 @@ class DeskRealtimeClient(
             wsHttpUrl.startsWith("http://") -> "ws://" + wsHttpUrl.removePrefix("http://")
             else -> null
         }
+    }
+
+    companion object {
+        const val RECONNECT_JITTER_FRACTION: Double = 0.2
+        const val DEFAULT_EVENT_BUFFER_CAPACITY: Int = 1024
     }
 }

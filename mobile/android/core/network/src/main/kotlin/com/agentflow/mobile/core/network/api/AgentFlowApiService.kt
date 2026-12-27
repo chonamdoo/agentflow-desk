@@ -181,6 +181,11 @@ interface AgentFlowApiService {
     @GET("/api/snapshot")
     suspend fun getSnapshot(): Response<SnapshotResponseDto>
 
+    @GET("/api/snapshot")
+    suspend fun getSnapshotIfNoneMatch(
+        @retrofit2.http.Header("If-None-Match") ifNoneMatch: String,
+    ): Response<SnapshotResponseDto>
+
     @GET("/api/bots")
     suspend fun getBots(): Response<BotsListResponseDto>
 
