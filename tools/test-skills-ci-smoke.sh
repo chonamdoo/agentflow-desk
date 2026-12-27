@@ -11,14 +11,56 @@ cleanup() {
 }
 trap cleanup EXIT
 
-CARGO_MANIFEST="${REPO_ROOT}/server-rs/Cargo.toml"
-TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/server-rs/target}"
-cargo build --quiet --manifest-path "${CARGO_MANIFEST}" -p af-desk-tools --bin af-skills-ci-helper
-SKILLS_CI_HELPER_BIN="${TARGET_DIR}/debug/af-skills-ci-helper"
-if [[ ! -x "${SKILLS_CI_HELPER_BIN}" ]]; then
-  echo "ERROR: af-skills-ci-helper binary not found at ${SKILLS_CI_HELPER_BIN}" >&2
+echo "==> [skip-build negative 1/2] AF_SKILLS_CI_SKIP_BUILD=invalid must fail with exit 2"
+set +e
+BAD_ENV_OUT="$(AF_SKILLS_CI_SKIP_BUILD=invalid bash "${CI_SCRIPT}" --skills-root "${REPO_ROOT}/skills/desk" --skip-cargo-tests --no-base 2>&1)"
+BAD_ENV_EC=$?
+set -e
+if [[ "${BAD_ENV_EC}" -ne 2 ]]; then
+  echo "ERROR: expected exit code 2 for AF_SKILLS_CI_SKIP_BUILD=invalid, got ${BAD_ENV_EC}" >&2
+  printf '%s\n' "${BAD_ENV_OUT}" >&2
   exit 1
 fi
+grep -q "AF_SKILLS_CI_SKIP_BUILD must be 0 or 1" <<< "${BAD_ENV_OUT}" || {
+  echo "ERROR: missing AF_SKILLS_CI_SKIP_BUILD diagnostic" >&2
+  printf '%s\n' "${BAD_ENV_OUT}" >&2
+  exit 1
+}
+
+echo "==> [skip-build negative 2/2] --skip-build with empty CARGO_TARGET_DIR must fail with exit 1"
+EMPTY_TARGET_DIR="${TMP_DIR}/empty-target"
+mkdir -p "${EMPTY_TARGET_DIR}"
+set +e
+MISSING_BIN_OUT="$(CARGO_TARGET_DIR="${EMPTY_TARGET_DIR}" bash "${CI_SCRIPT}" --skills-root "${REPO_ROOT}/skills/desk" --skip-build --skip-cargo-tests --no-base 2>&1)"
+MISSING_BIN_EC=$?
+set -e
+if [[ "${MISSING_BIN_EC}" -ne 1 ]]; then
+  echo "ERROR: expected exit code 1 for --skip-build with empty CARGO_TARGET_DIR, got ${MISSING_BIN_EC}" >&2
+  printf '%s\n' "${MISSING_BIN_OUT}" >&2
+  exit 1
+fi
+grep -q "desk-skills binary not found" <<< "${MISSING_BIN_OUT}" || {
+  echo "ERROR: missing desk-skills binary not found diagnostic" >&2
+  printf '%s\n' "${MISSING_BIN_OUT}" >&2
+  exit 1
+}
+
+CARGO_MANIFEST="${REPO_ROOT}/server-rs/Cargo.toml"
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/server-rs/target}"
+cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
+  -p af-skills-mcp --bin desk-skills \
+  -p af-desk-tools --bin af-skills-ci-helper --bin af-feature-map-check \
+  -p af-skill-bundle --bin af-skills
+cargo build --locked --manifest-path "${CARGO_MANIFEST}" \
+  -p af-desk-server --features test-support \
+  --bin dump-mcp-catalog --test skill_mcp_bridge_e2e
+SKILLS_CI_HELPER_BIN="${TARGET_DIR}/debug/af-skills-ci-helper"
+for required_bin in desk-skills dump-mcp-catalog af-skills-ci-helper af-feature-map-check af-skills; do
+  if [[ ! -x "${TARGET_DIR}/debug/${required_bin}" ]]; then
+    echo "ERROR: ${required_bin} binary not found at ${TARGET_DIR}/debug/${required_bin}" >&2
+    exit 1
+  fi
+done
 
 REPO_LOCK="${REPO_ROOT}/skills/skills.lock.json"
 STUB_BIN="${TMP_DIR}/stub-bin"
@@ -106,7 +148,7 @@ PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
   AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
   OPENAI_API_KEY="sk-dummy-must-never-trigger-tier2" \
-  bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}/" --base-lock "${REPO_LOCK}" --require-skillevaluator --skip-cargo-tests \
+  bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}/" --base-lock "${REPO_LOCK}" --require-skillevaluator --skip-cargo-tests --skip-build \
   | tee "${OUT_1}"
 
 grep -q "tier2: disabled by default" "${OUT_1}" || {
@@ -146,7 +188,8 @@ PATH="${STUB_BIN}:${PATH}" \
     --base-lock "${REPO_LOCK}" \
     --require-skillevaluator \
     --enable-tier2-embeddings \
-    --skip-cargo-tests
+    --skip-cargo-tests \
+    --skip-build
 
 grep -q "^similarity-check|alpha-check@1.10.0,beta-check@1.0.0|" "${STUB_LOG}" || {
   echo "ERROR: expected similarity-check collection to contain alpha-check@1.10.0 and beta-check@1.0.0; stub log:" >&2
@@ -170,7 +213,7 @@ set +e
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
   AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
-  bash "${CI_SCRIPT}" --skills-root "${DUP_ROOT}" --base-lock "${REPO_LOCK}" --require-skillevaluator --skip-cargo-tests
+  bash "${CI_SCRIPT}" --skills-root "${DUP_ROOT}" --base-lock "${REPO_LOCK}" --require-skillevaluator --skip-cargo-tests --skip-build
 DUP_EC=$?
 set -e
 if [[ "${DUP_EC}" -ne 1 ]]; then
@@ -200,7 +243,7 @@ set +e
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
   AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
-  bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}" --mcp-catalog "${BAD_MCP}" --base-lock "${REPO_LOCK}" --require-skillevaluator --skip-cargo-tests
+  bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}" --mcp-catalog "${BAD_MCP}" --base-lock "${REPO_LOCK}" --require-skillevaluator --skip-cargo-tests --skip-build
 MCP_EC=$?
 set -e
 if [[ "${MCP_EC}" -ne 1 ]]; then
@@ -223,7 +266,7 @@ OUT_5="${TMP_DIR}/smoke5.out"
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
   AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
-  bash "${CI_SCRIPT}" --skills-root "${REPO_ROOT}/skills/desk" --base-lock "${UNREVOKED_BASE}" --require-skillevaluator --skip-cargo-tests \
+  bash "${CI_SCRIPT}" --skills-root "${REPO_ROOT}/skills/desk" --base-lock "${UNREVOKED_BASE}" --require-skillevaluator --skip-cargo-tests --skip-build \
   | tee "${OUT_5}"
 
 SKILL_MD_COUNT="$(find "${REPO_ROOT}/skills/desk" -name SKILL.md | wc -l | tr -d ' ')"
@@ -255,7 +298,7 @@ expect_ci_exit_1() {
   PATH="${STUB_BIN}:${PATH}" \
     AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
     AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
-    bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}" --require-skillevaluator --skip-cargo-tests "$@" \
+    bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}" --require-skillevaluator --skip-cargo-tests --skip-build "$@" \
     > "${out}" 2>&1
   local ec=$?
   set -e
@@ -293,7 +336,7 @@ OUT_9="${TMP_DIR}/smoke9.out"
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
   AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
-  bash "${CI_SCRIPT}" --skills-root "${REPO_ROOT}/skills/desk" --base-ref HEAD --require-skillevaluator --skip-cargo-tests \
+  bash "${CI_SCRIPT}" --skills-root "${REPO_ROOT}/skills/desk" --base-ref HEAD --require-skillevaluator --skip-cargo-tests --skip-build \
   | tee "${OUT_9}"
 
 grep -q "Base ref HEAD resolves to HEAD; treating it as no base" "${OUT_9}" || {
@@ -316,7 +359,7 @@ OUT_10="${TMP_DIR}/smoke10.out"
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
   AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
-  bash "${CI_SCRIPT}" --skills-root "${REPO_ROOT}/skills/desk" --base-ref HEAD^1 --require-skillevaluator --skip-cargo-tests \
+  bash "${CI_SCRIPT}" --skills-root "${REPO_ROOT}/skills/desk" --base-ref HEAD^1 --require-skillevaluator --skip-cargo-tests --skip-build \
   | tee "${OUT_10}"
 
 grep -q "Verifying skills lock against base lock" "${OUT_10}" || {

@@ -1927,4 +1927,110 @@ if [ "$FALLBACK_OFF" -ne 2 ]; then
   exit 1
 fi
 
+for bad_jobs in "" "0" "04" "-1" "abc"; do
+  set +e
+  BAD_OUT="$(
+    PATH="$POS_BOX/bin:/usr/bin:/bin" \
+    TMPDIR="$TMP_DIR/tmpdir" \
+    CI=true \
+    MOCK_LOG="$TMP_DIR/stage12-bad.log" \
+    AF_STAGE12_JOBS="$bad_jobs" \
+    env -u CARGO_TARGET_DIR \
+    /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --stage 12 2>&1
+  )"
+  BAD_RC=$?
+  set -e
+  if [ "$BAD_RC" -ne 2 ]; then
+    echo "FAIL: expected exit 2 for AF_STAGE12_JOBS='${bad_jobs}', got ${BAD_RC}" >&2
+    printf '%s\n' "$BAD_OUT" >&2
+    exit 1
+  fi
+  case "$BAD_OUT" in
+    *"AF_STAGE12_JOBS must be a positive integer"*) ;;
+    *)
+      echo "FAIL: missing diagnostic for AF_STAGE12_JOBS='${bad_jobs}'" >&2
+      printf '%s\n' "$BAD_OUT" >&2
+      exit 1
+      ;;
+  esac
+done
+
+for ok_jobs in "1" "2" "99"; do
+  OK_LOG="$TMP_DIR/stage12-ok-${ok_jobs}.log"
+  : > "$OK_LOG"
+  OK_OUT="$(
+    PATH="$POS_BOX/bin:/usr/bin:/bin" \
+    TMPDIR="$TMP_DIR/tmpdir" \
+    CI=true \
+    MOCK_LOG="$OK_LOG" \
+    AF_STAGE12_JOBS="$ok_jobs" \
+    env -u CARGO_TARGET_DIR \
+    /bin/bash "$POS_BOX/tools/check-adr-ci.sh" --stage 12
+  )"
+  case "$OK_OUT" in
+    *"[journey PASS rc=0] tests/journeys/regression/x01.journey.json"*"[journey PASS rc=0] tests/journeys/smoke/s01.journey.json"*"journeys summary: total=2 pass=2 fail=0 regression_fail=0"*"[redlist STILL_RED rc=0] tests/journeys-redlist/x01.journey.json"*"redlist summary: total=1 still_red=1 unexpected_pass=0 harness_error=0"*) ;;
+    *)
+      echo "FAIL: unexpected Stage 12 output order/summary for AF_STAGE12_JOBS=${ok_jobs}" >&2
+      printf '%s\n' "$OK_OUT" >&2
+      exit 1
+      ;;
+  esac
+done
+
+RC_MISSING_BOX="$TMP_DIR/stage12-rc-missing"
+copy_tree "$POS_BOX" "$RC_MISSING_BOX"
+sed 's|printf '\''%s\\n'\'' "$rc" >"$pool_dir/$i.rc"|true|' "$POS_BOX/tools/check-adr-ci.sh" > "$RC_MISSING_BOX/tools/check-adr-ci.sh"
+set +e
+MISS_RC_OUT="$(
+  PATH="$RC_MISSING_BOX/bin:/usr/bin:/bin" \
+  TMPDIR="$TMP_DIR/tmpdir" \
+  CI=true \
+  MOCK_LOG="$TMP_DIR/stage12-rc-missing.log" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$RC_MISSING_BOX/tools/check-adr-ci.sh" --stage 12 2>&1
+)"
+MISS_RC_EC=$?
+set -e
+if [ "$MISS_RC_EC" -ne 2 ]; then
+  echo "FAIL: expected exit 2 for missing Stage 12 rc file, got ${MISS_RC_EC}" >&2
+  printf '%s\n' "$MISS_RC_OUT" >&2
+  exit 1
+fi
+case "$MISS_RC_OUT" in
+  *"[journey FAIL rc=missing (harness-error)]"*"journey harness error count="*) ;;
+  *)
+    echo "FAIL: missing diagnostic for missing Stage 12 rc file" >&2
+    printf '%s\n' "$MISS_RC_OUT" >&2
+    exit 1
+    ;;
+esac
+
+RC_CORRUPT_BOX="$TMP_DIR/stage12-rc-corrupt"
+copy_tree "$POS_BOX" "$RC_CORRUPT_BOX"
+sed 's|printf '\''%s\\n'\'' "$rc" >"$pool_dir/$i.rc"|printf '\''corrupt\\n'\'' >"$pool_dir/$i.rc"|' "$POS_BOX/tools/check-adr-ci.sh" > "$RC_CORRUPT_BOX/tools/check-adr-ci.sh"
+set +e
+BAD_RC_OUT="$(
+  PATH="$RC_CORRUPT_BOX/bin:/usr/bin:/bin" \
+  TMPDIR="$TMP_DIR/tmpdir" \
+  CI=true \
+  MOCK_LOG="$TMP_DIR/stage12-rc-corrupt.log" \
+  env -u CARGO_TARGET_DIR \
+  /bin/bash "$RC_CORRUPT_BOX/tools/check-adr-ci.sh" --stage 12 2>&1
+)"
+BAD_RC_EC=$?
+set -e
+if [ "$BAD_RC_EC" -ne 2 ]; then
+  echo "FAIL: expected exit 2 for corrupt Stage 12 rc file, got ${BAD_RC_EC}" >&2
+  printf '%s\n' "$BAD_RC_OUT" >&2
+  exit 1
+fi
+case "$BAD_RC_OUT" in
+  *"[journey FAIL rc=invalid (harness-error)]"*"journey harness error count="*) ;;
+  *)
+    echo "FAIL: missing diagnostic for corrupt Stage 12 rc file" >&2
+    printf '%s\n' "$BAD_RC_OUT" >&2
+    exit 1
+    ;;
+esac
+
 echo "check-adr-ci-ssot-test PASS: parity=12/12 positive=ok negative_controls=${NEG_COUNT} changed_only_cases=${PLAN_CASES}"

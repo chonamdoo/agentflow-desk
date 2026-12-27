@@ -287,6 +287,7 @@ jobs:
             const fs = require("node:fs");
             const { execFileSync } = require("node:child_process");
             const lines = fs.readFileSync(process.argv[1], "utf8").trim().split("\n");
+            const groups = new Map();
             for (const line of lines) {
               if (!line.startsWith("TEST|server-rs/Cargo.toml|")) continue;
               const parts = line.split("|");
@@ -295,10 +296,18 @@ jobs:
               const flags = flagsRaw ? flagsRaw.split("+") : [];
               if (pkg === "af-adr-lint" || pkg === "af-desk-server") continue;
               if (pkg === "af-journey-runner" && flags.includes("j09_fake_cost")) continue;
-              const nextestArgs = ["nextest", "run", "--locked", "--manifest-path", "server-rs/Cargo.toml", "--config-file", "server-rs/.config/nextest.toml", "-p", pkg, ...flags];
+              const isolatedDefaultPkgs = new Set(["af-policy", "af-protocol"]);
+              const canBatch = !isolatedDefaultPkgs.has(pkg) && (flags.length === 0 || (flags.length === 1 && flags[0] === "--lib"));
+              const key = canBatch ? `BATCH:${flagsRaw}` : `SINGLE:${pkg}:${flagsRaw}`;
+              if (!groups.has(key)) groups.set(key, { flags, pkgs: [] });
+              groups.get(key).pkgs.push(pkg);
+            }
+            for (const { flags, pkgs } of groups.values()) {
+              const pkgArgs = pkgs.flatMap((p) => ["-p", p]);
+              const nextestArgs = ["nextest", "run", "--locked", "--manifest-path", "server-rs/Cargo.toml", "--config-file", "server-rs/.config/nextest.toml", ...pkgArgs, ...flags];
               execFileSync("cargo", nextestArgs, { stdio: "inherit" });
               if (flags.length === 0) {
-                execFileSync("cargo", ["test", "--locked", "--manifest-path", "server-rs/Cargo.toml", "-p", pkg, "--doc"], { stdio: "inherit" });
+                execFileSync("cargo", ["test", "--locked", "--manifest-path", "server-rs/Cargo.toml", ...pkgArgs, "--doc"], { stdio: "inherit" });
               }
             }
           ' "$RUNNER_TEMP/ssot.txt"
