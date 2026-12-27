@@ -56,6 +56,10 @@ pub enum AfStartProviderChoice {
     Provider(String),
 }
 
+fn start_model_hidden_notice(provider_id: &str) -> String {
+    format!("{provider_id} 관리 모드 비용 미관측 · 모델 없이 host 세션 워커로 시작합니다.")
+}
+
 fn supports_af_coding_delegation(registry: &ProviderRegistry, raw: &str) -> bool {
     registry
         .resolve(raw)
@@ -2628,7 +2632,7 @@ impl Render for AfStartTaskModal {
                     .id("af-start-codex-model-hidden")
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg2))
-                    .child("codex 관리 모드 비용 미관측 · 모델 없이 host 세션 워커로 시작합니다."),
+                    .child(start_model_hidden_notice(&active_provider_id)),
             );
         } else {
             body_col = body_col.child(
@@ -4415,6 +4419,10 @@ mod tests {
         ]));
         assert!(state.models_hidden_for("acme-ai"));
         assert!(!state.models_hidden_for("acme-open"));
+        assert_eq!(
+            start_model_hidden_notice("acme-ai"),
+            "acme-ai 관리 모드 비용 미관측 · 모델 없이 host 세션 워커로 시작합니다."
+        );
 
         state.sync_workflow_defaults(HashMap::from([(
             "bugfix".into(),

@@ -1204,8 +1204,16 @@ pub fn get_draft_account_blockers(
         let explicitly_empty = unit
             .and_then(|u| u.account_ids.as_ref())
             .is_some_and(Vec::is_empty);
-        if explicitly_empty || candidate.account_id.trim().is_empty() {
-            blockers.push(format!("{label} ({})", candidate.provider));
+        if explicitly_empty
+            || candidate.provider.trim().is_empty()
+            || candidate.account_id.trim().is_empty()
+        {
+            let provider_label = if candidate.provider.trim().is_empty() {
+                lang.text("프로바이더 없음", "No provider")
+            } else {
+                candidate.provider.as_str()
+            };
+            blockers.push(format!("{label} ({provider_label})"));
         }
     };
     for slot in &draft.slots {
@@ -4241,7 +4249,20 @@ mod tests {
     fn default_provider_for_new_slot_returns_empty_when_no_units_and_picks_synthetic_provider() {
         let mut status = sample_v9_status();
         status.units.clear();
+        status.policy = None;
+        status.declared.slots.clear();
+        status.stack_conflict = true;
         assert_eq!(default_provider_for_new_slot(&status, &[]), "");
+
+        let draft = draft_from_review_status(&status, &[]);
+        assert_eq!(draft.slots[0].primary.provider, "");
+        assert!(!get_draft_account_blockers(&draft, &status, NaraDisplayLang::Ko).is_empty());
+        let mut review_state = CodeReviewSettingsState {
+            selected_project_id: "proj-empty-units".to_string(),
+            status: Some(status.clone()),
+            ..Default::default()
+        };
+        assert!(!review_state.can_save());
 
         status.units.push(AfReviewUnit {
             provider: "acme-ai".to_string(),
@@ -4249,5 +4270,7 @@ mod tests {
             ..sample_v9_status().units[0].clone()
         });
         assert_eq!(default_provider_for_new_slot(&status, &[]), "acme-ai");
+        review_state.status = Some(status);
+        let _ = review_state.add_slot();
     }
 }

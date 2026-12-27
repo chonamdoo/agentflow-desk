@@ -174,8 +174,6 @@ pub struct ProviderCapabilitiesDto {
     pub read_only: bool,
     #[serde(default, alias = "managed_cost_unobserved")]
     pub managed_cost_unobserved: Option<bool>,
-    #[serde(default, alias = "latest_version_check")]
-    pub latest_version_check: Option<bool>,
 }
 
 impl Default for ProviderCapabilitiesDto {
@@ -187,7 +185,6 @@ impl Default for ProviderCapabilitiesDto {
             af_coding_delegation: false,
             read_only: true,
             managed_cost_unobserved: None,
-            latest_version_check: None,
         }
     }
 }
@@ -216,7 +213,11 @@ pub struct ProviderDescriptorDto {
     pub model_refresh: ModelRefreshDto,
     #[serde(default)]
     pub capabilities: ProviderCapabilitiesDto,
-    #[serde(default, alias = "usage_mode")]
+    #[serde(
+        default,
+        alias = "usage_mode",
+        deserialize_with = "deserialize_null_default"
+    )]
     pub usage_mode: String,
     #[serde(default)]
     pub cli_sync_supported: bool,
@@ -282,11 +283,6 @@ impl ProviderRegistry {
                     .get("managedCostUnobserved")
                     .or_else(|| p.capabilities.get("managed_cost_unobserved"))
                     .and_then(Value::as_bool);
-                let latest_version_check = p
-                    .capabilities
-                    .get("latestVersionCheck")
-                    .or_else(|| p.capabilities.get("latest_version_check"))
-                    .and_then(Value::as_bool);
                 let usage_mode = p
                     .capabilities
                     .get("usageMode")
@@ -312,7 +308,6 @@ impl ProviderRegistry {
                         af_coding_delegation: false,
                         read_only,
                         managed_cost_unobserved,
-                        latest_version_check,
                     },
                     usage_mode,
                     cli_sync_supported: false,
@@ -1737,7 +1732,6 @@ mod tests {
                 capabilities: ProviderCapabilitiesDto {
                     read_only: true,
                     managed_cost_unobserved: Some(false),
-                    latest_version_check: Some(true),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1749,6 +1743,12 @@ mod tests {
         assert!(synthetic_registry.hides_unverified_start_models("acme-ai"));
         assert!(!synthetic_registry.hides_unverified_start_models("acme-explicit"));
         assert!(!synthetic_registry.hides_unverified_start_models("unlisted-provider"));
+
+        let null_usage_mode: ProviderDescriptorDto =
+            serde_json::from_value(json!({ "id": "acme-null", "usageMode": null }))
+                .expect("decode null usageMode");
+        assert_eq!(null_usage_mode.usage_mode, "");
+        assert!(!null_usage_mode.hides_unverified_start_models());
     }
 
     #[test]

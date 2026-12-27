@@ -310,9 +310,19 @@ pub fn is_valid_mcp_secret_key(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct McpMarketplaceProviderTarget(pub String);
+
+impl<'de> Deserialize<'de> for McpMarketplaceProviderTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::new(raw))
+    }
+}
 
 impl McpMarketplaceProviderTarget {
     pub fn new(id: impl Into<String>) -> Self {
@@ -875,6 +885,11 @@ mod tests {
         assert_eq!(decoded[1].id(), "acme-ai");
         let wire = serde_json::to_string(&decoded).expect("serialize provider targets");
         assert_eq!(wire, r#"["claude","acme-ai","agy"]"#);
+
+        let normalized: McpMarketplaceProviderTarget =
+            serde_json::from_str(r#""  Acme-AI  ""#).expect("normalize provider target");
+        assert_eq!(normalized, McpMarketplaceProviderTarget::new("acme-ai"));
+        assert_eq!(normalized.id(), "acme-ai");
 
         let registry =
             crate::types::ProviderRegistry::new(vec![crate::types::ProviderDescriptorDto {
