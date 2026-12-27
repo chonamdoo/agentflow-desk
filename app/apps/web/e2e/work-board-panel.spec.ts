@@ -451,3 +451,66 @@ test("inline bot approval header wraps without overlap on 320px width", async ({
   if (!titleRect || !hintRect) throw new Error("Missing inline approval header spans");
   expect(titleRect.bottom).toBeLessThanOrEqual(hintRect.top + 1);
 });
+
+test("work board bot filter, draft/review focus and bot grouping work against real server without 320px overflow", async ({
+  page,
+}) => {
+  const alphaId = await createBot(page, "Alpha Filter Bot", "alpha-filter-bot");
+  const betaId = await createBot(page, "Beta Filter Bot", "beta-filter-bot");
+  await createRun(page, alphaId, "wb-filter-alpha-run-1", "RUNNING");
+  await createRun(page, alphaId, "wb-filter-alpha-verify", "VERIFYING");
+  await createRun(page, betaId, "wb-filter-beta-approval", "WAITING_APPROVAL");
+  await createRun(page, betaId, "wb-filter-beta-done", "DONE");
+
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().includes("/api/bots/board?view=snapshot")) {
+      requests.push(request.url());
+    }
+  });
+
+  await page.goto(`${server.url}/bots`);
+  await page.getByTestId("work-board-toggle").click();
+  await expect(page.getByTestId("work-board-group-header-bot-" + alphaId)).toContainText(
+    "Alpha Filter Bot",
+  );
+  await expect(page.getByTestId("work-board-row-bot:wb-filter-alpha-run-1")).toBeVisible();
+  await expect(page.getByTestId("work-board-row-bot:wb-filter-beta-approval")).toBeVisible();
+
+  const beforeFocus = requests.length;
+  await page.getByTestId("work-board-filter-review-draft").click();
+  await expect(page.getByTestId("work-board-filter-review-draft")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(page.getByTestId("work-board-row-bot:wb-filter-alpha-verify")).toBeVisible();
+  await expect(page.getByTestId("work-board-row-bot:wb-filter-beta-approval")).toBeVisible();
+  await expect(page.getByTestId("work-board-row-bot:wb-filter-alpha-run-1")).toHaveCount(0);
+  expect(requests.length).toBe(beforeFocus);
+
+  await page.getByTestId(`work-board-bot-${alphaId}`).click();
+  await expect.poll(() => requests.some((url) => url.includes(`botId=${alphaId}`))).toBe(true);
+  await expect(page.getByTestId("work-board-row-bot:wb-filter-alpha-verify")).toBeVisible();
+  await expect(page.getByTestId("work-board-row-bot:wb-filter-beta-approval")).toHaveCount(0);
+  await expect(page.getByTestId(`work-board-group-header-bot-${alphaId}`)).toHaveCount(0);
+
+  await page.getByTestId("work-board-bot-all").click();
+  await expect(page.getByTestId("work-board-row-bot:wb-filter-beta-approval")).toBeVisible();
+  await page.getByTestId("work-board-filter-review-draft").click();
+  await expect(page.getByTestId("work-board-row-bot:wb-filter-alpha-run-1")).toBeVisible();
+
+  for (const theme of ["light", "dark"]) {
+    await page.evaluate((mode) => {
+      document.documentElement.dataset.theme = mode;
+      document.documentElement.classList.toggle("dark", mode === "dark");
+    }, theme);
+    await page.setViewportSize({ width: 320, height: 900 });
+    const panel = page.getByTestId("work-board-panel");
+    const overflow = await panel.evaluate((el) => ({
+      panel: el.scrollWidth - el.clientWidth,
+      page: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    }));
+    expect(overflow.panel).toBeLessThanOrEqual(1);
+    expect(overflow.page).toBeLessThanOrEqual(1);
+  }
+});

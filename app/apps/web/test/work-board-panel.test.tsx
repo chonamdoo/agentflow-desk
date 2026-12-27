@@ -37,6 +37,27 @@ function makeBotRow(
   };
 }
 
+function makeAfRow(
+  overrides: Partial<Extract<WorkBoardRow, { truth: "af" }>> = {},
+): WorkBoardRow {
+  return {
+    truth: "af",
+    rowId: "af:card-1",
+    bucket: "in_progress",
+    botId: "bot-1",
+    delegationId: null,
+    projectId: "proj-1",
+    afRunId: null,
+    cardKey: "card-1",
+    cardState: "WORKING",
+    title: "Project Card",
+    unread: false,
+    updatedAt: 2000,
+    stopReason: null,
+    ...overrides,
+  };
+}
+
 function makeSnapshot(overrides: Partial<WorkBoardSnapshot> = {}): WorkBoardSnapshot {
   return {
     kind: "snapshot",
@@ -994,5 +1015,143 @@ describe("work board projection merge and panel", () => {
       expect(requests[8]?.query.get("limit")).toBe("50");
       expect(requests).toHaveLength(9);
     });
+  });
+
+  it("filters by bot, draft/review focus, and renders delegation/run/bot grouping without extra focus requests", async () => {
+    const bots = [
+      {
+        botId: "bot-a",
+        displayName: "Alpha Bot",
+        workingCount: 2,
+        needsYouCount: 1,
+        activeRing: true,
+        estopped: false,
+      },
+      {
+        botId: "bot-b",
+        displayName: "Beta Bot",
+        workingCount: 2,
+        needsYouCount: 0,
+        activeRing: true,
+        estopped: false,
+      },
+    ];
+    const rows: WorkBoardRow[] = [
+      makeAfRow({
+        rowId: "af:parent",
+        cardKey: "parent-1",
+        botId: "bot-a",
+        delegationId: "child-run",
+        afRunId: "af-run-1",
+        cardState: "PR_OPEN",
+        title: "릴리스 PR 검토",
+        updatedAt: 6000,
+      }),
+      makeAfRow({
+        rowId: "af:sibling",
+        cardKey: "sibling-1",
+        botId: "bot-b",
+        afRunId: "af-run-1",
+        cardState: "WORKING",
+        title: "문서 정리 작업",
+        updatedAt: 5500,
+      }),
+      makeBotRow({
+        rowId: "bot:child-run",
+        runId: "child-run",
+        botId: "bot-a",
+        botRunState: "VERIFYING",
+        title: "검증 하위 실행",
+        updatedAt: 5000,
+      }),
+      makeBotRow({
+        rowId: "bot:draft-done",
+        runId: "draft-done",
+        botId: "bot-b",
+        bucket: "closed",
+        botRunState: "DONE",
+        deliverableSealed: false,
+        title: "미봉인 초안",
+        updatedAt: 4000,
+      }),
+      makeBotRow({
+        rowId: "bot:sealed-done",
+        runId: "sealed-done",
+        botId: "bot-b",
+        bucket: "closed",
+        botRunState: "DONE",
+        deliverableSealed: true,
+        title: "봉인된 완료",
+        updatedAt: 3000,
+      }),
+    ];
+
+    const projection = applyWorkBoardSnapshot(
+      createEmptyWorkBoardProjection(),
+      makeSnapshot({ bots, rows, workingCount: 3, needsYouCount: 0 }),
+    );
+    const { unmount } = render(<WorkBoardPanel projection={projection} />);
+
+    expect(screen.getByTestId("work-board-group-header-af_run-af-run-1").textContent).toContain(
+      "같은 프로젝트 실행",
+    );
+    expect(screen.getByTestId("work-board-parent-bot:child-run").textContent).toContain(
+      "릴리스 PR 검토 › 위임 작업",
+    );
+    expect(screen.getByTestId("work-board-group-header-bot-bot-b").textContent).toContain(
+      "Beta Bot",
+    );
+
+    const reviewToggle = screen.getByTestId("work-board-filter-review-draft");
+    expect(reviewToggle.getAttribute("aria-pressed")).toBe("false");
+    expect(reviewToggle.textContent).toBe("초안·검토 (3)");
+    fireEvent.click(reviewToggle);
+    expect(reviewToggle.getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("work-board-row-af:parent")).toBeTruthy();
+    expect(screen.getByTestId("work-board-row-bot:child-run")).toBeTruthy();
+    expect(screen.getByTestId("work-board-row-bot:draft-done")).toBeTruthy();
+    expect(screen.queryByTestId("work-board-row-af:sibling")).toBeNull();
+    expect(screen.queryByTestId("work-board-row-bot:sealed-done")).toBeNull();
+    expect(screen.getByTestId("work-board-tab-in_progress").textContent).toBe("진행 중 (2)");
+
+    fireEvent.click(screen.getByTestId("work-board-bot-bot-b"));
+    expect(screen.getByTestId("work-board-row-bot:draft-done")).toBeTruthy();
+    expect(screen.queryByTestId("work-board-row-af:parent")).toBeNull();
+    expect(screen.queryByTestId("work-board-group-header-bot-bot-b")).toBeNull();
+    unmount();
+
+    const queries: URLSearchParams[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      queries.push(url.searchParams);
+      const botId = url.searchParams.get("botId");
+      return Response.json(
+        makeSnapshot({
+          seq: queries.length,
+          bots,
+          rows: botId ? rows.filter((row) => row.botId === botId) : rows,
+          workingCount: botId ? 2 : 3,
+          needsYouCount: 0,
+        }),
+      );
+    });
+
+    const hookRender = render(<HookHarness />);
+    await waitFor(() => expect(queries).toHaveLength(1));
+    expect(screen.getByTestId("work-board-bot-bot-a")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("work-board-filter-review-draft"));
+    expect(queries).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("work-board-bot-bot-a"));
+    await waitFor(() => expect(queries).toHaveLength(2));
+    expect(queries[1]?.get("botId")).toBe("bot-a");
+    expect(screen.getByTestId("work-board-bot-bot-b")).toBeTruthy();
+    hookRender.unmount();
+
+    render(<HookHarness />);
+    await waitFor(() => expect(queries).toHaveLength(3));
+    expect(queries[2]?.get("botId")).toBe("bot-a");
+    expect(
+      screen.getByTestId("work-board-filter-review-draft").getAttribute("aria-pressed"),
+    ).toBe("true");
   });
 });
