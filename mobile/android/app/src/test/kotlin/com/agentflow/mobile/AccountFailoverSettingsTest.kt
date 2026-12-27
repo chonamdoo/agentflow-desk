@@ -6,6 +6,8 @@ import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -23,6 +25,7 @@ import java.io.File
 import java.io.FileOutputStream
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.toImmutableList
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -285,7 +288,7 @@ class AccountFailoverSettingsTest {
     }
 
     @Test
-    @Config(sdk = [34], qualifiers = "w320dp-h960dp-xhdpi")
+    @Config(sdk = [34], qualifiers = "w320dp-h1400dp-xhdpi")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun captureMultiAccountMobileBoundaryAt320dpLightAndDark() {
         val futureId = ProviderId("provider-next")
@@ -305,11 +308,13 @@ class AccountFailoverSettingsTest {
             ),
         )
         val snapshot = AccountFailoverSnapshot(
-            policies = persistentMapOf(),
+            policies = persistentMapOf(futureId to ProviderFailoverPolicyData(ownerAutoRotate = true, proactiveSwitchRemainingPct = 15)),
+            accountCapabilitiesByProvider = persistentMapOf(futureId to multiAccount),
             accounts = persistentListOf(
                 ProviderAccountItem("p1", futureId, "계정 1", "subscription_cli", true, 0, remainingPercent = 82, defaultDisplayNumber = 1, verificationState = "verified", isolationStatus = "isolated_verified", providerName = "Next Provider"),
                 ProviderAccountItem("p2", futureId, "계정 2", "subscription_cli", true, 1, remainingPercent = 35, defaultDisplayNumber = 2, verificationState = "verified", isolationStatus = "isolated_verified", providerName = "Next Provider"),
                 ProviderAccountItem("p3", futureId, "계정 3", "subscription_cli", true, 2, remainingPercent = 0, isLimited = true, defaultDisplayNumber = 3, verificationState = "needs_login", isolationStatus = "isolated_verified", providerName = "Next Provider"),
+                ProviderAccountItem("p4", futureId, "운동 기록 앱 공용 구독 계정", "subscription_cli", true, 3, defaultDisplayNumber = 4, displayAlias = "운동 기록 앱 공용 구독 계정", verificationState = "verified", isolationStatus = "isolated_verified", failureClass = "billing_inactive", providerName = "Next Provider"),
             ),
             allowConversationAccountSwitch = true,
             providers = directory,
@@ -367,5 +372,114 @@ class AccountFailoverSettingsTest {
         }
         assertTrue(outFile.exists() && outFile.length() > 0L)
         bitmap.recycle()
+    }
+
+    private val rotationProvider = ProviderId("fourth-cli")
+    private val multiAccount = ProviderAccountCapabilities(officialLogin = true, identityVerification = true, isolatedMultiProfile = true)
+
+    private fun rotationAccount(id: String, label: String) = ProviderAccountItem(
+        id = id,
+        provider = rotationProvider,
+        label = label,
+        authMode = "subscription_cli",
+        enabled = true,
+        priority = 0,
+        remainingPercent = 40,
+        verificationState = "verified",
+        isolationStatus = "isolated_verified",
+        providerName = "Fourth",
+    )
+
+    private fun rotationState(
+        policy: ProviderFailoverPolicyData,
+        accounts: List<ProviderAccountItem>,
+        capabilities: ProviderAccountCapabilities = multiAccount,
+    ) = AccountFailoverUiState(
+        slices = AccountFailoverProjection.buildSlices(
+            AccountFailoverSnapshot(
+                policies = persistentMapOf(rotationProvider to policy),
+                accounts = accounts.toImmutableList(),
+                accountCapabilitiesByProvider = persistentMapOf(rotationProvider to capabilities),
+            ),
+        ),
+        allowConversationAccountSwitch = true,
+    )
+
+    @Test
+    fun billingInactiveCopyFollowsRotationSettingAndRemainingAccounts() {
+        val stopped = rotationAccount("f1", "계정 1").copy(failureClass = "billing_inactive")
+        val healthy = rotationAccount("f2", "계정 2")
+        val limited = healthy.copy(isLimited = true, remainingPercent = 0)
+        val shared = healthy.copy(isolationStatus = "host_shared")
+        val on = ProviderFailoverPolicyData(ownerAutoRotate = true)
+        fun slice(policy: ProviderFailoverPolicyData, vararg accounts: ProviderAccountItem) =
+            rotationState(policy, accounts.toList()).slices.single()
+
+        val off = slice(ProviderFailoverPolicyData(), stopped, healthy)
+        assertEquals("결제가 멈춰 쓸 수 없어요", AccountRotationCopy.billingInactiveDetail(off))
+        assertFalse(off.showsNoUsableAccounts)
+        assertTrue(slice(ProviderFailoverPolicyData(), stopped, limited).showsNoUsableAccounts)
+
+        val running = slice(on, stopped, healthy)
+        assertEquals("자동 전환에서 제외됨 · 남은 계정으로 실행", AccountRotationCopy.billingInactiveDetail(running))
+        assertFalse(running.showsNoUsableAccounts)
+
+        val none = slice(on, stopped, limited)
+        assertEquals("자동 전환에서 제외됨", AccountRotationCopy.billingInactiveDetail(none))
+        assertTrue(none.showsNoUsableAccounts)
+        assertFalse(slice(on, limited).showsNoUsableAccounts)
+
+        val notRotatable = slice(on, stopped, shared)
+        assertEquals("자동 전환에서 제외됨", AccountRotationCopy.billingInactiveDetail(notRotatable))
+        assertFalse(notRotatable.showsNoUsableAccounts)
+        assertEquals(
+            "자동 전환에서 제외됨",
+            AccountRotationCopy.billingInactiveDetail(slice(on.copy(backupAccountIds = persistentListOf("gone")), stopped, healthy)),
+        )
+    }
+
+    @Test
+    fun rotationSettingsAreLockedOnThePhoneAndHiddenWithoutServerCapability() {
+        val accounts = listOf(rotationAccount("f1", "계정 1").copy(failureClass = "billing_inactive"), rotationAccount("f2", "계정 2"))
+        val on = ProviderFailoverPolicyData(ownerAutoRotate = true, proactiveSwitchRemainingPct = 15)
+        var uiState by mutableStateOf(rotationState(on, accounts))
+        composeRule.setContent {
+            AgentFlowTheme {
+                AccountFailoverSectionPanel(
+                    stateProvider = { uiState },
+                    onRetryLoad = {},
+                    hostName = "Studio Mac",
+                    canSwitchConversationAccount = true,
+                    onSelectConversationAccount = {},
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("account-rotation-card").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("켜짐").assertExists()
+        composeRule.onNodeWithText("잔여 15%").assertExists()
+        composeRule.onAllNodes(isToggleable()).assertCountEquals(0)
+        composeRule.onNodeWithText("구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다").assertExists()
+        composeRule.onNodeWithText("휴대폰에서 시작한 일은 자동으로 전환하지 않아요. 한도가 차면 멈춰요.").assertExists()
+        composeRule.onNodeWithText("나머지는 컴퓨터에서 바꿀 수 있어요.").assertExists()
+        composeRule.onNodeWithText("이어 쓸 계정").assertExists()
+        composeRule.onNodeWithTag("billing-inactive-fourth-cli-f1").assertExists()
+        composeRule.onNodeWithText("자동 전환에서 제외됨 · 남은 계정으로 실행").assertExists()
+        composeRule.onNodeWithTag("no-usable-accounts-fourth-cli").assertDoesNotExist()
+        composeRule.onNodeWithTag("connected-account-detail-fourth-cli-f1").performScrollTo().performClick()
+        composeRule.onNodeWithText("이번 새 대화에 선택").assertDoesNotExist()
+        composeRule.onNodeWithText("닫기").performClick()
+
+        uiState = rotationState(ProviderFailoverPolicyData(), accounts.take(1))
+        composeRule.onNodeWithText("꺼짐").assertExists()
+        composeRule.onNodeWithTag("account-rotation-threshold-fourth-cli").assertDoesNotExist()
+        composeRule.onNodeWithText("이어 쓸 계정").assertDoesNotExist()
+        composeRule.onNodeWithText("결제가 멈춰 쓸 수 없어요").assertExists()
+        composeRule.onNodeWithTag("no-usable-accounts-fourth-cli").assertExists()
+
+        uiState = rotationState(on, accounts, multiAccount.copy(isolatedMultiProfile = false))
+        composeRule.onNodeWithTag("account-rotation-card").assertDoesNotExist()
+        composeRule.onNodeWithText("결제가 멈춰 쓸 수 없어요").assertExists()
     }
 }

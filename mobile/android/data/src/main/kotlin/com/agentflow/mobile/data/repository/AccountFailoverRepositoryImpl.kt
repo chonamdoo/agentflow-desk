@@ -89,21 +89,59 @@ class AccountFailoverRepositoryImpl @Inject constructor(
             )
         }.toImmutableList()
         AccountFailoverSnapshot(
-            policies = persistentMapOf(),
+            policies = settingsDto.toFailoverPolicies(),
             accounts = accounts,
             allowConversationAccountSwitch = settingsDto.mobile.allowConversationAccountSwitch,
             providers = providers,
             allowAccountManagement = accountsRes.body()?.mobileAllowAccountManagement == true,
+            accountCapabilitiesByProvider = accountsRes.body()?.accountCapabilitiesByProvider.orEmpty()
+                .entries.associate { (key, capabilities) -> ProviderId(key) to capabilities.toDomain() }
+                .toImmutableMap(),
         )
     }
 
     override suspend fun patchPolicy(
         provider: ProviderId,
-        autoSwitchOnLimit: Boolean?,
-        backupAccountIds: List<String>?,
-    ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = Result.failure(
-        IllegalStateException("구독 계정 자동 전환은 지원하지 않습니다. 계정 관리는 연결된 컴퓨터에서 수행하세요."),
-    )
+        edit: OwnerRotationEdit,
+    ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = runSuspendCatching {
+        val activeHost = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        val res = api.patchSettings(ownerRotationPatch(provider, edit))
+        if (res.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
+        if (!res.isSuccessful) {
+            throw IllegalStateException(
+                parseApiError(res.errorBody()?.string())?.message ?: "자동 전환 설정을 바꾸지 못했어요 (HTTP ${res.code()})",
+            )
+        }
+        (res.body() ?: DeskSettingsDto()).toFailoverPolicies()
+    }
+
+    private fun ownerRotationPatch(provider: ProviderId, edit: OwnerRotationEdit): JsonObject = buildJsonObject {
+        putJsonObject("providers") {
+            putJsonObject("accountFailover") {
+                putJsonObject(provider.wire) {
+                    when (edit) {
+                        is OwnerRotationEdit.AutoRotate -> put("ownerAutoRotate", edit.enabled)
+                        is OwnerRotationEdit.ProactiveThreshold -> {
+                            require(edit.remainingPct == null || edit.remainingPct in ProviderFailoverPolicyData.PROACTIVE_SWITCH_RANGE)
+                            put("proactiveSwitchRemainingPct", edit.remainingPct)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun DeskSettingsDto.toFailoverPolicies(): ImmutableMap<ProviderId, ProviderFailoverPolicyData> =
+        providers.accountFailover.entries.associate { (key, policy) ->
+            ProviderId(key) to ProviderFailoverPolicyData(
+                ownerAutoRotate = policy.ownerAutoRotate.unquoted()?.booleanOrNull == true,
+                proactiveSwitchRemainingPct = policy.proactiveSwitchRemainingPct.unquoted()?.intOrNull
+                    ?.takeIf { it in ProviderFailoverPolicyData.PROACTIVE_SWITCH_RANGE },
+                backupAccountIds = policy.backupAccountIds.map(String::trim).filter(String::isNotEmpty).toImmutableList(),
+            )
+        }.toImmutableMap()
+
+    private fun JsonElement?.unquoted(): JsonPrimitive? = (this as? JsonPrimitive)?.takeUnless { it.isString }
 
     private data class FailoverReads(
         val snapRes: retrofit2.Response<com.agentflow.mobile.core.network.dto.SnapshotResponseDto>,

@@ -16,6 +16,7 @@ import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.OwnerRotationEdit
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PersonalActionState
 import com.agentflow.mobile.core.model.ProviderFailoverPolicyData
@@ -178,8 +179,7 @@ class AppShellWiringTest {
                 override suspend fun load(): Result<AccountFailoverSnapshot> = accounts()
                 override suspend fun patchPolicy(
                     provider: ProviderId,
-                    autoSwitchOnLimit: Boolean?,
-                    backupAccountIds: List<String>?,
+                    edit: OwnerRotationEdit,
                 ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = error("unused")
             },
             deskRealtime = object : DeskRealtimeRepository {

@@ -36,6 +36,7 @@ import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.OptionalFieldPatch
+import com.agentflow.mobile.core.model.OwnerRotationEdit
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.PlanCompositionInfo
 import com.agentflow.mobile.core.model.ProviderFailoverPolicyData
@@ -696,8 +697,7 @@ class SwarmPlanApprovalTest {
                 override suspend fun load(): Result<AccountFailoverSnapshot> = Result.success(AccountFailoverSnapshot())
                 override suspend fun patchPolicy(
                     provider: ProviderId,
-                    autoSwitchOnLimit: Boolean?,
-                    backupAccountIds: List<String>?,
+                    edit: OwnerRotationEdit,
                 ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = error("unused")
             },
             deskRealtime = object : DeskRealtimeRepository {
@@ -777,8 +777,7 @@ class SwarmPlanApprovalTest {
                 override suspend fun load(): Result<AccountFailoverSnapshot> = loadFailover()
                 override suspend fun patchPolicy(
                     provider: ProviderId,
-                    autoSwitchOnLimit: Boolean?,
-                    backupAccountIds: List<String>?,
+                    edit: OwnerRotationEdit,
                 ): Result<ImmutableMap<ProviderId, ProviderFailoverPolicyData>> = error("unused")
             },
             deskRealtime = object : DeskRealtimeRepository {

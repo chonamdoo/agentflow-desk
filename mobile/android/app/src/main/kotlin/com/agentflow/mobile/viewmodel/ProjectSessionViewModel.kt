@@ -17,6 +17,7 @@ import com.agentflow.mobile.core.model.ConversationRecallContract
 import com.agentflow.mobile.core.model.ConversationRecallPolicy
 import com.agentflow.mobile.core.model.CreateSessionWorkItemRequest
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import com.agentflow.mobile.core.model.FailoverTimelineCopy
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.OwnerItemSource
 import com.agentflow.mobile.core.model.OwnerTranscriptSearchHit
@@ -186,6 +187,12 @@ data class SideChatUiState(
 )
 
 @Immutable
+data class SessionFailoverNotice(
+    val event: DeskRealtimeEvent.ProviderFailover,
+    val afterMessageId: String?,
+)
+
+@Immutable
 data class ProjectSessionUiState(
     val sessionId: String = "",
     val projectName: String = "",
@@ -235,6 +242,7 @@ data class ProjectSessionUiState(
     val limitCheckedAtEpochMs: Long? = null,
     val turnTiming: TurnTiming? = null,
     val worktreeConflicts: ImmutableList<WorktreeConflictNotice> = persistentListOf(),
+    val failoverNotice: SessionFailoverNotice? = null,
 ) {
     val lastSentMessageIndex: Int
         get() = messages.indexOfLast { it.turnState.isSent }
@@ -841,6 +849,7 @@ class ProjectSessionViewModel internal constructor(
                 isConnectionLost = false,
                 isReconnecting = false,
                 subagents = nextSubagents,
+                failoverNotice = current.failoverNotice.takeIf { wasVisible },
                 sideChat = if (!wasVisible) current.sideChat.copy(isSending = false) else current.sideChat,
                 awaitingRefresh = current.awaitingRefresh || focusChanged,
             )
@@ -1138,12 +1147,20 @@ class ProjectSessionViewModel internal constructor(
                             mutableState.value = mutableState.value.copy(followups = event.followups)
                         }
                     }
+                    is DeskRealtimeEvent.ProviderFailover -> {
+                        if (FailoverTimelineCopy.appliesTo(event, sessionId) && !mutableState.value.isDeleted) {
+                            val current = mutableState.value
+                            mutableState.value = current.copy(
+                                failoverNotice = SessionFailoverNotice(event, current.messages.lastOrNull()?.messageId),
+                            )
+                        }
+                    }
                     is DeskRealtimeEvent.Disconnected, is DeskRealtimeEvent.PersonalAccessRevoked -> {
                         if (!hasSeenRealtimeDisconnect) freshEpoch += 1
                         hasSeenRealtimeDisconnect = true
                         cancelSubagentStopJobs()
                         val cleared = subagentCoordinator.clearAllControlIds()
-                        mutableState.value = mutableState.value.copy(subagents = cleared)
+                        mutableState.value = mutableState.value.copy(subagents = cleared, failoverNotice = null)
                     }
                     is DeskRealtimeEvent.SessionDeleted -> {
                         if (event.sessionId == sessionId) {
@@ -1277,6 +1294,7 @@ class ProjectSessionViewModel internal constructor(
                         mutableToolApprovalChanges.tryEmit(sessionId)
                         val isRealReconnect = !event.sameConnection && (event.reason != "ws_connected" || hasSeenRealtimeDisconnect)
                         if (isRealReconnect || event.sameConnection) {
+                            mutableState.value = mutableState.value.copy(failoverNotice = null)
                             if (isRealReconnect) {
                                 hasSeenRealtimeDisconnect = false
                                 freshEpoch += 1

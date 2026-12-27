@@ -1,11 +1,14 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.AccountFailoverProjection
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.OwnerRotationEdit
 import com.agentflow.mobile.core.model.ProviderId
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StarterIssueItem
 import com.agentflow.mobile.core.model.StarterIssueReasonKind
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.DeskSettingsDto
 import com.agentflow.mobile.core.network.dto.MobileSettingsDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountDetailDto
@@ -20,6 +23,7 @@ import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -44,7 +48,7 @@ class AccountFailoverRepositoryImplTest {
     )
 
     @Test
-    fun loadParsesAliasesVerificationAndMobileSwitchFlagWhileBlockingAutoSwitchPatch() = runTest {
+    fun loadParsesAliasesVerificationAndMobileSwitchFlag() = runTest {
         val hostRepo = FakeHostRepository()
         hostRepo.activeProfile.value = host("h1")
 
@@ -123,9 +127,6 @@ class AccountFailoverRepositoryImplTest {
         assertEquals(72, snapshot.accounts[0].remainingPercent)
         assertEquals("노을", snapshot.accounts[1].displayLabel)
         assertEquals("cli_auth_expired", snapshot.accounts[1].failureClass)
-
-        val patchResult = repo.patchPolicy(ProviderId("codex"), true, listOf("cx2"))
-        assertTrue(patchResult.isFailure)
     }
 
     @Test
@@ -210,5 +211,103 @@ class AccountFailoverRepositoryImplTest {
         )
         assertFalse(invalid.containsKey("issue"))
         assertFalse(invalid.containsKey("workKey"))
+    }
+
+    private val json = NetworkModule.provideJson()
+
+    private fun settings(accountFailover: String): DeskSettingsDto =
+        json.decodeFromString(DeskSettingsDto.serializer(), """{"providers":{"accountFailover":$accountFailover}}""")
+
+    @Test
+    fun rotationPolicyDecodesAnyProviderFailsClosedAndNeverPromotesTheLegacySwitch() = runTest {
+        val hostRepo = FakeHostRepository()
+        hostRepo.activeProfile.value = host("h1")
+        val api = object : StubApiService() {
+            override suspend fun getSnapshot() = Response.success(
+                SnapshotResponseDto(
+                    settings = settings(
+                        """
+                        {
+                          "claude": {"autoSwitchOnLimit": true, "backupAccountIds": ["c2"]},
+                          "codex": {"ownerAutoRotate": "true", "proactiveSwitchRemainingPct": 51},
+                          "agy": {"ownerAutoRotate": true, "proactiveSwitchRemainingPct": "15"},
+                          "fourth-cli": {"ownerAutoRotate": true, "proactiveSwitchRemainingPct": 50, "backupAccountIds": [" f2 ", ""]}
+                        }
+                        """,
+                    ),
+                    providers = testProviderDescriptors,
+                ),
+            )
+
+            override suspend fun getProviderAccounts() = Response.success(
+                json.decodeFromString(
+                    ProviderAccountsResponseDto.serializer(),
+                    """
+                    {
+                      "accounts": [{"id":"f1","account":{"id":"f1","providerKind":"fourth-cli"},"status":{"failureClass":"billing_inactive"}}],
+                      "accountCapabilitiesByProvider": {
+                        "claude": {"officialLogin": true, "identityVerification": true, "isolatedMultiProfile": true},
+                        "codex": {"officialLogin": true, "identityVerification": true, "isolatedMultiProfile": false},
+                        "fourth-cli": {"officialLogin": true, "identityVerification": true, "isolatedMultiProfile": true}
+                      }
+                    }
+                    """,
+                ),
+            )
+        }
+
+        val snapshot = AccountFailoverRepositoryImpl(hostRepo, api).load().getOrThrow()
+        fun policy(provider: String) = snapshot.policies.getValue(ProviderId(provider))
+        assertFalse(policy("claude").ownerAutoRotate)
+        assertFalse(policy("codex").ownerAutoRotate)
+        assertEquals(null, policy("codex").proactiveSwitchRemainingPct)
+        assertTrue(policy("agy").ownerAutoRotate)
+        assertEquals(null, policy("agy").proactiveSwitchRemainingPct)
+        assertEquals(50, policy("fourth-cli").proactiveSwitchRemainingPct)
+        assertEquals(listOf("f2"), policy("fourth-cli").backupAccountIds)
+
+        val slices = AccountFailoverProjection.buildSlices(snapshot).associateBy { it.provider.wire }
+        assertEquals(setOf("claude", "fourth-cli"), slices.filterValues { it.autoRotateSupported }.keys)
+        assertFalse(slices.getValue("agy").rotatesAccounts)
+        assertTrue(slices.getValue("fourth-cli").rotatesAccounts)
+        assertTrue(slices.getValue("fourth-cli").allAccounts.single().isBillingInactive)
+    }
+
+    @Test
+    fun rotationPatchSendsOnlyTheChangedFieldAndSurfacesTheOwnerRefusal() = runTest {
+        val hostRepo = FakeHostRepository()
+        hostRepo.activeProfile.value = host("h1")
+        val sent = mutableListOf<String>()
+        var refuse = false
+        val api = object : StubApiService() {
+            override suspend fun patchSettings(body: JsonObject): Response<DeskSettingsDto> {
+                sent += body.toString()
+                return if (refuse) {
+                    Response.error(
+                        403,
+                        """{"error":{"code":"owner_required","message":"owner only"}}""".toResponseBody("application/json".toMediaType()),
+                    )
+                } else {
+                    Response.success(settings("""{"fourth-cli":{"ownerAutoRotate":true,"proactiveSwitchRemainingPct":15}}"""))
+                }
+            }
+        }
+        val repo = AccountFailoverRepositoryImpl(hostRepo, api)
+        val provider = ProviderId("fourth-cli")
+
+        val saved = repo.patchPolicy(provider, OwnerRotationEdit.AutoRotate(true)).getOrThrow()
+        assertEquals(15, saved.getValue(provider).proactiveSwitchRemainingPct)
+        repo.patchPolicy(provider, OwnerRotationEdit.ProactiveThreshold(null)).getOrThrow()
+        assertTrue(repo.patchPolicy(provider, OwnerRotationEdit.ProactiveThreshold(51)).isFailure)
+        assertEquals(
+            listOf(
+                """{"providers":{"accountFailover":{"fourth-cli":{"ownerAutoRotate":true}}}}""",
+                """{"providers":{"accountFailover":{"fourth-cli":{"proactiveSwitchRemainingPct":null}}}}""",
+            ),
+            sent,
+        )
+
+        refuse = true
+        assertEquals("이 작업은 컴퓨터에서만 할 수 있습니다.", repo.patchPolicy(provider, OwnerRotationEdit.AutoRotate(true)).exceptionOrNull()?.message)
     }
 }
