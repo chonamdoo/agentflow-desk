@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_db::write::{new_uuid, sha256_lower_hex};
-use af_redact::redact_sensitive_text;
+use af_redact::{redact_sensitive_text, redact_sensitive_text_untruncated};
 use http::header::{ACCEPT, CONTENT_TYPE, HOST};
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full, Limited};
@@ -796,6 +796,163 @@ pub async fn probe_mcp_spec(spec: &Value, secrets: &BTreeMap<String, String>) ->
     }
 }
 
+async fn spawn_stdio_mcp_child(
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: Option<&str>,
+) -> Result<tokio::process::Child, String> {
+    let mut cmd = Command::new(command);
+    cmd.args(args)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for safe_key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"] {
+        if let Some(val) = std::env::var_os(safe_key) {
+            cmd.env(safe_key, val);
+        }
+    }
+    for (k, v) in env {
+        if af_vault::is_scrubbed_vault_env_key(k) {
+            continue;
+        }
+        cmd.env(k, v);
+    }
+    crate::vault::scrub_child_command_env(&mut cmd);
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.current_dir(dir);
+    }
+    cmd.spawn()
+        .map_err(|err| redact_sensitive_text(&format!("Failed to spawn MCP server: {err}")))
+}
+
+fn spawn_stderr_tail_task(
+    child: &mut tokio::process::Child,
+) -> Option<tokio::task::JoinHandle<String>> {
+    child.stderr.take().map(|mut err_pipe| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while buf.len() < MCP_STDERR_TAIL_BYTES {
+                match err_pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let keep = n.min(MCP_STDERR_TAIL_BYTES - buf.len());
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    })
+}
+
+async fn initialize_stdio_mcp_session(
+    stdin: &mut tokio::process::ChildStdin,
+    reader: &mut BufReader<tokio::process::ChildStdout>,
+) -> Result<(String, String, Option<String>, Option<String>), (&'static str, String)> {
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": { "name": "agentflow-desk", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    write_jsonrpc_line(stdin, &init_req)
+        .await
+        .map_err(|e| ("initialize", e))?;
+    let init_reply = read_jsonrpc_reply(reader, 1)
+        .await
+        .map_err(|e| ("initialize", e))?;
+    let init_result = unwrap_jsonrpc_result(&init_reply).map_err(|e| ("initialize", e))?;
+    let protocol_version = init_result
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let server_info = init_result
+        .get("serverInfo")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let server_name = server_info
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("mcp-server")
+        .to_string();
+    let server_version = server_info
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("0.0.0")
+        .to_string();
+    let server_title = server_info
+        .get("title")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    let _ = write_jsonrpc_line(stdin, &notif).await;
+    Ok((server_name, server_version, server_title, protocol_version))
+}
+
+async fn list_stdio_raw_tools(
+    stdin: &mut tokio::process::ChildStdin,
+    reader: &mut BufReader<tokio::process::ChildStdout>,
+) -> Result<(Vec<Value>, bool), (&'static str, String)> {
+    let mut tools: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut more_pages = false;
+    for (next_id, page) in (2u64..).zip(0..MCP_MAX_TOOL_PAGES) {
+        let params = match &cursor {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
+        };
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": next_id,
+            "method": "tools/list",
+            "params": params,
+        });
+        write_jsonrpc_line(stdin, &list_req)
+            .await
+            .map_err(|e| ("tools_list", e))?;
+        let list_reply = read_jsonrpc_reply(reader, next_id)
+            .await
+            .map_err(|e| ("tools_list", e))?;
+        let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
+        if let Some(arr) = list_result.get("tools").and_then(Value::as_array) {
+            let remaining = MCP_MAX_TOOLS.saturating_sub(tools.len());
+            let capped: Vec<Value> = arr.iter().take(remaining).cloned().collect();
+            crate::mcp_schema_compat::validate_tool_list_schemas(&capped)
+                .map_err(|e| ("schema_validation", e))?;
+            if arr.len() > remaining {
+                more_pages = true;
+            }
+            tools.extend(capped);
+        }
+        cursor = list_result
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if cursor.is_none() || tools.len() >= MCP_MAX_TOOLS {
+            break;
+        }
+        if page + 1 == MCP_MAX_TOOL_PAGES {
+            more_pages = true;
+        }
+    }
+    Ok((tools, more_pages))
+}
+
 async fn probe_stdio_mcp(
     spec: &Value,
     secrets: &BTreeMap<String, String>,
@@ -834,51 +991,26 @@ async fn probe_stdio_mcp(
         })
         .unwrap_or_default();
 
-    let mut cmd = Command::new(command);
-    cmd.args(&args)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    for safe_key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"] {
-        if let Some(val) = std::env::var_os(safe_key) {
-            cmd.env(safe_key, val);
-        }
-    }
+    let mut env = BTreeMap::new();
     if let Some(env_map) = spec.get("env").and_then(Value::as_object) {
         for (k, v) in env_map {
-            if af_vault::is_scrubbed_vault_env_key(k) {
-                continue;
-            }
             if let Some(s) = v.as_str() {
-                cmd.env(k, s);
+                env.insert(k.clone(), s.to_string());
             }
         }
     }
     for (k, v) in secrets {
-        if af_vault::is_scrubbed_vault_env_key(k) {
-            continue;
-        }
-        cmd.env(k, v);
+        env.insert(k.clone(), v.clone());
     }
-    crate::vault::scrub_child_command_env(&mut cmd);
-    crate::publish_credential::strip_publish_credential_env(&mut cmd);
-
-    if let Some(cwd) = spec
+    let cwd = spec
         .get("cwd")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        cmd.current_dir(cwd);
-    }
+        .filter(|s| !s.is_empty());
 
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_stdio_mcp_child(command, &args, &env, cwd).await {
         Ok(c) => c,
-        Err(err) => {
-            let msg = redact_sensitive_text(&format!("Failed to spawn MCP server: {err}"));
+        Err(msg) => {
             return McpProbeOutcome {
                 ok: false,
                 error: Some(msg.clone()),
@@ -911,121 +1043,14 @@ async fn probe_stdio_mcp(
             result_json: err_result_json(elapsed_ms(started), "spawn", &msg, false, None),
         };
     };
-    let stderr_task = child.stderr.take().map(|mut err_pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 1024];
-            while buf.len() < MCP_STDERR_TAIL_BYTES {
-                match err_pipe.read(&mut chunk).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let keep = n.min(MCP_STDERR_TAIL_BYTES - buf.len());
-                        buf.extend_from_slice(&chunk[..keep]);
-                    }
-                }
-            }
-            String::from_utf8_lossy(&buf).into_owned()
-        })
-    });
+    let stderr_task = spawn_stderr_tail_task(&mut child);
 
     let mut reader = BufReader::new(stdout);
     let probe_fut = async {
-        let init_req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": { "name": "agentflow-desk", "version": env!("CARGO_PKG_VERSION") }
-            }
-        });
-        write_jsonrpc_line(&mut stdin, &init_req)
-            .await
-            .map_err(|e| ("initialize", e))?;
-
-        let init_reply = read_jsonrpc_reply(&mut reader, 1)
-            .await
-            .map_err(|e| ("initialize", e))?;
-        let init_result = unwrap_jsonrpc_result(&init_reply).map_err(|e| ("initialize", e))?;
-
-        let protocol_version = init_result
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let server_info = init_result
-            .get("serverInfo")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let server_name = server_info
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("mcp-server")
-            .to_string();
-        let server_version = server_info
-            .get("version")
-            .and_then(Value::as_str)
-            .unwrap_or("0.0.0")
-            .to_string();
-        let server_title = server_info
-            .get("title")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-
-        let notif = json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized",
-            "params": {}
-        });
-        let _ = write_jsonrpc_line(&mut stdin, &notif).await;
-
-        let mut tools: Vec<Value> = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut more_pages = false;
-
-        for (next_id, page) in (2u64..).zip(0..MCP_MAX_TOOL_PAGES) {
-            let params = match &cursor {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
-            };
-            let list_req = json!({
-                "jsonrpc": "2.0",
-                "id": next_id,
-                "method": "tools/list",
-                "params": params,
-            });
-            write_jsonrpc_line(&mut stdin, &list_req)
-                .await
-                .map_err(|e| ("tools_list", e))?;
-            let list_reply = read_jsonrpc_reply(&mut reader, next_id)
-                .await
-                .map_err(|e| ("tools_list", e))?;
-            let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
-            if let Some(arr) = list_result.get("tools").and_then(Value::as_array) {
-                let remaining = MCP_MAX_TOOLS.saturating_sub(tools.len());
-                let capped: Vec<Value> = arr.iter().take(remaining).cloned().collect();
-                crate::mcp_schema_compat::validate_tool_list_schemas(&capped)
-                    .map_err(|e| ("schema_validation", e))?;
-                if arr.len() > remaining {
-                    more_pages = true;
-                }
-                for item in &capped {
-                    tools.push(normalize_discovered_tool(item));
-                }
-            }
-            cursor = list_result
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            if cursor.is_none() || tools.len() >= MCP_MAX_TOOLS {
-                break;
-            }
-            if page + 1 == MCP_MAX_TOOL_PAGES {
-                more_pages = true;
-            }
-        }
+        let (server_name, server_version, server_title, protocol_version) =
+            initialize_stdio_mcp_session(&mut stdin, &mut reader).await?;
+        let (raw_tools, more_pages) = list_stdio_raw_tools(&mut stdin, &mut reader).await?;
+        let tools: Vec<Value> = raw_tools.iter().map(normalize_discovered_tool).collect();
 
         Ok::<_, (&'static str, String)>((
             server_name,
@@ -1118,6 +1143,115 @@ async fn probe_stdio_mcp(
     }
 }
 
+type HttpMcpInitInfo = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Vec<(String, String)>,
+);
+
+async fn initialize_http_mcp_session(
+    parsed: &Url,
+    headers: &[(String, String)],
+) -> Result<HttpMcpInitInfo, (&'static str, String)> {
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": { "name": "agentflow-desk", "version": env!("CARGO_PKG_VERSION") }
+        }
+    });
+    let (init_reply, session_id) = post_mcp_jsonrpc(parsed, headers, &init_req)
+        .await
+        .map_err(|e| ("initialize", e))?;
+    let init_result = unwrap_jsonrpc_result(&init_reply).map_err(|e| ("initialize", e))?;
+    let protocol_version = init_result
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let server_info = init_result
+        .get("serverInfo")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let server_name = server_info
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("mcp-server")
+        .to_string();
+    let server_version = server_info
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or("0.0.0")
+        .to_string();
+    let server_title = server_info
+        .get("title")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let mut session_headers = headers.to_vec();
+    if let Some(sid) = session_id {
+        session_headers.push(("Mcp-Session-Id".to_string(), sid));
+    }
+    Ok((
+        server_name,
+        server_version,
+        server_title,
+        protocol_version,
+        session_headers,
+    ))
+}
+
+async fn list_http_raw_tools(
+    parsed: &Url,
+    session_headers: &[(String, String)],
+) -> Result<(Vec<Value>, bool), (&'static str, String)> {
+    let mut tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut more_pages = false;
+    for (next_id, page) in (2u64..).zip(0..MCP_MAX_TOOL_PAGES) {
+        let params = match &cursor {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
+        };
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": next_id,
+            "method": "tools/list",
+            "params": params,
+        });
+        let (list_reply, _) = post_mcp_jsonrpc(parsed, session_headers, &list_req)
+            .await
+            .map_err(|e| ("tools_list", e))?;
+        let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
+        if let Some(arr) = list_result.get("tools").and_then(Value::as_array) {
+            let remaining = MCP_MAX_TOOLS.saturating_sub(tools.len());
+            let capped: Vec<Value> = arr.iter().take(remaining).cloned().collect();
+            crate::mcp_schema_compat::validate_tool_list_schemas(&capped)
+                .map_err(|e| ("schema_validation", e))?;
+            if arr.len() > remaining {
+                more_pages = true;
+            }
+            tools.extend(capped);
+        }
+        cursor = list_result
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if cursor.is_none() || tools.len() >= MCP_MAX_TOOLS {
+            break;
+        }
+        if page + 1 == MCP_MAX_TOOL_PAGES {
+            more_pages = true;
+        }
+    }
+    Ok((tools, more_pages))
+}
+
 async fn probe_http_mcp(
     spec: &Value,
     secrets: &BTreeMap<String, String>,
@@ -1202,67 +1336,10 @@ async fn probe_http_mcp(
     }
 
     let probe_fut = async {
-        let init_req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": { "name": "agentflow-desk", "version": env!("CARGO_PKG_VERSION") }
-            }
-        });
-        let (init_reply, session_id) = post_mcp_jsonrpc(&parsed, &headers, &init_req)
-            .await
-            .map_err(|e| ("initialize", e))?;
-        let init_result = unwrap_jsonrpc_result(&init_reply).map_err(|e| ("initialize", e))?;
-        let protocol_version = init_result
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let server_info = init_result
-            .get("serverInfo")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let server_name = server_info
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("mcp-server")
-            .to_string();
-        let server_version = server_info
-            .get("version")
-            .and_then(Value::as_str)
-            .unwrap_or("0.0.0")
-            .to_string();
-        let server_title = server_info
-            .get("title")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-
-        let mut list_headers = headers.clone();
-        if let Some(sid) = session_id {
-            list_headers.push(("Mcp-Session-Id".to_string(), sid));
-        }
-
-        let list_req = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/list",
-            "params": {}
-        });
-        let (list_reply, _) = post_mcp_jsonrpc(&parsed, &list_headers, &list_req)
-            .await
-            .map_err(|e| ("tools_list", e))?;
-        let list_result = unwrap_jsonrpc_result(&list_reply).map_err(|e| ("tools_list", e))?;
-        let mut tools = Vec::new();
-        if let Some(arr) = list_result.get("tools").and_then(Value::as_array) {
-            let capped: Vec<Value> = arr.iter().take(MCP_MAX_TOOLS).cloned().collect();
-            crate::mcp_schema_compat::validate_tool_list_schemas(&capped)
-                .map_err(|e| ("schema_validation", e))?;
-            for item in &capped {
-                tools.push(normalize_discovered_tool(item));
-            }
-        }
+        let (server_name, server_version, server_title, protocol_version, list_headers) =
+            initialize_http_mcp_session(&parsed, &headers).await?;
+        let (raw_tools, _more_pages) = list_http_raw_tools(&parsed, &list_headers).await?;
+        let tools: Vec<Value> = raw_tools.iter().map(normalize_discovered_tool).collect();
         Ok::<_, (&'static str, String)>((
             server_name,
             server_version,
@@ -2306,6 +2383,91 @@ fn scrub_secret_output(raw: &str, secrets: &BTreeMap<String, String>) -> String 
     out
 }
 
+fn scrub_secret_output_untruncated(raw: &str, secrets: &BTreeMap<String, String>) -> String {
+    let mut out = redact_sensitive_text_untruncated(raw);
+    for value in secrets.values() {
+        if value.len() >= 6 && out.contains(value.as_str()) {
+            out = out.replace(value.as_str(), "[REDACTED]");
+        }
+    }
+    out
+}
+
+fn truncate_utf8_with_marker(text: &str, max_bytes: usize) -> String {
+    const MARKER: &str = "\n[truncated]";
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes <= MARKER.len() {
+        return MARKER[..max_bytes].to_string();
+    }
+    let budget = max_bytes - MARKER.len();
+    let mut end = budget;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{MARKER}", &text[..end])
+}
+
+fn collect_server_secret_values(
+    server: &crate::providers::ExternalMcpServer,
+) -> BTreeMap<String, String> {
+    let mut secrets = BTreeMap::new();
+    match &server.transport {
+        crate::providers::ExternalMcpTransport::Stdio {
+            env,
+            secret_env_keys,
+            ..
+        } => {
+            for key in secret_env_keys {
+                if let Some(val) = env.get(key)
+                    && !val.is_empty()
+                {
+                    secrets.insert(key.clone(), val.clone());
+                }
+            }
+        }
+        crate::providers::ExternalMcpTransport::Http {
+            headers,
+            secret_header_keys,
+            ..
+        } => {
+            for key in secret_header_keys {
+                if let Some(val) = headers.get(key)
+                    && !val.is_empty()
+                {
+                    secrets.insert(key.clone(), val.clone());
+                    for prefix in ["Bearer ", "Basic "] {
+                        if val.len() > prefix.len()
+                            && val[..prefix.len()].eq_ignore_ascii_case(prefix)
+                        {
+                            let token = val[prefix.len()..].trim();
+                            if !token.is_empty() {
+                                secrets.insert(format!("{key}#token"), token.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    secrets
+}
+
+pub fn collect_external_mcp_secret_values(
+    servers: &[crate::providers::ExternalMcpServer],
+) -> Vec<String> {
+    let mut values = Vec::new();
+    for server in servers {
+        for val in collect_server_secret_values(server).into_values() {
+            if val.len() >= 6 && !values.contains(&val) {
+                values.push(val);
+            }
+        }
+    }
+    values
+}
+
 async fn write_jsonrpc_line(
     stdin: &mut tokio::process::ChildStdin,
     payload: &Value,
@@ -2985,14 +3147,17 @@ fn parse_target_providers(raw: Option<&Value>) -> Result<Vec<String>, (u16, &'st
     let list = parse_string_array(Some(val), "targetProviders")?;
     let mut normalized = Vec::with_capacity(list.len());
     for p in &list {
-        let provider = crate::providers::SupportedProvider::from_id(p).map_err(|_| {
-            (
+        if let Ok(provider) = crate::providers::SupportedProvider::from_id(p) {
+            normalized.push(provider.id().to_string());
+        } else if let Some(runtime) = crate::direct_api::DirectApiRuntime::from_harness(p) {
+            normalized.push(runtime.as_str().to_string());
+        } else {
+            return Err((
                 400,
                 "invalid_provider",
                 format!("Unsupported targetProvider '{p}'"),
-            )
-        })?;
-        normalized.push(provider.id().to_string());
+            ));
+        }
     }
     Ok(normalized)
 }
@@ -3097,9 +3262,50 @@ fn derive_safe_external_server_name(raw_id: &str, seen: &mut BTreeSet<String>) -
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalMcpTarget {
+    Installed(crate::providers::SupportedProvider),
+    DirectApi(crate::direct_api::DirectApiRuntime),
+}
+
+impl ExternalMcpTarget {
+    fn matches_provider_entry(self, entry: &str) -> bool {
+        match self {
+            Self::Installed(provider) => {
+                crate::providers::SupportedProvider::from_id(entry).ok() == Some(provider)
+            }
+            Self::DirectApi(runtime) => {
+                crate::direct_api::DirectApiRuntime::from_harness(entry) == Some(runtime)
+            }
+        }
+    }
+
+    fn allows_server(
+        self,
+        permission: crate::providers::ResolvedPermission,
+        isolation: crate::providers::IsolationScope,
+        risk_tier: &str,
+    ) -> bool {
+        match self {
+            Self::Installed(provider) => {
+                permission.allows_external_mcp_server(provider, isolation, risk_tier)
+            }
+            Self::DirectApi(_) => {
+                if !permission.allows_external_mcp_installs(isolation) {
+                    return false;
+                }
+                if risk_tier.trim().eq_ignore_ascii_case("read_only") {
+                    return true;
+                }
+                permission.allows_mutating_external_mcp()
+            }
+        }
+    }
+}
+
 fn install_matches_target_allowlist(
     install: &Value,
-    provider: crate::providers::SupportedProvider,
+    target: ExternalMcpTarget,
     bot_id: Option<&str>,
 ) -> bool {
     let Some(providers) = install.get("targetProviders").and_then(Value::as_array) else {
@@ -3108,8 +3314,7 @@ fn install_matches_target_allowlist(
     let provider_ok = providers.iter().any(|entry| {
         entry
             .as_str()
-            .and_then(|s| crate::providers::SupportedProvider::from_id(s).ok())
-            == Some(provider)
+            .is_some_and(|s| target.matches_provider_entry(s))
     });
     if !provider_ok {
         return false;
@@ -3402,6 +3607,26 @@ pub fn build_external_mcp_servers_from_installs_with_class_b_off(
     bot_id: Option<&str>,
     class_b_off: bool,
 ) -> Vec<crate::providers::ExternalMcpServer> {
+    build_external_mcp_servers_from_installs_for_target(
+        installs,
+        vault,
+        ExternalMcpTarget::Installed(provider),
+        isolation,
+        permission,
+        bot_id,
+        class_b_off,
+    )
+}
+
+pub fn build_external_mcp_servers_from_installs_for_target(
+    installs: &[Value],
+    vault: Option<&ServerVault>,
+    target: ExternalMcpTarget,
+    isolation: crate::providers::IsolationScope,
+    permission: crate::providers::ResolvedPermission,
+    bot_id: Option<&str>,
+    class_b_off: bool,
+) -> Vec<crate::providers::ExternalMcpServer> {
     if !permission.allows_external_mcp_installs(isolation) {
         return Vec::new();
     }
@@ -3422,7 +3647,7 @@ pub fn build_external_mcp_servers_from_installs_with_class_b_off(
         if install.get("ownerConfirmed").and_then(Value::as_bool) != Some(true) {
             continue;
         }
-        if !install_matches_target_allowlist(install, provider, bot_id) {
+        if !install_matches_target_allowlist(install, target, bot_id) {
             continue;
         }
         let risk_tier = af_desk_db::write::effective_mcp_install_risk_tier(
@@ -3430,7 +3655,7 @@ pub fn build_external_mcp_servers_from_installs_with_class_b_off(
             install.get("specWithoutSecrets"),
             install.get("riskTier").and_then(Value::as_str),
         );
-        if !permission.allows_external_mcp_server(provider, isolation, risk_tier) {
+        if !target.allows_server(permission, isolation, risk_tier) {
             continue;
         }
         if let Some(srv) =
@@ -3440,6 +3665,382 @@ pub fn build_external_mcp_servers_from_installs_with_class_b_off(
         }
     }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalMcpToolDescriptor {
+    pub exposed_name: String,
+    pub server_name: String,
+    pub install_id: String,
+    pub remote_name: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub risk_tier: String,
+    pub manifest_sha256: String,
+    pub schema_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalMcpCallOutcome {
+    pub output: String,
+    pub is_error: bool,
+}
+
+fn sanitize_tool_name_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "tool".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn derive_direct_api_mcp_tool_name(
+    server_name: &str,
+    remote_name: &str,
+    seen: &mut BTreeSet<String>,
+) -> String {
+    const MAX_LEN: usize = 64;
+    let safe_server = sanitize_tool_name_segment(server_name);
+    let safe_remote = sanitize_tool_name_segment(remote_name);
+    let joined = format!("mcp__{safe_server}__{safe_remote}");
+    let base = if joined.len() <= MAX_LEN {
+        joined
+    } else {
+        let hash = sha256_lower_hex(format!("{server_name}:{remote_name}").as_bytes());
+        format!("{}_{}", &joined[..55], &hash[..8])
+    };
+    if seen.insert(base.clone()) {
+        return base;
+    }
+    for suffix in 2..=1024 {
+        let tag = format!("_{suffix}");
+        let prefix_len = base.len().min(MAX_LEN - tag.len());
+        let candidate = format!("{}{tag}", &base[..prefix_len]);
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    let fallback_hash =
+        sha256_lower_hex(format!("{server_name}:{remote_name}:{}", seen.len()).as_bytes());
+    let candidate = format!("mcp_{}", &fallback_hash[..16]);
+    seen.insert(candidate.clone());
+    candidate
+}
+
+fn format_mcp_tool_call_output(
+    result: &Value,
+    secrets: &BTreeMap<String, String>,
+    max_output_bytes: usize,
+) -> ExternalMcpCallOutcome {
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let raw_text = if let Some(blocks) = result.get("content").and_then(Value::as_array) {
+        let mut text_parts = Vec::new();
+        let mut all_text = true;
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = block.get("text").and_then(Value::as_str)
+            {
+                text_parts.push(text.to_string());
+            } else {
+                all_text = false;
+                break;
+            }
+        }
+        if all_text && !text_parts.is_empty() {
+            text_parts.join("\n")
+        } else {
+            serde_json::to_string(result).unwrap_or_default()
+        }
+    } else if let Some(structured) = result.get("structuredContent") {
+        serde_json::to_string(structured).unwrap_or_default()
+    } else {
+        serde_json::to_string(result).unwrap_or_default()
+    };
+    let scrubbed = scrub_secret_output_untruncated(&raw_text, secrets);
+    let bounded = truncate_utf8_with_marker(&scrubbed, max_output_bytes);
+    ExternalMcpCallOutcome {
+        output: bounded,
+        is_error,
+    }
+}
+
+fn build_descriptors_from_raw_tools(
+    server: &crate::providers::ExternalMcpServer,
+    mut raw_tools: Vec<Value>,
+    secrets: &BTreeMap<String, String>,
+    seen_names: &mut BTreeSet<String>,
+) -> Vec<ExternalMcpToolDescriptor> {
+    let allowed: BTreeSet<&str> = server
+        .discovered_tool_names
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    raw_tools.retain(|item| {
+        item.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| allowed.contains(name))
+    });
+    crate::mcp_schema_compat::sanitize_tool_definitions(&mut raw_tools);
+    let normalized_for_hash: Vec<Value> = raw_tools.iter().map(normalize_discovered_tool).collect();
+    let manifest_sha256 = compute_tool_manifest_sha256(&normalized_for_hash);
+    let mut out = Vec::with_capacity(raw_tools.len());
+    for item in raw_tools {
+        let Some(remote_name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        else {
+            continue;
+        };
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|d| scrub_secret_output_untruncated(d, secrets))
+            .unwrap_or_default();
+        let input_schema = item
+            .get("inputSchema")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        let schema_sha256 = sha256_lower_hex(
+            serde_json::to_string(&input_schema)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        let exposed_name =
+            derive_direct_api_mcp_tool_name(&server.server_name, &remote_name, seen_names);
+        out.push(ExternalMcpToolDescriptor {
+            exposed_name,
+            server_name: server.server_name.clone(),
+            install_id: server.install_id.clone(),
+            remote_name,
+            description,
+            input_schema,
+            risk_tier: server.risk_tier.clone(),
+            manifest_sha256: manifest_sha256.clone(),
+            schema_sha256,
+        });
+    }
+    out
+}
+
+pub async fn discover_external_mcp_tools(
+    server: &crate::providers::ExternalMcpServer,
+    discover_timeout: Duration,
+    seen_names: &mut BTreeSet<String>,
+) -> Result<Vec<ExternalMcpToolDescriptor>, String> {
+    if server.discovered_tool_names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let secrets = collect_server_secret_values(server);
+    let raw_tools = match &server.transport {
+        crate::providers::ExternalMcpTransport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+            ..
+        } => {
+            let mut child = spawn_stdio_mcp_child(command, args, env, cwd.as_deref()).await?;
+            let Some(mut stdin) = child.stdin.take() else {
+                let _ = child.kill().await;
+                return Err("MCP server stdin pipe unavailable".to_string());
+            };
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.kill().await;
+                return Err("MCP server stdout pipe unavailable".to_string());
+            };
+            let stderr_task = spawn_stderr_tail_task(&mut child);
+            let mut reader = BufReader::new(stdout);
+            let list_res = timeout(discover_timeout, async {
+                let _ = initialize_stdio_mcp_session(&mut stdin, &mut reader).await?;
+                let (tools, _) = list_stdio_raw_tools(&mut stdin, &mut reader).await?;
+                Ok::<Vec<Value>, (&'static str, String)>(tools)
+            })
+            .await;
+            drop(stdin);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(handle) = stderr_task {
+                let _ = handle.await;
+            }
+            match list_res {
+                Ok(Ok(tools)) => tools,
+                Ok(Err((_stage, err))) => {
+                    return Err(scrub_secret_output_untruncated(&err, &secrets));
+                }
+                Err(_) => return Err("MCP tool discovery timed out".to_string()),
+            }
+        }
+        crate::providers::ExternalMcpTransport::Http { url, headers, .. } => {
+            let parsed = validate_mcp_http_url(url)?;
+            let header_pairs: Vec<(String, String)> = headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            validate_http_header_inputs(&parsed, &header_pairs)
+                .map_err(|err| scrub_secret_output_untruncated(&err, &secrets))?;
+            let list_res = timeout(discover_timeout, async {
+                let (_, _, _, _, session_headers) =
+                    initialize_http_mcp_session(&parsed, &header_pairs).await?;
+                let (tools, _) = list_http_raw_tools(&parsed, &session_headers).await?;
+                Ok::<Vec<Value>, (&'static str, String)>(tools)
+            })
+            .await;
+            match list_res {
+                Ok(Ok(tools)) => tools,
+                Ok(Err((_stage, err))) => {
+                    return Err(scrub_secret_output_untruncated(&err, &secrets));
+                }
+                Err(_) => return Err("MCP HTTP tool discovery timed out".to_string()),
+            }
+        }
+    };
+    Ok(build_descriptors_from_raw_tools(
+        server, raw_tools, &secrets, seen_names,
+    ))
+}
+
+pub async fn call_external_mcp_tool(
+    server: &crate::providers::ExternalMcpServer,
+    remote_name: &str,
+    arguments: &Value,
+    call_timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<ExternalMcpCallOutcome, String> {
+    if !server
+        .discovered_tool_names
+        .iter()
+        .any(|name| name == remote_name)
+    {
+        return Err("MCP tool is not in approved discovered tool list".to_string());
+    }
+    let secrets = collect_server_secret_values(server);
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": remote_name,
+            "arguments": arguments,
+        }
+    });
+    let result_val = match &server.transport {
+        crate::providers::ExternalMcpTransport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+            ..
+        } => {
+            let mut child = spawn_stdio_mcp_child(command, args, env, cwd.as_deref()).await?;
+            let Some(mut stdin) = child.stdin.take() else {
+                let _ = child.kill().await;
+                return Err("MCP server stdin pipe unavailable".to_string());
+            };
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.kill().await;
+                return Err("MCP server stdout pipe unavailable".to_string());
+            };
+            let stderr_task = spawn_stderr_tail_task(&mut child);
+            let mut reader = BufReader::new(stdout);
+            let rpc_res = timeout(call_timeout, async {
+                let _ = initialize_stdio_mcp_session(&mut stdin, &mut reader).await?;
+                write_jsonrpc_line(&mut stdin, &call_req)
+                    .await
+                    .map_err(|e| ("tools_call", e))?;
+                let reply = read_jsonrpc_reply(&mut reader, 2)
+                    .await
+                    .map_err(|e| ("tools_call", e))?;
+                unwrap_jsonrpc_result(&reply).map_err(|e| ("tools_call", e))
+            })
+            .await;
+            drop(stdin);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(handle) = stderr_task {
+                let _ = handle.await;
+            }
+            match rpc_res {
+                Ok(Ok(val)) => val,
+                Ok(Err((_stage, err))) => {
+                    return Err(scrub_secret_output_untruncated(&err, &secrets));
+                }
+                Err(_) => return Err("MCP tool call timed out".to_string()),
+            }
+        }
+        crate::providers::ExternalMcpTransport::Http { url, headers, .. } => {
+            let parsed = validate_mcp_http_url(url)?;
+            let header_pairs: Vec<(String, String)> = headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            validate_http_header_inputs(&parsed, &header_pairs)
+                .map_err(|err| scrub_secret_output_untruncated(&err, &secrets))?;
+            let rpc_res = timeout(call_timeout, async {
+                let (_, _, _, _, session_headers) =
+                    initialize_http_mcp_session(&parsed, &header_pairs).await?;
+                let (reply, _) = post_mcp_jsonrpc(&parsed, &session_headers, &call_req)
+                    .await
+                    .map_err(|e| ("tools_call", e))?;
+                unwrap_jsonrpc_result(&reply).map_err(|e| ("tools_call", e))
+            })
+            .await;
+            match rpc_res {
+                Ok(Ok(val)) => val,
+                Ok(Err((_stage, err))) => {
+                    return Err(scrub_secret_output_untruncated(&err, &secrets));
+                }
+                Err(_) => return Err("MCP HTTP tool call timed out".to_string()),
+            }
+        }
+    };
+    Ok(format_mcp_tool_call_output(
+        &result_val,
+        &secrets,
+        max_output_bytes,
+    ))
+}
+
+pub async fn maybe_prepare_external_mcp_installs_for_direct_api(
+    db: &Arc<DeskDb>,
+    vault: Option<Arc<ServerVault>>,
+    runtime: crate::direct_api::DirectApiRuntime,
+    permission: crate::providers::ResolvedPermission,
+    bot_id: &str,
+) -> Vec<crate::providers::ExternalMcpServer> {
+    if !permission.allows_external_mcp_installs(crate::providers::IsolationScope::Bot) {
+        return Vec::new();
+    }
+    let Ok(installs) = crate::http_primitives::run_db(db, |d| d.list_mcp_installs()).await else {
+        return Vec::new();
+    };
+    build_external_mcp_servers_from_installs_for_target(
+        &installs,
+        vault.as_deref(),
+        ExternalMcpTarget::DirectApi(runtime),
+        crate::providers::IsolationScope::Bot,
+        permission,
+        Some(bot_id),
+        crate::mcp_schema_compat::is_class_b_off(),
+    )
 }
 
 /// Turn scoping parameters for loading allowlisted external `mcp_installs`.
