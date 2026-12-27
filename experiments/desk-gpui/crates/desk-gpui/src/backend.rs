@@ -41,19 +41,19 @@ use desk_protocol::{
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
     SendExecuteRequest, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
     SessionSnapshot, SessionStatus, SessionTranscriptExport, SessionWorkItem,
-    SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
-    SetupLoginCommandResponse, SetupStatusResponse, SlashCommand, StartSessionOutcome,
-    StartSessionRequest, StartSideChatRequest, TailscalePairRequest, TailscalePairResponse,
-    TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
-    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
-    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
-    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
-    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
-    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
-    VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
-    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
-    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
+    SessionWorkItemHistoryEntry, SetNetworkPasswordRequest, SetNetworkPasswordResponse,
+    SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse, SetupStatusResponse,
+    SlashCommand, StartSessionOutcome, StartSessionRequest, StartSideChatRequest,
+    TailscalePairRequest, TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe,
+    ToolCallItemFields, ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse,
+    UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
+    UpdateStatusResponse, UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest,
+    UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse,
+    UsageProjectSummary, UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
+    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
+    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
+    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -75,7 +75,9 @@ use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote
 use crate::server_host::{
     ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
 };
-use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
+use crate::thread_pane::{
+    ThreadExportFormat, ThreadItemView, ThreadRoleKind, WorkItemOpError, WorkItemsUpdateKind,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionMode {
@@ -503,7 +505,14 @@ pub enum BackendMsg {
     WorkItemsUpdated {
         session_id: String,
         request_seq: u64,
-        result: Result<(Vec<SessionWorkItem>, Option<u64>), String>,
+        kind: WorkItemsUpdateKind,
+        target_item_id: Option<String>,
+        result: Result<(Vec<SessionWorkItem>, Option<u64>), WorkItemOpError>,
+    },
+    WorkItemHistoryLoaded {
+        session_id: String,
+        request_seq: u64,
+        result: Result<Vec<SessionWorkItemHistoryEntry>, String>,
     },
     ChatSendFinished {
         request: u64,
@@ -1281,6 +1290,8 @@ impl BackendMsg {
         matches!(
             self,
             Self::ThreadLoaded { .. }
+                | Self::WorkItemsUpdated { .. }
+                | Self::WorkItemHistoryLoaded { .. }
                 | Self::SubagentStopFailed(_)
                 | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
@@ -2205,6 +2216,7 @@ pub struct BackendController {
     self_improvement_project_gen: AtomicU64,
     self_improvement_export_gen: AtomicU64,
     work_items_req_seq: AtomicU64,
+    work_items_history_req_seq: AtomicU64,
     resolved_inbox_seq: AtomicU64,
     settings_order: Mutex<SettingsOrder>,
     quota_requests: QuotaRequests,
@@ -2546,6 +2558,7 @@ impl BackendController {
             self_improvement_project_gen: AtomicU64::new(0),
             self_improvement_export_gen: AtomicU64::new(0),
             work_items_req_seq: AtomicU64::new(0),
+            work_items_history_req_seq: AtomicU64::new(0),
             resolved_inbox_seq: AtomicU64::new(0),
             settings_order: Default::default(),
             quota_requests: Default::default(),
@@ -3303,19 +3316,111 @@ impl BackendController {
     }
 
     pub fn load_session_work_items(&self, session_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        self.load_session_work_items_with_kind(session_id, WorkItemsUpdateKind::Load);
+    }
+
+    pub fn load_session_work_items_after_conflict(&self, session_id: String) {
+        self.load_session_work_items_with_kind(session_id, WorkItemsUpdateKind::ConflictRefresh);
+    }
+
+    fn load_session_work_items_with_kind(&self, session_id: String, kind: WorkItemsUpdateKind) {
+        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::WorkItemsUpdated {
+                session_id,
+                request_seq,
+                kind,
+                target_item_id: None,
+                result: Err(work_item_disconnected_error()),
+            });
             return;
         };
-        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .get_session_work_items(&session_id)
                 .await
                 .map(|resp| (resp.work_items, resp.seq))
-                .map_err(|e| format_work_item_error_ko(&e));
+                .map_err(|e| build_work_item_op_error(&e));
             let _ = tx
                 .send(BackendMsg::WorkItemsUpdated {
+                    session_id,
+                    request_seq,
+                    kind,
+                    target_item_id: None,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn create_work_item(
+        &self,
+        session_id: String,
+        title: String,
+        verbatim_constraint: Option<String>,
+        idempotency_key: String,
+    ) {
+        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::WorkItemsUpdated {
+                session_id,
+                request_seq,
+                kind: WorkItemsUpdateKind::Create,
+                target_item_id: None,
+                result: Err(work_item_disconnected_error()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let res = client
+                .create_session_work_item(
+                    &session_id,
+                    &title,
+                    verbatim_constraint.as_deref(),
+                    Some(&idempotency_key),
+                )
+                .await
+                .map(|resp| (resp.work_items, resp.seq))
+                .map_err(|e| build_work_item_op_error(&e));
+            let _ = tx
+                .send(BackendMsg::WorkItemsUpdated {
+                    session_id,
+                    request_seq,
+                    kind: WorkItemsUpdateKind::Create,
+                    target_item_id: None,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_session_work_item_history(&self, session_id: String) {
+        let request_seq = self
+            .work_items_history_req_seq
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::WorkItemHistoryLoaded {
+                session_id,
+                request_seq,
+                result: Err(
+                    "서버와 연결되지 않았습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요."
+                        .to_string(),
+                ),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let res = client
+                .get_session_work_item_history(&session_id)
+                .await
+                .map(|resp| resp.history)
+                .map_err(|e| format_work_item_error_ko(&e));
+            let _ = tx
+                .send(BackendMsg::WorkItemHistoryLoaded {
                     session_id,
                     request_seq,
                     result: res,
@@ -3330,12 +3435,21 @@ impl BackendController {
         item_id: String,
         status: String,
         evidence_ref: Option<String>,
+        expected_revision: i64,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::WorkItemsUpdated {
+                session_id,
+                request_seq,
+                kind: WorkItemsUpdateKind::Transition,
+                target_item_id: Some(item_id),
+                result: Err(work_item_disconnected_error()),
+            });
             return;
         };
-        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let tx = self.ui_tx.clone();
+        let target_item_id = Some(item_id.clone());
         self.runtime.spawn(async move {
             let res = client
                 .transition_session_work_item(
@@ -3343,14 +3457,17 @@ impl BackendController {
                     &item_id,
                     &status,
                     evidence_ref.as_deref(),
+                    expected_revision,
                 )
                 .await
                 .map(|resp| (resp.work_items, resp.seq))
-                .map_err(|e| format_work_item_error_ko(&e));
+                .map_err(|e| build_work_item_op_error(&e));
             let _ = tx
                 .send(BackendMsg::WorkItemsUpdated {
                     session_id,
                     request_seq,
+                    kind: WorkItemsUpdateKind::Transition,
+                    target_item_id,
                     result: res,
                 })
                 .await;
@@ -12317,6 +12434,25 @@ fn map_work_item_error_code_ko(code: &str) -> Option<&'static str> {
             Some("작업 항목을 찾을 수 없습니다. 목록을 새로 불러온 뒤 다시 시도해 주세요.")
         }
         "work_item_limit_exceeded" => Some("이 대화의 작업 항목 수 상한을 초과했습니다."),
+        "work_item_revision_conflict" => Some(
+            "다른 기기나 AI가 먼저 이 할 일을 바꿨어요. 최신 목록을 다시 불러왔으니 확인한 뒤 다시 눌러 주세요.",
+        ),
+        "work_item_human_protected" => {
+            Some("사람이 고정하거나 수정해서 보호된 할 일이에요. 직접 확인한 뒤 바꿔 주세요.")
+        }
+        "work_item_unmet_dependencies" => {
+            Some("먼저 끝내야 할 할 일이 남아 있어서 완료할 수 없어요.")
+        }
+        "work_item_terminal_revival_blocked" => {
+            Some("이미 끝났거나 제외된 할 일이에요. 다시 열 수 없어요.")
+        }
+        "work_item_idempotency_conflict" => {
+            Some("같은 요청 번호로 다른 내용을 보냈어요. 입력 내용을 확인하고 다시 시도해 주세요.")
+        }
+        "provider_checklist_not_completion_evidence" => {
+            Some("AI가 대화에 적은 목록은 완료 근거로 쓸 수 없어요.")
+        }
+        "invalid_work_item_title" => Some("할 일 제목을 입력해 주세요."),
         "evidence_required_for_completion" => Some("완료 확인에는 완료 근거가 필요합니다."),
         "invalid_work_item_evidence_too_long" => {
             Some("완료 근거가 허용 길이를 초과했습니다. 더 짧게 입력해 주세요.")
@@ -12333,7 +12469,32 @@ fn map_work_item_error_code_ko(code: &str) -> Option<&'static str> {
     }
 }
 
+fn work_item_disconnected_error() -> WorkItemOpError {
+    WorkItemOpError {
+        message: "서버와 연결되지 않았습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요."
+            .to_string(),
+        code: None,
+        is_revision_conflict: false,
+        is_read_only_device: false,
+    }
+}
+
+pub(crate) fn build_work_item_op_error(err: &DeskError) -> WorkItemOpError {
+    let code = err.api_error_code().map(|c| c.to_ascii_lowercase());
+    let is_revision_conflict = matches!(err, DeskError::HttpStatus { status: 409, .. })
+        && code.as_deref() == Some("work_item_revision_conflict");
+    WorkItemOpError {
+        message: format_work_item_error_ko(err),
+        code,
+        is_revision_conflict,
+        is_read_only_device: err.is_read_only_device(),
+    }
+}
+
 pub(crate) fn format_work_item_error_ko(err: &DeskError) -> String {
+    if err.is_read_only_device() {
+        return "이 기기는 읽기 전용이라 할 일을 넣거나 바꿀 수 없어요.".to_string();
+    }
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
         DeskError::Transport(_) => {
@@ -12350,6 +12511,13 @@ pub(crate) fn format_work_item_error_ko(err: &DeskError) -> String {
             } else {
                 let lower = message.to_ascii_lowercase();
                 for token in [
+                    "work_item_revision_conflict",
+                    "work_item_human_protected",
+                    "work_item_unmet_dependencies",
+                    "work_item_terminal_revival_blocked",
+                    "work_item_idempotency_conflict",
+                    "provider_checklist_not_completion_evidence",
+                    "invalid_work_item_title",
                     "evidence_required_for_completion",
                     "invalid_work_item_evidence_too_long",
                     "invalid_work_item_title_too_long",
@@ -18311,6 +18479,48 @@ Idle: 2
             ),
             (
                 DeskError::HttpStatus {
+                    status: 409,
+                    message: r#"{"code":"work_item_revision_conflict"}"#.to_string(),
+                },
+                "다른 기기나 AI가 먼저 이 할 일을 바꿨어요",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 403,
+                    message: r#"{"code":"work_item_human_protected"}"#.to_string(),
+                },
+                "보호된 할 일이에요",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 409,
+                    message: r#"{"code":"work_item_unmet_dependencies"}"#.to_string(),
+                },
+                "먼저 끝내야 할 할 일이 남아 있어서",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 409,
+                    message: r#"{"code":"work_item_terminal_revival_blocked"}"#.to_string(),
+                },
+                "이미 끝났거나 제외된 할 일이에요",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 409,
+                    message: r#"{"code":"work_item_idempotency_conflict"}"#.to_string(),
+                },
+                "같은 요청 번호로 다른 내용을 보냈어요",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 403,
+                    message: r#"{"error":{"code":"forbidden","message":"This endpoint is not permitted for this mobile session."}}"#.to_string(),
+                },
+                "이 기기는 읽기 전용이라 할 일을 넣거나 바꿀 수 없어요",
+            ),
+            (
+                DeskError::HttpStatus {
                     status: 404,
                     message: r#"{"code":"work_item_not_found"}"#.to_string(),
                 },
@@ -19335,6 +19545,61 @@ Idle: 2
         for name in &producers[2..] {
             assert!(fresh.contains(name));
         }
+    }
+
+    #[test]
+    fn work_items_messages_from_replaced_connection_are_dropped_by_scoped_tx() {
+        let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let (ui_tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), ui_tx);
+        let old_connection = backend.connection_generation();
+        let (_, old_tx) = backend.scoped_client();
+        let stale_update = BackendMsg::WorkItemsUpdated {
+            session_id: "s-1".to_string(),
+            request_seq: 1,
+            kind: WorkItemsUpdateKind::Load,
+            target_item_id: None,
+            result: Ok((Vec::new(), Some(5))),
+        };
+        let stale_history = BackendMsg::WorkItemHistoryLoaded {
+            session_id: "s-1".to_string(),
+            request_seq: 1,
+            result: Ok(Vec::new()),
+        };
+        assert!(stale_update.is_connection_scoped());
+        assert!(stale_history.is_connection_scoped());
+        assert!(old_tx.try_send(stale_update).is_ok());
+        assert!(old_tx.try_send(stale_history).is_ok());
+
+        let client =
+            DeskClient::new(DeskConfig::new("http://127.0.0.1:9", "test-token").unwrap()).unwrap();
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        let current = backend.connection_generation();
+        assert_ne!(old_connection, current);
+
+        let mut scoped = 0;
+        while let Ok(msg) = rx.try_recv() {
+            let BackendMsg::Scoped { connection, .. } = &msg else {
+                panic!("unscoped work-item result from replaced connection");
+            };
+            assert_eq!(*connection, old_connection);
+            scoped += 1;
+            assert!(msg.for_connection(current).is_none());
+        }
+        assert_eq!(scoped, 2);
+
+        let (_, fresh_tx) = backend.scoped_client();
+        assert!(
+            fresh_tx
+                .try_send(BackendMsg::WorkItemHistoryLoaded {
+                    session_id: "s-1".to_string(),
+                    request_seq: 2,
+                    result: Ok(Vec::new()),
+                })
+                .is_ok()
+        );
+        let msg = rx.try_recv().expect("fresh history message");
+        assert!(msg.for_connection(current).is_some());
     }
 
     #[test]

@@ -438,6 +438,7 @@ pub use transcript::{
     AssistantMessageFields, ErrorItemFields, FollowupSuggestion, Item, ItemRecord, ItemStatus,
     MAX_FOLLOWUP_SUGGESTIONS, NoticeItemFields, ReasoningItemFields, SendMessageResponse,
     SendMessageStatus, SessionFollowups, SessionSnapshot, SessionWorkItem,
+    SessionWorkItemDoneReport, SessionWorkItemHistoryEntry, SessionWorkItemHistoryResponse,
     SessionWorkItemsResponse, SubagentItemFields, SubagentStats, TextItemFields, Thread,
     ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn, TurnStatus,
     UserMessageFields, UserQuestionItemFields, WhenBusy, latest_followups_from_snapshot,
