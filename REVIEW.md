@@ -100,6 +100,18 @@ Local dual reviews submit structured JSON matching `af-review-gate`'s `ReviewSub
 }
 ```
 
+### 옵트인 실행 기반 반증 패스 (Execution-Based Disprover Pass, Class B)
+
+- **적용 조건(옵트인 전용, 모든 PR 기본 적용 금지)**: 인증, 권한, 데이터 저장·마이그레이션, 동시성·중단(abort), `RiskTier::HumanRequired`를 건드리는 고위험 변경이거나 여러 영역을 훑는 버그 점검을 명시적으로 요청한 경우에만 연다.
+- **절차**: 정적 코드 읽기만으로 찾은 `BLOCKING`·`MAJOR` 런타임 버그 지적을 확정하기 전에, 새 리뷰어가 최소한의 격리 명령이나 시험으로 해당 주장을 재현하거나 반증한다.
+  - **재현 확인**: 실행한 명령과 관측 출력(재현 증거)을 지적에 함께 남긴다.
+  - **미검증 주장**: 실행으로 확인하지 못한 주장은 확정 버그로 올리지 않고 `[미확인]`으로 따로 분리한다.
+- **안전 가드**:
+  - `§1`의 `MAX_REVIEW_ROUNDS = 3` 상한과 로컬 리뷰어 실행 예산 안에서만 수행한다(추가 라운드 허용 없음).
+  - 유료 모델 호출과 시험 약화·스킵을 금지한다(`AGENTS.md` §3).
+  - 반증 명령은 임시·격리 환경에서만 실행하며 원장을 직접 수정하거나 남의 프로세스에 신호를 보내지 않는다.
+- **Unship 조건 ([`ADR-0023`](docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md) §2.5)**: 이 패스는 삭제 가능한 Class B 보완이다. 3~6개월마다 또는 주요 모델·리뷰 프롬프트 교체 시 재평가하고, 정적 듀얼 리뷰의 오탐률이 기준 아래로 떨어지면 제거한다.
+
 ## 4. Skip Paths
 
 Skip mechanical/generated files unless explicitly relevant:
