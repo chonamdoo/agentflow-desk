@@ -264,6 +264,13 @@ impl ProviderAdapter for CodexAdapter {
     const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::Stdio;
     const ORCHESTRATION_TRANSPORT: OrchestrationTransport =
         OrchestrationTransport::AppServerJsonRpc;
+    const TODO_TRACKING_CAPABILITY: af_protocol::session_todos::TodoTrackingCapability =
+        af_protocol::session_todos::TodoTrackingCapability {
+            native_availability: af_protocol::session_todos::TodoNativeAvailability::Available,
+            capture_kind: af_protocol::session_todos::TodoCaptureKind::Snapshot,
+            can_disable_native: false,
+            scoped_mcp: true,
+        };
     const ACCOUNT_CAPABILITIES: af_protocol::ProviderAccountCapabilities =
         af_protocol::ProviderAccountCapabilities {
             official_login: true,
