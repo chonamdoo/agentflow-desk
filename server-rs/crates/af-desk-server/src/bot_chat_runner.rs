@@ -9781,7 +9781,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert!(depth1_pool.slots.is_empty());
         assert!(!depth1_pool.failover_on_limit);
 
-        let future = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let now = chrono::Utc::now();
+        let future = (now + chrono::Duration::hours(2)).to_rfc3339();
         db.upsert_rate_limit_window(RecordRateLimitWindowInput {
             account_id: "acc-claude-1".to_string(),
             provider: "claude".to_string(),
@@ -9789,7 +9790,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             status: "limited".to_string(),
             used_percent: Some(100.0),
             resets_at: Some(future),
-            observed_at: Some((chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339()),
+            observed_at: Some((now - chrono::Duration::seconds(2)).to_rfc3339()),
             session_id: None,
         })
         .expect("rate limit claude");
@@ -9798,8 +9799,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 .expect("limited pool");
         assert!(limited_pool.slots.is_empty());
 
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        let past = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339();
+        let past = (now - chrono::Duration::minutes(10)).to_rfc3339();
         db.upsert_rate_limit_window(RecordRateLimitWindowInput {
             account_id: "acc-claude-1".to_string(),
             provider: "claude".to_string(),
@@ -9807,7 +9807,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             status: "limited".to_string(),
             used_percent: Some(100.0),
             resets_at: Some(past),
-            observed_at: Some(chrono::Utc::now().to_rfc3339()),
+            observed_at: Some((now - chrono::Duration::seconds(1)).to_rfc3339()),
             session_id: None,
         })
         .expect("expired limit");

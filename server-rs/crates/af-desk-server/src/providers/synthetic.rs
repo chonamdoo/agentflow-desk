@@ -269,14 +269,28 @@ impl TurnLauncher for SyntheticAdapter {
 }
 
 fn launch_without_tools(provider: SupportedProvider, request: &TurnRequest<'_>) -> TurnTransport {
+    let clean_resume = request
+        .resume_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let prefixed_role_prompt = if provider
+        .descriptor()
+        .instructions
+        .channel
+        .needs_role_prompt(clean_resume.is_some())
+    {
+        request.instructions.as_deref()
+    } else {
+        None
+    };
     let input = frame_prompt(
         request.prompt,
-        request.instructions.as_deref(),
+        prefixed_role_prompt,
         request.handoff_context,
     );
     let mut args = vec!["-p".to_string()];
     args.extend(SYNTHETIC_ISOLATION_ARGS.iter().map(ToString::to_string));
-    if let Some(token) = request.resume_token {
+    if let Some(token) = clean_resume {
         args.extend(["--resume".to_string(), token.to_string()]);
     }
     if let Some(model) = request.model {
