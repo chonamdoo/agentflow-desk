@@ -23,6 +23,7 @@ pub mod review_policy_bridge;
 pub mod start_model;
 pub mod start_task;
 pub mod tamper_verdict_gate;
+pub(crate) mod team_pin;
 pub mod unrecorded_run;
 pub mod wait_overdue_inbox;
 pub(crate) mod worker_autonomy;

@@ -842,3 +842,427 @@ async fn never_seen_client_reads_every_page_and_starts_a_user_made_workflow() {
     fs::write(fx.sub("logs").join("go"), "1").expect("go");
     fx.wait_idle(&seeded.pm_session, 2).await;
 }
+
+fn write_team_yaml(project: &Path, yaml: &str) {
+    let dir = project.join(".agent-flow");
+    fs::create_dir_all(&dir).expect("af dir");
+    fs::write(dir.join("team.yaml"), yaml).expect("team.yaml");
+}
+
+fn find_item<'a>(items: &'a [Value], id: &str) -> &'a Value {
+    items
+        .iter()
+        .find(|item| item["id"] == id)
+        .unwrap_or_else(|| panic!("missing item {id}: {items:?}"))
+}
+
+async fn check_team_yaml_id_pin(provider: &str) {
+    let (fx, seeded) = workflow_fixture("wf-team-pin-id", provider).await;
+    let alpha = fx.sub("alpha");
+    write_team_yaml(
+        &alpha,
+        "schema: 1\ncomposition:\n  id: core-stage1\n  version: 1\n",
+    );
+    commit_flows(&alpha);
+
+    let (status, list_resp) = fx
+        .api(
+            Method::GET,
+            &format!("/api/af/compositions?project={}", seeded.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list_resp}");
+    assert_eq!(list_resp["pinnedComposition"]["kind"], "id");
+    assert_eq!(list_resp["pinnedComposition"]["label"], "core-stage1@1");
+    assert_eq!(list_resp["pinnedComposition"]["selector"], "core-stage1");
+    assert_eq!(list_resp["pinnedComposition"]["routable"], true);
+    let builtins = list_resp["builtins"].as_array().expect("builtins");
+    let customs = list_resp["customs"].as_array().expect("customs");
+    let core_item = find_item(builtins, "core-stage1");
+    assert_eq!(core_item["pinned"], true);
+    assert_eq!(core_item["selectable"], true);
+    assert!(core_item.get("teamPinConflict").is_none());
+    let bugfix_item = find_item(builtins, "bugfix");
+    assert_eq!(bugfix_item["pinned"], false);
+    assert_eq!(bugfix_item["selectable"], false);
+    assert_eq!(
+        bugfix_item["teamPinConflict"]["code"],
+        "composition_conflicts_team_pin"
+    );
+    assert!(
+        bugfix_item["blockedReason"]
+            .as_str()
+            .unwrap()
+            .contains("core-stage1@1")
+    );
+    let custom_item = find_item(customs, "ad-copy");
+    assert_eq!(custom_item["pinned"], false);
+    assert_eq!(custom_item["selectable"], false);
+    assert_eq!(
+        custom_item["teamPinConflict"]["code"],
+        "composition_conflicts_team_pin"
+    );
+
+    let (detail_status, detail_resp) = fx
+        .api(
+            Method::GET,
+            &format!("/api/af/compositions/bugfix?project={}", seeded.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(detail_status, StatusCode::OK, "{detail_resp}");
+    assert_eq!(detail_resp["pinnedComposition"]["label"], "core-stage1@1");
+    assert_eq!(detail_resp["item"]["selectable"], false);
+
+    let head = git(&alpha, &["rev-parse", "HEAD"]);
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "team pinned workflow checks",
+        json!([
+            ["list", "get_project_status", {"filter": "workflow"}],
+            ["bugfix", "start_session", start_args("req-pin-bugfix", Some("bugfix"))],
+            ["custom", "start_session", start_args("req-pin-custom", Some(AD_FLOW))],
+            [
+                "plan",
+                "plan_slices",
+                {
+                    "baseOid": head,
+                    "slices": [
+                        {
+                            "ref": "a",
+                            "task": "Update a",
+                            "ownedPaths": ["src/a.rs"],
+                            "acceptanceCommand": "cargo test",
+                            "provider": "claude",
+                            "model": "claude-sonnet-4-5",
+                            "composition": "core-stage1"
+                        },
+                        {
+                            "ref": "b",
+                            "task": "Update b",
+                            "ownedPaths": ["src/b.rs"],
+                            "acceptanceCommand": "cargo test",
+                            "provider": "claude",
+                            "model": "claude-sonnet-4-5",
+                            "composition": "bugfix"
+                        }
+                    ]
+                }
+            ],
+        ]),
+    )
+    .await;
+
+    let list = assert_ok_envelope(pm_entry(&record, "list"), "afdesk.pm-status/1");
+    let rows = list["rows"].as_array().expect("rows");
+    let core_row = workflow_row(rows, "core-stage1");
+    assert_eq!(core_row["state"], "ready");
+    assert!(core_row["summary"].as_str().unwrap().contains("(pinned)"));
+    let bugfix_row = workflow_row(rows, "bugfix");
+    assert_eq!(bugfix_row["state"], "blocked_by_team_pin");
+    assert!(
+        bugfix_row["summary"]
+            .as_str()
+            .unwrap()
+            .contains("core-stage1@1")
+    );
+    assert_eq!(workflow_row(rows, AD_FLOW)["state"], "blocked_by_team_pin");
+    assert_eq!(
+        error_code(pm_entry(&record, "bugfix")).as_deref(),
+        Some("composition_conflicts_team_pin")
+    );
+    assert_eq!(
+        error_code(pm_entry(&record, "custom")).as_deref(),
+        Some("composition_conflicts_team_pin")
+    );
+    assert_eq!(
+        error_code(pm_entry(&record, "plan")).as_deref(),
+        Some("composition_conflicts_team_pin")
+    );
+    assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
+    assert_eq!(stored_slices(&fx, &seeded), 0);
+
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "retry with pinned workflow in same conversation",
+        json!([[
+            "pinned",
+            "start_session",
+            start_args(FIXED_REQUEST, Some("core-stage1"))
+        ],]),
+    )
+    .await;
+    let start = assert_ok_envelope(pm_entry(&record, "pinned"), "afdesk.pm-start-session/1");
+    let slice_id = start["slice_id"].as_str().expect("slice id");
+    assert_eq!(
+        fx.af_start_lines(),
+        vec![expected_start(slice_id, Some("core-stage1"))]
+    );
+}
+
+#[tokio::test]
+async fn claude_team_yaml_id_pin_blocks_conflicting_flows_before_slice_creation() {
+    check_team_yaml_id_pin("claude").await;
+}
+
+#[tokio::test]
+async fn codex_team_yaml_id_pin_blocks_conflicting_flows_before_slice_creation() {
+    check_team_yaml_id_pin("codex").await;
+}
+
+#[tokio::test]
+async fn team_yaml_path_pin_and_invalid_pin_block_all_starts_before_slice_creation() {
+    let (fx, seeded) = workflow_fixture("wf-team-pin-path", "claude").await;
+    let alpha = fx.sub("alpha");
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    write_team_yaml(
+        &alpha,
+        &format!(
+            "schema: 1\ncomposition:\n  path: .agent-flow/compositions/team.yaml\n  blob_digest: {digest}\n"
+        ),
+    );
+    commit_flows(&alpha);
+
+    let (status, list_resp) = fx
+        .api(
+            Method::GET,
+            &format!("/api/af/compositions?project={}", seeded.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list_resp}");
+    assert_eq!(list_resp["pinnedComposition"]["kind"], "path");
+    assert_eq!(list_resp["pinnedComposition"]["routable"], false);
+    assert!(
+        list_resp["pinnedComposition"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("does not run a path-pinned")
+    );
+    for item in list_resp["builtins"]
+        .as_array()
+        .expect("builtins")
+        .iter()
+        .chain(list_resp["customs"].as_array().expect("customs"))
+    {
+        assert_eq!(item["selectable"], false, "{item}");
+        assert_eq!(item["pinned"], false, "{item}");
+        assert_eq!(
+            item["teamPinConflict"]["code"], "composition_conflicts_team_pin",
+            "{item}"
+        );
+    }
+
+    let head = git(&alpha, &["rev-parse", "HEAD"]);
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "path pin blocks every start",
+        json!([
+            ["list", "get_project_status", {"filter": "workflow"}],
+            ["explicit", "start_session", start_args("req-path-exp", Some("core-stage1"))],
+            ["default", "start_session", start_args("req-path-def", None)],
+            [
+                "plan_default",
+                "plan_slices",
+                {
+                    "baseOid": head,
+                    "slices": [
+                        {
+                            "ref": "a",
+                            "task": "Update a",
+                            "ownedPaths": ["src/a.rs"],
+                            "acceptanceCommand": "cargo test",
+                            "provider": "claude",
+                            "model": "claude-sonnet-4-5"
+                        },
+                        {
+                            "ref": "b",
+                            "task": "Update b",
+                            "ownedPaths": ["src/b.rs"],
+                            "acceptanceCommand": "cargo test",
+                            "provider": "claude",
+                            "model": "claude-sonnet-4-5"
+                        }
+                    ]
+                }
+            ],
+        ]),
+    )
+    .await;
+    let list = assert_ok_envelope(pm_entry(&record, "list"), "afdesk.pm-status/1");
+    let rows = list["rows"].as_array().expect("rows");
+    assert!(!rows.is_empty());
+    for row in rows {
+        assert_eq!(row["state"], "blocked_by_team_pin", "{row}");
+        assert!(
+            row["summary"]
+                .as_str()
+                .unwrap()
+                .contains("does not run a path-pinned"),
+            "{row}"
+        );
+    }
+    for label in ["explicit", "default", "plan_default"] {
+        assert_eq!(
+            error_code(pm_entry(&record, label)).as_deref(),
+            Some("composition_conflicts_team_pin"),
+            "{label}: {record}"
+        );
+    }
+    assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
+    assert_eq!(stored_slices(&fx, &seeded), 0);
+
+    write_team_yaml(&alpha, "schema: 1\ncomposition: core-stage1\n");
+    let (status, invalid_resp) = fx
+        .api(
+            Method::GET,
+            &format!("/api/af/compositions?project={}", seeded.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{invalid_resp}");
+    assert_eq!(invalid_resp["pinnedComposition"]["kind"], "invalid");
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "invalid pin fails closed",
+        json!([
+            ["default", "start_session", start_args("req-inv-def", None)],
+            [
+                "explicit",
+                "start_session",
+                start_args("req-inv-exp", Some("core-stage1"))
+            ],
+        ]),
+    )
+    .await;
+    assert_eq!(
+        error_code(pm_entry(&record, "default")).as_deref(),
+        Some("composition_conflicts_team_pin")
+    );
+    assert_eq!(
+        error_code(pm_entry(&record, "explicit")).as_deref(),
+        Some("composition_conflicts_team_pin")
+    );
+    assert_eq!(stored_slices(&fx, &seeded), 0);
+
+    let team_path = alpha.join(".agent-flow").join("team.yaml");
+    fs::remove_file(&team_path).expect("rm team.yaml");
+    let outside = fx.root.join("outside-team.yaml");
+    fs::write(
+        &outside,
+        "schema: 1\ncomposition: { id: bugfix, version: 1 }\n",
+    )
+    .expect("outside");
+    std::os::unix::fs::symlink(&outside, &team_path).expect("symlink team.yaml");
+    let (status, sym_resp) = fx
+        .api(
+            Method::GET,
+            &format!("/api/af/compositions?project={}", seeded.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sym_resp}");
+    assert_eq!(sym_resp["pinnedComposition"]["kind"], "invalid");
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "symlink pin fails closed",
+        json!([["default", "start_session", start_args("req-sym-def", None)],]),
+    )
+    .await;
+    assert_eq!(
+        error_code(pm_entry(&record, "default")).as_deref(),
+        Some("composition_conflicts_team_pin")
+    );
+    assert_eq!(stored_slices(&fx, &seeded), 0);
+}
+
+#[tokio::test]
+async fn team_yaml_opt_in_pin_blocks_default_start_and_allows_explicit_doc_stage1() {
+    let (fx, seeded) = workflow_fixture("wf-team-pin-optin", "claude").await;
+    let alpha = fx.sub("alpha");
+    write_team_yaml(
+        &alpha,
+        "schema: 1\ncomposition:\n  id: doc-stage1\n  version: 1\n",
+    );
+    commit_flows(&alpha);
+
+    let (status, list_resp) = fx
+        .api(
+            Method::GET,
+            &format!("/api/af/compositions?project={}", seeded.project_id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list_resp}");
+    assert_eq!(list_resp["pinnedComposition"]["kind"], "id");
+    assert_eq!(list_resp["pinnedComposition"]["label"], "doc-stage1@1");
+    assert_eq!(list_resp["pinnedComposition"]["selector"], "doc-stage1");
+    assert_eq!(list_resp["pinnedComposition"]["routable"], false);
+    assert!(
+        list_resp["pinnedComposition"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("opt-in")
+    );
+    let builtins = list_resp["builtins"].as_array().expect("builtins");
+    let doc_item = find_item(builtins, "doc-stage1");
+    assert_eq!(doc_item["pinned"], true);
+    assert_eq!(doc_item["selectable"], true);
+    let bugfix_item = find_item(builtins, "bugfix");
+    assert_eq!(bugfix_item["pinned"], false);
+    assert_eq!(bugfix_item["selectable"], false);
+    assert_eq!(bugfix_item["teamPinConflict"]["routable"], false);
+
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "opt-in pin blocks default start",
+        json!([
+            [
+                "default",
+                "start_session",
+                start_args("req-optin-def", None)
+            ],
+            [
+                "bugfix",
+                "start_session",
+                start_args("req-optin-bugfix", Some("bugfix"))
+            ],
+        ]),
+    )
+    .await;
+    assert_eq!(
+        error_code(pm_entry(&record, "default")).as_deref(),
+        Some("composition_conflicts_team_pin")
+    );
+    assert_eq!(
+        error_code(pm_entry(&record, "bugfix")).as_deref(),
+        Some("composition_conflicts_team_pin")
+    );
+    assert!(fx.af_start_lines().is_empty(), "{:?}", fx.af_start_lines());
+    assert_eq!(stored_slices(&fx, &seeded), 0);
+
+    let record = pm_calls(
+        &fx,
+        &seeded,
+        "explicit doc-stage1 succeeds",
+        json!([[
+            "explicit",
+            "start_session",
+            start_args(FIXED_REQUEST, Some("doc-stage1"))
+        ]]),
+    )
+    .await;
+    let start = assert_ok_envelope(pm_entry(&record, "explicit"), "afdesk.pm-start-session/1");
+    let slice_id = start["slice_id"].as_str().expect("slice id");
+    assert_eq!(
+        fx.af_start_lines(),
+        vec![expected_start(slice_id, Some("doc-stage1"))]
+    );
+}
