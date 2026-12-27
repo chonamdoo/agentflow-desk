@@ -15,6 +15,16 @@ ONLY_STAGE=""
 ONLY_STAGE10_SUBSTEPS=""
 COMPLETION_REPORT=""
 STAGE10_TMP_REPORT=""
+AF_ADR_LINT_SESSION_CACHE=""
+cleanup_ci_tmp() {
+  if [ -n "$STAGE10_TMP_REPORT" ]; then
+    rm -f -- "$STAGE10_TMP_REPORT"
+  fi
+  if [ -n "$AF_ADR_LINT_SESSION_CACHE" ]; then
+    rm -f -- "$AF_ADR_LINT_SESSION_CACHE"
+  fi
+}
+trap cleanup_ci_tmp EXIT
 FULL_RUN=1
 FULL_RUN_REASON=""
 CHANGED_CATEGORIES=" "
@@ -832,6 +842,23 @@ run_stage_1() {
   cargo test --manifest-path "$SERVER_MANIFEST" -p "$ADR_LINT_PKG"
 }
 
+ensure_lint_session_cache() {
+  if [ -n "$AF_ADR_LINT_SESSION_CACHE" ]; then
+    return 0
+  fi
+  local tmp_base="${TMPDIR:-/tmp}"
+  AF_ADR_LINT_SESSION_CACHE="$(mktemp "${tmp_base%/}/af-adr-lint-session.XXXXXX" 2>/dev/null || true)"
+}
+
+run_lint_diff_in_session() {
+  ensure_lint_session_cache
+  if [ -n "$AF_ADR_LINT_SESSION_CACHE" ]; then
+    AF_ADR_LINT_SESSION_CACHE="$AF_ADR_LINT_SESSION_CACHE" sh "$LINT_DIFF_SCRIPT" "$@"
+  else
+    sh "$LINT_DIFF_SCRIPT" "$@"
+  fi
+}
+
 run_stage_2() {
   if [ ! -f "$LINT_DIFF_SCRIPT" ]; then
     echo "check-adr-ci.sh: Stage 2 failed (missing $LINT_DIFF_SCRIPT)" >&2
@@ -842,7 +869,7 @@ run_stage_2() {
   if [ "$ALLOW_LEGACY_TS" -eq 1 ]; then
     lint_args+=(--allow-legacy-ts)
   fi
-  sh "$LINT_DIFF_SCRIPT" "${lint_args[@]}"
+  run_lint_diff_in_session "${lint_args[@]}"
 }
 
 run_stage_3() {
@@ -950,7 +977,7 @@ run_stage_7() {
     echo "check-adr-ci.sh: Stage 7 failed (missing $LINT_DIFF_SCRIPT)" >&2
     exit 1
   fi
-  sh "$LINT_DIFF_SCRIPT" --repo-root "$REPO_ROOT" --check-repo-guards --repo-guards-base "$BASE_REF"
+  run_lint_diff_in_session --repo-root "$REPO_ROOT" --check-repo-guards --repo-guards-base "$BASE_REF"
 }
 
 run_stage_8() {
@@ -1214,7 +1241,6 @@ run_stage_10() {
       if [ "$can_generate_report" -eq 1 ]; then
         local tmp_base="${TMPDIR:-/tmp}"
         STAGE10_TMP_REPORT="$(mktemp "${tmp_base%/}/af-stage10-completion-report.XXXXXX")"
-        trap 'rm -f "$STAGE10_TMP_REPORT"' EXIT
         if ! "$desk_tools_bin" completion-report --repo-root "$REPO_ROOT" --base "$BASE_REF" --out "$STAGE10_TMP_REPORT"; then
           echo "check-adr-ci.sh: Stage 10 failed (completion-report generation failed); git status --porcelain=v1 --untracked-files=all:" >&2
           git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=all >&2 || true
