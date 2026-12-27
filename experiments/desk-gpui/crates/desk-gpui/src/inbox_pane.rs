@@ -690,6 +690,34 @@ impl InboxPane {
         self.bot_approvals = cards;
     }
 
+    pub(crate) fn reset_for_connection(
+        &mut self,
+        shared_in_flight: Arc<Mutex<HashSet<(String, String)>>>,
+    ) {
+        self.bot_action_busy = false;
+        self.read_only_connection = false;
+        clear_inbox_approvals_and_errors(
+            &mut self.bot_approvals,
+            &mut self.selected_bot_question_options,
+            &mut self.error_message,
+            &mut self.bot_action_error,
+        );
+        self.set_question_metas(HashMap::new());
+        self.set_malformed_question_ids(HashSet::new());
+        self.question_drafts =
+            crate::session_question_card::SessionQuestionDraftStore::with_shared_in_flight(
+                shared_in_flight,
+            );
+    }
+
+    fn visible_banner_error(&self) -> Option<&str> {
+        filter_visible_inbox_banner_error(
+            self.error_message.as_deref(),
+            self.bot_action_error.as_deref(),
+            self.read_only_connection,
+        )
+    }
+
     pub fn actionable_count(&self) -> usize {
         count_actionable_inbox_items(&self.open_items) + self.bot_approvals.len()
     }
@@ -977,11 +1005,7 @@ impl Render for InboxPane {
             .overflow_hidden()
             .bg(rgb(palette.bg));
 
-        if let Some(err) = self
-            .error_message
-            .as_ref()
-            .or(self.bot_action_error.as_ref())
-        {
+        if let Some(err) = self.visible_banner_error() {
             root = root.child(
                 div()
                     .flex_shrink_0()
@@ -992,7 +1016,7 @@ impl Render for InboxPane {
                     .border_color(danger_border)
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
-                    .child(err.clone()),
+                    .child(err.to_string()),
             );
         } else if let Some(notice) = self.status_notice.as_ref() {
             let (done_fg, done_bg, done_border) = palette.badge_colors(StatusTone::Done);
@@ -2416,6 +2440,39 @@ fn bot_approval_primary_submit_state(
     (question_options, selected_option, can_submit)
 }
 
+fn clear_inbox_approvals_and_errors(
+    bot_approvals: &mut Vec<BotApprovalCard>,
+    selected_bot_question_options: &mut HashMap<String, String>,
+    error_message: &mut Option<String>,
+    bot_action_error: &mut Option<String>,
+) {
+    bot_approvals.clear();
+    selected_bot_question_options.clear();
+    *error_message = None;
+    *bot_action_error = None;
+}
+
+fn filter_visible_inbox_banner_error<'a>(
+    error_message: Option<&'a str>,
+    bot_action_error: Option<&'a str>,
+    read_only_connection: bool,
+) -> Option<&'a str> {
+    let visible = |text: &'a str| {
+        (!read_only_connection || text != crate::bots_pane::READ_ONLY_SEND_NOTICE).then_some(text)
+    };
+    error_message
+        .and_then(visible)
+        .or_else(|| bot_action_error.and_then(visible))
+}
+
+fn skill_script_probe_indices(has_files_panel: bool) -> (usize, Option<usize>, usize) {
+    if has_files_panel {
+        (1, Some(2), 3)
+    } else {
+        (1, None, 2)
+    }
+}
+
 fn render_bot_approval_inbox_card(
     ix: usize,
     card: BotApprovalCard,
@@ -2447,6 +2504,11 @@ fn render_bot_approval_inbox_card(
         .map(|p| p.body_preview.trim().to_string())
         .filter(|s| !s.is_empty());
     let is_skill_script = card.is_skill_script();
+    let skill_script_panel = is_skill_script
+        .then(|| render_skill_script_files_panel(&card, palette))
+        .flatten();
+    let has_skill_script_panel = skill_script_panel.is_some();
+    let (title_ix, files_ix, reason_ix) = skill_script_probe_indices(has_skill_script_panel);
     let hide_skill_script_actions = is_skill_script && pane.read_only_connection;
     let has_context_panel = !is_skill_script
         && (!context_rows.is_empty() || preview_body.is_some() || has_question_options);
@@ -2462,13 +2524,15 @@ fn render_bot_approval_inbox_card(
             el.when_some(pane.layout_probe.clone(), |el, probe| {
                 el.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = probe.lock() {
-                        if let Some(b) = children.get(1).copied() {
+                        if let Some(b) = children.get(title_ix).copied() {
                             map.insert("inbox-skill-script-title", b);
                         }
-                        if let Some(b) = children.get(2).copied() {
+                        if let Some(ix) = files_ix
+                            && let Some(b) = children.get(ix).copied()
+                        {
                             map.insert("inbox-skill-script-files", b);
                         }
-                        if let Some(b) = children.get(3).copied() {
+                        if let Some(b) = children.get(reason_ix).copied() {
                             map.insert("inbox-skill-script-reason", b);
                         }
                     }
@@ -2537,9 +2601,7 @@ fn render_bot_approval_inbox_card(
                 .text_color(rgb(palette.fg))
                 .child(question_text),
         )
-        .when(is_skill_script, |el| {
-            el.children(render_skill_script_files_panel(&card, palette))
-        })
+        .children(skill_script_panel)
         .child(render_approval_reason_callout(
             palette,
             explain_bot_approval_reason_ko(&card),
@@ -3330,5 +3392,50 @@ mod tests {
             sift_action_button_id("confirm", &a),
             sift_action_button_id("confirm", &b)
         );
+    }
+
+    #[test]
+    fn connection_reset_clears_inbox_approvals_errors_and_dedupes_readonly_banner() {
+        let mut approvals = vec![BotApprovalCard {
+            card_id: "apr:1".to_string(),
+            approval_id: "1".to_string(),
+            ..Default::default()
+        }];
+        let mut selected = HashMap::from([("apr:1".to_string(), "opt".to_string())]);
+        let mut err = Some("old error".to_string());
+        let mut bot_err = Some("old bot error".to_string());
+        clear_inbox_approvals_and_errors(&mut approvals, &mut selected, &mut err, &mut bot_err);
+        assert!(approvals.is_empty());
+        assert!(selected.is_empty());
+        assert!(err.is_none());
+        assert!(bot_err.is_none());
+
+        assert_eq!(
+            filter_visible_inbox_banner_error(
+                None,
+                Some(crate::bots_pane::READ_ONLY_SEND_NOTICE),
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            filter_visible_inbox_banner_error(
+                Some(crate::bots_pane::READ_ONLY_SEND_NOTICE),
+                Some("other error"),
+                true,
+            ),
+            Some("other error")
+        );
+        assert_eq!(
+            filter_visible_inbox_banner_error(
+                None,
+                Some(crate::bots_pane::READ_ONLY_SEND_NOTICE),
+                false,
+            ),
+            Some(crate::bots_pane::READ_ONLY_SEND_NOTICE)
+        );
+
+        assert_eq!(skill_script_probe_indices(true), (1, Some(2), 3));
+        assert_eq!(skill_script_probe_indices(false), (1, None, 2));
     }
 }

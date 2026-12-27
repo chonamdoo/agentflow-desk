@@ -6754,6 +6754,25 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub(crate) fn reset_approvals_and_errors_for_connection(&mut self, cx: &mut Context<Self>) {
+        Self::clear_approvals_and_errors_fields(
+            &mut self.approval_cards_by_bot,
+            &mut self.dismissed_confirm_card_ids,
+            &mut self.error_message,
+        );
+        cx.notify();
+    }
+
+    fn clear_approvals_and_errors_fields(
+        approval_cards_by_bot: &mut HashMap<String, Vec<BotApprovalCard>>,
+        dismissed_confirm_card_ids: &mut Vec<String>,
+        error_message: &mut Option<String>,
+    ) {
+        approval_cards_by_bot.clear();
+        dismissed_confirm_card_ids.clear();
+        *error_message = None;
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn hold_connection_requests(
         &mut self,
@@ -27978,5 +27997,24 @@ mod bot_tone_picker_tests {
             None
         ));
         assert!(!crate::ime::should_guard_ime_key(false, "tab", None));
+    }
+
+    #[test]
+    fn connection_reset_clears_bot_approvals_dismissed_ids_and_error() {
+        let mut cards: HashMap<String, Vec<BotApprovalCard>> = HashMap::from([(
+            "bot-1".to_string(),
+            vec![BotApprovalCard {
+                card_id: "apr:1".to_string(),
+                approval_id: "1".to_string(),
+                bot_id: "bot-1".to_string(),
+                ..Default::default()
+            }],
+        )]);
+        let mut dismissed = vec!["apr:1".to_string()];
+        let mut err = Some("old error".to_string());
+        BotsPane::clear_approvals_and_errors_fields(&mut cards, &mut dismissed, &mut err);
+        assert!(cards.is_empty());
+        assert!(dismissed.is_empty());
+        assert!(err.is_none());
     }
 }

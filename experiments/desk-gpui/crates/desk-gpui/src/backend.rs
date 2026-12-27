@@ -2258,6 +2258,8 @@ fn format_skill_script_error_ko(err: &DeskError) -> String {
         Some("approval_already_consumed" | "approval_already_consumed_or_mismatched") => {
             "다른 기기에서 먼저 처리했거나 스킬 상태가 바뀌었어요.".to_string()
         }
+        Some("approval_not_pending") => "이미 처리된 승인 요청이에요.".to_string(),
+        Some("approval_expired") => "승인 요청 시간이 지났어요. 다시 실행해 주세요.".to_string(),
         Some("project_forbidden") => "이 프로젝트의 봇에는 권한이 없어요.".to_string(),
         _ => err.to_string(),
     }
@@ -8494,7 +8496,7 @@ impl BackendController {
             return;
         };
         let is_skill_script = card.is_skill_script();
-        let conn_gen = self.connection_generation();
+        let conn_gen = tx.connection();
         if is_skill_script
             && self
                 .read_only_script_conn_gen
@@ -8520,7 +8522,6 @@ impl BackendController {
             None
         };
         let read_only_slot = Arc::clone(&self.read_only_script_conn_gen);
-        let active_gen = Arc::clone(&self.realtime_gen);
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let rt_slot = self.realtime_slot.clone();
@@ -8607,12 +8608,16 @@ impl BackendController {
                         Ok(_) => Ok(()),
                         Err(err) if is_skill_script => {
                             if is_skill_script_read_only_error(&err) {
-                                if active_gen.load(Ordering::Acquire) == conn_gen
-                                    && let Ok(mut slot) = read_only_slot.lock()
-                                {
-                                    *slot = Some(conn_gen);
+                                let locked = tx
+                                    .run_if_current(|| {
+                                        if let Ok(mut slot) = read_only_slot.lock() {
+                                            *slot = Some(conn_gen);
+                                        }
+                                    })
+                                    .is_some();
+                                if locked {
+                                    let _ = tx.send(BackendMsg::BotSendReadOnly).await;
                                 }
-                                let _ = tx.send(BackendMsg::BotSendReadOnly).await;
                             }
                             Err(format_skill_script_error_ko(&err))
                         }
@@ -8651,12 +8656,16 @@ impl BackendController {
                     Ok(()) => Ok(()),
                     Err(err) if is_skill_script => {
                         if is_skill_script_read_only_error(&err) {
-                            if active_gen.load(Ordering::Acquire) == conn_gen
-                                && let Ok(mut slot) = read_only_slot.lock()
-                            {
-                                *slot = Some(conn_gen);
+                            let locked = tx
+                                .run_if_current(|| {
+                                    if let Ok(mut slot) = read_only_slot.lock() {
+                                        *slot = Some(conn_gen);
+                                    }
+                                })
+                                .is_some();
+                            if locked {
+                                let _ = tx.send(BackendMsg::BotSendReadOnly).await;
                             }
-                            let _ = tx.send(BackendMsg::BotSendReadOnly).await;
                         }
                         Err(format_skill_script_error_ko(&err))
                     }
@@ -19273,6 +19282,45 @@ Idle: 2
             recorded
                 .iter()
                 .all(|(req, _)| !req.contains("/skills/activate"))
+        );
+
+        let err_with_code = |code: &str| DeskError::HttpStatus {
+            status: 409,
+            message: serde_json::json!({ "error": { "code": code, "message": code } }).to_string(),
+        };
+        assert_eq!(
+            format_skill_script_error_ko(&err_with_code("approval_not_pending")),
+            "이미 처리된 승인 요청이에요."
+        );
+        assert_eq!(
+            format_skill_script_error_ko(&err_with_code("approval_expired")),
+            "승인 요청 시간이 지났어요. 다시 실행해 주세요."
+        );
+    }
+
+    #[test]
+    fn stale_skill_script_read_only_error_does_not_lock_new_connection() {
+        let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let (tx, _rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), tx);
+        let (_, old_tx) = backend.scoped_client();
+        let old_gen = old_tx.connection();
+        let new_gen = backend.realtime_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let locked = old_tx
+            .run_if_current(|| {
+                if let Ok(mut slot) = backend.read_only_script_conn_gen.lock() {
+                    *slot = Some(old_gen);
+                }
+            })
+            .is_some();
+        assert!(!locked);
+        assert_ne!(
+            *backend.read_only_script_conn_gen.lock().expect("ro slot"),
+            Some(old_gen)
+        );
+        assert_ne!(
+            *backend.read_only_script_conn_gen.lock().expect("ro slot"),
+            Some(new_gen)
         );
     }
 

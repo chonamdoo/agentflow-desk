@@ -2789,10 +2789,13 @@ async fn run_all_journeys(
     }
 
     let live = live_approval::run(cx, &harness).await;
+    #[cfg(feature = "gallery-observe")]
     let skill_script = match live {
         Ok(()) => run_skill_script_approval_journey(cx, &harness).await,
         Err(err) => Err(err),
     };
+    #[cfg(not(feature = "gallery-observe"))]
+    let skill_script = live;
     harness.primary_win.shutdown(cx);
     skill_script?;
     real_pending_rooms.assert_unchanged("after full state journey")?;
@@ -2803,6 +2806,7 @@ async fn run_all_journeys(
     Ok(())
 }
 
+#[cfg(feature = "gallery-observe")]
 fn zip_crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &byte in bytes {
@@ -2818,6 +2822,7 @@ fn zip_crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
+#[cfg(feature = "gallery-observe")]
 fn build_skill_zip(entries: &[(&str, &str)]) -> Vec<u8> {
     let mut local = Vec::new();
     let mut central = Vec::new();
@@ -2869,6 +2874,7 @@ fn build_skill_zip(entries: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "gallery-observe")]
 fn create_skill_script_approval(
     base_url: &str,
     token: &str,
@@ -3012,47 +3018,26 @@ fn dispatch_left_click_at(
     );
 }
 
+#[cfg(feature = "gallery-observe")]
 fn trigger_skill_script_approve(
     cx: &mut AsyncApp,
     h: &RealJourneyHarness,
     probe: &crate::bots_pane::LayoutProbe,
-    approval_id: &str,
 ) -> Result<(), String> {
-    #[cfg(feature = "gallery-observe")]
-    {
-        let _ = approval_id;
-        let approve_center = probe
-            .lock()
-            .ok()
-            .and_then(|map| map.get("inbox-skill-script-approve").map(|b| b.center()))
-            .ok_or_else(|| "missing inbox-skill-script-approve bounds".to_owned())?;
-        h.primary_win
-            .handle
-            .update(cx, |_, window, cx| {
-                dispatch_left_click_at(window, cx, approve_center);
-            })
-            .map_err(|e| format!("dispatch click on inbox-skill-script-approve: {e}"))
-    }
-    #[cfg(not(feature = "gallery-observe"))]
-    {
-        let _ = probe;
-        h.primary_win
-            .app
-            .read_with(cx, |app, cx| {
-                let pane = app.inbox_pane.read(cx);
-                let card = pane
-                    .visible_bot_approvals()
-                    .iter()
-                    .find(|c| c.approval_id == approval_id)
-                    .cloned()
-                    .ok_or_else(|| format!("missing skillScript card {approval_id} for approve"))?;
-                (pane.decision_handler())(card, true);
-                Ok::<(), String>(())
-            })
-            .map_err(|e| format!("read inbox_pane for approve: {e}"))?
-    }
+    let approve_center = probe
+        .lock()
+        .ok()
+        .and_then(|map| map.get("inbox-skill-script-approve").map(|b| b.center()))
+        .ok_or_else(|| "missing inbox-skill-script-approve bounds".to_owned())?;
+    h.primary_win
+        .handle
+        .update(cx, |_, window, cx| {
+            dispatch_left_click_at(window, cx, approve_center);
+        })
+        .map_err(|e| format!("dispatch click on inbox-skill-script-approve: {e}"))
 }
 
+#[cfg(feature = "gallery-observe")]
 async fn run_skill_script_approval_journey(
     cx: &mut AsyncApp,
     h: &RealJourneyHarness,
@@ -3153,7 +3138,7 @@ async fn run_skill_script_approval_journey(
 
     let outcome = match wait_res {
         Ok(()) => {
-            trigger_skill_script_approve(cx, h, &probe, &approval_id)?;
+            trigger_skill_script_approve(cx, h, &probe)?;
 
             wait_for_condition(
                 cx,
@@ -3193,6 +3178,7 @@ async fn run_skill_script_approval_journey(
     Ok(())
 }
 
+#[cfg(feature = "gallery-observe")]
 async fn run_skill_script_only_inner(
     cx: &mut AsyncApp,
     server: Arc<Mutex<Option<IsolatedRealServer>>>,
@@ -3261,9 +3247,15 @@ fn run_with_isolated_server(label: &str, only_skill_script: bool) {
         .run(move |cx: &mut App| {
             cx.bind_keys(build_app_keybindings());
             cx.spawn(async move |cx| {
+                #[cfg(feature = "gallery-observe")]
                 let result = if only_skill_script {
                     run_skill_script_only_inner(cx, Arc::clone(&server_exit), runtime).await
                 } else {
+                    run_all_journeys(cx, Arc::clone(&server_exit), runtime).await
+                };
+                #[cfg(not(feature = "gallery-observe"))]
+                let result = {
+                    let _ = only_skill_script;
                     run_all_journeys(cx, Arc::clone(&server_exit), runtime).await
                 };
                 if let Ok(mut g) = server_exit.lock() {
@@ -3284,6 +3276,7 @@ fn run_with_isolated_server(label: &str, only_skill_script: bool) {
         });
 }
 
+#[cfg(feature = "gallery-observe")]
 pub fn run_skill_script_only() {
     run_with_isolated_server("af-gpui-2714-skill-script", true);
 }

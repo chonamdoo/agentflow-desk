@@ -9007,6 +9007,7 @@ impl DeskApp {
             self.bots_pane.update(cx, |pane, cx| {
                 pane.reset_room_delivery(cx);
                 pane.release_connection_requests(cx);
+                pane.reset_approvals_and_errors_for_connection(cx);
             });
             self.shared_question_in_flight
                 .lock()
@@ -9014,14 +9015,7 @@ impl DeskApp {
                 .clear();
             let shared_in_flight = self.shared_question_in_flight.clone();
             self.inbox_pane.update(cx, |pane, cx| {
-                pane.bot_action_busy = false;
-                pane.read_only_connection = false;
-                pane.set_question_metas(HashMap::new());
-                pane.set_malformed_question_ids(HashSet::new());
-                pane.question_drafts =
-                    crate::session_question_card::SessionQuestionDraftStore::with_shared_in_flight(
-                        shared_in_flight.clone(),
-                    );
+                pane.reset_for_connection(shared_in_flight.clone());
                 cx.notify();
             });
             self.thread_pending_questions.clear();

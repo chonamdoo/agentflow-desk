@@ -236,6 +236,7 @@ harness = false
 [[test]]
 name = "skill_script_approval_real_server_journey"
 path = "tests/entrypoints/run_skill_script_approval_real_server_journey.rs"
+required-features = ["gallery-observe"]
 harness = false
 
 [[test]]
