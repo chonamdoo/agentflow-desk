@@ -517,19 +517,20 @@ mod tests {
         let gate = Mutex::new(5u64);
         let zip = encode_base64(b"PK\x05\x06");
         let mut hook_ran = false;
-        let res = save_automations_gated_with_hook(Some(&folder), export(1, &zip), &gate, 5, || {
-            hook_ran = true;
-            let mut guard = gate
-                .try_lock()
-                .expect("context_gate must not be held while staging temp file");
-            assert_eq!(
-                std::fs::read_dir(&folder).expect("folder").count(),
-                1,
-                "temp file should already be staged outside the lock"
-            );
-            *guard = 6;
-        })
-        .expect("late stale check succeeds");
+        let res =
+            save_automations_gated_with_hook(Some(&folder), export(1, &zip), &gate, 5, || {
+                hook_ran = true;
+                let mut guard = gate
+                    .try_lock()
+                    .expect("context_gate must not be held while staging temp file");
+                assert_eq!(
+                    std::fs::read_dir(&folder).expect("folder").count(),
+                    1,
+                    "temp file should already be staged outside the lock"
+                );
+                *guard = 6;
+            })
+            .expect("late stale check succeeds");
         assert!(hook_ran);
         assert_eq!(res, None);
         assert_eq!(
