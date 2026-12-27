@@ -6731,6 +6731,7 @@ impl DeskApp {
             pane.clear_session();
             cx.notify();
         });
+        self.reset_live_surface_for_transition(None, cx);
         self.pending_thread_focus = true;
 
         self.task_pane.update(cx, |pane, cx| {
@@ -7942,6 +7943,24 @@ impl DeskApp {
         self.recalculate_confirm_counts(cx);
     }
 
+    fn reset_live_surface_for_transition(
+        &mut self,
+        next_session: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let conn_gen = self.backend.connection_generation();
+        self.right_panel.close_live_surface();
+        self.live_surface_panel.update(cx, |panel, cx| {
+            panel.set_session(next_session, conn_gen, cx);
+        });
+    }
+
+    fn sync_live_surface_slot_collapsed(&mut self, cx: &mut Context<Self>) {
+        self.live_surface_panel.update(cx, |panel, cx| {
+            panel.collapse_from_right_panel_slot(cx);
+        });
+    }
+
     fn clear_active_session_surfaces(
         &mut self,
         session_slot: &Arc<Mutex<Option<String>>>,
@@ -7958,10 +7977,7 @@ impl DeskApp {
         if !self.bench_enabled {
             self.right_panel.set_diff_open(false);
         }
-        self.right_panel.close_live_surface();
-        self.live_surface_panel.update(cx, |panel, cx| {
-            panel.clear_session(cx);
-        });
+        self.reset_live_surface_for_transition(None, cx);
         self.thread_pane.update(cx, |pane, cx| {
             pane.begin_new_task_draft(None);
             pane.new_task_draft = false;
@@ -9208,9 +9224,7 @@ impl DeskApp {
         if !self.bench_enabled {
             self.right_panel.set_diff_open(false);
         }
-        self.live_surface_panel.update(cx, |panel, cx| {
-            panel.set_session(Some(sid.to_owned()), cx);
-        });
+        self.reset_live_surface_for_transition(Some(sid.to_owned()), cx);
         let (repo_label, branch, worktree_path) = self.resolve_workspace_context_for_session(sid);
         let scope_choice = self.diff_pane.update(cx, |pane, cx| {
             pane.begin_session_load(sid);
@@ -9454,10 +9468,6 @@ impl DeskApp {
         }
         self.starting_fresh_home = true;
         self.action_notice = None;
-        self.right_panel.close_live_surface();
-        self.live_surface_panel.update(cx, |panel, cx| {
-            panel.clear_session(cx);
-        });
         self.backend.start_fresh_orchestrator();
         cx.notify();
     }
@@ -10181,6 +10191,8 @@ impl DeskApp {
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.connections_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.live_surface_panel
+                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.bots_pane
                 .update(cx, |pane, cx| pane.set_parity_context(None, None, cx));
             self.diff_pane
@@ -10532,6 +10544,7 @@ impl DeskApp {
                 self.backend.refresh_settings_document();
                 self.backend.refresh_resolved_inbox();
                 self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reset_live_surface_for_transition(None, cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
                     self.reload_session_queue(sid, cx);
@@ -10560,6 +10573,7 @@ impl DeskApp {
                     pane.clear_dictation(cx);
                 });
                 self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reset_live_surface_for_transition(None, cx);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -10593,6 +10607,7 @@ impl DeskApp {
                     pane.clear_dictation(cx);
                 });
                 self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reset_live_surface_for_transition(None, cx);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -10642,6 +10657,7 @@ impl DeskApp {
                     pane.clear_dictation(cx);
                 });
                 self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reset_live_surface_for_transition(None, cx);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -10794,9 +10810,14 @@ impl DeskApp {
                             {
                                 self.read_room(active_rid, cx);
                             }
+                            self.reset_live_surface_for_transition(
+                                self.active_session_id.clone(),
+                                cx,
+                            );
                         }
                     }
                     ConnectionState::Disconnected => {
+                        self.reset_live_surface_for_transition(None, cx);
                         self.ensured_orchestrator = false;
                         self.active_session_usage_sync.clear();
                         self.surface_state.on_transport_closed(
@@ -12009,10 +12030,7 @@ impl DeskApp {
                         pane.clear_session();
                         cx.notify();
                     });
-                    self.right_panel.close_live_surface();
-                    self.live_surface_panel.update(cx, |panel, cx| {
-                        panel.clear_session(cx);
-                    });
+                    self.reset_live_surface_for_transition(None, cx);
                     self.thread_pane.update(cx, |pane, cx| {
                         pane.begin_new_task_draft(project_name);
                         pane.set_composer_prefill(&starter_text, cx);
@@ -12065,10 +12083,7 @@ impl DeskApp {
                                 pane.clear_session();
                                 cx.notify();
                             });
-                            self.right_panel.close_live_surface();
-                            self.live_surface_panel.update(cx, |panel, cx| {
-                                panel.clear_session(cx);
-                            });
+                            self.reset_live_surface_for_transition(None, cx);
                             self.thread_pane.update(cx, |pane, cx| {
                                 pane.begin_new_task_draft(project_name);
                                 cx.notify();
@@ -12475,6 +12490,7 @@ impl DeskApp {
                 self.backend.refresh_settings_document();
                 self.backend.refresh_resolved_inbox();
                 self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reset_live_surface_for_transition(None, cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
                     self.reload_session_queue(sid, cx);
@@ -13641,6 +13657,7 @@ impl DeskApp {
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
                 );
                 self.right_panel.open_qa_browser(is_non_chat);
+                self.sync_live_surface_slot_collapsed(cx);
                 self.diff_manual_override = Some(true);
                 self.diff_pane
                     .update(cx, |pane, cx| pane.set_tab(InspectorTab::Browser, cx));
@@ -13655,6 +13672,7 @@ impl DeskApp {
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
                 );
                 self.right_panel.open_qa_browser(is_non_chat);
+                self.sync_live_surface_slot_collapsed(cx);
                 self.diff_manual_override = Some(true);
                 self.diff_pane
                     .update(cx, |pane, cx| pane.open_browser_url(url, cx));
@@ -13669,6 +13687,7 @@ impl DeskApp {
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
                 );
                 self.right_panel.open_qa_browser(is_non_chat);
+                self.sync_live_surface_slot_collapsed(cx);
                 self.diff_manual_override = Some(true);
                 self.diff_pane.update(cx, |pane, cx| {
                     pane.open_mobile_device(platform, device_id, cx);
@@ -13680,6 +13699,7 @@ impl DeskApp {
                 active_index,
             } => {
                 if self.right_panel.open_image_preview(items, active_index) {
+                    self.sync_live_surface_slot_collapsed(cx);
                     cx.notify();
                 }
             }
@@ -13705,10 +13725,14 @@ impl DeskApp {
             }
             BackendMsg::CloseLiveSurfaceRightPanel => {
                 self.right_panel.close_live_surface();
+                self.sync_live_surface_slot_collapsed(cx);
                 cx.notify();
             }
             BackendMsg::ToggleDiffPane => {
                 let next = self.right_panel.toggle_diff_pane();
+                if next {
+                    self.sync_live_surface_slot_collapsed(cx);
+                }
                 self.diff_manual_override = Some(next);
                 if next {
                     self.hydrate_diff_if_needed(cx);
@@ -18967,6 +18991,9 @@ impl DeskApp {
         self.diff_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
+        self.live_surface_panel.update(cx, |p, cx| {
+            p.set_capabilities(caps_for_panes.clone(), cx);
+        });
         self.task_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
@@ -20844,6 +20871,7 @@ impl DeskApp {
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.right_panel.open_qa_browser(true);
+                            this.sync_live_surface_slot_collapsed(cx);
                             this.diff_manual_override = Some(true);
                             this.diff_pane
                                 .update(cx, |pane, cx| pane.set_tab(InspectorTab::Browser, cx));
@@ -25436,6 +25464,8 @@ impl DeskApp {
         self.workflow_drawer = if let Some(progress) = self.selected_workflow() {
             let pin = Arc::new(progress.pin());
             self.right_panel.close_image_preview();
+            self.right_panel.close_live_surface();
+            self.sync_live_surface_slot_collapsed(cx);
             self.right_panel.set_diff_open(false);
             self.diff_manual_override = Some(false);
             use workflow_progress::{FactoryObservation, WorkflowDrawer};
@@ -25545,6 +25575,9 @@ impl DeskApp {
 
         self.diff_pane.update(cx, |pane, cx| {
             pane.set_inspector_context(show_diff_drawer, self.active_project_id.as_deref(), cx);
+        });
+        self.live_surface_panel.update(cx, |panel, cx| {
+            panel.set_panel_visible(is_chat_workspace, cx);
         });
 
         use workflow_progress::WorkflowDrawer;
@@ -25673,7 +25706,7 @@ impl DeskApp {
                 palette,
                 "live-surface-drawer-slide",
                 "live-surface-drawer-stacked-fade",
-                0.76,
+                motion::legacy::RATIO0_76,
             );
         }
 
@@ -25688,6 +25721,7 @@ impl DeskApp {
                         .absolute()
                         .right(px(space::S4U))
                         .bottom(px(space::S4U))
+                        .occlude()
                         .child(pip_card),
                 ),
             );
@@ -35281,5 +35315,155 @@ mod tests {
                 Some(NaraAutonomyLevel::Supervised),
             )
         );
+    }
+
+    #[test]
+    fn live_surface_right_panel_diff_close_preserves_pip_and_reopen_state() {
+        use desk_protocol::live_surface::{
+            CAP_LIVE_CHROME, CAP_LIVE_SURFACE, LiveSurfaceActionCapabilities,
+            LiveSurfaceControlOwnerKind, LiveSurfaceKind, LiveSurfaceListResponse,
+            LiveSurfaceState, LiveSurfaceSummary,
+        };
+        use features::live_surface::state::{LiveSurfacePanelMode, LiveSurfaceViewState};
+
+        let mut items = std::collections::BTreeMap::new();
+        items.insert(
+            CAP_LIVE_SURFACE.to_owned(),
+            desk_protocol::CapabilityState::Available,
+        );
+        items.insert(
+            CAP_LIVE_CHROME.to_owned(),
+            desk_protocol::CapabilityState::Available,
+        );
+        let caps = desk_protocol::Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items,
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
+        };
+
+        let mut slot = RightPanelSlotState::new(false);
+        let mut state = LiveSurfaceViewState {
+            capabilities: Some(caps),
+            ..LiveSurfaceViewState::default()
+        };
+        state.reset_for_session(Some("s1".to_owned()), 1);
+        state.apply_surface_list(
+            "s1",
+            1,
+            LiveSurfaceListResponse {
+                surfaces: vec![LiveSurfaceSummary {
+                    surface_id: "surf-1".to_owned(),
+                    session_id: "s1".to_owned(),
+                    kind: LiveSurfaceKind::Chrome,
+                    state: LiveSurfaceState::Live,
+                    display_name: "Web".to_owned(),
+                    subtitle: None,
+                    actions: LiveSurfaceActionCapabilities::default(),
+                    control_epoch: 1,
+                    control_owner: LiveSurfaceControlOwnerKind::None,
+                    control_owner_label: None,
+                    can_control: false,
+                    geometry: None,
+                    last_frame_at: None,
+                    active_viewers: 1,
+                    generation: 1,
+                    reason_code: None,
+                    message: None,
+                }],
+                mobile_single_surface_enforced: true,
+            },
+        );
+
+        state.expand_to_right_panel();
+        slot.open_live_surface();
+        assert_eq!(
+            slot.resolve_active_panel(true, false),
+            ActiveRightPanel::LiveSurface
+        );
+
+        assert!(slot.toggle_diff_pane());
+        assert!(!slot.live_surface_open);
+        state.collapse_to_pip();
+        assert_eq!(state.mode, LiveSurfacePanelMode::Pip);
+        assert_eq!(
+            slot.resolve_active_panel(true, false),
+            ActiveRightPanel::DiffOrBrowser
+        );
+
+        assert!(!slot.toggle_diff_pane());
+        assert_eq!(
+            slot.resolve_active_panel(true, false),
+            ActiveRightPanel::None
+        );
+        assert_eq!(state.mode, LiveSurfacePanelMode::Pip);
+        assert_eq!(state.active_surface_id.as_deref(), Some("surf-1"));
+    }
+
+    #[test]
+    fn live_surface_draft_and_connection_generation_change_clear_panel_state() {
+        use desk_protocol::live_surface::{
+            CAP_LIVE_CHROME, CAP_LIVE_SURFACE, LiveSurfaceActionCapabilities,
+            LiveSurfaceControlOwnerKind, LiveSurfaceKind, LiveSurfaceListResponse,
+            LiveSurfaceState, LiveSurfaceSummary,
+        };
+        use features::live_surface::state::{LiveSurfacePanelMode, LiveSurfaceViewState};
+
+        let mut items = std::collections::BTreeMap::new();
+        items.insert(
+            CAP_LIVE_SURFACE.to_owned(),
+            desk_protocol::CapabilityState::Available,
+        );
+        items.insert(
+            CAP_LIVE_CHROME.to_owned(),
+            desk_protocol::CapabilityState::Available,
+        );
+        let caps = desk_protocol::Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items,
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
+        };
+        let list = || LiveSurfaceListResponse {
+            surfaces: vec![LiveSurfaceSummary {
+                surface_id: "surf-1".to_owned(),
+                session_id: "s1".to_owned(),
+                kind: LiveSurfaceKind::Chrome,
+                state: LiveSurfaceState::Live,
+                display_name: "Web".to_owned(),
+                subtitle: None,
+                actions: LiveSurfaceActionCapabilities::default(),
+                control_epoch: 1,
+                control_owner: LiveSurfaceControlOwnerKind::None,
+                control_owner_label: None,
+                can_control: false,
+                geometry: None,
+                last_frame_at: None,
+                active_viewers: 1,
+                generation: 1,
+                reason_code: None,
+                message: None,
+            }],
+            mobile_single_surface_enforced: true,
+        };
+
+        let mut state = LiveSurfaceViewState {
+            capabilities: Some(caps),
+            ..LiveSurfaceViewState::default()
+        };
+        state.reset_for_session(Some("s1".to_owned()), 1);
+        assert!(state.apply_surface_list("s1", 1, list()));
+        state.holds_local_control_lease = true;
+
+        state.reset_for_session(None, 1);
+        assert_eq!(state.mode, LiveSurfacePanelMode::Hidden);
+        assert!(state.active_surface_id.is_none());
+        assert!(!state.holds_local_control_lease);
+
+        state.reset_for_session(Some("s1".to_owned()), 2);
+        assert!(!state.apply_surface_list("s1", 1, list()));
+        assert!(state.surfaces.is_empty());
     }
 }

@@ -20,7 +20,6 @@ pub struct LiveSurfaceFrame {
     pub width: u32,
     pub height: u32,
     pub generation: u64,
-    pub frame_seq: u64,
 }
 
 impl LiveSurfaceFrame {
@@ -54,7 +53,6 @@ impl LiveSurfaceFrame {
             width,
             height,
             generation: header.generation,
-            frame_seq: header.frame_seq,
         })
     }
 
@@ -237,7 +235,6 @@ mod tests {
         let frame = LiveSurfaceFrame::decode(header, &png).unwrap();
         assert_eq!((frame.width, frame.height), (2, 1));
         assert_eq!(frame.generation, 2);
-        assert_eq!(frame.frame_seq, 9);
         assert_eq!(frame.image.size(0).width.0, 1024);
         let bytes = frame.image.as_bytes(0).unwrap();
         assert_eq!(&bytes[..4], &[30, 20, 10, 255]);

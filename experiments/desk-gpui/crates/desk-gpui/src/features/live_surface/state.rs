@@ -1,13 +1,13 @@
-use desk_protocol::DeskError;
 use desk_protocol::live_surface::{
-    ControlInput, LIVE_SURFACE_ERROR_CONTROL_NOT_HELD, LIVE_SURFACE_ERROR_DEVICE_LOCKED,
-    LIVE_SURFACE_ERROR_FORBIDDEN, LIVE_SURFACE_ERROR_SENSITIVE_SCREEN,
-    LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH, LIVE_SURFACE_MAX_TEXT_BYTES,
-    LiveSurfaceActionCapabilities, LiveSurfaceControlOwnerKind, LiveSurfaceGeometry,
+    CAP_LIVE_REMOTE_CONTROL, CAP_LIVE_SURFACE, ControlInput, LIVE_SURFACE_ERROR_CONTROL_NOT_HELD,
+    LIVE_SURFACE_ERROR_DEVICE_LOCKED, LIVE_SURFACE_ERROR_FORBIDDEN,
+    LIVE_SURFACE_ERROR_SENSITIVE_SCREEN, LIVE_SURFACE_ERROR_STALE_CONTROL_EPOCH,
+    LIVE_SURFACE_MAX_TEXT_BYTES, LiveSurfaceActionCapabilities, LiveSurfaceControlOwnerKind,
     LiveSurfaceInputAction, LiveSurfaceKey, LiveSurfaceKind, LiveSurfaceListResponse,
     LiveSurfaceNormalizedPoint, LiveSurfaceServerMessage, LiveSurfaceState, LiveSurfaceSummary,
-    live_surface_error_message_ko, sanitize_live_surface_message,
+    live_surface_error_message_ko,
 };
+use desk_protocol::{CAPABILITIES_SCHEMA, Capabilities, CapabilityState, DeskError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LiveSurfacePanelMode {
@@ -27,8 +27,9 @@ pub struct ServerEventEffect {
 #[derive(Debug, Clone)]
 pub struct LiveSurfaceViewState {
     pub session_id: Option<String>,
+    pub connection_generation: u64,
+    pub capabilities: Option<Capabilities>,
     pub surfaces: Vec<LiveSurfaceSummary>,
-    pub mobile_single_surface_enforced: bool,
     pub active_surface_id: Option<String>,
     pub mode: LiveSurfacePanelMode,
     pub dismissed: bool,
@@ -43,14 +44,9 @@ pub struct LiveSurfaceViewState {
     pub holds_local_control_lease: bool,
     pub pending_claim_request: bool,
     pub actions: LiveSurfaceActionCapabilities,
-    pub geometry: Option<LiveSurfaceGeometry>,
-    pub last_frame_at: Option<String>,
     pub reason_code: Option<String>,
-    pub status_message: Option<String>,
     pub error_message: Option<String>,
-    pub last_error_code: Option<String>,
     pub text_notice: Option<String>,
-    pub in_flight_frame: Option<(u64, u64)>,
     pub dropped_frames: u32,
 }
 
@@ -58,8 +54,9 @@ impl Default for LiveSurfaceViewState {
     fn default() -> Self {
         Self {
             session_id: None,
+            connection_generation: 0,
+            capabilities: None,
             surfaces: Vec::new(),
-            mobile_single_surface_enforced: true,
             active_surface_id: None,
             mode: LiveSurfacePanelMode::Hidden,
             dismissed: false,
@@ -74,25 +71,65 @@ impl Default for LiveSurfaceViewState {
             holds_local_control_lease: false,
             pending_claim_request: false,
             actions: LiveSurfaceActionCapabilities::default(),
-            geometry: None,
-            last_frame_at: None,
             reason_code: None,
-            status_message: None,
             error_message: None,
-            last_error_code: None,
             text_notice: None,
-            in_flight_frame: None,
             dropped_frames: 0,
         }
     }
 }
 
+pub fn is_live_surface_capability_available(caps: Option<&Capabilities>, key: &str) -> bool {
+    let Some(caps) = caps else {
+        return false;
+    };
+    if caps.schema != CAPABILITIES_SCHEMA {
+        return false;
+    }
+    matches!(caps.items.get(key), Some(CapabilityState::Available))
+}
+
+pub fn is_surface_supported_by_capabilities(
+    caps: Option<&Capabilities>,
+    kind: LiveSurfaceKind,
+) -> bool {
+    if !is_live_surface_capability_available(caps, CAP_LIVE_SURFACE) {
+        return false;
+    }
+    match kind.capability_key() {
+        Some(key) => is_live_surface_capability_available(caps, key),
+        None => false,
+    }
+}
+
+pub fn is_supported_kind(kind: LiveSurfaceKind) -> bool {
+    matches!(
+        kind,
+        LiveSurfaceKind::Android | LiveSurfaceKind::Ios | LiveSurfaceKind::Chrome
+    )
+}
+
 impl LiveSurfaceViewState {
-    pub fn reset_for_session(&mut self, next_session_id: Option<String>) {
+    pub fn reset_for_session(&mut self, next_session_id: Option<String>, conn_gen: u64) {
+        let capabilities = self.capabilities.clone();
         *self = Self {
             session_id: next_session_id,
+            connection_generation: conn_gen,
+            capabilities,
             ..Self::default()
         };
+    }
+
+    pub fn has_live_surface_capability(&self) -> bool {
+        is_live_surface_capability_available(self.capabilities.as_ref(), CAP_LIVE_SURFACE)
+    }
+
+    pub fn has_remote_control_capability(&self) -> bool {
+        self.has_live_surface_capability()
+            && is_live_surface_capability_available(
+                self.capabilities.as_ref(),
+                CAP_LIVE_REMOTE_CONTROL,
+            )
     }
 
     pub fn active_surface(&self) -> Option<&LiveSurfaceSummary> {
@@ -100,13 +137,35 @@ impl LiveSurfaceViewState {
         self.surfaces.iter().find(|s| s.surface_id == id)
     }
 
-    pub fn apply_surface_list(&mut self, session_id: &str, list: LiveSurfaceListResponse) -> bool {
-        if self.session_id.as_deref() != Some(session_id) {
+    pub fn can_render_frame(&self) -> bool {
+        self.connected
+            && self.has_live_surface_capability()
+            && is_supported_kind(self.kind)
+            && !self.is_blocked_display()
+            && !matches!(
+                self.state,
+                LiveSurfaceState::Ended | LiveSurfaceState::Error | LiveSurfaceState::Reconnecting
+            )
+    }
+
+    pub fn apply_surface_list(
+        &mut self,
+        session_id: &str,
+        conn_gen: u64,
+        list: LiveSurfaceListResponse,
+    ) -> bool {
+        if self.session_id.as_deref() != Some(session_id) || self.connection_generation != conn_gen
+        {
             return false;
         }
+        let caps = self.capabilities.as_ref();
+        let filtered: Vec<LiveSurfaceSummary> = list
+            .surfaces
+            .into_iter()
+            .filter(|s| is_surface_supported_by_capabilities(caps, s.kind))
+            .collect();
         let prev_active = self.active_surface_id.clone();
-        self.mobile_single_surface_enforced = list.mobile_single_surface_enforced;
-        self.surfaces = list.surfaces;
+        self.surfaces = filtered;
         if self.surfaces.is_empty() {
             self.active_surface_id = None;
             self.mode = LiveSurfacePanelMode::Hidden;
@@ -119,11 +178,36 @@ impl LiveSurfaceViewState {
         if !still_exists {
             self.active_surface_id = Some(self.surfaces[0].surface_id.clone());
             self.seed_from_active_summary();
+        } else {
+            self.merge_active_summary();
         }
         if self.mode == LiveSurfacePanelMode::Hidden && !self.dismissed {
             self.mode = LiveSurfacePanelMode::Pip;
         }
         prev_active != self.active_surface_id
+    }
+
+    fn merge_active_summary(&mut self) {
+        let Some(summary) = self.active_surface().cloned() else {
+            return;
+        };
+        let keep_lease = self.holds_local_control_lease
+            && summary.can_control
+            && self.has_remote_control_capability()
+            && summary.control_owner == LiveSurfaceControlOwnerKind::User
+            && summary.control_epoch == self.control_epoch;
+        self.kind = summary.kind;
+        if !self.connected || summary.state != LiveSurfaceState::Starting {
+            self.state = summary.state;
+        }
+        self.generation = self.generation.max(summary.generation);
+        self.control_epoch = summary.control_epoch;
+        self.control_owner = summary.control_owner;
+        self.control_owner_label = summary.control_owner_label;
+        self.can_control = summary.can_control;
+        self.holds_local_control_lease = keep_lease;
+        self.actions = summary.actions;
+        self.reason_code = summary.reason_code;
     }
 
     fn seed_from_active_summary(&mut self) {
@@ -137,10 +221,7 @@ impl LiveSurfaceViewState {
             self.control_owner_label = summary.control_owner_label;
             self.can_control = summary.can_control;
             self.actions = summary.actions;
-            self.geometry = summary.geometry;
-            self.last_frame_at = summary.last_frame_at;
             self.reason_code = summary.reason_code;
-            self.status_message = summary.message.map(|m| sanitize_live_surface_message(&m));
         }
     }
 
@@ -156,12 +237,8 @@ impl LiveSurfaceViewState {
         self.holds_local_control_lease = false;
         self.pending_claim_request = false;
         self.actions = LiveSurfaceActionCapabilities::default();
-        self.geometry = None;
-        self.last_frame_at = None;
         self.reason_code = None;
-        self.status_message = None;
         self.text_notice = None;
-        self.in_flight_frame = None;
         self.dropped_frames = 0;
     }
 
@@ -174,27 +251,26 @@ impl LiveSurfaceViewState {
         }
         self.active_surface_id = Some(surface_id.to_owned());
         self.error_message = None;
-        self.last_error_code = None;
         self.seed_from_active_summary();
         true
     }
 
     pub fn open_pip(&mut self) {
-        if self.active_surface_id.is_some() {
+        if self.active_surface_id.is_some() && self.has_live_surface_capability() {
             self.dismissed = false;
             self.mode = LiveSurfacePanelMode::Pip;
         }
     }
 
     pub fn expand_to_right_panel(&mut self) {
-        if self.active_surface_id.is_some() {
+        if self.active_surface_id.is_some() && self.has_live_surface_capability() {
             self.dismissed = false;
             self.mode = LiveSurfacePanelMode::RightPanel;
         }
     }
 
     pub fn collapse_to_pip(&mut self) {
-        if self.active_surface_id.is_some() {
+        if self.active_surface_id.is_some() && self.has_live_surface_capability() {
             self.mode = LiveSurfacePanelMode::Pip;
         } else {
             self.mode = LiveSurfacePanelMode::Hidden;
@@ -206,25 +282,37 @@ impl LiveSurfaceViewState {
         self.mode = LiveSurfacePanelMode::Hidden;
         self.holds_local_control_lease = false;
         self.pending_claim_request = false;
-        self.in_flight_frame = None;
         self.dropped_frames = 0;
     }
 
-    pub fn remove_surface(&mut self, surface_id: &str) {
+    pub fn remove_surface(&mut self, surface_id: &str) -> bool {
+        let was_active = self.active_surface_id.as_deref() == Some(surface_id);
         self.surfaces.retain(|s| s.surface_id != surface_id);
-        if self.active_surface_id.as_deref() == Some(surface_id) {
+        if was_active {
             self.active_surface_id = self.surfaces.first().map(|s| s.surface_id.clone());
             if self.active_surface_id.is_some() {
                 self.seed_from_active_summary();
-            } else {
-                self.mode = LiveSurfacePanelMode::Hidden;
-                self.reset_stream_fields();
+                return true;
             }
+            self.mode = LiveSurfacePanelMode::Hidden;
+            self.reset_stream_fields();
+        }
+        false
+    }
+
+    pub fn promote_live_on_frame(&mut self) {
+        if self.connected
+            && !self.is_blocked_display()
+            && matches!(
+                self.state,
+                LiveSurfaceState::Starting | LiveSurfaceState::Reconnecting
+            )
+        {
+            self.state = LiveSurfaceState::Live;
         }
     }
 
     pub fn apply_api_error(&mut self, err: &DeskError) {
-        self.last_error_code = err.api_error_code();
         self.error_message = Some(live_surface_error_message_ko(err));
     }
 
@@ -242,26 +330,18 @@ impl LiveSurfaceViewState {
                 self.control_owner = ev.control_owner;
                 self.can_control = ev.can_control;
                 self.actions = ev.actions;
-                if ev.geometry.is_some() {
-                    self.geometry = ev.geometry;
-                }
+                self.reason_code = None;
                 self.error_message = None;
-                self.last_error_code = None;
             }
             LiveSurfaceServerMessage::State(ev) => {
                 self.state = ev.state;
                 self.generation = ev.generation;
-                if ev.last_frame_at.is_some() {
-                    self.last_frame_at = ev.last_frame_at;
-                }
                 let next_reason = ev.reason_code.or_else(|| {
                     ev.pause_reason
                         .map(|r| format!("{r:?}").to_ascii_lowercase())
                 });
                 self.reason_code = next_reason;
-                self.status_message = ev.message.map(|m| sanitize_live_surface_message(&m));
                 if self.is_blocked_display() || ev.state == LiveSurfaceState::Ended {
-                    self.in_flight_frame = None;
                     self.dropped_frames = 0;
                     effect.discard_frame = true;
                 }
@@ -275,10 +355,12 @@ impl LiveSurfaceViewState {
             }
             LiveSurfaceServerMessage::ControlChanged(ev) => {
                 let keep_lease = ev.can_control
+                    && self.has_remote_control_capability()
                     && ev.control_owner == LiveSurfaceControlOwnerKind::User
                     && ev.control_epoch == self.control_epoch
                     && self.holds_local_control_lease;
                 let granted = ev.can_control
+                    && self.has_remote_control_capability()
                     && ev.control_owner == LiveSurfaceControlOwnerKind::User
                     && (self.pending_claim_request || keep_lease);
                 self.pending_claim_request = false;
@@ -290,21 +372,17 @@ impl LiveSurfaceViewState {
             }
             LiveSurfaceServerMessage::Geometry(ev) => {
                 self.generation = ev.generation;
-                self.geometry = Some(ev.geometry);
             }
             LiveSurfaceServerMessage::InputAck(ev) => {
                 self.control_epoch = ev.control_epoch;
                 if ev.accepted {
                     self.text_notice = None;
                 } else {
-                    self.last_error_code = ev.reason_code.clone();
                     self.text_notice = Some("입력이 적용되지 않았어요.".to_owned());
                 }
             }
             LiveSurfaceServerMessage::Error(ev) => {
                 self.pending_claim_request = false;
-                let safe_msg = sanitize_live_surface_message(&ev.message);
-                self.last_error_code = Some(ev.code.clone());
                 if let Some(epoch) = ev.control_epoch {
                     self.control_epoch = epoch;
                 }
@@ -329,16 +407,13 @@ impl LiveSurfaceViewState {
                     effect.disconnect = true;
                 } else if is_blocked_reason_code(Some(&ev.code)) {
                     self.reason_code = Some(ev.code);
-                    self.in_flight_frame = None;
                     self.error_message =
                         Some(blocked_reason_message_ko(self.reason_code.as_deref()).to_owned());
                     effect.discard_frame = true;
                 } else {
-                    self.error_message = if safe_msg.is_empty() {
-                        Some("실행 화면 오류가 발생했어요.".to_owned())
-                    } else {
-                        Some(safe_msg)
-                    };
+                    self.error_message =
+                        Some("실행 화면 오류가 발생했어요. 다시 연결해 주세요.".to_owned());
+                    effect.discard_frame = true;
                 }
             }
             LiveSurfaceServerMessage::Ended(ev) => {
@@ -348,8 +423,6 @@ impl LiveSurfaceViewState {
                 self.holds_local_control_lease = false;
                 self.pending_claim_request = false;
                 self.reason_code = ev.reason_code;
-                self.status_message = ev.message.map(|m| sanitize_live_surface_message(&m));
-                self.in_flight_frame = None;
                 self.dropped_frames = 0;
                 effect.discard_frame = true;
                 effect.disconnect = true;
@@ -366,16 +439,22 @@ impl LiveSurfaceViewState {
 
     pub fn can_claim_control(&self) -> bool {
         self.connected
+            && self.has_remote_control_capability()
+            && is_surface_supported_by_capabilities(self.capabilities.as_ref(), self.kind)
+            && is_supported_kind(self.kind)
             && self.can_control
             && !self.is_blocked_display()
-            && !matches!(
+            && matches!(
                 self.state,
-                LiveSurfaceState::Ended | LiveSurfaceState::Error | LiveSurfaceState::Reconnecting
+                LiveSurfaceState::Live | LiveSurfaceState::Paused
             )
     }
 
     pub fn can_send_input(&self) -> bool {
         self.connected
+            && self.has_remote_control_capability()
+            && is_surface_supported_by_capabilities(self.capabilities.as_ref(), self.kind)
+            && is_supported_kind(self.kind)
             && self.can_control
             && self.control_owner == LiveSurfaceControlOwnerKind::User
             && self.holds_local_control_lease
@@ -560,15 +639,46 @@ pub fn surface_state_label_ko(state: LiveSurfaceState) -> &'static str {
 mod tests {
     use super::*;
     use desk_protocol::live_surface::{
-        ControlEpochEvent, LiveSurfaceEndedEvent, LiveSurfaceReadyEvent,
+        CAP_LIVE_ANDROID, CAP_LIVE_CHROME, CAP_LIVE_IOS, ControlEpochEvent, ErrorEvent,
+        LiveSurfaceEndedEvent, LiveSurfaceGeometry, LiveSurfaceReadyEvent,
     };
+    use std::collections::BTreeMap;
 
-    fn sample_summary(id: &str, session_id: &str, kind: LiveSurfaceKind) -> LiveSurfaceSummary {
+    fn caps_with(keys: &[&str]) -> Capabilities {
+        let mut items = BTreeMap::new();
+        for key in keys {
+            items.insert((*key).to_owned(), CapabilityState::Available);
+        }
+        Capabilities {
+            schema: CAPABILITIES_SCHEMA,
+            items,
+            os: None,
+            arch: None,
+            ssh_attach_enabled: None,
+        }
+    }
+
+    fn all_live_caps() -> Capabilities {
+        caps_with(&[
+            CAP_LIVE_SURFACE,
+            CAP_LIVE_ANDROID,
+            CAP_LIVE_IOS,
+            CAP_LIVE_CHROME,
+            CAP_LIVE_REMOTE_CONTROL,
+        ])
+    }
+
+    fn sample_summary(
+        id: &str,
+        session_id: &str,
+        kind: LiveSurfaceKind,
+        state: LiveSurfaceState,
+    ) -> LiveSurfaceSummary {
         LiveSurfaceSummary {
             surface_id: id.to_owned(),
             session_id: session_id.to_owned(),
             kind,
-            state: LiveSurfaceState::Live,
+            state,
             display_name: format!("Device {id}"),
             subtitle: Some("target-1".to_owned()),
             actions: LiveSurfaceActionCapabilities {
@@ -597,32 +707,45 @@ mod tests {
     }
 
     #[test]
-    fn session_switch_resets_state_and_rejects_stale_surface_list() {
-        let mut st = LiveSurfaceViewState::default();
-        st.reset_for_session(Some("sess-a".to_owned()));
+    fn session_and_connection_generation_switch_reject_stale_surface_list() {
+        let mut st = LiveSurfaceViewState {
+            capabilities: Some(all_live_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        st.reset_for_session(Some("sess-a".to_owned()), 1);
         assert!(st.apply_surface_list(
             "sess-a",
+            1,
             LiveSurfaceListResponse {
-                surfaces: vec![sample_summary("s1", "sess-a", LiveSurfaceKind::Android)],
+                surfaces: vec![sample_summary(
+                    "s1",
+                    "sess-a",
+                    LiveSurfaceKind::Android,
+                    LiveSurfaceState::Live,
+                )],
                 mobile_single_surface_enforced: true,
             }
         ));
         assert_eq!(st.mode, LiveSurfacePanelMode::Pip);
         assert_eq!(st.active_surface_id.as_deref(), Some("s1"));
         st.holds_local_control_lease = true;
-        st.in_flight_frame = Some((1, 42));
 
-        st.reset_for_session(Some("sess-b".to_owned()));
+        st.reset_for_session(Some("sess-a".to_owned()), 2);
         assert_eq!(st.mode, LiveSurfacePanelMode::Hidden);
         assert!(st.surfaces.is_empty());
         assert!(st.active_surface_id.is_none());
         assert!(!st.holds_local_control_lease);
-        assert!(st.in_flight_frame.is_none());
 
         assert!(!st.apply_surface_list(
             "sess-a",
+            1,
             LiveSurfaceListResponse {
-                surfaces: vec![sample_summary("s1", "sess-a", LiveSurfaceKind::Android)],
+                surfaces: vec![sample_summary(
+                    "s1",
+                    "sess-a",
+                    LiveSurfaceKind::Android,
+                    LiveSurfaceState::Live,
+                )],
                 mobile_single_surface_enforced: true,
             }
         ));
@@ -631,13 +754,65 @@ mod tests {
     }
 
     #[test]
-    fn pip_and_right_panel_mode_transitions_and_dismiss_stickiness() {
+    fn capabilities_gate_surface_visibility_and_remote_control_fail_closed() {
         let mut st = LiveSurfaceViewState::default();
-        st.reset_for_session(Some("sess-1".to_owned()));
+        st.reset_for_session(Some("sess-1".to_owned()), 1);
+        assert!(!st.apply_surface_list(
+            "sess-1",
+            1,
+            LiveSurfaceListResponse {
+                surfaces: vec![sample_summary(
+                    "s1",
+                    "sess-1",
+                    LiveSurfaceKind::Android,
+                    LiveSurfaceState::Live,
+                )],
+                mobile_single_surface_enforced: true,
+            }
+        ));
+        assert!(st.surfaces.is_empty());
+
+        st.capabilities = Some(caps_with(&[CAP_LIVE_SURFACE, CAP_LIVE_ANDROID]));
         st.apply_surface_list(
             "sess-1",
+            1,
             LiveSurfaceListResponse {
-                surfaces: vec![sample_summary("s1", "sess-1", LiveSurfaceKind::Chrome)],
+                surfaces: vec![
+                    sample_summary(
+                        "a1",
+                        "sess-1",
+                        LiveSurfaceKind::Android,
+                        LiveSurfaceState::Live,
+                    ),
+                    sample_summary("i1", "sess-1", LiveSurfaceKind::Ios, LiveSurfaceState::Live),
+                ],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        assert_eq!(st.surfaces.len(), 1);
+        assert_eq!(st.surfaces[0].surface_id, "a1");
+        st.connected = true;
+        assert!(!st.can_claim_control());
+        assert!(!st.can_send_input());
+    }
+
+    #[test]
+    fn pip_and_right_panel_mode_transitions_and_dismiss_stickiness() {
+        let mut st = LiveSurfaceViewState {
+            capabilities: Some(all_live_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        st.reset_for_session(Some("sess-1".to_owned()), 1);
+        st.apply_surface_list(
+            "sess-1",
+            1,
+            LiveSurfaceListResponse {
+                surfaces: vec![sample_summary(
+                    "s1",
+                    "sess-1",
+                    LiveSurfaceKind::Chrome,
+                    LiveSurfaceState::Live,
+                )],
                 mobile_single_surface_enforced: true,
             },
         );
@@ -653,8 +828,14 @@ mod tests {
         assert_eq!(st.mode, LiveSurfacePanelMode::Hidden);
         st.apply_surface_list(
             "sess-1",
+            1,
             LiveSurfaceListResponse {
-                surfaces: vec![sample_summary("s1", "sess-1", LiveSurfaceKind::Chrome)],
+                surfaces: vec![sample_summary(
+                    "s1",
+                    "sess-1",
+                    LiveSurfaceKind::Chrome,
+                    LiveSurfaceState::Live,
+                )],
                 mobile_single_surface_enforced: true,
             },
         );
@@ -664,31 +845,74 @@ mod tests {
     }
 
     #[test]
-    fn conflict_in_use_and_archived_errors_format_plain_korean() {
-        let mut st = LiveSurfaceViewState::default();
-        for (code, expected) in [
-            ("in_use", "사용 중"),
-            ("session_archived", "보관된 대화"),
-            ("project_archived", "보관된 프로젝트"),
-        ] {
-            let err = DeskError::HttpStatus {
-                status: 409,
-                message: serde_json::json!({
-                    "error": { "code": code, "message": "raw internal text" }
-                })
-                .to_string(),
-            };
-            st.apply_api_error(&err);
-            let msg = st.error_message.as_deref().unwrap();
-            assert!(msg.contains(expected), "expected {expected} in {msg}");
-            assert!(!msg.contains("raw internal text"));
-        }
+    fn ready_clears_reason_code_ws_error_uses_fixed_korean_and_frame_promotes_live() {
+        let mut st = LiveSurfaceViewState {
+            capabilities: Some(all_live_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        st.reset_for_session(Some("sess-1".to_owned()), 1);
+        st.reason_code = Some(LIVE_SURFACE_ERROR_DEVICE_LOCKED.to_owned());
+
+        st.apply_server_event(LiveSurfaceServerMessage::Ready(LiveSurfaceReadyEvent {
+            surface_id: "s1".to_owned(),
+            kind: LiveSurfaceKind::Android,
+            state: LiveSurfaceState::Starting,
+            generation: 1,
+            control_epoch: 1,
+            control_owner: LiveSurfaceControlOwnerKind::None,
+            can_control: true,
+            actions: LiveSurfaceActionCapabilities::default(),
+            max_in_flight_frames: 1,
+            geometry: None,
+        }));
+        assert!(st.reason_code.is_none());
+        assert!(!st.can_render_frame() || st.state == LiveSurfaceState::Starting);
+
+        st.promote_live_on_frame();
+        assert_eq!(st.state, LiveSurfaceState::Live);
+
+        let effect = st.apply_server_event(LiveSurfaceServerMessage::Error(ErrorEvent {
+            code: "weird_internal_code".to_owned(),
+            message: "SECRET_TOKEN_RAW".to_owned(),
+            retryable: Some(false),
+            control_epoch: None,
+            input_id: None,
+        }));
+        assert!(effect.discard_frame);
+        let msg = st.error_message.as_deref().unwrap();
+        assert!(!msg.contains("SECRET_TOKEN_RAW"));
+        assert!(msg.contains("실행 화면 오류"));
     }
 
     #[test]
-    fn input_forwarding_clamps_coordinates_blocks_ime_and_hides_ios_back() {
-        let mut st = LiveSurfaceViewState::default();
-        st.reset_for_session(Some("sess-1".to_owned()));
+    fn input_forwarding_blocks_unknown_kind_state_ime_and_hides_ios_back() {
+        let mut st = LiveSurfaceViewState {
+            capabilities: Some(all_live_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        st.reset_for_session(Some("sess-1".to_owned()), 1);
+        st.apply_server_event(LiveSurfaceServerMessage::Ready(LiveSurfaceReadyEvent {
+            surface_id: "surf-ios-1".to_owned(),
+            kind: LiveSurfaceKind::Unknown,
+            state: LiveSurfaceState::Unknown,
+            generation: 1,
+            control_epoch: 5,
+            control_owner: LiveSurfaceControlOwnerKind::User,
+            can_control: true,
+            actions: LiveSurfaceActionCapabilities {
+                tap: true,
+                swipe: true,
+                unicode_text: true,
+                home: true,
+                back: true,
+                enter: true,
+            },
+            max_in_flight_frames: 1,
+            geometry: None,
+        }));
+        assert!(!st.can_claim_control());
+        assert!(!st.can_send_input());
+
         st.apply_server_event(LiveSurfaceServerMessage::Ready(LiveSurfaceReadyEvent {
             surface_id: "surf-ios-1".to_owned(),
             kind: LiveSurfaceKind::Ios,
@@ -777,5 +1001,48 @@ mod tests {
         assert!(effect.discard_frame);
         assert!(effect.disconnect);
         assert!(!st.can_send_input());
+    }
+
+    #[test]
+    fn list_merge_updates_existing_surface_state_without_dropping_valid_lease() {
+        let mut st = LiveSurfaceViewState {
+            capabilities: Some(all_live_caps()),
+            ..LiveSurfaceViewState::default()
+        };
+        st.reset_for_session(Some("sess-1".to_owned()), 1);
+        st.apply_surface_list(
+            "sess-1",
+            1,
+            LiveSurfaceListResponse {
+                surfaces: vec![sample_summary(
+                    "s1",
+                    "sess-1",
+                    LiveSurfaceKind::Android,
+                    LiveSurfaceState::Starting,
+                )],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        st.connected = true;
+        st.holds_local_control_lease = true;
+        st.control_epoch = 3;
+        let mut updated = sample_summary(
+            "s1",
+            "sess-1",
+            LiveSurfaceKind::Android,
+            LiveSurfaceState::Live,
+        );
+        updated.control_owner = LiveSurfaceControlOwnerKind::User;
+        updated.control_epoch = 3;
+        st.apply_surface_list(
+            "sess-1",
+            1,
+            LiveSurfaceListResponse {
+                surfaces: vec![updated],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        assert_eq!(st.state, LiveSurfaceState::Live);
+        assert!(st.holds_local_control_lease);
     }
 }

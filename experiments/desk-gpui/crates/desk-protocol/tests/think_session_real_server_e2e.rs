@@ -1002,7 +1002,6 @@ async fn live_surface_rest_and_ws_match_real_server_contract() {
         }
     }
     assert!(saw_ready, "expected ready event from /ws/live-surface");
-    stream.close();
 
     let deleted = client
         .delete_live_surface(&created.surface_id)
@@ -1010,6 +1009,30 @@ async fn live_surface_rest_and_ws_match_real_server_contract() {
         .expect("delete live surface");
     assert!(deleted.deleted);
     assert_eq!(deleted.surface_id, created.surface_id);
+
+    let mut saw_close_or_ended = false;
+    for _ in 0..8 {
+        match timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Some(
+                LiveSurfaceStreamEvent::Closed { .. }
+                | LiveSurfaceStreamEvent::ServerMessage(LiveSurfaceServerMessage::Ended(_)),
+            )) => {
+                saw_close_or_ended = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                saw_close_or_ended = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_close_or_ended,
+        "expected ended/closed event after deleting active surface"
+    );
+    stream.close();
 
     let after = client
         .list_live_surfaces(&sid1)

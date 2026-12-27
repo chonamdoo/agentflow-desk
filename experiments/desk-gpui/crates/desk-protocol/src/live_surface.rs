@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use af_protocol::live_surface::{
@@ -26,7 +28,7 @@ pub use af_protocol::live_surface::{
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use url::{Url, form_urlencoded};
@@ -44,6 +46,9 @@ pub const LIVE_SURFACE_ERROR_SERVER_SHUTTING_DOWN: &str = "server_shutting_down"
 
 const LIVE_SURFACE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const LIVE_SURFACE_EVENT_CHANNEL_CAPACITY: usize = 64;
+const LIVE_SURFACE_CONTROL_CHANNEL_CAPACITY: usize = 64;
+const LIVE_SURFACE_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(150);
+const LIVE_SURFACE_CLOSED_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,12 +163,10 @@ pub fn sanitize_live_surface_message(raw: &str) -> String {
 
 fn find_ticket_param(input: &str) -> Option<usize> {
     let lower = input.to_ascii_lowercase();
-    for needle in ["?ticket=", "&ticket="] {
-        if let Some(pos) = lower.find(needle) {
-            return Some(pos + needle.len());
-        }
-    }
-    None
+    ["?ticket=", "&ticket="]
+        .into_iter()
+        .filter_map(|needle| lower.find(needle).map(|pos| pos + needle.len()))
+        .min()
 }
 
 pub fn validate_live_surface_id(raw: &str) -> Result<(), DeskError> {
@@ -293,13 +296,16 @@ pub enum LiveSurfaceStreamEvent {
 
 enum OutboundLiveSurfaceCommand {
     Message(LiveSurfaceClientMessage),
-    Close,
 }
 
 #[derive(Debug)]
 pub struct LiveSurfaceStream {
     surface_id: String,
-    cmd_tx: mpsc::UnboundedSender<OutboundLiveSurfaceCommand>,
+    control_tx: mpsc::Sender<OutboundLiveSurfaceCommand>,
+    pending_scroll: Arc<Mutex<Option<ControlInput>>>,
+    scroll_notify: Arc<Notify>,
+    close_signal: Arc<Notify>,
+    closed: Arc<AtomicBool>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -344,36 +350,65 @@ impl LiveSurfaceStream {
             .map_err(|err| DeskError::Transport(sanitize_live_surface_message(&err.to_string())))?;
 
         let (event_tx, event_rx) = mpsc::channel(LIVE_SURFACE_EVENT_CHANNEL_CAPACITY);
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (control_tx, mut control_rx) = mpsc::channel(LIVE_SURFACE_CONTROL_CHANNEL_CAPACITY);
+        let pending_scroll = Arc::new(Mutex::new(None::<ControlInput>));
+        let scroll_notify = Arc::new(Notify::new());
+        let close_signal = Arc::new(Notify::new());
+        let closed = Arc::new(AtomicBool::new(false));
         let _ = event_tx.try_send(LiveSurfaceStreamEvent::Connected);
 
+        let task_scroll = Arc::clone(&pending_scroll);
+        let task_scroll_notify = Arc::clone(&scroll_notify);
+        let task_close_signal = Arc::clone(&close_signal);
+        let task_closed = Arc::clone(&closed);
         let task = tokio::spawn(async move {
-            loop {
+            let close_reason = loop {
                 tokio::select! {
-                    maybe_cmd = cmd_rx.recv() => {
+                    biased;
+                    () = task_close_signal.notified() => {
+                        let _ = tokio::time::timeout(LIVE_SURFACE_CLOSE_FLUSH_TIMEOUT, async {
+                            if let Ok(payload) = serde_json::to_string(&LiveSurfaceClientMessage::Close(LiveSurfaceClose {
+                                reason: Some("client_closed".to_owned()),
+                            })) {
+                                let _ = sink.send(Message::Text(payload.into())).await;
+                            }
+                            let _ = sink.close().await;
+                        }).await;
+                        return;
+                    }
+                    maybe_cmd = control_rx.recv() => {
                         match maybe_cmd {
                             Some(OutboundLiveSurfaceCommand::Message(msg)) => {
                                 if let Ok(payload) = serde_json::to_string(&msg)
                                     && sink.send(Message::Text(payload.into())).await.is_err()
                                 {
-                                    let _ = event_tx.try_send(LiveSurfaceStreamEvent::Closed {
-                                        reason: "send_failed".to_owned(),
-                                    });
-                                    break;
+                                    break "send_failed";
                                 }
                             }
-                            Some(OutboundLiveSurfaceCommand::Close) | None => {
-                                if let Ok(payload) = serde_json::to_string(&LiveSurfaceClientMessage::Close(LiveSurfaceClose {
-                                    reason: Some("client_closed".to_owned()),
-                                })) {
-                                    let _ = sink.send(Message::Text(payload.into())).await;
-                                }
-                                let _ = sink.close().await;
-                                break;
+                            None => {
+                                let _ = tokio::time::timeout(LIVE_SURFACE_CLOSE_FLUSH_TIMEOUT, async {
+                                    let _ = sink.close().await;
+                                }).await;
+                                return;
                             }
                         }
                     }
+                    () = task_scroll_notify.notified() => {
+                        let next_scroll = task_scroll
+                            .lock()
+                            .ok()
+                            .and_then(|mut guard| guard.take());
+                        if let Some(input) = next_scroll
+                            && let Ok(payload) = serde_json::to_string(&LiveSurfaceClientMessage::ControlInput(input))
+                            && sink.send(Message::Text(payload.into())).await.is_err()
+                        {
+                            break "send_failed";
+                        }
+                    }
                     maybe_msg = source.next() => {
+                        if task_closed.load(Ordering::Acquire) {
+                            return;
+                        }
                         match maybe_msg {
                             Some(Ok(Message::Text(text))) => {
                                 if let Ok(parsed) = serde_json::from_str::<LiveSurfaceServerMessage>(&text) {
@@ -389,35 +424,64 @@ impl LiveSurfaceStream {
                                         header,
                                         payload: payload.to_vec(),
                                     };
-                                    let _ = event_tx.try_send(event);
+                                    if let Err(err) = event_tx.try_send(event) {
+                                        match err {
+                                            mpsc::error::TrySendError::Full(_) => {
+                                                let ack = LiveSurfaceClientMessage::FrameAck(FrameAck {
+                                                    generation: header.generation,
+                                                    frame_seq: header.frame_seq,
+                                                    dropped_since_last: Some(1),
+                                                });
+                                                if let Ok(payload) = serde_json::to_string(&ack)
+                                                    && sink.send(Message::Text(payload.into())).await.is_err()
+                                                {
+                                                    break "send_failed";
+                                                }
+                                            }
+                                            mpsc::error::TrySendError::Closed(_) => {
+                                                return;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Some(Ok(Message::Close(_))) | None => {
-                                let _ = event_tx.try_send(LiveSurfaceStreamEvent::Closed {
-                                    reason: "remote_closed".to_owned(),
-                                });
-                                break;
+                                break "remote_closed";
                             }
                             Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
                             Some(Err(err)) => {
-                                let _ = event_tx.try_send(LiveSurfaceStreamEvent::Error(
-                                    sanitize_live_surface_message(&err.to_string()),
-                                ));
-                                let _ = event_tx.try_send(LiveSurfaceStreamEvent::Closed {
-                                    reason: "socket_error".to_owned(),
-                                });
-                                break;
+                                let _ = tokio::time::timeout(
+                                    LIVE_SURFACE_CLOSED_SEND_TIMEOUT,
+                                    event_tx.send(LiveSurfaceStreamEvent::Error(
+                                        sanitize_live_surface_message(&err.to_string()),
+                                    )),
+                                )
+                                .await;
+                                break "socket_error";
                             }
                         }
                     }
                 }
+            };
+            if !task_closed.load(Ordering::Acquire) {
+                let _ = tokio::time::timeout(
+                    LIVE_SURFACE_CLOSED_SEND_TIMEOUT,
+                    event_tx.send(LiveSurfaceStreamEvent::Closed {
+                        reason: close_reason.to_owned(),
+                    }),
+                )
+                .await;
             }
         });
 
         Ok((
             Self {
                 surface_id: ticket.surface_id.clone(),
-                cmd_tx,
+                control_tx,
+                pending_scroll,
+                scroll_notify,
+                close_signal,
+                closed,
                 task: Some(task),
             },
             event_rx,
@@ -429,10 +493,24 @@ impl LiveSurfaceStream {
     }
 
     pub fn send(&self, message: LiveSurfaceClientMessage) -> Result<(), DeskError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(DeskError::Transport(
+                "live surface stream closed".to_owned(),
+            ));
+        }
         message.validate().map_err(DeskError::InvalidConfig)?;
-        self.cmd_tx
-            .send(OutboundLiveSurfaceCommand::Message(message))
-            .map_err(|_| DeskError::Transport("live surface stream closed".to_owned()))
+        if let LiveSurfaceClientMessage::ControlInput(ref input) = message
+            && matches!(input.action, LiveSurfaceInputAction::Scroll { .. })
+        {
+            if let Ok(mut guard) = self.pending_scroll.lock() {
+                *guard = Some(input.clone());
+            }
+            self.scroll_notify.notify_one();
+            return Ok(());
+        }
+        self.control_tx
+            .try_send(OutboundLiveSurfaceCommand::Message(message))
+            .map_err(|_| DeskError::Transport("live surface stream busy or closed".to_owned()))
     }
 
     pub fn send_frame_ack(
@@ -482,19 +560,17 @@ impl LiveSurfaceStream {
     }
 
     pub fn close(mut self) {
-        let _ = self.cmd_tx.send(OutboundLiveSurfaceCommand::Close);
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+        self.closed.store(true, Ordering::Release);
+        self.close_signal.notify_one();
+        let _ = self.task.take();
     }
 }
 
 impl Drop for LiveSurfaceStream {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(OutboundLiveSurfaceCommand::Close);
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+        self.closed.store(true, Ordering::Release);
+        self.close_signal.notify_one();
+        let _ = self.task.take();
     }
 }
 
@@ -658,6 +734,16 @@ mod tests {
         assert!(!redacted.contains("lst_secret999"));
         assert!(redacted.contains("&ticket=[redacted]"));
         assert!(!redacted.contains('\n'));
+
+        let multi = sanitize_live_surface_message(
+            "a&ticket=first_secret&next=https://x?ticket=second_secret&ok=1",
+        );
+        assert!(!multi.contains("first_secret"));
+        assert!(!multi.contains("second_secret"));
+        assert_eq!(
+            multi,
+            "a&ticket=[redacted]&next=https://x?ticket=[redacted]&ok=1"
+        );
     }
 
     #[tokio::test]
@@ -916,6 +1002,44 @@ mod tests {
         }
         ack_rx.await.unwrap();
         stream.close();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_stream_delivers_closed_event_when_server_disconnects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            let _ = ws.next().await;
+            let _ = ws.next().await;
+            let _ = ws.close(None).await;
+        });
+
+        let client = DeskClient::new(
+            DeskConfig::new(format!("http://{addr}"), "live-surface-close-token").unwrap(),
+        )
+        .unwrap();
+        let ticket = LiveSurfaceTicketResponse {
+            surface_id: "surf-1".to_owned(),
+            ticket: "lst_close_test_1234".to_owned(),
+            ws_path: "/ws/live-surface?surfaceId=surf-1".to_owned(),
+            expires_at: "2026-12-27T00:00:30Z".to_owned(),
+            ttl_secs: 30,
+            ticket_scope: LIVE_SURFACE_TICKET_SCOPE.to_owned(),
+            can_control: true,
+        };
+        let (stream, mut rx) =
+            LiveSurfaceStream::connect(&client, &ticket, LiveSurfaceViewerMode::Pip, 15)
+                .await
+                .unwrap();
+        assert_eq!(rx.recv().await, Some(LiveSurfaceStreamEvent::Connected));
+        assert!(matches!(
+            rx.recv().await,
+            Some(LiveSurfaceStreamEvent::Closed { .. })
+        ));
+        drop(stream);
         server.await.unwrap();
     }
 }
