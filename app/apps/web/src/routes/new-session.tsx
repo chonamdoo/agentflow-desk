@@ -19,7 +19,9 @@ import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project
 import { NextChatMemories, QuoteDraftBanner } from "@/components/recall/recall-panels";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { WorktreeConflictNotice } from "@/components/thread/worktree-conflict-notice";
+import { isBillingInactive } from "@/lib/account-rotation";
 import { useClient } from "@/lib/api";
+import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -82,20 +84,28 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const agent = useSnapshotData((s) => s.settings.providers.agent, null);
   const draft = useNewSessionStore((s) => getNewSessionDraft(s, projectId));
   const { setChoice, setMaterialRef, setWorkKey } = useNewSessionStore.getState();
+  const accounts = useProviderAccountsList().data?.accounts;
+  const billingStopped = Boolean(
+    accounts?.some((item) => item.account.id === draft.choice.accountId && isBillingInactive(item)),
+  );
+  const liveChoice = useMemo(
+    () => (billingStopped ? { ...draft.choice, accountId: null } : draft.choice),
+    [billingStopped, draft.choice],
+  );
   const resolved = useMemo(
     () =>
-      resolveDraftChoice(draft.choice, {
+      resolveDraftChoice(liveChoice, {
         providers,
         project,
         agent,
         defaultAutonomy,
       }),
-    [draft.choice, providers, project, agent, defaultAutonomy],
+    [liveChoice, providers, project, agent, defaultAutonomy],
   );
   const policy = useDraftPolicy(
     projectId,
     resolved,
-    draft.choice.provider ?? project?.defaultProvider ?? agent?.provider,
+    liveChoice.provider ?? project?.defaultProvider ?? agent?.provider,
     !!project,
   );
   const quoteGate = useRecallGate("sessions.conversation_quote");
@@ -128,7 +138,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   }>({ projectId, selection: null });
   const headroomRef = useRef<ProviderHeadroomHandle | null>(null);
   const activeHeadroomSelection =
-    headroomState.projectId === projectId ? headroomState.selection : null;
+    headroomState.projectId === projectId && !billingStopped ? headroomState.selection : null;
   const clearHeadroomSelection = useCallback(() => {
     setHeadroomState({ projectId, selection: null });
   }, [projectId]);
@@ -338,7 +348,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
               );
               const nextProviderId = matchedProvider?.id ?? selection.provider;
               const nextChoice = applyHeadroomProvider(
-                draft.choice,
+                liveChoice,
                 nextProviderId,
                 resolved.provider?.id ?? null,
                 providerDescriptors,
@@ -412,14 +422,14 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           <DraftOptions
             providers={providers}
             accounts={policy.accounts}
-            choice={draft.choice}
+            choice={liveChoice}
             resolved={resolved}
             checks={checks}
             projectPath={project.path}
             onChange={(choice) => {
-              const prevProvider = draft.choice.provider ?? resolved.provider?.id ?? null;
+              const prevProvider = liveChoice.provider ?? resolved.provider?.id ?? null;
               const nextProvider = choice.provider ?? resolved.provider?.id ?? null;
-              const prevAccount = draft.choice.accountId ?? resolved.accountId ?? null;
+              const prevAccount = liveChoice.accountId ?? resolved.accountId ?? null;
               const nextAccount = choice.accountId ?? null;
               if (prevProvider !== nextProvider || prevAccount !== nextAccount) {
                 clearHeadroomSelection();
@@ -498,7 +508,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                         clearHeadroomSelection();
                         start.clearStartNotice();
                         setChoice(projectId, {
-                          ...draft.choice,
+                          ...liveChoice,
                           provider,
                           accountId: account === "default" ? null : account,
                           model,

@@ -39,12 +39,14 @@ import { useLayoutStore } from "@/stores/layout";
 import { useNewSessionStore } from "@/stores/new-session";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useUiStore } from "@/stores/ui";
+import { FailoverTimelineLine } from "./failover-timeline-line";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
 import { QueuedMessages } from "./queued-messages";
 import { SessionToolApprovalsList } from "./session-tool-approvals";
 import { ThreadHeader } from "./thread-header";
 import { Transcript } from "./transcript";
+import { useSessionFailover } from "./use-session-failover";
 
 function useFollowupSender({
   sessionId,
@@ -229,6 +231,7 @@ export function ThreadView({
   const firstMessage = useNewSessionStore((s) => s.firstMessages[sessionId]);
   const archived = useProjectArchived(session?.projectId);
   const sessionArchived = Boolean(session?.archivedAt);
+  const failover = useSessionFailover(sessionId, sessionArchived || session === undefined);
 
   const showLatest = () => {
     const { childThread, rightTab } = useLayoutStore.getState();
@@ -317,6 +320,14 @@ export function ThreadView({
           threadId={threadId}
           sessionId={sessionId}
           focusItemId={focusItemId}
+          inlineNotice={
+            failover && !history
+              ? {
+                  afterItemId: failover.afterItemId,
+                  node: <FailoverTimelineLine payload={failover.payload} />,
+                }
+              : undefined
+          }
           earlier={history ? undefined : earlier}
           showTimestamps={session.role === "pm" || session.role === "orchestrator"}
           scrollToBottomSignal={history ? undefined : scrollSignal}

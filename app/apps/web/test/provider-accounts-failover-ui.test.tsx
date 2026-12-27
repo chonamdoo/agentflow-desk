@@ -1047,6 +1047,8 @@ describe("Multi-account & session settings UI (#1989)", () => {
     expect(decoded.accountFailover.claude).toEqual({
       autoSwitchOnLimit: false,
       backupAccountIds: ["acct-b"],
+      ownerAutoRotate: false,
+      proactiveSwitchRemainingPct: null,
     });
     expect("failoverChain" in decoded).toBe(false);
     expect("returnOnReset" in decoded).toBe(false);

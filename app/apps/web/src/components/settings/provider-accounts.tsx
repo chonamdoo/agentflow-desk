@@ -53,9 +53,15 @@ import {
   quotaWindowPeriod,
   remainingLimit,
 } from "@/components/usage/format";
+import {
+  billingInactiveState,
+  isBillingInactive,
+  supportsAutoRotate,
+} from "@/lib/account-rotation";
 import { ApiRequestError, useClient } from "@/lib/api";
 import {
   ACCOUNT_ALIAS_MAX_LEN,
+  accountFailoverPolicy,
   accountQuotaSummary,
   classifyAccountRecovery,
   defaultAccountNumberLabel,
@@ -79,6 +85,11 @@ import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/l
 import { useConnectionStore } from "@/stores/connection";
 import { AddAccountDialog } from "./add-account-dialog";
 import { MobileAccountManagementRow } from "./mobile-account-management-row";
+import {
+  NoUsableAccountNote,
+  OwnerAutoRotateCard,
+  useAccountFailoverSettings,
+} from "./owner-auto-rotate";
 import {
   formatIsolatedLoginCommand,
   type LoginStartOutcome,
@@ -147,7 +158,9 @@ function authModeLabel(mode: ProviderAccountWithStatus["account"]["authMode"]): 
 }
 
 function isAccountVerifiedForDefault(item: ProviderAccountWithStatus): boolean {
-  if (!item.account.enabled || item.account.archivedAt !== null) return false;
+  if (!item.account.enabled || item.account.archivedAt !== null || isBillingInactive(item)) {
+    return false;
+  }
   if (item.status.verificationState) {
     return item.status.verificationState === "verified";
   }
@@ -507,6 +520,10 @@ export function ProviderAccountsSettings({
   const loginSessionSupported = isLoginSessionSupported(data?.loginSessionSupported, hostKind);
   const canStartLoginSession = loginSessionSupported && !viewOnly;
   const windows = usageLimits?.windows ?? [];
+  const failoverSettings = useAccountFailoverSettings(accountsTabActive && data !== undefined);
+  const autoRotates = (providerId: string) =>
+    !isBOff &&
+    accountFailoverPolicy(failoverSettings.data?.accountFailover, providerId).ownerAutoRotate;
   const activeProjects = snapshotProjects.filter((p) => !p.archivedAt);
   const activeProject =
     activeProjects.find((p) => p.id === selectedProjectId) ?? activeProjects[0] ?? null;
@@ -1117,7 +1134,11 @@ export function ProviderAccountsSettings({
 
           <SettingsSection
             title="서비스별 연결 계정"
-            description="다른 계정이나 유료 API로 저절로 바꾸지 않아요. 바꿀 계정은 직접 골라요."
+            description={t(
+              providerIdsOrdered.some(autoRotates)
+                ? "settings.autoRotate.sectionOn"
+                : "settings.autoRotate.sectionOff",
+            )}
           >
             <div className="space-y-[var(--s4u)] p-[var(--s4u)]">
               <p className="text-xs text-muted-foreground">
@@ -1185,6 +1206,22 @@ export function ProviderAccountsSettings({
                           </Button>
                         </div>
 
+                        {!isBOff && (
+                          <NoUsableAccountNote
+                            provider={providerId}
+                            providerName={providerLabel(providerId)}
+                            items={group}
+                          />
+                        )}
+                        {!isBOff &&
+                          supportsAutoRotate(data?.accountCapabilitiesByProvider, providerId) && (
+                            <OwnerAutoRotateCard
+                              provider={providerId}
+                              providerName={providerLabel(providerId)}
+                              accountCount={group.length}
+                            />
+                          )}
+
                         {group.length === 0 ? (
                           <p className="px-[var(--s3u)] py-[var(--s3u)] text-xs text-muted-foreground">
                             등록된 계정이 없습니다.
@@ -1201,6 +1238,9 @@ export function ProviderAccountsSettings({
                                 group,
                               );
                               const isDefault = isProjectDefault(item);
+                              const billing = isBillingInactive(item)
+                                ? billingInactiveState(autoRotates(providerId), group)
+                                : null;
                               const measuredTime = formatClockTime(quota?.limitingUsedPercentAt);
                               const fetchedTime = formatClockTime(status.usage?.fetchedAt);
                               const identityCheckedTime = formatClockTime(status.lastCheckedAt);
@@ -1233,18 +1273,35 @@ export function ProviderAccountsSettings({
                                         <span className="rounded border border-border px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-2xs text-muted-foreground">
                                           {authModeLabel(account.authMode)}
                                         </span>
-                                        <span
-                                          className="rounded px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-2xs"
-                                          style={{
-                                            background: `color-mix(in oklch, ${verificationToneVar(item)} 14%, transparent)`,
-                                            color: verificationToneVar(item),
-                                          }}
-                                        >
-                                          {verificationStatusLabel(item)}
-                                        </span>
+                                        {billing ? (
+                                          <span
+                                            data-testid={`billing-inactive-badge-${account.id}`}
+                                            className="rounded-[var(--r-sm)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s0_5u)] text-2xs text-[var(--fg2)]"
+                                          >
+                                            {t("settings.autoRotate.billingBadge")}
+                                          </span>
+                                        ) : (
+                                          <span
+                                            className="rounded px-[var(--s1_5u)] py-[var(--s0_5u)] font-mono text-2xs"
+                                            style={{
+                                              background: `color-mix(in oklch, ${verificationToneVar(item)} 14%, transparent)`,
+                                              color: verificationToneVar(item),
+                                            }}
+                                          >
+                                            {verificationStatusLabel(item)}
+                                          </span>
+                                        )}
                                       </div>
                                       <div className="flex flex-wrap items-center gap-[var(--s2_5u)] text-xs text-muted-foreground">
-                                        {account.authMode === "api_key" ? (
+                                        {billing ? (
+                                          <span>
+                                            {t(
+                                              billing === "excluded"
+                                                ? "settings.autoRotate.billingExcluded"
+                                                : "settings.autoRotate.billingBlocked",
+                                            )}
+                                          </span>
+                                        ) : account.authMode === "api_key" ? (
                                           <span>API 키 방식 (구독 한도 별도)</span>
                                         ) : recovery ? (
                                           <span className="text-[var(--needs)]">
@@ -1875,7 +1932,7 @@ export function ProviderAccountsSettings({
             {uniqueRecoveryIssues.length === 0 ? (
               <p className="rounded-md border border-border bg-muted/30 p-[var(--s3u)] text-muted-foreground">
                 현재 확인된 계정 연결 문제가 없습니다. 일시 장애 시에는 화면과 초안을 유지하며, 자동
-                재전송이나 다른 계정 자동 전환을 하지 않습니다.
+                재전송이나 다른 계정 전환을 하지 않습니다.
               </p>
             ) : (
               uniqueRecoveryIssues.map(({ item, guide }) => (

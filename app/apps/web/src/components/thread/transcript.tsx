@@ -58,6 +58,7 @@ export function Transcript({
   sessionId,
   focusItemId,
   footer,
+  inlineNotice,
   earlier,
   showTimestamps = false,
   scrollToBottomSignal,
@@ -70,6 +71,7 @@ export function Transcript({
   sessionId: string;
   focusItemId?: string;
   footer?: ReactNode;
+  inlineNotice?: { readonly afterItemId: string | null; readonly node: ReactNode };
   /** The root turns before the loaded ones, loaded on demand. */
   earlier?: EarlierTurns;
   showTimestamps?: boolean;
@@ -104,6 +106,9 @@ export function Transcript({
       .every((row) => row.type !== "user" && row.type !== "working");
     return settled ? (rows[last]?.key ?? null) : null;
   }, [rows]);
+  const noticeRowKey = inlineNotice?.afterItemId
+    ? rows[rowIndexOfItem(rows, inlineNotice.afterItemId)]?.key
+    : undefined;
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const [awayFromEnd, setAwayFromEnd] = useState(false);
@@ -307,10 +312,16 @@ export function Transcript({
                       currentAssistant={row.key === currentAssistantKey}
                     />
                   </div>
+                  {row.key === noticeRowKey && (
+                    <div className="pt-[var(--s6u)]">{inlineNotice?.node}</div>
+                  )}
                 </div>
               );
             })}
           </div>
+          {inlineNotice && noticeRowKey === undefined && (
+            <div className="pt-[var(--s6u)]">{inlineNotice.node}</div>
+          )}
           {footer}
         </div>
       </div>

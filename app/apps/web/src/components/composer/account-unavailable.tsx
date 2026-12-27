@@ -2,6 +2,7 @@ import type { ProviderAccountWithStatus, Session } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Button } from "@/components/ui/button";
+import { isBillingInactive } from "@/lib/account-rotation";
 import { ApiRequestError } from "@/lib/api/http";
 import { providerAccountsKey, useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import { useI18n } from "@/lib/i18n";
@@ -22,8 +23,9 @@ function isUsableAccount(
   accountId: string,
 ): boolean {
   return accounts.some(
-    ({ account }) =>
+    ({ account, status }) =>
       account.id === accountId &&
+      !isBillingInactive({ status }) &&
       account.enabled &&
       account.archivedAt === null &&
       account.providerKind === provider,
@@ -104,8 +106,11 @@ export function AccountUnavailableNotice({ sessionId }: { sessionId: string }) {
     provider !== undefined &&
     accounts !== undefined &&
     !accounts.some(
-      ({ account }) =>
-        account.enabled && account.archivedAt === null && account.providerKind === provider,
+      ({ account, status }) =>
+        account.enabled &&
+        account.archivedAt === null &&
+        !isBillingInactive({ status }) &&
+        account.providerKind === provider,
     );
   const pick = () => {
     if (inMainView) requestAccountPicker(sessionId);

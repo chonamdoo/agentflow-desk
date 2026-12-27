@@ -1,6 +1,7 @@
 import {
   AccountLoginCommandResponse,
   type CreateProviderAccountRequest,
+  OwnerAutoRotatePolicy,
   PROVIDER_LOGIN_DEFAULT_TTL_SECS,
   type ProfileIsolation,
   ProviderAccountImpactResponse,
@@ -26,24 +27,18 @@ export const providerAccountsKey = ["provider-accounts"] as const;
 export const failoverSettingsKey = ["provider-accounts", "failover-settings"] as const;
 export const providerUsageLimitsKey = ["usage", "limits"] as const;
 
-export const ACCOUNT_FAILOVER_PROVIDERS = ["claude", "codex", "agy"] as const;
-export type AccountFailoverProvider = (typeof ACCOUNT_FAILOVER_PROVIDERS)[number];
 export const ACCOUNT_FAILOVER_MAX_BACKUPS = 16;
 
 export type CreateProviderAccountPayload = CreateProviderAccountRequest & {
   profileIsolation?: ProfileIsolation;
 };
 
-export interface ProviderAccountFailoverPolicy {
+export interface ProviderAccountFailoverPolicy extends OwnerAutoRotatePolicy {
   readonly autoSwitchOnLimit: boolean;
   readonly backupAccountIds: readonly string[];
 }
 
-export interface AccountFailoverSettings {
-  readonly claude: ProviderAccountFailoverPolicy;
-  readonly codex: ProviderAccountFailoverPolicy;
-  readonly agy: ProviderAccountFailoverPolicy;
-}
+export type AccountFailoverSettings = Readonly<Record<string, ProviderAccountFailoverPolicy>>;
 
 export interface ProviderFailoverSettingsState {
   readonly autoSwitchOnLimit: boolean;
@@ -57,6 +52,8 @@ export interface ProviderFailoverSettingsState {
 export interface AccountFailoverPatchInput {
   readonly autoSwitchOnLimit?: boolean;
   readonly backupAccountIds?: readonly string[];
+  readonly ownerAutoRotate?: boolean;
+  readonly proactiveSwitchRemainingPct?: number | null;
 }
 
 export interface AccountQuotaSummary {
@@ -95,7 +92,7 @@ export interface ProviderAccountsApi {
   logout(id: string): Promise<ProviderAccountLogoutResponse>;
   getFailoverSettings(): Promise<ProviderFailoverSettingsState>;
   updateAccountFailover(
-    provider: AccountFailoverProvider,
+    provider: string,
     patch: AccountFailoverPatchInput,
   ): Promise<ProviderFailoverSettingsState>;
   getUsageLimits(): Promise<RateLimitsResponse>;
@@ -200,6 +197,7 @@ export type AccountRecoveryKind =
   | "device_revoked"
   | "usage_failed"
   | "limit_exhausted"
+  | "billing_inactive"
   | "unsupported";
 
 export interface AccountRecoveryGuide {
@@ -246,6 +244,16 @@ export function classifyAccountRecovery(
       title: "이 대화와 연결된 계정이 달라요",
       detail: `${fullLabel} 계정과 일치하는지 확인될 때까지 전송을 멈춥니다. 초안은 유지됩니다.`,
       actionLabel: "원래 계정 확인",
+      allowCliRelogin: false,
+    };
+  }
+  if (fc === "billing_inactive") {
+    return {
+      kind: "billing_inactive",
+      dedupeKey,
+      title: `${fullLabel} 결제가 멈췄어요`,
+      detail: "이 계정의 구독 결제 상태를 확인한 뒤 다시 확인하세요. 다른 계정은 그대로예요.",
+      actionLabel: "다시 확인",
       allowCliRelogin: false,
     };
   }
@@ -314,8 +322,8 @@ export function classifyAccountRecovery(
       dedupeKey,
       title: `${fullLabel} 구독 한도에 도달했어요`,
       detail: resetsAt
-        ? `${resetsAt}에 초기화됩니다. 다른 계정으로 자동 전환하지 않으며, 초기화 뒤 같은 계정으로 직접 다시 시도하세요.`
-        : "초기화 시각은 미제공입니다. 다른 계정으로 자동 전환하지 않으며, 초기화 뒤 같은 계정으로 직접 다시 시도하세요.",
+        ? `${resetsAt}에 초기화됩니다. 초기화 뒤 같은 계정으로 다시 시도하세요.`
+        : "초기화 시각은 미제공입니다. 초기화 뒤 같은 계정으로 다시 시도하세요.",
       actionLabel: "다시 확인",
       allowCliRelogin: false,
     };
@@ -355,12 +363,18 @@ export function normalizeAccountFailoverProvider(raw: string): string {
   return normalized;
 }
 
-export function defaultAccountFailoverSettings(): AccountFailoverSettings {
-  return {
-    claude: { autoSwitchOnLimit: false, backupAccountIds: [] },
-    codex: { autoSwitchOnLimit: false, backupAccountIds: [] },
-    agy: { autoSwitchOnLimit: false, backupAccountIds: [] },
-  };
+const DEFAULT_ACCOUNT_FAILOVER_POLICY: ProviderAccountFailoverPolicy = {
+  autoSwitchOnLimit: false,
+  backupAccountIds: [],
+  ownerAutoRotate: false,
+  proactiveSwitchRemainingPct: null,
+};
+
+export function accountFailoverPolicy(
+  settings: AccountFailoverSettings | undefined,
+  provider: string,
+): ProviderAccountFailoverPolicy {
+  return settings?.[normalizeAccountFailoverProvider(provider)] ?? DEFAULT_ACCOUNT_FAILOVER_POLICY;
 }
 
 export function defaultProviderFailoverSettingsState(): ProviderFailoverSettingsState {
@@ -370,7 +384,7 @@ export function defaultProviderFailoverSettingsState(): ProviderFailoverSettings
       bots: false,
       sessions: false,
     },
-    accountFailover: defaultAccountFailoverSettings(),
+    accountFailover: {},
   };
 }
 
@@ -601,16 +615,24 @@ function dedupBackupIds(raw: unknown): string[] {
   return out;
 }
 
-function decodeProviderPolicy(
-  section: Record<string, unknown> | null,
-  provider: AccountFailoverProvider,
-): ProviderAccountFailoverPolicy {
-  const entry = section && isRecord(section[provider]) ? section[provider] : null;
+function decodeProviderPolicy(entry: Record<string, unknown>): ProviderAccountFailoverPolicy {
   return {
     autoSwitchOnLimit:
-      entry && typeof entry.autoSwitchOnLimit === "boolean" ? entry.autoSwitchOnLimit : false,
-    backupAccountIds: dedupBackupIds(entry?.backupAccountIds),
+      typeof entry.autoSwitchOnLimit === "boolean" ? entry.autoSwitchOnLimit : false,
+    backupAccountIds: dedupBackupIds(entry.backupAccountIds),
+    ...OwnerAutoRotatePolicy.parse(entry),
   };
+}
+
+function decodeAccountFailover(section: unknown): AccountFailoverSettings {
+  if (!isRecord(section)) return {};
+  const byProvider = new Map<string, ProviderAccountFailoverPolicy>();
+  for (const [key, entry] of Object.entries(section)) {
+    const provider = normalizeAccountFailoverProvider(key);
+    if (!isRecord(entry) || (provider !== key && byProvider.has(provider))) continue;
+    byProvider.set(provider, decodeProviderPolicy(entry));
+  }
+  return Object.fromEntries(byProvider);
 }
 
 export function decodeFailoverSettings(raw: unknown): ProviderFailoverSettingsState {
@@ -620,7 +642,6 @@ export function decodeFailoverSettings(raw: unknown): ProviderFailoverSettingsSt
   }
   const providers = isRecord(unwrapped.providers) ? unwrapped.providers : {};
   const scopes = isRecord(providers.autoFailoverScopes) ? providers.autoFailoverScopes : {};
-  const accountFailoverObj = isRecord(providers.accountFailover) ? providers.accountFailover : null;
   return {
     autoSwitchOnLimit:
       typeof providers.autoSwitchOnLimit === "boolean" ? providers.autoSwitchOnLimit : true,
@@ -628,34 +649,24 @@ export function decodeFailoverSettings(raw: unknown): ProviderFailoverSettingsSt
       bots: typeof scopes.bots === "boolean" ? scopes.bots : true,
       sessions: typeof scopes.sessions === "boolean" ? scopes.sessions : true,
     },
-    accountFailover: {
-      claude: decodeProviderPolicy(accountFailoverObj, "claude"),
-      codex: decodeProviderPolicy(accountFailoverObj, "codex"),
-      agy: decodeProviderPolicy(accountFailoverObj, "agy"),
-    },
+    accountFailover: decodeAccountFailover(providers.accountFailover),
   };
 }
 
 function buildAccountFailoverPatch(
   provider: string,
   patch: AccountFailoverPatchInput,
-): {
-  providers: {
-    accountFailover: Record<string, { autoSwitchOnLimit?: boolean; backupAccountIds?: string[] }>;
-  };
-} {
-  const canonical = normalizeAccountFailoverProvider(provider);
-  const entry: { autoSwitchOnLimit?: boolean; backupAccountIds?: string[] } = {};
-  if (patch.autoSwitchOnLimit !== undefined) {
-    entry.autoSwitchOnLimit = patch.autoSwitchOnLimit;
-  }
-  if (patch.backupAccountIds !== undefined) {
-    entry.backupAccountIds = dedupBackupIds(patch.backupAccountIds);
-  }
+): { providers: { accountFailover: Record<string, AccountFailoverPatchInput> } } {
+  const { backupAccountIds, ...fields } = patch;
   return {
     providers: {
       accountFailover: {
-        [canonical]: entry,
+        [normalizeAccountFailoverProvider(provider)]: {
+          ...fields,
+          ...(backupAccountIds !== undefined
+            ? { backupAccountIds: dedupBackupIds(backupAccountIds) }
+            : {}),
+        },
       },
     },
   };
@@ -663,13 +674,18 @@ function buildAccountFailoverPatch(
 
 function applyAccountFailoverPatch(
   base: AccountFailoverSettings,
-  provider: AccountFailoverProvider,
+  provider: string,
   patch: AccountFailoverPatchInput,
 ): AccountFailoverSettings {
-  const prev = base[provider];
+  const prev = accountFailoverPolicy(base, provider);
   return {
     ...base,
-    [provider]: {
+    [normalizeAccountFailoverProvider(provider)]: {
+      ownerAutoRotate: patch.ownerAutoRotate ?? prev.ownerAutoRotate,
+      proactiveSwitchRemainingPct:
+        patch.proactiveSwitchRemainingPct !== undefined
+          ? patch.proactiveSwitchRemainingPct
+          : prev.proactiveSwitchRemainingPct,
       autoSwitchOnLimit: patch.autoSwitchOnLimit ?? prev.autoSwitchOnLimit,
       backupAccountIds:
         patch.backupAccountIds !== undefined

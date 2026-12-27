@@ -1073,6 +1073,36 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.utility.job.handoffSummaries.label": "인수인계 요약",
   "settings.utility.job.handoffSummaries.help":
     "인수인계 브리프에 세션 작업 내용을 요약합니다. 끄면 마지막 답변을 그대로 씁니다.",
+  "settings.autoRotate.title": "구독 한도 시 자동 전환",
+  "settings.autoRotate.summary": "한도가 차면 내 다른 계정으로 이어서 실행해요",
+  "settings.autoRotate.proactiveTitle": "미리 바꾸기",
+  "settings.autoRotate.proactiveSummary": "남은 사용량 기준",
+  "settings.autoRotate.atLimit": "0% 도달 시",
+  "settings.autoRotate.remaining": "잔여 {percent}%",
+  "settings.autoRotate.terms": "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다",
+  "settings.autoRotate.phoneStarted":
+    "휴대폰에서 시작한 일은 자동으로 전환하지 않아요. 한도가 차면 멈춰요.",
+  "settings.autoRotate.changeOnComputer": "나머지는 컴퓨터에서 바꿀 수 있어요.",
+  "settings.autoRotate.ownerOnly": "소유자만 바꿀 수 있어요. 여기서는 볼 수만 있어요.",
+  "settings.autoRotate.accessUnknown":
+    "바꿀 수 있는 기기인지 확인하지 못했어요. 연결을 확인한 뒤 다시 열어 주세요.",
+  "settings.autoRotate.singleAccount":
+    "계정이 하나뿐이에요. 같은 AI의 계정을 하나 더 넣으면 전환할 수 있어요.",
+  "settings.autoRotate.sameProviderOnly": "다른 회사의 AI로는 바꾸지 않아요.",
+  "settings.autoRotate.loading": "자동 전환 설정을 불러오는 중이에요.",
+  "settings.autoRotate.loadFailed": "자동 전환 설정을 불러오지 못했어요.",
+  "settings.autoRotate.retry": "다시 시도",
+  "settings.autoRotate.saveFailed": "저장하지 못했어요. 서버에 저장된 값을 다시 보여 드려요.",
+  "settings.autoRotate.noUsableTitle": "쓸 수 있는 {provider} 계정이 없어요",
+  "settings.autoRotate.noUsableKept": "하던 일은 멈췄고 그대로 남아 있어요.",
+  "settings.autoRotate.noUsableReset": "가장 먼저 풀리는 계정은 {when}에 초기화돼요.",
+  "settings.autoRotate.billingBadge": "결제 중단",
+  "settings.autoRotate.billingBlocked": "결제가 멈춰 쓸 수 없어요",
+  "settings.autoRotate.billingExcluded": "자동 전환에서 제외됨 · 남은 계정으로 이어서 진행돼요",
+  "settings.autoRotate.sectionOff":
+    "다른 계정이나 유료 API로 저절로 바꾸지 않아요. 바꿀 계정은 직접 골라요.",
+  "settings.autoRotate.sectionOn":
+    "자동 전환을 켠 AI만 내 다른 계정으로 이어서 실행해요. 유료 API로는 저절로 바꾸지 않아요.",
   "settings.mobileAccounts.label": "모바일에서 AI 계정 로그인·관리 허용",
   "settings.mobileAccounts.help":
     "연결한 휴대폰에서 AI 계정에 로그인하고 계정을 추가·수정·삭제·정렬할 수 있어요. API 키 계정은 컴퓨터에서만 바꿔요. 읽기 전용으로 연결한 휴대폰에서는 안 돼요.",

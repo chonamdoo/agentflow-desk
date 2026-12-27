@@ -11,6 +11,7 @@ import {
 } from "react";
 import { supportsReadOnly } from "@/components/thread/autonomy";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { isBillingInactive } from "@/lib/account-rotation";
 import {
   effectiveAccountDisplayName,
   useProviderAccountsList,
@@ -327,6 +328,7 @@ export function ModelPicker({
     (entry) =>
       entry.account.enabled &&
       entry.account.archivedAt === null &&
+      !isBillingInactive(entry) &&
       entry.account.providerKind ===
         (lockedProvider ?? (tab?.kind === "provider" ? tab.id : shown?.provider)),
   );

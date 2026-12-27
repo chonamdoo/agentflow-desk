@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { isBillingInactive } from "@/lib/account-rotation";
 import { useClient } from "@/lib/api";
 import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
 import type { ResolvedDraft } from "@/lib/new-session";
@@ -28,8 +29,9 @@ export function useDraftPolicy(
   };
   const present = (id: string, kind: string | undefined) =>
     accounts?.some(
-      ({ account }) =>
+      ({ account, status }) =>
         account.id === id &&
+        !isBillingInactive({ status }) &&
         account.providerKind === kind &&
         account.enabled &&
         account.archivedAt === null,

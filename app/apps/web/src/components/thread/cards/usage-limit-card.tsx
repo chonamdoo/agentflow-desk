@@ -16,6 +16,7 @@ import {
 } from "@/components/composer/session-account";
 import { Button } from "@/components/ui/button";
 import { quotaWindowPeriod } from "@/components/usage/format";
+import { isBillingInactive } from "@/lib/account-rotation";
 import { useClient } from "@/lib/api";
 import {
   accountQuotaSummary,
@@ -57,6 +58,7 @@ function switchTargets(
       account.archivedAt === null &&
       account.id !== limitedId &&
       account.id !== session.accountId &&
+      !isBillingInactive({ status }) &&
       status.verificationState === "verified" &&
       (status.identitySource ?? "none") !== "none" &&
       !accountQuotaSummary({ account, status }).isLimited,
