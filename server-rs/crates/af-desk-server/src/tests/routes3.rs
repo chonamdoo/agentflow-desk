@@ -488,6 +488,7 @@ async fn issue_3309_ws_hub_idle_has_zero_sqlite_selects_and_delivers_mutations()
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     crate::event_hub::spawn_db_event_watcher(Arc::clone(&db), Arc::clone(&realtime), stop_rx);
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let select_count = Arc::new(AtomicU64::new(0));
     db.set_test_select_counter(Some(Arc::clone(&select_count)))

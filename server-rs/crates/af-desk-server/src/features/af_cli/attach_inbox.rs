@@ -717,6 +717,19 @@ impl AfAttachReadView for AfAttachRead {
                 hasher.update(card.since_ms.unwrap_or(0).to_le_bytes());
                 hasher.update(card.updated_ms.unwrap_or(0).to_le_bytes());
                 hasher.update(card.exit_code.unwrap_or(0).to_le_bytes());
+                let cause = format!("{:?}", card.needs_interactive_cause);
+                hasher.update((cause.len() as u64).to_le_bytes());
+                hasher.update(cause.as_bytes());
+                if let Some(req_id) = card.request_id.as_deref() {
+                    hasher.update([1]);
+                    hasher.update((req_id.len() as u64).to_le_bytes());
+                    hasher.update(req_id.as_bytes());
+                } else {
+                    hasher.update([0]);
+                }
+                let stalled = format!("{:?}", card.stalled_fingerprint);
+                hasher.update((stalled.len() as u64).to_le_bytes());
+                hasher.update(stalled.as_bytes());
                 if let Some(tail) = card.stderr_tail.as_deref() {
                     hasher.update([1]);
                     hasher.update(tail.as_bytes());

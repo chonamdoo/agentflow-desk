@@ -244,27 +244,26 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 let cli_matches = match discovery.as_ref() {
                     Some(cache) => {
                         let cache_bg = Arc::clone(cache);
-                        let cache_fp = Arc::clone(cache);
-                        let data_dir_fp = data_dir.clone();
-                        let accounts_fp = cached.provider_accounts.clone();
-                        let accounts_bg = cached.provider_accounts.clone();
                         let data_dir_bg = data_dir.clone();
-                        let current_fp = tokio::task::spawn_blocking(move || {
-                            cache_fp.cli_fingerprint_digest(&data_dir_fp, &accounts_fp)
+                        let accounts_bg = cached.provider_accounts.clone();
+                        let expected_fp = cached.cli_fp_digest.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let current_fp =
+                                cache_bg.cli_fingerprint_digest(&data_dir_bg, &accounts_bg);
+                            if current_fp == expected_fp {
+                                if !cache_bg.is_live_discovery_disabled() {
+                                    cache_bg.trigger_background_refresh_if_needed(
+                                        &data_dir_bg,
+                                        &accounts_bg,
+                                    );
+                                }
+                                true
+                            } else {
+                                false
+                            }
                         })
                         .await
-                        .ok();
-                        if current_fp.as_deref() == Some(cached.cli_fp_digest.as_str()) {
-                            if !cache_bg.is_live_discovery_disabled() {
-                                cache_bg.trigger_background_refresh_if_needed(
-                                    &data_dir_bg,
-                                    &accounts_bg,
-                                );
-                            }
-                            true
-                        } else {
-                            false
-                        }
+                        .unwrap_or(false)
                     }
                     None => cached.cli_fp_digest.is_empty(),
                 };

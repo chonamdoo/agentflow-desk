@@ -321,8 +321,8 @@ pub async fn sync_db_events_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4St
 
     let mut scan = realtime.last_broadcast_seq.load(Ordering::Acquire);
     if target < scan {
-        scan = 0;
-        realtime.last_broadcast_seq.store(0, Ordering::Release);
+        realtime.last_broadcast_seq.store(target, Ordering::Release);
+        scan = target;
     }
     while scan < target {
         let page_from = scan;
@@ -380,13 +380,28 @@ pub async fn sync_db_events_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4St
 const DB_EVENT_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 fn read_db_change_token(db: &DeskDb) -> Option<(u64, i64)> {
-    db.with_conn(|conn| {
+    db.try_with_conn_maintenance(|conn| {
         let total = conn.total_changes();
         let data_version: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
         Ok((total, data_version))
     })
     .ok()
+    .flatten()
 }
+
+fn read_db_change_token_and_head(db: &DeskDb) -> Option<((u64, i64), i64)> {
+    db.try_with_conn_maintenance(|conn| {
+        let total = conn.total_changes();
+        let data_version: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let head: i64 =
+            conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+        Ok(((total, data_version), head))
+    })
+    .ok()
+    .flatten()
+}
+
+const DB_WATCHER_MAX_SYNC_RETRIES: usize = 2;
 
 pub fn spawn_db_event_watcher(
     db: Arc<DeskDb>,
@@ -394,17 +409,28 @@ pub fn spawn_db_event_watcher(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
-        let mut last_token = run_db(&db, |d| Ok(read_db_change_token(d)))
+        let initial = run_db(&db, |d| Ok(read_db_change_token_and_head(d)))
             .await
             .ok()
             .flatten();
+        let mut last_token = initial.map(|(token, head)| {
+            if head > 0 {
+                let _ = realtime.last_broadcast_seq.compare_exchange(
+                    0,
+                    head,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            token
+        });
         let mut ticker = tokio::time::interval(DB_EVENT_WATCH_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -416,15 +442,95 @@ pub fn spawn_db_event_watcher(
                     if let Some(token) = current
                         && last_token != Some(token)
                     {
-                        sync_db_events_and_notify(&db, &realtime).await;
-                        last_token = run_db(&db, |d| Ok(read_db_change_token(d)))
-                            .await
-                            .ok()
-                            .flatten()
-                            .or(Some(token));
+                        let mut settled_token = None;
+                        for _ in 0..DB_WATCHER_MAX_SYNC_RETRIES {
+                            sync_db_events_and_notify(&db, &realtime).await;
+                            let post = run_db(&db, |d| Ok(read_db_change_token_and_head(d)))
+                                .await
+                                .ok()
+                                .flatten();
+                            if let Some((post_token, head)) = post {
+                                let published =
+                                    realtime.last_broadcast_seq.load(Ordering::Acquire);
+                                if head == published {
+                                    settled_token = Some(post_token);
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        last_token = settled_token;
                     }
                 }
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_db_change_token_preserves_idle_millis() {
+        let db =
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");
+        std::thread::sleep(Duration::from_millis(25));
+        let before = db.idle_millis();
+        assert!(before >= 20, "before={before}");
+        assert!(read_db_change_token(&db).is_some());
+        let after = db.idle_millis();
+        assert!(after >= before, "before={before} after={after}");
+    }
+
+    #[tokio::test]
+    async fn watcher_seeds_head_seq_and_exits_when_shutdown_sender_drops() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let seq = db
+            .append_event(
+                None,
+                "providers.updated",
+                &serde_json::json!({ "ok": true }),
+            )
+            .expect("append");
+        assert!(seq > 0);
+        let realtime = Arc::new(Batch4State::default());
+        assert_eq!(realtime.last_broadcast_seq.load(Ordering::Acquire), 0);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        spawn_db_event_watcher(Arc::clone(&db), Arc::clone(&realtime), stop_rx);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while realtime.last_broadcast_seq.load(Ordering::Acquire) != seq {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("watcher should seed last_broadcast_seq to head_seq");
+        drop(stop_tx);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    #[tokio::test]
+    async fn sync_resets_to_target_without_replaying_when_target_is_below_scan() {
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db"),
+        );
+        let seq = db
+            .append_event(
+                None,
+                "providers.updated",
+                &serde_json::json!({ "ok": true }),
+            )
+            .expect("append");
+        let realtime = Arc::new(Batch4State::default());
+        let mut rx = realtime.subscribe();
+        realtime
+            .last_broadcast_seq
+            .store(seq + 50, Ordering::Release);
+        sync_db_events_and_notify(&db, &realtime).await;
+        assert_eq!(realtime.last_broadcast_seq.load(Ordering::Acquire), seq);
+        assert!(rx.try_recv().is_err());
+    }
 }
