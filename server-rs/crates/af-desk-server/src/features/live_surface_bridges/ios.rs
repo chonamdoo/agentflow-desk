@@ -14,35 +14,64 @@ use crate::qa_tooling::idb_companion_present;
 use crate::qa_tooling::tool_path;
 
 use super::{
-    CAPTURE_TIMEOUT, CaptureMode, DUMP_TIMEOUT, ERROR_THRESHOLD, IDLE_POLL_INTERVAL, INPUT_TIMEOUT,
-    MAX_DUMPSYS_BYTES, RECONNECT_BACKOFF, apply_screen_restriction, capture_mode,
-    clear_forced_pause, image, publish_decoded_frame, record_capture_failure,
-    run_bounded_stdout_command, run_status_command, sleep_or_cancel, validate,
+    CAPTURE_TIMEOUT, CaptureMode, CommandOutcome, DUMP_TIMEOUT, ERROR_THRESHOLD,
+    IDLE_POLL_INTERVAL, INPUT_TIMEOUT, MAX_DUMPSYS_BYTES, RECONNECT_BACKOFF,
+    apply_screen_restriction, capture_mode, clear_forced_pause, image, publish_decoded_frame,
+    record_capture_failure, run_bounded_stdout_command, run_bounded_stdout_command_cancellable,
+    run_status_command, sleep_or_cancel, validate,
 };
 
-struct CaptureTempDir(PathBuf);
+fn remove_dir_with_retry(path: &Path) {
+    for attempt in 0..5 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty && attempt < 4 => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+struct CaptureTempDir(Option<PathBuf>);
 
 impl CaptureTempDir {
-    fn create() -> std::io::Result<Self> {
+    async fn create() -> std::io::Result<Self> {
         let path = std::env::temp_dir().join(format!("af-live-ios-{}", uuid::Uuid::new_v4()));
-        let mut builder = std::fs::DirBuilder::new();
+        let mut builder = tokio::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&path)?;
-        Ok(Self(path))
+        builder.mode(0o700);
+        builder.create(&path).await?;
+        Ok(Self(Some(path)))
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.0.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    async fn cleanup(mut self) {
+        if let Some(path) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let _ = handle
+                    .spawn_blocking(move || remove_dir_with_retry(&path))
+                    .await;
+            } else {
+                remove_dir_with_retry(&path);
+            }
+        }
     }
 }
 
 impl Drop for CaptureTempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(path) = self.0.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                drop(handle.spawn_blocking(move || remove_dir_with_retry(&path)));
+            } else {
+                remove_dir_with_retry(&path);
+            }
+        }
     }
 }
 
@@ -61,7 +90,7 @@ async fn read_bounded_frame_file(path: &Path, max_bytes: usize) -> Result<Vec<u8
     options.read(true);
     #[cfg(unix)]
     {
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options
         .open(path)
@@ -294,7 +323,7 @@ pub(super) async fn run_capture_loop(
     if *cancel_rx.borrow() {
         return;
     }
-    let temp_dir = match CaptureTempDir::create() {
+    let temp_dir = match CaptureTempDir::create().await {
         Ok(dir) => dir,
         Err(_) => {
             let mut failures = ERROR_THRESHOLD;
@@ -318,6 +347,7 @@ pub(super) async fn run_capture_loop(
             "capture_failed",
             "iOS simulator frame path is invalid.",
         );
+        temp_dir.cleanup().await;
         return;
     };
     let args = vec![
@@ -363,19 +393,17 @@ pub(super) async fn run_capture_loop(
         let xcrun = super::LiveSurfaceBridgeManager::resolve_tool(&tool_overrides, "xcrun");
         #[cfg(not(any(test, feature = "test-support")))]
         let xcrun = tool_path("xcrun");
-        let capture = run_bounded_stdout_command(&xcrun, &args, CAPTURE_TIMEOUT, MAX_DUMPSYS_BYTES);
-        let raw = tokio::select! {
-            biased;
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    break;
-                }
-                continue;
-            }
-            res = capture => res,
-        };
+        let raw = run_bounded_stdout_command_cancellable(
+            &xcrun,
+            &args,
+            CAPTURE_TIMEOUT,
+            MAX_DUMPSYS_BYTES,
+            cancel_rx,
+        )
+        .await;
         match raw {
-            Ok(_) => {
+            Ok(CommandOutcome::Cancelled) => break,
+            Ok(CommandOutcome::Output(_)) => {
                 let frame_res =
                     read_bounded_frame_file(&frame_path, LIVE_SURFACE_MAX_FRAME_BYTES).await;
                 let _ = remove_frame_file(&frame_path).await;
@@ -422,6 +450,7 @@ pub(super) async fn run_capture_loop(
             }
         }
     }
+    temp_dir.cleanup().await;
 }
 
 pub(super) async fn dispatch_input(
@@ -587,14 +616,17 @@ mod tests {
 
     #[tokio::test]
     async fn capture_temp_dir_is_private_and_cleaned_up_on_drop() {
-        let dir = CaptureTempDir::create().expect("create capture temp dir");
+        let dir = CaptureTempDir::create()
+            .await
+            .expect("create capture temp dir");
         let dir_path = dir.path().to_path_buf();
         let frame_path = dir_path.join("frame.jpg");
         assert!(dir_path.starts_with(std::env::temp_dir()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&dir_path)
+            let mode = tokio::fs::metadata(&dir_path)
+                .await
                 .expect("metadata")
                 .permissions()
                 .mode()
@@ -609,13 +641,22 @@ mod tests {
         assert!(!frame_path.exists());
         tokio::fs::write(&frame_path, b"def").await.expect("write");
         drop(dir);
+        for _ in 0..50 {
+            if !dir_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert!(!dir_path.exists());
     }
 
     #[tokio::test]
     async fn read_bounded_frame_file_enforces_bounds_and_regular_file() {
-        let dir = CaptureTempDir::create().expect("create capture temp dir");
-        let frame_path = dir.path().join("frame.jpg");
+        let dir = CaptureTempDir::create()
+            .await
+            .expect("create capture temp dir");
+        let dir_path = dir.path().to_path_buf();
+        let frame_path = dir_path.join("frame.jpg");
         assert!(read_bounded_frame_file(&frame_path, 16).await.is_err());
 
         tokio::fs::write(&frame_path, b"").await.expect("empty");
@@ -642,5 +683,8 @@ mod tests {
             std::os::unix::fs::symlink(&target, &link).expect("symlink");
             assert!(read_bounded_frame_file(&link, 16).await.is_err());
         }
+
+        dir.cleanup().await;
+        assert!(!dir_path.exists());
     }
 }

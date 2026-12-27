@@ -26,7 +26,8 @@ const DUMP_TIMEOUT: Duration = Duration::from_secs(2);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_FRAME_QUALITY: u8 = 75;
 const RECONNECTING_THRESHOLD: u32 = 2;
-pub(super) const ERROR_THRESHOLD: u32 = 10;
+const ERROR_THRESHOLD: u32 = 10;
+const CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 const MAX_DUMPSYS_BYTES: usize = 1024 * 1024;
 
@@ -465,14 +466,67 @@ pub(super) struct CommandError {
     pub(super) stderr: String,
 }
 
+pub(super) enum CommandOutcome {
+    Output(Vec<u8>),
+    Cancelled,
+}
+
+async fn reap_child(child: &mut tokio::process::Child) {
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(CHILD_REAP_TIMEOUT, child.wait()).await;
+}
+
+async fn wait_for_cancel(cancel_rx: Option<&mut watch::Receiver<bool>>) {
+    let Some(rx) = cancel_rx else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *rx.borrow() || rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 pub(super) async fn run_bounded_stdout_command(
     program: &std::path::Path,
     args: &[String],
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, CommandError> {
+    match run_bounded_stdout_command_inner(program, args, timeout, max_bytes, None).await {
+        Ok(CommandOutcome::Output(bytes)) => Ok(bytes),
+        Ok(CommandOutcome::Cancelled) => Err(CommandError {
+            message: "command cancelled".to_owned(),
+            stderr: String::new(),
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) async fn run_bounded_stdout_command_cancellable(
+    program: &std::path::Path,
+    args: &[String],
+    timeout: Duration,
+    max_bytes: usize,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<CommandOutcome, CommandError> {
+    run_bounded_stdout_command_inner(program, args, timeout, max_bytes, Some(cancel_rx)).await
+}
+
+async fn run_bounded_stdout_command_inner(
+    program: &std::path::Path,
+    args: &[String],
+    timeout: Duration,
+    max_bytes: usize,
+    cancel_rx: Option<&mut watch::Receiver<bool>>,
+) -> Result<CommandOutcome, CommandError> {
     use tokio::io::AsyncReadExt;
     use tokio::process::Command;
+
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Ok(CommandOutcome::Cancelled);
+    }
 
     let mut child = Command::new(program)
         .args(args)
@@ -486,83 +540,84 @@ pub(super) async fn run_bounded_stdout_command(
             stderr: String::new(),
         })?;
 
-    let mut stdout = child.stdout.take().ok_or_else(|| CommandError {
-        message: "missing stdout pipe".to_owned(),
-        stderr: String::new(),
-    })?;
+    let Some(mut stdout) = child.stdout.take() else {
+        reap_child(&mut child).await;
+        return Err(CommandError {
+            message: "missing stdout pipe".to_owned(),
+            stderr: String::new(),
+        });
+    };
     let mut stderr = child.stderr.take();
 
     let cap = max_bytes.saturating_add(1);
-    let result = tokio::time::timeout(timeout, async {
-        let read_stdout = async {
-            let mut buf = Vec::new();
-            let mut chunk = vec![0u8; 16 * 1024];
-            loop {
-                let n = stdout
-                    .read(&mut chunk)
-                    .await
-                    .map_err(|err| format!("read failed: {err}"))?;
-                if n == 0 {
-                    break;
-                }
-                if buf.len().saturating_add(n) > cap {
-                    return Err("frame exceeds maximum size".to_owned());
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            Ok(buf)
-        };
-        let read_stderr = async {
-            let mut err_buf = Vec::new();
-            if let Some(ref mut err_pipe) = stderr {
-                let mut tmp = vec![0u8; 2048];
-                while let Ok(n) = err_pipe.read(&mut tmp).await {
+    let result = tokio::select! {
+        biased;
+        () = wait_for_cancel(cancel_rx) => Ok(CommandOutcome::Cancelled),
+        res = tokio::time::timeout(timeout, async {
+            let read_stdout = async {
+                let mut buf = Vec::new();
+                let mut chunk = vec![0u8; 16 * 1024];
+                loop {
+                    let n = stdout
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|err| format!("read failed: {err}"))?;
                     if n == 0 {
                         break;
                     }
-                    if err_buf.len() < MAX_STDERR_BYTES {
-                        let take = (MAX_STDERR_BYTES - err_buf.len()).min(n);
-                        err_buf.extend_from_slice(&tmp[..take]);
+                    if buf.len().saturating_add(n) > cap {
+                        return Err("frame exceeds maximum size".to_owned());
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Ok(buf)
+            };
+            let read_stderr = async {
+                let mut err_buf = Vec::new();
+                if let Some(ref mut err_pipe) = stderr {
+                    let mut tmp = vec![0u8; 2048];
+                    while let Ok(n) = err_pipe.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if err_buf.len() < MAX_STDERR_BYTES {
+                            let take = (MAX_STDERR_BYTES - err_buf.len()).min(n);
+                            err_buf.extend_from_slice(&tmp[..take]);
+                        }
                     }
                 }
+                String::from_utf8_lossy(&err_buf).into_owned()
+            };
+            let (stdout_res, stderr_text) = tokio::join!(read_stdout, read_stderr);
+            let buf = stdout_res.map_err(|message| CommandError {
+                message,
+                stderr: stderr_text.clone(),
+            })?;
+            let status = child.wait().await.map_err(|err| CommandError {
+                message: format!("wait failed: {err}"),
+                stderr: stderr_text.clone(),
+            })?;
+            if !status.success() {
+                return Err(CommandError {
+                    message: format!("command exited with {status}"),
+                    stderr: stderr_text,
+                });
             }
-            String::from_utf8_lossy(&err_buf).into_owned()
-        };
-        let (stdout_res, stderr_text) = tokio::join!(read_stdout, read_stderr);
-        let buf = stdout_res.map_err(|message| CommandError {
-            message,
-            stderr: stderr_text.clone(),
-        })?;
-        let status = child.wait().await.map_err(|err| CommandError {
-            message: format!("wait failed: {err}"),
-            stderr: stderr_text.clone(),
-        })?;
-        if !status.success() {
-            return Err(CommandError {
-                message: format!("command exited with {status}"),
-                stderr: stderr_text,
-            });
-        }
-        Ok(buf)
-    })
-    .await;
-
-    match result {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(err)) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            Err(err)
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            Err(CommandError {
+            Ok(buf)
+        }) => match res {
+            Ok(Ok(bytes)) => Ok(CommandOutcome::Output(bytes)),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(CommandError {
                 message: "command timed out".to_owned(),
                 stderr: String::new(),
-            })
-        }
+            }),
+        },
+    };
+
+    if !matches!(result, Ok(CommandOutcome::Output(_))) {
+        reap_child(&mut child).await;
     }
+    result
 }
 
 pub(super) async fn run_status_command(

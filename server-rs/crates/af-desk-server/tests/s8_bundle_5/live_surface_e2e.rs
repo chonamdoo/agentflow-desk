@@ -5010,7 +5010,7 @@ async fn d21_ios_bridge_never_reuses_stale_frame_and_cleans_temp_dir() {
     write_executable(
         &fake_xcrun,
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"--find\" ]; then exit 0; fi\nif [ \"$2\" = \"list\" ] && [ \"$3\" = \"devices\" ]; then\n  printf '{{\"devices\":{{\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[{{\"udid\":\"{udid}\",\"state\":\"Booted\",\"isAvailable\":true,\"deviceTypeIdentifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-16\"}}]}}}}'\n  exit 0\nfi\nif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"io\" ] && [ \"$4\" = \"screenshot\" ] && [ \"$5\" = \"--type=jpeg\" ]; then\n  out=\"$6\"\n  if [ -z \"$out\" ] || [ \"$out\" = \"-\" ]; then\n    echo \"unexpected stdout target\" >&2\n    exit 2\n  fi\n  n=$(cat \"{}\" 2>/dev/null || echo 0)\n  n=$((n + 1))\n  printf '%s' \"$n\" > \"{}\"\n  if [ \"$n\" -eq 1 ]; then\n    cp \"{}\" \"$out\"\n  else\n    if [ -e \"$out\" ]; then\n      printf 'exists\\n' >> \"{}\"\n    else\n      printf 'missing\\n' >> \"{}\"\n    fi\n  fi\n  exit 0\nfi\nexit 1\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"--find\" ]; then exit 0; fi\nif [ \"$2\" = \"list\" ] && [ \"$3\" = \"devices\" ]; then\n  printf '{{\"devices\":{{\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[{{\"udid\":\"{udid}\",\"state\":\"Booted\",\"isAvailable\":true,\"deviceTypeIdentifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-16\"}}]}}}}'\n  exit 0\nfi\nif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"io\" ] && [ \"$4\" = \"screenshot\" ] && [ \"$5\" = \"--type=jpeg\" ]; then\n  out=\"$6\"\n  if [ -z \"$out\" ] || [ \"$out\" = \"-\" ]; then\n    echo \"unexpected stdout target\" >&2\n    exit 2\n  fi\n  n=$(cat \"{}\" 2>/dev/null || echo 0)\n  n=$((n + 1))\n  printf '%s' \"$n\" > \"{}\"\n  if [ \"$n\" -eq 1 ]; then\n    cp \"{}\" \"$out\"\n  else\n    if [ -e \"$out\" ]; then\n      printf 'exists\\n' >> \"{}\"\n    else\n      printf 'missing\\n' >> \"{}\"\n    fi\n    if [ \"$n\" -gt 3 ]; then\n      exec sleep 5\n    fi\n  fi\n  exit 0\nfi\nexit 1\n",
             xcrun_log.display(),
             count_file.display(),
             count_file.display(),
@@ -5066,7 +5066,9 @@ async fn d21_ios_bridge_never_reuses_stale_frame_and_cleans_temp_dir() {
     let _ready = recv_next_message_of_type(&mut ws, "ready").await;
 
     let mut saw_live = false;
+    let mut first_frame_hdr: Option<LiveSurfaceFrameHeader> = None;
     let mut binary_frames = 0usize;
+    let mut acked = false;
     let mut saw_reconnecting = false;
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -5079,6 +5081,7 @@ async fn d21_ios_bridge_never_reuses_stale_frame_and_cleans_temp_dir() {
                     );
                     let (hdr, _) = decode_live_surface_frame(&bytes).expect("decode afls jpeg");
                     assert_eq!(hdr.codec, LiveSurfaceFrameCodec::Jpeg);
+                    first_frame_hdr = Some(hdr);
                 }
                 Some(Ok(Message::Text(txt))) => {
                     let val: Value = serde_json::from_str(&txt).expect("parse ws json");
@@ -5101,12 +5104,30 @@ async fn d21_ios_bridge_never_reuses_stale_frame_and_cleans_temp_dir() {
                 Some(Ok(Message::Ping(_))) => continue,
                 other => panic!("unexpected ws item: {other:?}"),
             }
+            if !acked
+                && saw_live
+                && let Some(hdr) = first_frame_hdr.as_ref()
+            {
+                ws.send(Message::Text(
+                    json!({
+                        "type": "frame.ack",
+                        "generation": hdr.generation,
+                        "frameSeq": hdr.frame_seq
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .expect("send frame.ack");
+                acked = true;
+            }
         }
     })
     .await
     .expect("timed out waiting for invalid_frame reconnecting state");
 
     assert!(saw_live);
+    assert!(acked);
     assert!(saw_reconnecting);
     assert_eq!(binary_frames, 1);
 
