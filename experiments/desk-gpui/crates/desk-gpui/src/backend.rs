@@ -1,5 +1,7 @@
 #[path = "chat_transport.rs"]
 mod chat_transport;
+#[path = "inbox_recheck.rs"]
+mod inbox_recheck;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,26 +36,27 @@ use desk_protocol::{
     OAuthStartRequest, OAuthStartResponse, OutboundSendPreviewInput, PatchBotRoutineRequest,
     PatchBotWorkflowRequest, ProjectAddFailure, ProjectPatchResult, ProjectRemoveBlocker,
     ProjectSettingsPatch, ProviderAccountsListResponse, ProviderFailoverEvent, QaNodesResponse,
-    QaPlatform, QaRequest, RateLimitsResponse, RealtimeClient, RealtimeHandle, RealtimeNotice,
-    RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse,
+    QaPlatform, QaRequest, QueuedMessageRecord, RateLimitsResponse, RealtimeClient, RealtimeHandle,
+    RealtimeNotice, RefreshProviderModelsResponse, ResumableSessionEntry, ResumeRecoveryResponse,
     RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage,
     RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
     SendExecuteRequest, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
-    SessionSnapshot, SessionStatus, SessionTranscriptExport, SessionWorkItem,
-    SessionWorkItemHistoryEntry, SetNetworkPasswordRequest, SetNetworkPasswordResponse,
-    SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse, SetupStatusResponse,
-    SlashCommand, StartSessionOutcome, StartSessionRequest, StartSideChatRequest,
-    TailscalePairRequest, TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe,
-    ToolCallItemFields, ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse,
-    UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
-    UpdateStatusResponse, UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest,
-    UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse,
-    UsageProjectSummary, UsageReportQuery, UsageReportResponse, UsageSessionSummary,
-    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
-    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse, WorktreeCleanupOutcome,
-    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
-    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
+    SessionSnapshot, SessionStatus, SessionToolApprovalRecord, SessionTranscriptExport,
+    SessionWorkItem, SessionWorkItemHistoryEntry, SetNetworkPasswordRequest,
+    SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse,
+    SetupStatusResponse, SlashCommand, StartSessionOutcome, StartSessionRequest,
+    StartSideChatRequest, TailscalePairRequest, TailscalePairResponse, TailscaleStatus,
+    TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
+    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
+    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
+    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
+    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
+    UsageReportResponse, UsageSessionSummary, UsageSettingsResponse, VoiceInventoryResponse,
+    WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    WorktreeCleanupOutcome, classify_project_remove_blocker, classify_project_remove_op,
+    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
+    parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -505,6 +508,47 @@ pub enum BackendMsg {
         bindings: Vec<BotChannelBinding>,
     },
     BotApprovalCardsLoaded(Vec<BotApprovalCard>),
+    RecheckInbox,
+    InboxRechecked {
+        round: u64,
+        result: crate::inbox_pane::inbox_connection::InboxRecheck,
+    },
+    ToolApprovalsLoaded {
+        load: crate::thread_pane::session_tool_approvals::ToolApprovalLoad,
+        result: Result<
+            Vec<SessionToolApprovalRecord>,
+            crate::thread_pane::session_tool_approvals::ToolApprovalFailure,
+        >,
+    },
+    AllToolApprovalsLoaded {
+        request: u64,
+        result: Result<
+            Vec<SessionToolApprovalRecord>,
+            crate::thread_pane::session_tool_approvals::ToolApprovalFailure,
+        >,
+    },
+    ToolApprovalDecided {
+        approval: SessionToolApprovalRecord,
+        result: Result<
+            SessionToolApprovalRecord,
+            crate::thread_pane::session_tool_approvals::ToolApprovalFailure,
+        >,
+    },
+    SessionToolApprovalChanged {
+        session_id: String,
+    },
+    SessionQueueLoaded {
+        session_id: String,
+        result: Result<Vec<QueuedMessageRecord>, String>,
+    },
+    SessionQueueActionResult {
+        session_id: String,
+        result: Result<Vec<QueuedMessageRecord>, String>,
+    },
+    SessionQueueChanged {
+        session_id: String,
+        reason: Option<String>,
+    },
     OpenWebUi(Option<String>),
     ToggleTheme,
     SessionTranscriptChanged(String),
@@ -1458,6 +1502,12 @@ impl BackendMsg {
                 | Self::McpPreviewLoaded { .. }
                 | Self::McpMarketplaceInstalled(_)
                 | Self::BotApprovalCardsLoaded(_)
+                | Self::InboxRechecked { .. }
+                | Self::ToolApprovalsLoaded { .. }
+                | Self::AllToolApprovalsLoaded { .. }
+                | Self::ToolApprovalDecided { .. }
+                | Self::SessionQueueLoaded { .. }
+                | Self::SessionQueueActionResult { .. }
                 | Self::BotsActionResult(_)
                 | Self::BotPromptResult(_)
                 | Self::BotSendReadOnly
@@ -3752,6 +3802,192 @@ impl BackendController {
                     result,
                 })
                 .await;
+        });
+    }
+
+    pub fn load_session_tool_approvals(
+        &self,
+        load: crate::thread_pane::session_tool_approvals::ToolApprovalLoad,
+    ) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ToolApprovalsLoaded {
+                load,
+                result: Err(crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unreachable),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .list_session_tool_approvals(&load.session_id, None)
+                .await
+                .map_err(|err| {
+                    crate::thread_pane::session_tool_approvals::ToolApprovalFailure::from(&err)
+                });
+            let _ = tx
+                .send(BackendMsg::ToolApprovalsLoaded { load, result })
+                .await;
+        });
+    }
+
+    pub fn load_pending_tool_approvals(&self, request: u64) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::AllToolApprovalsLoaded {
+                request,
+                result: Err(crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unreachable),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .list_tool_approvals(None, Some("pending"))
+                .await
+                .map_err(|err| {
+                    crate::thread_pane::session_tool_approvals::ToolApprovalFailure::from(&err)
+                });
+            let _ = tx
+                .send(BackendMsg::AllToolApprovalsLoaded { request, result })
+                .await;
+        });
+    }
+
+    pub fn decide_session_tool_approval(
+        &self,
+        approval: SessionToolApprovalRecord,
+        approve: bool,
+    ) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ToolApprovalDecided {
+                approval,
+                result: Err(crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unreachable),
+            });
+            return;
+        };
+        let decision = if approve { "approve" } else { "deny" };
+        self.runtime.spawn(async move {
+            let result = client
+                .decide_session_tool_approval(
+                    &approval.session_id,
+                    &approval.approval_id,
+                    decision,
+                    &approval.action_hash,
+                    None,
+                )
+                .await
+                .map_err(|err| {
+                    crate::thread_pane::session_tool_approvals::ToolApprovalFailure::from(&err)
+                });
+            let _ = tx
+                .send(BackendMsg::ToolApprovalDecided { approval, result })
+                .await;
+        });
+    }
+
+    pub fn load_session_queue(&self, session_id: String) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .list_session_queue(&session_id)
+                .await
+                .map_err(|err| {
+                    sanitize_queue_error_ko(
+                        &err,
+                        "대기 중인 메시지를 불러오지 못했어요. 잠시 뒤 다시 확인해 주세요.",
+                    )
+                });
+            let _ = tx
+                .send(BackendMsg::SessionQueueLoaded { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn edit_session_queue_message(&self, session_id: String, message_id: String, text: String) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::SessionQueueActionResult {
+                session_id,
+                result: Err("서버에 연결되지 않았어요.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .edit_session_queue_message(&session_id, &message_id, &text)
+                .await
+                .map_err(|err| {
+                    sanitize_queue_error_ko(
+                        &err,
+                        "대기 메시지를 수정하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+                    )
+                });
+            let _ = tx
+                .send(BackendMsg::SessionQueueActionResult { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn delete_session_queue_message(&self, session_id: String, message_id: String) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::SessionQueueActionResult {
+                session_id,
+                result: Err("서버에 연결되지 않았어요.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .delete_session_queue_message(&session_id, &message_id)
+                .await
+                .map_err(|err| {
+                    sanitize_queue_error_ko(
+                        &err,
+                        "대기 메시지를 삭제하지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+                    )
+                });
+            let _ = tx
+                .send(BackendMsg::SessionQueueActionResult { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn send_now_session_queue_message(&self, session_id: String, message_id: String) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::SessionQueueActionResult {
+                session_id,
+                result: Err("서버에 연결되지 않았어요.".to_string()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let result = client
+                .send_now_session_queue_message(&session_id, &message_id)
+                .await
+                .map(|resp| resp.messages)
+                .map_err(|err| {
+                    sanitize_queue_error_ko(
+                        &err,
+                        "대기 메시지를 지금 보내지 못했어요. 잠시 뒤 다시 시도해 주세요.",
+                    )
+                });
+            let ok = result.is_ok();
+            let _ = tx
+                .send(BackendMsg::SessionQueueActionResult {
+                    session_id: session_id.clone(),
+                    result,
+                })
+                .await;
+            if ok {
+                let _ = tx
+                    .send(BackendMsg::SessionTranscriptChanged(session_id))
+                    .await;
+            }
         });
     }
 
@@ -13308,8 +13544,10 @@ pub(crate) async fn refresh_connection_snapshot(
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
     scope: Option<(&AtomicU64, u64)>,
-) {
-    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, scope, false).await;
+) -> bool {
+    fetch_and_emit_snapshot(client, rt_slot, tx, scope, false)
+        .await
+        .is_some()
 }
 
 async fn fetch_and_emit_snapshot(
@@ -13327,7 +13565,11 @@ async fn fetch_and_emit_snapshot(
             .map(RealtimeHandle::begin_snapshot_fetch)
     };
     let snap = client.get_snapshot().await.ok()?;
-    let captured_projects = capture_projects.then(|| snap.projects.clone());
+    let captured_projects = if capture_projects {
+        snap.projects.clone()
+    } else {
+        Vec::new()
+    };
     let next_state = {
         let guard = rt_slot.lock().expect("realtime slot");
         if scope.is_some_and(|(current, expected)| current.load(Ordering::Acquire) != expected) {
@@ -13360,8 +13602,7 @@ async fn fetch_and_emit_snapshot(
         Some((_, generation)) => BackendMsg::ConnectionSnapshotUpdated(generation, state),
         None => BackendMsg::StateUpdated(state),
     };
-    let _ = tx.send(message).await;
-    captured_projects
+    tx.send(message).await.ok().map(|()| captured_projects)
 }
 
 /// Maps a synchronous `RealtimeNotice` into its corresponding `BackendMsg` for live GPUI dispatch.
@@ -13373,6 +13614,12 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::SessionTranscriptChanged { session_id } => {
             Some(BackendMsg::SessionTranscriptChanged(session_id))
         }
+        RealtimeNotice::SessionToolApprovalUpdated { session_id, .. } => {
+            Some(BackendMsg::SessionToolApprovalChanged { session_id })
+        }
+        RealtimeNotice::SessionQueueUpdated {
+            session_id, reason, ..
+        } => Some(BackendMsg::SessionQueueChanged { session_id, reason }),
         RealtimeNotice::SessionTurnProgress {
             session_id,
             turn_id,
@@ -14207,21 +14454,65 @@ pub fn build_thread_items(snap: &SessionSnapshot) -> Vec<ThreadItemView> {
         group.sort_by_key(|r| r.position);
     }
 
+    let mut queued_turn_ids: HashSet<&str> = HashSet::new();
     for turn in &snap.turns {
-        if turn.session_id != snap.session.id {
+        if turn.session_id == snap.session.id && turn.status == TurnStatus::Queued {
+            queued_turn_ids.insert(turn.id.as_str());
+        }
+    }
+
+    for turn in &snap.turns {
+        if turn.session_id != snap.session.id || turn.status == TurnStatus::Queued {
             continue;
         }
         if let Some(mut records) = items_by_turn.remove(turn.id.as_str()) {
-            records.retain(|rec| rec.thread_id == turn.thread_id);
+            records.retain(|rec| {
+                rec.thread_id == turn.thread_id
+                    && !is_hidden_queued_owner_message(rec, &queued_turn_ids)
+            });
             collect_item_views(&records, Some(turn), &mut dated_user_days, &mut out);
         }
     }
 
-    let mut remaining: Vec<&desk_protocol::ItemRecord> =
-        items_by_turn.into_values().flatten().collect();
+    let mut remaining: Vec<&desk_protocol::ItemRecord> = items_by_turn
+        .into_values()
+        .flatten()
+        .filter(|rec| !is_hidden_queued_owner_message(rec, &queued_turn_ids))
+        .collect();
     remaining.sort_by_key(|r| r.position);
     collect_item_views(&remaining, None, &mut dated_user_days, &mut out);
     out
+}
+
+fn is_hidden_queued_owner_message(
+    rec: &desk_protocol::ItemRecord,
+    queued_turn_ids: &HashSet<&str>,
+) -> bool {
+    let Item::UserMessage(u) = &rec.item else {
+        return false;
+    };
+    if u.input.origin.as_deref() != Some("owner") {
+        return false;
+    }
+    queued_turn_ids.contains(rec.turn_id.as_str()) || u.status == ItemStatus::Cancelled
+}
+
+fn sanitize_queue_error_ko(err: &DeskError, fallback: &str) -> String {
+    if err.is_read_only_device() {
+        return "보기 전용이라 대기 메시지를 바꿀 수 없어요.".to_string();
+    }
+    if matches!(err, DeskError::SessionRevoked)
+        || matches!(err, DeskError::HttpStatus { status: 401, .. })
+    {
+        return "로그인이 풀렸어요. 다시 로그인한 뒤 시도해 주세요.".to_string();
+    }
+    if err.is_host_boot_hold() {
+        return "서버가 새 작업을 받지 않는 상태예요. 잠시 뒤 다시 시도해 주세요.".to_string();
+    }
+    if let Some(msg) = err.refusal_message() {
+        return msg;
+    }
+    fallback.to_string()
 }
 
 fn collect_item_views(
@@ -16879,6 +17170,7 @@ Idle: 2
                         text: body.into(),
                         attachments: vec![],
                         from: None,
+                        origin: None,
                     },
                 }),
             );
@@ -17011,6 +17303,7 @@ Idle: 2
                             text: "<codeden_status>meta</codeden_status>\n\n안녕 봇!".to_string(),
                             attachments: Vec::new(),
                             from: None,
+                            origin: None,
                         },
                     }),
                 ),
@@ -22842,5 +23135,95 @@ Idle: 2
             assert!(!shown.contains("<script"));
             assert!(!shown.contains("<html"));
         }
+    }
+
+    #[test]
+    fn build_thread_items_filters_queued_and_cancelled_owner_user_messages() {
+        let snap: SessionSnapshot = serde_json::from_value(serde_json::json!({
+            "seq": 5,
+            "session": {
+                "id": "s1",
+                "provider": "fake",
+                "status": "running"
+            },
+            "turns": [
+                { "id": "t-done", "threadId": "th1", "sessionId": "s1", "status": "completed" },
+                { "id": "t-q", "threadId": "th1", "sessionId": "s1", "status": "queued" }
+            ],
+            "items": [
+                {
+                    "id": "i-ok",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "t-done",
+                    "position": 1,
+                    "createdAt": "2026-12-01T00:00:00Z",
+                    "item": {
+                        "id": "i-ok",
+                        "type": "user_message",
+                        "status": "completed",
+                        "input": { "text": "visible owner", "attachments": [], "origin": "owner" }
+                    }
+                },
+                {
+                    "id": "i-queued",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "t-q",
+                    "position": 2,
+                    "createdAt": "2026-12-01T00:01:00Z",
+                    "item": {
+                        "id": "i-queued",
+                        "type": "user_message",
+                        "status": "in_progress",
+                        "input": { "text": "hidden queued", "attachments": [], "origin": "owner" }
+                    }
+                },
+                {
+                    "id": "i-cancelled",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "t-done",
+                    "position": 3,
+                    "createdAt": "2026-12-01T00:02:00Z",
+                    "item": {
+                        "id": "i-cancelled",
+                        "type": "user_message",
+                        "status": "cancelled",
+                        "input": { "text": "hidden cancelled", "attachments": [], "origin": "owner" }
+                    }
+                },
+                {
+                    "id": "i-non-owner-cancelled",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "t-done",
+                    "position": 4,
+                    "createdAt": "2026-12-01T00:03:00Z",
+                    "item": {
+                        "id": "i-non-owner-cancelled",
+                        "type": "user_message",
+                        "status": "cancelled",
+                        "input": { "text": "visible non-owner", "attachments": [], "origin": "system" }
+                    }
+                }
+            ]
+        }))
+        .expect("parse queued snapshot");
+
+        let views = build_thread_items(&snap);
+        let bodies: Vec<&str> = views.iter().map(|v| v.body.as_str()).collect();
+        assert_eq!(bodies, vec!["visible owner", "visible non-owner"]);
+    }
+
+    #[test]
+    fn sanitize_queue_error_ko_never_leaks_raw_http_body() {
+        let raw = DeskError::HttpStatus {
+            status: 500,
+            message: "internal trace sk-secret-123".to_string(),
+        };
+        let shown = sanitize_queue_error_ko(&raw, "대기 메시지를 수정하지 못했어요.");
+        assert_eq!(shown, "대기 메시지를 수정하지 못했어요.");
+        assert!(!shown.contains("sk-secret"));
     }
 }

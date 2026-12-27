@@ -15,7 +15,7 @@ const SOURCES: &[&str] = &[
     "moved_chat.rs",
     "slash_commands.rs",
 ];
-const SESSION_ID: &str = "session-demo";
+pub(super) const SESSION_ID: &str = "session-demo";
 
 fn expected_composer_actions() -> Vec<String> {
     super::sv(&["svg-button:thread-attach-btn", "svg-button:thread-send-btn"])
@@ -178,7 +178,7 @@ fn followup_suggestion(fx: &mut FixtureCx) -> GalleryView {
     })
 }
 
-fn session(
+pub(super) fn session(
     fx: &mut FixtureCx,
     prepare: fn(&mut ThreadPane, &Sent, &mut Context<ThreadPane>),
 ) -> GalleryView {

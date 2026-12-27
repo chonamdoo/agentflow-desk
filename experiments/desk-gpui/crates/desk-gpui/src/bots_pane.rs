@@ -6167,6 +6167,18 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub(crate) fn finish_room_members_save(&mut self, succeeded: bool) {
+        if !self.room_members_saving {
+            return;
+        }
+        self.room_members_saving = false;
+        if succeeded {
+            self.room_members_editor_open = false;
+            self.room_members_editor_room_id = None;
+            self.room_members_draft_ids.clear();
+        }
+    }
+
     fn toggle_room_members_editor(&mut self, room: &RoomSummary, cx: &mut Context<Self>) {
         if self.room_members_editor_open
             && self.room_members_editor_room_id.as_deref() == Some(room.room_id.as_str())
@@ -14778,6 +14790,22 @@ impl BotsPane {
                 && !self.room_members_draft_ids.is_empty();
             let (save_bg, save_fg) = primary_action_style(palette, can_save_members);
             let room_to_save = room.clone();
+            let coordinator_replacement = room
+                .coordinator_bot_id
+                .as_deref()
+                .filter(|cid| {
+                    !self
+                        .room_members_draft_ids
+                        .iter()
+                        .any(|id| id.as_str() == *cid)
+                })
+                .and_then(|_| {
+                    self.room_members_draft_ids
+                        .iter()
+                        .map(|s| s.trim())
+                        .find(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
 
             let name_row = self
                 .room_name_edit
@@ -14873,6 +14901,20 @@ impl BotsPane {
                                     })
                                     .child("취소"),
                             )
+                            .when_some(coordinator_replacement, |d, rep_id| {
+                                let rep_label = self
+                                    .bots
+                                    .iter()
+                                    .find(|b| b.bot_id == rep_id)
+                                    .map(|b| b.name.clone())
+                                    .unwrap_or(rep_id);
+                                d.child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.needs))
+                                        .child(format!("저장하면 {rep_label} 봇이 리드가 됩니다.")),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("room-member-edit-save")
@@ -14890,7 +14932,11 @@ impl BotsPane {
                                             },
                                         ))
                                     })
-                                    .child("저장"),
+                                    .child(if is_saving_members {
+                                        "저장 중…"
+                                    } else {
+                                        "저장"
+                                    }),
                             ),
                     ),
             );
@@ -23010,6 +23056,22 @@ fn editor_targets_removed_room(editor_room_id: Option<&str>, rooms: &[RoomSummar
 }
 
 pub fn build_update_room_members_request(member_ids: &[String]) -> Option<UpdateRoomRequest> {
+    build_update_room_members_request_inner(member_ids, None, None)
+}
+
+pub fn build_update_room_members_request_with_context(
+    member_ids: &[String],
+    current_coordinator_id: Option<&str>,
+    turn_seq: i64,
+) -> Option<UpdateRoomRequest> {
+    build_update_room_members_request_inner(member_ids, current_coordinator_id, Some(turn_seq))
+}
+
+fn build_update_room_members_request_inner(
+    member_ids: &[String],
+    current_coordinator_id: Option<&str>,
+    turn_seq: Option<i64>,
+) -> Option<UpdateRoomRequest> {
     let cleaned: Vec<String> = member_ids
         .iter()
         .map(|s| s.trim().to_string())
@@ -23018,8 +23080,15 @@ pub fn build_update_room_members_request(member_ids: &[String]) -> Option<Update
     if cleaned.is_empty() {
         return None;
     }
+    let coordinator_bot_id = current_coordinator_id
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .filter(|c| !cleaned.iter().any(|id| id.as_str() == *c))
+        .map(|_| cleaned[0].clone());
     Some(UpdateRoomRequest {
         member_bot_ids: Some(cleaned),
+        coordinator_bot_id,
+        turn_seq,
         ..Default::default()
     })
 }
@@ -25143,6 +25212,16 @@ mod tests {
             Some(&["bot-a".to_string(), "bot-c".to_string()][..])
         );
         assert_eq!(build_update_room_members_request(&[]), None);
+
+        let replaced = build_update_room_members_request_with_context(&draft, Some("bot-b"), 7)
+            .expect("replacement update req");
+        assert_eq!(replaced.turn_seq, Some(7));
+        assert_eq!(replaced.coordinator_bot_id.as_deref(), Some("bot-a"));
+
+        let retained = build_update_room_members_request_with_context(&draft, Some("bot-a"), 8)
+            .expect("retained coordinator req");
+        assert_eq!(retained.turn_seq, Some(8));
+        assert_eq!(retained.coordinator_bot_id, None);
     }
 
     fn sample_bots_test_registry() -> ProviderRegistry {

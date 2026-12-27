@@ -26,6 +26,7 @@ pub struct Thread {
 #[serde(rename_all = "snake_case")]
 pub enum TurnStatus {
     Running,
+    Queued,
     Completed,
     Failed,
     Interrupted,
@@ -77,6 +78,8 @@ pub struct TranscriptUserInput {
     pub attachments: Vec<Value>,
     #[serde(default)]
     pub from: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 /// Bounded preview of a tool call's output.
@@ -634,6 +637,67 @@ pub struct SendMessageResponse {
     pub queued_message_id: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessageRecord {
+    pub id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub input: Value,
+    #[serde(default)]
+    pub sender: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editable: Option<bool>,
+}
+
+impl QueuedMessageRecord {
+    pub fn text(&self) -> &str {
+        self.input.get("text").and_then(Value::as_str).unwrap_or("")
+    }
+
+    pub fn is_editable(&self) -> bool {
+        self.editable.unwrap_or(true)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessagesResponse {
+    #[serde(default)]
+    pub messages: Vec<QueuedMessageRecord>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditQueuedMessageResponse {
+    #[serde(default)]
+    pub messages: Vec<QueuedMessageRecord>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteQueuedMessageResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub messages: Vec<QueuedMessageRecord>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendNowQueuedMessageResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub sent: Option<QueuedMessageRecord>,
+    #[serde(default)]
+    pub messages: Vec<QueuedMessageRecord>,
 }
 
 pub fn latest_followups_from_snapshot(snap: &SessionSnapshot) -> Option<SessionFollowups> {

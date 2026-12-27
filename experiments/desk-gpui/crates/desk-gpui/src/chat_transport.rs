@@ -53,7 +53,10 @@ fn remote_drafts_follow_device_credentials_not_forwarded_ports() {
     assert_ne!(local(&first), local(&second));
 }
 
-fn server_identity(client: &desk_protocol::DeskClient, mode: &ConnectionMode) -> Arc<str> {
+pub(super) fn server_identity(
+    client: &desk_protocol::DeskClient,
+    mode: &ConnectionMode,
+) -> Arc<str> {
     match mode {
         ConnectionMode::Local {
             identity: Some(identity),

@@ -17,7 +17,7 @@ use desk_protocol::{
     Capabilities, CapabilityId, DeskClient, FactoryAdmitRequest, FactoryAutonomyMode,
     FactoryItemRecord, FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState,
     FactoryScorecard, FactoryWorkerStatus, IncidentRecordEntry, IncidentsStoreResponse,
-    ProjectVisionResponse, ProjectVisionSave, is_capability_available,
+    ProjectVisionResponse, ProjectVisionSave, is_capability_available, parse_vision_conflict,
 };
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -578,6 +578,7 @@ fn classify_409_conflict_code(code: &str) -> (FactoryErrorKind, FactoryConflictK
         "factory_revision_required"
         | "factory_revision_conflict"
         | "factory_item_rev_mismatch"
+        | "vision_conflict"
         | "conflict"
         | "revision_conflict" => (
             FactoryErrorKind::General,
@@ -1810,6 +1811,7 @@ pub struct FactoryIncidentsPane {
     scorecard: Option<FactoryScorecard>,
     vision_raw: String,
     vision_read: Option<ProjectVisionResponse>,
+    vision_rev: Option<String>,
     incidents_store: Option<IncidentsStoreResponse>,
     selected_incident_id: Option<String>,
     selected_draft_detail: Option<Value>,
@@ -1909,6 +1911,7 @@ impl FactoryIncidentsPane {
             scorecard: None,
             vision_raw: String::new(),
             vision_read: None,
+            vision_rev: None,
             incidents_store: None,
             selected_incident_id: None,
             selected_draft_detail: None,
@@ -2843,6 +2846,7 @@ impl FactoryIncidentsPane {
                                     incoming: &text,
                                 }) {
                                     pane.show_vision(&text);
+                                    pane.vision_rev = vision.rev.clone();
                                     pane.vision_read = Some(vision);
                                 } else if !started_while_vision_saving
                                     && !vision_saving
@@ -2850,6 +2854,7 @@ impl FactoryIncidentsPane {
                                     && vision_save_gen == pane.vision_save_generation
                                     && text == pane.vision_raw
                                 {
+                                    pane.vision_rev = vision.rev.clone();
                                     pane.vision_read = Some(vision);
                                 }
                             }
@@ -3541,6 +3546,7 @@ impl FactoryIncidentsPane {
         let submitted_pid = pid.clone();
         let submitted_text = self.vision_text().to_string();
         let req_text = submitted_text.clone();
+        let expected_rev = self.vision_rev.clone();
         self.in_flight_vision_saves.insert(submitted_pid.clone());
         self.vision_saving = true;
         let conn_epoch = self.connection_epoch;
@@ -3552,8 +3558,7 @@ impl FactoryIncidentsPane {
         self.runtime.spawn(async move {
             let res = client
                 .save_project_vision(&pid, &req_text, read.as_ref())
-                .await
-                .map_err(|e| e.to_string());
+                .await;
             let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
@@ -3578,6 +3583,7 @@ impl FactoryIncidentsPane {
                     match res {
                         Ok(ProjectVisionSave::NotSaved(latest)) => {
                             pane.vision_raw = latest.vision_text();
+                            pane.vision_rev = latest.rev.clone();
                             pane.vision_read = Some(latest);
                             pane.record_error(
                                 if was_read {
@@ -3589,6 +3595,7 @@ impl FactoryIncidentsPane {
                             );
                         }
                         Ok(ProjectVisionSave::Saved(saved)) => {
+                            pane.vision_rev = saved.rev.clone();
                             pane.vision_read = Some(saved);
                             let current_text = pane.vision_text().to_string();
                             if let Some(msg) = reconcile_vision_save_success(
@@ -3608,7 +3615,20 @@ impl FactoryIncidentsPane {
                         }
                         Err(err) => {
                             if pane.active_project_id.as_deref() == Some(submitted_pid.as_str()) {
-                                pane.record_error(&err, cx);
+                                if let Some(latest) = parse_vision_conflict(&err) {
+                                    pane.vision_rev = latest.rev.clone();
+                                    pane.vision_raw = latest.vision_text();
+                                    pane.record_error(
+                                        "다른 곳에서 비전 문서가 먼저 바뀌었어요. 작성 중인 초안은 유지했습니다. 최신 내용을 새로고침해 확인한 뒤 다시 저장해 주세요.",
+                                        cx,
+                                    );
+                                } else {
+                                    let message = err.refusal_message().unwrap_or_else(|| {
+                                        "비전 문서를 저장하지 못했어요. 잠시 뒤 다시 시도해 주세요."
+                                            .to_string()
+                                    });
+                                    pane.record_error(&message, cx);
+                                }
                             }
                             pane.vision_save_generation =
                                 pane.vision_save_generation.wrapping_add(1);
