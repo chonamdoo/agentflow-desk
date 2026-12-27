@@ -156,6 +156,7 @@ pub use af_desk_routes::wake_coalesce;
 pub use af_desk_routes::work_items;
 pub use af_desk_routes::workflow_runtime;
 pub use af_desk_routes::workspace_isolation;
+pub use af_desk_routes::worktree_conflict;
 pub use af_desk_routes::worktree_identity;
 #[cfg(test)]
 mod tests;
