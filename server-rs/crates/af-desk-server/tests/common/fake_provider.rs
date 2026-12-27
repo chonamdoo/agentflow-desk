@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 #[path = "test_cache.rs"]
 mod test_cache;
 
-pub use test_cache::write_executable;
+pub use test_cache::{shared_cache_subdir, write_executable};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FakeCliMode {
