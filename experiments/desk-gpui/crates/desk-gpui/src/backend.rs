@@ -13596,9 +13596,16 @@ fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
         })
         .unwrap_or_else(|| badge.clone());
 
-    let body = truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS);
-    let error_summary = extract_tool_call_error_summary(t)
-        .filter(|err| !(body == REDACTED_OUTPUT_NOTICE && err == REDACTED_OUTPUT_NOTICE));
+    let output_redacted = t
+        .output
+        .as_ref()
+        .is_some_and(|o| is_exact_redacted_output_marker(o.text.trim()));
+    let body = if output_redacted {
+        with_redacted_output_notice(&summary)
+    } else {
+        truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS)
+    };
+    let error_summary = dedupe_redacted_error_summary(&body, extract_tool_call_error_summary(t));
     let meta = match t.status {
         ItemStatus::InProgress => Some("실행 중".to_string()),
         ItemStatus::Failed => match t.exit_code {
@@ -13625,11 +13632,52 @@ fn format_tool_call_item(id: String, t: &ToolCallItemFields) -> ThreadItemView {
     }
 }
 
+fn with_redacted_output_notice(summary: &str) -> String {
+    if summary == REDACTED_OUTPUT_NOTICE {
+        return summary.to_string();
+    }
+    let suffix = format!(" · {REDACTED_OUTPUT_NOTICE}");
+    let suffix_len = suffix.chars().count();
+    if summary.chars().count() + suffix_len <= MAX_INLINE_SUMMARY_CHARS {
+        return format!("{summary}{suffix}");
+    }
+    let head_max = MAX_INLINE_SUMMARY_CHARS.saturating_sub(suffix_len + 1);
+    format!("{}{suffix}", truncate_inline(summary, head_max))
+}
+
+fn dedupe_redacted_error_summary(body: &str, error_summary: Option<String>) -> Option<String> {
+    if !body.contains(REDACTED_OUTPUT_NOTICE) {
+        return error_summary;
+    }
+    let err = error_summary?;
+    if err == REDACTED_OUTPUT_NOTICE {
+        return None;
+    }
+    if let Some(code) = err.strip_suffix(&format!(": {REDACTED_OUTPUT_NOTICE}")) {
+        let code = code.trim();
+        return if code.is_empty() {
+            None
+        } else {
+            Some(code.to_string())
+        };
+    }
+    Some(err)
+}
+
 fn clean_error_message_inline(raw: &str) -> Option<String> {
-    if is_exact_redacted_output_marker(raw.trim()) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_exact_redacted_output_marker(trimmed) {
         return Some(REDACTED_OUTPUT_NOTICE.to_string());
     }
-    clean_non_json_inline(raw)
+    if looks_like_json_blob(trimmed) {
+        return serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .and_then(|val| summarize_error_json_value(&val, 0));
+    }
+    first_meaningful_line(trimmed)
 }
 
 fn extract_tool_call_error_summary(t: &ToolCallItemFields) -> Option<String> {
@@ -13669,10 +13717,17 @@ fn summarize_error_json_value(val: &serde_json::Value, depth: usize) -> Option<S
     }
     match val {
         serde_json::Value::String(s) => {
-            if is_exact_redacted_output_marker(s.trim()) {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else if is_exact_redacted_output_marker(trimmed) {
                 Some(REDACTED_OUTPUT_NOTICE.to_string())
+            } else if looks_like_json_blob(trimmed) {
+                serde_json::from_str::<serde_json::Value>(trimmed)
+                    .ok()
+                    .and_then(|inner| summarize_error_json_value(&inner, depth + 1))
             } else {
-                first_error_line(s)
+                first_error_line(trimmed)
             }
         }
         serde_json::Value::Array(items) => items
@@ -13820,7 +13875,7 @@ fn format_other_item(
                     v.get("message")
                         .or_else(|| v.get("summary"))
                         .and_then(serde_json::Value::as_str)
-                        .and_then(first_error_line)
+                        .and_then(summarize_error_output_text)
                 })
                 .or_else(|| {
                     v.get("output")
@@ -13851,9 +13906,23 @@ fn format_other_item(
                 .and_then(serde_json::Value::as_u64)
                 .map(|ms| format!("{ms}ms"))
         };
-        let body = truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS);
-        let error_summary = error_summary
-            .filter(|err| !(body == REDACTED_OUTPUT_NOTICE && err == REDACTED_OUTPUT_NOTICE));
+        let output_redacted = v
+            .get("output")
+            .and_then(|o| {
+                o.as_str()
+                    .or_else(|| o.get("text").and_then(serde_json::Value::as_str))
+            })
+            .is_some_and(|s| is_exact_redacted_output_marker(s.trim()))
+            || v.get("content")
+                .or_else(|| v.get("text"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| is_exact_redacted_output_marker(s.trim()));
+        let body = if output_redacted {
+            with_redacted_output_notice(&summary)
+        } else {
+            truncate_inline(&summary, MAX_INLINE_SUMMARY_CHARS)
+        };
+        let error_summary = dedupe_redacted_error_summary(&body, error_summary);
         return Some(ThreadItemView {
             id,
             badge: name.to_string(),
@@ -14012,7 +14081,7 @@ fn clean_non_json_inline(raw: &str) -> Option<String> {
     first_meaningful_line(trimmed)
 }
 
-const REDACTED_OUTPUT_NOTICE: &str = "비밀 값이 있을 수 있어 출력을 가렸어요.";
+pub(crate) const REDACTED_OUTPUT_NOTICE: &str = "비밀 값이 있을 수 있어 출력을 가렸어요.";
 
 fn is_exact_redacted_output_marker(trimmed: &str) -> bool {
     trimmed
@@ -14136,8 +14205,31 @@ fn format_mcp_target(server: Option<&str>, tool: Option<&str>) -> Option<String>
 }
 
 fn summarize_json_value(val: &serde_json::Value) -> Option<String> {
+    summarize_json_value_depth(val, 0)
+}
+
+fn summarize_json_string_field(raw: &str, depth: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_exact_redacted_output_marker(trimmed) {
+        return Some(REDACTED_OUTPUT_NOTICE.to_string());
+    }
+    if looks_like_json_blob(trimmed) {
+        return serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .and_then(|inner| summarize_json_value_depth(&inner, depth + 1));
+    }
+    first_meaningful_line(trimmed)
+}
+
+fn summarize_json_value_depth(val: &serde_json::Value, depth: usize) -> Option<String> {
+    if depth >= 5 {
+        return None;
+    }
     match val {
-        serde_json::Value::String(s) => first_meaningful_line(s),
+        serde_json::Value::String(s) => summarize_json_string_field(s, depth),
         serde_json::Value::Object(map) => {
             for key in [
                 "command",
@@ -14158,7 +14250,7 @@ fn summarize_json_value(val: &serde_json::Value) -> Option<String> {
                 if let Some(text) = map
                     .get(key)
                     .and_then(serde_json::Value::as_str)
-                    .and_then(first_meaningful_line)
+                    .and_then(|s| summarize_json_string_field(s, depth))
                 {
                     return Some(text);
                 }
@@ -19670,6 +19762,37 @@ Idle: 2
 
         assert_eq!(summarize_output_text("   "), None);
         assert_eq!(summarize_error_output_text("   "), None);
+
+        assert_eq!(
+            summarize_output_text(r#"{"message":"[REDACTED sha256:0123456789ab]"}"#).as_deref(),
+            Some(REDACTED_OUTPUT_NOTICE)
+        );
+        assert_eq!(
+            summarize_output_text(
+                r#"{"message":"{\"message\":\"[REDACTED sha256:0123456789ab]\"}"}"#
+            )
+            .as_deref(),
+            Some(REDACTED_OUTPUT_NOTICE)
+        );
+        for malformed in [
+            r#"{"message":"[REDACTED]"}"#,
+            r#"{"message":"[REDACTED sha256:0123456789zz]"}"#,
+            r#"{"message":"[REDACTED_INVALID_IMAGE]"}"#,
+            r#"{"message":"{\"message\":\"[REDACTED]\"}"}"#,
+        ] {
+            assert_eq!(
+                summarize_output_text(malformed).as_deref(),
+                Some("결과 수신 완료")
+            );
+            assert_eq!(summarize_error_output_text(malformed), None);
+        }
+        assert_eq!(
+            summarize_error_output_text(
+                r#"{"error":"{\"message\":\"[REDACTED sha256:0123456789ab]\"}"}"#
+            )
+            .as_deref(),
+            Some(REDACTED_OUTPUT_NOTICE)
+        );
     }
 
     #[test]
@@ -19799,15 +19922,82 @@ Idle: 2
             &mut days,
         )
         .expect("failed command redacted output view");
-        assert_eq!(failed_cmd_with_redacted_output.body, "printenv");
+        assert_eq!(
+            failed_cmd_with_redacted_output.body,
+            format!("printenv · {REDACTED_OUTPUT_NOTICE}")
+        );
         assert_eq!(
             failed_cmd_with_redacted_output.meta.as_deref(),
             Some("실패 (exit 1)")
         );
+        assert_eq!(failed_cmd_with_redacted_output.error_summary, None);
+
+        let completed_cmd_with_redacted_output = item_to_view(
+            &mk_record(mk_tool(
+                "redacted-cmd-ok",
+                ItemStatus::Completed,
+                "unknown-provider:shell",
+                ToolKind::Command,
+                Some("cat .env"),
+                None,
+                Some(12),
+                Some(0),
+                Some("[REDACTED sha256:0123456789ab]"),
+            )),
+            None,
+            &mut days,
+        )
+        .expect("completed command redacted output view");
         assert_eq!(
-            failed_cmd_with_redacted_output.error_summary.as_deref(),
-            Some(REDACTED_OUTPUT_NOTICE)
+            completed_cmd_with_redacted_output.body,
+            format!("cat .env · {REDACTED_OUTPUT_NOTICE}")
         );
+        assert_eq!(
+            completed_cmd_with_redacted_output.meta.as_deref(),
+            Some("12ms")
+        );
+        assert_eq!(completed_cmd_with_redacted_output.error_summary, None);
+
+        let completed_mcp_with_redacted_output = item_to_view(
+            &mk_record(Item::ToolCall(Box::new(ToolCallItemFields {
+                id: "redacted-mcp-ok".to_string(),
+                status: ItemStatus::Completed,
+                tool_name: "mcp_tool_call".to_string(),
+                tool_kind: ToolKind::Mcp,
+                title: None,
+                input: None,
+                output: Some(ToolOutput {
+                    text: "[REDACTED sha256:0123456789ab]".to_string(),
+                    truncated: false,
+                    total_bytes: None,
+                    artifact_id: None,
+                }),
+                error: None,
+                duration_ms: Some(8),
+                command: None,
+                cwd: None,
+                exit_code: None,
+                path: None,
+                query: None,
+                url: None,
+                server: Some("vault".to_string()),
+                tool: Some("read".to_string()),
+                action: None,
+                changes: None,
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("completed mcp redacted output view");
+        assert_eq!(
+            completed_mcp_with_redacted_output.body,
+            format!("vault/read · {REDACTED_OUTPUT_NOTICE}")
+        );
+        assert_eq!(
+            completed_mcp_with_redacted_output.meta.as_deref(),
+            Some("8ms")
+        );
+        assert_eq!(completed_mcp_with_redacted_output.error_summary, None);
 
         let failed_cmd_with_coded_redacted_error = item_to_view(
             &mk_record(mk_tool(
@@ -19829,11 +20019,71 @@ Idle: 2
             &mut days,
         )
         .expect("failed command coded redacted error view");
-        assert_eq!(failed_cmd_with_coded_redacted_error.body, "printenv");
+        assert_eq!(
+            failed_cmd_with_coded_redacted_error.body,
+            format!("printenv · {REDACTED_OUTPUT_NOTICE}")
+        );
         assert_eq!(
             failed_cmd_with_coded_redacted_error
                 .error_summary
                 .as_deref(),
+            Some("E_SECRET")
+        );
+
+        let failed_no_cmd_with_coded_redacted_error = item_to_view(
+            &mk_record(mk_tool(
+                "redacted-nocmd-err-code",
+                ItemStatus::Failed,
+                "unknown-provider:shell",
+                ToolKind::Other,
+                None,
+                Some(desk_protocol::ServerErrorInfo {
+                    code: Some("E_SECRET".to_string()),
+                    message: "[REDACTED sha256:0123456789ab]".to_string(),
+                    retryable: None,
+                }),
+                None,
+                Some(1),
+                Some("[REDACTED sha256:0123456789ab]"),
+            )),
+            None,
+            &mut days,
+        )
+        .expect("failed no-cmd coded redacted error view");
+        assert_eq!(
+            failed_no_cmd_with_coded_redacted_error.body,
+            REDACTED_OUTPUT_NOTICE
+        );
+        assert_eq!(
+            failed_no_cmd_with_coded_redacted_error
+                .error_summary
+                .as_deref(),
+            Some("E_SECRET")
+        );
+
+        let failed_cmd_with_redacted_error_only = item_to_view(
+            &mk_record(mk_tool(
+                "redacted-cmd-err-only",
+                ItemStatus::Failed,
+                "unknown-provider:shell",
+                ToolKind::Command,
+                Some("printenv"),
+                Some(desk_protocol::ServerErrorInfo {
+                    code: Some("E_SECRET".to_string()),
+                    message: r#"{"message":"[REDACTED sha256:0123456789ab]"}"#.to_string(),
+                    retryable: None,
+                }),
+                None,
+                Some(1),
+                None,
+            )),
+            None,
+            &mut days,
+        )
+        .expect("failed command redacted error only view");
+        assert_eq!(failed_cmd_with_redacted_error_only.body, "printenv");
+        assert_eq!(
+            failed_cmd_with_redacted_error_only.error_summary.as_deref(),
             Some("E_SECRET: 비밀 값이 있을 수 있어 출력을 가렸어요.")
         );
 
@@ -19897,6 +20147,55 @@ Idle: 2
         assert_eq!(tool_result_err.meta.as_deref(), Some("실패"));
         assert_eq!(tool_result_err.error_summary, None);
 
+        let tool_result_msg_marker = item_to_view(
+            &mk_record(Item::Other(serde_json::json!({
+                "id": "tr-redacted-msg",
+                "type": "tool_result",
+                "toolName": "unknown-provider:result",
+                "isError": true,
+                "message": "[REDACTED sha256:0123456789ab]",
+                "output": "[REDACTED sha256:0123456789ab]"
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("tool_result redacted message view");
+        assert_eq!(tool_result_msg_marker.body, REDACTED_OUTPUT_NOTICE);
+        assert_eq!(tool_result_msg_marker.error_summary, None);
+
+        let tool_result_msg_only_marker = item_to_view(
+            &mk_record(Item::Other(serde_json::json!({
+                "id": "tr-redacted-msg-only",
+                "type": "tool_result",
+                "toolName": "unknown-provider:result",
+                "isError": true,
+                "message": "[REDACTED sha256:0123456789ab]"
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("tool_result redacted message only view");
+        assert_eq!(tool_result_msg_only_marker.body, "결과 수신 완료");
+        assert_eq!(
+            tool_result_msg_only_marker.error_summary.as_deref(),
+            Some(REDACTED_OUTPUT_NOTICE)
+        );
+
+        let tool_result_msg_unknown = item_to_view(
+            &mk_record(Item::Other(serde_json::json!({
+                "id": "tr-redacted-msg-unknown",
+                "type": "tool_result",
+                "toolName": "unknown-provider:result",
+                "isError": true,
+                "summary": "[REDACTED]"
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("tool_result unknown summary view");
+        assert_eq!(tool_result_msg_unknown.body, "결과 수신 완료");
+        assert_eq!(tool_result_msg_unknown.error_summary, None);
+
         let tool_result_err_field = item_to_view(
             &mk_record(Item::Other(serde_json::json!({
                 "id": "tr-redacted-err-field",
@@ -19915,6 +20214,41 @@ Idle: 2
             tool_result_err_field.error_summary.as_deref(),
             Some(REDACTED_OUTPUT_NOTICE)
         );
+
+        let tool_result_err_nested_unknown = item_to_view(
+            &mk_record(Item::Other(serde_json::json!({
+                "id": "tr-redacted-err-nested-unknown",
+                "type": "tool_result",
+                "toolName": "unknown-provider:result",
+                "isError": true,
+                "error": { "message": r#"{"error":"[REDACTED]"}"# }
+            }))),
+            None,
+            &mut days,
+        )
+        .expect("tool_result redacted nested unknown error view");
+        assert_eq!(tool_result_err_nested_unknown.body, "결과 수신 완료");
+        assert_eq!(tool_result_err_nested_unknown.error_summary, None);
+
+        let long_cmd = "x".repeat(200);
+        let long_cmd_redacted = item_to_view(
+            &mk_record(mk_tool(
+                "redacted-long-cmd",
+                ItemStatus::Completed,
+                "unknown-provider:shell",
+                ToolKind::Command,
+                Some(&long_cmd),
+                None,
+                Some(5),
+                Some(0),
+                Some("[REDACTED sha256:0123456789ab]"),
+            )),
+            None,
+            &mut days,
+        )
+        .expect("long command redacted view");
+        assert!(long_cmd_redacted.body.ends_with(REDACTED_OUTPUT_NOTICE));
+        assert!(long_cmd_redacted.body.chars().count() <= MAX_INLINE_SUMMARY_CHARS);
     }
 
     #[test]
