@@ -393,6 +393,11 @@ fn apply_session_event(snapshot: &mut Snapshot, payload: &Value, created: bool) 
         .or_else(|| session.project_id.clone());
 
     let mut next_session = session.clone();
+    if next_session.effective_autonomy.is_none()
+        && let Some(existing) = prev.as_ref()
+    {
+        next_session.effective_autonomy = existing.effective_autonomy.clone();
+    }
     if parsed.original_project_id.is_some()
         && let Some(existing) = prev.as_ref()
         && existing.archived_at.is_some()

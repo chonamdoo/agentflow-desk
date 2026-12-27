@@ -2196,4 +2196,28 @@ fn session_effective_autonomy_deserializes_and_updates_via_domain_event() {
         snap.sessions[0].effective_autonomy.as_deref(),
         Some("read_only")
     );
+
+    let replay_omitted = RawEventEnvelope {
+        seq: 4,
+        session_id: Some("sess-cap-1".to_string()),
+        event_type: "session.updated".to_string(),
+        payload: json!({
+            "session": {
+                "id": "sess-cap-1",
+                "provider": "future-provider-z",
+                "autonomy": "full",
+                "status": "running"
+            }
+        }),
+        ts: "2026-12-27T09:02:00.000Z".to_string(),
+    };
+    assert_eq!(
+        apply_domain_event(&mut snap, &replay_omitted),
+        AppliedEvent::Applied
+    );
+    assert_eq!(snap.sessions[0].status, SessionStatus::Running);
+    assert_eq!(
+        snap.sessions[0].effective_autonomy.as_deref(),
+        Some("read_only")
+    );
 }

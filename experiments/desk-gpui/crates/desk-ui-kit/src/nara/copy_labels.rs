@@ -21,6 +21,15 @@ impl NaraAutonomyLevel {
         }
     }
 
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::ReadOnly => 0,
+            Self::Supervised => 1,
+            Self::Auto => 2,
+            Self::Full => 3,
+        }
+    }
+
     pub fn from_wire(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "read_only" | "readonly" | "read-only" => Some(Self::ReadOnly),

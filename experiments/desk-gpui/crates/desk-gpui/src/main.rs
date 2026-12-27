@@ -2338,7 +2338,7 @@ pub(crate) fn resolve_session_autonomy_details(
     let requested = session_autonomy_raw
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(NaraAutonomyLevel::from_wire)
+        .map(|raw| NaraAutonomyLevel::from_wire(raw).unwrap_or(NaraAutonomyLevel::ReadOnly))
         .or_else(|| resolve_session_autonomy(project_id, project_autonomies, default_autonomy));
     let effective = session_effective_raw
         .map(str::trim)
@@ -10122,6 +10122,7 @@ impl DeskApp {
                     desk_protocol::LiveStreamSupport::Unknown,
                     desk_protocol::LiveStreamSupport::Unknown,
                 );
+                pane.clear_all_compact_pending();
                 pane.compaction_policy_pending = false;
                 pane.compaction_threshold_draft_percent = None;
                 pane.set_session_context_usage(None, None, false, cx);
@@ -11099,6 +11100,7 @@ impl DeskApp {
                 });
             }
             BackendMsg::RealtimeResynced => {
+                self.backend.refresh_snapshot();
                 self.factory_stop
                     .update(cx, |control, cx| control.refresh(cx));
                 self.backend.refresh_resolved_inbox();
@@ -11515,7 +11517,9 @@ impl DeskApp {
                 request_seq,
                 result,
             } => {
-                let is_current_connection = connection == self.backend.connection_generation();
+                if connection != self.backend.connection_generation() {
+                    return;
+                }
                 let is_active_session =
                     self.active_session_id.as_deref() == Some(session_id.as_str());
                 match result {
@@ -11523,7 +11527,7 @@ impl DeskApp {
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.finish_manual_compact(&session_id, request_seq, None, false, cx);
                         });
-                        if is_current_connection && is_active_session {
+                        if is_active_session {
                             let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                             self.backend.request_thread(session_id, t_gen);
                         }
@@ -11534,7 +11538,7 @@ impl DeskApp {
                                 &session_id,
                                 request_seq,
                                 Some(err),
-                                is_current_connection && is_active_session,
+                                is_active_session,
                                 cx,
                             );
                         });
@@ -35123,6 +35127,20 @@ mod tests {
                 Some(NaraAutonomyLevel::ReadOnly),
                 Some(NaraAutonomyLevel::Full),
                 Some(NaraAutonomyLevel::ReadOnly),
+            )
+        );
+        assert_eq!(
+            resolve_session_autonomy_details(
+                Some("future-unknown-requested-mode"),
+                None,
+                Some("proj-a"),
+                &project_autonomies,
+                Some(NaraAutonomyLevel::Full),
+            ),
+            (
+                Some(NaraAutonomyLevel::ReadOnly),
+                Some(NaraAutonomyLevel::ReadOnly),
+                None,
             )
         );
         assert_eq!(

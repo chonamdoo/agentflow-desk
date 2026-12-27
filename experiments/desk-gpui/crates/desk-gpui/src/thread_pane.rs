@@ -2647,8 +2647,7 @@ pub struct ThreadPane {
     session_usage_stale: bool,
     pub context_panel_expanded: bool,
     context_toggle_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
-    pub compact_pending: bool,
-    compact_pending_session_id: Option<String>,
+    compact_pending_sessions: HashMap<String, u64>,
     compact_pending_seq: u64,
     pub compaction_policy_pending: bool,
     pub compaction_threshold_draft_percent: Option<u8>,
@@ -2921,8 +2920,7 @@ impl ThreadPane {
             session_usage_stale: false,
             context_panel_expanded: false,
             context_toggle_bounds: Arc::new(Mutex::new(None)),
-            compact_pending: false,
-            compact_pending_session_id: None,
+            compact_pending_sessions: HashMap::new(),
             compact_pending_seq: 0,
             compaction_policy_pending: false,
             compaction_threshold_draft_percent: None,
@@ -4535,7 +4533,8 @@ impl ThreadPane {
     }
 
     pub fn apply_session_compaction_custom_percent(&mut self, pct: u8, cx: &mut Context<Self>) {
-        if self.compaction_policy_pending || self.compact_pending || self.is_session_archived() {
+        if self.compaction_policy_pending || self.is_compact_pending() || self.is_session_archived()
+        {
             return;
         }
         if !(1..=100).contains(&pct) {
@@ -4565,7 +4564,8 @@ impl ThreadPane {
     }
 
     pub fn delegate_session_compaction_to_provider(&mut self, cx: &mut Context<Self>) {
-        if self.compaction_policy_pending || self.compact_pending || self.is_session_archived() {
+        if self.compaction_policy_pending || self.is_compact_pending() || self.is_session_archived()
+        {
             return;
         }
         let Some(session_id) = self.session_id.clone() else {
@@ -4587,7 +4587,8 @@ impl ThreadPane {
     }
 
     pub fn release_session_compaction_override(&mut self, cx: &mut Context<Self>) {
-        if self.compaction_policy_pending || self.compact_pending || self.is_session_archived() {
+        if self.compaction_policy_pending || self.is_compact_pending() || self.is_session_archived()
+        {
             return;
         }
         let Some(session_id) = self.session_id.clone() else {
@@ -4608,8 +4609,22 @@ impl ThreadPane {
         );
     }
 
+    pub fn is_compact_pending(&self) -> bool {
+        self.session_id
+            .as_deref()
+            .is_some_and(|sid| self.compact_pending_sessions.contains_key(sid))
+    }
+
+    pub fn is_session_compact_pending(&self, session_id: &str) -> bool {
+        self.compact_pending_sessions.contains_key(session_id)
+    }
+
+    pub fn clear_all_compact_pending(&mut self) {
+        self.compact_pending_sessions.clear();
+    }
+
     pub fn compact_pending_reason(&self) -> Option<&'static str> {
-        self.compact_pending
+        self.is_compact_pending()
             .then_some(compact_pending_reason(self.display_lang))
     }
 
@@ -4621,7 +4636,7 @@ impl ThreadPane {
         if self.is_session_archived() {
             return false;
         }
-        if self.compact_pending {
+        if self.is_compact_pending() {
             self.error_message = Some(compact_pending_reason(self.display_lang).to_string());
             cx.notify();
             return false;
@@ -4639,8 +4654,8 @@ impl ThreadPane {
         };
         self.compact_pending_seq = self.compact_pending_seq.wrapping_add(1);
         let request_seq = self.compact_pending_seq;
-        self.compact_pending = true;
-        self.compact_pending_session_id = Some(session_id.clone());
+        self.compact_pending_sessions
+            .insert(session_id.clone(), request_seq);
         self.error_message = None;
         cx.notify();
         handler(session_id, request_seq);
@@ -4655,15 +4670,13 @@ impl ThreadPane {
         show_error: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.compact_pending_session_id.as_deref() == Some(session_id)
-            && self.compact_pending_seq == request_seq
-        {
-            self.compact_pending = false;
-            self.compact_pending_session_id = None;
+        let matched = self.compact_pending_sessions.get(session_id).copied() == Some(request_seq);
+        if matched {
+            self.compact_pending_sessions.remove(session_id);
         }
         if show_error
+            && matched
             && self.session_id.as_deref() == Some(session_id)
-            && self.compact_pending_seq == request_seq
             && let Some(err) = error
         {
             self.error_message = Some(err);
@@ -4683,7 +4696,7 @@ impl ThreadPane {
         let usage = self.session_context_usage.as_ref()?;
         let display = build_session_context_display(usage).with_freshness(self.session_usage_stale);
         let is_archived = self.is_session_archived();
-        let is_compact_pending = self.compact_pending;
+        let is_compact_pending = self.is_compact_pending();
         let is_pending = self.compaction_policy_pending || is_compact_pending;
         let draft_pct = self
             .compaction_threshold_draft_percent
@@ -5093,6 +5106,11 @@ impl ThreadPane {
     }
 
     pub fn submit_queue_edit(&mut self, cx: &mut Context<Self>) {
+        if self.is_compact_pending() {
+            self.error_message = Some(compact_pending_reason(self.display_lang).to_string());
+            cx.notify();
+            return;
+        }
         let Some((sid, mid)) = resolve_queue_edit_submit_target(
             self.session_id.as_deref(),
             self.queue_editing_message_id.as_deref(),
@@ -5608,7 +5626,7 @@ impl ThreadPane {
         if self.slash_dismissed_start == Some(range.start) {
             return None;
         }
-        let compact_disabled = if self.compact_pending {
+        let compact_disabled = if self.is_compact_pending() {
             Some(compact_pending_reason(self.display_lang))
         } else if self.is_turn_active() || self.sending() {
             Some(compact_running_reason(self.display_lang))
@@ -6167,8 +6185,6 @@ impl ThreadPane {
         self.session_completion_check_usage = None;
         self.close_composer_tools();
         self.context_panel_expanded = false;
-        self.compact_pending = false;
-        self.compact_pending_session_id = None;
         self.compaction_policy_pending = false;
         self.compaction_threshold_draft_percent = None;
         self.archive_project_id = None;
@@ -6759,8 +6775,6 @@ impl ThreadPane {
             self.session_context_usage = None;
             self.session_completion_check_usage = None;
             self.context_panel_expanded = false;
-            self.compact_pending = false;
-            self.compact_pending_session_id = None;
             self.compaction_policy_pending = false;
             self.compaction_threshold_draft_percent = None;
             if let Ok(mut cache) = self.streaming_md_cache.lock() {
@@ -6792,7 +6806,7 @@ impl ThreadPane {
     }
 
     pub fn can_send(&self) -> bool {
-        !self.compact_pending
+        !self.is_compact_pending()
             && self.send_connection().is_some()
             && (self.controls_ready() || self.new_task_draft)
             && self.model_picker.selection_available()
@@ -6803,7 +6817,7 @@ impl ThreadPane {
     }
 
     pub(crate) fn queue_blocked_reason(&self) -> Option<&'static str> {
-        if self.compact_pending {
+        if self.is_compact_pending() {
             return Some(compact_pending_reason(self.display_lang));
         }
         resolve_queue_blocked_reason(
@@ -7633,7 +7647,7 @@ impl ThreadPane {
             }
             Some(ComposerSpecialRoute::SideChat(parsed)) => {
                 if let Some(handler) = self.on_side_chat.clone() {
-                    if self.compact_pending {
+                    if self.is_compact_pending() {
                         self.error_message =
                             Some(compact_pending_reason(self.display_lang).to_string());
                         cx.notify();
@@ -7683,18 +7697,18 @@ impl ThreadPane {
                     }
                 }
             }
-            Some(ComposerSpecialRoute::Compact) => {
-                if self.session_id.is_some() && self.on_compact_session.is_some() {
-                    if self.start_manual_compact(cx) {
-                        self.composer.clear();
-                        self.composer_scroll_y = px(0.0);
-                        self.reset_slash_nav();
-                        cx.notify();
-                    }
-                    return;
+            Some(ComposerSpecialRoute::Compact)
+                if self.session_id.is_some() && self.on_compact_session.is_some() =>
+            {
+                if self.start_manual_compact(cx) {
+                    self.composer.clear();
+                    self.composer_scroll_y = px(0.0);
+                    self.reset_slash_nav();
+                    cx.notify();
                 }
+                return;
             }
-            None => {}
+            Some(ComposerSpecialRoute::Compact) | None => {}
         }
         if !self.can_send() {
             if can_interrupt_session(&self.session_status)
@@ -7756,6 +7770,7 @@ impl ThreadPane {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.send_connection() != Some(connection)
+            || self.is_session_compact_pending(session)
             || (self.session_id.as_deref() == Some(session)
                 && !self.model_picker.selection_available())
         {
@@ -11557,7 +11572,7 @@ impl Render for ThreadPane {
 
         let is_turn_active = self.sending() || can_interrupt_session(&self.session_status);
         if !self.queued_messages.is_empty() || self.queue_editing_message_id.is_some() {
-            let q_busy = self.busy_queue_message_id.is_some();
+            let q_busy = self.busy_queue_message_id.is_some() || self.is_compact_pending();
             let q_enabled = queue_actions_enabled(
                 q_busy,
                 self.connected,
@@ -11712,7 +11727,8 @@ impl Render for ThreadPane {
                                                 b.cursor_pointer().on_click(cx.listener(
                                                     move |this, _, _, cx| {
                                                         if !queue_actions_enabled(
-                                                            this.busy_queue_message_id.is_some(),
+                                                            this.busy_queue_message_id.is_some()
+                                                                || this.is_compact_pending(),
                                                             this.connected,
                                                             this.is_session_archived(),
                                                             this.work_items_device_read_only,
@@ -11743,7 +11759,8 @@ impl Render for ThreadPane {
                                             b.cursor_pointer().on_click(cx.listener(
                                                 move |this, _, _, cx| {
                                                     if !queue_actions_enabled(
-                                                        this.busy_queue_message_id.is_some(),
+                                                        this.busy_queue_message_id.is_some()
+                                                            || this.is_compact_pending(),
                                                         this.connected,
                                                         this.is_session_archived(),
                                                         this.work_items_device_read_only,
@@ -11781,7 +11798,8 @@ impl Render for ThreadPane {
                                             b.cursor_pointer().on_click(cx.listener(
                                                 move |this, _, _, cx| {
                                                     if !queue_actions_enabled(
-                                                        this.busy_queue_message_id.is_some(),
+                                                        this.busy_queue_message_id.is_some()
+                                                            || this.is_compact_pending(),
                                                         this.connected,
                                                         this.is_session_archived(),
                                                         this.work_items_device_read_only,
@@ -13649,7 +13667,7 @@ pub fn format_thread_autonomy_notice(
 ) -> (&'static str, Option<String>) {
     let label = effective.unwrap_or(displayed).label(lang);
     let capped_note = match (requested, effective) {
-        (Some(req), Some(eff)) if req != eff => Some(match lang {
+        (Some(req), Some(eff)) if eff.rank() < req.rank() => Some(match lang {
             crate::ui_components::nara::NaraDisplayLang::Ko => {
                 format!("요청: {} · 제한 적용", req.label(lang))
             }
@@ -21129,22 +21147,34 @@ mod tests {
             ),
             ("Read only", None)
         );
+        assert_eq!(
+            format_thread_autonomy_notice(
+                NaraAutonomyLevel::Full,
+                Some(NaraAutonomyLevel::Supervised),
+                Some(NaraAutonomyLevel::Full),
+                NaraDisplayLang::Ko,
+            ),
+            ("전체 허용", None)
+        );
+        assert_eq!(
+            format_thread_autonomy_notice(
+                NaraAutonomyLevel::Full,
+                Some(NaraAutonomyLevel::Supervised),
+                Some(NaraAutonomyLevel::Full),
+                NaraDisplayLang::En,
+            ),
+            ("Full access", None)
+        );
 
-        assert_eq!(
+        assert_ne!(
             slash_commands::compact_running_reason(NaraDisplayLang::Ko),
-            slash_commands::COMPACT_RUNNING_REASON_KO
+            slash_commands::compact_running_reason(NaraDisplayLang::En)
         );
-        assert_eq!(
-            slash_commands::compact_running_reason(NaraDisplayLang::En),
-            slash_commands::COMPACT_RUNNING_REASON_EN
-        );
-        assert_eq!(
+        assert_ne!(
             slash_commands::compact_pending_reason(NaraDisplayLang::Ko),
-            slash_commands::COMPACT_PENDING_REASON_KO
+            slash_commands::compact_pending_reason(NaraDisplayLang::En)
         );
-        assert_eq!(
-            slash_commands::compact_pending_reason(NaraDisplayLang::En),
-            slash_commands::COMPACT_PENDING_REASON_EN
-        );
+        assert!(!slash_commands::compact_pending_reason(NaraDisplayLang::Ko).is_empty());
+        assert!(!slash_commands::compact_pending_reason(NaraDisplayLang::En).is_empty());
     }
 }

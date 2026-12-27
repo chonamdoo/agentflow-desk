@@ -2725,6 +2725,7 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
 
     pane.update(cx, |p, cx| {
         p.set_display_lang(NaraDisplayLang::En, cx);
+        p.set_composer_prefill("/", cx);
         p.trigger_manual_compact(cx);
         p.trigger_manual_compact(cx);
     });
@@ -2735,27 +2736,53 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
         ));
     }
     let first_seq = first_calls.first().map(|(_, seq)| *seq).unwrap_or(0);
-    let (pending_after_trigger, can_send_while_pending, blocked_reason, slash_blocked) = pane
-        .read_with(cx, |p, _| {
+    let expected_reason =
+        crate::thread_pane::slash_commands::compact_pending_reason(NaraDisplayLang::En);
+    let (pending_after_trigger, can_send_while_pending, blocked_reason, slash_disabled_reason) =
+        pane.read_with(cx, |p, _| {
             let blocked = p.queue_blocked_reason();
-            let slash_reason =
-                crate::thread_pane::slash_commands::compact_pending_reason(p.display_lang);
-            (
-                p.compact_pending,
-                p.can_send(),
-                blocked,
-                p.compact_pending_reason() == Some(slash_reason),
-            )
+            let slash_reason = p.active_slash_popup().and_then(|(_, items, _)| {
+                items
+                    .into_iter()
+                    .find(|item| item.name == "compact")
+                    .and_then(|item| item.disabled_reason)
+            });
+            (p.is_compact_pending(), p.can_send(), blocked, slash_reason)
         });
     if !pending_after_trigger
         || can_send_while_pending
-        || blocked_reason != Some(crate::thread_pane::slash_commands::COMPACT_PENDING_REASON_EN)
-        || !slash_blocked
+        || blocked_reason != Some(expected_reason)
+        || slash_disabled_reason.as_deref() != Some(expected_reason)
     {
         failures.push(format!(
-            "issue3382: compact lock failed pending={pending_after_trigger} can_send={can_send_while_pending} blocked={blocked_reason:?} slash_blocked={slash_blocked}"
+            "issue3382: compact lock failed pending={pending_after_trigger} can_send={can_send_while_pending} blocked={blocked_reason:?} slash_reason={slash_disabled_reason:?}"
         ));
     }
+
+    let queue_edit_calls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+    let queue_edit_calls_cb = Arc::clone(&queue_edit_calls);
+    let retry_blocked_a = pane.update(cx, |p, cx| {
+        p.set_on_queue_handlers(
+            Arc::new(|_, _| {}),
+            Arc::new(move |_, _, _| {
+                *queue_edit_calls_cb.lock().expect("queue edit calls") += 1;
+            }),
+            Arc::new(|_, _| {}),
+        );
+        p.queue_editing_message_id = Some("qm-1".to_string());
+        p.set_composer_prefill("edited", cx);
+        p.submit_queue_edit(cx);
+        p.retry_session_prompt(1, &session_id, "retry".to_string(), cx)
+    });
+    if *queue_edit_calls.lock().expect("queue edit calls") != 0 || retry_blocked_a {
+        failures.push(format!(
+            "issue3382: queue edit or retry bypassed compact lock edit_calls={} retry_started={retry_blocked_a}",
+            *queue_edit_calls.lock().expect("queue edit calls")
+        ));
+    }
+    pane.update(cx, |p, _| {
+        p.queue_editing_message_id = None;
+    });
 
     pane.update(cx, |p, cx| {
         p.set_composer_prefill("/compact", cx);
@@ -2776,6 +2803,50 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
         failures.push(format!("issue3382: idempotent POST /compact failed: {err}"));
     }
 
+    pane.update(cx, |p, _| {
+        p.begin_session_load("other-session-b");
+        p.displayed_session_id = Some("other-session-b".to_string());
+    });
+    let (b_pending, b_can_send, a_still_pending_on_b) = pane.read_with(cx, |p, _| {
+        (
+            p.is_compact_pending(),
+            p.can_send(),
+            p.is_session_compact_pending(&session_id),
+        )
+    });
+    if b_pending || !b_can_send || !a_still_pending_on_b {
+        failures.push(format!(
+            "issue3382: session B switch leaked lock b_pending={b_pending} b_can_send={b_can_send} a_pending={a_still_pending_on_b}"
+        ));
+    }
+    let retry_blocked_while_on_b = pane.update(cx, |p, cx| {
+        p.retry_session_prompt(1, &session_id, "retry-a-from-b".to_string(), cx)
+    });
+    if retry_blocked_while_on_b {
+        failures.push(
+            "issue3382: retry for compacting session A bypassed lock from session B".to_string(),
+        );
+    }
+
+    pane.update(cx, |p, cx| {
+        p.begin_session_load(&session_id);
+        p.displayed_session_id = Some(session_id.clone());
+        p.trigger_manual_compact(cx);
+    });
+    let (a_still_locked_on_return, a_can_send_on_return, calls_after_return) =
+        pane.read_with(cx, |p, _| {
+            (
+                p.is_compact_pending(),
+                p.can_send(),
+                compact_calls.lock().expect("compact calls").len(),
+            )
+        });
+    if !a_still_locked_on_return || a_can_send_on_return || calls_after_return != 1 {
+        failures.push(format!(
+            "issue3382: returning to session A lost compact lock locked={a_still_locked_on_return} can_send={a_can_send_on_return} calls={calls_after_return}"
+        ));
+    }
+
     pane.update(cx, |p, cx| {
         p.finish_manual_compact("other-session", first_seq, None, true, cx);
         p.finish_manual_compact(
@@ -2787,7 +2858,7 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
         );
     });
     let still_locked = pane.read_with(cx, |p, _| {
-        p.compact_pending && p.error_message.as_deref() != Some("stale")
+        p.is_compact_pending() && p.error_message.as_deref() != Some("stale")
     });
     if !still_locked {
         failures.push("issue3382: stale completion cleared compact_pending".to_string());
@@ -2797,7 +2868,7 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
         p.finish_manual_compact(&session_id, first_seq, None, true, cx);
     });
     let (unlocked_ok, can_send_after_ok) =
-        pane.read_with(cx, |p, _| (!p.compact_pending, p.can_send()));
+        pane.read_with(cx, |p, _| (!p.is_compact_pending(), p.can_send()));
     if !unlocked_ok || !can_send_after_ok {
         failures.push(format!(
             "issue3382: compact completion did not unlock ok={unlocked_ok} can_send={can_send_after_ok}"
@@ -2822,21 +2893,13 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
             cx,
         );
     });
-    let (unlocked_err, err_msg) =
-        pane.read_with(cx, |p, _| (!p.compact_pending, p.error_message.clone()));
+    let (unlocked_err, err_msg) = pane.read_with(cx, |p, _| {
+        (!p.is_compact_pending(), p.error_message.clone())
+    });
     if !unlocked_err || err_msg.as_deref() != Some("compact failed") {
         failures.push(format!(
             "issue3382: compact error did not unlock/surface unlocked={unlocked_err} err={err_msg:?}"
         ));
-    }
-
-    pane.update(cx, |p, cx| {
-        p.trigger_manual_compact(cx);
-        p.begin_session_load("other-session-after-compact");
-    });
-    let unlocked_on_switch = pane.read_with(cx, |p, _| !p.compact_pending);
-    if !unlocked_on_switch {
-        failures.push("issue3382: session switch did not clear compact_pending".to_string());
     }
 
     pane.update(cx, |p, _| {
@@ -2851,11 +2914,156 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
         failures.push("issue3382: new task draft did not clear autonomy fields".to_string());
     }
 
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend_rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("issue 3382 backend runtime"),
+    );
+    let backend_ctrl = Arc::new(crate::backend::BackendController::new(backend_rt, ui_tx));
+    *backend_ctrl.client_slot.lock().expect("client slot") = Some(client.clone());
+    let app_args = <crate::cli::Args as clap::Parser>::parse_from(["desk-gpui"]);
+    let app_bench = Arc::new(Mutex::new(crate::bench::BenchTracker::new(None, None)));
+    let app_session_slot: Arc<Mutex<Option<String>>> =
+        Arc::new(Mutex::new(Some(session_id.clone())));
+    let app_slot: Arc<Mutex<Option<Entity<crate::DeskApp>>>> = Arc::new(Mutex::new(None));
+    let app_slot_init = Arc::clone(&app_slot);
+    let app_backend_win = Arc::clone(&backend_ctrl);
+    let app_ui_rx_win = ui_rx.clone();
+    let _app_win = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(-20000.0), px(-20000.0)),
+                    size(px(960.0), px(720.0)),
+                ))),
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let entity = cx.new(|cx| {
+                    crate::DeskApp::new(
+                        window,
+                        cx,
+                        &app_args,
+                        app_backend_win,
+                        app_bench,
+                        app_ui_rx_win,
+                        None,
+                        crate::backend::ConnectionMode::Local {
+                            is_standalone: true,
+                            identity: None,
+                        },
+                        Some(HostMode::Normal),
+                        None,
+                    )
+                });
+                *app_slot_init.lock().expect("app_slot") = Some(entity.clone());
+                entity
+            },
+        )
+        .expect("open hidden DeskApp window for issue 3382");
+    let desk_app = app_slot.lock().expect("app_slot").take().expect("DeskApp");
+    let gen_before = backend_ctrl.connection_generation();
+    desk_app.update(cx, |app, cx| {
+        app.active_session_id = Some(session_id.clone());
+        app.thread_pane.update(cx, |p, cx| {
+            p.set_send_connection(gen_before, Arc::from("real-server"));
+            p.begin_session_load(&session_id);
+            p.displayed_session_id = Some(session_id.clone());
+            p.session_status = "idle".to_string();
+            p.trigger_manual_compact(cx);
+        });
+    });
+    let app_locked = desk_app.read_with(cx, |app, cx| {
+        app.thread_pane
+            .read(cx)
+            .is_session_compact_pending(&session_id)
+    });
+    if !app_locked {
+        failures.push("issue3382: DeskApp trigger_manual_compact did not lock session".to_string());
+    }
+    let mut compacted_msg = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if let Ok(msg) = ui_rx.try_recv() {
+            if matches!(msg, crate::backend::BackendMsg::SessionCompacted { .. }) {
+                compacted_msg = Some(msg);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    match compacted_msg {
+        Some(msg) => {
+            desk_app.update(cx, |app, cx| {
+                app.handle_backend_msg(msg, &app_session_slot, cx);
+            });
+            let unlocked_via_app = desk_app.read_with(cx, |app, cx| {
+                !app.thread_pane
+                    .read(cx)
+                    .is_session_compact_pending(&session_id)
+            });
+            if !unlocked_via_app {
+                failures.push(
+                    "issue3382: DeskApp handle_backend_msg(SessionCompacted) did not unlock"
+                        .to_string(),
+                );
+            }
+        }
+        None => failures
+            .push("issue3382: did not receive SessionCompacted from BackendController".to_string()),
+    }
+
+    desk_app.update(cx, |app, cx| {
+        app.thread_pane.update(cx, |p, cx| {
+            p.trigger_manual_compact(cx);
+        });
+    });
+    let locked_before_reconnect = desk_app.read_with(cx, |app, cx| {
+        app.thread_pane
+            .read(cx)
+            .is_session_compact_pending(&session_id)
+    });
+    backend_ctrl
+        .realtime_gen
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    desk_app.update(cx, |app, cx| {
+        app.handle_backend_msg(
+            crate::backend::BackendMsg::SessionCompacted {
+                connection: gen_before,
+                session_id: session_id.clone(),
+                request_seq: 999,
+                result: Err("old connection error".to_string()),
+            },
+            &app_session_slot,
+            cx,
+        );
+    });
+    let (unlocked_after_reconnect, err_after_reconnect) = desk_app.read_with(cx, |app, cx| {
+        let p = app.thread_pane.read(cx);
+        (
+            !p.is_session_compact_pending(&session_id),
+            p.error_message.clone(),
+        )
+    });
+    if !locked_before_reconnect
+        || !unlocked_after_reconnect
+        || err_after_reconnect.as_deref() == Some("old connection error")
+    {
+        failures.push(format!(
+            "issue3382: reconnect did not clear compact lock or leaked old error before={locked_before_reconnect} unlocked={unlocked_after_reconnect} err={err_after_reconnect:?}"
+        ));
+    }
+
     let _ = rt.block_on(client.patch_settings_document(&serde_json::json!({
         "autonomy": { "ownerCap": original_cap }
     })));
     println!(
-        "ISSUE_3382_JOURNEY|session={session_id}|snapshot_eff={:?}|detail_eff={:?}|compact_lock=ok|idempotent_compact=ok",
+        "ISSUE_3382_JOURNEY|session={session_id}|snapshot_eff={:?}|detail_eff={:?}|compact_lock=ok|per_session=ok|app_wiring=ok|reconnect_reset=ok|idempotent_compact=ok",
         snap_session.effective_autonomy, detail_session.effective_autonomy
     );
 }
