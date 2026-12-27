@@ -68,6 +68,14 @@ pub(crate) const fn preset_to_autonomy_level(preset: WorkerAutonomyPreset) -> Au
     }
 }
 
+pub(crate) const fn worker_preset_for_autonomy(level: AutonomyLevel) -> WorkerAutonomyPreset {
+    match level {
+        AutonomyLevel::ReadOnly | AutonomyLevel::Supervised => WorkerAutonomyPreset::Interactive,
+        AutonomyLevel::WorkspaceAuto => WorkerAutonomyPreset::WorkspaceAuto,
+        AutonomyLevel::Full => WorkerAutonomyPreset::FullBypass,
+    }
+}
+
 fn cap_worker_preset(
     settings: &Value,
     requested: WorkerAutonomyPreset,
@@ -83,11 +91,7 @@ fn cap_worker_preset(
         attended,
         is_blackbox: false,
     });
-    match level {
-        AutonomyLevel::ReadOnly | AutonomyLevel::Supervised => WorkerAutonomyPreset::Interactive,
-        AutonomyLevel::WorkspaceAuto => WorkerAutonomyPreset::WorkspaceAuto,
-        AutonomyLevel::Full => WorkerAutonomyPreset::FullBypass,
-    }
+    worker_preset_for_autonomy(level)
 }
 
 #[cfg(test)]

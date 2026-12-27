@@ -29,7 +29,9 @@ use crate::features::af_cli::cli::{
 use crate::features::af_cli::completion_receipt::AfRunReceipt;
 use crate::features::af_cli::js_json::JsValue;
 use crate::features::af_cli::tamper_verdict_gate::{self, GitDiffError, TamperOutcome};
-use crate::features::af_cli::worker_autonomy::{capped_worker_preset, preset_to_autonomy_level};
+use crate::features::af_cli::worker_autonomy::{
+    preset_to_autonomy_level, worker_preset_for_autonomy,
+};
 use crate::http_primitives::run_db;
 use crate::providers::SupportedProvider;
 
@@ -1661,9 +1663,6 @@ async fn submit_persisted_delegation(
     };
     let provider = start_provider_from_argv(&argv);
     let requested_preset = resolve_delegation_autonomy_preset(db, &origin, taint).await;
-    let preset = capped_worker_preset(data_dir, requested_preset, false).await;
-    let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
-
     let deleg_host_mode = realtime.current_host_mode();
     let deleg_data_dir = data_dir.to_path_buf();
     let deleg_project_path = project_path.clone();
@@ -1695,18 +1694,34 @@ async fn submit_persisted_delegation(
             Some(&deleg_project_path),
             deleg_autonomy,
         )
-        .map(|_| ()))
+        .map(|outcome| outcome.effective_autonomy))
     })
     .await;
-    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(deleg_stop_check) {
-        let code = not_called(stop_err.code("estop_state_unavailable"));
-        let reason_text = not_called_reason(
-            code,
-            stop_block_cause(&stop_err, "긴급 중지(E-STOP) 상태 또는 이력 때문에"),
-        );
-        let upd = fail_pending(code, reason_text.clone());
-        return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
-    }
+    let effective_autonomy = match deleg_stop_check {
+        Ok(Ok(level)) => level,
+        Ok(Err(reason)) => {
+            let stop_err = crate::policy_shadow::StopEnforceError::Denied(reason);
+            let code = not_called(stop_err.code("estop_state_unavailable"));
+            let reason_text = not_called_reason(
+                code,
+                stop_block_cause(&stop_err, "긴급 중지(E-STOP) 상태 또는 이력 때문에"),
+            );
+            let upd = fail_pending(code, reason_text.clone());
+            return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
+        }
+        Err(err) => {
+            let stop_err = crate::policy_shadow::StopEnforceError::StateUnavailable(err);
+            let code = not_called(stop_err.code("estop_state_unavailable"));
+            let reason_text = not_called_reason(
+                code,
+                stop_block_cause(&stop_err, "긴급 중지(E-STOP) 상태 또는 이력 때문에"),
+            );
+            let upd = fail_pending(code, reason_text.clone());
+            return fail_delegation(db, realtime, upd, code, reason_text, taint, prefill).await;
+        }
+    };
+    let preset = worker_preset_for_autonomy(effective_autonomy);
+    let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
 
     let shadow_db = Arc::clone(db);
     let shadow_data_dir = data_dir.to_path_buf();
@@ -1734,13 +1749,14 @@ async fn submit_persisted_delegation(
                 explicit_provider: shadow_explicit_provider.as_deref(),
                 explicit_model: shadow_explicit_model.as_deref(),
                 write_target: Some(&shadow_cwd),
+                autonomy: deleg_autonomy,
                 actual: crate::policy_shadow::ActualExecution {
                     will_start: true,
                     deny_reason: None,
                     provider: shadow_explicit_provider.clone(),
                     model: shadow_explicit_model.clone(),
                     account: None,
-                    autonomy: None,
+                    autonomy: Some(effective_autonomy),
                     ask: None,
                 },
             },

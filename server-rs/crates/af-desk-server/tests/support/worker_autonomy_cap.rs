@@ -441,9 +441,17 @@ async fn work_capped_to_supervised_starts_and_says_it_needs_a_person() {
             item["resolution"]["af"]["reason"], "needs_interactive_session",
             "{item}"
         );
+        assert_eq!(item["resolution"]["af"]["cause"], "owner_cap", "{item}");
+        assert_eq!(item["resolution"]["af"]["restartRequired"], true, "{item}");
         assert_eq!(
             item["resolution"]["af"]["nextActions"],
             json!(["raise_owner_cap", "continue_interactively_on_desktop"]),
+            "{item}"
+        );
+        assert!(
+            item["body"]
+                .as_str()
+                .is_some_and(|b| b.contains("새 run") && b.contains("ownerCap")),
             "{item}"
         );
         let (st, one) = cap
@@ -464,7 +472,7 @@ async fn work_capped_to_supervised_starts_and_says_it_needs_a_person() {
         assert!(
             resolved["error"]["message"]
                 .as_str()
-                .is_some_and(|m| m.contains("settings.autonomy.ownerCap")),
+                .is_some_and(|m| m.contains("resolution.af.cause") && m.contains("new run")),
             "{resolved}"
         );
     }

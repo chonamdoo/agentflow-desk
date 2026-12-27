@@ -234,6 +234,7 @@ struct AttachInner {
     self_refusals: BTreeMap<String, String>,
     run_self_refusals: BTreeMap<String, String>,
     needs_interactive_since_ms: BTreeMap<String, u64>,
+    needs_interactive_causes: BTreeMap<String, NeedsInteractiveCause>,
     run_skips: BTreeMap<String, AttachSkipReason>,
     decisions_settled: bool,
     run_states: BTreeMap<String, RunAttachRecord>,
@@ -492,6 +493,7 @@ struct BoardCardRef {
     card_state: String,
     host: Option<String>,
     request_id: Option<String>,
+    origin: Option<String>,
 }
 
 fn collect_board_cards(board: &BoardSnapshot) -> BTreeMap<String, BoardCardRef> {
@@ -514,6 +516,7 @@ fn collect_board_cards(board: &BoardSnapshot) -> BTreeMap<String, BoardCardRef> 
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string),
                     request_id: card.request_id.clone(),
+                    origin: card.origin.clone(),
                 },
             );
         }
@@ -679,12 +682,76 @@ pub const ATTACH_FAILED_KIND: &str = "attach_failed";
 pub const ATTACH_STALLED_KIND: &str = "attach_stalled";
 pub const ATTACH_NEEDS_INTERACTIVE_KIND: &str = "attach_needs_interactive";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeedsInteractiveCause {
+    OwnerCap,
+    UnattendedCap,
+    SettingsUnreadable,
+    ProjectSupervised,
+}
+
+impl NeedsInteractiveCause {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OwnerCap => "owner_cap",
+            Self::UnattendedCap => "unattended_cap",
+            Self::SettingsUnreadable => "settings_unreadable",
+            Self::ProjectSupervised => "project_supervised",
+        }
+    }
+
+    pub const fn next_actions(self) -> &'static [&'static str] {
+        match self {
+            Self::OwnerCap => &["raise_owner_cap", "continue_interactively_on_desktop"],
+            Self::UnattendedCap => &["raise_unattended_cap", "continue_interactively_on_desktop"],
+            Self::SettingsUnreadable => &["fix_settings_json", "continue_interactively_on_desktop"],
+            Self::ProjectSupervised => &["continue_interactively_on_desktop"],
+        }
+    }
+}
+
+fn classify_needs_interactive_cause(
+    home_dir: &Path,
+    db: Option<&DeskDb>,
+    origin: Option<&str>,
+) -> NeedsInteractiveCause {
+    use af_protocol::policy::AutonomyLevel;
+    let Ok(settings) = try_read_settings_json(home_dir) else {
+        return NeedsInteractiveCause::SettingsUnreadable;
+    };
+    let owner_cap = crate::policy_shadow::read_owner_cap_level(&settings);
+    if matches!(
+        owner_cap,
+        AutonomyLevel::ReadOnly | AutonomyLevel::Supervised
+    ) {
+        return NeedsInteractiveCause::OwnerCap;
+    }
+    let is_unattended = origin.is_some_and(|o| o.starts_with("bot:") || o.starts_with("issue:"))
+        || db.is_some_and(|db| {
+            origin
+                .and_then(|o| o.strip_prefix("card:"))
+                .and_then(|sid| db.get_pm_swarm_slice(sid).ok().flatten())
+                .is_some()
+        });
+    let unattended_cap = crate::policy_shadow::read_unattended_cap_level(&settings);
+    if is_unattended
+        && matches!(
+            unattended_cap,
+            AutonomyLevel::ReadOnly | AutonomyLevel::Supervised
+        )
+    {
+        return NeedsInteractiveCause::UnattendedCap;
+    }
+    NeedsInteractiveCause::ProjectSupervised
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachBlockedCard {
     pub project: String,
     pub card: String,
     pub run: String,
     pub code: String,
+    pub needs_interactive_cause: Option<NeedsInteractiveCause>,
     pub until_ms: Option<u64>,
     pub count: Option<u32>,
     pub request_id: Option<String>,
@@ -754,34 +821,43 @@ fn blocked_cards(guard: &AttachInner, status: &AttachStatus) -> Vec<AttachBlocke
             continue;
         }
         let rec = guard.run_states.get(run_id);
-        let (count, until_ms, since_ms, updated_ms, stalled_fingerprint) = match run_status.state {
-            RunAttachState::BackingOff => (
-                Some(run_status.consecutive_fast_exits),
-                run_status.backoff_until_ms,
-                rec.and_then(|r| r.first_fast_exit_at_ms),
-                rec.and_then(|r| r.last_exit_at_ms),
-                None,
-            ),
-            RunAttachState::Stalled => (
-                Some(run_status.consecutive_stalled_turns),
-                None,
-                rec.and_then(|r| r.stalled_at_ms),
-                rec.and_then(|r| r.stalled_at_ms),
-                rec.and_then(|r| r.stalled_fingerprint.clone()),
-            ),
-            RunAttachState::Failed
-                if code == AttachSkipReason::NeedsInteractiveSession.as_str() =>
-            {
-                let since_ms = guard.needs_interactive_since_ms.get(run_id).copied();
-                (None, None, since_ms, since_ms, None)
-            }
-            _ => (None, None, None, None, None),
-        };
+        let (count, until_ms, since_ms, updated_ms, stalled_fingerprint, needs_interactive_cause) =
+            match run_status.state {
+                RunAttachState::BackingOff => (
+                    Some(run_status.consecutive_fast_exits),
+                    run_status.backoff_until_ms,
+                    rec.and_then(|r| r.first_fast_exit_at_ms),
+                    rec.and_then(|r| r.last_exit_at_ms),
+                    None,
+                    None,
+                ),
+                RunAttachState::Stalled => (
+                    Some(run_status.consecutive_stalled_turns),
+                    None,
+                    rec.and_then(|r| r.stalled_at_ms),
+                    rec.and_then(|r| r.stalled_at_ms),
+                    rec.and_then(|r| r.stalled_fingerprint.clone()),
+                    None,
+                ),
+                RunAttachState::Failed
+                    if code == AttachSkipReason::NeedsInteractiveSession.as_str() =>
+                {
+                    let since_ms = guard.needs_interactive_since_ms.get(run_id).copied();
+                    let cause = guard
+                        .needs_interactive_causes
+                        .get(run_id)
+                        .copied()
+                        .unwrap_or(NeedsInteractiveCause::ProjectSupervised);
+                    (None, None, since_ms, since_ms, None, Some(cause))
+                }
+                _ => (None, None, None, None, None, None),
+            };
         out.push(AttachBlockedCard {
             project: card.project.clone(),
             card: card.card.clone(),
             run: run_id.clone(),
             code,
+            needs_interactive_cause,
             until_ms,
             count,
             request_id: card.request_id.clone(),
@@ -1662,10 +1738,20 @@ impl AfAttachSupervisor {
                             .insert(key.clone(), reason.as_str().to_string());
                         if let Some(run_id) = run {
                             if reason == AttachSkipReason::NeedsInteractiveSession {
+                                let origin = guard
+                                    .board_cards
+                                    .get(&run_id)
+                                    .and_then(|c| c.origin.as_deref());
+                                let cause = classify_needs_interactive_cause(
+                                    &self.home_dir,
+                                    self.db.as_deref(),
+                                    origin,
+                                );
                                 guard
                                     .needs_interactive_since_ms
                                     .entry(run_id.clone())
                                     .or_insert(now_ms);
+                                guard.needs_interactive_causes.insert(run_id.clone(), cause);
                             }
                             guard
                                 .run_self_refusals
@@ -1694,10 +1780,14 @@ impl AfAttachSupervisor {
             let AttachInner {
                 run_self_refusals,
                 needs_interactive_since_ms,
+                needs_interactive_causes,
                 decisions_settled,
                 ..
             } = &mut *guard;
             needs_interactive_since_ms.retain(|run_id, _| {
+                run_self_refusals.get(run_id).map(String::as_str) == Some(needs_interactive)
+            });
+            needs_interactive_causes.retain(|run_id, _| {
                 run_self_refusals.get(run_id).map(String::as_str) == Some(needs_interactive)
             });
             *decisions_settled = true;
