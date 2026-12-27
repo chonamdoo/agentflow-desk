@@ -338,6 +338,7 @@ mod tests {
             .filter_map(|event| match event {
                 NormalizedProgressEvent::ToolCall(call) => Some(*call),
                 NormalizedProgressEvent::TodoList { .. }
+                | NormalizedProgressEvent::TodoPlanChange(_)
                 | NormalizedProgressEvent::Subagent { .. } => None,
             })
             .collect()
