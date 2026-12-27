@@ -333,6 +333,99 @@ fn connected() -> Shown {
     }
 }
 
+async fn first_run_af_guidance_respects_local_remote_and_scope(
+    screen: &mut Screen<'_>,
+    journey: &Journey,
+) -> Result<(), String> {
+    let state_root = journey.root.join("state");
+    let current_dir = state_root.join("install/current");
+    std::fs::create_dir_all(&current_dir).map_err(|err| err.to_string())?;
+    let scope_path = state_root.join("scope.json");
+    let _ = std::fs::remove_file(&scope_path);
+
+    let report = crate::server_host::BundledAfSyncReport {
+        state_root: Some(state_root.clone()),
+        current_bin_dir: Some(current_dir.clone()),
+        tools_resolve_error: Some("missing helper".to_string()),
+    };
+    let expected_export = crate::first_run_af::format_path_export_line(&current_dir);
+
+    let (local_path, local_scope, local_err) = screen.with_app(|app| {
+        app.first_run_af
+            .set_notice(crate::first_run_af::notice_from_report(&report));
+        let vis = app
+            .first_run_af
+            .visible_for_mode(app.is_cloud_target_selected());
+        (
+            vis.path_export_line.map(str::to_string),
+            vis.show_scope_init,
+            vis.tools_resolve_error.map(str::to_string),
+        )
+    })?;
+    same(
+        "local PATH export line",
+        local_path,
+        Some(expected_export.clone()),
+    )?;
+    same("local missing scope prompt", local_scope, true)?;
+    same(
+        "local tools resolve error",
+        local_err,
+        Some("missing helper".to_string()),
+    )?;
+
+    std::fs::write(
+        &scope_path,
+        r#"{"schema":1,"root":"/sys/fs/cgroup/afdesk","grade":"A"}"#,
+    )
+    .map_err(|err| err.to_string())?;
+    let scope_after_init = screen.with_app(|app| {
+        let is_remote = app.is_cloud_target_selected();
+        app.first_run_af.observe_window_active(false, is_remote);
+        app.first_run_af.observe_window_active(true, is_remote);
+        app.first_run_af.visible_for_mode(is_remote).show_scope_init
+    })?;
+    same(
+        "scope prompt after scope.json exists",
+        scope_after_init,
+        false,
+    )?;
+
+    std::fs::remove_file(&scope_path).map_err(|err| err.to_string())?;
+    let scope_after_delete = screen.with_app(|app| {
+        let is_remote = app.is_cloud_target_selected();
+        app.first_run_af.observe_window_active(false, is_remote);
+        app.first_run_af.observe_window_active(true, is_remote);
+        app.first_run_af.visible_for_mode(is_remote).show_scope_init
+    })?;
+    same(
+        "scope prompt reappears after scope.json deleted",
+        scope_after_delete,
+        true,
+    )?;
+
+    let remote_empty = screen.with_app(|app| {
+        let prev = app.connection_mode.clone();
+        app.connection_mode = ConnectionMode::Remote {
+            destination: "vm.example".to_string(),
+            instance_id: "inst-1".to_string(),
+            local_port: 4317,
+        };
+        let empty = app
+            .first_run_af
+            .visible_for_mode(app.is_cloud_target_selected())
+            .is_empty();
+        app.connection_mode = prev;
+        app.first_run_af.set_notice(None);
+        empty
+    })?;
+    same(
+        "remote mode hides local first-run notice",
+        remote_empty,
+        true,
+    )
+}
+
 async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), String> {
     screen
         .wait_for("the first connection", |app, _| {
@@ -357,6 +450,10 @@ async fn run_journey(screen: &mut Screen<'_>, journey: &Journey) -> Result<(), S
         (
             "plain words for a conversation status",
             plain_words(screen).await,
+        ),
+        (
+            "first-run af guidance respects local, remote, and scope.json",
+            first_run_af_guidance_respects_local_remote_and_scope(screen, journey).await,
         ),
     ];
     let mut lost = 0;

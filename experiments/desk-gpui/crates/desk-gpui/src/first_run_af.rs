@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
@@ -62,7 +62,6 @@ pub(crate) struct FirstRunAfState {
     notice: Option<FirstRunAfNotice>,
     dismissed_path_line: Option<String>,
     session_dismissed_error: Option<String>,
-    session_dismissed_scope: bool,
     last_copied: Option<FirstRunAfCopyTarget>,
     was_window_active: bool,
     prefs_path: Option<PathBuf>,
@@ -79,7 +78,6 @@ impl FirstRunAfState {
             notice,
             dismissed_path_line: prefs.dismissed_path_line,
             session_dismissed_error: None,
-            session_dismissed_scope: false,
             last_copied: None,
             was_window_active: false,
             prefs_path,
@@ -96,14 +94,6 @@ impl FirstRunAfState {
                 .and_then(|n| n.tools_resolve_error.as_deref())
         {
             self.session_dismissed_error = None;
-        }
-        if self.notice.as_ref().and_then(|n| n.state_root.as_deref())
-            != notice.as_ref().and_then(|n| n.state_root.as_deref())
-        {
-            self.session_dismissed_scope = false;
-        }
-        if notice.as_ref().is_some_and(|n| !n.scope_init_missing) {
-            self.session_dismissed_scope = false;
         }
         if self
             .notice
@@ -136,7 +126,7 @@ impl FirstRunAfState {
             .path_export_line
             .as_deref()
             .filter(|line| self.dismissed_path_line.as_deref() != Some(*line));
-        let show_scope_init = notice.scope_init_missing && !self.session_dismissed_scope;
+        let show_scope_init = notice.scope_init_missing;
         let tools_resolve_error = notice
             .tools_resolve_error
             .as_deref()
@@ -196,11 +186,8 @@ impl FirstRunAfState {
         let missing = !is_scope_initialized(state_root);
         let changed = notice.scope_init_missing != missing;
         notice.scope_init_missing = missing;
-        if !missing {
-            self.session_dismissed_scope = false;
-            if self.last_copied == Some(FirstRunAfCopyTarget::ScopeInit) {
-                self.last_copied = None;
-            }
+        if !missing && self.last_copied == Some(FirstRunAfCopyTarget::ScopeInit) {
+            self.last_copied = None;
         }
         changed
     }
@@ -208,7 +195,13 @@ impl FirstRunAfState {
     pub(crate) fn observe_window_active(&mut self, is_active: bool, is_remote: bool) -> bool {
         let became_active = is_active && !self.was_window_active;
         self.was_window_active = is_active;
-        if became_active && !is_remote && self.notice.as_ref().is_some_and(|n| n.scope_init_missing)
+        if became_active
+            && !is_remote
+            && self
+                .notice
+                .as_ref()
+                .and_then(|n| n.state_root.as_deref())
+                .is_some()
         {
             return self.refresh_scope_status();
         }
@@ -231,16 +224,15 @@ pub(crate) fn is_scope_initialized(state_root: &Path) -> bool {
         return false;
     };
     let valid_schema = doc.schema == Some(1);
-    let valid_root = doc
-        .root
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|root| !root.is_empty() && Path::new(root).is_absolute());
-    let valid_grade = doc
-        .grade
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|grade| !grade.is_empty());
+    let valid_root = doc.root.as_deref().is_some_and(|root| {
+        !root.is_empty()
+            && !root.contains('\0')
+            && Path::new(root).is_absolute()
+            && !Path::new(root)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+    });
+    let valid_grade = matches!(doc.grade.as_deref(), Some("A" | "C" | "D"));
     valid_schema && valid_root && valid_grade
 }
 
@@ -269,7 +261,11 @@ pub(crate) fn notice_from_report(report: &BundledAfSyncReport) -> Option<FirstRu
         .map(str::trim)
         .filter(|err| !err.is_empty())
         .map(str::to_string);
-    if path_export_line.is_none() && !scope_init_missing && tools_resolve_error.is_none() {
+    if report.state_root.is_none()
+        && path_export_line.is_none()
+        && !scope_init_missing
+        && tools_resolve_error.is_none()
+    {
         return None;
     }
     Some(FirstRunAfNotice {
@@ -332,9 +328,10 @@ pub(crate) fn save_prefs_atomic(path: &Path, prefs: &FirstRunAfPrefs) -> Result<
     let parent = path
         .parent()
         .context("first-run-af-prefs.json must have a parent directory")?;
+    let created_parent = !parent.exists();
     fs::create_dir_all(parent)?;
     #[cfg(unix)]
-    {
+    if created_parent {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
@@ -609,6 +606,30 @@ mod tests {
 
         write_scope_json(
             &root,
+            r#"{"schema":1,"root":"/sys/fs/cgroup/afdesk","grade":"B"}"#,
+        );
+        assert!(!is_scope_initialized(&root));
+
+        write_scope_json(
+            &root,
+            r#"{"schema":1,"root":"/sys/fs/cgroup/../afdesk","grade":"A"}"#,
+        );
+        assert!(!is_scope_initialized(&root));
+
+        write_scope_json(
+            &root,
+            r#"{"schema":1,"root":" /sys/fs/cgroup/afdesk","grade":"A"}"#,
+        );
+        assert!(!is_scope_initialized(&root));
+
+        write_scope_json(
+            &root,
+            r#"{"schema":1,"root":"/sys/fs/cgroup/afdesk","grade":" A "}"#,
+        );
+        assert!(!is_scope_initialized(&root));
+
+        write_scope_json(
+            &root,
             r#"{"schema":1,"root":"/sys/fs/cgroup/afdesk","grade":"A"}"#,
         );
         assert!(is_scope_initialized(&root));
@@ -616,6 +637,12 @@ mod tests {
         write_scope_json(
             &root,
             r#"{"schema":1,"root":"/sys/fs/cgroup/afdesk","grade":"C"}"#,
+        );
+        assert!(is_scope_initialized(&root));
+
+        write_scope_json(
+            &root,
+            r#"{"schema":1,"root":"/sys/fs/cgroup/afdesk","grade":"D"}"#,
         );
         assert!(is_scope_initialized(&root));
 
@@ -708,6 +735,77 @@ mod tests {
             state.visible_for_mode(false).tools_resolve_error,
             Some("missing helper")
         );
+
+        assert!(!state.observe_window_active(false, false));
+        fs::remove_file(state_root.join("scope.json")).unwrap();
+        assert!(state.observe_window_active(true, false));
+        assert!(state.visible_for_mode(false).show_scope_init);
+
+        assert!(!state.observe_window_active(false, false));
+        write_scope_json(
+            &state_root,
+            r#"{"schema":1,"root":"/sys/fs/cgroup/afdesk","grade":"D"}"#,
+        );
+        assert!(state.observe_window_active(true, false));
+        assert!(!state.visible_for_mode(false).show_scope_init);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn valid_scope_at_startup_reappears_when_deleted_before_window_reactivation() {
+        let root = temp_dir("scope-valid-then-deleted");
+        let state_root = root.join("state");
+        fs::create_dir_all(&state_root).unwrap();
+        write_scope_json(
+            &state_root,
+            r#"{"schema":1,"root":"/sys/fs/cgroup/afdesk","grade":"A"}"#,
+        );
+        let report = BundledAfSyncReport {
+            state_root: Some(state_root.clone()),
+            current_bin_dir: None,
+            tools_resolve_error: None,
+        };
+        let mut state = FirstRunAfState::from_startup(None, Some(&report));
+        assert!(state.visible_for_mode(false).is_empty());
+
+        fs::remove_file(state_root.join("scope.json")).unwrap();
+        assert!(state.observe_window_active(true, false));
+        assert!(state.visible_for_mode(false).show_scope_init);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_prefs_atomic_only_chmods_newly_created_parent_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("prefs-dir-mode");
+        let existing_dir = root.join("existing");
+        fs::create_dir_all(&existing_dir).unwrap();
+        fs::set_permissions(&existing_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        save_prefs_atomic(
+            &existing_dir.join(FIRST_RUN_AF_PREFS_FILE),
+            &FirstRunAfPrefs {
+                dismissed_path_line: Some("export PATH=\"/a:$PATH\"".to_string()),
+            },
+        )
+        .unwrap();
+        let existing_mode = fs::metadata(&existing_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(existing_mode, 0o755);
+
+        let fresh_dir = root.join("fresh");
+        save_prefs_atomic(
+            &fresh_dir.join(FIRST_RUN_AF_PREFS_FILE),
+            &FirstRunAfPrefs {
+                dismissed_path_line: Some("export PATH=\"/b:$PATH\"".to_string()),
+            },
+        )
+        .unwrap();
+        let fresh_mode = fs::metadata(&fresh_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(fresh_mode, 0o700);
 
         let _ = fs::remove_dir_all(&root);
     }

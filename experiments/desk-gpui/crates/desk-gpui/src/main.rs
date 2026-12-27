@@ -3152,6 +3152,14 @@ impl DeskApp {
             || self.args.is_remote_mode()
     }
 
+    fn sync_first_run_af_notice(&mut self) {
+        if !self.is_cloud_target_selected() {
+            let report = server_host::latest_bundled_af_sync_report();
+            self.first_run_af
+                .set_notice(report.as_ref().and_then(first_run_af::notice_from_report));
+        }
+    }
+
     fn current_target_pill_label(&self) -> String {
         if !self.is_cloud_target_selected() {
             return "로컬".to_string();
@@ -10276,11 +10284,7 @@ impl DeskApp {
                 );
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
-                if !is_remote {
-                    let report = server_host::latest_bundled_af_sync_report();
-                    self.first_run_af
-                        .set_notice(report.as_ref().and_then(first_run_af::notice_from_report));
-                }
+                self.sync_first_run_af_notice();
                 let device_id = self.host_alert_device_id();
                 self.surface_state.set_host_resources(
                     &device_id,
@@ -10431,6 +10435,7 @@ impl DeskApp {
             BackendMsg::ServerDiscoveryFailed(err) => {
                 self.previous_problems.reset_connection();
                 self.server_error = Some(err.clone());
+                self.sync_first_run_af_notice();
                 self.surface_state.on_transport_closed(err);
                 self.connect_wizard_modal.update(cx, |modal, cx| {
                     modal.reset_for_reconnect(modal.is_remote, cx);
