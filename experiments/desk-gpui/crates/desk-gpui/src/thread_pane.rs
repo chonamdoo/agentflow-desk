@@ -12672,7 +12672,7 @@ fn render_assistant_message(
     .into_any_element()
 }
 
-fn format_transcript_items(
+pub(crate) fn format_transcript_items(
     items: &[ThreadItemView],
     completion_checks_available: bool,
     display_lang: crate::ui_components::nara::NaraDisplayLang,
@@ -12722,7 +12722,10 @@ fn visible_thread_item_count(items: &[ThreadItemView]) -> usize {
     visible_thread_item_count_for(items, false)
 }
 
-fn visible_thread_item_count_for(items: &[ThreadItemView], show_completion_checks: bool) -> usize {
+pub(crate) fn visible_thread_item_count_for(
+    items: &[ThreadItemView],
+    show_completion_checks: bool,
+) -> usize {
     items
         .iter()
         .filter(|item| is_visible_thread_item_for(item, show_completion_checks))
