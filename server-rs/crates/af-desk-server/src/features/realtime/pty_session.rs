@@ -471,7 +471,7 @@ mod unix_pty {
         terminate_pty_tree_async(root_pid, tty, seed_pids, seed_pgids).await;
         reap_child_process_group(Some(root_pid), Duration::from_millis(50)).await;
         if exit_status.is_none() {
-            let _ = child.kill().await;
+            let _ = child.start_kill();
             exit_status = match tokio::time::timeout(CHILD_EXIT_WAIT_TIMEOUT, child.wait()).await {
                 Ok(Ok(status)) => Some(status),
                 _ => None,
@@ -691,6 +691,8 @@ mod unix_pty {
             if !pre_pids.is_empty() || !pre_pgids.is_empty() {
                 signal_targets(&pre_pids, &pre_pgids, "TERM");
             }
+            drop(pty_read);
+            drop(pty_write);
             let reaped_status = reap_pty_and_descendants(
                 &mut child,
                 pid,
@@ -723,6 +725,8 @@ mod unix_pty {
             let tail = flush_utf8_tail(&mut utf8_tail);
             deliver_output_to_client(&state, tail).await;
         }
+        drop(pty_read);
+        drop(pty_write);
 
         if exit_status.is_none() {
             exit_status = reap_pty_and_descendants(

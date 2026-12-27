@@ -798,6 +798,18 @@ async fn g4_real_interactive_pty_ws_session() {
     )
     .await;
     assert!(size1.contains("24 80"));
+    if !size1
+        .split_once("24 80")
+        .is_some_and(|(_, rest)| rest.contains("$ "))
+    {
+        let _ = collect_pty_output_until(
+            &mut pty_ws,
+            "initial-stty-prompt",
+            "$ ",
+            Duration::from_secs(5),
+        )
+        .await;
+    }
 
     pty_ws
         .send(Message::Text(
