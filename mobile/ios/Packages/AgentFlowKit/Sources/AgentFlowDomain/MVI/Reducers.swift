@@ -3179,6 +3179,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var queueActionMessageId: String? = nil
     public var heldQueuedMessageIds: Set<String> = []
     public var queueNotice: String? = nil
+    public var pendingQueueSendNowWasActive: Bool? = nil
     public var selectedModel: ComposerModel?
     public var activeSendModel: ComposerModel? = nil
     public var composerText: String
@@ -3638,6 +3639,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.queueActionMessageId = nil
                 next.heldQueuedMessageIds = []
                 next.queueNotice = nil
+                next.pendingQueueSendNowWasActive = nil
                 next.composerText = restored.text
                 next.attachments = restored.attachments
                 next.attachedMaterial = restored.attachedMaterial
@@ -3716,12 +3718,16 @@ public struct ProjectSessionReducer: MviReducer {
             next.isDeleted = false
             next.accessState = .accessible
             next.errorMessage = nil
+            let previousSession = next.session
             next.queuedMessages = detail.queuedMessages
             next.heldQueuedMessageIds = next.heldQueuedMessageIds.intersection(Set(detail.queuedMessages.map(\.id)))
             if detail.queuedMessages.isEmpty {
                 next.queueNotice = nil
+            } else if previousSession?.isArchived == true,
+                      !detail.session.isArchived,
+                      !detail.session.isActiveTurn {
+                next.queueNotice = QueuedMessageUnarchiveNotice.messageKo(for: detail.queuedMessages)
             }
-            let previousSession = next.session
             let sameAfRun = next.session?.afRun != nil && next.session?.afRun == detail.session.afRun
             let resolvedCardState: CardState?
             if detail.hasResolvedCardState || detail.session.linkedCardState != nil {
@@ -3850,6 +3856,7 @@ public struct ProjectSessionReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.queueActionMessageId = messageId
+            next.pendingQueueSendNowWasActive = next.session?.isActiveTurn == true || next.isAwaitingReply
             next.queueNotice = nil
             return ReduceResult(state: next, effects: [.postSendQueuedNow(sessionId: next.sessionId, messageId: messageId)])
 
@@ -3893,6 +3900,9 @@ public struct ProjectSessionReducer: MviReducer {
             } else {
                 next.queuedMessages.removeAll { $0.id == messageId }
             }
+            let wasActive = next.pendingQueueSendNowWasActive
+                ?? (next.session?.isActiveTurn == true || next.isAwaitingReply)
+            next.pendingQueueSendNowWasActive = nil
             next.isAwaitingReply = true
             next.awaitingReplyBaselineCount = next.sentMessageCount
             next.awaitingReplyBaselineMessageId = next.lastSentMessage?.id
@@ -3903,7 +3913,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.subagentStopPhases = [:]
             next.expiredSubagentControlIds = []
             next.liveProgressLabel = nil
-            next.queueNotice = "하던 답을 멈추고 보냈어요"
+            next.queueNotice = wasActive ? "하던 답을 멈추고 보냈어요" : "지금 보냈어요"
             next.loadGeneration += 1
             next.isFetching = true
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: sid, generation: next.loadGeneration)])
@@ -3944,6 +3954,7 @@ public struct ProjectSessionReducer: MviReducer {
         case .queuedMessageActionFailed(let sid, let messageId, let code, let message):
             guard next.sessionId == sid else { return ReduceResult(state: next) }
             next.queueActionMessageId = nil
+            next.pendingQueueSendNowWasActive = nil
             let normalized = code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if normalized == "already_sent" {
                 next.queuedMessages.removeAll { $0.id == messageId }

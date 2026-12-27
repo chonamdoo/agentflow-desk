@@ -358,7 +358,7 @@ struct ProjectWorkspace: View {
         .frame(minHeight: AgentFlowComponentSize.controlMd)
         .disabled(!connection.state.canEditWorkspace || action.busy)
         KeyValueCard(rows: [("대화", "\(project.sessions.count)개"), ("확인 필요", "\(project.needsYouCount)개"), ("기본 브랜치", project.defaultBranch ?? "정보 없음")])
-        ProjectWorkspaceTools(project: project, connection: connection)
+        ProjectWorkspaceTools(project: project, connection: connection, projectsStore: store)
             .id(project.id)
             .id(HostDraftScope(connection.state))
         if store.state.serverCapabilities.supportsProjectsMaterials {
@@ -428,9 +428,11 @@ struct ProjectWorkspace: View {
 struct SessionArchiveNotice: Sendable, Equatable {
     let message: String
     let isFailure: Bool
+    var customTitle: String? = nil
 
     var titleKo: String {
-        isFailure ? "작업 폴더 정리 실패" : "보관 결과"
+        if let customTitle, !customTitle.isEmpty { return customTitle }
+        return isFailure ? "작업 폴더 정리 실패" : "보관 결과"
     }
 }
 
@@ -511,23 +513,50 @@ struct SessionActions: View {
 
     private func archive(_ value: Bool) {
         archiveNotice = nil
-        action.runResult(connection, operation: { [session] in
-            try await $0.setArchivedOutcome(value, session: session)
-        }, success: { outcome in
+        let capturedScope = DirectoryScope(connection.state)
+        let targetSession = session
+        action.runResult(connection, operation: { [targetSession] client in
+            let outcome = try await client.setArchivedOutcome(value, session: targetSession)
+            if value {
+                return (outcome, Optional<[QueuedSessionMessage]>.none)
+            }
+            do {
+                let queued = try await client.fetchSessionQueuedMessages(sessionId: targetSession.id)
+                return (outcome, Optional(queued))
+            } catch DomainError.unauthorized {
+                throw DomainError.unauthorized
+            } catch {
+                return (outcome, Optional<[QueuedSessionMessage]>.none)
+            }
+        }, success: { result in
+            guard capturedScope == DirectoryScope(connection.state) else { return }
+            let (outcome, queued) = result
             if value {
                 archivedLocally = true
+                SessionArchiveOutcomeHandler.handle(
+                    outcome,
+                    onArchiveNotice: { notice in
+                        if let onArchiveNotice {
+                            onArchiveNotice(notice)
+                        } else {
+                            archiveNotice = notice
+                        }
+                    },
+                    reload: reload
+                )
+            } else {
+                let banner = QueuedMessageUnarchiveNotice.archiveBannerKo(
+                    sessionTitle: targetSession.title,
+                    messages: queued
+                )
+                let notice = SessionArchiveNotice(message: banner, isFailure: false, customTitle: "보관 해제")
+                if let onArchiveNotice {
+                    onArchiveNotice(notice)
+                } else {
+                    archiveNotice = notice
+                }
+                reload()
             }
-            SessionArchiveOutcomeHandler.handle(
-                outcome,
-                onArchiveNotice: { notice in
-                    if let onArchiveNotice {
-                        onArchiveNotice(notice)
-                    } else {
-                        archiveNotice = notice
-                    }
-                },
-                reload: reload
-            )
         })
     }
 }

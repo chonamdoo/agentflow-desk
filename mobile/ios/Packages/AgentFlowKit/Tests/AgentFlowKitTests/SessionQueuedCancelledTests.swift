@@ -832,6 +832,255 @@ final class SessionQueuedCancelledTests: XCTestCase {
         XCTAssertNotNil(paused.element("session-card-deck"))
         XCTAssertTrue(paused.texts().contains { $0.contains("40초 · 하위 작업 1") })
         XCTAssertFalse(paused.press("session-card-deck-summary"))
+
+        let idleSheet = HostedScreen(
+            SessionQueueSheet(
+                messages: state.queuedMessages,
+                isSessionActive: false,
+                showsActions: true,
+                canAct: true,
+                onSendNow: { _ in },
+                onCancel: { _ in },
+                onClose: {}
+            )
+        )
+        defer { idleSheet.close() }
+        XCTAssertEqual(idleSheet.texts().filter { $0 == SessionQueueSheet.idleHint }.count, 1)
+        XCTAssertFalse(idleSheet.texts().contains(SessionQueueSheet.stopWarning))
+    }
+    #endif
+
+    func testUnarchiveWithQueuedMessagesSetsIdleNoticeAndNeverAutoSends() {
+        let reducer = ProjectSessionReducer()
+        let archived = ProjectSessionSummary(
+            id: "s-unarch",
+            projectId: "p-1",
+            title: "보관됨",
+            status: "idle",
+            archivedAt: "2026-12-27T00:00:00Z"
+        )
+        let unarchived = ProjectSessionSummary(
+            id: "s-unarch",
+            projectId: "p-1",
+            title: "보관됨",
+            status: "idle",
+            archivedAt: nil
+        )
+        let openQueue = [QueuedSessionMessage(id: "q-open", sessionId: "s-unarch", text: "남은 말")]
+        var state = ProjectSessionState(sessionId: "s-unarch", projectName: "P", session: archived, loadGeneration: 2)
+        state.isFetching = true
+
+        let openResult = reducer.reduce(
+            state: state,
+            intent: .loaded(ProjectSessionDetail(session: unarchived, queuedMessages: openQueue), generation: 2)
+        )
+        XCTAssertTrue(openResult.effects.isEmpty)
+        XCTAssertEqual(
+            openResult.state.queueNotice,
+            "보관을 해제했어요. 기다리는 말 1개는 자동으로 보내지 않아요. 하나씩 보내거나 지울 수 있어요."
+        )
+
+        let parkedQueue = [QueuedSessionMessage(id: "q-held", sessionId: "s-unarch", text: "멈춘 말", state: "held")]
+        let parkedResult = reducer.reduce(
+            state: state,
+            intent: .loaded(ProjectSessionDetail(session: unarchived, queuedMessages: parkedQueue), generation: 2)
+        )
+        XCTAssertTrue(parkedResult.effects.isEmpty)
+        XCTAssertEqual(
+            parkedResult.state.queueNotice,
+            "보관을 해제했어요. 기다리는 말 1개는 휴대폰 권한이 바뀌어 멈춰 있어요. 컴퓨터에서 보내거나 지워 주세요."
+        )
+
+        let mixedQueue = [
+            QueuedSessionMessage(id: "q-open", sessionId: "s-unarch", text: "남은 말"),
+            QueuedSessionMessage(id: "q-held", sessionId: "s-unarch", text: "멈춘 말", state: "held")
+        ]
+        let mixedResult = reducer.reduce(
+            state: state,
+            intent: .loaded(ProjectSessionDetail(session: unarchived, queuedMessages: mixedQueue), generation: 2)
+        )
+        XCTAssertTrue(mixedResult.effects.isEmpty)
+        XCTAssertEqual(
+            mixedResult.state.queueNotice,
+            "보관을 해제했어요. 기다리는 말 2개는 자동으로 보내지 않아요. 이 중 1개는 휴대폰 권한이 바뀌어 멈춰 있어 컴퓨터에서 보내거나 지워 주세요."
+        )
+        XCTAssertEqual(
+            QueuedMessageUnarchiveNotice.archiveBannerKo(sessionTitle: "작업", messages: nil),
+            "작업 대화의 보관을 해제했어요. 기다리는 말이 있는지 확인하지 못했어요."
+        )
+        XCTAssertEqual(
+            QueuedMessageUnarchiveNotice.archiveBannerKo(sessionTitle: "작업", messages: []),
+            "작업 대화의 보관을 해제했어요."
+        )
+
+        let tappedIdle = reducer.reduce(
+            state: openResult.state,
+            intent: .sendQueuedMessageNow(messageId: "q-open")
+        )
+        var flippedActive = tappedIdle.state
+        flippedActive.session = ProjectSessionSummary(id: "s-unarch", projectId: "p-1", title: "실행 중", status: "running")
+        let sentIdle = reducer.reduce(
+            state: flippedActive,
+            intent: .queuedMessageSentNow(sessionId: "s-unarch", messageId: "q-open", remaining: [])
+        )
+        XCTAssertEqual(sentIdle.state.queueNotice, "지금 보냈어요")
+
+        var activeState = openResult.state
+        activeState.session = ProjectSessionSummary(id: "s-unarch", projectId: "p-1", title: "실행 중", status: "running")
+        let tappedActive = reducer.reduce(
+            state: activeState,
+            intent: .sendQueuedMessageNow(messageId: "q-open")
+        )
+        var flippedIdle = tappedActive.state
+        flippedIdle.session = unarchived
+        let sentActive = reducer.reduce(
+            state: flippedIdle,
+            intent: .queuedMessageSentNow(sessionId: "s-unarch", messageId: "q-open", remaining: [])
+        )
+        XCTAssertEqual(sentActive.state.queueNotice, "하던 답을 멈추고 보냈어요")
+    }
+
+    func testPromoteAndRestoreGatesEnforceCapabilitiesReadonlyAndMode() {
+        let caps = PhaseBServerCapabilities.allAvailable
+        let everyday = ProjectSessionSummary(
+            id: "s-ev",
+            projectId: "",
+            title: "생각",
+            status: "idle",
+            sessionMode: "ideation"
+        )
+        let projectSession = ProjectSessionSummary(
+            id: "s-proj",
+            projectId: "p-1",
+            title: "코딩",
+            status: "idle"
+        )
+        let runningSession = ProjectSessionSummary(
+            id: "s-run",
+            projectId: "p-1",
+            title: "실행 중",
+            status: "running"
+        )
+        let readOnlySession = ProjectSessionSummary(
+            id: "s-ro",
+            projectId: "p-1",
+            title: "읽기",
+            status: "idle",
+            autonomy: SessionAutonomy(requested: "read_only", effective: "read_only")
+        )
+        let afRunSession = ProjectSessionSummary(
+            id: "s-af",
+            projectId: "p-1",
+            title: "실행 관리",
+            status: "idle",
+            afRun: "run-1"
+        )
+        let sideChatSession = ProjectSessionSummary(
+            id: "s-side",
+            projectId: "p-1",
+            title: "곁가지",
+            status: "idle",
+            isSideChat: true
+        )
+
+        XCTAssertTrue(SessionPromoteGate.canPromote(scope: .standard, capabilities: caps, isDisconnected: false, session: everyday))
+        XCTAssertNotNil(SessionPromoteGate.blockReasonKo(scope: .readonly, capabilities: caps, isDisconnected: false, session: everyday))
+        XCTAssertNotNil(SessionPromoteGate.blockReasonKo(scope: .standard, capabilities: .unavailable, isDisconnected: false, session: everyday))
+        XCTAssertNotNil(SessionPromoteGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: true, session: everyday))
+        XCTAssertNotNil(SessionPromoteGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: false, session: projectSession))
+
+        XCTAssertNil(SessionRestoreGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: false, session: projectSession))
+        XCTAssertNotNil(SessionRestoreGate.blockReasonKo(scope: .readonly, capabilities: caps, isDisconnected: false, session: projectSession))
+        XCTAssertNotNil(SessionRestoreGate.blockReasonKo(scope: .standard, capabilities: .unavailable, isDisconnected: false, session: projectSession))
+        XCTAssertNotNil(SessionRestoreGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: true, session: projectSession))
+        XCTAssertNotNil(SessionRestoreGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: false, session: runningSession))
+        XCTAssertNotNil(SessionRestoreGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: false, session: readOnlySession))
+        XCTAssertNotNil(SessionRestoreGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: false, session: afRunSession))
+        XCTAssertNotNil(SessionRestoreGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: false, session: sideChatSession))
+        XCTAssertNotNil(SessionRestoreGate.blockReasonKo(scope: .standard, capabilities: caps, isDisconnected: false, session: everyday))
+        XCTAssertEqual(
+            SessionPromoteGate.errorMessageKo(for: DomainError.serverRefused(code: "invalid_session_mode", message: "English raw error")),
+            "일반·아이디어·문서 대화만 서버 노트나 PRD로 저장할 수 있어요."
+        )
+        XCTAssertEqual(
+            SessionRestoreGate.errorMessageKo(for: DomainError.serverRefused(code: "checkpoint_not_found", message: "English raw error")),
+            "선택한 체크포인트를 찾지 못했어요."
+        )
+        XCTAssertTrue(SessionRestoreRequest(index: 0).isValid)
+        XCTAssertTrue(SessionRestoreRequest(turnId: "turn-1").isValid)
+        XCTAssertFalse(SessionRestoreRequest(index: -1).isValid)
+        XCTAssertEqual(
+            SessionRestoreGate.successMessageKo(for: SessionRestoreOutcome(index: 0, restored: ["a.txt"], deleted: ["b.txt"])),
+            "파일 2개를 되돌렸어요"
+        )
+    }
+
+    func testSnapshotMapperExtractsUnlinkedEverydaySessionsForPromote() throws {
+        let json = """
+        {
+          "projects": [{"id": "p-1", "path": "/tmp/p1", "name": "P1"}],
+          "sessions": [
+            {"id": "s-ev-live", "projectId": "", "title": "아이디어", "status": "idle", "role": "agent", "sessionMode": "ideation"},
+            {"id": "s-ev-arch", "projectId": "", "title": "보관됨", "status": "idle", "role": "agent", "sessionMode": "doc", "archivedAt": "2026-12-27T00:00:00Z"},
+            {"id": "s-proj", "projectId": "p-1", "title": "코딩", "status": "idle", "role": "agent"}
+          ]
+        }
+        """
+        let snapshot = try JSONDecoder().decode(SnapshotResponseDTO.self, from: Data(json.utf8))
+        let projects = DtoMapper.mapRegisteredProjects(snapshot)
+        let everyday = DtoMapper.mapEverydaySessions(snapshot)
+        XCTAssertEqual(projects.first?.sessions.map(\.id), ["s-proj"])
+        XCTAssertEqual(everyday.map(\.id), ["s-ev-live"])
+        XCTAssertTrue(
+            SessionPromoteGate.canPromote(
+                scope: .standard,
+                capabilities: .allAvailable,
+                isDisconnected: false,
+                session: everyday.first
+            )
+        )
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testIdleSessionHidesHoldButtonInQueueControls() throws {
+        let idle = ProjectSessionSummary(id: "s-idle", projectId: "p-1", title: "유휴", status: "idle", provider: "codex")
+        var state = ProjectSessionState(sessionId: "s-idle", projectName: "P", session: idle)
+        state.queuedMessages = [QueuedSessionMessage(id: "q-1", sessionId: "s-idle", text: "남은 말")]
+        let store = ProjectSessionStore(initialState: state, reducer: ProjectSessionReducer()) { _, _ in }
+        let idleScreen = HostedScreen(
+            ProjectSessionView(
+                sessionId: "s-idle",
+                projectName: "P",
+                initialTitle: "유휴",
+                store: store,
+                cachedSession: idle,
+                sessionScope: .standard
+            )
+        )
+        defer { idleScreen.close() }
+        XCTAssertNotNil(idleScreen.element("session-queue-send-now"))
+        XCTAssertNotNil(idleScreen.element("session-queue-cancel"))
+        XCTAssertNil(idleScreen.element("session-queue-hold"))
+        XCTAssertTrue(idleScreen.shows(SessionQueueSheet.idleHint))
+
+        let active = ProjectSessionSummary(id: "s-run", projectId: "p-1", title: "실행", status: "running", provider: "codex")
+        var activeState = ProjectSessionState(sessionId: "s-run", projectName: "P", session: active)
+        activeState.queuedMessages = [QueuedSessionMessage(id: "q-2", sessionId: "s-run", text: "대기 말")]
+        let activeStore = ProjectSessionStore(initialState: activeState, reducer: ProjectSessionReducer()) { _, _ in }
+        let activeScreen = HostedScreen(
+            ProjectSessionView(
+                sessionId: "s-run",
+                projectName: "P",
+                initialTitle: "실행",
+                store: activeStore,
+                cachedSession: active,
+                sessionScope: .standard
+            )
+        )
+        defer { activeScreen.close() }
+        XCTAssertNotNil(activeScreen.element("session-queue-hold"))
+        XCTAssertTrue(activeScreen.shows(SessionQueueSheet.stopWarning))
     }
     #endif
 }
