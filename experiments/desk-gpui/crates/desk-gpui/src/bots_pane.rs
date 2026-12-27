@@ -6167,18 +6167,6 @@ impl BotsPane {
         cx.notify();
     }
 
-    pub(crate) fn finish_room_members_save(&mut self, succeeded: bool) {
-        if !self.room_members_saving {
-            return;
-        }
-        self.room_members_saving = false;
-        if succeeded {
-            self.room_members_editor_open = false;
-            self.room_members_editor_room_id = None;
-            self.room_members_draft_ids.clear();
-        }
-    }
-
     fn toggle_room_members_editor(&mut self, room: &RoomSummary, cx: &mut Context<Self>) {
         if self.room_members_editor_open
             && self.room_members_editor_room_id.as_deref() == Some(room.room_id.as_str())
@@ -23035,7 +23023,6 @@ pub fn toggle_room_member_id(member_ids: &mut Vec<String>, bot_id: &str) {
     }
 }
 
-<<<<<<< HEAD
 fn is_room_members_saving(saving: &HashMap<String, u64>, room_id: &str) -> bool {
     saving.contains_key(room_id)
 }
@@ -23056,9 +23043,7 @@ fn editor_targets_removed_room(editor_room_id: Option<&str>, rooms: &[RoomSummar
     editor_room_id.is_some_and(|rid| !rooms.iter().any(|r| r.room_id == rid))
 }
 
-=======
 #[cfg(test)]
->>>>>>> 5f9f3f57b9 (fix(mac): wire af_bound payload, fix queue test kind key, gate test helper, and rustfmt)
 pub fn build_update_room_members_request(member_ids: &[String]) -> Option<UpdateRoomRequest> {
     build_update_room_members_request_inner(member_ids, None, None)
 }

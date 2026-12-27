@@ -317,17 +317,17 @@ fn render_tool_approval_inbox_card(
     palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
 ) -> gpui::Div {
-    let busy = pane.busy_tool_approval_id.as_deref() == Some(approval.approval_id.as_str())
-        || pane.actions_blocked();
+    let busy = pane.is_tool_approval_busy(&approval.approval_id) || pane.tool_actions_blocked();
     let (approve_bg, approve_fg) = primary_action_style(palette, !busy);
     let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
     let risk_label = format!("위험 {}", approval.risk_level.label_ko());
-    let input_preview = serde_json::to_string(&approval.tool_input).unwrap_or_default();
+    let input_preview =
+        crate::thread_pane::session_tool_approvals::format_tool_input_preview(&approval.tool_input);
     let deny_record = approval.clone();
     let allow_record = approval.clone();
     let aid_busy_deny = approval.approval_id.clone();
     let aid_busy_allow = approval.approval_id.clone();
-    let card_notice = pane.connection.notice();
+    let needs_check = pane.connection.tools_need_check();
     amber_rimmed_card(palette)
         .w_full()
         .min_w_0()
@@ -354,12 +354,8 @@ fn render_tool_approval_inbox_card(
                 )
                 .child(status_pill(
                     palette,
-                    if card_notice.is_some() {
-                        NEEDS_CHECK.glyph
-                    } else {
-                        ""
-                    },
-                    if card_notice.is_some() {
+                    if needs_check { NEEDS_CHECK.glyph } else { "" },
+                    if needs_check {
                         NEEDS_CHECK.label.to_string()
                     } else {
                         risk_label
@@ -375,10 +371,9 @@ fn render_tool_approval_inbox_card(
                 .text_color(rgb(palette.fg2))
                 .child(input_preview),
         )
-        .children(render_recheck(
+        .children(inbox_connection::render_tool_recheck(
             ("inbox-tool-approval-recheck", ix),
             pane,
-            false,
             palette,
             cx,
         ))
@@ -404,12 +399,9 @@ fn render_tool_approval_inbox_card(
                         .when(!busy, |d| {
                             d.cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.busy_tool_approval_id.is_some()
-                                        || this.actions_blocked()
-                                    {
+                                    if !this.try_begin_tool_approval(&aid_busy_deny) {
                                         return;
                                     }
-                                    this.busy_tool_approval_id = Some(aid_busy_deny.clone());
                                     (this.on_decide_tool_approval)(deny_record.clone(), false);
                                     cx.notify();
                                 }))
@@ -430,12 +422,9 @@ fn render_tool_approval_inbox_card(
                         .when(!busy, |d| {
                             d.cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.busy_tool_approval_id.is_some()
-                                        || this.actions_blocked()
-                                    {
+                                    if !this.try_begin_tool_approval(&aid_busy_allow) {
                                         return;
                                     }
-                                    this.busy_tool_approval_id = Some(aid_busy_allow.clone());
                                     (this.on_decide_tool_approval)(allow_record.clone(), true);
                                     cx.notify();
                                 }))
@@ -496,6 +485,7 @@ pub struct InboxPane {
     pub bot_approvals: Vec<BotApprovalCard>,
     pub tool_approvals: Vec<SessionToolApprovalRecord>,
     pub busy_tool_approval_id: Option<String>,
+    pub shared_in_flight_tool_approvals: Arc<Mutex<HashSet<String>>>,
     pub selected_bot_question_options: HashMap<String, String>,
     pub question_metas: HashMap<String, SessionQuestionMeta>,
     pub malformed_question_ids: HashSet<String>,
@@ -547,6 +537,7 @@ impl InboxPane {
             bot_approvals: Vec::new(),
             tool_approvals: Vec::new(),
             busy_tool_approval_id: None,
+            shared_in_flight_tool_approvals: Arc::new(Mutex::new(HashSet::new())),
             selected_bot_question_options: HashMap::new(),
             question_metas: HashMap::new(),
             malformed_question_ids: HashSet::new(),
@@ -591,6 +582,45 @@ impl InboxPane {
     pub fn with_tool_approval_decide_handler(mut self, handler: ToolApprovalDecideHandler) -> Self {
         self.on_decide_tool_approval = handler;
         self
+    }
+
+    pub fn with_shared_tool_approval_in_flight(
+        mut self,
+        shared: Arc<Mutex<HashSet<String>>>,
+    ) -> Self {
+        self.shared_in_flight_tool_approvals = shared;
+        self
+    }
+
+    pub fn is_tool_approval_busy(&self, approval_id: &str) -> bool {
+        self.busy_tool_approval_id.as_deref() == Some(approval_id)
+            || self
+                .shared_in_flight_tool_approvals
+                .lock()
+                .ok()
+                .is_some_and(|ids| ids.contains(approval_id))
+    }
+
+    pub fn try_begin_tool_approval(&mut self, approval_id: &str) -> bool {
+        if self.busy_tool_approval_id.is_some() || self.tool_actions_blocked() {
+            return false;
+        }
+        if let Ok(mut shared) = self.shared_in_flight_tool_approvals.lock()
+            && !shared.insert(approval_id.to_string())
+        {
+            return false;
+        }
+        self.busy_tool_approval_id = Some(approval_id.to_string());
+        true
+    }
+
+    pub fn finish_tool_approval(&mut self, approval_id: &str) {
+        if let Ok(mut shared) = self.shared_in_flight_tool_approvals.lock() {
+            shared.remove(approval_id);
+        }
+        if self.busy_tool_approval_id.as_deref() == Some(approval_id) {
+            self.busy_tool_approval_id = None;
+        }
     }
 
     pub fn with_attach_retry_handler(mut self, handler: AttachRetryHandler) -> Self {
@@ -870,19 +900,29 @@ impl InboxPane {
             .into_iter()
             .filter(|a| a.status == ToolApprovalStatus::Pending)
             .collect();
-        if let Some(busy_id) = &self.busy_tool_approval_id
-            && !self
+        if let Some(busy_id) = &self.busy_tool_approval_id {
+            let still_pending = self
                 .tool_approvals
                 .iter()
-                .any(|a| &a.approval_id == busy_id)
-        {
-            self.busy_tool_approval_id = None;
+                .any(|a| &a.approval_id == busy_id);
+            let still_shared = self
+                .shared_in_flight_tool_approvals
+                .lock()
+                .ok()
+                .is_some_and(|ids| ids.contains(busy_id));
+            if !still_pending && !still_shared {
+                self.busy_tool_approval_id = None;
+            }
         }
     }
 
     pub(crate) fn clear_tool_approvals_on_disconnect(&mut self) {
         self.tool_approvals.clear();
-        self.busy_tool_approval_id = None;
+        if let Some(busy_id) = self.busy_tool_approval_id.take()
+            && let Ok(mut shared) = self.shared_in_flight_tool_approvals.lock()
+        {
+            shared.remove(&busy_id);
+        }
         self.busy_item_id = None;
         self.bot_action_busy = false;
         self.error_message = None;

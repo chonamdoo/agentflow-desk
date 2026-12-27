@@ -6,7 +6,7 @@ use gpui::{
 
 use crate::bots_pane::{
     BotsComposerPaste, BotsCopySelection, BotsCutSelection, BotsPane, BotsSelectAll,
-    build_update_room_members_request,
+    build_update_room_members_request_with_context,
 };
 use crate::features::qa::browser_field::BrowserField;
 use crate::theme::{ThemeMode, ThemePalette, space, type_scale};
@@ -24,6 +24,8 @@ pub(crate) struct RoomNameEdit {
     field: Entity<BrowserField>,
     opened_name: String,
     opened_members: Vec<String>,
+    opened_coordinator_id: Option<String>,
+    opened_turn_seq: i64,
 }
 
 impl RoomNameEdit {
@@ -38,6 +40,8 @@ impl RoomNameEdit {
             field,
             opened_name: room.name.clone(),
             opened_members: room.member_bot_ids(),
+            opened_coordinator_id: room.coordinator_bot_id.clone(),
+            opened_turn_seq: room.turn_seq,
         }
     }
 
@@ -51,7 +55,12 @@ impl RoomNameEdit {
 
     pub(crate) fn edit(&self, members: &[String], cx: &Context<BotsPane>) -> RoomEdit {
         room_edit(
-            (&self.opened_name, &self.opened_members),
+            (
+                &self.opened_name,
+                &self.opened_members,
+                self.opened_coordinator_id.as_deref(),
+                self.opened_turn_seq,
+            ),
             self.field.read(cx).text(),
             members,
         )
@@ -100,15 +109,23 @@ fn shortcut(
     });
 }
 
-fn room_edit(opened: (&str, &[String]), typed_name: &str, members: &[String]) -> RoomEdit {
-    let (opened_name, opened_members) = opened;
+fn room_edit(
+    opened: (&str, &[String], Option<&str>, i64),
+    typed_name: &str,
+    members: &[String],
+) -> RoomEdit {
+    let (opened_name, opened_members, opened_coordinator_id, opened_turn_seq) = opened;
     let name = typed_name.trim();
     if name.is_empty() {
         return RoomEdit::NameMissing;
     }
     let mut request = if members == opened_members {
         UpdateRoomRequest::default()
-    } else if let Some(request) = build_update_room_members_request(members) {
+    } else if let Some(request) = build_update_room_members_request_with_context(
+        members,
+        opened_coordinator_id,
+        opened_turn_seq,
+    ) {
         request
     } else {
         return RoomEdit::NoMembers;
@@ -133,35 +150,45 @@ mod tests {
     fn only_what_changed_is_sent() {
         let opened = list(&["a", "b"]);
         let sent = |name: &str, members: &[&str]| match room_edit(
-            ("배포 팀", &opened),
+            ("배포 팀", &opened, Some("a"), 7),
             name,
             &list(members),
         ) {
-            RoomEdit::Send(req) => Some((req.name, req.member_bot_ids, req.coordinator_bot_id)),
+            RoomEdit::Send(req) => Some((
+                req.name,
+                req.member_bot_ids,
+                req.coordinator_bot_id,
+                req.turn_seq,
+            )),
             _ => None,
         };
         assert_eq!(
             sent("  출시 팀 ", &["a", "b"]),
-            Some((Some("출시 팀".to_string()), None, None))
+            Some((Some("출시 팀".to_string()), None, None, None))
         );
         assert_eq!(
             sent("배포 팀", &["b", "a"]),
-            Some((None, Some(list(&["b", "a"])), None))
+            Some((None, Some(list(&["b", "a"])), None, Some(7)))
         );
         assert_eq!(
             sent("출시 팀", &["b"]),
-            Some((Some("출시 팀".to_string()), Some(list(&["b"])), None))
+            Some((
+                Some("출시 팀".to_string()),
+                Some(list(&["b"])),
+                Some("b".to_string()),
+                Some(7)
+            ))
         );
         assert!(matches!(
-            room_edit(("배포 팀", &opened), "배포 팀 ", &opened),
+            room_edit(("배포 팀", &opened, Some("a"), 7), "배포 팀 ", &opened),
             RoomEdit::Unchanged
         ));
         assert!(matches!(
-            room_edit(("배포 팀", &opened), "  ", &list(&["b"])),
+            room_edit(("배포 팀", &opened, Some("a"), 7), "  ", &list(&["b"])),
             RoomEdit::NameMissing
         ));
         assert!(matches!(
-            room_edit(("배포 팀", &opened), "배포 팀", &[]),
+            room_edit(("배포 팀", &opened, Some("a"), 7), "배포 팀", &[]),
             RoomEdit::NoMembers
         ));
     }

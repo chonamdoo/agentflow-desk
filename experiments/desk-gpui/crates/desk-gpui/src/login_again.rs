@@ -22,7 +22,12 @@ const SECRET_NAMES: [&str; 8] = [
     "apikey",
 ];
 const LONG_SECRET_CHARS: usize = 24;
-const SECRET_MASK: &str = "[REDACTED]";
+pub(crate) const SECRET_MASK: &str = "[REDACTED]";
+
+pub(crate) fn is_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    SECRET_NAMES.iter().any(|name| lower.contains(*name))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoginOpenRequest {
@@ -182,7 +187,7 @@ enum Hide {
     Line,
 }
 
-fn mask_secrets(text: &str) -> String {
+pub(crate) fn mask_secrets(text: &str) -> String {
     let in_word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+');
     let mut out = String::with_capacity(text.len());
     let mut rest = text;

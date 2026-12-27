@@ -1239,24 +1239,6 @@ impl DeskClient {
         self.post_url_json(url, &body).await
     }
 
-    pub async fn steer_session(
-        &self,
-        session_id: &str,
-        text: &str,
-        attachments: &[MessageAttachment],
-        model_selection: Option<&SendMessageModelSelection>,
-        recall: Option<&crate::recall::RecallSelection>,
-    ) -> Result<SendMessageResponse, DeskError> {
-        let url = self.session_url(session_id, "steer")?;
-        let body = SendMessageBody {
-            input: SendMessageInput { text, attachments },
-            when_busy: WhenBusy::Steer,
-            model_selection,
-            recall,
-        };
-        self.post_url_json(url, &body).await
-    }
-
     pub async fn list_session_queue(
         &self,
         session_id: &str,

@@ -164,6 +164,54 @@ fn only_a_bound_run_or_an_af_id_counts_as_bound() {
 }
 
 #[test]
+fn tool_input_masks_secrets_and_caps_preview_length() {
+    let mut rec = record("secret-1", "pending");
+    rec.tool_input = json!({
+        "command": "curl -H 'Authorization: Bearer sk-super-secret-value-123456' https://example.com",
+        "apiKey": "my-api-key-value",
+        "nested": {
+            "token": "tok-123",
+            "password": "pw-456",
+            "cookie": "sid=cookie-789",
+            "secret": "sec-000",
+            "note": "safe-value"
+        }
+    });
+    let body = body_of(&rec);
+    let preview = format_tool_input_preview(&rec.tool_input);
+    for text in [&body, &preview] {
+        assert!(!text.contains("sk-super-secret-value-123456"));
+        assert!(!text.contains("my-api-key-value"));
+        assert!(!text.contains("tok-123"));
+        assert!(!text.contains("pw-456"));
+        assert!(!text.contains("cookie-789"));
+        assert!(!text.contains("sec-000"));
+        assert!(text.contains(SECRET_MASK));
+        assert!(text.contains("safe-value"));
+    }
+
+    let long_input = json!({ "command": "a".repeat(BODY_CHAR_LIMIT + 500) });
+    let truncated = format_tool_input_preview(&long_input);
+    assert!(truncated.contains("… 가려진"));
+    assert!(truncated.chars().count() < BODY_CHAR_LIMIT + 40);
+}
+
+#[test]
+fn shared_deciding_lock_blocks_duplicate_submit_across_surfaces() {
+    let shared = Arc::new(Mutex::new(HashSet::new()));
+    let mut approvals = opened(vec![record("shared-a", "pending")]);
+    approvals.set_shared_deciding(shared.clone());
+    shared.lock().expect("lock").insert("shared-a".to_string());
+    assert!(approvals.begin(&item("shared-a"), true).is_none());
+    let card = only_card(&approvals);
+    assert!(locked(&card));
+    assert_eq!(card.notice, Some(SENDING));
+    shared.lock().expect("lock").remove("shared-a");
+    assert!(approvals.begin(&item("shared-a"), true).is_some());
+    assert!(shared.lock().expect("lock").contains("shared-a"));
+}
+
+#[test]
 fn leaving_and_coming_back_does_not_let_a_second_answer_out() {
     let mut approvals = opened(vec![record("a", "pending")]);
     let sent = approvals.begin(&item("a"), true).expect("sent");

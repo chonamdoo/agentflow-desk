@@ -7,6 +7,7 @@ use desk_protocol::{AuthCredential, DeskClient};
 use super::chat_transport::server_identity;
 use super::{BackendController, BackendMsg, ConnectionMode, refresh_connection_snapshot};
 use crate::inbox_pane::inbox_connection::InboxRecheck;
+use crate::thread_pane::session_tool_approvals::ToolApprovalFailure;
 
 const ATTEMPTS: u32 = 5;
 const PAUSE: Duration = Duration::from_millis(400);
@@ -48,10 +49,11 @@ impl BackendController {
                     tokio::time::sleep(PAUSE).await;
                 }
                 let scope = Some((active_connection.as_ref(), connection));
-                let (snapshot, records, cards) = tokio::join!(
+                let (snapshot, records, cards, tool_list) = tokio::join!(
                     refresh_connection_snapshot(&client, &rt_slot, &ui_tx, scope),
                     client.list_inbox(),
                     client.read_bot_approvals(),
+                    client.list_tool_approvals(None, Some("pending")),
                 );
                 let (true, Ok(records)) = (snapshot, records) else {
                     continue;
@@ -65,7 +67,20 @@ impl BackendController {
                     }
                     Err(_) => None,
                 };
-                result = InboxRecheck::Read { records, bots };
+                let tools = match tool_list {
+                    Ok(items) => Some(items),
+                    Err(err)
+                        if ToolApprovalFailure::from(&err) == ToolApprovalFailure::Unsupported =>
+                    {
+                        Some(Vec::new())
+                    }
+                    Err(_) => None,
+                };
+                result = InboxRecheck::Read {
+                    records,
+                    bots,
+                    tools,
+                };
                 break;
             }
             let _ = tx.send(BackendMsg::InboxRechecked { round, result }).await;

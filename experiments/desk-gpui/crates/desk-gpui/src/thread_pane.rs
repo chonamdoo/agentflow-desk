@@ -2054,11 +2054,11 @@ pub type SideChatHandler = Arc<
         + Sync,
 >;
 
-/// Callback invoked when the user triggers `/compact` from the thread composer.
 pub type ToolApprovalDecideHandler = Arc<dyn Fn(SessionToolApprovalRecord, bool) + Send + Sync>;
 pub type QueueMessageHandler = Arc<dyn Fn(String, String) + Send + Sync>;
 pub type QueueEditHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
 
+/// Callback invoked when the user triggers `/compact` from the thread composer.
 pub type CompactSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
 
 pub type UpdateSessionCompactionHandler = Arc<dyn Fn(String, UpdateSessionRequest) + Send + Sync>;
@@ -4687,6 +4687,10 @@ impl ThreadPane {
         self.on_decide_tool_approval = Some(handler);
     }
 
+    pub fn set_shared_tool_approval_deciding(&mut self, shared: Arc<Mutex<HashSet<String>>>) {
+        self.tool_approvals.set_shared_deciding(shared);
+    }
+
     pub fn set_on_queue_handlers(
         &mut self,
         on_send_now: QueueMessageHandler,
@@ -4759,6 +4763,7 @@ impl ThreadPane {
     pub fn clear_tool_approvals_and_queue_on_disconnect(&mut self) {
         self.tool_approvals.clear_for_disconnect();
         self.inbox_notice = None;
+        self.cancel_queue_edit();
         self.clear_queue_state();
     }
 
@@ -4812,11 +4817,10 @@ impl ThreadPane {
         if self.session_id.as_deref() != Some(sid) {
             return;
         }
+        let cancel_edit =
+            should_cancel_queue_edit_after_load(self.queue_editing_message_id.as_deref(), &msgs);
         self.queued_messages = msgs;
-        self.busy_queue_message_id = None;
-        if let Some(edit_id) = &self.queue_editing_message_id
-            && !self.queued_messages.iter().any(|m| &m.id == edit_id)
-        {
+        if cancel_edit {
             self.cancel_queue_edit();
         }
     }
@@ -4824,16 +4828,24 @@ impl ThreadPane {
     pub fn apply_queue_action_result(
         &mut self,
         sid: &str,
+        message_id: &str,
         result: Result<Vec<QueuedMessageRecord>, String>,
     ) {
         if self.session_id.as_deref() != Some(sid) {
             return;
         }
-        self.busy_queue_message_id = None;
+        if self.busy_queue_message_id.as_deref() == Some(message_id) {
+            self.busy_queue_message_id = None;
+        }
         match result {
             Ok(msgs) => {
+                let cancel_edit = should_cancel_queue_edit_after_action(
+                    self.queue_editing_message_id.as_deref(),
+                    message_id,
+                    &msgs,
+                );
                 self.queued_messages = msgs;
-                if self.queue_editing_message_id.is_some() {
+                if cancel_edit {
                     self.cancel_queue_edit();
                 }
             }
@@ -4855,12 +4867,12 @@ impl ThreadPane {
     }
 
     pub fn cancel_queue_edit(&mut self) {
-        self.queue_editing_message_id = None;
-        if let Some(saved) = self.queue_saved_composer_text.take() {
-            self.composer.clear();
-            self.composer.replace_text_in_range(None, &saved);
-            self.composer_scroll_y = px(0.0);
-        }
+        restore_queue_edit_draft(
+            &mut self.queue_editing_message_id,
+            &mut self.queue_saved_composer_text,
+            &mut self.composer,
+        );
+        self.composer_scroll_y = px(0.0);
     }
 
     pub fn clear_queue_state(&mut self) {
@@ -5877,6 +5889,7 @@ impl ThreadPane {
 
     pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
         self.composer_drag.end_drag();
+        self.cancel_queue_edit();
         let chat = self.outbox.fresh_chat();
         self.select_chat(chat);
         self.draft_project = (self.capture_start)().project_id;
@@ -6388,6 +6401,7 @@ impl ThreadPane {
         self.new_task_project_name = None;
         let changed = self.session_id.as_deref() != Some(sid);
         if changed {
+            self.cancel_queue_edit();
             self.select_chat(Chat::Existing(Arc::from(sid)));
         }
         self.session_id = Some(sid.to_string());
@@ -18835,5 +18849,77 @@ mod tests {
             None,
             None,
         ));
+    }
+
+    #[test]
+    fn queue_edit_action_on_other_message_preserves_active_edit() {
+        let msg_a = QueuedMessageRecord {
+            id: "q-a".to_string(),
+            session_id: "s-1".to_string(),
+            input: serde_json::json!({ "text": "메시지 A" }),
+            sender: None,
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            editable: Some(true),
+        };
+        assert!(!should_cancel_queue_edit_after_action(
+            Some("q-a"),
+            "q-b",
+            std::slice::from_ref(&msg_a),
+        ));
+        assert!(should_cancel_queue_edit_after_action(
+            Some("q-a"),
+            "q-a",
+            std::slice::from_ref(&msg_a),
+        ));
+        assert!(should_cancel_queue_edit_after_action(
+            Some("q-a"),
+            "q-b",
+            &[],
+        ));
+        assert!(!should_cancel_queue_edit_after_load(
+            Some("q-a"),
+            std::slice::from_ref(&msg_a),
+        ));
+        assert!(should_cancel_queue_edit_after_load(Some("q-a"), &[]));
+    }
+
+    #[test]
+    fn queue_edit_cancel_restores_original_composer_draft() {
+        let mut editing_id = Some("q-a".to_string());
+        let mut saved = Some("원래 초안".to_string());
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "수정 중인 대기 메시지");
+        restore_queue_edit_draft(&mut editing_id, &mut saved, &mut composer);
+        assert!(editing_id.is_none());
+        assert!(saved.is_none());
+        assert_eq!(composer.text(), "원래 초안");
+    }
+}
+
+fn should_cancel_queue_edit_after_load(
+    editing_id: Option<&str>,
+    next_messages: &[QueuedMessageRecord],
+) -> bool {
+    editing_id.is_some_and(|edit_id| !next_messages.iter().any(|m| m.id == edit_id))
+}
+
+fn should_cancel_queue_edit_after_action(
+    editing_id: Option<&str>,
+    action_message_id: &str,
+    next_messages: &[QueuedMessageRecord],
+) -> bool {
+    editing_id == Some(action_message_id)
+        || should_cancel_queue_edit_after_load(editing_id, next_messages)
+}
+
+fn restore_queue_edit_draft(
+    editing_id: &mut Option<String>,
+    saved_text: &mut Option<String>,
+    composer: &mut ComposerBuffer,
+) {
+    *editing_id = None;
+    if let Some(saved) = saved_text.take() {
+        composer.clear();
+        composer.replace_text_in_range(None, &saved);
     }
 }

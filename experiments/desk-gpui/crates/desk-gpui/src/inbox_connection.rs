@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use desk_protocol::bot_approval_states::BotApprovalState;
-use desk_protocol::{BotApprovalCard, InboxItem, InboxItemStatus};
+use desk_protocol::{BotApprovalCard, InboxItem, InboxItemStatus, SessionToolApprovalRecord};
 use gpui::{Context, Div, div, prelude::*, px, rgb};
 use serde_json::Value;
 
@@ -54,6 +54,7 @@ pub struct InboxConnection {
     round: u64,
     server: Option<Arc<str>>,
     bots_unread: bool,
+    tools_unread: bool,
     waiting: Vec<Waiting>,
 }
 
@@ -62,6 +63,7 @@ pub enum InboxRecheck {
     Read {
         records: Vec<InboxItem>,
         bots: Option<Vec<BotApprovalState>>,
+        tools: Option<Vec<SessionToolApprovalRecord>>,
     },
     Failed,
 }
@@ -88,6 +90,10 @@ impl InboxConnection {
         !self.is_live() || self.bots_unread
     }
 
+    pub fn tools_need_check(&self) -> bool {
+        !self.is_live() || self.tools_unread
+    }
+
     pub fn see_server(&mut self, server: Option<Arc<str>>) {
         let Some(server) = server else {
             return;
@@ -101,7 +107,7 @@ impl InboxConnection {
     fn check_again(&mut self) -> Option<u64> {
         match self.phase {
             Phase::CheckFailed => Some(self.start_check()),
-            Phase::Live if self.bots_unread => {
+            Phase::Live if self.bots_unread || self.tools_unread => {
                 self.round += 1;
                 Some(self.round)
             }
@@ -111,7 +117,8 @@ impl InboxConnection {
 
     fn awaits(&self, round: u64) -> bool {
         round == self.round
-            && (self.phase == Phase::Checking || (self.is_live() && self.bots_unread))
+            && (self.phase == Phase::Checking
+                || (self.is_live() && (self.bots_unread || self.tools_unread)))
     }
 
     fn take_checked(&mut self, bots_read: bool) -> Vec<Waiting> {
@@ -155,6 +162,10 @@ impl InboxPane {
         self.gate_blocked || self.connection.bots_need_check()
     }
 
+    pub fn tool_actions_blocked(&self) -> bool {
+        self.gate_blocked || self.connection.tools_need_check()
+    }
+
     pub fn sync_connection(&mut self, connected: bool, generation: u64) -> Option<u64> {
         let was_live = self.connection.is_live();
         let check = self.connection.sync(connected, generation);
@@ -177,12 +188,21 @@ impl InboxPane {
             return false;
         }
         let first = !self.connection.is_live();
-        let InboxRecheck::Read { records, bots } = result else {
+        let InboxRecheck::Read {
+            records,
+            bots,
+            tools,
+        } = result
+        else {
             if first {
                 self.connection.phase = Phase::CheckFailed;
             }
             return first;
         };
+        self.connection.tools_unread = tools.is_none();
+        if let Some(tools) = tools {
+            self.set_tool_approvals(tools);
+        }
         let settled = |id: &str| {
             records
                 .iter()
@@ -341,8 +361,30 @@ pub fn render_recheck(
     cx: &mut Context<InboxPane>,
 ) -> Option<Div> {
     let connection = &pane.connection;
-    let bots_only = for_bot && connection.is_live() && connection.bots_need_check();
-    let notice = if bots_only {
+    let only_unread = for_bot && connection.is_live() && connection.bots_need_check();
+    render_recheck_inner(id, pane, only_unread, palette, cx)
+}
+
+pub fn render_tool_recheck(
+    id: impl Into<gpui::ElementId>,
+    pane: &InboxPane,
+    palette: &'static ThemePalette,
+    cx: &mut Context<InboxPane>,
+) -> Option<Div> {
+    let connection = &pane.connection;
+    let only_unread = connection.is_live() && connection.tools_need_check();
+    render_recheck_inner(id, pane, only_unread, palette, cx)
+}
+
+fn render_recheck_inner(
+    id: impl Into<gpui::ElementId>,
+    pane: &InboxPane,
+    only_unread: bool,
+    palette: &'static ThemePalette,
+    cx: &mut Context<InboxPane>,
+) -> Option<Div> {
+    let connection = &pane.connection;
+    let notice = if only_unread {
         CHECK_FAILED
     } else {
         connection.notice()?
@@ -371,7 +413,7 @@ pub fn render_recheck(
                     .text_color(rgb(palette.fg2))
                     .child(notice),
             )
-            .when(bots_only || connection.can_recheck(), |row| {
+            .when(only_unread || connection.can_recheck(), |row| {
                 row.child(
                     div()
                         .id(id)

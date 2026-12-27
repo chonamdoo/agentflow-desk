@@ -539,11 +539,13 @@ pub enum BackendMsg {
         session_id: String,
     },
     SessionQueueLoaded {
+        request: u64,
         session_id: String,
         result: Result<Vec<QueuedMessageRecord>, String>,
     },
     SessionQueueActionResult {
         session_id: String,
+        message_id: String,
         result: Result<Vec<QueuedMessageRecord>, String>,
     },
     SessionQueueChanged {
@@ -1392,6 +1394,9 @@ fn room_members_refusal(err: &DeskError) -> String {
         Some("room_turn_active") => {
             "지금 답하고 있는 봇은 뺄 수 없어요. 답이 끝난 뒤 다시 저장해 주세요."
         }
+        Some("turn_seq_conflict") => {
+            "다른 곳에서 그룹 대화가 먼저 바뀌었어요. 최신 상태를 확인한 뒤 다시 저장해 주세요."
+        }
         Some("room_member_not_found") => {
             "고른 봇 가운데 없어진 봇이 있어요. 그 봇을 빼고 다시 저장해 주세요."
         }
@@ -1507,8 +1512,11 @@ impl BackendMsg {
                 | Self::ToolApprovalsLoaded { .. }
                 | Self::AllToolApprovalsLoaded { .. }
                 | Self::ToolApprovalDecided { .. }
+                | Self::SessionToolApprovalChanged { .. }
                 | Self::SessionQueueLoaded { .. }
                 | Self::SessionQueueActionResult { .. }
+                | Self::SessionQueueChanged { .. }
+                | Self::SessionTranscriptChanged(_)
                 | Self::BotsActionResult(_)
                 | Self::BotPromptResult(_)
                 | Self::BotSendReadOnly
@@ -3891,7 +3899,7 @@ impl BackendController {
         });
     }
 
-    pub fn load_session_queue(&self, session_id: String) {
+    pub fn load_session_queue(&self, session_id: String, request: u64) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             return;
@@ -3904,7 +3912,11 @@ impl BackendController {
                 )
             });
             let _ = tx
-                .send(BackendMsg::SessionQueueLoaded { session_id, result })
+                .send(BackendMsg::SessionQueueLoaded {
+                    request,
+                    session_id,
+                    result,
+                })
                 .await;
         });
     }
@@ -3914,6 +3926,7 @@ impl BackendController {
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::SessionQueueActionResult {
                 session_id,
+                message_id,
                 result: Err("서버에 연결되지 않았어요.".to_string()),
             });
             return;
@@ -3929,7 +3942,11 @@ impl BackendController {
                     )
                 });
             let _ = tx
-                .send(BackendMsg::SessionQueueActionResult { session_id, result })
+                .send(BackendMsg::SessionQueueActionResult {
+                    session_id,
+                    message_id,
+                    result,
+                })
                 .await;
         });
     }
@@ -3939,6 +3956,7 @@ impl BackendController {
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::SessionQueueActionResult {
                 session_id,
+                message_id,
                 result: Err("서버에 연결되지 않았어요.".to_string()),
             });
             return;
@@ -3954,7 +3972,11 @@ impl BackendController {
                     )
                 });
             let _ = tx
-                .send(BackendMsg::SessionQueueActionResult { session_id, result })
+                .send(BackendMsg::SessionQueueActionResult {
+                    session_id,
+                    message_id,
+                    result,
+                })
                 .await;
         });
     }
@@ -3964,6 +3986,7 @@ impl BackendController {
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::SessionQueueActionResult {
                 session_id,
+                message_id,
                 result: Err("서버에 연결되지 않았어요.".to_string()),
             });
             return;
@@ -3983,6 +4006,7 @@ impl BackendController {
             let _ = tx
                 .send(BackendMsg::SessionQueueActionResult {
                     session_id: session_id.clone(),
+                    message_id,
                     result,
                 })
                 .await;
@@ -13614,15 +13638,20 @@ pub fn map_realtime_notice_to_backend_msg(
     connection: u64,
 ) -> Option<BackendMsg> {
     match notice {
-        RealtimeNotice::SessionTranscriptChanged { session_id } => {
-            Some(BackendMsg::SessionTranscriptChanged(session_id))
-        }
-        RealtimeNotice::SessionToolApprovalUpdated { session_id, .. } => {
-            Some(BackendMsg::SessionToolApprovalChanged { session_id })
-        }
+        RealtimeNotice::SessionTranscriptChanged { session_id } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::SessionTranscriptChanged(session_id)),
+        }),
+        RealtimeNotice::SessionToolApprovalUpdated { session_id, .. } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::SessionToolApprovalChanged { session_id }),
+        }),
         RealtimeNotice::SessionQueueUpdated {
             session_id, reason, ..
-        } => Some(BackendMsg::SessionQueueChanged { session_id, reason }),
+        } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::SessionQueueChanged { session_id, reason }),
+        }),
         RealtimeNotice::SessionTurnProgress {
             session_id,
             turn_id,
@@ -18484,6 +18513,43 @@ Idle: 2
     }
 
     #[test]
+    fn session_tool_approval_queue_and_transcript_notices_are_connection_scoped() {
+        for notice in [
+            RealtimeNotice::SessionTranscriptChanged {
+                session_id: "s-1".to_string(),
+            },
+            RealtimeNotice::SessionToolApprovalUpdated {
+                session_id: "s-1".to_string(),
+                approval_id: None,
+                event_type: "session.tool_approval.created".to_string(),
+            },
+            RealtimeNotice::SessionQueueUpdated {
+                session_id: "s-1".to_string(),
+                message_id: None,
+                event_type: "session.queue.added".to_string(),
+                reason: None,
+            },
+        ] {
+            let mapped = map_realtime_notice_to_backend_msg(notice, 9).expect("mapped notice");
+            assert!(mapped.for_connection(10).is_none());
+        }
+        assert!(BackendMsg::SessionTranscriptChanged("s-1".to_string()).is_connection_scoped());
+        assert!(
+            BackendMsg::SessionToolApprovalChanged {
+                session_id: "s-1".to_string(),
+            }
+            .is_connection_scoped()
+        );
+        assert!(
+            BackendMsg::SessionQueueChanged {
+                session_id: "s-1".to_string(),
+                reason: None,
+            }
+            .is_connection_scoped()
+        );
+    }
+
+    #[test]
     fn room_members_refusal_maps_codes_and_masks_raw_http_errors() {
         let http = |status, message: &str| DeskError::HttpStatus {
             status,
@@ -18502,6 +18568,13 @@ Idle: 2
                 r#"{"error":{"code":"room_turn_active","message":"active"}}"#
             )),
             "지금 답하고 있는 봇은 뺄 수 없어요. 답이 끝난 뒤 다시 저장해 주세요."
+        );
+        assert_eq!(
+            room_members_refusal(&http(
+                409,
+                r#"{"error":{"code":"turn_seq_conflict","message":"conflict"}}"#
+            )),
+            "다른 곳에서 그룹 대화가 먼저 바뀌었어요. 최신 상태를 확인한 뒤 다시 저장해 주세요."
         );
         assert_eq!(
             room_members_refusal(&http(500, "<html>secret stack trace</html>")),

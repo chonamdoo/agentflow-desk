@@ -2626,8 +2626,9 @@ pub struct DeskApp {
     status_bar_last_today_usage_fetch: Option<Instant>,
     hydration: SecondaryHydrationTracker,
     failover_toast: Option<FailoverToastState>,
-    pending_tool_approvals: Vec<desk_protocol::SessionToolApprovalRecord>,
     pending_tool_approvals_seq: u64,
+    queue_load_seq: u64,
+    shared_in_flight_tool_approvals: Arc<Mutex<HashSet<String>>>,
     resumable_sessions: Vec<ResumableSessionEntry>,
     project_delete_blocker: Option<ProjectDeleteBlockerBannerState>,
     pending_bot_focus: bool,
@@ -3778,6 +3779,10 @@ impl DeskApp {
         let backend_for_subagent_stop = backend.clone();
         let dictation_owner = cx.weak_entity();
         let bot_dictation_owner = dictation_owner.clone();
+        let shared_in_flight_tool_approvals: Arc<Mutex<HashSet<String>>> =
+            Arc::new(Mutex::new(HashSet::new()));
+        let thread_in_flight_tool_approvals = shared_in_flight_tool_approvals.clone();
+        let inbox_in_flight_tool_approvals = shared_in_flight_tool_approvals.clone();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -4003,6 +4008,7 @@ impl DeskApp {
                     );
                 },
             ));
+            pane.set_shared_tool_approval_deciding(thread_in_flight_tool_approvals);
             pane.set_on_decide_tool_approval(Arc::new(move |approval, approve| {
                 backend_for_tool_decide.decide_session_tool_approval(approval, approve);
             }));
@@ -4304,6 +4310,7 @@ impl DeskApp {
                     let _ = inbox_recheck_tx.try_send(BackendMsg::RecheckInbox);
                 })
             })
+            .with_shared_tool_approval_in_flight(inbox_in_flight_tool_approvals)
             .with_tool_approval_decide_handler({
                 let backend_for_inbox_tool = backend.clone();
                 Arc::new(move |approval, approve| {
@@ -5753,8 +5760,9 @@ impl DeskApp {
             status_bar_last_today_usage_fetch: None,
             hydration: SecondaryHydrationTracker::default(),
             failover_toast: None,
-            pending_tool_approvals: Vec::new(),
             pending_tool_approvals_seq: 0,
+            queue_load_seq: 0,
+            shared_in_flight_tool_approvals,
             resumable_sessions: Vec::new(),
             project_delete_blocker: None,
             pending_bot_focus: false,
@@ -7299,6 +7307,12 @@ impl DeskApp {
         self.backend.load_pending_tool_approvals(req);
     }
 
+    fn reload_session_queue(&mut self, sid: String) {
+        self.queue_load_seq = self.queue_load_seq.wrapping_add(1);
+        let req = self.queue_load_seq;
+        self.backend.load_session_queue(sid, req);
+    }
+
     fn sync_tool_approvals(&mut self, cx: &mut Context<Self>) {
         let generation = self.backend.connection_generation();
         let session_id = self.active_session_id.clone();
@@ -7363,8 +7377,11 @@ impl DeskApp {
     }
 
     fn clear_approvals_and_queue_on_disconnect(&mut self, cx: &mut Context<Self>) {
-        self.pending_tool_approvals.clear();
         self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
+        self.queue_load_seq = self.queue_load_seq.wrapping_add(1);
+        if let Ok(mut ids) = self.shared_in_flight_tool_approvals.lock() {
+            ids.clear();
+        }
         self.inbox_pane.update(cx, |pane, cx| {
             pane.clear_tool_approvals_on_disconnect();
             cx.notify();
@@ -8648,7 +8665,7 @@ impl DeskApp {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
         }
         self.backend.request_thread(sid.to_string(), t_gen);
-        self.backend.load_session_queue(sid.to_string());
+        self.reload_session_queue(sid.to_string());
         self.sync_tool_approvals(cx);
         let pid = resolve_thread_new_task_project_id(
             Some(sid),
@@ -8782,9 +8799,14 @@ impl DeskApp {
     }
 
     fn recalculate_confirm_counts(&mut self, cx: &mut Context<Self>) {
-        let (actionable_count, open_items) = self.inbox_pane.read_with(cx, |pane, _| {
-            (pane.actionable_count(), pane.open_items.clone())
-        });
+        let (actionable_count, open_items, tool_approvals) =
+            self.inbox_pane.read_with(cx, |pane, _| {
+                (
+                    pane.actionable_count(),
+                    pane.open_items.clone(),
+                    pane.tool_approvals.clone(),
+                )
+            });
         for project in &mut self.projects {
             let pid = project.id.as_str();
             let task_sessions: HashSet<&str> = project
@@ -8792,7 +8814,7 @@ impl DeskApp {
                 .iter()
                 .filter_map(|t| t.session_id.as_deref())
                 .collect();
-            project.pending_confirm_count = open_items
+            let inbox_count = open_items
                 .iter()
                 .filter(|item| {
                     item.is_actionable()
@@ -8803,6 +8825,14 @@ impl DeskApp {
                                 .is_some_and(|sid| task_sessions.contains(sid)))
                 })
                 .count();
+            let tool_count = tool_approvals
+                .iter()
+                .filter(|approval| {
+                    approval.project_id.as_deref() == Some(pid)
+                        || task_sessions.contains(approval.session_id.as_str())
+                })
+                .count();
+            project.pending_confirm_count = inbox_count + tool_count;
         }
         self.bench
             .lock()
@@ -9815,7 +9845,7 @@ impl DeskApp {
                 self.clear_approvals_and_queue_on_disconnect(cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
-                    self.backend.load_session_queue(sid);
+                    self.reload_session_queue(sid);
                 }
                 self.sync_inbox_connection(cx);
                 self.sync_tool_approvals(cx);
@@ -9955,7 +9985,7 @@ impl DeskApp {
                         .update(cx, |control, cx| control.refresh(cx));
                     self.reload_pending_tool_approvals();
                     if let Some(sid) = self.active_session_id.clone() {
-                        self.backend.load_session_queue(sid);
+                        self.reload_session_queue(sid);
                     }
                     self.settings_pane
                         .update(cx, |pane, cx| pane.personal_capability_changed(cx));
@@ -10093,6 +10123,7 @@ impl DeskApp {
                         });
                         self.add_project_modal
                             .update(cx, |m, cx| m.invalidate_in_flight(cx));
+                        self.clear_approvals_and_queue_on_disconnect(cx);
                         self.thread_pane
                             .update(cx, |pane, cx| pane.clear_login_again_opening(cx));
                     }
@@ -10389,7 +10420,7 @@ impl DeskApp {
                         .thread_pane
                         .update(cx, |pane, _| pane.reload_tool_approvals(&sid));
                     self.load_tool_approvals(load);
-                    self.backend.load_session_queue(sid);
+                    self.reload_session_queue(sid);
                 }
                 self.bots_pane
                     .update(cx, |pane, cx| pane.reload_open_page(cx));
@@ -11697,7 +11728,7 @@ impl DeskApp {
                 self.clear_approvals_and_queue_on_disconnect(cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
-                    self.backend.load_session_queue(sid);
+                    self.reload_session_queue(sid);
                 }
                 self.sync_inbox_connection(cx);
                 self.sync_tool_approvals(cx);
@@ -11855,12 +11886,29 @@ impl DeskApp {
                     .update(cx, |pane, cx| pane.tool_approvals_loaded(&load, result, cx));
             }
             BackendMsg::AllToolApprovalsLoaded { request, result } => {
+                const TOOL_APPROVAL_LOAD_ERROR: &str =
+                    "승인 요청을 불러오지 못했어요. 잠시 뒤 다시 확인해요.";
                 if request == self.pending_tool_approvals_seq {
                     match result {
                         Ok(items) => {
-                            self.pending_tool_approvals = items.clone();
                             self.inbox_pane.update(cx, |pane, cx| {
                                 pane.set_tool_approvals(items);
+                                if pane.error_message.as_deref() == Some(TOOL_APPROVAL_LOAD_ERROR) {
+                                    pane.error_message = None;
+                                }
+                                cx.notify();
+                            });
+                            self.recalculate_confirm_counts(cx);
+                            cx.notify();
+                        }
+                        Err(
+                            crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unsupported,
+                        ) => {
+                            self.inbox_pane.update(cx, |pane, cx| {
+                                pane.set_tool_approvals(Vec::new());
+                                if pane.error_message.as_deref() == Some(TOOL_APPROVAL_LOAD_ERROR) {
+                                    pane.error_message = None;
+                                }
                                 cx.notify();
                             });
                             self.recalculate_confirm_counts(cx);
@@ -11868,11 +11916,7 @@ impl DeskApp {
                         }
                         Err(_) => {
                             self.inbox_pane.update(cx, |pane, cx| {
-                                pane.busy_tool_approval_id = None;
-                                pane.error_message = Some(
-                                    "승인 요청을 불러오지 못했어요. 잠시 뒤 다시 확인해요."
-                                        .to_string(),
-                                );
+                                pane.error_message = Some(TOOL_APPROVAL_LOAD_ERROR.to_string());
                                 cx.notify();
                             });
                         }
@@ -11883,15 +11927,24 @@ impl DeskApp {
                 let err_notice = result.as_ref().err().map(|_| {
                     "답을 저장하지 못했어요. 상태를 확인한 뒤 다시 눌러 주세요.".to_string()
                 });
+                if let Ok(mut ids) = self.shared_in_flight_tool_approvals.lock() {
+                    ids.remove(&approval.approval_id);
+                }
                 let load = self.thread_pane.update(cx, |pane, cx| {
                     pane.tool_approval_decided(&approval, result, cx)
                 });
-                self.load_tool_approvals(load);
-                self.inbox_pane.update(cx, |pane, cx| {
-                    if pane.busy_tool_approval_id.as_deref() == Some(approval.approval_id.as_str())
-                    {
-                        pane.busy_tool_approval_id = None;
+                let next_load = load.or_else(|| {
+                    if self.active_session_id.as_deref() == Some(approval.session_id.as_str()) {
+                        self.thread_pane.update(cx, |pane, _| {
+                            pane.reload_tool_approvals(&approval.session_id)
+                        })
+                    } else {
+                        None
                     }
+                });
+                self.load_tool_approvals(next_load);
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.finish_tool_approval(&approval.approval_id);
                     if let Some(err) = err_notice {
                         pane.error_message = Some(err);
                     }
@@ -11906,8 +11959,14 @@ impl DeskApp {
                     .update(cx, |pane, _| pane.reload_tool_approvals(&session_id));
                 self.load_tool_approvals(load);
             }
-            BackendMsg::SessionQueueLoaded { session_id, result } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+            BackendMsg::SessionQueueLoaded {
+                request,
+                session_id,
+                result,
+            } => {
+                if request == self.queue_load_seq
+                    && self.active_session_id.as_deref() == Some(session_id.as_str())
+                {
                     self.thread_pane.update(cx, |pane, cx| {
                         match result {
                             Ok(msgs) => pane.apply_queue_loaded(&session_id, msgs),
@@ -11917,17 +11976,21 @@ impl DeskApp {
                     });
                 }
             }
-            BackendMsg::SessionQueueActionResult { session_id, result } => {
+            BackendMsg::SessionQueueActionResult {
+                session_id,
+                message_id,
+                result,
+            } => {
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     self.thread_pane.update(cx, |pane, cx| {
-                        pane.apply_queue_action_result(&session_id, result);
+                        pane.apply_queue_action_result(&session_id, &message_id, result);
                         cx.notify();
                     });
                 }
             }
             BackendMsg::SessionQueueChanged { session_id, reason } => {
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.backend.load_session_queue(session_id.clone());
+                    self.reload_session_queue(session_id.clone());
                     if reason.is_some() {
                         let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                         self.backend.request_thread(session_id, t_gen);
@@ -12310,7 +12373,7 @@ impl DeskApp {
                     self.active_session_usage_sync.clear();
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     self.backend.request_thread(sid.to_string(), t_gen);
-                    self.backend.load_session_queue(sid.to_string());
+                    self.reload_session_queue(sid.to_string());
                     let load = self
                         .thread_pane
                         .update(cx, |pane, _| pane.reload_tool_approvals(sid));

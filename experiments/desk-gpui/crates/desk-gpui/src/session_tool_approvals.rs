@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
     ApprovalOutcome, DeskError, FoldedApprovalDecision, FoldedApprovalRecord, Session,
@@ -7,6 +8,7 @@ use desk_protocol::{
 use serde_json::Value;
 
 use crate::inbox_pane::InboxItemView;
+use crate::thread_pane::login_again::{SECRET_MASK, is_secret_key, mask_secrets};
 
 const ITEM_PREFIX: &str = "tool-approval:";
 const AF_SESSION_PREFIX: &str = "af:";
@@ -103,6 +105,7 @@ pub struct ToolApprovals {
     gate: ToolApprovalGate,
     pending: Vec<SessionToolApprovalRecord>,
     deciding: HashSet<String>,
+    shared_deciding: Arc<Mutex<HashSet<String>>>,
     answered: HashSet<String>,
     unconfirmed: HashSet<String>,
     notices: HashMap<String, &'static str>,
@@ -113,6 +116,10 @@ pub struct ToolApprovals {
 }
 
 impl ToolApprovals {
+    pub fn set_shared_deciding(&mut self, shared: Arc<Mutex<HashSet<String>>>) {
+        self.shared_deciding = shared;
+    }
+
     pub fn sync(
         &mut self,
         session_id: Option<&str>,
@@ -126,6 +133,7 @@ impl ToolApprovals {
             self.session_id = session_id.map(str::to_string);
             self.generation = generation;
             self.latest_request = before.latest_request + 1;
+            self.shared_deciding = before.shared_deciding;
             if !server_changed {
                 self.deciding = before.deciding;
                 self.answered = before.answered;
@@ -176,6 +184,11 @@ impl ToolApprovals {
     pub fn clear_for_disconnect(&mut self) {
         self.latest_request += 1;
         self.pending.clear();
+        if let Ok(mut shared) = self.shared_deciding.lock() {
+            for id in &self.deciding {
+                shared.remove(id);
+            }
+        }
         self.deciding.clear();
         self.notices.clear();
         self.load_notice = None;
@@ -262,7 +275,14 @@ impl ToolApprovals {
             .iter()
             .find(|record| item_id_of(&record.approval_id) == item_id)?
             .clone();
-        if !self.deciding.insert(record.approval_id.clone()) {
+        if let Ok(mut shared) = self.shared_deciding.lock() {
+            if shared.contains(&record.approval_id)
+                || !self.deciding.insert(record.approval_id.clone())
+            {
+                return None;
+            }
+            shared.insert(record.approval_id.clone());
+        } else if !self.deciding.insert(record.approval_id.clone()) {
             return None;
         }
         self.notices.remove(&record.approval_id);
@@ -275,6 +295,9 @@ impl ToolApprovals {
         result: Result<SessionToolApprovalRecord, ToolApprovalFailure>,
     ) -> (Option<FoldedApprovalRecord>, Option<ToolApprovalLoad>) {
         let id = approval.approval_id.as_str();
+        if let Ok(mut shared) = self.shared_deciding.lock() {
+            shared.remove(id);
+        }
         if !self.deciding.remove(id) {
             return (None, None);
         }
@@ -344,13 +367,15 @@ impl ToolApprovals {
     pub fn cards(&self) -> Vec<ToolApprovalCard> {
         let gate_reason = self.gate_reason();
         let stop_reason = self.stop_reason();
+        let shared = self.shared_deciding.lock().ok();
         self.pending
             .iter()
             .map(|record| {
-                let sending = self
-                    .deciding
-                    .contains(&record.approval_id)
-                    .then_some(SENDING);
+                let in_flight = self.deciding.contains(&record.approval_id)
+                    || shared
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&record.approval_id));
+                let sending = in_flight.then_some(SENDING);
                 let blocked = gate_reason.or(sending);
                 let unconfirmed = self
                     .unconfirmed
@@ -500,9 +525,47 @@ fn view_of(record: &SessionToolApprovalRecord) -> InboxItemView {
     }
 }
 
+pub(crate) fn mask_tool_input_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let masked = map
+                .iter()
+                .map(|(key, val)| {
+                    let next = if is_secret_key(key) {
+                        Value::String(SECRET_MASK.to_string())
+                    } else {
+                        mask_tool_input_value(val)
+                    };
+                    (key.clone(), next)
+                })
+                .collect();
+            Value::Object(masked)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(mask_tool_input_value).collect()),
+        Value::String(text) => Value::String(mask_secrets(text)),
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn truncate_preview(text: &str) -> String {
+    let total = text.chars().count();
+    if total <= BODY_CHAR_LIMIT {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(BODY_CHAR_LIMIT).collect();
+    format!("{head}\n… 가려진 {}자", total - BODY_CHAR_LIMIT)
+}
+
+pub(crate) fn format_tool_input_preview(value: &Value) -> String {
+    let masked = mask_tool_input_value(value);
+    let raw = serde_json::to_string(&masked).unwrap_or_default();
+    truncate_preview(&raw)
+}
+
 fn body_of(record: &SessionToolApprovalRecord) -> String {
     let mut lines = Vec::new();
-    match &record.tool_input {
+    let masked_input = mask_tool_input_value(&record.tool_input);
+    match &masked_input {
         Value::Object(fields) => {
             let text = |key: &&str| fields.get(*key).and_then(Value::as_str);
             lines.extend(
@@ -533,15 +596,9 @@ fn body_of(record: &SessionToolApprovalRecord) -> String {
         other => lines.push(other.to_string()),
     }
     if let Some(cwd) = record.execution_cwd.as_deref() {
-        lines.push(format!("실행 폴더: {cwd}"));
+        lines.push(format!("실행 폴더: {}", mask_secrets(cwd)));
     }
-    let body = lines.join("\n");
-    let total = body.chars().count();
-    if total <= BODY_CHAR_LIMIT {
-        return body;
-    }
-    let head: String = body.chars().take(BODY_CHAR_LIMIT).collect();
-    format!("{head}\n… 가려진 {}자", total - BODY_CHAR_LIMIT)
+    truncate_preview(&lines.join("\n"))
 }
 
 #[cfg(test)]
