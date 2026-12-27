@@ -44,6 +44,7 @@ pub struct LiveSurfacePanel {
     poll_timer_task: Option<Task<()>>,
     reconnect_task: Option<Task<()>>,
     list_in_flight: bool,
+    deleting_surface_id: Option<String>,
     reconnect_attempts: u32,
     stream_paused_for_hidden: bool,
     panel_visible: bool,
@@ -77,6 +78,7 @@ impl LiveSurfacePanel {
             poll_timer_task: None,
             reconnect_task: None,
             list_in_flight: false,
+            deleting_surface_id: None,
             reconnect_attempts: 0,
             stream_paused_for_hidden: false,
             panel_visible: true,
@@ -145,6 +147,16 @@ impl LiveSurfacePanel {
                 let _ = stream.release_control(epoch);
             }
         }
+        if self.state.apply_capabilities_filter() {
+            self.teardown_stream(cx);
+            if self.state.active_surface_id.is_some()
+                && self.state.mode != LiveSurfacePanelMode::Hidden
+            {
+                self.ensure_stream_connected(cx);
+            } else if let Some(callback) = self.on_collapse.clone() {
+                callback();
+            }
+        }
         if self.state.session_id.is_some() && !self.list_in_flight && self.poll_timer_task.is_none()
         {
             self.refresh_list(cx);
@@ -166,6 +178,7 @@ impl LiveSurfacePanel {
         self.teardown_stream(cx);
         self.stop_list_polling();
         self.list_gen = self.list_gen.wrapping_add(1);
+        self.deleting_surface_id = None;
         self.reconnect_attempts = 0;
         self.text_field
             .update(cx, |field, cx| field.set_text("", cx));
@@ -188,12 +201,9 @@ impl LiveSurfacePanel {
         self.sync_stream_pause_state(cx);
     }
 
-    pub fn collapse_from_right_panel_slot(&mut self, cx: &mut Context<Self>) {
-        if self.state.mode == LiveSurfacePanelMode::RightPanel {
-            self.state.collapse_to_pip();
-            self.sync_stream_pause_state(cx);
-            cx.notify();
-        }
+    pub fn sync_after_slot_collapse(&mut self, cx: &mut Context<Self>) {
+        self.sync_stream_pause_state(cx);
+        cx.notify();
     }
 
     pub fn expand_to_right_panel(&mut self, cx: &mut Context<Self>) {
@@ -319,6 +329,7 @@ impl LiveSurfacePanel {
     fn schedule_reconnect(&mut self, cx: &mut Context<Self>) {
         if self.reconnect_task.is_some()
             || self.state.active_surface_id.is_none()
+            || self.deleting_surface_id == self.state.active_surface_id
             || self.state.mode == LiveSurfacePanelMode::Hidden
             || !self.state.has_live_surface_capability()
         {
@@ -387,7 +398,10 @@ impl LiveSurfacePanel {
                 panel.list_task = None;
                 if let Ok(result) = outcome {
                     match result {
-                        Ok(list) => {
+                        Ok(mut list) => {
+                            if let Some(deleting_id) = panel.deleting_surface_id.as_deref() {
+                                list.surfaces.retain(|s| s.surface_id != deleting_id);
+                            }
                             let active_changed =
                                 panel
                                     .state
@@ -431,6 +445,9 @@ impl LiveSurfacePanel {
         let Some(surface_id) = self.state.active_surface_id.clone() else {
             return;
         };
+        if self.deleting_surface_id.as_deref() == Some(&surface_id) {
+            return;
+        }
         let Some((client, runtime)) = self.current_client() else {
             return;
         };
@@ -558,7 +575,6 @@ impl LiveSurfacePanel {
     ) {
         match event {
             LiveSurfaceStreamEvent::Connected => {
-                self.reconnect_attempts = 0;
                 self.state.connected = true;
                 self.state.error_message = None;
             }
@@ -723,6 +739,7 @@ impl LiveSurfacePanel {
             return;
         };
         self.teardown_stream(cx);
+        self.deleting_surface_id = Some(surface_id.clone());
         let (tx, rx) = async_channel::bounded(1);
         let sid = surface_id.clone();
         runtime.spawn(async move {
@@ -734,6 +751,9 @@ impl LiveSurfacePanel {
                 return;
             };
             let _ = this.update(cx, |panel, cx| {
+                if panel.deleting_surface_id.as_deref() == Some(&surface_id) {
+                    panel.deleting_surface_id = None;
+                }
                 if panel.state.session_id.as_deref() != Some(&req_sid)
                     || panel.state.connection_generation != req_conn_gen
                     || panel.state.active_surface_id.as_deref() != Some(&surface_id)

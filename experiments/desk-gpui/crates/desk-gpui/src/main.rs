@@ -7950,15 +7950,34 @@ impl DeskApp {
     ) {
         let conn_gen = self.backend.connection_generation();
         self.right_panel.close_live_surface();
+        self.sync_live_surface_slot_collapsed(cx);
         self.live_surface_panel.update(cx, |panel, cx| {
             panel.set_session(next_session, conn_gen, cx);
         });
     }
 
     fn sync_live_surface_slot_collapsed(&mut self, cx: &mut Context<Self>) {
+        let slot = &self.right_panel;
         self.live_surface_panel.update(cx, |panel, cx| {
-            panel.collapse_from_right_panel_slot(cx);
+            if apply_slot_collapse_if_unowned(slot, &mut panel.state) {
+                panel.sync_after_slot_collapse(cx);
+            }
         });
+    }
+
+    fn set_diff_drawer_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.right_panel.set_diff_open(open);
+        if open {
+            self.sync_live_surface_slot_collapsed(cx);
+        }
+    }
+
+    fn toggle_diff_drawer(&mut self, cx: &mut Context<Self>) -> bool {
+        let next = self.right_panel.toggle_diff_pane();
+        if next {
+            self.sync_live_surface_slot_collapsed(cx);
+        }
+        next
     }
 
     fn clear_active_session_surfaces(
@@ -10544,7 +10563,7 @@ impl DeskApp {
                 self.backend.refresh_settings_document();
                 self.backend.refresh_resolved_inbox();
                 self.clear_approvals_and_queue_on_disconnect(cx);
-                self.reset_live_surface_for_transition(None, cx);
+                self.reset_live_surface_for_transition(self.active_session_id.clone(), cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
                     self.reload_session_queue(sid, cx);
@@ -10699,6 +10718,7 @@ impl DeskApp {
                     if let Some(sid) = self.active_session_id.clone() {
                         self.reload_session_queue(sid, cx);
                     }
+                    self.reset_live_surface_for_transition(self.active_session_id.clone(), cx);
                     self.settings_pane
                         .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                     self.backend.refresh_snapshot();
@@ -12490,7 +12510,7 @@ impl DeskApp {
                 self.backend.refresh_settings_document();
                 self.backend.refresh_resolved_inbox();
                 self.clear_approvals_and_queue_on_disconnect(cx);
-                self.reset_live_surface_for_transition(None, cx);
+                self.reset_live_surface_for_transition(self.active_session_id.clone(), cx);
                 self.reload_pending_tool_approvals();
                 if let Some(sid) = self.active_session_id.clone() {
                     self.reload_session_queue(sid, cx);
@@ -13729,10 +13749,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::ToggleDiffPane => {
-                let next = self.right_panel.toggle_diff_pane();
-                if next {
-                    self.sync_live_surface_slot_collapsed(cx);
-                }
+                let next = self.toggle_diff_drawer(cx);
                 self.diff_manual_override = Some(next);
                 if next {
                     self.hydrate_diff_if_needed(cx);
@@ -13885,7 +13902,7 @@ impl DeskApp {
                     && self.backend.connection_generation() == connection_generation
                 {
                     self.diff_manual_override = Some(true);
-                    self.right_panel.set_diff_open(true);
+                    self.set_diff_drawer_open(true, cx);
                 }
                 self.diff_pane.update(cx, |pane, cx| {
                     pane.finish_restore_files(&session_id, connection_generation, result, cx);
@@ -13897,7 +13914,7 @@ impl DeskApp {
                     return;
                 }
                 self.diff_manual_override = Some(true);
-                self.right_panel.set_diff_open(true);
+                self.set_diff_drawer_open(true, cx);
                 self.sync_diff_pane_guard_context(cx);
                 let pending_hydration =
                     self.hydration.pending_diff_session_id.as_deref() == Some(session_id.as_str());
@@ -13942,11 +13959,14 @@ impl DeskApp {
                             (cc, lc)
                         });
                         self.diff_file_count = changed_count;
-                        self.right_panel.set_diff_open(should_show_diff_after_load(
-                            self.bench_enabled,
-                            self.diff_manual_override,
-                            changed_count,
-                        ));
+                        self.set_diff_drawer_open(
+                            should_show_diff_after_load(
+                                self.bench_enabled,
+                                self.diff_manual_override,
+                                changed_count,
+                            ),
+                            cx,
+                        );
                         self.sync_diff_pane_guard_context(cx);
                         let should_open_restore = self
                             .pending_restore_request
@@ -13958,7 +13978,7 @@ impl DeskApp {
                         if should_open_restore {
                             self.pending_restore_request = None;
                             self.diff_manual_override = Some(true);
-                            self.right_panel.set_diff_open(true);
+                            self.set_diff_drawer_open(true, cx);
                             self.diff_pane.update(cx, |pane, cx| {
                                 pane.set_tab(InspectorTab::Changes, cx);
                                 pane.request_restore_all(cx);
@@ -14054,11 +14074,14 @@ impl DeskApp {
                     cc
                 });
                 self.diff_file_count = changed_count;
-                self.right_panel.set_diff_open(should_show_diff_after_load(
-                    self.bench_enabled,
-                    self.diff_manual_override,
-                    changed_count,
-                ));
+                self.set_diff_drawer_open(
+                    should_show_diff_after_load(
+                        self.bench_enabled,
+                        self.diff_manual_override,
+                        changed_count,
+                    ),
+                    cx,
+                );
                 cx.notify();
             }
             BackendMsg::SelectBot(bot_id) => {
@@ -17533,7 +17556,7 @@ impl DeskApp {
                                 self.active_project_id = prev.prev_active_project_id;
                                 self.sync_swarm_active_project(self.active_project_id.clone());
                                 self.sync_self_improvement_project_scope();
-                                self.right_panel.set_diff_open(prev.prev_diff_open);
+                                self.set_diff_drawer_open(prev.prev_diff_open, cx);
                                 if prev.prev_active_session_id.as_deref()
                                     == Some(session_id.as_str())
                                 {
@@ -20056,7 +20079,7 @@ impl DeskApp {
     }
 
     fn toggle_diff_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.right_panel.toggle_diff_pane();
+        let next = self.toggle_diff_drawer(cx);
         self.diff_manual_override = Some(next);
         if next {
             self.hydrate_diff_if_needed(cx);
@@ -20079,7 +20102,7 @@ impl DeskApp {
         self.last_workspace_mode = CenterMode::Project;
         self.project_tab = ProjectTab::TasksPr;
         self.right_panel.close_image_preview();
-        self.right_panel.set_diff_open(true);
+        self.set_diff_drawer_open(true, cx);
         self.diff_manual_override = Some(true);
         if let Some(sid) = session_id {
             let _ = self.backend.ui_tx.try_send(BackendMsg::SelectSession(sid));
@@ -25576,9 +25599,6 @@ impl DeskApp {
         self.diff_pane.update(cx, |pane, cx| {
             pane.set_inspector_context(show_diff_drawer, self.active_project_id.as_deref(), cx);
         });
-        self.live_surface_panel.update(cx, |panel, cx| {
-            panel.set_panel_visible(is_chat_workspace, cx);
-        });
 
         use workflow_progress::WorkflowDrawer;
         let progress = self.selected_workflow();
@@ -25590,6 +25610,15 @@ impl DeskApp {
             }
             _ => None,
         };
+        let live_surface_visible = is_chat_workspace
+            && detail.is_none()
+            && matches!(
+                active_right_panel,
+                ActiveRightPanel::LiveSurface | ActiveRightPanel::None
+            );
+        self.live_surface_panel.update(cx, |panel, cx| {
+            panel.set_panel_visible(live_surface_visible, cx);
+        });
         let unavailable = matches!(&self.workflow_drawer, WorkflowDrawer::Unavailable(sid)
             if self.is_workflow_chat() && sid == &self.active_session_id && progress.is_none());
         let mut center = center;
@@ -27545,7 +27574,7 @@ impl Render for DeskApp {
                     this.center_mode = this.last_workspace_mode;
                 }
                 this.right_panel.close_image_preview();
-                this.right_panel.set_diff_open(true);
+                this.set_diff_drawer_open(true, cx);
                 this.diff_manual_override = Some(true);
                 this.hydrate_diff_if_needed(cx);
                 this.sync_sidebar_selection(cx);
@@ -29413,6 +29442,19 @@ fn resolve_restorable_startup_session(
         return Some(Some(pid.to_string()));
     }
     Some(None)
+}
+
+fn apply_slot_collapse_if_unowned(
+    slot: &RightPanelSlotState,
+    state: &mut features::live_surface::state::LiveSurfaceViewState,
+) -> bool {
+    if !slot.live_surface_open
+        && state.mode == features::live_surface::state::LiveSurfacePanelMode::RightPanel
+    {
+        state.collapse_to_pip();
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -35385,7 +35427,7 @@ mod tests {
 
         assert!(slot.toggle_diff_pane());
         assert!(!slot.live_surface_open);
-        state.collapse_to_pip();
+        assert!(apply_slot_collapse_if_unowned(&slot, &mut state));
         assert_eq!(state.mode, LiveSurfacePanelMode::Pip);
         assert_eq!(
             slot.resolve_active_panel(true, false),
@@ -35399,6 +35441,13 @@ mod tests {
         );
         assert_eq!(state.mode, LiveSurfacePanelMode::Pip);
         assert_eq!(state.active_surface_id.as_deref(), Some("surf-1"));
+
+        state.expand_to_right_panel();
+        slot.open_live_surface();
+        slot.close_live_surface();
+        assert!(apply_slot_collapse_if_unowned(&slot, &mut state));
+        assert_eq!(state.mode, LiveSurfacePanelMode::Pip);
+        assert!(!apply_slot_collapse_if_unowned(&slot, &mut state));
     }
 
     #[test]

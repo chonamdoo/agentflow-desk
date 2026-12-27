@@ -379,6 +379,13 @@ impl LiveSurfaceStream {
                     maybe_cmd = control_rx.recv() => {
                         match maybe_cmd {
                             Some(OutboundLiveSurfaceCommand::Message(msg)) => {
+                                if matches!(msg, LiveSurfaceClientMessage::ControlInput(_))
+                                    && let Some(scroll) = task_scroll.lock().ok().and_then(|mut guard| guard.take())
+                                    && let Ok(scroll_payload) = serde_json::to_string(&LiveSurfaceClientMessage::ControlInput(scroll))
+                                    && sink.send(Message::Text(scroll_payload.into())).await.is_err()
+                                {
+                                    break "send_failed";
+                                }
                                 if let Ok(payload) = serde_json::to_string(&msg)
                                     && sink.send(Message::Text(payload.into())).await.is_err()
                                 {
@@ -500,10 +507,28 @@ impl LiveSurfaceStream {
         }
         message.validate().map_err(DeskError::InvalidConfig)?;
         if let LiveSurfaceClientMessage::ControlInput(ref input) = message
-            && matches!(input.action, LiveSurfaceInputAction::Scroll { .. })
+            && let LiveSurfaceInputAction::Scroll {
+                point,
+                delta_x,
+                delta_y,
+            } = input.action
         {
             if let Ok(mut guard) = self.pending_scroll.lock() {
-                *guard = Some(input.clone());
+                if let Some(prev) = guard.as_mut()
+                    && prev.control_epoch == input.control_epoch
+                    && let LiveSurfaceInputAction::Scroll {
+                        point: prev_point,
+                        delta_x: prev_dx,
+                        delta_y: prev_dy,
+                    } = &mut prev.action
+                {
+                    *prev_point = point;
+                    *prev_dx += delta_x;
+                    *prev_dy += delta_y;
+                    prev.input_id = input.input_id.clone();
+                } else {
+                    *guard = Some(input.clone());
+                }
             }
             self.scroll_notify.notify_one();
             return Ok(());
@@ -1040,6 +1065,89 @@ mod tests {
             Some(LiveSurfaceStreamEvent::Closed { .. })
         ));
         drop(stream);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_stream_accumulates_scroll_deltas_and_flushes_before_tap() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            let _ = ws.next().await;
+            let _ = ws.next().await;
+
+            let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let first_val: Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(first_val["type"], "input");
+            assert_eq!(first_val["action"]["kind"], "scroll");
+            assert_eq!(first_val["action"]["deltaX"], 15.0);
+            assert_eq!(first_val["action"]["deltaY"], 30.0);
+
+            let second = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let second_val: Value = serde_json::from_str(&second).unwrap();
+            assert_eq!(second_val["type"], "input");
+            assert_eq!(second_val["action"]["kind"], "tap");
+            let _ = done_tx.send(());
+        });
+
+        let client = DeskClient::new(
+            DeskConfig::new(format!("http://{addr}"), "live-surface-scroll-token").unwrap(),
+        )
+        .unwrap();
+        let ticket = LiveSurfaceTicketResponse {
+            surface_id: "surf-1".to_owned(),
+            ticket: "lst_scroll_test_1234".to_owned(),
+            ws_path: "/ws/live-surface?surfaceId=surf-1".to_owned(),
+            expires_at: "2026-12-27T00:00:30Z".to_owned(),
+            ttl_secs: 30,
+            ticket_scope: LIVE_SURFACE_TICKET_SCOPE.to_owned(),
+            can_control: true,
+        };
+        let (stream, _rx) =
+            LiveSurfaceStream::connect(&client, &ticket, LiveSurfaceViewerMode::Expanded, 15)
+                .await
+                .unwrap();
+
+        stream
+            .send_input(ControlInput {
+                input_id: "s-1".to_owned(),
+                control_epoch: Some(1),
+                is_composing: Some(false),
+                action: LiveSurfaceInputAction::Scroll {
+                    point: LiveSurfaceNormalizedPoint { x: 0.5, y: 0.5 },
+                    delta_x: 10.0,
+                    delta_y: 12.0,
+                },
+            })
+            .unwrap();
+        stream
+            .send_input(ControlInput {
+                input_id: "s-2".to_owned(),
+                control_epoch: Some(1),
+                is_composing: Some(false),
+                action: LiveSurfaceInputAction::Scroll {
+                    point: LiveSurfaceNormalizedPoint { x: 0.5, y: 0.5 },
+                    delta_x: 5.0,
+                    delta_y: 18.0,
+                },
+            })
+            .unwrap();
+        stream
+            .send_input(ControlInput {
+                input_id: "t-1".to_owned(),
+                control_epoch: Some(1),
+                is_composing: Some(false),
+                action: LiveSurfaceInputAction::Tap {
+                    point: LiveSurfaceNormalizedPoint { x: 0.5, y: 0.5 },
+                },
+            })
+            .unwrap();
+
+        done_rx.await.unwrap();
+        stream.close();
         server.await.unwrap();
     }
 }

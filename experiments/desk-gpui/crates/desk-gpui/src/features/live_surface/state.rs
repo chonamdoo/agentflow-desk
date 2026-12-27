@@ -139,13 +139,34 @@ impl LiveSurfaceViewState {
 
     pub fn can_render_frame(&self) -> bool {
         self.connected
-            && self.has_live_surface_capability()
+            && is_surface_supported_by_capabilities(self.capabilities.as_ref(), self.kind)
             && is_supported_kind(self.kind)
             && !self.is_blocked_display()
             && !matches!(
                 self.state,
                 LiveSurfaceState::Ended | LiveSurfaceState::Error | LiveSurfaceState::Reconnecting
             )
+    }
+
+    pub fn apply_capabilities_filter(&mut self) -> bool {
+        let caps = self.capabilities.as_ref();
+        self.surfaces
+            .retain(|s| is_surface_supported_by_capabilities(caps, s.kind));
+        let active_missing = self
+            .active_surface_id
+            .as_deref()
+            .is_some_and(|id| !self.surfaces.iter().any(|s| s.surface_id == id));
+        if active_missing {
+            self.active_surface_id = self.surfaces.first().map(|s| s.surface_id.clone());
+            if self.active_surface_id.is_some() {
+                self.seed_from_active_summary();
+            } else {
+                self.mode = LiveSurfacePanelMode::Hidden;
+                self.reset_stream_fields();
+            }
+            return true;
+        }
+        false
     }
 
     pub fn apply_surface_list(
@@ -191,23 +212,29 @@ impl LiveSurfaceViewState {
         let Some(summary) = self.active_surface().cloned() else {
             return;
         };
-        let keep_lease = self.holds_local_control_lease
-            && summary.can_control
-            && self.has_remote_control_capability()
-            && summary.control_owner == LiveSurfaceControlOwnerKind::User
-            && summary.control_epoch == self.control_epoch;
+        if summary.generation < self.generation {
+            return;
+        }
+        let is_stale_epoch = summary.control_epoch < self.control_epoch;
         self.kind = summary.kind;
         if !self.connected || summary.state != LiveSurfaceState::Starting {
             self.state = summary.state;
         }
         self.generation = self.generation.max(summary.generation);
-        self.control_epoch = summary.control_epoch;
-        self.control_owner = summary.control_owner;
-        self.control_owner_label = summary.control_owner_label;
-        self.can_control = summary.can_control;
-        self.holds_local_control_lease = keep_lease;
         self.actions = summary.actions;
-        self.reason_code = summary.reason_code;
+        if !is_stale_epoch {
+            let keep_lease = self.holds_local_control_lease
+                && summary.can_control
+                && self.has_remote_control_capability()
+                && summary.control_owner == LiveSurfaceControlOwnerKind::User
+                && summary.control_epoch == self.control_epoch;
+            self.control_epoch = summary.control_epoch;
+            self.control_owner = summary.control_owner;
+            self.control_owner_label = summary.control_owner_label;
+            self.can_control = summary.can_control;
+            self.holds_local_control_lease = keep_lease;
+            self.reason_code = summary.reason_code;
+        }
     }
 
     fn seed_from_active_summary(&mut self) {
@@ -1044,5 +1071,69 @@ mod tests {
         );
         assert_eq!(st.state, LiveSurfaceState::Live);
         assert!(st.holds_local_control_lease);
+
+        let mut stale = sample_summary(
+            "s1",
+            "sess-1",
+            LiveSurfaceKind::Android,
+            LiveSurfaceState::Live,
+        );
+        stale.control_epoch = 2;
+        stale.control_owner = LiveSurfaceControlOwnerKind::None;
+        stale.reason_code = Some("stale_reason".to_owned());
+        st.apply_surface_list(
+            "sess-1",
+            1,
+            LiveSurfaceListResponse {
+                surfaces: vec![stale],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        assert_eq!(st.control_epoch, 3);
+        assert_eq!(st.control_owner, LiveSurfaceControlOwnerKind::User);
+        assert!(st.holds_local_control_lease);
+        assert!(st.reason_code.is_none());
+    }
+
+    #[test]
+    fn revoking_platform_capability_blocks_render_and_filters_active_surface() {
+        let mut st = LiveSurfaceViewState {
+            capabilities: Some(caps_with(&[
+                CAP_LIVE_SURFACE,
+                CAP_LIVE_ANDROID,
+                CAP_LIVE_CHROME,
+            ])),
+            ..LiveSurfaceViewState::default()
+        };
+        st.reset_for_session(Some("sess-1".to_owned()), 1);
+        st.apply_surface_list(
+            "sess-1",
+            1,
+            LiveSurfaceListResponse {
+                surfaces: vec![
+                    sample_summary(
+                        "a1",
+                        "sess-1",
+                        LiveSurfaceKind::Android,
+                        LiveSurfaceState::Live,
+                    ),
+                    sample_summary(
+                        "c1",
+                        "sess-1",
+                        LiveSurfaceKind::Chrome,
+                        LiveSurfaceState::Live,
+                    ),
+                ],
+                mobile_single_surface_enforced: true,
+            },
+        );
+        st.connected = true;
+        assert!(st.can_render_frame());
+
+        st.capabilities = Some(caps_with(&[CAP_LIVE_SURFACE, CAP_LIVE_CHROME]));
+        assert!(!st.can_render_frame());
+        assert!(st.apply_capabilities_filter());
+        assert_eq!(st.active_surface_id.as_deref(), Some("c1"));
+        assert_eq!(st.surfaces.len(), 1);
     }
 }
