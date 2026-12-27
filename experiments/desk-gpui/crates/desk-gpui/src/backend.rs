@@ -7443,6 +7443,24 @@ impl BackendController {
         });
     }
 
+    pub fn refresh_connection_snapshot(&self, connection: u64) {
+        let Some(client) = self.client_for_view(connection) else {
+            return;
+        };
+        let rt_slot = self.realtime_slot.clone();
+        let tx = self.ui_tx.clone();
+        let active_connection = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            refresh_connection_snapshot(
+                &client,
+                &rt_slot,
+                &tx,
+                Some((&active_connection, connection)),
+            )
+            .await;
+        });
+    }
+
     pub fn refresh_resolved_inbox(&self) {
         let Some((client, generation)) = self.tagged_client() else {
             return;

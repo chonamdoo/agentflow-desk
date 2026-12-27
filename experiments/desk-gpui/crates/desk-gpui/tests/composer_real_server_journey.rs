@@ -3018,6 +3018,49 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
             .push("issue3382: did not receive SessionCompacted from BackendController".to_string()),
     }
 
+    while ui_rx.try_recv().is_ok() {}
+    desk_app.update(cx, |app, cx| {
+        app.handle_backend_msg(
+            crate::backend::BackendMsg::RealtimeResynced,
+            &app_session_slot,
+            cx,
+        );
+    });
+    let mut resync_snapshot = None;
+    let mut saw_unscoped_state_updated = false;
+    let resync_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < resync_deadline {
+        if let Ok(msg) = ui_rx.try_recv() {
+            match msg {
+                crate::backend::BackendMsg::ConnectionSnapshotUpdated(conn, state) => {
+                    resync_snapshot = Some((conn, state));
+                    break;
+                }
+                crate::backend::BackendMsg::StateUpdated(_) => {
+                    saw_unscoped_state_updated = true;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if saw_unscoped_state_updated {
+        failures.push(
+            "issue3382: RealtimeResynced emitted unscoped StateUpdated instead of connection-scoped snapshot"
+                .to_string(),
+        );
+    }
+    let Some((resync_conn, stale_state)) = resync_snapshot else {
+        failures
+            .push("issue3382: RealtimeResynced did not emit ConnectionSnapshotUpdated".to_string());
+        return;
+    };
+    if resync_conn != gen_before {
+        failures.push(format!(
+            "issue3382: RealtimeResynced snapshot carried wrong connection {resync_conn} != {gen_before}"
+        ));
+    }
+
     desk_app.update(cx, |app, cx| {
         app.thread_pane.update(cx, |p, cx| {
             p.trigger_manual_compact(cx);
@@ -3042,20 +3085,29 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
             &app_session_slot,
             cx,
         );
+        app.sessions_meta.clear();
+        app.handle_backend_msg(
+            crate::backend::BackendMsg::ConnectionSnapshotUpdated(resync_conn, stale_state),
+            &app_session_slot,
+            cx,
+        );
     });
-    let (unlocked_after_reconnect, err_after_reconnect) = desk_app.read_with(cx, |app, cx| {
-        let p = app.thread_pane.read(cx);
-        (
-            !p.is_session_compact_pending(&session_id),
-            p.error_message.clone(),
-        )
-    });
+    let (unlocked_after_reconnect, err_after_reconnect, stale_snapshot_ignored) = desk_app
+        .read_with(cx, |app, cx| {
+            let p = app.thread_pane.read(cx);
+            (
+                !p.is_session_compact_pending(&session_id),
+                p.error_message.clone(),
+                !app.sessions_meta.contains_key(&session_id),
+            )
+        });
     if !locked_before_reconnect
         || !unlocked_after_reconnect
         || err_after_reconnect.as_deref() == Some("old connection error")
+        || !stale_snapshot_ignored
     {
         failures.push(format!(
-            "issue3382: reconnect did not clear compact lock or leaked old error before={locked_before_reconnect} unlocked={unlocked_after_reconnect} err={err_after_reconnect:?}"
+            "issue3382: reconnect reset or stale snapshot guard failed before={locked_before_reconnect} unlocked={unlocked_after_reconnect} err={err_after_reconnect:?} stale_ignored={stale_snapshot_ignored}"
         ));
     }
 

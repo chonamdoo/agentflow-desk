@@ -11100,7 +11100,7 @@ impl DeskApp {
                 });
             }
             BackendMsg::RealtimeResynced => {
-                self.backend.refresh_snapshot();
+                self.backend.refresh_connection_snapshot(generation);
                 self.factory_stop
                     .update(cx, |control, cx| control.refresh(cx));
                 self.backend.refresh_resolved_inbox();

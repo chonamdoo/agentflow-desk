@@ -358,6 +358,40 @@ fn apply_projects_reordered(snapshot: &mut Snapshot, payload: &Value) -> bool {
     true
 }
 
+fn autonomy_rank(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "read_only" | "readonly" | "read-only" => Some(0),
+        "supervised" | "ask" | "ask_first" => Some(1),
+        "auto" | "workspace" => Some(2),
+        "full" | "full_access" | "autonomous" => Some(3),
+        _ => None,
+    }
+}
+
+fn cap_preserved_effective_autonomy(
+    previous_effective: Option<&str>,
+    next_autonomy: Option<&str>,
+) -> Option<String> {
+    let prev_eff = previous_effective?.trim();
+    if prev_eff.is_empty() {
+        return None;
+    }
+    let Some(next_raw) = next_autonomy.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(prev_eff.to_string());
+    };
+    let Some(next_rank) = autonomy_rank(next_raw) else {
+        return Some("read_only".to_string());
+    };
+    let Some(prev_rank) = autonomy_rank(prev_eff) else {
+        return Some("read_only".to_string());
+    };
+    if next_rank < prev_rank {
+        Some(next_raw.to_string())
+    } else {
+        Some(prev_eff.to_string())
+    }
+}
+
 fn apply_session_event(snapshot: &mut Snapshot, payload: &Value, created: bool) -> bool {
     let Ok(parsed) = serde_json::from_value::<SessionPayload>(payload.clone()) else {
         return false;
@@ -396,7 +430,10 @@ fn apply_session_event(snapshot: &mut Snapshot, payload: &Value, created: bool) 
     if next_session.effective_autonomy.is_none()
         && let Some(existing) = prev.as_ref()
     {
-        next_session.effective_autonomy = existing.effective_autonomy.clone();
+        next_session.effective_autonomy = cap_preserved_effective_autonomy(
+            existing.effective_autonomy.as_deref(),
+            next_session.autonomy.as_deref(),
+        );
     }
     if parsed.original_project_id.is_some()
         && let Some(existing) = prev.as_ref()

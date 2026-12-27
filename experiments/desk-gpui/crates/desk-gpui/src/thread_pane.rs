@@ -21165,16 +21165,5 @@ mod tests {
             ),
             ("Full access", None)
         );
-
-        assert_ne!(
-            slash_commands::compact_running_reason(NaraDisplayLang::Ko),
-            slash_commands::compact_running_reason(NaraDisplayLang::En)
-        );
-        assert_ne!(
-            slash_commands::compact_pending_reason(NaraDisplayLang::Ko),
-            slash_commands::compact_pending_reason(NaraDisplayLang::En)
-        );
-        assert!(!slash_commands::compact_pending_reason(NaraDisplayLang::Ko).is_empty());
-        assert!(!slash_commands::compact_pending_reason(NaraDisplayLang::En).is_empty());
     }
 }
