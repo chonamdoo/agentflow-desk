@@ -4309,12 +4309,33 @@ pub async fn handle(
                 let body_has_effort = body.get("effort").is_some();
                 let validated_effort = if body_has_effort {
                     let sid_eff = sid.clone();
-                    let req_prov = body.get("provider").cloned();
-                    let req_model = body.get("model").cloned();
-                    let req_effort = body.get("effort").cloned();
-                    let (src_prov, src_model) = match run_db(ctx.db, move |db| {
-                        let s = db.get_session(&sid_eff)?;
-                        Ok((s.provider, s.model))
+                    let data_dir_eff = ctx.data_dir.to_path_buf();
+                    let body_eff = body.clone();
+                    let req_effort = body.get("effort").cloned().unwrap_or(Value::Null);
+                    let (target_provider, target_model) = match run_db(ctx.db, move |db| {
+                        let source = db.get_session(&sid_eff)?;
+                        let resolved = resolve_session_body_with_enabled_provider(
+                            db,
+                            &data_dir_eff,
+                            &source.role,
+                            source.project_id.as_deref(),
+                            Some(&source.provider),
+                            &body_eff,
+                        )?;
+                        let next_provider = resolved
+                            .get("provider")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&source.provider)
+                            .to_string();
+                        let same_provider = next_provider == source.provider;
+                        let next_model = resolved
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .or_else(|| same_provider.then(|| source.model.clone()).flatten());
+                        Ok((next_provider, next_model))
                     })
                     .await
                     {
@@ -4322,11 +4343,9 @@ pub async fn handle(
                         Err(err) => return Some(db_error_response(err, &b1)),
                     };
                     let effort_probe = json!({
-                        "provider": req_prov.unwrap_or(Value::String(src_prov)),
-                        "model": req_model
-                            .or_else(|| src_model.map(Value::String))
-                            .unwrap_or(Value::Null),
-                        "effort": req_effort.unwrap_or(Value::Null),
+                        "provider": target_provider,
+                        "model": target_model,
+                        "effort": req_effort,
                     });
                     match crate::routes_batch3::validate_and_normalize_session_create_effort(
                         ctx.model_discovery,
@@ -4719,7 +4738,11 @@ pub async fn handle(
                                 "model": resolved
                                     .get("model")
                                     .and_then(Value::as_str)
-                                    .or(source.model.as_deref()),
+                                    .or_else(|| {
+                                        (next_provider == source.provider)
+                                            .then_some(source.model.as_deref())
+                                            .flatten()
+                                    }),
                                 "effort": effort_value,
                                 "autonomy": autonomy,
                                 "planMode": next_plan_mode,

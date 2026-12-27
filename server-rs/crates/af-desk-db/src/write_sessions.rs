@@ -6303,6 +6303,11 @@ impl DeskDb {
             "accountId": source.account_id
         });
         let data_dir = self.data_dir().map(Path::to_path_buf);
+        let detected_branch = self.resolve_public_session_git_branch(&input)?;
+        let git_refs = SessionGitRefs {
+            branch: detected_branch.as_deref(),
+            base_branch: None,
+        };
         let src_id = source.id.clone();
         let record_cutoff = turn_id.is_none();
         self.with_conn(|conn| {
@@ -6311,7 +6316,7 @@ impl DeskDb {
                     tx,
                     &input,
                     data_dir.as_deref(),
-                    &SessionGitRefs::default(),
+                    &git_refs,
                     initiator,
                     None,
                 )?;

@@ -784,8 +784,11 @@ async fn run_fork_git_env(
                 let _ = err.read_to_end(&mut stderr).await;
             }
         };
-        let (write_res, _, _, wait_res) = tokio::join!(write_in, read_out, read_err, child.wait());
-        let status = wait_res.map_err(|e| format!("Failed to wait for git: {e}"))?;
+        let (write_res, _, _) = tokio::join!(write_in, read_out, read_err);
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("Failed to wait for git: {e}"))?;
         if let Err(err) = write_res
             && err.kind() != std::io::ErrorKind::BrokenPipe
         {
@@ -953,7 +956,7 @@ async fn worktree_is_registered_for_branch(repo_top: &Path, wt_path: &Path, bran
 
 pub(super) async fn cleanup_owned_fork_worktree(cleanup: &ForkWorktreeCleanup) {
     if cleanup.created_worktree {
-        let verified_dir_id = match (
+        let verified = match (
             cleanup.expected_dir_id,
             cleanup.expected_fingerprint.as_deref(),
         ) {
@@ -963,14 +966,14 @@ pub(super) async fn cleanup_owned_fork_worktree(cleanup: &ForkWorktreeCleanup) {
                         if identity.id() == expected_dir_id
                             && identity.fingerprint().as_deref() == Some(expected_fp) =>
                     {
-                        Some(expected_dir_id)
+                        Some((expected_dir_id, expected_fp))
                     }
                     _ => None,
                 }
             }
             _ => None,
         };
-        if let Some(expected_dir_id) = verified_dir_id {
+        if let Some((expected_dir_id, expected_fp)) = verified {
             let wt_s = cleanup.worktree_path.to_string_lossy().into_owned();
             let _ = run_fork_git_env(
                 &cleanup.repo_top,
@@ -982,6 +985,7 @@ pub(super) async fn cleanup_owned_fork_worktree(cleanup: &ForkWorktreeCleanup) {
             if let Ok(WorktreeProbe::Present(still_there)) =
                 std::panic::catch_unwind(|| WorktreeIdentity::capture(&cleanup.worktree_path))
                 && still_there.id() == expected_dir_id
+                && still_there.fingerprint().as_deref() == Some(expected_fp)
             {
                 let _ = fs::remove_dir_all(&cleanup.worktree_path);
             }
@@ -1984,9 +1988,23 @@ pub(super) async fn prepare_fork_worktree_detached(
         Err(m) => {
             let wt_created =
                 worktree_is_registered_for_branch(&repo_top, &wt_path, &new_branch).await;
+            let wt_id = if wt_created {
+                match WorktreeIdentity::capture(&wt_path) {
+                    WorktreeProbe::Present(identity) => {
+                        Some((identity.id(), identity.fingerprint()))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             update_cleanup_slot(cleanup_slot, |slot| {
                 if let Some(c) = slot.as_mut() {
                     c.created_worktree = wt_created;
+                    if let Some((dir_id, fp)) = wt_id {
+                        c.expected_dir_id = Some(dir_id);
+                        c.expected_fingerprint = fp;
+                    }
                 }
             });
             return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
@@ -1994,9 +2012,21 @@ pub(super) async fn prepare_fork_worktree_detached(
     };
     if !add.status.success() {
         let wt_created = worktree_is_registered_for_branch(&repo_top, &wt_path, &new_branch).await;
+        let wt_id = if wt_created {
+            match WorktreeIdentity::capture(&wt_path) {
+                WorktreeProbe::Present(identity) => Some((identity.id(), identity.fingerprint())),
+                _ => None,
+            }
+        } else {
+            None
+        };
         update_cleanup_slot(cleanup_slot, |slot| {
             if let Some(c) = slot.as_mut() {
                 c.created_worktree = wt_created;
+                if let Some((dir_id, fp)) = wt_id {
+                    c.expected_dir_id = Some(dir_id);
+                    c.expected_fingerprint = fp;
+                }
             }
         });
         return Err((
@@ -3877,6 +3907,26 @@ mod fork_safety_tests {
         assert!(fork_branch_exists(&repo, pre_branch).await.expect("check"));
         assert_eq!(
             fs::read_to_string(existing_dir.join("keep.txt")).expect("missing proof keeps dir"),
+            "precious"
+        );
+
+        let dir_id = match WorktreeIdentity::capture(&existing_dir) {
+            WorktreeProbe::Present(identity) => identity.id(),
+            _ => panic!("expected existing dir identity"),
+        };
+        cleanup_owned_fork_worktree(&ForkWorktreeCleanup {
+            repo_top: repo.clone(),
+            worktree_path: existing_dir.clone(),
+            branch: pre_branch.to_string(),
+            created_worktree: true,
+            created_branch: false,
+            expected_dir_id: Some(dir_id),
+            expected_fingerprint: Some("v2|mismatch".to_string()),
+        })
+        .await;
+        assert_eq!(
+            fs::read_to_string(existing_dir.join("keep.txt"))
+                .expect("mismatched fingerprint keeps dir"),
             "precious"
         );
 
