@@ -876,6 +876,105 @@ pub fn run() {
             "{host_names:?}"
         );
 
+        let r1_card = dc4_convs
+            .iter()
+            .find(|conv| conv.marker == "R1_REAL_CARD")
+            .expect("R1_REAL_CARD conversation");
+        let r1_views: Vec<_> = r1_card
+            .messages
+            .iter()
+            .cloned()
+            .map(crate::bot_chat_msg_to_view)
+            .collect();
+        let r1_assistant = r1_views
+            .iter()
+            .find(|msg| msg.role == "assistant")
+            .cloned()
+            .expect("R1_REAL_CARD assistant message");
+        let r1_stored_id = r1_card.genui_blocks[0].block_id.clone();
+        let repeat_keys = dc4_render_conversation(
+            any_win,
+            cx,
+            &pane,
+            &probes,
+            &all_bot_views,
+            ConversationPage {
+                bot_id: &r1_card.bot_id,
+                conversation_id: r1_card.conversation_id.clone(),
+                messages: r1_views.clone(),
+                blocks: r1_card.genui_blocks.clone(),
+            },
+        );
+        assert!(
+            repeat_keys
+                .iter()
+                .any(|(k, b)| k == "bots-stream-msg-body" && has_size(b)),
+            "cached repeat render lost body layout: {repeat_keys:?}"
+        );
+        assert!(
+            repeat_keys
+                .iter()
+                .any(|(k, b)| k == &format!("genui-block:{r1_stored_id}") && has_size(b)),
+            "cached repeat render lost stored card: {repeat_keys:?}"
+        );
+
+        let mut dismissed_blocks = r1_card.genui_blocks.clone();
+        dismissed_blocks[0].status = " Dismissed ".to_string();
+        let dismissed_keys = dc4_render_conversation(
+            any_win,
+            cx,
+            &pane,
+            &probes,
+            &all_bot_views,
+            ConversationPage {
+                bot_id: &r1_card.bot_id,
+                conversation_id: r1_card.conversation_id.clone(),
+                messages: r1_views,
+                blocks: dismissed_blocks,
+            },
+        );
+        assert!(
+            dismissed_keys
+                .iter()
+                .any(|(k, b)| k == "bots-stream-msg-body" && has_size(b)),
+            "dismissed genui filter hid reply body: {dismissed_keys:?}"
+        );
+        assert!(
+            !dismissed_keys
+                .iter()
+                .any(|(k, _)| k.starts_with("genui-block:")),
+            "dismissed genui block remained visible: {dismissed_keys:?}"
+        );
+
+        let md_cache = pane.read(cx).streaming_md_cache.clone();
+        let cached_before = md_cache
+            .lock()
+            .expect("cache lock")
+            .parse_cached_blocks(&r1_assistant.message_id, &r1_assistant.content);
+        let cached_hit = md_cache
+            .lock()
+            .expect("cache lock")
+            .parse_cached_blocks(&r1_assistant.message_id, &r1_assistant.content);
+        assert!(Arc::ptr_eq(&cached_before, &cached_hit));
+        let initial_bind_reset = pane.update(cx, |p, _| {
+            p.on_connection_scope_changed(
+                crate::project_home_starters::DraftConnectionScope::Bound("theo2-scope-a".into()),
+            )
+        });
+        assert!(!initial_bind_reset);
+        let reset = pane.update(cx, |p, _| {
+            p.on_connection_scope_changed(
+                crate::project_home_starters::DraftConnectionScope::Bound("theo2-scope-b".into()),
+            )
+        });
+        assert!(reset);
+        let cached_after_reset = md_cache
+            .lock()
+            .expect("cache lock")
+            .parse_cached_blocks(&r1_assistant.message_id, &r1_assistant.content);
+        assert!(!Arc::ptr_eq(&cached_before, &cached_after_reset));
+        assert_eq!(cached_after_reset.as_slice(), cached_before.as_slice());
+
         println!("BOT_GENUI_SKILLS_GPUI_REAL_SERVER_PASS");
         if let Some(mut sg) = server_guard_slot.borrow_mut().take() {
             sg.shutdown();
