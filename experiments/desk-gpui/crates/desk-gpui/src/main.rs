@@ -19492,8 +19492,7 @@ impl DeskApp {
                 cx.notify();
             });
             self.thread_pane.update(cx, |pane, cx| {
-                pane.display_lang = resolved;
-                cx.notify();
+                pane.set_display_lang(resolved, cx);
             });
             cx.notify();
         }

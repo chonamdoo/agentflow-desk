@@ -514,11 +514,14 @@ where
         .map(str::trim)
         .unwrap_or("unknown")
         .to_string();
-    let total_tokens = obj
-        .get("totals")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|totals| totals.get("totalTokens"))
-        .and_then(serde_json::Value::as_u64);
+    let total_tokens = if obj.contains_key("totalTokens") {
+        obj.get("totalTokens").and_then(serde_json::Value::as_u64)
+    } else {
+        obj.get("totals")
+            .and_then(serde_json::Value::as_object)
+            .and_then(|totals| totals.get("totalTokens"))
+            .and_then(serde_json::Value::as_u64)
+    };
     Ok(Some(SessionCheckUsageSummary {
         turns,
         unknown_turns,
@@ -1724,11 +1727,19 @@ mod tests {
             }
         }))
         .expect("observed");
-        let cc = observed.completion_checks.expect("completion checks");
+        let cc = observed
+            .completion_checks
+            .clone()
+            .expect("completion checks");
         assert_eq!(cc.turns, 2);
         assert_eq!(cc.unknown_turns, 0);
         assert_eq!(cc.usage_status, "observed");
         assert_eq!(cc.total_tokens, Some(1200));
+
+        let roundtrip: UsageSessionSummary =
+            serde_json::from_value(serde_json::to_value(&observed).expect("serialize"))
+                .expect("roundtrip");
+        assert_eq!(roundtrip.completion_checks, Some(cc));
 
         let partial: UsageSessionSummary = serde_json::from_value(serde_json::json!({
             "sessionId": "s-2",

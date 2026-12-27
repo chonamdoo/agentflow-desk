@@ -8,123 +8,28 @@ use crate::theme::{
 use crate::ui_components::nara::NaraDisplayLang;
 
 const MAX_DISPLAY_TEXT_CHARS: usize = 280;
-const REDACTED_MARKER: &str = "[REDACTED]";
-const SECRET_FLAG_MARKERS: [&str; 12] = [
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "api_key",
-    "apikey",
-    "authorization",
-    "auth",
-    "credential",
-    "cookie",
-    "private_key",
-    "access_key",
-];
-
-fn normalize_secret_key(raw: &str) -> String {
-    raw.trim()
-        .trim_matches(|c| matches!(c, '"' | '\'' | '-'))
-        .replace('-', "_")
-        .to_ascii_lowercase()
-}
-
-fn is_secret_flag_key(raw: &str) -> bool {
-    let key = normalize_secret_key(raw);
-    SECRET_FLAG_MARKERS
-        .iter()
-        .any(|marker| key.contains(marker))
-}
-
-fn ends_quote(token: &str, quote: char) -> bool {
-    token.ends_with(quote) && !token.ends_with(&format!("\\{quote}"))
-}
-
-fn scrub_space_separated_secrets(input: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut redact_next = false;
-    let mut after_auth_colon = false;
-    let mut pending_quote: Option<char> = None;
-
-    for token in input.split_whitespace() {
-        if let Some(quote) = pending_quote {
-            if ends_quote(token, quote) {
-                pending_quote = None;
-            }
-            continue;
-        }
-        if redact_next {
-            redact_next = false;
-            if let Some(quote) = token.chars().next().filter(|c| *c == '"' || *c == '\'')
-                && !(token.len() > 1 && ends_quote(token, quote))
-            {
-                pending_quote = Some(quote);
-            }
-            out.push(REDACTED_MARKER.to_string());
-            continue;
-        }
-        let unquoted_lower = token
-            .trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'))
-            .to_ascii_lowercase();
-        if after_auth_colon {
-            after_auth_colon = false;
-            if unquoted_lower == "bearer" || unquoted_lower == "basic" {
-                out.push(token.to_string());
-                redact_next = true;
-                continue;
-            }
-            out.push(REDACTED_MARKER.to_string());
-            continue;
-        }
-        if let Some((key, _val)) = token.split_once('=')
-            && is_secret_flag_key(key)
-        {
-            out.push(format!("{key}={REDACTED_MARKER}"));
-            continue;
-        }
-        if let Some((key, val)) = token.split_once(':')
-            && is_secret_flag_key(key)
-            && !token.contains("://")
-        {
-            if val.is_empty() && normalize_secret_key(key) == "authorization" {
-                out.push(token.to_string());
-                after_auth_colon = true;
-            } else {
-                out.push(format!("{key}:{REDACTED_MARKER}"));
-            }
-            continue;
-        }
-        if unquoted_lower == "bearer" || unquoted_lower == "basic" {
-            out.push(token.to_string());
-            redact_next = true;
-            continue;
-        }
-        if token.starts_with('-') && is_secret_flag_key(token) {
-            out.push(token.to_string());
-            redact_next = true;
-            continue;
-        }
-        out.push(token.to_string());
-    }
-    out.join(" ")
-}
 
 fn truncate_chars_ellipsis(input: &str, max_chars: usize) -> String {
-    if let Some((idx, _)) = input.char_indices().nth(max_chars) {
-        return format!("{}…", &input[..idx]);
+    if max_chars == 0 {
+        return String::new();
     }
-    input.to_string()
+    if input.chars().nth(max_chars).is_none() {
+        return input.to_string();
+    }
+    let end = input
+        .char_indices()
+        .nth(max_chars - 1)
+        .map_or(input.len(), |(idx, _)| idx);
+    format!("{}…", &input[..end])
 }
 
 pub fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let masked = crate::thread_pane::login_again::mask_secrets(raw);
+    let collapsed = masked.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return String::new();
     }
-    let scrubbed = scrub_space_separated_secrets(&collapsed);
-    let sanitized = desk_protocol::mcp::sanitize_mcp_error_message(&scrubbed);
+    let sanitized = desk_protocol::mcp::sanitize_mcp_error_message(&collapsed);
     truncate_chars_ellipsis(&sanitized, max_chars)
 }
 
@@ -656,17 +561,47 @@ mod tests {
         }
         assert!(sanitized.contains("[REDACTED]"));
 
-        let quoted = sanitize_display_text(
-            "cli --password \"multi word secret\" --ok yes",
+        let cases = [
+            (
+                "curl -H \"Authorization: token shortTok\"",
+                &["shortTok"][..],
+            ),
+            ("curl -H \"Authorization:Bearer LEAK2\"", &["LEAK2"][..]),
+            ("PASSWORD=\"LEAK3a LEAK3b\" run", &["LEAK3a", "LEAK3b"][..]),
+            (
+                "cli --password=\"alpha bravo charlie\" --ok yes",
+                &["alpha", "bravo", "charlie"][..],
+            ),
+            ("curl -H \"X-Api-Key: LEAK1\"", &["LEAK1"][..]),
+            ("curl -H \"PRIVATE-TOKEN: LEAK7\"", &["LEAK7"][..]),
+            ("curl -H \"Cookie: sid=LEAK5; a=b\"", &["LEAK5", "a=b"][..]),
+        ];
+        for (raw, secrets) in cases {
+            let out = sanitize_display_text(raw, MAX_DISPLAY_TEXT_CHARS);
+            for secret in secrets {
+                assert!(!out.contains(secret), "{secret} leaked from {raw} -> {out}");
+            }
+            assert!(
+                out.contains("[REDACTED]"),
+                "missing mask for {raw} -> {out}"
+            );
+        }
+
+        let safe_cli = sanitize_display_text(
+            "git log --author kim && srv --no-auth --port 80",
             MAX_DISPLAY_TEXT_CHARS,
         );
-        assert!(!quoted.contains("multi word secret"));
-        assert!(quoted.contains("--ok yes"));
+        assert_eq!(safe_cli, "git log --author kim && srv --no-auth --port 80");
+
+        let exact_280 = "a".repeat(MAX_DISPLAY_TEXT_CHARS);
+        let kept = sanitize_display_text(&exact_280, MAX_DISPLAY_TEXT_CHARS);
+        assert_eq!(kept, exact_280);
+        assert_eq!(kept.chars().count(), MAX_DISPLAY_TEXT_CHARS);
 
         let long_raw = format!("run {}", "a".repeat(400));
         let truncated = sanitize_display_text(&long_raw, MAX_DISPLAY_TEXT_CHARS);
         assert!(truncated.ends_with('…'));
-        assert_eq!(truncated.chars().count(), MAX_DISPLAY_TEXT_CHARS + 1);
+        assert_eq!(truncated.chars().count(), MAX_DISPLAY_TEXT_CHARS);
 
         let item = from_item(&json!({
             "kind": "completion_check",

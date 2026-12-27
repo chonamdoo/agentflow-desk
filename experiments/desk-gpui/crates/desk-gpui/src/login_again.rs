@@ -215,7 +215,8 @@ pub(crate) fn mask_secrets(text: &str) -> String {
         rest = tail;
         if word {
             let lower = part.to_ascii_lowercase();
-            let scheme = lower == "bearer" || lower == "basic";
+            let scheme =
+                lower == "bearer" || lower == "basic" || (hide == Hide::Next && lower == "token");
             let is_jwt = part.starts_with("eyJ") && part.len() >= 12;
             let shaped = is_jwt
                 || (part.len() >= LONG_SECRET_CHARS
@@ -235,7 +236,7 @@ pub(crate) fn mask_secrets(text: &str) -> String {
             } else {
                 out.push_str(part);
             }
-            if !matches!(hide, Hide::Quoted(_)) {
+            if !matches!(hide, Hide::Quoted(_)) && !scheme {
                 let flag_scope = is_secret_flag(part).then_some(Hide::Next);
                 named = flag_scope.or_else(|| {
                     SECRET_NAMES

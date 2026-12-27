@@ -4407,6 +4407,19 @@ impl ThreadPane {
         }
     }
 
+    pub fn set_display_lang(
+        &mut self,
+        lang: crate::ui_components::nara::NaraDisplayLang,
+        cx: &mut Context<Self>,
+    ) {
+        if self.display_lang == lang {
+            return;
+        }
+        self.display_lang = lang;
+        self.sync_search_list();
+        cx.notify();
+    }
+
     pub fn set_completion_checks_available(&mut self, available: bool, cx: &mut Context<Self>) {
         if self.completion_checks_available == available {
             return;
