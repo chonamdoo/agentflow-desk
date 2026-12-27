@@ -1752,3 +1752,249 @@ fn breakdown_total_label_enforces_forbidden_title_policy() {
         None
     );
 }
+
+#[test]
+fn composable_v1_golden_fixture_bundle_and_synthetic_provider_parity() {
+    use af_protocol::{
+        A2UI_CORE_CATALOG_COMPONENTS, A2UI_REFUSAL_MESSAGE, A2UiFallbackKind,
+        is_forbidden_approval_copy, is_forbidden_approval_exact, is_forbidden_approval_substring,
+        resolve_a2ui_express_card, resolve_a2ui_stored_card,
+    };
+    use std::collections::HashSet;
+    use std::fs;
+    use std::path::Path;
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../design/fixtures/a2ui_v1_composable_golden.json");
+    let fixture: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read golden fixture"))
+            .expect("parse golden fixture");
+    assert_eq!(fixture["schema"], "agentflow.a2ui.composable-golden/1");
+    assert_eq!(fixture["wireVersion"], A2UI_WIRE_VERSION);
+    assert_eq!(fixture["catalogId"], A2UI_CATALOG_ID);
+    assert_eq!(fixture["refusalMessage"], A2UI_REFUSAL_MESSAGE);
+
+    let opts = A2UiCompileOptions::for_untrusted_model("golden-surface");
+    let ext_opts = A2UiCompileOptions {
+        catalog_profile: A2UiCatalogProfile::ExtendedV1,
+        ..A2UiCompileOptions::for_untrusted_model("golden-surface-ext")
+    };
+
+    let composable = fixture["composableCards"]
+        .as_array()
+        .expect("composableCards");
+    assert_eq!(composable.len(), 30);
+    let mut covered_components = HashSet::new();
+    for card in composable {
+        let id = card["id"].as_str().expect("id");
+        let express = card["express"].as_str().expect("express");
+        let resolution = resolve_a2ui_express_card(express, &opts);
+        assert_eq!(
+            resolution.kind,
+            A2UiFallbackKind::Rendered,
+            "composable card {id} failed: {:?}",
+            resolution.fallback
+        );
+        assert!(!resolution.auto_dispatch_actions, "{id}");
+        let surface = resolution.surface.expect("compiled surface");
+        assert_eq!(surface.version, A2UI_WIRE_VERSION, "{id}");
+        assert_eq!(surface.catalog_id, A2UI_CATALOG_ID, "{id}");
+        for node in &surface.components {
+            covered_components.insert(node.component.clone());
+        }
+        let wire_json = surface.to_deterministic_json().expect("deterministic json");
+        let synthetic_opts = A2UiCompileOptions::for_untrusted_model("golden-surface");
+        let synthetic = resolve_a2ui_express_card(express, &synthetic_opts);
+        assert_eq!(
+            synthetic
+                .surface
+                .expect("synthetic surface")
+                .to_deterministic_json()
+                .expect("synthetic json"),
+            wire_json,
+            "synthetic parity mismatch for {id}"
+        );
+    }
+    for core_comp in A2UI_CORE_CATALOG_COMPONENTS {
+        assert!(
+            covered_components.contains(core_comp),
+            "core component {core_comp} missing from 30 composable golden cards"
+        );
+    }
+
+    let refused = fixture["refusedCards"].as_array().expect("refusedCards");
+    assert!(!refused.is_empty());
+    for card in refused {
+        let id = card["id"].as_str().expect("id");
+        let express = card["express"].as_str().expect("express");
+        let expected_code = card["expectedCode"].as_str().expect("expectedCode");
+        let resolution = resolve_a2ui_express_card(express, &opts);
+        assert_eq!(
+            resolution.kind,
+            A2UiFallbackKind::Refused,
+            "refused card {id} did not refuse: {resolution:?}"
+        );
+        assert!(resolution.surface.is_none(), "{id}");
+        let fb = resolution.fallback.expect("refusal fallback");
+        assert_eq!(fb.text, A2UI_REFUSAL_MESSAGE, "{id}");
+        assert!(fb.actions_dropped, "{id}");
+        assert!(!fb.allow_composer_reply, "{id}");
+        assert_eq!(
+            fb.rejection_code.map(A2UiRejectionCode::as_str),
+            Some(expected_code),
+            "rejection code mismatch for {id}"
+        );
+    }
+
+    let unknowns = fixture["unknownComponentCards"]
+        .as_array()
+        .expect("unknownComponentCards");
+    assert!(!unknowns.is_empty());
+    for card in unknowns {
+        let id = card["id"].as_str().expect("id");
+        let express = card["express"].as_str().expect("express");
+        let expected_unknown: Vec<&str> = card["expectedUnknown"]
+            .as_array()
+            .expect("expectedUnknown")
+            .iter()
+            .map(|v| v.as_str().expect("name"))
+            .collect();
+        let expected_text = card["expectedTextContains"]
+            .as_str()
+            .expect("expectedTextContains");
+        let expected_actions_dropped = card["expectedActionsDropped"]
+            .as_bool()
+            .expect("expectedActionsDropped");
+        let resolution = resolve_a2ui_express_card(express, &opts);
+        assert_eq!(
+            resolution.kind,
+            A2UiFallbackKind::UnknownComponentTextOnly,
+            "unknown card {id}: {resolution:?}"
+        );
+        assert_eq!(resolution.unknown_components, expected_unknown, "{id}");
+        let fb = resolution.fallback.expect("unknown fallback");
+        assert!(
+            fb.text.contains(expected_text),
+            "unknown card {id} text '{}' missing '{}'",
+            fb.text,
+            expected_text
+        );
+        assert_eq!(fb.actions_dropped, expected_actions_dropped, "{id}");
+        assert!(fb.allow_composer_reply, "{id}");
+        let surface = resolution.surface.expect("fallback surface");
+        for node in &surface.components {
+            assert!(
+                opts.catalog_profile.allows_component(&node.component),
+                "unknown component '{}' leaked into fallback surface of {id}",
+                node.component
+            );
+            assert!(
+                !node.props.contains_key("action"),
+                "action survived unknown rewrite on node '{}' of {id}",
+                node.id
+            );
+        }
+        if expected_unknown
+            .iter()
+            .all(|name| matches!(*name, "Code" | "Markdown" | "Breakdown"))
+        {
+            let ext_res = resolve_a2ui_express_card(express, &ext_opts);
+            assert_eq!(
+                ext_res.kind,
+                A2UiFallbackKind::Rendered,
+                "extension card {id} must compile under ExtendedV1"
+            );
+        }
+    }
+
+    let malformed = fixture["malformedCards"]
+        .as_array()
+        .expect("malformedCards");
+    assert!(!malformed.is_empty());
+    for card in malformed {
+        let id = card["id"].as_str().expect("id");
+        let express = card["express"].as_str().expect("express");
+        let expected_code = card["expectedCode"].as_str().expect("expectedCode");
+        let expected_text = card["expectedTextContains"]
+            .as_str()
+            .expect("expectedTextContains");
+        let resolution = resolve_a2ui_express_card(express, &opts);
+        assert_eq!(
+            resolution.kind,
+            A2UiFallbackKind::MalformedPlainText,
+            "malformed card {id}: {resolution:?}"
+        );
+        assert!(resolution.surface.is_none(), "{id}");
+        let fb = resolution.fallback.expect("malformed fallback");
+        assert!(
+            fb.text.contains(expected_text),
+            "malformed card {id} text '{}' missing '{}'",
+            fb.text,
+            expected_text
+        );
+        assert!(fb.actions_dropped, "{id}");
+        assert!(fb.allow_composer_reply, "{id}");
+        assert_eq!(
+            fb.rejection_code.map(A2UiRejectionCode::as_str),
+            Some(expected_code),
+            "rejection code mismatch for {id}"
+        );
+    }
+
+    let legacy = fixture["legacyCards"].as_array().expect("legacyCards");
+    assert_eq!(legacy.len(), 6);
+    for card in legacy {
+        let id = card["id"].as_str().expect("id");
+        let expected_kind = card["kind"].as_str().expect("kind");
+        let resolution = resolve_a2ui_stored_card(&card["record"], &opts);
+        assert_eq!(
+            resolution.kind,
+            A2UiFallbackKind::Rendered,
+            "legacy card {id}: {:?}",
+            resolution.fallback
+        );
+        assert_eq!(
+            resolution.legacy_kind.as_deref(),
+            Some(expected_kind),
+            "{id}"
+        );
+        assert!(!resolution.auto_dispatch_actions, "{id}");
+    }
+
+    let btn_checks = fixture["buttonLabelChecks"]
+        .as_array()
+        .expect("buttonLabelChecks");
+    for check in btn_checks {
+        let label = check["label"].as_str().expect("label");
+        let blocked = check["blocked"].as_bool().expect("blocked");
+        let tier = check["tier"].as_str().expect("tier");
+        assert_eq!(
+            is_forbidden_approval_copy(label),
+            blocked,
+            "button label '{label}' (tier={tier})"
+        );
+        match tier {
+            "substring" => assert!(is_forbidden_approval_substring(label), "{label}"),
+            "exact" => {
+                assert!(!is_forbidden_approval_substring(label), "{label}");
+                assert!(is_forbidden_approval_exact(label), "{label}");
+            }
+            "allowed" => {
+                assert!(!is_forbidden_approval_substring(label), "{label}");
+                assert!(!is_forbidden_approval_exact(label), "{label}");
+            }
+            other => panic!("unexpected tier {other}"),
+        }
+    }
+
+    let btn_phrase_card = r#"<a2ui>
+root = Card(Button(Row([Text("이메일 "), Text("확인"), Text(" 후 진행")]), action=Event("card.reply")))
+</a2ui>"#;
+    let phrase_res = resolve_a2ui_express_card(btn_phrase_card, &opts);
+    assert_eq!(phrase_res.kind, A2UiFallbackKind::Rendered);
+    let btn_split_exact = r#"<a2ui>
+root = Card(Button(Row([Text("확"), Text("인")]), action=Event("card.reply")))
+</a2ui>"#;
+    let split_res = resolve_a2ui_express_card(btn_split_exact, &opts);
+    assert_eq!(split_res.kind, A2UiFallbackKind::Refused);
+}

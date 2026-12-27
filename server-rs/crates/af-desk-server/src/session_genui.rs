@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use serde_json::{Map, Value, json};
 
 use af_protocol::a2ui_express::{
-    A2UI_WIRE_VERSION, A2UiCompileOptions, A2UiCompiledSurface, A2UiReplayMode, ExtractedA2UiBlock,
-    compile_a2ui_express, extract_a2ui_document_blocks, validate_stored_record,
-    validate_wire_messages,
+    A2UI_WIRE_VERSION, A2UiCardResolution, A2UiCompileOptions, A2UiCompiledSurface,
+    A2UiFallbackKind, A2UiReplayMode, ExtractedA2UiBlock, compile_a2ui_express,
+    extract_a2ui_document_blocks, resolve_a2ui_express_card, resolve_a2ui_wire_card,
+    validate_stored_record, validate_wire_messages,
 };
 use af_protocol::a2ui_templates::{
     compile_form_a2ui_express, compile_preview_card_a2ui_express,
@@ -599,9 +600,45 @@ pub fn inspect_bot_model_surfaces(block: &Value) -> BotModelSurfaceCheck {
     }
 }
 
+fn log_a2ui_fallback(surface_id: &str, resolution: &A2UiCardResolution) {
+    if let Some(fallback) = &resolution.fallback {
+        let code = fallback
+            .rejection_code
+            .map_or("none", af_protocol::a2ui_express::A2UiRejectionCode::as_str);
+        eprintln!(
+            "{}",
+            json!({
+                "event": "a2ui_card_fallback",
+                "surfaceId": surface_id,
+                "kind": fallback.kind,
+                "rejectionCode": code,
+                "actionsDropped": fallback.actions_dropped,
+                "allowComposerReply": fallback.allow_composer_reply,
+            })
+        );
+    }
+}
+
+pub fn resolve_session_express_card(source: &str, surface_id: &str) -> A2UiCardResolution {
+    let options = A2UiCompileOptions::for_untrusted_model(surface_id);
+    let mut resolution = resolve_a2ui_express_card(source, &options);
+    if let Some(fallback) = &mut resolution.fallback
+        && resolution.kind != A2UiFallbackKind::Refused
+    {
+        fallback.text = redact_clean_text(&fallback.text);
+    }
+    log_a2ui_fallback(surface_id, &resolution);
+    resolution
+}
+
 pub fn compile_express_source_surface(source: &str, surface_id: &str) -> Option<Value> {
     let options = A2UiCompileOptions::for_untrusted_model(surface_id);
-    let compiled = compile_a2ui_express(source, &options).ok()?;
+    let resolution = resolve_a2ui_express_card(source, &options);
+    if resolution.kind != A2UiFallbackKind::Rendered {
+        log_a2ui_fallback(surface_id, &resolution);
+        return None;
+    }
+    let compiled = resolution.surface?;
     let mut surface = compiled_a2ui_surface_value(&compiled, &options.surface_id)?;
     if has_unredacted_secret_object_key(&surface) {
         return None;
@@ -738,7 +775,12 @@ fn compile_document_a2ui_surface(item: &DocumentA2UiBlock, surface_id: &str) -> 
     let options = A2UiCompileOptions::for_untrusted_model(surface_id);
     let compiled = match item.kind {
         DocumentA2UiBlockKind::Express => {
-            compile_a2ui_express(&item.block.source, &options).ok()?
+            let resolution = resolve_a2ui_express_card(&item.block.source, &options);
+            if resolution.kind != A2UiFallbackKind::Rendered {
+                log_a2ui_fallback(surface_id, &resolution);
+                return None;
+            }
+            resolution.surface?
         }
         DocumentA2UiBlockKind::DirectJson => {
             if item.block.source.len() > options.input_limits.max_source_bytes {
@@ -750,9 +792,12 @@ fn compile_document_a2ui_surface(item: &DocumentA2UiBlock, surface_id: &str) -> 
                 Value::Object(_) => vec![raw],
                 _ => return None,
             };
-            validate_wire_messages(&messages, &options, A2UiReplayMode::Live)
-                .ok()?
-                .surface
+            let resolution = resolve_a2ui_wire_card(&messages, &options, A2UiReplayMode::Live);
+            if resolution.kind != A2UiFallbackKind::Rendered {
+                log_a2ui_fallback(surface_id, &resolution);
+                return None;
+            }
+            resolution.surface?
         }
     };
     let mut surface = compiled_a2ui_surface_value(&compiled, &options.surface_id)?;
@@ -2632,5 +2677,37 @@ root = Card(Column([
                 "hostile non-choice fence must fail closed: {hostile}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_session_express_card_applies_three_tier_fallback_and_redacts() {
+        let allowed_phrase = "<a2ui>\nroot = Card(Button(Text(\"이메일 확인 후 진행\"), action=Event(\"card.reply\")))\n</a2ui>";
+        let ok = resolve_session_express_card(allowed_phrase, "s-ok");
+        assert_eq!(ok.kind, A2UiFallbackKind::Rendered);
+        assert!(ok.fallback.is_none());
+        assert_eq!(build(allowed_phrase).len(), 1);
+
+        let unknown = "<a2ui>\nroot = Card(FancyWidget(\"안내 문구\", action=Event(\"widget.tap\")))\n</a2ui>";
+        let unk = resolve_session_express_card(unknown, "s-unk");
+        assert_eq!(unk.kind, A2UiFallbackKind::UnknownComponentTextOnly);
+        let unk_fb = unk.fallback.expect("unknown fallback");
+        assert!(unk_fb.text.contains("안내 문구"));
+        assert!(unk_fb.actions_dropped);
+        assert!(unk_fb.allow_composer_reply);
+
+        let malformed = "<a2ui>\nroot = Card(Text(\"Bearer sk-test1234567890abcdef 안내\"))\n";
+        let mal = resolve_session_express_card(malformed, "s-mal");
+        assert_eq!(mal.kind, A2UiFallbackKind::MalformedPlainText);
+        let mal_fb = mal.fallback.expect("malformed fallback");
+        assert!(!mal_fb.text.contains("sk-test1234567890abcdef"));
+        assert!(mal_fb.allow_composer_reply);
+
+        let refused =
+            "<a2ui>\nroot = Card(Button(Text(\"확인\"), action=Event(\"card.reply\")))\n</a2ui>";
+        let ref_res = resolve_session_express_card(refused, "s-ref");
+        assert_eq!(ref_res.kind, A2UiFallbackKind::Refused);
+        let ref_fb = ref_res.fallback.expect("refusal fallback");
+        assert_eq!(ref_fb.text, af_protocol::a2ui_express::A2UI_REFUSAL_MESSAGE);
+        assert!(!ref_fb.allow_composer_reply);
     }
 }
