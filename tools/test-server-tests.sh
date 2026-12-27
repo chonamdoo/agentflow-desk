@@ -226,6 +226,9 @@ case "$command" in
             ;;
           *)
             echo "nextest list $args" >> "$FAKE_DIR/calls"
+            if [ "${FAKE_INVOKE_GROUP:-}" = list ] && [ -n "${FAKE_INVOKE_CLI:-}" ]; then
+              NEXTEST_TEST_NAME="${FAKE_INVOKE_TEST:-}" "$FAKE_INVOKE_CLI" >/dev/null 2>&1 || true
+            fi
             select_tests "$@"
             [ -z "${FAKE_LEAK:-}" ] || echo "$FAKE_LEAK"
             ;;
@@ -250,6 +253,18 @@ case "$command" in
         done
         [ -s "$metadata" ] && [ -s "$binaries" ] || exit 96
         echo "nextest run $group $args" >> "$FAKE_DIR/calls"
+        echo "pathfirst $group ${PATH%%:*}" >> "$FAKE_DIR/calls"
+        echo "livedisc $group ${AFDESK_DISABLE_LIVE_MODEL_DISCOVERY:-}" >> "$FAKE_DIR/calls"
+        env | awk '/^(AFDESK_TEST_DISCOVERY_BIN_|AFDESK_TEST_PROVIDER_BIN=|AFDESK_ISOLATED_BIN_DIR=)/ { print }' | LC_ALL=C sort | sed "s/^/bypassenv $group /" >> "$FAKE_DIR/calls"
+        if [ "${FAKE_INVOKE_GROUP:-}" = "$group" ] && [ -n "${FAKE_INVOKE_CLI:-}" ]; then
+          if [ -n "${FAKE_INVOKE_CWD:-}" ]; then
+            (cd "$FAKE_INVOKE_CWD" && NEXTEST_TEST_NAME="${FAKE_INVOKE_TEST:-}" "$FAKE_INVOKE_CLI" >/dev/null 2>&1 || true)
+          elif [ -n "${FAKE_INVOKE_EXACT:-}" ]; then
+            bash -c 'NEXTEST_TEST_NAME="" "$1" >/dev/null 2>&1 || true' _ "$FAKE_INVOKE_CLI" --exact "$FAKE_INVOKE_EXACT"
+          else
+            NEXTEST_TEST_NAME="${FAKE_INVOKE_TEST:-}" "$FAKE_INVOKE_CLI" >/dev/null 2>&1 || true
+          fi
+        fi
         echo "$group $(command -v git) -> $(readlink "$(command -v git)" || true)" >> "$FAKE_DIR/git"
         case ":$PATH:" in */git-bin:*) echo "path-has-git-bin" >> "$FAKE_DIR/git" ;; esac
         ! compgen -G "$FAKE_ROOT/scratch/af-server-tests.*/git-bin" > /dev/null || echo "git-bin-exists" >> "$FAKE_DIR/git"
@@ -504,8 +519,53 @@ server_layout() {
   merged_list alpha extra qa_codemode_mcp_e2e
 }
 
+provider_registry_fixtures() {
+  local prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  local pol_dir="$FAKE_REPO/server-rs/crates/af-policy/src"
+  rm -rf "$prov_dir" "$pol_dir"
+  mkdir -p "$prov_dir" "$pol_dir"
+  cat > "$prov_dir/mod.rs" <<'RS'
+use self::alpha::AlphaAdapter;
+use self::beta::BetaAdapter;
+
+supported_providers! {
+    Alpha => AlphaAdapter,
+    #[cfg(feature = "extra-provider")]
+    Beta => BetaAdapter,
+}
+RS
+  cat > "$prov_dir/alpha.rs" <<'RS'
+impl ProviderAdapter for AlphaAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "alpha",
+        binary_name: "alpha-cli",
+    };
+}
+RS
+  cat > "$prov_dir/beta.rs" <<'RS'
+impl ProviderAdapter for BetaAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "beta-local",
+        binary_name: "beta-cli",
+    };
+}
+RS
+  cat > "$pol_dir/providers.rs" <<'RS'
+provider_registry! {
+    Alpha => ProviderRegistration {
+        id: "alpha",
+    },
+    #[cfg(feature = "extra-provider")]
+    Beta => ProviderRegistration {
+        id: "beta-local",
+    },
+}
+RS
+}
+
 reset_fixtures() {
   server_layout
+  provider_registry_fixtures
   rm -rf "$FAKE_DIR" "$TMP_DIR/scratch" "$TMP_DIR/volumes" "$TMP_DIR/mem" "$TMP_DIR/mem-link" "$TMP_DIR/elsewhere"
   mkdir -p "$TMP_DIR/scratch" "$TMP_DIR/volumes" "$TMP_DIR/mem" "$TMP_DIR/elsewhere"
   ln -s "$TMP_DIR/mem" "$TMP_DIR/mem-link"
@@ -758,7 +818,7 @@ interrupted() {
     count=$((count + 2))
   done
   set -m
-  "${RUNNER_ENV[@]}" FAKE_HANG="$hang" "$@" perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' "${run[@]}" > "$OUT" 2>&1 &
+  "${RUNNER_ENV[@]}" FAKE_HANG="$hang" "$@" perl -e '$SIG{INT} = "DEFAULT"; $SIG{HUP} = "DEFAULT"; exec @ARGV' "${run[@]}" > "$OUT" 2>&1 &
   job=$!
   set +m
   while [ "$(cat "$FAKE_DIR/hung" 2>/dev/null | wc -l | tr -d ' ')" -lt "$count" ]; do
@@ -2535,6 +2595,234 @@ af-desk-db rooms rooms_test' ] || fail "database list differs"
   has "$CALLS" "nextest run server "
   has "$CALLS" "nextest run other "
   rm -rf "$FAKE_REPO/server-rs/crates/af-desk-db"
+
+  CASE="provider CLI shims block registered binaries and report test name"
+  reset_fixtures
+  real_shadow_dir="$TMP_DIR/real-shadow"
+  rm -rf "$real_shadow_dir"
+  mkdir -p "$real_shadow_dir"
+  cat > "$real_shadow_dir/alpha-cli" <<SH
+#!/bin/sh
+echo REAL_CALLED > "$FAKE_DIR/real-cli-called"
+exit 0
+SH
+  chmod +x "$real_shadow_dir/alpha-cli"
+  run_blocked env PATH="$FAKE_BIN:$real_shadow_dir:$PATH" \
+    FAKE_SECRET_TOKEN="secret-never-log-3168" \
+    FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=alpha-cli \
+    FAKE_INVOKE_TEST="alpha::calls_real_cli" \
+    "${run[@]}" run
+  has "$OUT" "차단된 실제 프로바이더 CLI 호출이 감지되었습니다"
+  has "$OUT" "binary=alpha-cli"
+  has "$OUT" "test=alpha::calls_real_cli"
+  lacks "$OUT" "secret-never-log-3168"
+  [ ! -e "$FAKE_DIR/real-cli-called" ] || fail "real CLI behind shim must not execute"
+
+  CASE="provider CLI shim extracts --exact test name when NEXTEST_TEST_NAME is unset"
+  reset_fixtures
+  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=beta-cli \
+    FAKE_INVOKE_EXACT="beta::exact_cli_call" \
+    "${run[@]}" run
+  has "$OUT" "binary=beta-cli"
+  has "$OUT" "test=beta::exact_cli_call"
+
+  CASE="provider CLI shim blocks calls during verify"
+  reset_fixtures
+  run_blocked FAKE_INVOKE_GROUP=list FAKE_INVOKE_CLI=alpha-cli \
+    FAKE_INVOKE_TEST="verify::invokes_cli" \
+    "${run[@]}" verify
+  has "$OUT" "binary=alpha-cli"
+  has "$OUT" "test=verify::invokes_cli"
+
+  CASE="provider CLI block puts shims first, does not force discovery vars, and unsets inherited bypass vars"
+  reset_fixtures
+  run_ok "${run[@]}" run
+  pathfirst_line="$(sed -n 's/^pathfirst server //p' "$CALLS" | head -n 1)"
+  case "$pathfirst_line" in
+    /*/provider-block-bin) ;;
+    *) fail "shim dir not absolute and first in PATH: '$pathfirst_line'" ;;
+  esac
+  lacks "$CALLS" "bypassenv server "
+  has "$CALLS" "livedisc server 1"
+  reset_fixtures
+  run_ok env \
+    AFDESK_DISABLE_LIVE_MODEL_DISCOVERY="0" \
+    AFDESK_TEST_PROVIDER_BIN="/host/bypass/cli" \
+    AFDESK_ISOLATED_BIN_DIR="/host/isolated bin" \
+    AFDESK_TEST_DISCOVERY_BIN_ALPHA="/host/discovery/alpha bin" \
+    AFDESK_TEST_DISCOVERY_BIN_BETA-LOCAL="/host/discovery/beta local" \
+    "${RUNNER_ENV[@]}" "${run[@]}" run
+  lacks "$CALLS" "bypassenv server "
+  has "$CALLS" "livedisc server 1"
+  lacks "$CALLS" "livedisc server 0"
+
+  CASE="adapter file with multiple binary_name entries blocks all non-test binaries"
+  reset_fixtures
+  prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  cat > "$prov_dir/alpha.rs" <<'RS'
+impl ProviderAdapter for AlphaAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "alpha",
+        binary_name: "alpha-cli",
+    };
+}
+const ALT_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+    id: "alpha-alt",
+    binary_name: "alpha-alt-cli",
+};
+#[cfg(not(test))]
+mod prod_extra {
+    const EXTRA: ProviderDescriptor = ProviderDescriptor {
+        id: "alpha-prod",
+        binary_name: "alpha-prod-cli",
+    };
+}
+#[cfg(test)]
+mod tests {
+    const DUMMY: ProviderDescriptor = ProviderDescriptor {
+        id: "dummy",
+        binary_name: "alpha-test-dummy",
+    };
+}
+RS
+  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=alpha-prod-cli \
+    FAKE_INVOKE_TEST="alpha::calls_prod_cli" \
+    "${run[@]}" run
+  has "$OUT" "alpha-cli"
+  has "$OUT" "alpha-alt-cli"
+  has "$OUT" "alpha-prod-cli"
+  lacks "$OUT" "alpha-test-dummy"
+  has "$OUT" "binary=alpha-prod-cli"
+  has "$OUT" "test=alpha::calls_prod_cli"
+
+  CASE="adapter defined directly in mod.rs blocks its binary_name"
+  reset_fixtures
+  prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  pol_dir="$FAKE_REPO/server-rs/crates/af-policy/src"
+  cat > "$prov_dir/mod.rs" <<'RS'
+use self::alpha::AlphaAdapter;
+use self::beta::BetaAdapter;
+
+supported_providers! {
+    Alpha => AlphaAdapter,
+    Beta => BetaAdapter,
+    Inline => InlineAdapter,
+}
+
+impl ProviderAdapter for InlineAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "inline",
+        binary_name: "inline-cli",
+    };
+}
+#[cfg(test)]
+mod tests {
+    const DUMMY: ProviderDescriptor = ProviderDescriptor {
+        id: "inline-dummy",
+        binary_name: "inline-test-dummy",
+    };
+}
+RS
+  cat > "$pol_dir/providers.rs" <<'RS'
+provider_registry! {
+    Alpha => ProviderRegistration { id: "alpha", },
+    Beta => ProviderRegistration { id: "beta-local", },
+    Inline => ProviderRegistration { id: "inline", },
+}
+RS
+  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=inline-cli \
+    FAKE_INVOKE_TEST="inline::calls_inline_cli" \
+    "${run[@]}" run
+  has "$OUT" "inline-cli"
+  lacks "$OUT" "inline-test-dummy"
+  has "$OUT" "binary=inline-cli"
+  has "$OUT" "test=inline::calls_inline_cli"
+
+  CASE="relative TMPDIR normalizes WORK_DIR to absolute path and blocks from another cwd"
+  reset_fixtures
+  rel_tmp="$TMP_DIR/rel tmp base"
+  rm -rf "$rel_tmp" "$TMP_DIR/other-cwd"
+  mkdir -p "$rel_tmp" "$TMP_DIR/other-cwd"
+  run_blocked bash -c 'cd "$1" && shift && TMPDIR="./rel tmp base" exec "$@"' _ "$TMP_DIR" \
+    env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN \
+    FAKE_ROOT="$TMP_DIR" FAKE_XCRUN_GIT="$DIRECT_GIT" \
+    PATH="$FAKE_BIN:$PATH" FAKE_DIR="$FAKE_DIR" CARGO_TARGET_DIR="$TMP_DIR/target" \
+    FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=alpha-cli \
+    FAKE_INVOKE_CWD="$TMP_DIR/other-cwd" \
+    FAKE_INVOKE_TEST="alpha::from_other_cwd" \
+    "${run[@]}" run
+  rel_pathfirst="$(sed -n 's/^pathfirst server //p' "$CALLS" | head -n 1)"
+  case "$rel_pathfirst" in
+    /*/rel\ tmp\ base/af-server-tests.*/provider-block-bin) ;;
+    *) fail "relative TMPDIR did not normalize to absolute path: '$rel_pathfirst'" ;;
+  esac
+  rel_tmpdir_seen="$(sed -n 's/^server TMPDIR=\(.*\) DB=.*/\1/p' "$FAKE_DIR/env" | head -n 1)"
+  case "$rel_tmpdir_seen" in
+    /*/rel\ tmp\ base) ;;
+    *) fail "relative TMPDIR was not re-exported as absolute path: '$rel_tmpdir_seen'" ;;
+  esac
+  has "$OUT" "binary=alpha-cli"
+  has "$OUT" "test=alpha::from_other_cwd"
+
+  CASE="newly registered provider CLI is blocked dynamically without editing runner"
+  reset_fixtures
+  prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  pol_dir="$FAKE_REPO/server-rs/crates/af-policy/src"
+  cat > "$prov_dir/mod.rs" <<'RS'
+use self::alpha::AlphaAdapter;
+use self::beta::BetaAdapter;
+use self::gamma::GammaAdapter;
+
+supported_providers! {
+    Alpha => AlphaAdapter,
+    Beta => BetaAdapter,
+    Gamma => GammaAdapter,
+}
+RS
+  cat > "$prov_dir/gamma.rs" <<'RS'
+impl ProviderAdapter for GammaAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "gamma-local",
+        binary_name: "gamma-cli",
+    };
+}
+RS
+  cat > "$pol_dir/providers.rs" <<'RS'
+provider_registry! {
+    Alpha => ProviderRegistration { id: "alpha", },
+    Beta => ProviderRegistration { id: "beta-local", },
+    Gamma => ProviderRegistration { id: "gamma-local", },
+}
+RS
+  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=gamma-cli \
+    FAKE_INVOKE_TEST="gamma::auto_discovered" \
+    "${run[@]}" run
+  has "$OUT" "binary=gamma-cli"
+  has "$OUT" "test=gamma::auto_discovered"
+
+  CASE="missing provider policy entry fails closed before running tests"
+  reset_fixtures
+  cat > "$FAKE_REPO/server-rs/crates/af-policy/src/providers.rs" <<'RS'
+provider_registry! {
+    Alpha => ProviderRegistration { id: "alpha", },
+}
+RS
+  run_blocked "${run[@]}" run
+  has "$OUT" "프로바이더 등록부에서 차단할 CLI 목록을 읽지 못했습니다"
+  lacks "$CALLS" "nextest run"
+
+  CASE="live repository provider registry parses cleanly"
+  reset_fixtures
+  prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  pol_dir="$FAKE_REPO/server-rs/crates/af-policy/src"
+  rm -rf "$prov_dir" "$pol_dir"
+  mkdir -p "$(dirname "$prov_dir")" "$pol_dir"
+  cp -R "$REPO_ROOT/server-rs/crates/af-desk-server/src/providers" "$prov_dir"
+  cp "$REPO_ROOT/server-rs/crates/af-policy/src/providers.rs" "$pol_dir/providers.rs"
+  run_ok "${run[@]}" run
+  has "$OUT" "프로바이더 CLI 차단:"
+  live_bin_count="$(sed -n 's/.*프로바이더 CLI 차단: \([0-9][0-9]*\)개.*/\1/p' "$OUT" | head -n 1)"
+  [ -n "$live_bin_count" ] && [ "$live_bin_count" -ge 3 ] || fail "expected at least 3 live blocked CLIs, got '$live_bin_count'"
 
   echo "ok: $SHELL_BIN"
 done
