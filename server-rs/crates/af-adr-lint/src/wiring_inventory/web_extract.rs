@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{ClientHttpCall, normalize_api_path};
-use crate::lexer::{Language, LexedFile, lex_source};
+use crate::lexer::{Language, LexedFile, lex_code_scan};
 use crate::repo_guards::ts_tok::decode_quoted_escapes;
 
 #[derive(Debug, Clone)]
@@ -206,7 +206,7 @@ pub(crate) fn extract_web_calls_with_offsets(
     src: &str,
     rel_path: &str,
 ) -> Result<WebFileCalls, String> {
-    let lex = lex_source(
+    let lex = lex_code_scan(
         Language::TsJs {
             is_jsx: rel_path.ends_with(".tsx") || rel_path.ends_with(".jsx"),
         },

@@ -334,6 +334,7 @@ impl ProviderAdapter for CodexAdapter {
         login_dir_rule: LoginDirRule::Argv(crate::providers::codex_login_dirs::deny_login_dirs),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::CodexHome,
+            isolated_extra_env: &[],
             subscription_env_removals: &[
                 "OPENAI_API_KEY",
                 "OPENAI_BASE_URL",

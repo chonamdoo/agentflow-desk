@@ -147,6 +147,8 @@ pub struct ThreadLoadedPayload {
     pub title: String,
     pub status: String,
     pub provider: String,
+    pub autonomy: Option<String>,
+    pub effective_autonomy: Option<String>,
     pub items: Vec<ThreadItemView>,
     pub item_thread_ids: HashMap<String, String>,
     pub raw_item_count: usize,
@@ -385,6 +387,7 @@ pub enum BackendMsg {
     SessionCompacted {
         connection: u64,
         session_id: String,
+        request_seq: u64,
         result: Result<(), String>,
     },
     SessionCompactionPolicyPatched {
@@ -3992,6 +3995,8 @@ impl BackendController {
                         }
                     }
                     let provider = snap.session.provider.clone();
+                    let autonomy = snap.session.autonomy.clone();
+                    let effective_autonomy = snap.session.effective_autonomy.clone();
                     let user_questions: Vec<desk_protocol::UserQuestionItemFields> = snap
                         .items
                         .iter()
@@ -4015,6 +4020,8 @@ impl BackendController {
                         title,
                         status,
                         provider,
+                        autonomy,
+                        effective_autonomy,
                         items: views,
                         item_thread_ids,
                         raw_item_count,
@@ -4253,12 +4260,13 @@ impl BackendController {
         });
     }
 
-    pub fn compact_session(&self, session_id: String) {
+    pub fn compact_session(&self, session_id: String, request_seq: u64) {
         let connection = self.connection_generation();
         let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionCompacted {
                 connection,
                 session_id,
+                request_seq,
                 result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
             });
             return;
@@ -4296,6 +4304,7 @@ impl BackendController {
                 .send(BackendMsg::SessionCompacted {
                     connection,
                     session_id,
+                    request_seq,
                     result,
                 })
                 .await;
@@ -7438,6 +7447,24 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+        });
+    }
+
+    pub fn refresh_connection_snapshot(&self, connection: u64) {
+        let Some(client) = self.client_for_view(connection) else {
+            return;
+        };
+        let rt_slot = self.realtime_slot.clone();
+        let tx = self.ui_tx.clone();
+        let active_connection = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            refresh_connection_snapshot(
+                &client,
+                &rt_slot,
+                &tx,
+                Some((&active_connection, connection)),
+            )
+            .await;
         });
     }
 
@@ -16306,6 +16333,7 @@ mod tests {
             BackendMsg::SessionCompacted {
                 connection: 3,
                 session_id: "same-session-id".into(),
+                request_seq: 1,
                 result: Ok(()),
             },
             BackendMsg::SessionCompactionPolicyPatched {
@@ -17496,6 +17524,7 @@ mod tests {
             effort: None,
             account_id: None,
             autonomy: None,
+            effective_autonomy: None,
             status: SessionStatus::Idle,
             cwd: "/tmp/repo".to_string(),
             worktree_path: None,

@@ -791,6 +791,8 @@ pub struct Session {
     pub account_id: Option<String>,
     #[serde(default)]
     pub autonomy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_autonomy: Option<String>,
     pub status: SessionStatus,
     #[serde(default)]
     pub cwd: String,
