@@ -254,9 +254,11 @@ case "$command" in
         [ -s "$metadata" ] && [ -s "$binaries" ] || exit 96
         echo "nextest run $group $args" >> "$FAKE_DIR/calls"
         echo "pathfirst $group ${PATH%%:*}" >> "$FAKE_DIR/calls"
-        env | awk '/^AFDESK_TEST_DISCOVERY_BIN_/ { print }' | LC_ALL=C sort | sed "s/^/discovery $group /" >> "$FAKE_DIR/calls"
+        env | awk '/^(AFDESK_TEST_DISCOVERY_BIN_|AFDESK_TEST_PROVIDER_BIN=|AFDESK_ISOLATED_BIN_DIR=)/ { print }' | LC_ALL=C sort | sed "s/^/bypassenv $group /" >> "$FAKE_DIR/calls"
         if [ "${FAKE_INVOKE_GROUP:-}" = "$group" ] && [ -n "${FAKE_INVOKE_CLI:-}" ]; then
-          if [ -n "${FAKE_INVOKE_EXACT:-}" ]; then
+          if [ -n "${FAKE_INVOKE_CWD:-}" ]; then
+            (cd "$FAKE_INVOKE_CWD" && NEXTEST_TEST_NAME="${FAKE_INVOKE_TEST:-}" "$FAKE_INVOKE_CLI" >/dev/null 2>&1 || true)
+          elif [ -n "${FAKE_INVOKE_EXACT:-}" ]; then
             bash -c 'NEXTEST_TEST_NAME="" "$1" >/dev/null 2>&1 || true' _ "$FAKE_INVOKE_CLI" --exact "$FAKE_INVOKE_EXACT"
           else
             NEXTEST_TEST_NAME="${FAKE_INVOKE_TEST:-}" "$FAKE_INVOKE_CLI" >/dev/null 2>&1 || true
@@ -2631,15 +2633,74 @@ SH
   has "$OUT" "binary=alpha-cli"
   has "$OUT" "test=verify::invokes_cli"
 
-  CASE="provider CLI block puts shims first and neutralizes discovery env vars"
+  CASE="provider CLI block puts shims first, does not force discovery vars, and unsets inherited bypass vars"
   reset_fixtures
   run_ok "${run[@]}" run
-  grep -qE '^pathfirst server .*/provider-block-bin$' "$CALLS" || fail "shim dir not first in PATH"
-  for disc_key in AFDESK_TEST_DISCOVERY_BIN_ALPHA AFDESK_TEST_DISCOVERY_BIN_BETA-LOCAL; do
-    disc_val="$(awk -v k="$disc_key=" '$1 == "discovery" && $2 == "server" && index($3, k) == 1 { sub(k, "", $3); print $3; exit }' "$CALLS")"
-    [ -n "$disc_val" ] || fail "missing discovery env var $disc_key"
-    [ ! -e "$disc_val" ] || fail "discovery env var $disc_key points to existing path: $disc_val"
-  done
+  pathfirst_line="$(sed -n 's/^pathfirst server //p' "$CALLS" | head -n 1)"
+  case "$pathfirst_line" in
+    /*/provider-block-bin) ;;
+    *) fail "shim dir not absolute and first in PATH: '$pathfirst_line'" ;;
+  esac
+  lacks "$CALLS" "bypassenv server "
+  run_ok env \
+    AFDESK_TEST_PROVIDER_BIN="/host/bypass/cli" \
+    AFDESK_ISOLATED_BIN_DIR="/host/isolated bin" \
+    AFDESK_TEST_DISCOVERY_BIN_ALPHA="/host/discovery/alpha bin" \
+    AFDESK_TEST_DISCOVERY_BIN_BETA-LOCAL="/host/discovery/beta local" \
+    "${RUNNER_ENV[@]}" "${run[@]}" run
+  lacks "$CALLS" "bypassenv server "
+
+  CASE="adapter file with multiple binary_name entries blocks all non-test binaries"
+  reset_fixtures
+  prov_dir="$FAKE_REPO/server-rs/crates/af-desk-server/src/providers"
+  cat > "$prov_dir/alpha.rs" <<'RS'
+impl ProviderAdapter for AlphaAdapter {
+    const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        id: "alpha",
+        binary_name: "alpha-cli",
+    };
+}
+const ALT_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+    id: "alpha-alt",
+    binary_name: "alpha-alt-cli",
+};
+#[cfg(test)]
+mod tests {
+    const DUMMY: ProviderDescriptor = ProviderDescriptor {
+        id: "dummy",
+        binary_name: "alpha-test-dummy",
+    };
+}
+RS
+  run_blocked FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=alpha-alt-cli \
+    FAKE_INVOKE_TEST="alpha::calls_alt_cli" \
+    "${run[@]}" run
+  has "$OUT" "alpha-cli"
+  has "$OUT" "alpha-alt-cli"
+  lacks "$OUT" "alpha-test-dummy"
+  has "$OUT" "binary=alpha-alt-cli"
+  has "$OUT" "test=alpha::calls_alt_cli"
+
+  CASE="relative TMPDIR normalizes WORK_DIR to absolute path and blocks from another cwd"
+  reset_fixtures
+  rel_tmp="$TMP_DIR/rel tmp base"
+  rm -rf "$rel_tmp" "$TMP_DIR/other-cwd"
+  mkdir -p "$rel_tmp" "$TMP_DIR/other-cwd"
+  run_blocked bash -c 'cd "$1" && shift && TMPDIR="./rel tmp base" exec "$@"' _ "$TMP_DIR" \
+    env -u AFDESK_SERVER_BIN -u AF_DESK_SERVER_BIN \
+    FAKE_ROOT="$TMP_DIR" FAKE_XCRUN_GIT="$DIRECT_GIT" \
+    PATH="$FAKE_BIN:$PATH" FAKE_DIR="$FAKE_DIR" CARGO_TARGET_DIR="$TMP_DIR/target" \
+    FAKE_INVOKE_GROUP=server FAKE_INVOKE_CLI=alpha-cli \
+    FAKE_INVOKE_CWD="$TMP_DIR/other-cwd" \
+    FAKE_INVOKE_TEST="alpha::from_other_cwd" \
+    "${run[@]}" run
+  rel_pathfirst="$(sed -n 's/^pathfirst server //p' "$CALLS" | head -n 1)"
+  case "$rel_pathfirst" in
+    /*/rel\ tmp\ base/af-server-tests.*/provider-block-bin) ;;
+    *) fail "relative TMPDIR did not normalize to absolute path: '$rel_pathfirst'" ;;
+  esac
+  has "$OUT" "binary=alpha-cli"
+  has "$OUT" "test=alpha::from_other_cwd"
 
   CASE="newly registered provider CLI is blocked dynamically without editing runner"
   reset_fixtures
@@ -2676,8 +2737,6 @@ RS
     "${run[@]}" run
   has "$OUT" "binary=gamma-cli"
   has "$OUT" "test=gamma::auto_discovered"
-  gamma_disc="$(awk '$1 == "discovery" && $2 == "server" && index($3, "AFDESK_TEST_DISCOVERY_BIN_GAMMA-LOCAL=") == 1 { sub("AFDESK_TEST_DISCOVERY_BIN_GAMMA-LOCAL=", "", $3); print $3; exit }' "$CALLS")"
-  [ -n "$gamma_disc" ] && [ ! -e "$gamma_disc" ] || fail "new provider discovery env var not neutralized: '$gamma_disc'"
 
   CASE="missing provider policy entry fails closed before running tests"
   reset_fixtures
@@ -2700,8 +2759,8 @@ RS
   cp "$REPO_ROOT/server-rs/crates/af-policy/src/providers.rs" "$pol_dir/providers.rs"
   run_ok "${run[@]}" run
   has "$OUT" "프로바이더 CLI 차단:"
-  live_disc_count="$(awk '$1 == "discovery" && $2 == "server" { c++ } END { print c + 0 }' "$CALLS")"
-  [ "$live_disc_count" -ge 3 ] || fail "expected at least 3 live discovery env vars, got $live_disc_count"
+  live_bin_count="$(sed -n 's/.*프로바이더 CLI 차단: \([0-9][0-9]*\)개.*/\1/p' "$OUT" | head -n 1)"
+  [ -n "$live_bin_count" ] && [ "$live_bin_count" -ge 3 ] || fail "expected at least 3 live blocked CLIs, got '$live_bin_count'"
 
   echo "ok: $SHELL_BIN"
 done

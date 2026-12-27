@@ -48,6 +48,15 @@ case "$COMMAND" in
   *) usage >&2; exit 2 ;;
 esac
 
+TMPDIR_BASE="${TMPDIR:-/tmp}"
+case "$TMPDIR_BASE" in
+  /*) ;;
+  *)
+    [ -d "$TMPDIR_BASE" ] || die "TMPDIR 폴더가 없습니다: $TMPDIR_BASE"
+    TMPDIR_BASE="$(CDPATH= cd -P -- "$TMPDIR_BASE" && pwd -P)"
+    ;;
+esac
+
 cd "$REPO_ROOT"
 
 cargo nextest --version >/dev/null 2>&1 \
@@ -318,7 +327,7 @@ def strip_comments(src: str) -> str:
             i += 1
     return "".join(out)
 
-def brace_block(src: str, open_idx: int) -> str:
+def brace_block_end(src: str, open_idx: int) -> int:
     depth = 0
     i = open_idx
     n = len(src)
@@ -333,9 +342,30 @@ def brace_block(src: str, open_idx: int) -> str:
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                return src[open_idx + 1 : i]
+                return i
         i += 1
     sys.exit("unterminated brace block in provider registry")
+
+def brace_block(src: str, open_idx: int) -> str:
+    return src[open_idx + 1 : brace_block_end(src, open_idx)]
+
+def strip_cfg_test_mods(src: str) -> str:
+    out = []
+    pos = 0
+    pattern = re.compile(r"#\[cfg\([^]]*\btest\b[^]]*\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{")
+    while True:
+        m = pattern.search(src, pos)
+        if not m:
+            out.append(src[pos:])
+            break
+        out.append(src[pos : m.start()])
+        open_idx = m.end() - 1
+        end_idx = brace_block_end(src, open_idx)
+        pos = end_idx + 1
+    return "".join(out)
+
+def extract_binary_names(src: str) -> list:
+    return re.findall(r'\bbinary_name\s*:\s*"([^"]+)"', src)
 
 def strip_attrs(src: str) -> str:
     return re.sub(r"#\[[^\]]*\]", "", src)
@@ -417,13 +447,21 @@ for variant, adapter in supported:
     if not desc_match:
         sys.exit(f"missing ProviderDescriptor for {adapter} in {adapter_file}")
     desc_body = brace_block(impl_body, desc_match.end() - 1)
-    bin_match = re.search(r'\bbinary_name\s*:\s*"([^"]+)"', desc_body)
-    if not bin_match:
+    bin_names = extract_binary_names(desc_body)
+    if not bin_names:
         sys.exit(f"missing binary_name for {adapter} in {adapter_file}")
-    binary_name = bin_match.group(1)
-    if not NAME_RE.match(binary_name):
-        sys.exit(f"invalid binary_name '{binary_name}' for {adapter}")
-    rows.append((binary_name, pid, pid.upper()))
+    for candidate in extract_binary_names(impl_body):
+        if candidate not in bin_names:
+            bin_names.append(candidate)
+    if adapter_file != mod_path:
+        non_test_src = strip_cfg_test_mods(adapter_src)
+        for candidate in extract_binary_names(non_test_src):
+            if candidate not in bin_names:
+                bin_names.append(candidate)
+    for binary_name in bin_names:
+        if not NAME_RE.match(binary_name):
+            sys.exit(f"invalid binary_name '{binary_name}' for {adapter}")
+        rows.append((binary_name, pid, pid.upper()))
 
 if not rows:
     sys.exit("no registered provider CLIs found")
@@ -487,17 +525,31 @@ SHIM
   chmod 0755 "$shim"
 }
 
+clear_inherited_bypass_env() {
+  local key keys
+  unset AFDESK_TEST_PROVIDER_BIN AFDESK_ISOLATED_BIN_DIR
+  UNSET_BYPASS_ENV_ARGS=(-u AFDESK_TEST_PROVIDER_BIN -u AFDESK_ISOLATED_BIN_DIR)
+  keys="$(python3 -c 'import os; [print(k) for k in sorted(os.environ) if k.startswith("AFDESK_TEST_DISCOVERY_BIN_")]')" \
+    || die "상속된 AFDESK_TEST_DISCOVERY_BIN_* 목록을 읽지 못했습니다."
+  while IFS= read -r key; do
+    [ -n "$key" ] || continue
+    if [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      unset "$key"
+    fi
+    UNSET_BYPASS_ENV_ARGS+=(-u "$key")
+  done <<< "$keys"
+}
+
 setup_provider_block() {
-  local rows binary_name pid upper_id env_key missing_path missing_dir seen_bins=" "
+  local rows binary_name pid upper_id seen_bins=" "
   rows="$(load_provider_clis)" || die "프로바이더 등록부에서 차단할 CLI 목록을 읽지 못했습니다."
   [ -n "$rows" ] || die "프로바이더 등록부에서 찾은 CLI가 0개입니다."
+  clear_inherited_bypass_env
   PROVIDER_BLOCK_BIN="$WORK_DIR/provider-block-bin"
   PROVIDER_HIT_DIR="$WORK_DIR/provider-cli-hits"
-  missing_dir="$WORK_DIR/missing-discovery-bin"
-  rm -rf "$PROVIDER_BLOCK_BIN" "$PROVIDER_HIT_DIR" "$missing_dir"
+  rm -rf "$PROVIDER_BLOCK_BIN" "$PROVIDER_HIT_DIR"
   mkdir -m 700 "$PROVIDER_BLOCK_BIN" "$PROVIDER_HIT_DIR"
   BLOCKED_PROVIDER_BINS=()
-  BLOCKED_DISCOVERY_ENV_ARGS=()
   while IFS=$'\t' read -r binary_name pid upper_id; do
     [ -n "$binary_name" ] && [ -n "$pid" ] && [ -n "$upper_id" ] \
       || die "프로바이더 CLI 목록 형식이 잘못됐습니다."
@@ -509,21 +561,15 @@ setup_provider_block() {
         write_provider_shim "$binary_name"
         ;;
     esac
-    env_key="AFDESK_TEST_DISCOVERY_BIN_$upper_id"
-    missing_path="$missing_dir/$pid"
-    if [[ "$env_key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
-      export "$env_key=$missing_path"
-    fi
-    BLOCKED_DISCOVERY_ENV_ARGS+=("$env_key=$missing_path")
   done <<< "$rows"
   [ "${#BLOCKED_PROVIDER_BINS[@]}" -gt 0 ] || die "차단할 프로바이더 CLI가 0개입니다."
   prepend_path_dir "$PROVIDER_BLOCK_BIN"
   echo "==> [+${SECONDS}s] 프로바이더 CLI 차단: ${#BLOCKED_PROVIDER_BINS[@]}개 (${BLOCKED_PROVIDER_BINS[*]})"
 }
 
-run_with_discovery_env() {
-  if [ "${#BLOCKED_DISCOVERY_ENV_ARGS[@]}" -gt 0 ]; then
-    env "${BLOCKED_DISCOVERY_ENV_ARGS[@]}" "$@"
+run_with_sanitized_env() {
+  if [ "${#UNSET_BYPASS_ENV_ARGS[@]}" -gt 0 ]; then
+    env "${UNSET_BYPASS_ENV_ARGS[@]}" "$@"
   else
     "$@"
   fi
@@ -570,11 +616,12 @@ GIVEN_SERVER_BIN=""
 PROVIDER_BLOCK_BIN=""
 PROVIDER_HIT_DIR=""
 BLOCKED_PROVIDER_BINS=()
-BLOCKED_DISCOVERY_ENV_ARGS=()
+UNSET_BYPASS_ENV_ARGS=()
 MEMORY_DISK=""
 MEMORY_POINT=""
 MEMORY_ROOT=""
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-server-tests.XXXXXX")"
+WORK_DIR="$(mktemp -d "${TMPDIR_BASE%/}/af-server-tests.XXXXXX")"
+WORK_DIR="$(CDPATH= cd -P -- "$WORK_DIR" && pwd -P)"
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -849,7 +896,7 @@ nextest_group() {
   local group="$1" action="$2"
   shift 2
   group_select "$group" || return 1
-  run_with_discovery_env cargo nextest "$action" --locked --manifest-path "$MANIFEST" "${SELECT[@]}" -E "$(group_expr "$group")" "$@"
+  run_with_sanitized_env cargo nextest "$action" --locked --manifest-path "$MANIFEST" "${SELECT[@]}" -E "$(group_expr "$group")" "$@"
 }
 
 nextest_names() {
@@ -879,7 +926,7 @@ cargo_names() {
   [ -z "$2" ] || read -r -a flags <<< "$2"
   [ -z "$3" ] || read -r -a filters <<< "$3"
 
-  if ! CARGO_TERM_COLOR=never CARGO_TERM_QUIET=false run_with_discovery_env cargo test --locked \
+  if ! CARGO_TERM_COLOR=never CARGO_TERM_QUIET=false run_with_sanitized_env cargo test --locked \
     --manifest-path "$MANIFEST" -p "$pkg" ${flags[@]+"${flags[@]}"} \
     --message-format=json-render-diagnostics -- --list ${filters[@]+"${filters[@]}"} > "$raw" 2>&1; then
     grep -v '^{' "$raw" >&2 || true
@@ -1232,7 +1279,7 @@ test_group() {
   [ -z "$TEST_TMP_DIR" ] || local -x TMPDIR="$TEST_TMP_DIR"
   (
     [ "$SCCACHE_MANAGED" != 1 ] || unset RUSTC_WRAPPER
-    run_with_discovery_env cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
+    run_with_sanitized_env cargo nextest run --cargo-metadata "$WORK_DIR/cargo.json" \
       --binaries-metadata "$WORK_DIR/$built.binaries.json" -E "$(group_expr "$group")" \
       --profile "$group" --retries 0 --no-tests fail --test-threads "$threads"
   ) || rc=$?
@@ -1312,7 +1359,7 @@ run_feature_line() {
   CARGO_TERM_COLOR=never CARGO_TERM_QUIET=false \
     CARGO_TARGET_DIR="$NESTED_TARGET_DIR" CARGO_BUILD_BUILD_DIR="$TARGET_DIR" \
     AF_TEST_CONTEXT="feature:$pkg" \
-    run_with_discovery_env cargo test --no-fail-fast --locked --manifest-path "$MANIFEST" -p "$pkg" "${args[@]}" \
+    run_with_sanitized_env cargo test --no-fail-fast --locked --manifest-path "$MANIFEST" -p "$pkg" "${args[@]}" \
     > "$out" 2>&1 || rc=$?
   cat "$out"
   cat "$out" >> "$WORK_DIR/feature.log"
