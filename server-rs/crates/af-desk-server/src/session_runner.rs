@@ -4108,7 +4108,27 @@ async fn session_host_counter(
     }
 }
 
-/// Prepares per-turn instructions, prompt reinforcement, and optional read-only `af skill mcp` attachment gated by `permission`.
+fn resolve_turn_home_dir(state: &crate::runtime_state::ExecEnvState, data_dir: &Path) -> PathBuf {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(exec_env) = state
+        .test_provider_exec_env
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+    {
+        return exec_env.home_dir.clone();
+    }
+    if let Some(isolated) = state
+        .isolated_home
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+    {
+        return isolated.clone();
+    }
+    crate::agy_account::resolve_user_home_dir(data_dir)
+}
+
 fn permission_turn_options(
     permission: ResolvedPermission,
     host_counter: Option<String>,
@@ -4124,6 +4144,7 @@ fn permission_turn_options(
     }
 }
 
+/// Prepares per-turn instructions, prompt reinforcement, and optional read-only `af skill mcp` attachment gated by `permission`.
 pub async fn prepare_session_turn_context_for_permission(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -9606,7 +9627,7 @@ pub fn spawn_session_turn_with_provenance(
             emit_native_provider_limit: true,
         };
 
-        let turn_home_dir = Some(claude_preflight_probe_env(&state.env, &data_dir).home);
+        let turn_home_dir = Some(resolve_turn_home_dir(&state.env, &data_dir));
         let prepared_turn = prepare_session_turn_context_with_options(
             &db,
             &data_dir,
@@ -10421,7 +10442,7 @@ pub fn spawn_session_turn_with_provenance(
                 prev_last_context_tokens = None;
                 let mut reseed_session = session.clone();
                 reseed_session.resume_token = None;
-                let reseed_home_dir = Some(claude_preflight_probe_env(&state.env, &data_dir).home);
+                let reseed_home_dir = Some(resolve_turn_home_dir(&state.env, &data_dir));
                 let reseed_prepared = prepare_session_turn_context_with_options(
                     &db,
                     &data_dir,

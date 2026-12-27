@@ -27,7 +27,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::providers::feature_flags::{
-    capabilities_of, project_skill_dirs, reads_project_skill_dir, user_skill_dirs,
+    SHARED_PROJECT_SKILLS_DIR, capabilities_of, project_skill_dirs, reads_project_skill_dir,
+    reads_user_skill_dir, user_skill_dirs,
 };
 use crate::providers::{SkillOverrideStore, SupportedProvider};
 
@@ -1014,21 +1015,6 @@ fn parse_local_markdown_entry(
     })
 }
 
-fn latest_release_skill_md(data_dir: &Path, pin: &str) -> Option<PathBuf> {
-    let skill_dir = data_dir.join("skills-cache").join("releases").join(pin);
-    if is_symlink_path(&skill_dir).unwrap_or(true) || !skill_dir.is_dir() {
-        return None;
-    }
-    let versions = fs::read_dir(&skill_dir).ok()?;
-    let mut version_paths: Vec<PathBuf> = versions.flatten().map(|e| e.path()).collect();
-    version_paths.sort();
-    version_paths
-        .into_iter()
-        .rev()
-        .find(|p| !is_symlink_path(p).unwrap_or(true) && p.is_dir())
-        .map(|latest| latest.join("SKILL.md"))
-}
-
 fn resolve_local_pinned_skill(
     data_dir: &Path,
     workspace_dir: &Path,
@@ -1036,12 +1022,7 @@ fn resolve_local_pinned_skill(
     provider: Option<SupportedProvider>,
     pin: &str,
 ) -> Option<ResolvedAutoSkill> {
-    if pin.is_empty()
-        || pin.len() > 64
-        || !pin
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
+    if !crate::slash_skill::is_safe_skill_slug(pin) {
         return None;
     }
     let mut candidate_paths = Vec::new();
@@ -1050,39 +1031,38 @@ fn resolve_local_pinned_skill(
             if let Some(dir) = p.descriptor().skills.project_dir {
                 candidate_paths.push(workspace_dir.join(dir).join(pin).join("SKILL.md"));
             }
+            if let Some(home) = home_dir {
+                for dir in p.descriptor().skills.user_skill_dirs() {
+                    candidate_paths.push(home.join(dir).join(pin).join("SKILL.md"));
+                }
+            }
         }
         None => {
             for (dir, _) in project_skill_dirs() {
                 candidate_paths.push(workspace_dir.join(dir).join(pin).join("SKILL.md"));
             }
-        }
-    }
-    candidate_paths.push(
-        workspace_dir
-            .join(".agent-flow")
-            .join("skills")
-            .join(pin)
-            .join("SKILL.md"),
-    );
-    if let Some(home) = home_dir {
-        match provider {
-            Some(p) => {
-                for dir in p.descriptor().skills.user_skill_dirs() {
-                    candidate_paths.push(home.join(dir).join(pin).join("SKILL.md"));
-                }
-            }
-            None => {
+            if let Some(home) = home_dir {
                 for (dir, _) in user_skill_dirs() {
                     candidate_paths.push(home.join(dir).join(pin).join("SKILL.md"));
                 }
             }
         }
     }
+    candidate_paths.push(
+        workspace_dir
+            .join(SHARED_PROJECT_SKILLS_DIR)
+            .join(pin)
+            .join("SKILL.md"),
+    );
     candidate_paths.push(data_dir.join("skills").join(pin).join("SKILL.md"));
-    if let Some(release_md) = latest_release_skill_md(data_dir, pin) {
-        candidate_paths.push(release_md);
+    if let Some(p) = provider {
+        let primary_dir = p.descriptor().skills.project_dir;
+        for (dir, _) in project_skill_dirs() {
+            if Some(dir) != primary_dir {
+                candidate_paths.push(workspace_dir.join(dir).join(pin).join("SKILL.md"));
+            }
+        }
     }
-    candidate_paths.push(data_dir.join("skills-cache").join(pin).join("SKILL.md"));
 
     let max_bytes = (af_skill_bundle::skill_md::MAX_SKILL_BODY_BYTES
         + af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES) as u64;
@@ -1095,6 +1075,31 @@ fn resolve_local_pinned_skill(
         }
     }
     None
+}
+
+fn has_existing_symlinked_provider_root(base: &Path, rel_dir: &str) -> bool {
+    let rel = Path::new(rel_dir);
+    for provider in SupportedProvider::ALL {
+        for root_dir in provider.descriptor().settings_dirs() {
+            if let Ok(rest) = rel.strip_prefix(root_dir) {
+                let mut current = base.join(root_dir);
+                if let Ok(meta) = fs::symlink_metadata(&current)
+                    && (meta.file_type().is_symlink() || !meta.is_dir())
+                {
+                    return true;
+                }
+                for component in rest.components() {
+                    current.push(component);
+                    if let Ok(meta) = fs::symlink_metadata(&current)
+                        && (meta.file_type().is_symlink() || !meta.is_dir())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn resolve_local_slash_command_for_provider(
@@ -1115,25 +1120,30 @@ pub fn resolve_local_slash_command_for_provider(
             rel_path.push(seg);
         }
     }
-    let mut candidate_paths = Vec::new();
+    let max_bytes = MAX_AUTO_SKILLS_PROMPT_BYTES as u64;
     if let Some(ws) = workspace_dir {
         for dir in provider.descriptor().skills.project_command_dirs {
-            candidate_paths.push(ws.join(dir).join(&rel_path));
+            if has_existing_symlinked_provider_root(ws, dir) {
+                return None;
+            }
+            let path = ws.join(dir).join(&rel_path);
+            if fs::symlink_metadata(&path).is_ok() {
+                let Ok(raw) = read_utf8_no_follow_ancestors(&path, max_bytes) else {
+                    return None;
+                };
+                return parse_local_markdown_entry(&raw, command_name, "slash_command");
+            }
         }
     }
     if let Some(home) = home_dir {
         for dir in provider.descriptor().skills.user_command_dirs {
-            candidate_paths.push(home.join(dir).join(&rel_path));
-        }
-    }
-    let max_bytes = (af_skill_bundle::skill_md::MAX_SKILL_BODY_BYTES
-        + af_skill_bundle::skill_md::MAX_FRONTMATTER_BYTES) as u64;
-    for path in candidate_paths {
-        let Ok(raw) = read_utf8_no_follow_ancestors(&path, max_bytes) else {
-            continue;
-        };
-        if let Some(parsed) = parse_local_markdown_entry(&raw, command_name, "slash_command") {
-            return Some(parsed);
+            let path = home.join(dir).join(&rel_path);
+            if fs::symlink_metadata(&path).is_ok() {
+                let Ok(raw) = read_utf8_no_follow_ancestors(&path, max_bytes) else {
+                    return None;
+                };
+                return parse_local_markdown_entry(&raw, command_name, "slash_command");
+            }
         }
     }
     None
@@ -3671,12 +3681,15 @@ fn as_seen_by_session_provider(
         return Some(skill);
     }
     let file = skill.get("file")?;
-    if file.get("root").and_then(Value::as_str) != Some("project") {
-        return None;
-    }
+    let root = file.get("root").and_then(Value::as_str)?;
     let (skill_dir, _) = file.get("path")?.as_str()?.rsplit_once("/SKILL.md")?;
     let (folder, _) = skill_dir.rsplit_once('/')?;
-    if !reads_project_skill_dir(session_provider, folder) {
+    let visible = match root {
+        "project" => reads_project_skill_dir(session_provider, folder),
+        "home" => reads_user_skill_dir(session_provider, folder),
+        _ => false,
+    };
+    if !visible {
         return None;
     }
     let abs_path = file
@@ -5368,7 +5381,7 @@ mod tests {
             .join("skills-cache")
             .join("releases")
             .join("cached-pin")
-            .join("2.0.0");
+            .join("9.0.0");
         fs::create_dir_all(&rel_skill).unwrap();
         fs::write(
             rel_skill.join("SKILL.md"),
@@ -5376,17 +5389,67 @@ mod tests {
         )
         .unwrap();
 
+        let shared_user_skill = home_dir.join(".agents").join("skills").join("shared-user");
+        fs::create_dir_all(&shared_user_skill).unwrap();
+        fs::write(
+            shared_user_skill.join("SKILL.md"),
+            "---\nname: shared-user\ndescription: shared user skill\n---\nSHARED_USER_BODY\n",
+        )
+        .unwrap();
+
+        let cross_proj_skill = ws_dir.join(".claude").join("skills").join("cross-fallback");
+        fs::create_dir_all(&cross_proj_skill).unwrap();
+        fs::write(
+            cross_proj_skill.join("SKILL.md"),
+            "---\nname: cross-fallback\ndescription: cross\n---\nCROSS_FALLBACK_BODY\n",
+        )
+        .unwrap();
+
         for provider in SupportedProvider::ALL {
             let desc = provider.descriptor();
-            let resolved_cache = resolve_local_pinned_skill(
+            assert!(
+                resolve_local_pinned_skill(
+                    &data_dir,
+                    &ws_dir,
+                    Some(&home_dir),
+                    Some(provider),
+                    "cached-pin",
+                )
+                .is_none(),
+                "unverified skills-cache release must not execute for {}",
+                provider.id()
+            );
+
+            let cross = resolve_local_pinned_skill(
                 &data_dir,
                 &ws_dir,
                 Some(&home_dir),
                 Some(provider),
-                "cached-pin",
+                "cross-fallback",
             )
-            .expect("cached release skill resolves");
-            assert_eq!(resolved_cache.instructions_md, "CACHED_BODY_MARKER");
+            .expect("cross-provider project skill fallback must resolve");
+            assert_eq!(cross.instructions_md, "CROSS_FALLBACK_BODY");
+
+            let loaded = discover_loaded_session_config_with_context(
+                &data_dir,
+                &home_dir,
+                Some(&ws_dir),
+                Some("p1"),
+                "s1",
+                Some(&ws_dir.display().to_string()),
+                provider.id(),
+            );
+            let has_shared_user = loaded["skills"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "shared-user");
+            assert_eq!(
+                has_shared_user,
+                desc.skills.reads_user_skill_dir(".agents/skills"),
+                "shared user skill visibility mismatch for {}",
+                provider.id()
+            );
 
             if let Some(user_dir) = desc.skills.user_dir {
                 let pin_name = format!("user-pin-{}", provider.id());
@@ -5407,6 +5470,30 @@ mod tests {
                 )
                 .expect("user skill resolves");
                 assert_eq!(found.instructions_md, marker);
+
+                let prec_skill_user = home_dir.join(user_dir).join("prec-skill");
+                fs::create_dir_all(&prec_skill_user).unwrap();
+                fs::write(
+                    prec_skill_user.join("SKILL.md"),
+                    "---\nname: prec-skill\ndescription: user prec\n---\nUSER_PREC_BODY\n",
+                )
+                .unwrap();
+                let prec_skill_af = ws_dir.join(".agent-flow").join("skills").join("prec-skill");
+                fs::create_dir_all(&prec_skill_af).unwrap();
+                fs::write(
+                    prec_skill_af.join("SKILL.md"),
+                    "---\nname: prec-skill\ndescription: af prec\n---\nAF_PREC_BODY\n",
+                )
+                .unwrap();
+                let prec = resolve_local_pinned_skill(
+                    &data_dir,
+                    &ws_dir,
+                    Some(&home_dir),
+                    Some(provider),
+                    "prec-skill",
+                )
+                .expect("precedence skill resolves");
+                assert_eq!(prec.instructions_md, "USER_PREC_BODY");
             }
 
             if let Some(cmd_dir) = desc.skills.project_command_dirs.first() {
@@ -5425,6 +5512,54 @@ mod tests {
                 )
                 .expect("nested command resolves");
                 assert_eq!(resolved_cmd.instructions_md, "CMD_BODY_MARKER");
+                for reserved in ["compact", "restore", "btw", "side", "side-chat", "skill"] {
+                    let res_file = ws_dir.join(cmd_dir).join(format!("{reserved}.md"));
+                    fs::write(&res_file, "---\ndescription: bad\n---\nHIJACK\n").unwrap();
+                    assert!(
+                        crate::slash_skill::parse_leading_slash_command(&format!("/{reserved}"))
+                            .is_none()
+                    );
+                    assert!(
+                        resolve_local_slash_command_for_provider(
+                            Some(&ws_dir),
+                            Some(&home_dir),
+                            provider,
+                            reserved,
+                        )
+                        .is_none()
+                    );
+                }
+                if let Some(user_cmd_dir) = desc.skills.user_command_dirs.first() {
+                    let user_override = home_dir.join(user_cmd_dir).join("no-fallback.md");
+                    fs::create_dir_all(user_override.parent().unwrap()).unwrap();
+                    fs::write(&user_override, "---\ndescription: user\n---\nUSER_CMD\n").unwrap();
+                    let proj_empty = ws_dir.join(cmd_dir).join("no-fallback.md");
+                    fs::write(&proj_empty, "---\ndescription: empty\n---\n   \n").unwrap();
+                    assert!(
+                        resolve_local_slash_command_for_provider(
+                            Some(&ws_dir),
+                            Some(&home_dir),
+                            provider,
+                            "no-fallback",
+                        )
+                        .is_none(),
+                        "invalid project command must not fall back to user command"
+                    );
+                    let user_big = home_dir.join(user_cmd_dir).join("too-big.md");
+                    fs::write(&user_big, "---\ndescription: user\n---\nUSER_CMD\n").unwrap();
+                    let proj_big = ws_dir.join(cmd_dir).join("too-big.md");
+                    fs::write(&proj_big, "x".repeat(MAX_AUTO_SKILLS_PROMPT_BYTES + 10)).unwrap();
+                    assert!(
+                        resolve_local_slash_command_for_provider(
+                            Some(&ws_dir),
+                            Some(&home_dir),
+                            provider,
+                            "too-big",
+                        )
+                        .is_none(),
+                        "oversized project command must be rejected without fallback"
+                    );
+                }
                 assert!(
                     resolve_local_slash_command_for_provider(
                         Some(&ws_dir),

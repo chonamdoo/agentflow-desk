@@ -411,13 +411,14 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let is_projectless_role = session.role.trim().eq_ignore_ascii_case("orchestrator")
                 || session.session_mode.is_some();
             let provider_filter = CommandProviderFilter::from_session_provider(&session.provider);
-            let home_dir = resolve_command_home_dir(ctx);
+            let scope = crate::mobile_project_guard::read_scope(&ctx.recall_scope);
+            let home_dir = (!scope.is_restricted()).then(|| resolve_command_home_dir(ctx));
             let data_dir = ctx.data_dir.to_path_buf();
             let cmds = if is_projectless_role {
                 tokio::task::spawn_blocking(move || {
                     read_slash_commands_for_context(
                         None,
-                        Some(&home_dir),
+                        home_dir.as_deref(),
                         Some(&data_dir),
                         provider_filter,
                         true,
@@ -448,7 +449,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 tokio::task::spawn_blocking(move || {
                     read_slash_commands_for_context(
                         Some(&folder_path),
-                        Some(&home_dir),
+                        home_dir.as_deref(),
                         Some(&data_dir),
                         provider_filter,
                         false,

@@ -68,9 +68,16 @@ pub fn chooses_screen_action_by_move_calls(raw: &str) -> bool {
     SupportedProvider::from_id(raw).is_ok_and(|provider| provider.stream_dialect().is_none())
 }
 
+pub const SHARED_PROJECT_SKILLS_DIR: &str = ".agent-flow/skills";
+
 pub fn reads_project_skill_dir(raw: &str, dir: &str) -> bool {
     SupportedProvider::from_id(raw)
         .is_ok_and(|provider| provider.descriptor().skills.project_dir == Some(dir))
+}
+
+pub fn reads_user_skill_dir(raw: &str, dir: &str) -> bool {
+    SupportedProvider::from_id(raw)
+        .is_ok_and(|provider| provider.descriptor().skills.reads_user_skill_dir(dir))
 }
 
 pub fn project_skill_dirs() -> Vec<(&'static str, &'static str)> {

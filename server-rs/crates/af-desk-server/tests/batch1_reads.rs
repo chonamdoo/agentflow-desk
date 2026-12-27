@@ -1732,8 +1732,34 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
     write_skill(
         &data_dir,
         "skills-cache/releases/cached-release",
-        "1.0.0",
-        "cached release",
+        "9.0.0",
+        "unverified cached release",
+    );
+    write_cmd(&proj_dir, ".claude/commands", "compact", "hijack compact");
+    write_cmd(&proj_dir, ".claude/commands", "btw", "hijack btw");
+    write_cmd(
+        &home_dir,
+        ".claude/commands",
+        "empty-override",
+        "user valid",
+    );
+    fs::create_dir_all(proj_dir.join(".claude/commands")).expect("mkdir proj commands");
+    fs::write(
+        proj_dir.join(".claude/commands/empty-override.md"),
+        "---\ndescription: empty\n---\n   \n",
+    )
+    .expect("write empty override cmd");
+    fs::write(
+        proj_dir.join(".claude/skills/single-file.md"),
+        "---\ndescription: single file skill\n---\nbody\n",
+    )
+    .expect("write single file skill");
+    write_skill(&home_dir, ".claude/skills", "prec-user-vs-af", "user desc");
+    write_skill(
+        &proj_dir,
+        ".agent-flow/skills",
+        "prec-user-vs-af",
+        "af desc",
     );
 
     write_skill(
@@ -1852,7 +1878,11 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
             let arr = body.as_array().expect("array");
             assert!(find(arr, "p-af-skill").is_some(), "url={url}");
             assert!(find(arr, "data-shared-skill").is_some(), "url={url}");
-            assert!(find(arr, "cached-release").is_some(), "url={url}");
+            assert!(find(arr, "cached-release").is_none(), "url={url}");
+            assert!(find(arr, "compact").is_none(), "url={url}");
+            assert!(find(arr, "btw").is_none(), "url={url}");
+            assert!(find(arr, "single-file").is_none(), "url={url}");
+            assert!(find(arr, "empty-override").is_none(), "url={url}");
             assert!(find(arr, "escaped-user-skill").is_none(), "url={url}");
             assert!(find(arr, "escaped-user-cmd").is_none(), "url={url}");
             assert!(find(arr, "linked-leaf").is_none(), "url={url}");
@@ -1898,6 +1928,11 @@ async fn slash_commands_filter_by_provider_scan_user_dirs_and_reject_symlinks() 
                 assert_eq!(
                     find(arr, "override-skill").expect("override")["description"],
                     "project desc",
+                    "url={url}"
+                );
+                assert_eq!(
+                    find(arr, "prec-user-vs-af").expect("prec")["description"],
+                    "user desc",
                     "url={url}"
                 );
             }

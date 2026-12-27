@@ -882,12 +882,17 @@ impl ServerState {
         batch4_state.set_setup_status_cache(Some(batch2_state.setup_status_cache.clone()));
         let computer_use = Arc::clone(&batch4_state.computer_use);
         let model_discovery = Arc::new(match isolated_discovery {
-            Some((home, bin_dir, disable_live)) => ModelDiscoveryCache::new_with_isolation(
-                data_dir.as_deref(),
-                Some(home),
-                Some(bin_dir.display().to_string()),
-                disable_live,
-            ),
+            Some((home, bin_dir, disable_live)) => {
+                if let Ok(mut guard) = batch3_state.env.isolated_home.lock() {
+                    *guard = Some(home.clone());
+                }
+                ModelDiscoveryCache::new_with_isolation(
+                    data_dir.as_deref(),
+                    Some(home),
+                    Some(bin_dir.display().to_string()),
+                    disable_live,
+                )
+            }
             None => ModelDiscoveryCache::new(data_dir.as_deref()),
         });
         batch3_state.set_model_discovery(Some(Arc::clone(&model_discovery)));
