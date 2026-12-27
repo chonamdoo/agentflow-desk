@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { verifyHistoryEvalSet } from "./history-eval.mjs";
 
 const script = fileURLToPath(new URL("./history.mjs", import.meta.url));
 const file = "src/실험 자료.txt";
@@ -189,4 +190,11 @@ test("a linked regression runner fails if no test can start", (t) => {
   assert.ifError(result.error);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /cargo ENOENT/);
+});
+
+test("history reproducible eval set verifies offline controls without network or models", () => {
+  const report = verifyHistoryEvalSet();
+  assert.equal(report.classes, 6);
+  assert.equal(report.defective, 6);
+  assert.equal(report.controls, 6);
 });
