@@ -541,6 +541,10 @@ pub fn record_last_turn_provenance_db(
     db.set_policy_flag(&key, &provenance.encode())
 }
 
+pub fn queued_turn_provenance_key(session_id: &str, turn_id: &str) -> String {
+    format!("{QUEUED_TURN_PROVENANCE_PREFIX}{session_id}:{turn_id}")
+}
+
 pub fn last_turn_provenance_key(session_id: &str) -> String {
     format!("{LAST_TURN_PROVENANCE_PREFIX}{session_id}")
 }

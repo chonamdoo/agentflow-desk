@@ -799,6 +799,12 @@ pub struct PriorFlagNarrow<'a> {
     pub narrow: &'a dyn Fn(&str) -> Option<String>,
 }
 
+pub struct QueuedTurnProvenanceMove<'a> {
+    pub queued_key: &'a str,
+    pub last_key: &'a str,
+    pub resolve_last: &'a dyn Fn(Option<&str>) -> String,
+}
+
 pub type SessionTurnPublishHook<'a> = &'a mut dyn FnMut() -> std::io::Result<()>;
 
 pub type SessionTurnNarrowContext<'a, 'b, 'c, 'd> = (
@@ -4317,7 +4323,17 @@ impl DeskDb {
         thread_id: &str,
         turn_id: &str,
     ) -> Result<bool, DbError> {
-        self.start_queued_turn_for(session_id, thread_id, turn_id, false)
+        self.start_queued_turn_for(session_id, thread_id, turn_id, false, None)
+    }
+
+    pub fn start_queued_session_turn_with_provenance(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+        provenance: &QueuedTurnProvenanceMove<'_>,
+    ) -> Result<bool, DbError> {
+        self.start_queued_turn_for(session_id, thread_id, turn_id, false, Some(provenance))
     }
 
     pub fn start_queued_bot_call(
@@ -4326,7 +4342,17 @@ impl DeskDb {
         thread_id: &str,
         turn_id: &str,
     ) -> Result<bool, DbError> {
-        self.start_queued_turn_for(session_id, thread_id, turn_id, true)
+        self.start_queued_turn_for(session_id, thread_id, turn_id, true, None)
+    }
+
+    pub fn start_queued_bot_call_with_provenance(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+        provenance: &QueuedTurnProvenanceMove<'_>,
+    ) -> Result<bool, DbError> {
+        self.start_queued_turn_for(session_id, thread_id, turn_id, true, Some(provenance))
     }
 
     fn start_queued_turn_for(
@@ -4335,6 +4361,7 @@ impl DeskDb {
         thread_id: &str,
         turn_id: &str,
         calls_bot: bool,
+        provenance: Option<&QueuedTurnProvenanceMove<'_>>,
     ) -> Result<bool, DbError> {
         let sid = session_id.to_string();
         let tid = thread_id.to_string();
@@ -4355,6 +4382,23 @@ impl DeskDb {
                 )?;
                 if changed == 0 {
                     return Ok(false);
+                }
+                if let Some(prov) = provenance {
+                    let stored_raw: Option<String> = tx
+                        .query_row(
+                            "SELECT value FROM desk_flags WHERE key = ?1",
+                            [prov.queued_key],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    tx.execute("DELETE FROM desk_flags WHERE key = ?1", [prov.queued_key])?;
+                    let last_value = (prov.resolve_last)(stored_raw.as_deref());
+                    crate::write::set_policy_flag_on_tx(
+                        tx,
+                        prov.last_key,
+                        &last_value,
+                        chrono::Utc::now().timestamp_millis(),
+                    )?;
                 }
                 if let Some(selected) = turn_model_on_conn(tx, &sid, &trid)? {
                     selected.apply(tx, &sid, calls_bot)?;

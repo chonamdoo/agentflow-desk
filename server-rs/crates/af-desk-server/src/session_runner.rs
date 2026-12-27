@@ -8981,27 +8981,54 @@ pub fn spawn_session_turn_with_provenance(
                 let trid = turn_id.clone();
                 let message = json!({ "text": &prompt });
                 let started = run_db(&db, move |d| {
-                    let started = if calls_a_bot(d, &message)? {
-                        d.start_queued_bot_call(&sid, &tid, &trid)?
-                    } else {
-                        d.start_queued_session_turn(&sid, &tid, &trid)?
+                    let queued_key = crate::policy_shadow::queued_turn_provenance_key(&sid, &trid);
+                    let last_key = crate::policy_shadow::last_turn_provenance_key(&sid);
+                    let resolve_last = |raw: Option<&str>| {
+                        raw.and_then(crate::policy_shadow::TurnProvenance::decode)
+                            .map_or(provenance, |stored| {
+                                crate::policy_shadow::narrow_turn_provenance(stored, provenance)
+                            })
+                            .encode()
                     };
-                    let taken =
+                    let prov_move = af_desk_db::write_sessions::QueuedTurnProvenanceMove {
+                        queued_key: &queued_key,
+                        last_key: &last_key,
+                        resolve_last: &resolve_last,
+                    };
+                    let started = if calls_a_bot(d, &message)? {
+                        d.start_queued_bot_call_with_provenance(&sid, &tid, &trid, &prov_move)?
+                    } else {
+                        d.start_queued_session_turn_with_provenance(&sid, &tid, &trid, &prov_move)?
+                    };
+                    if !started {
                         crate::policy_shadow::take_queued_turn_provenance_db(d, &sid, &trid);
-                    if started {
-                        let effective = taken.map_or(provenance, |stored| {
-                            crate::policy_shadow::narrow_turn_provenance(stored, provenance)
-                        });
-                        crate::policy_shadow::record_last_turn_provenance_db(d, &sid, effective)?;
                     }
                     Ok(started)
                 })
                 .await;
+                let start_ok = matches!(started, Ok(true));
                 if started.is_ok() {
                     state.take_queued_turn_wake(&session.id, &turn_id);
                 }
-                if !started.unwrap_or(false) {
-                    if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                if !start_ok {
+                    let drain_after = matches!(
+                        &started,
+                        Ok(false)
+                            | Err(DbError::Conflict {
+                                code:
+                                    af_desk_db::session_cli_processes::PREVIOUS_CLI_UNVERIFIED_CODE,
+                                ..
+                            })
+                    );
+                    if let Err(err) = &started {
+                        eprintln!(
+                            "session_runner: failed to start queued turn {}:{}: {err}",
+                            session.id, turn_id
+                        );
+                    }
+                    if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx)
+                        && drain_after
+                    {
                         drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
                             .await;
                     }
