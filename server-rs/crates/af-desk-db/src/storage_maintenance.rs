@@ -3,17 +3,17 @@ use std::path::Path;
 use af_desk_db_base::BaseDb;
 pub use af_desk_db_base::storage_maintenance::{
     BOT_BLOCKS_TOMBSTONE_SQL, BOT_SCREENSHOT_TTL_MS, EVENTS_MIN_RETAIN_DAYS,
-    EVENTS_MIN_RETAIN_ROWS, EventsPruneOutcome, HistoryPurgeOutcome, IDLE_SHRINK_MS,
-    INCREMENTAL_VACUUM_LARGE_FREELIST_BYTES, INCREMENTAL_VACUUM_MAX_BYTES_PER_SLICE,
-    INCREMENTAL_VACUUM_MAX_PAGES, INCREMENTAL_VACUUM_MIN_FREELIST_BYTES, INCREMENTAL_VACUUM_PAGES,
-    MAINTENANCE_BATCH_ROWS, MemoryRestoreSnapshot, MemoryTombstoneRecord,
-    MemoryTombstoneSanitizationReport, ROOM_CARDS_TOMBSTONE_SQL, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB,
-    StagedAutoVacuumOutcome, StagedMemoryProjectionCleanup, TEMP_ATTACHMENT_TTL_MS,
-    TempBlobGcOutcome, VerifiedBackupMeta, VerifiedOfflineServerLock,
-    adaptive_incremental_vacuum_pages, migrate_db_to_incremental_auto_vacuum_staged,
-    read_live_memory_restore_snapshot, reconcile_staged_memory_tombstones,
-    tombstone_if_bot_conversation_purging, vacuum_into_verified_from_path,
-    verify_sqlite_snapshot_readonly,
+    EVENTS_MIN_RETAIN_ROWS, EVENTS_PRUNE_BATCH_ROWS, EventsPruneOutcome, HistoryPurgeOutcome,
+    IDLE_SHRINK_MS, INCREMENTAL_VACUUM_LARGE_FREELIST_BYTES,
+    INCREMENTAL_VACUUM_MAX_BYTES_PER_SLICE, INCREMENTAL_VACUUM_MAX_PAGES,
+    INCREMENTAL_VACUUM_MIN_FREELIST_BYTES, INCREMENTAL_VACUUM_PAGES, MAINTENANCE_BATCH_ROWS,
+    MemoryRestoreSnapshot, MemoryTombstoneRecord, MemoryTombstoneSanitizationReport,
+    ROOM_CARDS_TOMBSTONE_SQL, SHORT_LIVED_SQLITE_CACHE_SIZE_KIB, StagedAutoVacuumOutcome,
+    StagedMemoryProjectionCleanup, TEMP_ATTACHMENT_TTL_MS, TempBlobGcOutcome, VerifiedBackupMeta,
+    VerifiedOfflineServerLock, adaptive_incremental_vacuum_pages,
+    migrate_db_to_incremental_auto_vacuum_staged, read_live_memory_restore_snapshot,
+    reconcile_staged_memory_tombstones, tombstone_if_bot_conversation_purging,
+    vacuum_into_verified_from_path, verify_sqlite_snapshot_readonly,
 };
 use af_desk_db_core::now_millis;
 use rusqlite::Connection;
