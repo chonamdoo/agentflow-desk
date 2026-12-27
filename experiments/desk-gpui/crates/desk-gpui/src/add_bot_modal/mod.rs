@@ -14,8 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use desk_protocol::bots::{BotSubagentConfig, BotSubagentSpec};
 use desk_protocol::{
-    BotCapabilityInput, BotPatchRequest, CreateBotRequest, CreateRoomRequest,
-    ProviderAccountWithStatus, ProviderDescriptorDto, ProviderRegistry, RoomMode,
+    BotCapabilityInput, BotCreateOptionsResponse, BotExecHostOption, BotPatchRequest,
+    CreateBotRequest, CreateRoomRequest, ProviderAccountWithStatus, ProviderDescriptorDto,
+    ProviderRegistry, RoomMode,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -772,6 +773,71 @@ impl ExecHostChoice {
             is_default: true,
         }
     }
+
+    pub fn from_option(opt: &BotExecHostOption) -> Self {
+        let is_local = opt.host_id == "local" || opt.kind.eq_ignore_ascii_case("local");
+        let label = {
+            let trimmed = opt.label.trim();
+            if trimmed.is_empty() {
+                opt.host_id.trim().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let state = opt.state.trim().to_ascii_lowercase();
+        let addr = opt
+            .address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let subtitle = if is_local && state == "ready" {
+            "macOS · 지금 연결됨".to_string()
+        } else {
+            let kind_label = if is_local { "로컬" } else { "원격 기기" };
+            let state_label = match state.as_str() {
+                "ready" => "연결됨",
+                "server_required" => "원격 서버 필요",
+                "unreachable" => "연결 불가",
+                _ => "상태 확인 필요",
+            };
+            match addr {
+                Some(address) => format!("{kind_label} · {address} · {state_label}"),
+                None => format!("{kind_label} · {state_label}"),
+            }
+        };
+        let (blocked_reason, resolve_hint) = if opt.selectable {
+            (None, None)
+        } else {
+            match state.as_str() {
+                "server_required" => (
+                    Some(
+                        "원격 서버가 필요합니다. 지금 이 기기에서는 바로 실행할 수 없습니다."
+                            .to_string(),
+                    ),
+                    Some("원격 기기에서 Nara 서버를 실행하거나 이 Mac을 선택하세요.".to_string()),
+                ),
+                "unreachable" => (
+                    Some("연결할 수 없습니다. 기기와 네트워크 상태를 확인하세요.".to_string()),
+                    Some(
+                        "원격 기기의 전원·tailnet 연결을 확인한 뒤 모달을 다시 여세요.".to_string(),
+                    ),
+                ),
+                _ => (
+                    Some("지금 실행할 수 없는 상태입니다.".to_string()),
+                    Some("기기 상태를 확인하거나 이 Mac을 선택하세요.".to_string()),
+                ),
+            }
+        };
+        Self {
+            host_id: opt.host_id.trim().to_string(),
+            label,
+            subtitle,
+            available: opt.selectable,
+            blocked_reason,
+            resolve_hint,
+            is_default: is_local,
+        }
+    }
 }
 
 fn agent_outcome_hint(desc: &ProviderDescriptorDto) -> String {
@@ -974,6 +1040,60 @@ impl AddBotModalState {
     pub fn set_existing_bots(&mut self, bots: Vec<PickerBotEntry>) {
         self.existing_bots = bots;
         self.ensure_valid_picker_selection();
+    }
+
+    pub fn set_create_options(&mut self, options: &BotCreateOptionsResponse) {
+        let mut hosts: Vec<ExecHostChoice> = options
+            .hosts
+            .iter()
+            .filter(|opt| !opt.host_id.trim().is_empty())
+            .map(ExecHostChoice::from_option)
+            .collect();
+        if hosts.is_empty() {
+            hosts.push(ExecHostChoice::local_default());
+        }
+        self.hosts = hosts;
+        self.ensure_valid_host_selection();
+        if let Some(resolving) = &self.resolve_host_id
+            && !self
+                .hosts
+                .iter()
+                .any(|h| &h.host_id == resolving && !h.available)
+        {
+            self.resolve_host_id = None;
+        }
+    }
+
+    pub fn apply_create_options_result(
+        &mut self,
+        result: Result<BotCreateOptionsResponse, String>,
+    ) {
+        if let Ok(options) = result {
+            self.set_create_options(&options);
+        } else if self.hosts.is_empty() {
+            self.hosts = vec![ExecHostChoice::local_default()];
+            self.ensure_valid_host_selection();
+        }
+    }
+
+    fn default_selectable_host_id(&self) -> String {
+        self.hosts
+            .iter()
+            .find(|h| h.is_default && h.available)
+            .or_else(|| self.hosts.iter().find(|h| h.available))
+            .map(|h| h.host_id.clone())
+            .unwrap_or_else(|| "local".to_string())
+    }
+
+    fn ensure_valid_host_selection(&mut self) {
+        if self
+            .hosts
+            .iter()
+            .any(|h| h.host_id == self.selected_host_id && h.available)
+        {
+            return;
+        }
+        self.selected_host_id = self.default_selectable_host_id();
     }
 
     pub fn filtered_existing_bots(&self) -> Vec<&PickerBotEntry> {
@@ -1220,7 +1340,7 @@ impl AddBotModalState {
         self.approval_tier = ApprovalTier::AskEveryTime;
         self.write_mode = BotWriteModeChoice::ReadOnly;
         self.lock_safe_tier = false;
-        self.selected_host_id = "local".to_string();
+        self.selected_host_id = self.default_selectable_host_id();
         self.selected_agent_harness = self
             .registry
             .ids()
@@ -2179,6 +2299,13 @@ impl AddBotModalState {
         };
         if self.subagent_mode == SubagentModeChoice::Manual && self.subagent_slots.is_empty() {
             return Err("직접 지정 모드에서는 서브 에이전트를 1개 이상 추가해 주세요.".to_string());
+        }
+        if self
+            .hosts
+            .iter()
+            .any(|h| h.host_id == self.selected_host_id && !h.available)
+        {
+            return Err("선택한 실행 기기에서는 지금 봇을 실행할 수 없습니다.".to_string());
         }
         let subagent_config = Some(self.build_subagent_config());
         let instructions_md = (!instructions.trim().is_empty()).then_some(instructions);
@@ -10468,5 +10595,79 @@ mod tests {
         assert_eq!(json["accountId"], "acct-claude-1");
         assert_eq!(json["execHostId"], "local");
         assert_eq!(json["avatarSeed"], "preset:5");
+    }
+
+    #[test]
+    fn create_options_populates_hosts_and_enforces_selectable_selection() {
+        let options: BotCreateOptionsResponse = serde_json::from_value(serde_json::json!({
+            "kinds": ["primary", "specialist", "ephemeral"],
+            "autonomyLevels": [0, 1, 2, 3],
+            "hosts": [
+                {
+                    "hostId": "local",
+                    "kind": "local",
+                    "label": "로컬 Mac (macOS)",
+                    "address": "127.0.0.1",
+                    "state": "ready",
+                    "selectable": true
+                },
+                {
+                    "hostId": "mini-office",
+                    "kind": "ssh",
+                    "label": "사무실 Mac mini",
+                    "address": "100.64.0.9",
+                    "state": "server_required",
+                    "selectable": false
+                },
+                {
+                    "hostId": "lab-linux",
+                    "kind": "remote_agentflow",
+                    "label": "연구실 서버",
+                    "address": "100.64.0.12",
+                    "state": "ready",
+                    "selectable": true
+                }
+            ],
+            "importCandidates": [
+                {
+                    "sourceId": "local_markdown",
+                    "label": "로컬 마크다운 봇",
+                    "detected": true
+                }
+            ]
+        }))
+        .expect("deserialize create-options");
+
+        let mut state = AddBotModalState::default();
+        state.selected_host_id = "mini-office".to_string();
+        state.resolve_host_id = Some("mini-office".to_string());
+        state.set_create_options(&options);
+        assert_eq!(state.hosts.len(), 3);
+        assert_eq!(state.selected_host_id, "local");
+        assert_eq!(state.resolve_host_id.as_deref(), Some("mini-office"));
+        assert!(!state.hosts[1].available);
+        assert!(state.hosts[1].blocked_reason.is_some());
+        assert!(state.hosts[1].resolve_hint.is_some());
+        assert!(state.hosts[2].available);
+
+        state.open_blank_form();
+        state.name_composer.replace_text_in_range(None, "원격 봇");
+        state.selected_host_id = "mini-office".to_string();
+        assert!(state.build_request().is_err());
+
+        state.selected_host_id = "lab-linux".to_string();
+        let req = state
+            .build_request()
+            .expect("build request with selectable remote host");
+        assert_eq!(req.exec_host_id.as_deref(), Some("lab-linux"));
+
+        state.apply_create_options_result(Err("offline".to_string()));
+        assert_eq!(state.hosts.len(), 3);
+        assert_eq!(state.selected_host_id, "lab-linux");
+
+        state.set_create_options(&BotCreateOptionsResponse::default());
+        assert_eq!(state.hosts.len(), 1);
+        assert_eq!(state.hosts[0].host_id, "local");
+        assert_eq!(state.selected_host_id, "local");
     }
 }

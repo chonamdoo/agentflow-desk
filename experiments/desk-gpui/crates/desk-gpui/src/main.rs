@@ -13205,6 +13205,7 @@ impl DeskApp {
                     cx.notify();
                 });
                 self.backend.load_bot_templates();
+                self.backend.load_bot_create_options();
                 cx.notify();
             }
             BackendMsg::OpenCreateRoomModal => {
@@ -13302,6 +13303,12 @@ impl DeskApp {
             BackendMsg::BotTemplatesLoaded(result) => {
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal.state.import_state.apply_templates_result(result);
+                    cx.notify();
+                });
+            }
+            BackendMsg::BotCreateOptionsLoaded(result) => {
+                self.add_bot_modal.update(cx, |modal, cx| {
+                    modal.state.apply_create_options_result(result);
                     cx.notify();
                 });
             }

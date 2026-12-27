@@ -18,10 +18,10 @@ use desk_protocol::{
     AfStartRunRequest, AfState, AgentConfigSyncCliResponse, ApprovalDecider, ApprovalDecision,
     AutomationItemRecord, BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent,
     BotBrowserWallEvent, BotBundlePreviewRequest, BotCapability, BotCapabilityInput,
-    BotChannelBinding, BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse,
-    BotIntegrationRecord, BotLinkPreviewRequest, BotMessagesPage, BotPatchRequest,
-    BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary, BotSkillItem,
-    BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, BotToneFile,
+    BotChannelBinding, BotChannelBindingMode, BotChatMessage, BotCreateOptionsResponse,
+    BotImportPreviewResponse, BotIntegrationRecord, BotLinkPreviewRequest, BotMessagesPage,
+    BotPatchRequest, BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary,
+    BotSkillItem, BotSummary, BotTemplatePreviewRequest, BotTemplatesResponse, BotToneFile,
     CommitRoomCardRequest, ComputerStatusDto, ConnectionState, CreateBotRequest,
     CreateBotRoutineRequest, CreateBotWorkflowRequest, CreateProviderAccountRequest,
     CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig, DeskError, DeskState,
@@ -708,6 +708,7 @@ pub enum BackendMsg {
         result: Result<(), String>,
     },
     BotTemplatesLoaded(Result<BotTemplatesResponse, String>),
+    BotCreateOptionsLoaded(Result<BotCreateOptionsResponse, String>),
     BotImportPreviewReady(Result<Box<BotImportPreviewOutcome>, String>),
     BotImportApprovalCreated {
         intent_id: String,
@@ -7892,6 +7893,23 @@ impl BackendController {
                 .await
                 .map_err(|err| err.to_string());
             let _ = tx.send(BackendMsg::BotTemplatesLoaded(res)).await;
+        });
+    }
+
+    pub fn load_bot_create_options(&self) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotCreateOptionsLoaded(Err(
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
+            )));
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .get_bot_create_options()
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(BackendMsg::BotCreateOptionsLoaded(res)).await;
         });
     }
 
