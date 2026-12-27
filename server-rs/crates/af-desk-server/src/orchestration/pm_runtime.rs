@@ -3772,6 +3772,7 @@ mod tests {
         let child = rt.fair.track_host_live_child(
             "r-live".to_string(),
             "p1".to_string(),
+            None,
             4242,
             "claude".to_string(),
         );
@@ -3796,6 +3797,7 @@ mod tests {
         let child_prov = rt_prov.fair.track_host_live_child(
             "r-live".to_string(),
             "p1".to_string(),
+            None,
             4243,
             "claude".to_string(),
         );

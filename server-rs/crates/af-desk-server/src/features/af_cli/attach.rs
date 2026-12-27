@@ -998,6 +998,11 @@ pub fn attach_contract_json(supervisor: Option<&AfAttachSupervisor>) -> Value {
     })
 }
 
+fn canonical_or_raw_path(raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 pub fn find_attach_project<'a>(
     projects: &'a [ProjectRecord],
     project_id: &str,
@@ -1007,9 +1012,10 @@ pub fn find_attach_project<'a>(
         return proj.archived_at.is_none().then_some(proj);
     }
     let path = project_path.map(str::trim).filter(|p| !p.is_empty())?;
+    let target = canonical_or_raw_path(path);
     let mut matches = projects
         .iter()
-        .filter(|p| p.archived_at.is_none() && p.path == path);
+        .filter(|p| p.archived_at.is_none() && canonical_or_raw_path(p.path.trim()) == target);
     let proj = matches.next()?;
     matches.next().is_none().then_some(proj)
 }
@@ -2094,10 +2100,15 @@ impl AfAttachSupervisor {
                 rec.admitted_at_ms = None;
                 rec.attached_fingerprint = Some(target.fingerprint);
                 let status_file_for_task = status_file.clone();
+                let request_id = guard
+                    .board_cards
+                    .get(&target.run)
+                    .and_then(|card| card.request_id.clone());
                 let host_child_guard = self.orchestration.as_ref().map(|rt| {
                     rt.fair.track_host_live_child(
                         target.run.clone(),
                         canonical_project_id,
+                        request_id,
                         child_pid,
                         target.provider.id().to_string(),
                     )
@@ -2938,5 +2949,45 @@ mod tests {
             )],
         );
         assert!(kills.contains("board-proj"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_attach_project_matches_symlink_alias_and_falls_back_on_missing_path() {
+        let root = std::env::temp_dir().join(format!("af-attach-sym-{}", new_uuid()));
+        let real_dir = root.join("real");
+        let link_dir = root.join("link");
+        fs::create_dir_all(&real_dir).expect("create real dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("create symlink");
+
+        let db = DeskDb::open_in_memory(None).expect("open db");
+        let (proj, _) = db
+            .create_project(&json!({
+                "id": "desk-real-id",
+                "name": "Linked",
+                "path": link_dir.to_string_lossy(),
+            }))
+            .expect("create linked project");
+        let found = find_attach_project(
+            std::slice::from_ref(&proj),
+            "board-slug",
+            Some(&real_dir.to_string_lossy()),
+        );
+        assert_eq!(found.map(|p| p.id.as_str()), Some("desk-real-id"));
+
+        let missing = "/nonexistent/af-attach-raw-fallback";
+        let (raw_proj, _) = db
+            .create_project(&json!({
+                "id": "desk-raw-id",
+                "name": "Missing",
+                "path": missing,
+            }))
+            .expect("create missing path project");
+        assert_eq!(
+            find_attach_project(&[raw_proj], "other-slug", Some(missing)).map(|p| p.id.as_str()),
+            Some("desk-raw-id")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
