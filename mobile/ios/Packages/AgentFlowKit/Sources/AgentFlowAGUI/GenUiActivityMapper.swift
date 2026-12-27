@@ -522,7 +522,7 @@ public enum GenUiActivityMapper {
             subtitle: block.subtitle, submitLabel: block.submitLabel, fields: block.fields,
             options: mergedOptions, progressItems: block.progressItems, columns: block.columns,
             rows: block.rows, plainTextFallback: block.plainTextFallback, isSubmitted: block.isSubmitted,
-            blockClaims: normalized.blockClaims, decisionEvidence: normalized.evidence
+            blockClaims: normalized.blockClaims, decisionEvidence: normalized.evidence, card: block.card
         )
     }
 
@@ -545,7 +545,9 @@ public enum GenUiActivityMapper {
             dataModel: surface.dataModel
         )
         let result = A2UiSurfaceValidator.validate(submittable, agentName: agentName, isSubmitted: isSubmitted, session: session)
-        if case .valid(let block) = result, let declared = surface.kindHint, declared != block.rawKind { return nil }
+        if case .valid(let block) = result, let declared = surface.kindHint, declared != block.rawKind {
+            guard block.card != nil, declared == GenUiAllowedKind.choiceList.rawValue else { return nil }
+        }
         return result
     }
 

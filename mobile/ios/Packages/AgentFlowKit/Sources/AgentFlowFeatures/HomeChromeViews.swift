@@ -593,6 +593,12 @@ struct HomeAssistantProse: View {
     var submittedBlockIds: Set<String> = []
     var isSendingChoice: Bool = false
     var onSelectChoice: ((GenUiBlock, String) -> Void)? = nil
+    var onCardReply: ((GenUiBlock, String) -> Void)? = nil
+
+    func cardReply(for core: CoreGenUiBlock) -> ((String) -> Void)? {
+        guard let onCardReply, canChoose, core.canSubmitCard, !submittedBlockIds.contains(core.block.id) else { return nil }
+        return { onCardReply(core.block, $0) }
+    }
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -650,8 +656,9 @@ struct HomeAssistantProse: View {
 
     @ViewBuilder
     private func genUiCard(for core: CoreGenUiBlock) -> some View {
-        let isSubmitted = submittedBlockIds.contains(core.block.id) || !core.isSelectable
-        let isPending = core.isSelectable && canChoose && !isSubmitted && !isSendingChoice
+        let isAnswerable = core.isSelectable || core.canSubmitCard
+        let isSubmitted = submittedBlockIds.contains(core.block.id) || !isAnswerable
+        let isPending = isAnswerable && canChoose && !isSubmitted && !isSendingChoice
         let decisionId = messageId.map { "home-\($0)-\(core.block.id)" } ?? "home-\(core.block.id)"
         GenUiFrameView(
             block: core.block,
@@ -660,7 +667,8 @@ struct HomeAssistantProse: View {
             onSelectChoice: core.isSelectable && canChoose && onSelectChoice != nil ? { optionId in
                 guard core.selectableOption(id: optionId) != nil else { return }
                 onSelectChoice?(core.block, optionId)
-            } : nil
+            } : nil,
+            onCardReply: cardReply(for: core)
         )
         .hidesScrollToEndPill(id: decisionId, while: isPending)
     }

@@ -396,7 +396,10 @@ public enum A2UiSurfaceValidator {
             return .rejected(code: "invalid_composition", message: "Root must be Card", fallbackText: fallback)
         }
 
-        if let choice = tryChoiceList(card: rootNode, byId: byId, surface: surface, agentName: agentName, fallback: fallback, isSubmitted: isSubmitted) {
+        if let choice = tryChoiceList(
+            card: rootNode, byId: byId, surface: surface, agentName: agentName, fallback: fallback,
+            isSubmitted: isSubmitted, session: session
+        ) {
             return checkTitle(choice, fallback: fallback)
         }
 
@@ -443,7 +446,7 @@ public enum A2UiSurfaceValidator {
             subtitle: block.subtitle, submitLabel: button, fields: block.fields, options: block.options,
             progressItems: block.progressItems, columns: block.columns, rows: block.rows,
             plainTextFallback: block.plainTextFallback, isSubmitted: block.isSubmitted,
-            blockClaims: block.blockClaims, decisionEvidence: block.decisionEvidence
+            blockClaims: block.blockClaims, decisionEvidence: block.decisionEvidence, card: block.card
         )
         return checkTitle(labeled, fallback: block.plainTextFallback)
     }
@@ -461,14 +464,8 @@ public enum A2UiSurfaceValidator {
     }
 
     public static func compiledCard(_ surface: A2UiSurface, id: String, agentName: String) -> GenUiBlock {
-        func plain(_ text: String) -> GenUiBlock {
-            GenUiBlock(id: id, rawKind: GenUiBlock.textKind, agentName: agentName, title: "", plainTextFallback: text, isSubmitted: true)
-        }
-        switch A2UiCardPolicy.verdict(surface) {
-        case .refused: return plain(A2UiCardPolicy.refusalText)
-        case .textOnly(let text): return plain(text)
-        case .render: break
-        }
+        let composed = composedCard(surface, id: id, agentName: agentName)
+        guard composed.card != nil else { return composed }
         let byId = Dictionary(surface.components.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         if let root = byId[surface.root], root.component == "Card" {
             let inner = children(of: root, byId: byId)
@@ -479,10 +476,50 @@ public enum A2UiSurfaceValidator {
                 return input
             }
         }
-        return GenUiBlock(
-            id: id, rawKind: GenUiBlock.cardKind, agentName: agentName, title: "",
-            plainTextFallback: collectFallback(surface), card: surface
-        )
+        return composed
+    }
+
+    private static func composedCard(
+        _ surface: A2UiSurface, id: String, agentName: String, isSubmitted: Bool = false
+    ) -> GenUiBlock {
+        func plain(_ text: String) -> GenUiBlock {
+            GenUiBlock(id: id, rawKind: GenUiBlock.textKind, agentName: agentName, title: "", plainTextFallback: text, isSubmitted: true)
+        }
+        switch A2UiCardPolicy.verdict(surface) {
+        case .refused: return plain(A2UiCardPolicy.refusalText)
+        case .textOnly(let text): return plain(text)
+        case .render:
+            return GenUiBlock(
+                id: id, rawKind: GenUiBlock.cardKind, agentName: agentName, title: "",
+                plainTextFallback: collectFallback(surface), isSubmitted: isSubmitted, card: surface
+            )
+        }
+    }
+
+    private static func multipleChoiceCard(
+        title: String, options: [GenUiOption], surface: A2UiSurface, agentName: String, isSubmitted: Bool
+    ) -> GenUiBlock {
+        let original = composedCard(surface, id: surface.surfaceId, agentName: agentName)
+        guard original.card != nil else { return original }
+        let selected = A2UiValue.object(["@path": .string("/selected")])
+        let choices = options.map { option -> A2UiValue in
+            let label = [option.title, option.subtitle].filter { !$0.isEmpty }.joined(separator: " — ")
+            return .object(["id": .string(option.id), "label": .string(label)])
+        }
+        let composed = A2UiSurface(surfaceId: surface.surfaceId, root: "root", components: [
+            A2UiComponentNode(id: "root", component: "Card", children: ["body"]),
+            A2UiComponentNode(id: "body", component: "Column", children: ["title", "pick", "send"]),
+            A2UiComponentNode(id: "title", component: "Text", props: ["text": .string(title)]),
+            A2UiComponentNode(id: "pick", component: "ChoicePicker", props: [
+                "variant": .string("multipleSelection"), "value": selected, "options": .array(choices)
+            ]),
+            A2UiComponentNode(id: "send", component: "Button", props: [
+                "text": .string("선택"),
+                "enabled": .object(["@call": .string("required"), "args": .object(["value": selected])]),
+                "action": .object(["event": .object(["name": .string("choice.submit")])])
+            ])
+        ], dataModel: ["selected": .array(options.filter(\.selected).map { .string($0.id) })])
+        return composedCard(composed, id: surface.surfaceId, agentName: agentName, isSubmitted: isSubmitted)
     }
 
     private static func children(of node: A2UiComponentNode, byId: [String: A2UiComponentNode]) -> [A2UiComponentNode] {
@@ -578,7 +615,9 @@ public enum A2UiSurfaceValidator {
             return relabel(form, title: title, submitLabel: label)
         }
         guard controls.count == 1, let picker = controls.first, picker.component == "ChoicePicker" else { return invalid }
-        guard !A2UiCardDocument.isMultipleChoice(picker, model: surface.dataModel) else { return nil }
+        guard !A2UiCardDocument.isMultipleChoice(picker, model: surface.dataModel) else {
+            return .valid(composedCard(surface, id: surface.surfaceId, agentName: agentName))
+        }
         guard case .array(let raw)? = picker.props["options"], !raw.isEmpty else { return invalid }
         var options: [GenUiOption] = []
         var ids = Set<String>()
@@ -604,7 +643,8 @@ public enum A2UiSurfaceValidator {
         surface: A2UiSurface,
         agentName: String,
         fallback: String,
-        isSubmitted: Bool
+        isSubmitted: Bool,
+        session: Bool
     ) -> GenUiBlock? {
         let kids = children(of: card, byId: byId)
         var title = ""
@@ -630,6 +670,7 @@ public enum A2UiSurfaceValidator {
         let rows = children(of: listNode, byId: byId)
         guard !rows.isEmpty else { return nil }
         var options: [GenUiOption] = []
+        var isMultiple = false
         for row in rows {
             guard row.component == "Row" else { return nil }
             var itemTitle = ""
@@ -648,7 +689,10 @@ public enum A2UiSurfaceValidator {
                     if itemTitle.isEmpty { itemTitle = nodeText(rc, model: surface.dataModel) }
                     else if itemSub.isEmpty { itemSub = nodeText(rc, model: surface.dataModel) }
                 case "ChoicePicker":
-                    guard !A2UiCardDocument.isMultipleChoice(rc, model: surface.dataModel) else { return nil }
+                    if A2UiCardDocument.isMultipleChoice(rc, model: surface.dataModel) {
+                        guard rc.props["options"] == nil else { return nil }
+                        isMultiple = true
+                    }
                     sawPicker = true
                     let resolved = A2UiJsonPointer.resolveBound(rc.props["value"] ?? rc.props["selected"], dataModel: surface.dataModel)
                     let optId = boundStr(rc.props["optionId"] ?? rc.props["optionValue"], model: surface.dataModel)
@@ -656,6 +700,7 @@ public enum A2UiSurfaceValidator {
                     switch resolved {
                     case .bool(let b)?: selected = b
                     case .string(let s)?: selected = (s == target || s == row.id)
+                    case .array(let items)?: selected = items.contains(.string(target)) || items.contains(.string(row.id))
                     default: break
                     }
                 default: return nil
@@ -664,11 +709,17 @@ public enum A2UiSurfaceValidator {
             guard sawPicker else { return nil }
             options.append(GenUiOption(id: row.id, title: itemTitle.isEmpty ? row.id : itemTitle, subtitle: itemSub, selected: selected))
         }
+        let heading = title.isEmpty ? "선택 목록" : title
+        if isMultiple {
+            return multipleChoiceCard(
+                title: heading, options: options, surface: surface, agentName: agentName, isSubmitted: isSubmitted && !session
+            )
+        }
         return GenUiBlock(
             id: surface.surfaceId,
             rawKind: GenUiAllowedKind.choiceList.rawValue,
             agentName: agentName,
-            title: title.isEmpty ? "선택 목록" : title,
+            title: heading,
             options: options,
             plainTextFallback: fallback,
             isSubmitted: isSubmitted
