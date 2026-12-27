@@ -129,7 +129,7 @@ fn find_sqlite_db(data_dir: &Path) -> PathBuf {
         .iter()
         .find(|p| {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            name.contains("desk") || name.contains("codeden")
+            name.contains("desk")
         })
         .cloned()
         .or_else(|| candidates.into_iter().next())
@@ -158,7 +158,7 @@ fn seed_redacted_edge_items(db_path: &Path, session_id: &str) {
     let max_pos: i64 = parts.next().unwrap_or("0").parse().unwrap_or(0);
 
     let long_path = format!("/tmp/{}", "a".repeat(120));
-    let items = vec![
+    let items = [
         json!({
             "id": "seed-mcp-redacted",
             "kind": "tool_call",
