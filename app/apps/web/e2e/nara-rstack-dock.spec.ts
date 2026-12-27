@@ -250,7 +250,7 @@ test("nara rstack header width, dock width alignment, live browser pip flow, and
   await page.getByRole("button", { name: "Close panel" }).click();
   await page.getByTestId("nara-overview-toggle-changes").click();
   await expect(page.getByText("nara-check-7.txt")).toBeVisible();
-  await page.setViewportSize({ width: 1440, height: 380 });
+  await page.setViewportSize({ width: 1440, height: 500 });
   await page.waitForTimeout(180);
   const scrollEl = page.getByTestId("nara-overview-scroll");
   await expect(scrollEl).toHaveAttribute("data-fade-down", "true");

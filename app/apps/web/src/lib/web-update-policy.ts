@@ -1,10 +1,12 @@
 import { CODEDEN_VERSION, isNewerVersion, type UpdateStatus } from "@codeden/contracts";
-import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 import { serverOrigin } from "@/lib/api";
 import type { UpdatesApi } from "@/lib/api/updates-api";
+import { useBrowserOnline } from "@/lib/browser-online";
 import type { BotDraftEntry } from "@/stores/bot-drafts";
 import type { Draft } from "@/stores/composer";
+
+export { useBrowserOnline };
 
 export const UPSTREAM_UPDATE_POLICY_DEPENDENCY = "UP0-1044" as const;
 
@@ -103,28 +105,6 @@ export const useUpdateNoticeStore = create<UpdateNoticeState>()((set) => ({
     };
   },
 }));
-
-function subscribeOnline(onStoreChange: () => void): () => void {
-  if (typeof window === "undefined") return () => {};
-  window.addEventListener("online", onStoreChange);
-  window.addEventListener("offline", onStoreChange);
-  return () => {
-    window.removeEventListener("online", onStoreChange);
-    window.removeEventListener("offline", onStoreChange);
-  };
-}
-
-function getOnlineSnapshot(): boolean {
-  return typeof navigator === "undefined" ? true : navigator.onLine;
-}
-
-function getServerOnlineSnapshot(): boolean {
-  return true;
-}
-
-export function useBrowserOnline(): boolean {
-  return useSyncExternalStore(subscribeOnline, getOnlineSnapshot, getServerOnlineSnapshot);
-}
 
 function resolveActiveCheckError(
   checkError: string | null | undefined,

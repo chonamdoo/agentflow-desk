@@ -7,11 +7,12 @@ import type {
 } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { AlertCircle, Eye, FileText, RefreshCw, RotateCcw, Search } from "lucide-react";
-import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
+import { useBrowserOnline } from "@/lib/browser-online";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { ago } from "@/lib/format";
 import {
@@ -57,23 +58,6 @@ interface MaterialUndoSnapshot {
   readonly appliedText: string;
   readonly appliedAttachmentIds: readonly string[];
   readonly previousMaterial: MaterialDraftRef | null;
-}
-
-function subscribeOnline(onStoreChange: () => void): () => void {
-  window.addEventListener("online", onStoreChange);
-  window.addEventListener("offline", onStoreChange);
-  return () => {
-    window.removeEventListener("online", onStoreChange);
-    window.removeEventListener("offline", onStoreChange);
-  };
-}
-
-function getOnlineSnapshot(): boolean {
-  return typeof navigator === "undefined" ? true : navigator.onLine !== false;
-}
-
-function useBrowserOnline(): boolean {
-  return useSyncExternalStore(subscribeOnline, getOnlineSnapshot, () => true);
 }
 
 export function ProjectMaterialsPanel({
