@@ -72,7 +72,14 @@ test("G-17 & #1989 multi-account UI: real af-desk-server isolated profiles, alia
     await rowPrimary.getByRole("button", { name: "로그인" }).click();
     const loginDialog = page.getByTestId("login-command-dialog");
     await expect(loginDialog).toBeVisible();
-    const cmdText = await page.getByTestId("login-command-text").textContent();
+    const commandText = loginDialog.getByTestId("login-command-text");
+    const copyFallbackBtn = loginDialog.getByTestId("login-session-copy-fallback-btn");
+    await expect(commandText.or(copyFallbackBtn)).toBeVisible();
+    if (!(await commandText.isVisible())) {
+      await expect(loginDialog.getByTestId("login-session-status")).toBeVisible();
+      await copyFallbackBtn.click();
+    }
+    const cmdText = await commandText.textContent();
     expect(cmdText).toContain("CLAUDE_CONFIG_DIR=");
     expect(cmdText).toContain(`profiles/${primaryId}`);
     expect(cmdText).toContain("claude auth login");

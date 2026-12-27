@@ -402,12 +402,14 @@ describe("Composer suggestions behavior and auth isolation (#3308)", () => {
     const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
     typeIntoComposer(box, "/d");
     await flushTimers();
-    expect(within(screen.getByRole("listbox")).getAllByRole("option")).toHaveLength(1);
+    expect(within(screen.getByRole("listbox")).queryAllByRole("option")).toHaveLength(0);
+    expect(within(screen.getByRole("listbox")).getByText("Loading…")).toBeTruthy();
 
     await act(async () => {
       commands.resolve([{ name: "deploy", description: "Deploy", kind: "command" }]);
       await vi.advanceTimersByTimeAsync(0);
     });
+    expect(within(screen.getByRole("listbox")).getAllByRole("option")).toHaveLength(1);
     fireEvent.keyDown(box, { key: "Enter" });
     expect(box.value).toBe("/deploy ");
   });
