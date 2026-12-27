@@ -24,8 +24,8 @@ use tokio::runtime::Runtime;
 use crate::composer::ComposerBuffer;
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
-    primary_action_style, radius, space, status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, opacity,
+    panel_border, primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::nara::{NaraDisplayLang, PartState, nara_view_with_slots};
 use crate::ui_components::{ChildLayoutProbe, probe_div_children, render_block_scroll_viewport};
@@ -40,6 +40,23 @@ fn evaluate_github_response_guard(
         return (false, false);
     }
     if current_pid != expected_pid {
+        return (true, false);
+    }
+    (true, true)
+}
+
+fn evaluate_mutation_response_guard(
+    current_gen: u64,
+    req_gen: u64,
+    current_pid: Option<&str>,
+    expected_pid: Option<&str>,
+    current_sid: Option<&str>,
+    expected_sid: Option<&str>,
+) -> (bool, bool) {
+    if current_gen != req_gen {
+        return (false, false);
+    }
+    if current_pid != expected_pid || current_sid != expected_sid {
         return (true, false);
     }
     (true, true)
@@ -491,6 +508,7 @@ pub struct WorkbenchGitPane {
     issues_error: Option<String>,
     prs_error: Option<String>,
     github_request_gen: u64,
+    mutation_request_gen: u64,
     issues: Vec<GithubIssueRecord>,
     prs: Vec<GithubPrRecord>,
     force_with_lease: bool,
@@ -540,6 +558,7 @@ impl WorkbenchGitPane {
             issues_error: None,
             prs_error: None,
             github_request_gen: 0,
+            mutation_request_gen: 0,
             issues: Vec::new(),
             prs: Vec::new(),
             force_with_lease: false,
@@ -611,6 +630,8 @@ impl WorkbenchGitPane {
         self.session_id = session_id;
         self.git_status = git_status;
         if session_changed || project_changed || connection_changed {
+            self.mutation_request_gen = self.mutation_request_gen.wrapping_add(1);
+            self.busy = false;
             self.reset_terminal();
             self.error_message = None;
             self.status_message = None;
@@ -781,8 +802,24 @@ impl WorkbenchGitPane {
         cx.notify();
     }
 
+    fn begin_mutation(&mut self, cx: &mut Context<Self>) -> (u64, Option<String>, Option<String>) {
+        self.mutation_request_gen = self.mutation_request_gen.wrapping_add(1);
+        let req_gen = self.mutation_request_gen;
+        let expected_pid = self.project_id.clone();
+        let expected_sid = self.session_id.clone();
+        self.busy = true;
+        self.error_message = None;
+        cx.notify();
+        (req_gen, expected_pid, expected_sid)
+    }
+
     fn git_commit(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
+            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            cx.notify();
             return;
         };
         let Some(sid) = self.session_id.clone() else {
@@ -796,8 +833,7 @@ impl WorkbenchGitPane {
             cx.notify();
             return;
         }
-        self.busy = true;
-        self.error_message = None;
+        let (req_gen, expected_pid, expected_sid) = self.begin_mutation(cx);
         let req = GitCommitRequest {
             message,
             paths: Vec::new(),
@@ -814,7 +850,22 @@ impl WorkbenchGitPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    let (clear_busy, apply) = evaluate_mutation_response_guard(
+                        pane.mutation_request_gen,
+                        req_gen,
+                        pane.project_id.as_deref(),
+                        expected_pid.as_deref(),
+                        pane.session_id.as_deref(),
+                        expected_sid.as_deref(),
+                    );
+                    if !clear_busy {
+                        return;
+                    }
                     pane.busy = false;
+                    if !apply {
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok(r) => {
                             let short: String = r.sha.chars().take(7).collect();
@@ -828,13 +879,37 @@ impl WorkbenchGitPane {
                     }
                     cx.notify();
                 });
+            } else {
+                let _ = this.update(cx, |pane, cx| {
+                    let (clear_busy, apply) = evaluate_mutation_response_guard(
+                        pane.mutation_request_gen,
+                        req_gen,
+                        pane.project_id.as_deref(),
+                        expected_pid.as_deref(),
+                        pane.session_id.as_deref(),
+                        expected_sid.as_deref(),
+                    );
+                    if !clear_busy {
+                        return;
+                    }
+                    pane.busy = false;
+                    if apply {
+                        pane.error_message = Some("요청 결과를 받지 못했습니다.".to_string());
+                    }
+                    cx.notify();
+                });
             }
         })
         .detach();
     }
 
     fn git_push(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
+            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            cx.notify();
             return;
         };
         let Some(sid) = self.session_id.clone() else {
@@ -848,8 +923,7 @@ impl WorkbenchGitPane {
             branch,
             force_with_lease: Some(self.force_with_lease),
         };
-        self.busy = true;
-        self.error_message = None;
+        let (req_gen, expected_pid, expected_sid) = self.begin_mutation(cx);
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -861,7 +935,22 @@ impl WorkbenchGitPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    let (clear_busy, apply) = evaluate_mutation_response_guard(
+                        pane.mutation_request_gen,
+                        req_gen,
+                        pane.project_id.as_deref(),
+                        expected_pid.as_deref(),
+                        pane.session_id.as_deref(),
+                        expected_sid.as_deref(),
+                    );
+                    if !clear_busy {
+                        return;
+                    }
                     pane.busy = false;
+                    if !apply {
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok(r) => {
                             pane.status_message = Some(format!(
@@ -880,20 +969,45 @@ impl WorkbenchGitPane {
                     }
                     cx.notify();
                 });
+            } else {
+                let _ = this.update(cx, |pane, cx| {
+                    let (clear_busy, apply) = evaluate_mutation_response_guard(
+                        pane.mutation_request_gen,
+                        req_gen,
+                        pane.project_id.as_deref(),
+                        expected_pid.as_deref(),
+                        pane.session_id.as_deref(),
+                        expected_sid.as_deref(),
+                    );
+                    if !clear_busy {
+                        return;
+                    }
+                    pane.busy = false;
+                    if apply {
+                        pane.error_message = Some("요청 결과를 받지 못했습니다.".to_string());
+                    }
+                    cx.notify();
+                });
             }
         })
         .detach();
     }
 
     fn sync_github(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
+            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            cx.notify();
             return;
         };
         let Some(pid) = self.project_id.clone() else {
+            self.error_message = Some("프로젝트를 먼저 선택해 주세요.".to_string());
+            cx.notify();
             return;
         };
-        self.busy = true;
-        self.error_message = None;
+        let (req_gen, expected_pid, expected_sid) = self.begin_mutation(cx);
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -905,7 +1019,22 @@ impl WorkbenchGitPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    let (clear_busy, apply) = evaluate_mutation_response_guard(
+                        pane.mutation_request_gen,
+                        req_gen,
+                        pane.project_id.as_deref(),
+                        expected_pid.as_deref(),
+                        pane.session_id.as_deref(),
+                        expected_sid.as_deref(),
+                    );
+                    if !clear_busy {
+                        return;
+                    }
                     pane.busy = false;
+                    if !apply {
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok(_) => {
                             pane.error_message = None;
@@ -916,13 +1045,37 @@ impl WorkbenchGitPane {
                     }
                     cx.notify();
                 });
+            } else {
+                let _ = this.update(cx, |pane, cx| {
+                    let (clear_busy, apply) = evaluate_mutation_response_guard(
+                        pane.mutation_request_gen,
+                        req_gen,
+                        pane.project_id.as_deref(),
+                        expected_pid.as_deref(),
+                        pane.session_id.as_deref(),
+                        expected_sid.as_deref(),
+                    );
+                    if !clear_busy {
+                        return;
+                    }
+                    pane.busy = false;
+                    if apply {
+                        pane.error_message = Some("요청 결과를 받지 못했습니다.".to_string());
+                    }
+                    cx.notify();
+                });
             }
         })
         .detach();
     }
 
     fn create_issue(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
+            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            cx.notify();
             return;
         };
         let Some(pid) = self.project_id.clone() else {
@@ -942,8 +1095,7 @@ impl WorkbenchGitPane {
             labels: Vec::new(),
             number: None,
         };
-        self.busy = true;
-        self.error_message = None;
+        let (req_gen, expected_pid, expected_sid) = self.begin_mutation(cx);
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -955,7 +1107,22 @@ impl WorkbenchGitPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    let (clear_busy, apply) = evaluate_mutation_response_guard(
+                        pane.mutation_request_gen,
+                        req_gen,
+                        pane.project_id.as_deref(),
+                        expected_pid.as_deref(),
+                        pane.session_id.as_deref(),
+                        expected_sid.as_deref(),
+                    );
+                    if !clear_busy {
+                        return;
+                    }
                     pane.busy = false;
+                    if !apply {
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok(issue) => {
                             pane.error_message = None;
@@ -967,13 +1134,37 @@ impl WorkbenchGitPane {
                     }
                     cx.notify();
                 });
+            } else {
+                let _ = this.update(cx, |pane, cx| {
+                    let (clear_busy, apply) = evaluate_mutation_response_guard(
+                        pane.mutation_request_gen,
+                        req_gen,
+                        pane.project_id.as_deref(),
+                        expected_pid.as_deref(),
+                        pane.session_id.as_deref(),
+                        expected_sid.as_deref(),
+                    );
+                    if !clear_busy {
+                        return;
+                    }
+                    pane.busy = false;
+                    if apply {
+                        pane.error_message = Some("요청 결과를 받지 못했습니다.".to_string());
+                    }
+                    cx.notify();
+                });
             }
         })
         .detach();
     }
 
     fn merge_pr(&mut self, number: i64, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(client) = self.client.clone() else {
+            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            cx.notify();
             return;
         };
         let matched = self.prs.iter().find(|pr| pr.number == number);
@@ -982,8 +1173,7 @@ impl WorkbenchGitPane {
             .unwrap_or_else(|| number.to_string());
         let head_sha = matched.and_then(|pr| pr.head_sha.clone());
         let pid = self.project_id.clone();
-        self.busy = true;
-        self.error_message = None;
+        let (req_gen, expected_pid, expected_sid) = self.begin_mutation(cx);
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -995,7 +1185,22 @@ impl WorkbenchGitPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    let (clear_busy, apply) = evaluate_mutation_response_guard(
+                        pane.mutation_request_gen,
+                        req_gen,
+                        pane.project_id.as_deref(),
+                        expected_pid.as_deref(),
+                        pane.session_id.as_deref(),
+                        expected_sid.as_deref(),
+                    );
+                    if !clear_busy {
+                        return;
+                    }
                     pane.busy = false;
+                    if !apply {
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok(_) => {
                             pane.error_message = None;
@@ -1003,6 +1208,25 @@ impl WorkbenchGitPane {
                             pane.reload_github(cx);
                         }
                         Err(err) => pane.error_message = Some(err),
+                    }
+                    cx.notify();
+                });
+            } else {
+                let _ = this.update(cx, |pane, cx| {
+                    let (clear_busy, apply) = evaluate_mutation_response_guard(
+                        pane.mutation_request_gen,
+                        req_gen,
+                        pane.project_id.as_deref(),
+                        expected_pid.as_deref(),
+                        pane.session_id.as_deref(),
+                        expected_sid.as_deref(),
+                    );
+                    if !clear_busy {
+                        return;
+                    }
+                    pane.busy = false;
+                    if apply {
+                        pane.error_message = Some("요청 결과를 받지 못했습니다.".to_string());
                     }
                     cx.notify();
                 });
@@ -1325,142 +1549,156 @@ impl WorkbenchGitPane {
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
         let gh_connected = self.github_conn.as_ref().is_some_and(|c| c.connected);
 
-        let mut col =
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(space::S2_5U))
-                .child(
-                    div()
-                        .w_full()
-                        .p(px(space::S2_5U))
-                        .rounded(px(radius::LG))
-                        .bg(rgb(palette.surface_card))
-                        .border_1()
-                        .border_color(rgba(palette.border_subtle))
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S2U))
-                        .child(
-                            self.probe_children(
-                                "wb-git-hdr",
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(space::S1_5U))
-                                    .child(
-                                        div()
-                                            .min_w(px(space::S9U + space::S9U))
-                                            .max_w_full()
-                                            .flex_1()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(space::S1_5U))
-                                            .child(
-                                                div()
-                                                    .min_w(px(space::S9U))
-                                                    .max_w_full()
-                                                    .font_family(MONO_FONT_FAMILY)
-                                                    .text_size(px(type_scale::XS2))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(palette.fg))
-                                                    .truncate()
-                                                    .child(branch.to_string()),
-                                            )
-                                            .child(render_mono_caption(palette).child(format!(
-                                                "↑{ahead} ↓{behind} · 변경 {changed}"
-                                            ))),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("wb-force-lease-toggle")
-                                            .flex_shrink_0()
-                                            .px(px(space::S2U))
-                                            .py(px(space::legacy::PX2_5))
-                                            .rounded(px(radius::PILL))
-                                            .bg(rgb(palette.s2))
-                                            .border_1()
-                                            .border_color(if self.force_with_lease {
-                                                palette.active_border()
-                                            } else {
-                                                rgba(palette.line)
-                                            })
-                                            .text_size(px(type_scale::XS3))
-                                            .text_color(rgb(if self.force_with_lease {
-                                                palette.needs
-                                            } else {
-                                                palette.fg3
-                                            }))
-                                            .whitespace_nowrap()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.force_with_lease = !this.force_with_lease;
-                                                cx.notify();
-                                            }))
-                                            .child(if self.force_with_lease {
-                                                "force-with-lease: 켜짐"
-                                            } else {
-                                                "force-with-lease"
-                                            }),
-                                    ),
-                            ),
-                        )
-                        .child(self.render_input_box(
-                            "wb-commit-msg",
-                            WbField::CommitMsg,
-                            "커밋 메시지 입력",
-                            window,
-                            palette,
-                            cx,
-                        ))
-                        .child(
+        let mut col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2_5U))
+            .child(
+                div()
+                    .w_full()
+                    .p(px(space::S2_5U))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U))
+                    .child(
+                        self.probe_children(
+                            "wb-git-hdr",
                             div()
                                 .w_full()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .justify_end()
+                                .justify_between()
                                 .gap(px(space::S1_5U))
                                 .child(
                                     div()
-                                        .id("wb-git-commit-btn")
-                                        .px(px(space::S2_5U))
-                                        .py(px(space::legacy::PX5))
-                                        .rounded(px(radius::MD))
-                                        .bg(cta_bg)
-                                        .text_color(cta_fg)
-                                        .text_size(px(type_scale::XS2))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .whitespace_nowrap()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| this.git_commit(cx)))
-                                        .child("커밋 (Stage All)"),
+                                        .min_w(px(space::S9U + space::S9U))
+                                        .max_w_full()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(space::S1_5U))
+                                        .child(
+                                            div()
+                                                .min_w(px(space::S9U))
+                                                .max_w_full()
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .text_size(px(type_scale::XS2))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.fg))
+                                                .truncate()
+                                                .child(branch.to_string()),
+                                        )
+                                        .child(
+                                            render_mono_caption(palette).child(format!(
+                                                "↑{ahead} ↓{behind} · 변경 {changed}"
+                                            )),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .id("wb-git-push-btn")
-                                        .px(px(space::S2_5U))
-                                        .py(px(space::legacy::PX5))
-                                        .rounded(px(radius::MD))
+                                        .id("wb-force-lease-toggle")
+                                        .flex_shrink_0()
+                                        .px(px(space::S2U))
+                                        .py(px(space::legacy::PX2_5))
+                                        .rounded(px(radius::PILL))
                                         .bg(rgb(palette.s2))
-                                        .hover(|s| s.bg(rgb(palette.s3)))
                                         .border_1()
-                                        .border_color(rgba(palette.line2))
-                                        .text_size(px(type_scale::XS2))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.fg))
+                                        .border_color(if self.force_with_lease {
+                                            palette.active_border()
+                                        } else {
+                                            rgba(palette.line)
+                                        })
+                                        .text_size(px(type_scale::XS3))
+                                        .text_color(rgb(if self.force_with_lease {
+                                            palette.needs
+                                        } else {
+                                            palette.fg3
+                                        }))
                                         .whitespace_nowrap()
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| this.git_push(cx)))
-                                        .child("원격 푸시"),
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.force_with_lease = !this.force_with_lease;
+                                            cx.notify();
+                                        }))
+                                        .child(if self.force_with_lease {
+                                            "force-with-lease: 켜짐"
+                                        } else {
+                                            "force-with-lease"
+                                        }),
                                 ),
                         ),
-                );
+                    )
+                    .child(self.render_input_box(
+                        "wb-commit-msg",
+                        WbField::CommitMsg,
+                        "커밋 메시지 입력",
+                        window,
+                        palette,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(space::S1_5U))
+                            .child(
+                                div()
+                                    .id("wb-git-commit-btn")
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::legacy::PX5))
+                                    .rounded(px(radius::MD))
+                                    .bg(cta_bg)
+                                    .text_color(cta_fg)
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .when(self.busy, |d| d.opacity(opacity::MUTED).cursor_default())
+                                    .when(!self.busy, |d| d.cursor_pointer())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.busy {
+                                            return;
+                                        }
+                                        this.git_commit(cx);
+                                    }))
+                                    .child("커밋 (Stage All)"),
+                            )
+                            .child(
+                                div()
+                                    .id("wb-git-push-btn")
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::legacy::PX5))
+                                    .rounded(px(radius::MD))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .whitespace_nowrap()
+                                    .when(self.busy, |d| d.opacity(opacity::MUTED).cursor_default())
+                                    .when(!self.busy, |d| {
+                                        d.hover(|s| s.bg(rgb(palette.s3))).cursor_pointer()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.busy {
+                                            return;
+                                        }
+                                        this.git_push(cx);
+                                    }))
+                                    .child("원격 푸시"),
+                            ),
+                    ),
+            );
 
         col = col.child(
             div()
@@ -1521,8 +1759,14 @@ impl WorkbenchGitPane {
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg))
                         .whitespace_nowrap()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.sync_github(cx)))
+                        .when(self.busy, |d| d.opacity(opacity::MUTED).cursor_default())
+                        .when(!self.busy, |d| d.cursor_pointer())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.busy {
+                                return;
+                            }
+                            this.sync_github(cx);
+                        }))
                         .child(icon_svg(
                             IconName::Refresh,
                             11.5,
@@ -1638,8 +1882,12 @@ impl WorkbenchGitPane {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.merged))
                                     .whitespace_nowrap()
-                                    .cursor_pointer()
+                                    .when(self.busy, |d| d.opacity(opacity::MUTED).cursor_default())
+                                    .when(!self.busy, |d| d.cursor_pointer())
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.busy {
+                                            return;
+                                        }
                                         this.merge_pr(num, cx);
                                     }))
                                     .child("병합"),
@@ -1707,8 +1955,14 @@ impl WorkbenchGitPane {
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg))
                             .whitespace_nowrap()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.create_issue(cx)))
+                            .when(self.busy, |d| d.opacity(opacity::MUTED).cursor_default())
+                            .when(!self.busy, |d| d.cursor_pointer())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.busy {
+                                    return;
+                                }
+                                this.create_issue(cx);
+                            }))
                             .child("+ 이슈 등록"),
                     ),
             );
@@ -2810,6 +3064,54 @@ mod tests {
     }
 
     #[test]
+    fn mutation_guard_rejects_stale_gen_and_switched_session_or_project() {
+        assert_eq!(
+            evaluate_mutation_response_guard(
+                2,
+                1,
+                Some("proj-a"),
+                Some("proj-a"),
+                Some("sess-a"),
+                Some("sess-a"),
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            evaluate_mutation_response_guard(
+                2,
+                2,
+                Some("proj-b"),
+                Some("proj-a"),
+                Some("sess-a"),
+                Some("sess-a"),
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            evaluate_mutation_response_guard(
+                2,
+                2,
+                Some("proj-a"),
+                Some("proj-a"),
+                Some("sess-b"),
+                Some("sess-a"),
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            evaluate_mutation_response_guard(
+                2,
+                2,
+                Some("proj-a"),
+                Some("proj-a"),
+                Some("sess-a"),
+                Some("sess-a"),
+            ),
+            (true, true)
+        );
+    }
+
+    #[test]
     fn terminal_scrollback_buffer_caps_lines_bytes_and_long_single_line() {
         let mut buf = TerminalScreenBuffer::default();
         for idx in 0..700 {
@@ -2885,6 +3187,21 @@ impl WorkbenchGitPane {
     pub(crate) fn send_test_command(&mut self, command: &str, cx: &mut Context<Self>) {
         set_composer(&mut self.terminal_line_composer, command);
         self.send_terminal_command_line(cx);
+    }
+
+    #[cfg(feature = "gallery-observe")]
+    pub(crate) fn commit_message_text(&self) -> &str {
+        self.commit_composer.text()
+    }
+
+    #[cfg(feature = "gallery-observe")]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    #[cfg(feature = "gallery-observe")]
+    pub(crate) fn status_message(&self) -> Option<&str> {
+        self.status_message.as_deref()
     }
 
     pub(crate) fn assert_terminal_reset(&self) {

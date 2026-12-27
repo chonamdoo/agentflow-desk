@@ -15014,6 +15014,12 @@ impl DeskApp {
                 });
                 cx.notify();
             }
+            BackendMsg::BotBrowserWallResolveFailed { bot_id, run_id } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.fail_browser_wall_resolve_for_run(&bot_id, run_id.as_deref(), cx);
+                });
+                cx.notify();
+            }
             BackendMsg::BotsBusy(busy) => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_busy(busy, cx);
