@@ -5411,6 +5411,7 @@ fn load_turns_and_items_up_to_on_db(
     enforce_project_match: bool,
     up_to_turn_id: Option<&str>,
     fork_cutoff: Option<&af_desk_db::write_sessions::ForkSourceCutoff>,
+    legacy_cutoff_at: Option<&str>,
 ) -> Result<Option<TurnsAndItems>, DbError> {
     let session = match d.get_session(session_id) {
         Ok(session) => session,
@@ -5436,6 +5437,9 @@ fn load_turns_and_items_up_to_on_db(
         }
         let allowed: HashSet<&str> = cutoff.turn_ids.iter().map(String::as_str).collect();
         turns_raw.retain(|t| allowed.contains(t.id.as_str()));
+        true
+    } else if let Some(cutoff_at) = legacy_cutoff_at {
+        turns_raw.retain(|t| t.started_at.as_str() <= cutoff_at);
         true
     } else {
         false
@@ -5480,6 +5484,7 @@ async fn load_side_chat_parent_handoff_context(
             true,
             cutoff_turn.as_deref(),
             None,
+            None,
         )?
         else {
             return Ok(None);
@@ -5510,6 +5515,15 @@ async fn load_fork_handoff_context(
         } else {
             None
         };
+        let legacy_cutoff_at = if cutoff_turn.is_none() && fork_cutoff.is_none() {
+            match d.get_session(&child_id) {
+                Ok(child_sess) => Some(child_sess.created_at),
+                Err(DbError::NotFound { .. }) => None,
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
         let parent_data = load_turns_and_items_up_to_on_db(
             d,
             &parent_id,
@@ -5517,8 +5531,10 @@ async fn load_fork_handoff_context(
             true,
             cutoff_turn.as_deref(),
             fork_cutoff.as_ref(),
+            legacy_cutoff_at.as_deref(),
         )?;
-        let child_data = load_turns_and_items_up_to_on_db(d, &child_id, None, false, None, None)?;
+        let child_data =
+            load_turns_and_items_up_to_on_db(d, &child_id, None, false, None, None, None)?;
         let (parent_turns, parent_items) = parent_data.unwrap_or_default();
         let (child_turns, child_items) = child_data.unwrap_or_default();
         let mut parent_messages =
@@ -22671,6 +22687,44 @@ sys.stdout.flush()
         assert!(
             !combined_with_focus.contains("PROJECT-A-AFTER-FORK-SECRET"),
             "{combined_with_focus}"
+        );
+
+        let legacy_a = make_in(
+            &proj_a.id,
+            &proj_a_dir,
+            Some(json!({ "sessionId": parent_a.id, "kind": "fork" })),
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE turns SET started_at = '2026-12-27T01:00:00.000Z' WHERE id = ?1",
+                af_desk_db::rusqlite::params![t1_id],
+            )?;
+            conn.execute(
+                "UPDATE turns SET started_at = '2026-12-27T03:00:00.000Z' WHERE id = ?1",
+                af_desk_db::rusqlite::params![t2_id],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET created_at = '2026-12-27T02:00:00.000Z' WHERE id = ?1",
+                af_desk_db::rusqlite::params![legacy_a.id],
+            )?;
+            Ok(())
+        })
+        .expect("set legacy timestamps");
+        let legacy_ctx = super::load_fork_handoff_context(
+            &db,
+            &parent_a.id,
+            Some(&proj_a.id),
+            None,
+            &legacy_a.id,
+            "legacy-cur",
+        )
+        .await
+        .expect("legacy ctx")
+        .expect("some legacy ctx");
+        assert!(legacy_ctx.contains("PROJECT-A-BEFORE-FORK"), "{legacy_ctx}");
+        assert!(
+            !legacy_ctx.contains("PROJECT-A-AFTER-FORK-SECRET"),
+            "{legacy_ctx}"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);

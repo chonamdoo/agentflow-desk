@@ -2848,6 +2848,36 @@ pub struct ForkWorktreeCreateRequest<'a> {
     pub created: &'a CreatedWorktree,
 }
 
+fn record_fork_cutoff_on_tx(
+    tx: &Connection,
+    source_session_id: &str,
+    child_session_id: &str,
+) -> Result<(), DbError> {
+    let max_pos: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position), 0) FROM items WHERE session_id = ?1",
+        [source_session_id],
+        |row| row.get(0),
+    )?;
+    let mut stmt = tx.prepare("SELECT id FROM turns WHERE session_id = ?1 ORDER BY rowid")?;
+    let turn_ids: Vec<String> = stmt
+        .query_map([source_session_id], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = format!("session_fork_cutoff:{child_session_id}");
+    let value = json!({
+        "sourceSessionId": source_session_id,
+        "maxItemPosition": max_pos,
+        "turnIds": turn_ids,
+    })
+    .to_string();
+    let now = now_iso();
+    tx.execute(
+        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, value, now],
+    )?;
+    Ok(())
+}
+
 pub(crate) const COMPAT_STALE_WORKTREES_SQL: &str = "SELECT s.id, s.project_id, s.worktree_path, s.updated_at, s.pr \
      FROM sessions AS s \
      WHERE s.worktree_origin = 'desk_created' \
@@ -3087,29 +3117,7 @@ impl DeskDb {
                     Some(req.created),
                 )?;
                 if record_cutoff {
-                    let max_pos: i64 = tx.query_row(
-                        "SELECT COALESCE(MAX(position), 0) FROM items WHERE session_id = ?1",
-                        [src_id.as_str()],
-                        |row| row.get(0),
-                    )?;
-                    let mut stmt =
-                        tx.prepare("SELECT id FROM turns WHERE session_id = ?1 ORDER BY rowid")?;
-                    let turn_ids: Vec<String> = stmt
-                        .query_map([src_id.as_str()], |row| row.get(0))?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let key = format!("session_fork_cutoff:{}", session.id);
-                    let value = json!({
-                        "sourceSessionId": src_id,
-                        "maxItemPosition": max_pos,
-                        "turnIds": turn_ids,
-                    })
-                    .to_string();
-                    let now = now_iso();
-                    tx.execute(
-                        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                        params![key, value, now],
-                    )?;
+                    record_fork_cutoff_on_tx(tx, &src_id, &session.id)?;
                 }
                 Ok((session, seq))
             })
@@ -6294,7 +6302,25 @@ impl DeskDb {
             "forkedFrom": forked_from,
             "accountId": source.account_id
         });
-        self.create_session(&input, initiator)
+        let data_dir = self.data_dir().map(Path::to_path_buf);
+        let src_id = source.id.clone();
+        let record_cutoff = turn_id.is_none();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let (session, seq) = create_session_on_conn_with_git_refs(
+                    tx,
+                    &input,
+                    data_dir.as_deref(),
+                    &SessionGitRefs::default(),
+                    initiator,
+                    None,
+                )?;
+                if record_cutoff {
+                    record_fork_cutoff_on_tx(tx, &src_id, &session.id)?;
+                }
+                Ok((session, seq))
+            })
+        })
     }
 
     pub fn create_side_chat_session(

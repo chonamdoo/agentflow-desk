@@ -755,27 +755,25 @@ async fn run_fork_git_env(
         .spawn()
         .map_err(|e| format!("Failed to spawn git: {e}"))?;
     let pgid = child.id();
-    if let Some(input) = stdin_bytes
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        if let Err(e) = stdin.write_all(input).await {
-            if let Some(pgid) = pgid {
-                crate::process_group::reap_held_process_group(
-                    &mut child,
-                    pgid,
-                    FORK_GIT_REAP_GRACE,
-                )
-                .await;
-            }
-            return Err(format!("Failed to write git stdin: {e}"));
-        }
-        drop(stdin);
-    }
+    let stdin_handle = child.stdin.take();
     let stdout_handle = child.stdout.take();
     let stderr_handle = child.stderr.take();
-    let read_fut = async {
+    let io_and_wait = async {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
+        let write_in = async {
+            match (stdin_bytes, stdin_handle) {
+                (Some(input), Some(mut stdin)) => {
+                    let res = stdin.write_all(input).await;
+                    drop(stdin);
+                    res
+                }
+                (_, rest) => {
+                    drop(rest);
+                    Ok(())
+                }
+            }
+        };
         let read_out = async {
             if let Some(mut out) = stdout_handle {
                 let _ = out.read_to_end(&mut stdout).await;
@@ -786,18 +784,20 @@ async fn run_fork_git_env(
                 let _ = err.read_to_end(&mut stderr).await;
             }
         };
-        tokio::join!(read_out, read_err);
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| format!("Failed to wait for git: {e}"))?;
+        let (write_res, _, _, wait_res) = tokio::join!(write_in, read_out, read_err, child.wait());
+        let status = wait_res.map_err(|e| format!("Failed to wait for git: {e}"))?;
+        if let Err(err) = write_res
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(format!("Failed to write git stdin: {err}"));
+        }
         Ok::<std::process::Output, String>(std::process::Output {
             status,
             stdout,
             stderr,
         })
     };
-    match tokio::time::timeout(FORK_GIT_TIMEOUT, read_fut).await {
+    match tokio::time::timeout(FORK_GIT_TIMEOUT, io_and_wait).await {
         Ok(res) => res,
         Err(_) => {
             if let Some(pgid) = pgid {
@@ -888,6 +888,7 @@ async fn fork_snapshot_tree(top: &Path, session_id: &str) -> Result<String, Stri
     Ok(tree)
 }
 
+#[cfg(test)]
 async fn fork_branch_exists(repo_top: &Path, branch: &str) -> Result<bool, String> {
     let ref_name = format!("refs/heads/{branch}");
     let out = run_fork_git_env(
@@ -952,21 +953,24 @@ async fn worktree_is_registered_for_branch(repo_top: &Path, wt_path: &Path, bran
 
 pub(super) async fn cleanup_owned_fork_worktree(cleanup: &ForkWorktreeCleanup) {
     if cleanup.created_worktree {
-        let identity_matches = match WorktreeIdentity::capture(&cleanup.worktree_path) {
-            WorktreeProbe::Present(identity) => {
-                let dir_ok = cleanup
-                    .expected_dir_id
-                    .is_none_or(|expected| identity.id() == expected);
-                let fp_ok = cleanup
-                    .expected_fingerprint
-                    .as_deref()
-                    .is_none_or(|expected| identity.fingerprint().as_deref() == Some(expected));
-                dir_ok && fp_ok
+        let verified_dir_id = match (
+            cleanup.expected_dir_id,
+            cleanup.expected_fingerprint.as_deref(),
+        ) {
+            (Some(expected_dir_id), Some(expected_fp)) => {
+                match WorktreeIdentity::capture(&cleanup.worktree_path) {
+                    WorktreeProbe::Present(identity)
+                        if identity.id() == expected_dir_id
+                            && identity.fingerprint().as_deref() == Some(expected_fp) =>
+                    {
+                        Some(expected_dir_id)
+                    }
+                    _ => None,
+                }
             }
-            WorktreeProbe::Missing => true,
-            WorktreeProbe::Inaccessible(_) => false,
+            _ => None,
         };
-        if identity_matches {
+        if let Some(expected_dir_id) = verified_dir_id {
             let wt_s = cleanup.worktree_path.to_string_lossy().into_owned();
             let _ = run_fork_git_env(
                 &cleanup.repo_top,
@@ -977,13 +981,9 @@ pub(super) async fn cleanup_owned_fork_worktree(cleanup: &ForkWorktreeCleanup) {
             .await;
             if let Ok(WorktreeProbe::Present(still_there)) =
                 std::panic::catch_unwind(|| WorktreeIdentity::capture(&cleanup.worktree_path))
+                && still_there.id() == expected_dir_id
             {
-                let dir_ok = cleanup
-                    .expected_dir_id
-                    .is_some_and(|expected| still_there.id() == expected);
-                if dir_ok {
-                    let _ = fs::remove_dir_all(&cleanup.worktree_path);
-                }
+                let _ = fs::remove_dir_all(&cleanup.worktree_path);
             }
         }
     }
@@ -1135,13 +1135,26 @@ fn resolve_symlink_within_root(
             rel_symlink.display()
         ));
     }
-    let mut pending: std::collections::VecDeque<std::ffi::OsString> = initial_target
+    enum SymlinkStep {
+        Comp(std::ffi::OsString),
+        ExitSymlink(PathBuf),
+    }
+
+    let mut pending: std::collections::VecDeque<SymlinkStep> = initial_target
         .components()
-        .map(|c| c.as_os_str().to_os_string())
+        .map(|c| SymlinkStep::Comp(c.as_os_str().to_os_string()))
         .collect();
-    let mut expanded = HashSet::new();
-    expanded.insert(rel_symlink.to_path_buf());
-    while let Some(raw_comp) = pending.pop_front() {
+    let mut active_stack: Vec<PathBuf> = vec![rel_symlink.to_path_buf()];
+    while let Some(step) = pending.pop_front() {
+        let raw_comp = match step {
+            SymlinkStep::ExitSymlink(done) => {
+                if let Some(pos) = active_stack.iter().rposition(|p| p == &done) {
+                    active_stack.remove(pos);
+                }
+                continue;
+            }
+            SymlinkStep::Comp(comp) => comp,
+        };
         let comp_path = Path::new(&raw_comp);
         if comp_path.is_absolute() || raw_comp == "/" {
             return Err(format!(
@@ -1183,7 +1196,7 @@ fn resolve_symlink_within_root(
                 }
                 if meta.file_type().is_symlink() {
                     hops += 1;
-                    if hops > MAX_SYMLINK_HOPS || !expanded.insert(cur_rel.clone()) {
+                    if hops > MAX_SYMLINK_HOPS || active_stack.contains(&cur_rel) {
                         return Err(format!(
                             "Symlink loop or excessive nesting in worktree: '{}'",
                             rel_symlink.display()
@@ -1202,12 +1215,14 @@ fn resolve_symlink_within_root(
                         ));
                     }
                     base_parts.pop();
+                    active_stack.push(cur_rel.clone());
+                    pending.push_front(SymlinkStep::ExitSymlink(cur_rel));
                     let next_comps: Vec<std::ffi::OsString> = next_target
                         .components()
                         .map(|c| c.as_os_str().to_os_string())
                         .collect();
                     for comp in next_comps.into_iter().rev() {
-                        pending.push_front(comp);
+                        pending.push_front(SymlinkStep::Comp(comp));
                     }
                 }
             }
@@ -1601,6 +1616,7 @@ async fn restore_commit_into_workdir_for_fork(
 pub(super) async fn copy_working_tree_into_worktree(
     src_top: &Path,
     dst_top: &Path,
+    base_commit: &str,
 ) -> Result<(), String> {
     let canon_src =
         fs::canonicalize(src_top).map_err(|e| format!("Invalid source repo root: {e}"))?;
@@ -1617,7 +1633,7 @@ pub(super) async fn copy_working_tree_into_worktree(
             "-z",
             "--no-renames",
             "--ignore-submodules=all",
-            "HEAD",
+            base_commit,
         ],
         &[],
         None,
@@ -1625,7 +1641,7 @@ pub(super) async fn copy_working_tree_into_worktree(
     .await?;
     if !diff_out.status.success() {
         return Err(format!(
-            "git diff HEAD failed: {}",
+            "git diff {base_commit} failed: {}",
             String::from_utf8_lossy(&diff_out.stderr).trim()
         ));
     }
@@ -1773,7 +1789,15 @@ pub(super) struct PrepareForkWorktreeParams<'a> {
     pub project_default_branch: Option<&'a str>,
     pub new_session_id: &'a str,
     pub checkpoint_commit: Option<&'a str>,
-    pub cleanup_slot: &'a Arc<tokio::sync::Mutex<Option<ForkWorktreeCleanup>>>,
+    pub cleanup_slot: &'a Arc<std::sync::Mutex<Option<ForkWorktreeCleanup>>>,
+}
+
+fn update_cleanup_slot(
+    slot: &Arc<std::sync::Mutex<Option<ForkWorktreeCleanup>>>,
+    update: impl FnOnce(&mut Option<ForkWorktreeCleanup>),
+) {
+    let mut guard = slot.lock().unwrap_or_else(|err| err.into_inner());
+    update(&mut guard);
 }
 
 pub(super) async fn prepare_fork_worktree_detached(
@@ -1797,37 +1821,6 @@ pub(super) async fn prepare_fork_worktree_detached(
             "Only sessions on a git repository support fork".to_string(),
         )
     })?;
-    let source_branch = run_fork_git_current_branch_or_head(&repo_top)
-        .await
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "fork_unsupported",
-                "Source repository has no commits or branch yet".to_string(),
-            )
-        })?;
-    if !is_safe_git_ref(&source_branch) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "invalid_git_ref",
-            "Source branch name is invalid".to_string(),
-        ));
-    }
-    let base_commit = run_fork_git_resolve_commit(&repo_top, "HEAD")
-        .await
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "fork_unsupported",
-                "Source repository has no commits yet".to_string(),
-            )
-        })?;
-    let base_branch = source
-        .base_branch
-        .clone()
-        .or_else(|| project_default_branch.map(ToString::to_string))
-        .or_else(|| source.branch.clone())
-        .unwrap_or_else(|| source_branch.clone());
     let wt_path = ensure_derived_worktree_parent(data_dir)
         .map_err(|err| match err {
             RouteErr::Json(status, code, msg) => (status, code, msg),
@@ -1898,6 +1891,37 @@ pub(super) async fn prepare_fork_worktree_detached(
         handle.abort();
     }
     let _lease = lease;
+    let source_branch = run_fork_git_current_branch_or_head(&repo_top)
+        .await
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "fork_unsupported",
+                "Source repository has no commits or branch yet".to_string(),
+            )
+        })?;
+    if !is_safe_git_ref(&source_branch) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_git_ref",
+            "Source branch name is invalid".to_string(),
+        ));
+    }
+    let base_commit = run_fork_git_resolve_commit(&repo_top, "HEAD")
+        .await
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "fork_unsupported",
+                "Source repository has no commits yet".to_string(),
+            )
+        })?;
+    let base_branch = source
+        .base_branch
+        .clone()
+        .or_else(|| project_default_branch.map(ToString::to_string))
+        .or_else(|| source.branch.clone())
+        .unwrap_or_else(|| source_branch.clone());
     let workdir_str = repo_top.to_string_lossy().into_owned();
     if let Err(err) = af_desk_db::worktree_claims::ensure_paths_not_retiring(&[&workdir_str]) {
         return Err((StatusCode::CONFLICT, "worktree_retiring", err.to_string()));
@@ -1919,18 +1943,7 @@ pub(super) async fn prepare_fork_worktree_detached(
             ));
         }
     }
-    if fork_branch_exists(&repo_top, &new_branch)
-        .await
-        .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            "worktree_setup_failed",
-            "Fork branch destination already exists".to_string(),
-        ));
-    }
-    {
-        let mut slot = cleanup_slot.lock().await;
+    update_cleanup_slot(cleanup_slot, |slot| {
         *slot = Some(ForkWorktreeCleanup {
             repo_top: repo_top.clone(),
             worktree_path: wt_path.clone(),
@@ -1940,11 +1953,28 @@ pub(super) async fn prepare_fork_worktree_detached(
             expected_dir_id: None,
             expected_fingerprint: None,
         });
+    });
+    let mk_branch = run_fork_git_env(&repo_top, &["branch", &new_branch, &base_commit], &[], None)
+        .await
+        .map_err(|m| (StatusCode::CONFLICT, "worktree_setup_failed", m))?;
+    if !mk_branch.status.success() {
+        return Err((
+            StatusCode::CONFLICT,
+            "worktree_setup_failed",
+            String::from_utf8_lossy(&mk_branch.stderr)
+                .trim()
+                .to_string(),
+        ));
     }
+    update_cleanup_slot(cleanup_slot, |slot| {
+        if let Some(c) = slot.as_mut() {
+            c.created_branch = true;
+        }
+    });
     let wt_s = wt_path.to_string_lossy().into_owned();
     let add = run_fork_git_env(
         &repo_top,
-        &["worktree", "add", "-b", &new_branch, &wt_s, &base_commit],
+        &["worktree", "add", &wt_s, &new_branch],
         &[],
         None,
     )
@@ -1954,40 +1984,32 @@ pub(super) async fn prepare_fork_worktree_detached(
         Err(m) => {
             let wt_created =
                 worktree_is_registered_for_branch(&repo_top, &wt_path, &new_branch).await;
-            let br_created = fork_branch_exists(&repo_top, &new_branch)
-                .await
-                .unwrap_or(false);
-            let mut slot = cleanup_slot.lock().await;
-            if let Some(c) = slot.as_mut() {
-                c.created_worktree = wt_created;
-                c.created_branch = br_created;
-            }
+            update_cleanup_slot(cleanup_slot, |slot| {
+                if let Some(c) = slot.as_mut() {
+                    c.created_worktree = wt_created;
+                }
+            });
             return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
         }
     };
     if !add.status.success() {
         let wt_created = worktree_is_registered_for_branch(&repo_top, &wt_path, &new_branch).await;
-        let br_created = fork_branch_exists(&repo_top, &new_branch)
-            .await
-            .unwrap_or(false);
-        let mut slot = cleanup_slot.lock().await;
-        if let Some(c) = slot.as_mut() {
-            c.created_worktree = wt_created;
-            c.created_branch = br_created;
-        }
+        update_cleanup_slot(cleanup_slot, |slot| {
+            if let Some(c) = slot.as_mut() {
+                c.created_worktree = wt_created;
+            }
+        });
         return Err((
             StatusCode::CONFLICT,
             "worktree_setup_failed",
             String::from_utf8_lossy(&add.stderr).trim().to_string(),
         ));
     }
-    {
-        let mut slot = cleanup_slot.lock().await;
+    update_cleanup_slot(cleanup_slot, |slot| {
         if let Some(c) = slot.as_mut() {
             c.created_worktree = true;
-            c.created_branch = true;
         }
-    }
+    });
     let identity = match WorktreeIdentity::capture(&wt_path) {
         WorktreeProbe::Present(identity) => identity,
         WorktreeProbe::Missing => {
@@ -2005,13 +2027,12 @@ pub(super) async fn prepare_fork_worktree_detached(
             ));
         }
     };
-    {
-        let mut slot = cleanup_slot.lock().await;
+    update_cleanup_slot(cleanup_slot, |slot| {
         if let Some(c) = slot.as_mut() {
             c.expected_dir_id = Some(identity.id());
             c.expected_fingerprint = identity.fingerprint();
         }
-    }
+    });
     let Some(fingerprint) = identity
         .fingerprint()
         .filter(|fp| is_registered_fingerprint(fp))
@@ -2024,7 +2045,7 @@ pub(super) async fn prepare_fork_worktree_detached(
     };
     let transfer_res = match checkpoint_commit {
         Some(commit) => restore_commit_into_workdir_for_fork(&wt_path, &source.id, commit).await,
-        None => copy_working_tree_into_worktree(&repo_top, &wt_path).await,
+        None => copy_working_tree_into_worktree(&repo_top, &wt_path, &base_commit).await,
     };
     if let Err(m) = transfer_res {
         return Err((StatusCode::CONFLICT, "worktree_setup_failed", m));
@@ -3842,6 +3863,44 @@ mod fork_safety_tests {
             fs::read_to_string(existing_dir.join("keep.txt")).expect("keep intact"),
             "precious"
         );
+
+        cleanup_owned_fork_worktree(&ForkWorktreeCleanup {
+            repo_top: repo.clone(),
+            worktree_path: existing_dir.clone(),
+            branch: pre_branch.to_string(),
+            created_worktree: true,
+            created_branch: false,
+            expected_dir_id: None,
+            expected_fingerprint: None,
+        })
+        .await;
+        assert!(fork_branch_exists(&repo, pre_branch).await.expect("check"));
+        assert_eq!(
+            fs::read_to_string(existing_dir.join("keep.txt")).expect("missing proof keeps dir"),
+            "precious"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn symlink_validator_allows_repeated_non_cyclic_links_and_blocks_cycles_and_escapes() {
+        let base = std::env::temp_dir().join(format!("af-fork-sym-{}", new_uuid()));
+        let wt = base.join("wt");
+        fs::create_dir_all(&wt).expect("wt dir");
+        fs::write(wt.join("file.txt"), "ok").expect("file");
+        std::os::unix::fs::symlink(".", wt.join("b")).expect("b -> .");
+        std::os::unix::fs::symlink("b/b/file.txt", wt.join("repeat_ok")).expect("repeat_ok");
+        assert!(validate_worktree_tree_safety(&wt, &[]).is_ok());
+
+        std::os::unix::fs::symlink("cyc_b", wt.join("cyc_a")).expect("cyc_a");
+        std::os::unix::fs::symlink("cyc_a", wt.join("cyc_b")).expect("cyc_b");
+        assert!(validate_worktree_tree_safety(&wt, &[]).is_err());
+        fs::remove_file(wt.join("cyc_a")).expect("rm cyc_a");
+        fs::remove_file(wt.join("cyc_b")).expect("rm cyc_b");
+
+        std::os::unix::fs::symlink("b/..", wt.join("esc")).expect("esc");
+        assert!(validate_worktree_tree_safety(&wt, &[]).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

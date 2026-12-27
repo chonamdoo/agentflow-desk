@@ -704,10 +704,10 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **다른 대화와 비교 (`#3383`).** `POST /api/sessions/:id/diff`의 `kind: "compare"`는 `sessionId` 대화의 마지막 체크포인트와 비교하고 `against`를 싣는다. 다른 프로젝트는 `409 different_project`, 다른 실행기는 `409 different_runner`, 체크포인트가 없으면 `409 no_checkpoints`, 볼 수 없는 대화는 `404 session_not_found`다.
 
 - **대화 갈라내기 (`#2667`).** `POST /api/sessions/:id/fork`는 새 세션을 위한 전용 git 워크트리(`desk_created`)를 만든다. 원본 세션의 `cwd`, 브랜치, 대화 기록은 바꾸지 않는다.
-  - **지원 대상.** git 저장소의 `agent` 세션만 지원한다. git 저장소가 아닌 프로젝트, 일상 대화, `af`에 결속된 세션, 다른 역할의 세션은 `400 fork_unsupported`다. 실행 중이거나 대기 중인 세션은 `409 turn_running`이다.
-  - **코드.** `turnId`가 오면 그 턴 끝에 기록한 체크포인트를 복원한다. 체크포인트가 없으면 `404 checkpoint_not_found`, `turnId`가 원본 세션에 속하지 않으면 `400 invalid_request`다. `turnId`가 없으면 추적 파일의 미커밋 변경과 미추적 파일을 포함해 현재 작업 트리를 옮기며, `.gitignore`에 맞는 파일과 서브모듈 내부 변경은 제외한다. 심볼릭 링크는 워크트리 루트 밖으로 벗어나거나 `.git`을 복사하지 않도록 안전하게 처리한다.
-  - **실패 정리.** 워크트리 생성이나 코드 복사가 실패하면 새 세션을 만들지 않고, 일부 만들어진 워크트리와 브랜치를 정리한다.
-  - **대화 인계.** `side_chat`과 같은 경로와 상한(최근 12턴, 전체 8,000자, 메시지당 2,000자, user/assistant 텍스트만, 도구 출력 제외, 첨부는 파일명만, `af_redact` 비밀 가림)으로 원본 대화를 새 세션 첫 턴에 넘긴다. `turnId`가 오면 그 턴까지만 포함하며 원본 세션에 없으면 `400 invalid_request`다. 이후 턴에 `resumeToken`이 없으면 원본 인계와 갈라낸 세션의 이전 턴을 합쳐 상한 안에서 최신 순으로 앞에 붙인다.
+  - **지원 대상.** git 저장소의 `agent` 세션만 지원한다. git 저장소가 아닌 프로젝트, 일상 대화, `af`에 결속된 세션, 다른 역할의 세션은 `400 fork_unsupported`다. 실행 중이거나 대기 중인 세션은 `409 turn_running`, 원본 워크트리 폴더가 다른 폴더로 교체된 세션은 `409 worktree_identity_mismatch`다.
+  - **코드.** `turnId`가 오면 그 턴 끝에 기록한 체크포인트를 복원한다. 체크포인트가 없으면 `404 checkpoint_not_found`, `turnId`가 원본 세션에 속하지 않으면 `400 invalid_request`다. `turnId`가 없으면 추적 파일의 미커밋 변경과 미추적 파일을 포함해 현재 작업 트리를 옮기며, `.gitignore`에 맞는 파일과 서브모듈 내부 변경은 제외한다. 심볼릭 링크는 워크트리 루트 밖으로 벗어나거나 `.git`(대소문자·비가시 유니코드 별칭 및 동일 inode 포함)을 가리키지 않도록 검사하며, 저장소에 이미 추적되거나 체크포인트에 포함된 루트 탈출·연쇄 탈출 심볼릭 링크와 `.git` 별칭은 `409 worktree_setup_failed`로 거절하고 정리한다.
+  - **실패 정리.** 워크트리 생성이나 코드 복사가 실패하면 새 세션을 만들지 않고, 이번 호출이 실제로 생성했고 정체성이 확인된 워크트리와 브랜치만 정리한다.
+  - **대화 인계.** `side_chat`과 같은 경로와 상한(최근 12턴, 전체 8,000자, 메시지당 2,000자, user/assistant 텍스트만, 도구 출력 제외, 첨부는 파일명만, `af_redact` 비밀 가림)으로 원본 대화를 새 세션 첫 턴에 넘긴다. `turnId`가 오면 그 턴까지만 포함하며 원본 세션에 없으면 `400 invalid_request`다. `turnId`가 없으면 갈라낸 시점의 기준선을 기록해 이후 원본 턴이 섞이지 않게 한다. 이후 턴에 `resumeToken`이 없으면 원본 인계와 갈라낸 세션의 이전 턴을 합쳐 상한 안에서 최신 순으로 앞에 붙인다.
   - **정리.** 새 워크트리는 `desk_created`로 기록하며 §49의 보관·기간 정리·수동 삭제 규칙을 따른다.
   - **능력 표기.** `runner.providers[].capabilities.fork`는 첫 턴 인계를 받는 프로바이더면 `true`, 아니면 `false`다(설명자 기반, 프로바이더 이름 분기 0건).
 
@@ -2835,7 +2835,7 @@ Web · Mac GPUI · iOS · Android 네 앱은 단일 `/ws/live-surface` 바이너
 
 이 절은 외부 클라이언트가 프로바이더의 실시간 TODO·자식 작업 스트림 **미지원**, **지원하나 실제 0건 발행**, **구버전 서버 미확인**을 구분하도록 `GET /api/snapshot`의 프로바이더 능력 응답을 확장하는 규칙이다(소유자 승인 `#797#issuecomment-7665281267`, `#815` 선택지 B).
 
-1. **기존 `subagents` 의미 불변.** `runner.providers[].capabilities.subagents`가 뜻하는 도구 실행·권한 가능 여부는 변경하지 않는다. 프로바이더가 보고한 TODO 상태, 실제 자식 실행, 영속 체크리스트를 서로 승격하지 않는다. 2026-12-27 소유자 지시(`G-011`, `#2667`)에 따라 `model_discovery.rs`가 고정값 `false`로 내보내던 `planMode`, `images`, `userQuestions`, `subagents`는 각 프로바이더 설명자의 실제 값으로 채운다.
+1. **기존 `subagents` 의미 불변.** `runner.providers[].capabilities.subagents`가 뜻하는 도구 실행·권한 가능 여부는 변경하지 않는다. 프로바이더가 보고한 TODO 상태, 실제 자식 실행, 영속 체크리스트를 서로 승격하지 않는다. 2026-12-27 소유자 지시(`G-011`, `#2667`)에 따라 `model_discovery.rs`가 고정값 `false`로 내보내던 `planMode`, `images`, `userQuestions`, `subagents`는 각 프로바이더 설명자의 실제 값으로 채운다(`planMode`는 설명자의 `plan_mode`와 현재 `readOnly` 지원이 모두 `true`일 때만 `true`).
 2. **신규 선택 필드 (서버 송신 vs 클라이언트 역직렬화 타입 분리).** `GET /api/snapshot`의 `providers[].capabilities`와 `runner.providers[].capabilities`에 불리언 필드 두 개를 추가한다(JSON `camelCase`: `liveTodoStream`·`liveSubagentStream`). 서버 송신(`af-desk-server`)은 non-optional `live_todo_stream: bool`·`live_subagent_stream: bool`로 직렬화하고, 클라이언트 역직렬화는 구버전 서버의 키 부재를 `unknown`으로 구분하기 위해 GPUI(`desk-protocol`) `Option<bool>` + `#[serde(default)]`, Web/TS `z.boolean().optional()`, Android·iOS nullable 불리언(`Boolean?` / `Bool?`)으로 받는다:
 
    | 프로바이더 | 기존 `subagents` | `liveTodoStream` | `liveSubagentStream` |

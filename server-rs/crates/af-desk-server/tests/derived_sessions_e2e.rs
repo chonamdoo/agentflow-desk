@@ -4586,6 +4586,15 @@ async fn fork_creates_dedicated_worktree_with_snapshot_checkpoint_guards_and_cle
     assert_eq!(st_eff_fork, StatusCode::CREATED, "{eff_fork}");
     assert_eq!(eff_fork["session"]["effort"], json!("high"));
 
+    let (st_bad_eff, bad_eff_body) = harness
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{eff_src_id}/fork"),
+            Some(json!({ "effort": "not-a-valid-effort" })),
+        )
+        .await;
+    assert_eq!(st_bad_eff, StatusCode::BAD_REQUEST, "{bad_eff_body}");
+
     let branches_before_chain = run_git_sync(&repo, &["branch", "--list", "codeden/fork/*"]);
     let dirs_before_chain = fs::read_dir(&derived_dir)
         .expect("read derived dir")

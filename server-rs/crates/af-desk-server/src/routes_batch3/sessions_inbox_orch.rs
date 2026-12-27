@@ -4307,6 +4307,37 @@ pub async fn handle(
                     }
                 };
                 let body_has_effort = body.get("effort").is_some();
+                let validated_effort = if body_has_effort {
+                    let sid_eff = sid.clone();
+                    let req_prov = body.get("provider").cloned();
+                    let req_model = body.get("model").cloned();
+                    let req_effort = body.get("effort").cloned();
+                    let (src_prov, src_model) = match run_db(ctx.db, move |db| {
+                        let s = db.get_session(&sid_eff)?;
+                        Ok((s.provider, s.model))
+                    })
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
+                    let effort_probe = json!({
+                        "provider": req_prov.unwrap_or(Value::String(src_prov)),
+                        "model": req_model
+                            .or_else(|| src_model.map(Value::String))
+                            .unwrap_or(Value::Null),
+                        "effort": req_effort.unwrap_or(Value::Null),
+                    });
+                    match crate::routes_batch3::validate_and_normalize_session_create_effort(
+                        ctx.model_discovery,
+                        &effort_probe,
+                    ) {
+                        Ok(patch) => patch,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    }
+                } else {
+                    af_desk_db::write_sessions::TurnEffortPatch::Unchanged
+                };
                 let session_guard = ctx.state.session_lock(&sid).lock_owned().await;
                 if ctx
                     .state
@@ -4523,7 +4554,7 @@ pub async fn handle(
                     };
 
                     let new_session_id = af_desk_db::write::new_uuid();
-                    let cleanup_slot = Arc::new(tokio::sync::Mutex::new(
+                    let cleanup_slot = Arc::new(std::sync::Mutex::new(
                         None::<crate::routes_batch3::derived_sessions::ForkWorktreeCleanup>,
                     ));
                     let cleanup_for_inner = Arc::clone(&cleanup_slot);
@@ -4547,6 +4578,7 @@ pub async fn handle(
                             )
                             .await
                             .map_err(|(s, c, m)| ForkOutcomeErr::Http(s, c, m))?;
+                        let cleanup_for_db = Arc::clone(&cleanup_for_inner);
                         let sid_commit = sid_inner;
                         let source_id_commit = source.id.clone();
                         let project_id_commit = project.id.clone();
@@ -4662,10 +4694,14 @@ pub async fn handle(
                             if let Some(tid) = turn_id_commit.as_deref() {
                                 forked_from["turnId"] = Value::String(tid.to_string());
                             }
-                            let effort_value = if body_has_effort {
-                                resolved.get("effort").and_then(Value::as_str)
-                            } else {
-                                source.effort.as_deref()
+                            let effort_value = match &validated_effort {
+                                af_desk_db::write_sessions::TurnEffortPatch::Set(v) => {
+                                    Some(v.as_str())
+                                }
+                                af_desk_db::write_sessions::TurnEffortPatch::Clear => None,
+                                af_desk_db::write_sessions::TurnEffortPatch::Unchanged => {
+                                    source.effort.as_deref()
+                                }
                             };
                             let create_input = json!({
                                 "id": new_sid_commit,
@@ -4716,6 +4752,9 @@ pub async fn handle(
                                     created: &proof,
                                 },
                             )?;
+                            *cleanup_for_db
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner()) = None;
                             let mut session = crate::completion_checks::show_approved_commands_on_db(
                                 db,
                                 checks_enabled,
@@ -4748,7 +4787,11 @@ pub async fn handle(
                             Ok((session, seq))
                         }
                         Ok(Err(err)) => {
-                            if let Some(cleanup) = cleanup_slot.lock().await.take() {
+                            let pending = cleanup_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take();
+                            if let Some(cleanup) = pending {
                                 crate::routes_batch3::derived_sessions::cleanup_owned_fork_worktree(
                                     &cleanup,
                                 )
@@ -4757,7 +4800,11 @@ pub async fn handle(
                             Err(err)
                         }
                         Err(join_err) => {
-                            if let Some(cleanup) = cleanup_slot.lock().await.take() {
+                            let pending = cleanup_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take();
+                            if let Some(cleanup) = pending {
                                 crate::routes_batch3::derived_sessions::cleanup_owned_fork_worktree(
                                     &cleanup,
                                 )
