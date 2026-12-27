@@ -155,6 +155,21 @@ pub async fn dispatch_workflow_event_trigger(
     {
         return Ok(Vec::new());
     }
+    let canonical_event =
+        crate::automation_engine::canonical_automation_event_name(&event.event_type).to_string();
+    if canonical_event == "issue.commented"
+        && let Some(arr) = event.payload.get("comments").and_then(Value::as_array)
+        && !arr.is_empty()
+        && arr
+            .iter()
+            .all(|c| c.get("fromCodeden").and_then(Value::as_bool) == Some(true))
+    {
+        return Ok(Vec::new());
+    }
+    let safe_payload = crate::automation_engine::sanitize_automation_event_payload(
+        &canonical_event,
+        &event.payload,
+    );
     let db_run = Arc::clone(db);
     let started = run_db(&db_run, move |d| {
         let defs = list_enabled_workflow_definitions(d)?;
@@ -169,7 +184,9 @@ pub async fn dispatch_workflow_event_trigger(
             let Some(expected_event) = def.trigger.get("event").and_then(Value::as_str) else {
                 continue;
             };
-            if expected_event != event.event_type {
+            if crate::automation_engine::canonical_automation_event_name(expected_event)
+                != canonical_event
+            {
                 continue;
             }
             if let Some(expected_scope) = def.trigger.get("scope").and_then(Value::as_str)
@@ -188,10 +205,10 @@ pub async fn dispatch_workflow_event_trigger(
             let initial_state = json!({
                 "trigger": {
                     "type": "event",
-                    "event": event.event_type,
+                    "event": canonical_event.clone(),
                     "eventId": event.event_id,
                     "scope": event.scope_project_id,
-                    "payload": event.payload,
+                    "payload": safe_payload.clone(),
                 }
             });
             if let Ok(Some(run_id)) = claim_and_start_triggered_run(

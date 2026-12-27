@@ -2456,7 +2456,17 @@ impl DeskDb {
         self.with_conn(|conn| {
             let val: Option<String> = conn
                 .query_row(
-                    "SELECT automation_id FROM automation_runs WHERE session_id = ?1 ORDER BY started_at DESC LIMIT 1",
+                    "SELECT r.automation_id
+                     FROM automation_runs r
+                     JOIN sessions s ON s.id = r.session_id
+                     WHERE r.session_id = ?1
+                       AND (
+                         s.role NOT IN ('pm', 'orchestrator')
+                         OR COALESCE(json_extract(s.started_by, '$.kind'), '') = 'automation'
+                         OR COALESCE(json_extract(s.start_meta, '$.automationRunOwned'), 0) = 1
+                       )
+                     ORDER BY r.started_at DESC
+                     LIMIT 1",
                     [session_id],
                     |r| r.get(0),
                 )
@@ -2863,8 +2873,45 @@ impl DeskDb {
         self.with_conn(|conn| {
             let found: Option<i64> = conn
                 .query_row(
-                    "SELECT 1 FROM automation_runs WHERE session_id = ?1 LIMIT 1",
+                    "SELECT 1
+                     FROM sessions s
+                     WHERE s.id = ?1
+                       AND (
+                         COALESCE(json_extract(s.started_by, '$.kind'), '') = 'automation'
+                         OR COALESCE(json_extract(s.start_meta, '$.automationRunOwned'), 0) = 1
+                         OR (
+                           s.role NOT IN ('pm', 'orchestrator')
+                           AND EXISTS (
+                             SELECT 1 FROM automation_runs r WHERE r.session_id = s.id
+                           )
+                         )
+                       )
+                     LIMIT 1",
                     [&sid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.is_some())
+        })
+    }
+
+    pub fn is_automation_run_turn(&self, session_id: &str, turn_id: &str) -> Result<bool, DbError> {
+        if self.is_automation_run_session(session_id)? {
+            return Ok(true);
+        }
+        let sid = session_id.to_string();
+        let tid = turn_id.to_string();
+        self.with_conn(|conn| {
+            let found: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM items
+                     WHERE session_id = ?1
+                       AND turn_id = ?2
+                       AND kind = 'user_message'
+                       AND json_valid(data)
+                       AND json_extract(data, '$.clientMessageId') LIKE 'auto-run-%'
+                     LIMIT 1",
+                    params![sid, tid],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -3474,11 +3521,97 @@ fn normalize_reviewers_vec(raw: Option<&Value>) -> Option<Vec<String>> {
     Some(out)
 }
 
+fn event_safe_issue_json(issue: &Value, untrusted: bool) -> Value {
+    let mut out = issue.clone();
+    if untrusted && let Some(obj) = out.as_object_mut() {
+        obj.remove("title");
+        obj.remove("body");
+    }
+    out
+}
+
+fn event_safe_pr_json(pr: &Value, untrusted: bool) -> Value {
+    let mut out = pr.clone();
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(checks) = obj.get("checks").and_then(Value::as_object) {
+            let mut summary = serde_json::Map::new();
+            for k in ["state", "total", "passed", "failed", "pending"] {
+                if let Some(v) = checks.get(k) {
+                    summary.insert(k.to_string(), v.clone());
+                }
+            }
+            obj.insert("checks".to_string(), Value::Object(summary));
+        }
+        if untrusted {
+            obj.remove("title");
+            obj.remove("body");
+            obj.remove("headBranch");
+        }
+    }
+    out
+}
+
+fn build_automation_baseline_json(issues: &[Value], prs: &[Value]) -> Value {
+    let mut iss_map = serde_json::Map::new();
+    for issue in issues {
+        let Some(num) = issue["number"].as_i64() else {
+            continue;
+        };
+        let labels = issue.get("labels").cloned().unwrap_or_else(|| json!([]));
+        let comments = issue.get("comments").and_then(Value::as_i64).unwrap_or(0);
+        iss_map.insert(
+            num.to_string(),
+            json!({ "labels": labels, "comments": comments }),
+        );
+    }
+    let mut pr_map = serde_json::Map::new();
+    for pr in prs {
+        let Some(num) = pr["number"].as_i64() else {
+            continue;
+        };
+        let state = pr.get("state").and_then(Value::as_str).unwrap_or("open");
+        let head_sha = pr.get("headSha").cloned().unwrap_or(Value::Null);
+        let failing = pr.get("checks").is_some_and(pr_checks_are_failing);
+        let mut entry = json!({
+            "state": state,
+            "headSha": head_sha,
+            "checks": { "state": if failing { "failure" } else { "success" }, "failed": i64::from(failing) },
+        });
+        if let Some(rr) = pr.get("requestedReviewers") {
+            entry["requestedReviewers"] = rr.clone();
+        }
+        pr_map.insert(num.to_string(), entry);
+    }
+    json!({ "issues": Value::Object(iss_map), "prs": Value::Object(pr_map) })
+}
+
+fn baseline_maps_from_json(raw: &Value) -> (HashMap<i64, Value>, HashMap<i64, Value>) {
+    let mut issues = HashMap::new();
+    if let Some(obj) = raw.get("issues").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Ok(num) = k.parse::<i64>() {
+                issues.insert(num, v.clone());
+            }
+        }
+    }
+    let mut prs = HashMap::new();
+    if let Some(obj) = raw.get("prs").and_then(Value::as_object) {
+        for (k, v) in obj {
+            if let Ok(num) = k.parse::<i64>() {
+                prs.insert(num, v.clone());
+            }
+        }
+    }
+    (issues, prs)
+}
+
 fn emit_github_diff_events_on_tx(
     tx: &Connection,
     project_id: &str,
     snap: &GithubDiffSnapshot<'_>,
 ) -> Result<(), DbError> {
+    let seq_gen: i64 =
+        tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
     for issue in snap.saved_issues {
         let Some(num) = issue["number"].as_i64() else {
             continue;
@@ -3488,6 +3621,7 @@ fn emit_github_diff_events_on_tx(
         };
         let assoc = normalized_incoming_assoc(raw_issue);
         let untrusted = !is_trusted_github_author_assoc(assoc.as_deref());
+        let safe_issue = event_safe_issue_json(issue, untrusted);
         let new_labels: Vec<String> = issue
             .get("labels")
             .and_then(Value::as_array)
@@ -3500,7 +3634,7 @@ fn emit_github_diff_events_on_tx(
         let attach_meta = |mut payload: Value| {
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("projectId".into(), json!(project_id));
-                obj.insert("issue".into(), issue.clone());
+                obj.insert("issue".into(), safe_issue.clone());
                 obj.insert("untrustedExternal".into(), json!(untrusted));
                 if let Some(ref a) = assoc {
                     obj.insert("authorAssociation".into(), json!(a));
@@ -3534,7 +3668,10 @@ fn emit_github_diff_events_on_tx(
                     added.sort();
                     let payload = attach_meta(json!({
                         "added": added,
-                        "dedupKey": format!("issue.labeled:{project_id}:{num}:{}", added.join(",")),
+                        "dedupKey": format!(
+                            "issue.labeled:{project_id}:{num}:{}:g{seq_gen}",
+                            added.join(",")
+                        ),
                     }));
                     append_event_on_conn(tx, None, "issue.labeled", &payload)?;
                 }
@@ -3556,14 +3693,23 @@ fn emit_github_diff_events_on_tx(
                                             c.get("fromCodeden").and_then(Value::as_bool)
                                                 != Some(true)
                                         })
-                                        .cloned()
+                                        .map(|c| {
+                                            let c_assoc = normalized_incoming_assoc(c);
+                                            let c_trusted =
+                                                is_trusted_github_author_assoc(c_assoc.as_deref());
+                                            let mut cm = c.clone();
+                                            if !c_trusted && let Some(obj) = cm.as_object_mut() {
+                                                obj.remove("body");
+                                            }
+                                            cm
+                                        })
                                         .collect(),
                                 )
                             })
                             .unwrap_or_else(|| json!([]));
                         let payload = attach_meta(json!({
                             "comments": comments_payload,
-                            "dedupKey": format!("issue.commented:{project_id}:{num}:{new_comments}"),
+                            "dedupKey": format!("issue.commented:{project_id}:{num}:{new_comments}:g{seq_gen}"),
                         }));
                         append_event_on_conn(tx, None, "issue.commented", &payload)?;
                     }
@@ -3580,6 +3726,7 @@ fn emit_github_diff_events_on_tx(
         };
         let assoc = normalized_incoming_assoc(raw_pr);
         let untrusted = !is_trusted_github_author_assoc(assoc.as_deref());
+        let safe_pr = event_safe_pr_json(pr, untrusted);
         let new_state = pr.get("state").and_then(Value::as_str).unwrap_or("open");
         let new_head = pr
             .get("headSha")
@@ -3590,7 +3737,7 @@ fn emit_github_diff_events_on_tx(
         let attach_meta = |mut payload: Value| {
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("projectId".into(), json!(project_id));
-                obj.insert("pr".into(), pr.clone());
+                obj.insert("pr".into(), safe_pr.clone());
                 obj.insert("untrustedExternal".into(), json!(untrusted));
                 if let Some(ref a) = assoc {
                     obj.insert("authorAssociation".into(), json!(a));
@@ -3620,7 +3767,7 @@ fn emit_github_diff_events_on_tx(
             .unwrap_or("");
         if new_failing && (!prev_failing || (!new_head.is_empty() && new_head != prev_head)) {
             let payload = attach_meta(json!({
-                "dedupKey": format!("pr.checks_failed:{project_id}:{num}:{new_head}"),
+                "dedupKey": format!("pr.checks_failed:{project_id}:{num}:{new_head}:g{seq_gen}"),
             }));
             append_event_on_conn(tx, None, "pr.checks_failed", &payload)?;
         }
@@ -3637,7 +3784,10 @@ fn emit_github_diff_events_on_tx(
                 added.sort();
                 let payload = attach_meta(json!({
                     "reviewers": added,
-                    "dedupKey": format!("pr.review_requested:{project_id}:{num}:{}", added.join(",")),
+                    "dedupKey": format!(
+                        "pr.review_requested:{project_id}:{num}:{}:g{seq_gen}",
+                        added.join(",")
+                    ),
                 }));
                 append_event_on_conn(tx, None, "pr.review_requested", &payload)?;
             }
@@ -3781,6 +3931,48 @@ impl DeskDb {
         })
     }
 
+    pub fn github_synced_issue_comment_counts(
+        &self,
+        project_id: &str,
+    ) -> Result<HashMap<i64, i64>, DbError> {
+        self.with_conn(|conn| {
+            let etags_raw: Option<String> = conn
+                .query_row(
+                    "SELECT etags FROM github_sync_state WHERE project_id = ?1 LIMIT 1",
+                    [project_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = etags_raw
+                && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+                && let Some(issues) = parsed
+                    .pointer("/_automationBaseline/issues")
+                    .and_then(Value::as_object)
+            {
+                let mut out = HashMap::new();
+                for (k, v) in issues {
+                    if let (Ok(num), Some(cnt)) =
+                        (k.parse::<i64>(), v.get("comments").and_then(Value::as_i64))
+                    {
+                        out.insert(num, cnt);
+                    }
+                }
+                return Ok(out);
+            }
+            let mut stmt =
+                conn.prepare("SELECT number, comments FROM github_issues WHERE project_id = ?1")?;
+            let rows = stmt.query_map([project_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            let mut out = HashMap::new();
+            for row in rows {
+                let (num, cnt) = row?;
+                out.insert(num, cnt);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn sync_github_cache(
         &self,
         project_id: &str,
@@ -3790,28 +3982,43 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let baseline_at: Option<String> = tx
+                let state_row: Option<(Option<String>, String)> = tx
                     .query_row(
-                        "SELECT baseline_at FROM github_sync_state WHERE project_id = ?1 LIMIT 1",
+                        "SELECT baseline_at, etags FROM github_sync_state WHERE project_id = ?1 LIMIT 1",
                         [project_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
-                    .optional()?
-                    .flatten();
+                    .optional()?;
+                let (baseline_at, mut etags_obj) = match state_row {
+                    Some((b, raw)) => {
+                        let parsed = serde_json::from_str::<Value>(&raw)
+                            .ok()
+                            .and_then(|v| v.as_object().cloned())
+                            .unwrap_or_default();
+                        (b, parsed)
+                    }
+                    None => (None, serde_json::Map::new()),
+                };
                 let has_baseline = baseline_at
                     .as_deref()
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty());
                 let (prev_issues, prev_prs) = if has_baseline {
-                    let iss_map: HashMap<i64, Value> = list_github_issues_on_conn(tx, project_id)?
-                        .into_iter()
-                        .filter_map(|v| v["number"].as_i64().map(|n| (n, v)))
-                        .collect();
-                    let pr_map: HashMap<i64, Value> = list_github_prs_on_conn(tx, project_id)?
-                        .into_iter()
-                        .filter_map(|v| v["number"].as_i64().map(|n| (n, v)))
-                        .collect();
-                    (iss_map, pr_map)
+                    if let Some(base_snap) = etags_obj.get("_automationBaseline") {
+                        baseline_maps_from_json(base_snap)
+                    } else {
+                        let iss_map: HashMap<i64, Value> =
+                            list_github_issues_on_conn(tx, project_id)?
+                                .into_iter()
+                                .filter_map(|v| v["number"].as_i64().map(|n| (n, v)))
+                                .collect();
+                        let pr_map: HashMap<i64, Value> =
+                            list_github_prs_on_conn(tx, project_id)?
+                                .into_iter()
+                                .filter_map(|v| v["number"].as_i64().map(|n| (n, v)))
+                                .collect();
+                        (iss_map, pr_map)
+                    }
                 } else {
                     (HashMap::new(), HashMap::new())
                 };
@@ -3834,10 +4041,17 @@ impl DeskDb {
                     }
                     upsert_github_pr_tx(tx, project_id, pr, &now)?;
                 }
+                let saved_issues = list_github_issues_on_conn(tx, project_id)?;
+                let saved_prs = list_github_prs_on_conn(tx, project_id)?;
+                etags_obj.insert(
+                    "_automationBaseline".to_string(),
+                    build_automation_baseline_json(&saved_issues, &saved_prs),
+                );
+                let etags_json = serde_json::to_string(&Value::Object(etags_obj))?;
                 tx.execute(
-                    "INSERT INTO github_sync_state (project_id, baseline_at, last_sync_at, last_error, updated_at) VALUES (?1,?2,?2,NULL,?2)
-                     ON CONFLICT(project_id) DO UPDATE SET baseline_at=COALESCE(github_sync_state.baseline_at, excluded.baseline_at), last_sync_at=excluded.last_sync_at, last_error=NULL, updated_at=excluded.updated_at",
-                    params![project_id, now],
+                    "INSERT INTO github_sync_state (project_id, etags, baseline_at, last_sync_at, last_error, updated_at) VALUES (?1,?2,?3,?3,NULL,?3)
+                     ON CONFLICT(project_id) DO UPDATE SET etags=excluded.etags, baseline_at=COALESCE(github_sync_state.baseline_at, excluded.baseline_at), last_sync_at=excluded.last_sync_at, last_error=NULL, updated_at=excluded.updated_at",
+                    params![project_id, etags_json, now],
                 )?;
                 let saved_issues = list_github_issues_on_conn(tx, project_id)?;
                 let saved_prs = list_github_prs_on_conn(tx, project_id)?;

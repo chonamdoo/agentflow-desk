@@ -1581,7 +1581,25 @@ pub fn validate_trigger_spec(trigger: &Value) -> Result<(), String> {
 pub use crate::automation_scope::resolve_effective_project_id;
 
 fn neutralize_template_delimiters(raw: &str) -> String {
-    raw.replace("{{", "{ {").replace("}}", "} }")
+    let mut out = raw.to_string();
+    while out.contains("{{") || out.contains("}}") {
+        out = out.replace("{{", "{ {").replace("}}", "} }");
+    }
+    out
+}
+
+fn is_invisible_or_bidi_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202F}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
 }
 
 fn strip_unsafe_event_chars(raw: &str, max_chars: usize) -> String {
@@ -1600,12 +1618,8 @@ fn strip_unsafe_event_chars(raw: &str, max_chars: usize) -> String {
             }
             continue;
         }
-        let is_bidi = matches!(
-            ch,
-            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
-        );
         let is_ctrl = ch.is_control() && !matches!(ch, '\n' | '\t');
-        if is_bidi || is_ctrl {
+        if is_invisible_or_bidi_char(ch) || is_ctrl {
             continue;
         }
         out.push(ch);
@@ -3146,6 +3160,7 @@ async fn execute_automation_run_inner(
             "startedBy": { "kind": "user" },
             "startMeta": {
                 "autonomyExplicit": true,
+                "automationRunOwned": true,
                 "elevationGrant": crate::policy_shadow::elevation_grant_as_str(auto_grant),
             }
         });
@@ -3289,14 +3304,25 @@ async fn execute_automation_run_inner(
                     .and_then(Value::as_i64)
             })
             .filter(|&n| n > 0)
-        {
-            let _ = db.with_conn(|conn| {
+            && let Err(err) = db.with_conn(|conn| {
                 conn.execute(
                     "UPDATE automation_runs SET issue_number = ?2 WHERE id = ?1",
                     af_desk_db::rusqlite::params![run.id, issue_num],
                 )?;
                 Ok(())
-            });
+            })
+        {
+            let bound_sid = (!created_new_session).then_some(session.id.as_str());
+            release_failed_run_no_read(
+                &db,
+                &run.id,
+                bound_sid,
+                created_new_session,
+                None,
+                &err.to_string(),
+            );
+            cleanup_unused_new_session(&db, created_new_session, &session.id);
+            return Err(err.into());
         }
         drop(admission);
         let default_tz = jstr(&auto.trigger, "timezone").or(quiet_default_tz.as_deref());
@@ -4451,7 +4477,7 @@ fn matches_event_filter(trigger: &Value, payload: &Value) -> bool {
         ),
         (
             "branches",
-            "/branch|/ref|/baseRefName|/headRefName|/pull_request/base/ref|/pull_request/head/ref|/pr/baseRefName|/pr/headRefName|/pr/branch|/branches",
+            "/branch|/ref|/baseRefName|/headRefName|/pull_request/base/ref|/pull_request/head/ref|/pr/baseRefName|/pr/headRefName|/pr/headBranch|/pr/baseBranch|/pr/branch|/branches",
             true,
         ),
         (
@@ -4631,20 +4657,45 @@ fn sanitize_issue_event_payload(event_type: &str, payload: &Value) -> Value {
     out
 }
 
+fn sanitize_pr_checks_summary(raw: &Value) -> Value {
+    let mut out = Map::new();
+    if let Some(state) = raw.get("state").and_then(Value::as_str) {
+        out.insert(
+            "state".to_string(),
+            json!(strip_unsafe_event_chars(state, 32)),
+        );
+    }
+    for k in ["total", "passed", "failed", "pending"] {
+        if let Some(n) = raw.get(k).and_then(Value::as_i64) {
+            out.insert(k.to_string(), json!(n));
+        }
+    }
+    Value::Object(out)
+}
+
 fn sanitize_pr_event_payload(event_type: &str, payload: &Value) -> Value {
     let pr_obj = payload.get("pr");
     let trusted = is_trusted_external_author(payload, pr_obj);
     let mut safe_pr = Map::new();
     if let Some(pr) = pr_obj.and_then(Value::as_object) {
-        for k in ["projectId", "number", "state", "headSha", "checks"] {
+        for k in ["projectId", "number", "state", "headSha"] {
             if let Some(v) = pr.get(k) {
                 safe_pr.insert(k.to_string(), v.clone());
             }
         }
-        for k in ["author", "headBranch", "baseBranch"] {
+        if let Some(checks) = pr.get("checks").filter(|v| v.is_object()) {
+            safe_pr.insert("checks".to_string(), sanitize_pr_checks_summary(checks));
+        }
+        for k in ["author", "baseBranch"] {
             if let Some(s) = pr.get(k).and_then(Value::as_str) {
                 safe_pr.insert(k.to_string(), json!(strip_unsafe_event_chars(s, 256)));
             }
+        }
+        if trusted && let Some(s) = pr.get("headBranch").and_then(Value::as_str) {
+            safe_pr.insert(
+                "headBranch".to_string(),
+                json!(strip_unsafe_event_chars(s, 256)),
+            );
         }
         if let Some(url) = pr.get("url").and_then(Value::as_str) {
             safe_pr.insert("url".to_string(), json!(safe_http_event_url(Some(url))));
@@ -4979,7 +5030,18 @@ async fn handle_automation_event(
         return (Vec::new(), false);
     }
     if let Some(sid) = session_id {
-        match run_db_err(&runtime.db, move |db| db.is_automation_run_session(&sid)).await {
+        let turn_id = payload
+            .get("turnId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let is_auto = run_db_err(&runtime.db, move |db| match turn_id.as_deref() {
+            Some(tid) => db.is_automation_run_turn(&sid, tid),
+            None => db.is_automation_run_session(&sid),
+        })
+        .await;
+        match is_auto {
             Ok(true) => return (Vec::new(), false),
             Ok(false) => {}
             Err(_) => return (Vec::new(), true),

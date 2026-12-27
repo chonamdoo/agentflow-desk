@@ -2962,3 +2962,668 @@ async fn issue_2582_g006_watch_poller_triggers_workflow_and_blocks_unsafe_paths(
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
 }
+
+async fn send_req_with_bearer(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = body
+        .map(|v| serde_json::to_vec(v).expect("json"))
+        .unwrap_or_default();
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Full::new(hyper::body::Bytes::from(payload)))
+        .expect("build req");
+    let resp = sender.send_request(req).await.expect("send req");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+#[tokio::test]
+async fn issue_2582_r2_gh_cli_rest_author_association_and_self_comments() {
+    let root = unique_temp_dir("2582-r2-gh");
+    let bin = root.join("fake-gh.sh");
+    let script = r#"#!/bin/sh
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      *authorAssociation*) echo 'Unknown JSON field: "authorAssociation"' >&2; exit 1 ;;
+    esac
+  done
+  printf '[{"number":1,"title":"Real issue","state":"OPEN","url":"https://github.com/acme/demo/issues/1","labels":[{"name":"bug"}],"author":{"login":"octocat"},"body":"body","comments":[{"id":"c1"}],"createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-02T00:00:00Z","closedAt":null,"stateReason":null}]\n'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      *authorAssociation*) echo 'Unknown JSON field: "authorAssociation"' >&2; exit 1 ;;
+    esac
+  done
+  printf '[{"number":2,"title":"Real PR","state":"OPEN","isDraft":false,"url":"https://github.com/acme/demo/pull/2","headRefName":"feat/r2","baseRefName":"main","headRefOid":"abc123","statusCheckRollup":[],"author":{"login":"stranger"},"reviewRequests":[{"login":"alice"}],"reviewDecision":"","mergeable":"MERGEABLE","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-02T00:00:00Z","mergedAt":null,"closedAt":null}]\n'
+  exit 0
+fi
+if [ "$1" = "api" ]; then
+  case "$2" in
+    repos/acme/demo/issues*)
+      printf '[{"number":1,"author_association":"OWNER"}]\n'
+      exit 0
+      ;;
+    repos/acme/demo/pulls*)
+      printf '[{"number":2,"author_association":"NONE"}]\n'
+      exit 0
+      ;;
+  esac
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  printf '{"number":1,"title":"Real issue","state":"OPEN","url":"https://github.com/acme/demo/issues/1","labels":[{"name":"bug"}],"author":{"login":"octocat"},"body":"body","comments":[{"databaseId":101,"author":{"login":"bot"},"body":"auto reply\\n\\n<!-- afdesk-spot-check:1 -->","createdAt":"2026-12-02T00:00:00Z","url":"https://github.com/acme/demo/issues/1#issuecomment-101"}],"createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-02T00:00:00Z","closedAt":null,"stateReason":null}\n'
+  exit 0
+fi
+echo "unexpected gh args: $*" >&2
+exit 2
+"#;
+    fs::write(&bin, script).expect("write fake gh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    let gh = af_desk_server::factory::github_gh::GhCli::with_bin(bin);
+    let repo = af_desk_server::factory::ports::RepoRef::new("acme", "demo").expect("repo");
+    let issues = gh.sync_project_issues(&repo).await.expect("sync issues");
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0]["authorAssociation"], "owner");
+
+    let prs = gh.sync_project_prs(&repo).await.expect("sync prs");
+    assert_eq!(prs.len(), 1);
+    assert_eq!(prs[0]["authorAssociation"], "none");
+    assert_eq!(prs[0]["requestedReviewers"], json!(["alice"]));
+
+    let (_detail, comments) = gh.view_issue_details(&repo, 1).await.expect("view issue");
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0]["fromCodeden"], true);
+
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(repo_dir.join(".git")).expect("repo dir");
+    let db = DeskDb::open(&data_dir.join("desk.db"), None).expect("open db");
+    let (proj, _) = db
+        .create_project(
+            &json!({ "name": "SelfCommentProj", "path": repo_dir.display().to_string() }),
+        )
+        .expect("proj");
+    db.sync_github_cache(&proj.id, &issues, &prs)
+        .expect("baseline");
+
+    let cursor = db.head_seq().expect("cursor");
+    let mut self_comment_issue = issues[0].clone();
+    self_comment_issue["comments"] = json!(2);
+    self_comment_issue["newComments"] = json!(comments);
+    db.sync_github_cache(&proj.id, &[self_comment_issue], &prs)
+        .expect("self comment sync");
+    let events = db
+        .list_events_in_range(cursor, db.head_seq().expect("head"), 20)
+        .expect("events");
+    assert!(
+        events.iter().all(|e| e.event_type != "issue.commented"),
+        "self-posted comment must not trigger issue.commented: {events:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn issue_2582_r2_watch_symlink_escape_and_error_preserves_updated_at() {
+    let (root, port, state, srv_task, pid) = start_test_server("2582-r2-watch").await;
+    let db = Arc::clone(state.db.as_ref().expect("db"));
+    let repo_dir = root.join("repo");
+    fs::write(repo_dir.join(".env"), "SECRET=top\n").expect("write env");
+    let link_path = repo_dir.join("notes.txt");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(repo_dir.join(".env"), &link_path).expect("symlink");
+    let real_file = repo_dir.join("real.txt");
+    fs::write(&real_file, "v1\n").expect("write real");
+
+    let bot = db
+        .create_bot(&json!({ "name": "SecWatchBot", "role": "monitor" }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+
+    let (st, sym_watch) = send_req(
+        port,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "botId": bot_id,
+            "watchId": "w-sym",
+            "watchTarget": { "kind": "file", "projectId": pid, "path": "notes.txt" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sym_watch}");
+
+    let (st, real_watch) = send_req(
+        port,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "botId": bot_id,
+            "watchId": "w-real",
+            "watchTarget": { "kind": "file", "projectId": pid, "path": "real.txt" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{real_watch}");
+
+    let t0 = af_desk_db::write::now_millis();
+    af_desk_server::workflow_runtime::poll_bot_watch_targets(&db, &state.batch4_state, t0 - 1_000)
+        .await
+        .expect("poll 1");
+    let sym_after = db
+        .list_bot_watch_cursors(Some(&bot_id))
+        .expect("cursors")
+        .into_iter()
+        .find(|w| w["watchId"] == "w-sym")
+        .expect("sym cursor");
+    assert_eq!(sym_after["baselineRecorded"], false);
+    assert!(sym_after["lastDigestSha256"].is_null());
+    assert!(sym_after["consecutiveErrors"].as_i64().unwrap_or(0) >= 1);
+
+    fs::write(&real_file, "v2\n").expect("write v2");
+    let changed = af_desk_server::workflow_runtime::poll_bot_watch_targets(
+        &db,
+        &state.batch4_state,
+        t0 - 500,
+    )
+    .await
+    .expect("poll 2");
+    assert_eq!(changed, 1);
+
+    let before_err = db
+        .list_bot_watch_cursors(Some(&bot_id))
+        .expect("cursors")
+        .into_iter()
+        .find(|w| w["watchId"] == "w-real")
+        .expect("real cursor");
+    let updated_before_err = before_err["updatedAt"].as_i64().expect("updatedAt");
+
+    let (st, late_wf) = send_req(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/workflows"),
+        Some(&json!({
+            "name": "Late Watch WF",
+            "description": "Created after changeSeq 1",
+            "enabled": true,
+            "trigger": { "type": "watch", "watchId": "w-real" },
+            "steps": [{
+                "kind": "check",
+                "stepName": "ok",
+                "predicate": { "stateKey": "trigger.watchId", "op": "equals", "expected": "w-real" },
+                "outputKey": "ok"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{late_wf}");
+
+    fs::remove_file(&real_file).expect("remove real");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(repo_dir.join(".env"), &real_file).expect("replace with symlink");
+
+    let mut cursors = af_desk_server::workflow_runtime::WorkflowTriggerCursors::new();
+    let started_late = af_desk_server::workflow_runtime::evaluate_workflow_triggers_tick(
+        &db,
+        &state.batch4_state,
+        &mut cursors,
+        t0 + 5_000,
+    )
+    .await
+    .expect("late tick");
+    assert!(
+        started_late.is_empty(),
+        "poll error must not bump updated_at and trigger late workflow: {started_late:?}"
+    );
+    let after_err = db
+        .list_bot_watch_cursors(Some(&bot_id))
+        .expect("cursors")
+        .into_iter()
+        .find(|w| w["watchId"] == "w-real")
+        .expect("real cursor");
+    assert_eq!(after_err["updatedAt"].as_i64(), Some(updated_before_err));
+    assert!(after_err["consecutiveErrors"].as_i64().unwrap_or(0) >= 1);
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn issue_2582_r2_workflow_event_sanitizes_untrusted_payload() {
+    let (root, port, state, srv_task, pid) = start_test_server("2582-r2-wf-san").await;
+    let db = Arc::clone(state.db.as_ref().expect("db"));
+    let bot = db
+        .create_bot(&json!({ "name": "WfSanBot", "role": "monitor" }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+
+    let (st, created_wf) = send_req(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_id}/workflows"),
+        Some(&json!({
+            "name": "Issue Event WF",
+            "description": "Sanitizes trigger payload",
+            "enabled": true,
+            "trigger": { "type": "event", "event": "issue.opened" },
+            "steps": [{
+                "kind": "check",
+                "stepName": "ok",
+                "predicate": { "stateKey": "trigger.payload.untrustedExternal", "op": "equals", "expected": true },
+                "outputKey": "ok"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_wf}");
+
+    let started = af_desk_server::workflow_runtime::dispatch_workflow_event_trigger(
+        &db,
+        &state.batch4_state,
+        af_desk_server::workflow_runtime::WorkflowTriggerEvent {
+            event_id: "ev-san-1".to_string(),
+            event_type: "github.issue.opened".to_string(),
+            scope_project_id: Some(pid.clone()),
+            origin_workflow_run_id: None,
+            payload: json!({
+                "projectId": pid,
+                "authorAssociation": "none",
+                "issue": {
+                    "number": 91,
+                    "title": "EVIL_WF_TITLE",
+                    "body": "EVIL_WF_BODY",
+                    "url": "javascript:alert(1)"
+                }
+            }),
+            occurred_at_ms: af_desk_db::write::now_millis() + 1_000,
+        },
+    )
+    .await
+    .expect("dispatch wf");
+    assert_eq!(started.len(), 1);
+    let stored_state: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT state_json FROM workflow_runs WHERE workflow_run_id = ?1",
+                [&started[0]],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("state_json");
+    assert!(
+        stored_state.contains("\"untrustedExternal\":true"),
+        "{stored_state}"
+    );
+    assert!(!stored_state.contains("EVIL_WF_TITLE"), "{stored_state}");
+    assert!(!stored_state.contains("EVIL_WF_BODY"), "{stored_state}");
+    assert!(!stored_state.contains("javascript:"), "{stored_state}");
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn issue_2582_r2_pr_sanitizing_branch_filter_and_repeated_transitions() {
+    let sanitized = af_desk_server::automation_engine::sanitize_automation_event_payload(
+        "pr.checks_failed",
+        &json!({
+            "projectId": "p1",
+            "authorAssociation": "contributor",
+            "pr": {
+                "number": 42,
+                "title": "EVIL_PR_TITLE",
+                "headBranch": "feat/evil-{{{project.name}}}\u{200B}\u{E0041}",
+                "baseBranch": "main{{{x}}}\u{200B}\u{E0041}",
+                "checks": {
+                    "state": "failure",
+                    "total": 2,
+                    "passed": 1,
+                    "failed": 1,
+                    "pending": 0,
+                    "checks": [{ "name": "EVIL_CHECK_NAME", "detailsUrl": "https://evil.example" }]
+                }
+            }
+        }),
+    );
+    let raw = sanitized.to_string();
+    assert!(!raw.contains("EVIL_PR_TITLE"), "{raw}");
+    assert!(!raw.contains("EVIL_CHECK_NAME"), "{raw}");
+    assert!(!raw.contains("evil.example"), "{raw}");
+    assert!(sanitized["pr"].get("headBranch").is_none(), "{raw}");
+    assert_eq!(sanitized["pr"]["checks"]["failed"], 1);
+    let base_branch = sanitized["pr"]["baseBranch"].as_str().expect("baseBranch");
+    assert!(!base_branch.contains("{{"), "{base_branch}");
+    assert!(!base_branch.contains("}}"), "{base_branch}");
+    assert!(!base_branch.contains('\u{200B}'), "{base_branch}");
+    assert!(!base_branch.contains('\u{E0041}'), "{base_branch}");
+
+    let (root, port, state, srv_task, pid) = start_test_server("2582-r2-branch").await;
+    let db = state.db.as_ref().expect("db");
+
+    for (name, branch) in [
+        ("Match Head", "feat/r2-branch"),
+        ("Match Base", "main"),
+        ("No Match", "release"),
+    ] {
+        let (st, created) = send_req(
+            port,
+            "POST",
+            "/api/automations",
+            Some(&json!({
+                "projectId": pid,
+                "name": name,
+                "enabled": true,
+                "trigger": { "type": "event", "event": "pr.opened", "filter": { "branches": [branch] } },
+                "action": { "type": "start_session", "prompt": format!("Branch {name}") },
+                "target": { "type": "project", "projectId": pid }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+    let (st, ev) = send_req(
+        port,
+        "POST",
+        "/api/automations/events",
+        Some(&json!({
+            "event": "pr.opened",
+            "projectId": pid,
+            "payload": {
+                "authorAssociation": "owner",
+                "pr": { "number": 55, "headBranch": "feat/r2-branch", "baseBranch": "main" }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ev}");
+    assert_eq!(ev["count"], 2, "{ev}");
+
+    let base_iss = vec![json!({
+        "number": 5, "title": "Iss 5", "state": "open",
+        "url": "https://github.com/acme/demo/issues/5", "labels": [], "comments": 0
+    })];
+    let with_lbl = vec![json!({
+        "number": 5, "title": "Iss 5", "state": "open",
+        "url": "https://github.com/acme/demo/issues/5", "labels": ["triage"], "comments": 0
+    })];
+    db.sync_github_cache(&pid, &base_iss, &[]).expect("s0");
+    let c1 = db.head_seq().expect("c1");
+    db.upsert_github_issue(
+        &pid,
+        &json!({
+            "number": 5, "title": "Iss 5", "state": "open",
+            "url": "https://github.com/acme/demo/issues/5", "labels": ["triage"], "comments": 0
+        }),
+    )
+    .expect("live view overwrite");
+    db.sync_github_cache(&pid, &with_lbl, &[]).expect("s1");
+    let evs1 = db
+        .list_events_in_range(c1, db.head_seq().expect("h1"), 20)
+        .expect("evs1");
+    let dk1 = evs1
+        .iter()
+        .find(|e| e.event_type == "issue.labeled")
+        .map(|e| e.payload["dedupKey"].as_str().unwrap_or("").to_string())
+        .expect("first issue.labeled after live overwrite");
+
+    db.sync_github_cache(&pid, &base_iss, &[])
+        .expect("s2 remove");
+    let c3 = db.head_seq().expect("c3");
+    db.sync_github_cache(&pid, &with_lbl, &[])
+        .expect("s3 re-add");
+    let evs3 = db
+        .list_events_in_range(c3, db.head_seq().expect("h3"), 20)
+        .expect("evs3");
+    let dk2 = evs3
+        .iter()
+        .find(|e| e.event_type == "issue.labeled")
+        .map(|e| e.payload["dedupKey"].as_str().unwrap_or("").to_string())
+        .expect("repeated issue.labeled");
+    assert_ne!(dk1, dk2);
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn issue_2582_r2_pm_reuse_turn_scoped_loop_guard_and_mobile_watch_toggle() {
+    let (root, port, state, srv_task, pid_a) = start_test_server("2582-r2-pm-mob").await;
+    let db = Arc::clone(state.db.as_ref().expect("db"));
+    let repo_b = root.join("repo-b");
+    fs::create_dir_all(repo_b.join(".git")).expect("repo b");
+    let (st, proj_b) = send_req(
+        port,
+        "POST",
+        "/api/projects",
+        Some(&json!({ "name": "ProjB", "path": repo_b.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj_b}");
+    let pid_b = proj_b["project"]["id"].as_str().expect("pid b").to_string();
+
+    let (pm_sess, _) = db
+        .create_session(
+            &json!({
+                "projectId": pid_a,
+                "role": "pm",
+                "provider": "claude",
+                "title": "Reused PM",
+                "startedBy": { "kind": "user" }
+            }),
+            af_desk_db::UsageInitiatorKind::Owner,
+        )
+        .expect("pm session");
+
+    let (st, msg_pm) = send_req(
+        port,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "projectId": pid_a,
+            "name": "Msg PM R2",
+            "enabled": true,
+            "trigger": { "type": "manual" },
+            "action": { "type": "message_pm", "message": "Ping PM" },
+            "target": { "type": "project", "projectId": pid_a }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{msg_pm}");
+    let msg_pm_id = msg_pm["id"].as_str().expect("id").to_string();
+
+    let (st, run_res) = send_req(
+        port,
+        "POST",
+        &format!("/api/automations/{msg_pm_id}/run"),
+        Some(&json!({ "projectId": pid_a })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{run_res}");
+    assert_eq!(run_res["sessionId"], pm_sess.id);
+
+    assert!(!db.is_automation_run_session(&pm_sess.id).expect("check"));
+    assert!(!af_desk_server::policy_shadow::is_unattended_session_on_db(
+        &db, &pm_sess
+    ));
+    assert!(
+        db.find_automation_id_for_session(&pm_sess.id)
+            .expect("find")
+            .is_none()
+    );
+
+    let (st, fin_auto) = send_req(
+        port,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "projectId": pid_a,
+            "name": "On PM Finish",
+            "enabled": true,
+            "trigger": { "type": "event", "event": "session.finished" },
+            "action": { "type": "start_session", "prompt": "Follow up" },
+            "target": { "type": "project", "projectId": pid_a }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{fin_auto}");
+
+    let runtime = AutomationRuntime {
+        db: Arc::clone(&db),
+        state: Arc::clone(&state.batch3_state.session),
+        realtime: Arc::clone(&state.batch4_state),
+        data_dir: state.data_dir.clone().expect("data_dir"),
+    };
+    let mut cursor = db.head_seq().expect("cursor before auto complete");
+    let pm_turns = db.list_turns(&pm_sess.id).expect("turns");
+    let auto_turn = pm_turns.last().expect("auto turn");
+    af_desk_server::session_runner::cancel_active_turn(&state.batch3_state.session, &pm_sess.id);
+    db.complete_session_turn(
+        &pm_sess.id,
+        &auto_turn.thread_id,
+        &auto_turn.id,
+        "auto done",
+        None,
+        None,
+    )
+    .expect("complete auto turn");
+    let mut done_map = std::collections::HashMap::new();
+    let (auto_dispatched, _) =
+        af_desk_server::automation_engine::replay_automation_events_from_cursor(
+            &runtime,
+            &mut cursor,
+            &mut done_map,
+        )
+        .await
+        .expect("replay auto turn");
+    assert_eq!(
+        auto_dispatched, 0,
+        "automation turn in PM session must not loop"
+    );
+
+    let user_turn = db
+        .append_session_turn_message(
+            &pm_sess.id,
+            "message",
+            &json!({ "text": "real user turn" }),
+            TurnOrigin::Host,
+        )
+        .expect("user turn");
+    let utid = user_turn["turnId"].as_str().expect("utid").to_string();
+    let uthid = user_turn["threadId"].as_str().expect("uthid").to_string();
+    db.start_queued_session_turn(&pm_sess.id, &uthid, &utid)
+        .expect("start user turn");
+    db.complete_session_turn(&pm_sess.id, &uthid, &utid, "user done", None, None)
+        .expect("complete user turn");
+    let (user_dispatched, _) =
+        af_desk_server::automation_engine::replay_automation_events_from_cursor(
+            &runtime,
+            &mut cursor,
+            &mut done_map,
+        )
+        .await
+        .expect("replay user turn");
+    assert_eq!(
+        user_dispatched, 1,
+        "normal user turn in reused PM session must trigger session.finished"
+    );
+
+    let bot_b = db
+        .create_bot(&json!({ "name": "BotB", "role": "monitor" }))
+        .expect("bot b");
+    let bot_b_id = bot_b["botId"].as_str().expect("bot b id").to_string();
+    let (st, w_b) = send_req(
+        port,
+        "POST",
+        "/api/bots/watches",
+        Some(&json!({
+            "botId": bot_b_id,
+            "watchId": "w-proj-b",
+            "watchTarget": { "kind": "repo", "projectId": pid_b }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{w_b}");
+
+    let host_auth = format!("127.0.0.1:{port}");
+    let pair = state.batch2_state.issue_pair_code_with_qa_grant(
+        host_auth.clone(),
+        "env-test".to_string(),
+        "mobile:standard".to_string(),
+        af_desk_server::batch2_state::QaNodeGrantScope::default(),
+    );
+    let phone = state
+        .batch2_state
+        .exchange_pair_code(af_desk_server::batch2_state::PairExchangeInput {
+            code: pair.code,
+            device_name: "PhoneA".to_string(),
+            platform: Some("ios".to_string()),
+            requested_scope: Some("mobile:standard".to_string()),
+            env: Some("env-test".to_string()),
+            host: Some(host_auth),
+            biometric_public_key: None,
+            node_id: None,
+            requested_project_ids: None,
+            requested_platforms: None,
+        })
+        .expect("pair phone");
+    assert!(
+        state
+            .batch2_state
+            .set_mobile_session_allowed_projects(&phone.session_id, vec![pid_a.clone()])
+    );
+    let (st, denied) = send_req_with_bearer(
+        port,
+        "POST",
+        "/api/bots/watches",
+        &phone.session_token,
+        Some(&json!({
+            "action": "set_disabled",
+            "watchId": "w-proj-b",
+            "disabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{denied}");
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&root);
+}

@@ -3123,10 +3123,60 @@ async fn handle_github(
                 Ok(r) => r,
                 Err(resp) => return Some(*resp),
             };
-            let issues = match gh.sync_project_issues(&repo).await {
+            let mut issues = match gh.sync_project_issues(&repo).await {
                 Ok(list) => list,
                 Err(err) => return Some(fail_sync(ctx, &project_id, err).await),
             };
+            let pid_prev = project_id.clone();
+            let prev_comment_counts = run_db(ctx.db, move |db| {
+                db.github_synced_issue_comment_counts(&pid_prev)
+            })
+            .await
+            .unwrap_or_default();
+            if !prev_comment_counts.is_empty() {
+                let mut fetched = 0usize;
+                for issue in &mut issues {
+                    if fetched >= 20 {
+                        break;
+                    }
+                    let Some(num) = issue.get("number").and_then(Value::as_i64) else {
+                        continue;
+                    };
+                    let new_count = issue.get("comments").and_then(Value::as_i64).unwrap_or(0);
+                    let Some(&prev_count) = prev_comment_counts.get(&num) else {
+                        continue;
+                    };
+                    if new_count > prev_count {
+                        fetched += 1;
+                        if let Ok((_detail, all_comments)) =
+                            gh.view_issue_details(&repo, num as u64).await
+                        {
+                            let skip_n = usize::try_from(prev_count.max(0)).unwrap_or(0);
+                            let mut fresh: Vec<Value> = if all_comments.len() > skip_n {
+                                all_comments.into_iter().skip(skip_n).collect()
+                            } else {
+                                let delta = usize::try_from((new_count - prev_count).max(0))
+                                    .unwrap_or(0)
+                                    .min(all_comments.len());
+                                all_comments
+                                    .into_iter()
+                                    .rev()
+                                    .take(delta)
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .rev()
+                                    .collect()
+                            };
+                            if fresh.len() > 10 {
+                                fresh = fresh[fresh.len() - 10..].to_vec();
+                            }
+                            if let Some(obj) = issue.as_object_mut() {
+                                obj.insert("newComments".into(), Value::Array(fresh));
+                            }
+                        }
+                    }
+                }
+            }
             let mut prs = match gh.sync_project_prs(&repo).await {
                 Ok(list) => list,
                 Err(err) => return Some(fail_sync(ctx, &project_id, err).await),

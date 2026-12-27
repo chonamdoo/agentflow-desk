@@ -7502,15 +7502,15 @@ impl BotsDb<'_> {
         })
     }
 
-    pub fn record_bot_watch_poll_error(&self, watch_id: &str, now_ms: i64) -> Result<(), DbError> {
+    pub fn record_bot_watch_poll_error(&self, watch_id: &str, _now_ms: i64) -> Result<(), DbError> {
         let wid = watch_id.trim().to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 tx.execute(
                     "UPDATE bot_watch_cursors \
-                     SET consecutive_errors = consecutive_errors + 1, updated_at = ?2 \
+                     SET consecutive_errors = consecutive_errors + 1 \
                      WHERE watch_id = ?1 AND watch_disabled = 0",
-                    params![wid, now_ms],
+                    [&wid],
                 )?;
                 Ok(())
             })
