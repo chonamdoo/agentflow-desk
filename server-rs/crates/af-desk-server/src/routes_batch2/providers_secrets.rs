@@ -4822,7 +4822,7 @@ pub async fn probe_account_quota(
                 .collect();
             let applied = run_db(ctx.db, move |db| {
                 db.apply_quota_probe_scoped(
-                    &apply_scope.provider,
+                    provider.id(),
                     &apply_scope,
                     generation,
                     &started,

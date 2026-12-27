@@ -798,13 +798,7 @@ impl ModelDiscoveryCache {
                     map.insert(provider_id.to_owned(), (Instant::now(), 0));
                 }
                 let _ = crate::http_primitives::run_db(&db, move |d| {
-                    d.apply_quota_probe_scoped(
-                        &scope.provider,
-                        &scope,
-                        generation,
-                        &started,
-                        windows,
-                    )
+                    d.apply_quota_probe_scoped(provider.id(), &scope, generation, &started, windows)
                 })
                 .await;
             });

@@ -169,10 +169,48 @@ pub struct ProviderAccountFailoverPolicy {
     pub fallback_models: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct AccountFailoverSettingsData {
     pub policies: BTreeMap<String, ProviderAccountFailoverPolicy>,
+}
+
+impl<'de> Deserialize<'de> for AccountFailoverSettingsData {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FailoverMapVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for FailoverMapVisitor {
+            type Value = AccountFailoverSettingsData;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map of provider ids to account failover policies")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut policies = BTreeMap::new();
+                while let Some((raw_key, policy)) =
+                    map.next_entry::<String, ProviderAccountFailoverPolicy>()?
+                {
+                    let canonical = af_protocol::policy::normalize_provider_key(&raw_key);
+                    if policies.contains_key(&canonical) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate account failover policy for provider '{canonical}' (key '{raw_key}')"
+                        )));
+                    }
+                    policies.insert(canonical, policy);
+                }
+                Ok(AccountFailoverSettingsData { policies })
+            }
+        }
+
+        deserializer.deserialize_map(FailoverMapVisitor)
+    }
 }
 
 impl Default for AccountFailoverSettingsData {
@@ -193,16 +231,16 @@ impl Default for AccountFailoverSettingsData {
 impl AccountFailoverSettingsData {
     pub fn with_policy(provider: &str, policy: ProviderAccountFailoverPolicy) -> Self {
         let mut settings = Self::default();
-        let lower = provider.to_ascii_lowercase();
-        let canonical = normalize_provider_id(&lower);
-        settings.policies.insert(canonical.to_string(), policy);
+        settings.policies.insert(
+            af_protocol::policy::normalize_provider_key(provider),
+            policy,
+        );
         settings
     }
 
     pub fn policy_for(&self, provider: &str) -> Option<&ProviderAccountFailoverPolicy> {
-        let lower = provider.to_ascii_lowercase();
-        let canonical = normalize_provider_id(&lower);
-        self.policies.get(canonical)
+        let canonical = af_protocol::policy::normalize_provider_key(provider);
+        self.policies.get(&canonical)
     }
 
     pub fn is_auto_switch_enabled(&self, provider: &str) -> bool {
@@ -3455,5 +3493,60 @@ mod tests {
                 .map(|p| p.backup_account_ids.is_empty()),
             Some(true)
         );
+    }
+
+    #[test]
+    fn account_failover_settings_normalizes_alias_keys_and_rejects_collisions() {
+        let alias_only: AccountFailoverSettingsData = serde_json::from_value(json!({
+            "claude-code": {
+                "autoSwitchOnLimit": true,
+                "backupAccountIds": ["acc-c1"],
+                "autoDowngradeModelOnLimit": false,
+                "fallbackModels": ["claude-sonnet-4-5"]
+            }
+        }))
+        .expect("deserialize alias-only failover");
+        assert!(alias_only.is_auto_switch_enabled("claude"));
+        assert!(alias_only.is_auto_switch_enabled("claude-code"));
+        assert_eq!(
+            alias_only
+                .policy_for("claude")
+                .map(|p| p.backup_account_ids.as_slice()),
+            Some(&["acc-c1".to_string()][..])
+        );
+        assert!(alias_only.policies.contains_key("claude"));
+        assert!(!alias_only.policies.contains_key("claude-code"));
+
+        let collision = serde_json::from_value::<AccountFailoverSettingsData>(json!({
+            "claude": {
+                "autoSwitchOnLimit": false,
+                "backupAccountIds": [],
+                "autoDowngradeModelOnLimit": false,
+                "fallbackModels": []
+            },
+            "claude-code": {
+                "autoSwitchOnLimit": true,
+                "backupAccountIds": ["acc-c2"],
+                "autoDowngradeModelOnLimit": false,
+                "fallbackModels": []
+            }
+        }));
+        assert!(collision.is_err());
+
+        let case_space_collision = serde_json::from_value::<AccountFailoverSettingsData>(json!({
+            " claude ": {
+                "autoSwitchOnLimit": false,
+                "backupAccountIds": [],
+                "autoDowngradeModelOnLimit": false,
+                "fallbackModels": []
+            },
+            "CLAUDE": {
+                "autoSwitchOnLimit": true,
+                "backupAccountIds": [],
+                "autoDowngradeModelOnLimit": false,
+                "fallbackModels": []
+            }
+        }));
+        assert!(case_space_collision.is_err());
     }
 }

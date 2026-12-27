@@ -892,3 +892,33 @@ impl NewTaskHeadroomSelection {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::provider_supports_isolated_bot_resume;
+    use crate::providers::ProviderId;
+
+    #[test]
+    fn isolated_bot_resume_matches_registry_and_resolves_aliases() {
+        for provider in ProviderId::ALL {
+            let registration = provider.registration();
+            assert_eq!(
+                provider_supports_isolated_bot_resume(registration.id),
+                registration.supports_isolated_bot_resume,
+                "{}",
+                registration.id
+            );
+            for alias in registration.aliases {
+                assert_eq!(
+                    provider_supports_isolated_bot_resume(alias),
+                    registration.supports_isolated_bot_resume,
+                    "{alias}"
+                );
+            }
+        }
+        assert!(provider_supports_isolated_bot_resume("antigravity"));
+        assert!(provider_supports_isolated_bot_resume(" Antigravity "));
+        assert!(!provider_supports_isolated_bot_resume("claude-code"));
+        assert!(!provider_supports_isolated_bot_resume("acme"));
+    }
+}
