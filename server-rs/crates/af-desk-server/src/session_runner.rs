@@ -22,7 +22,10 @@ use af_desk_db::{
     resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
 use af_protocol::policy::resolve_path_for_policy_strict;
-use af_redact::{redact_sensitive_text_untruncated, strip_untrusted_control_and_bidi_chars};
+use af_redact::{
+    is_exact_redacted_marker, redact_sensitive_text_untruncated,
+    strip_untrusted_control_and_bidi_chars,
+};
 use af_skill_bundle::auto_resolve::{
     AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT, requests_behavior_qa,
 };
@@ -7762,10 +7765,7 @@ fn sanitize_subagent_text(known_secrets: &KnownSecrets, raw: &str) -> Option<Str
             continue;
         }
         let rest = &trimmed[pos..];
-        let marker_len = if rest.starts_with("[REDACTED sha256:")
-            && rest.len() >= 30
-            && rest.as_bytes()[29] == b']'
-        {
+        let marker_len = if rest.get(..30).is_some_and(is_exact_redacted_marker) {
             Some(30)
         } else if rest.starts_with("[REDACTED]") {
             Some(10)
@@ -20497,7 +20497,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     status: crate::providers::live_progress::NormalizedItemStatus::InProgress,
                     child_started: true,
                     agent_type: Some("worker".to_string()),
-                    description: Some("Worker".to_string()),
+                    description: Some(Arc::from("Worker")),
                     summary: None,
                     stats: None,
                     claude_stop_task_id: None,
@@ -20515,8 +20515,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     status: crate::providers::live_progress::NormalizedItemStatus::Completed,
                     child_started: true,
                     agent_type: Some("worker".to_string()),
-                    description: Some("Worker".to_string()),
-                    summary: Some("First terminal summary".to_string()),
+                    description: Some(Arc::from("Worker")),
+                    summary: Some(Arc::from("First terminal summary")),
                     stats: None,
                     claude_stop_task_id: None,
                 },
@@ -20533,8 +20533,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     status: crate::providers::live_progress::NormalizedItemStatus::Completed,
                     child_started: true,
                     agent_type: Some("worker".to_string()),
-                    description: Some("Worker".to_string()),
-                    summary: Some("Different reworded terminal summary".to_string()),
+                    description: Some(Arc::from("Worker")),
+                    summary: Some(Arc::from("Different reworded terminal summary")),
                     stats: None,
                     claude_stop_task_id: None,
                 },
@@ -20551,8 +20551,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     status: crate::providers::live_progress::NormalizedItemStatus::Failed,
                     child_started: true,
                     agent_type: Some("worker".to_string()),
-                    description: Some("Worker".to_string()),
-                    summary: Some("Conflicting second terminal".to_string()),
+                    description: Some(Arc::from("Worker")),
+                    summary: Some(Arc::from("Conflicting second terminal")),
                     stats: None,
                     claude_stop_task_id: None,
                 },
@@ -20602,6 +20602,36 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_subagent_text_handles_oversized_multibyte_and_strict_markers() {
+        let secret = "amber-harbor-lantern-9472";
+        let known = super::KnownSecrets::holding(&[secret]);
+        let oversized = format!("{} {} {}", "d".repeat(232), secret, "z".repeat(65_536));
+        let sanitized_oversized =
+            super::sanitize_subagent_text(&known, &oversized).expect("sanitized oversized");
+        assert_eq!(sanitized_oversized, format!("{} …", "d".repeat(232)));
+        assert!(!sanitized_oversized.contains(secret));
+        assert!(!sanitized_oversized.contains(&secret[..7]));
+        assert!(!sanitized_oversized.contains("[REDACT"));
+
+        let multibyte = format!("{}{}", "한😀".repeat(125), "끝");
+        let sanitized_mb =
+            super::sanitize_subagent_text(&known, &multibyte).expect("sanitized multibyte");
+        assert!(sanitized_mb.ends_with('…'));
+        assert_eq!(sanitized_mb.chars().count(), 241);
+        assert_eq!(sanitized_mb, format!("{}…", "한😀".repeat(120)));
+
+        let exact_marker = format!("{}[REDACTED sha256:0123456789ab]", "a".repeat(235));
+        let sanitized_exact =
+            super::sanitize_subagent_text(&known, &exact_marker).expect("sanitized exact marker");
+        assert_eq!(sanitized_exact, format!("{}…", "a".repeat(235)));
+
+        let malformed_marker = format!("{}[REDACTED sha256:ZZZZZZZZZZZZ]", "a".repeat(235));
+        let sanitized_malformed = super::sanitize_subagent_text(&known, &malformed_marker)
+            .expect("sanitized malformed marker");
+        assert_eq!(sanitized_malformed, format!("{}[REDA…", "a".repeat(235)));
     }
 
     #[test]

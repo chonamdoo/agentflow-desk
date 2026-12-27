@@ -1527,7 +1527,7 @@ printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"
         Method::POST,
         "/api/sessions",
         Some(json!({
-            "provider": "codex",
+            "provider": SupportedProvider::Codex.id(),
             "text": "Run boundary check",
             "cwd": repo_dir.display().to_string()
         })),
@@ -1550,10 +1550,13 @@ printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"
         .find(|item| item["kind"] == "subagent")
         .expect("subagent item");
     assert!(sub.get("prompt").is_none());
+    let expected_desc = format!("{} …", "d".repeat(232));
+    let expected_summary = format!("{} …", "s".repeat(232));
     let desc = sub["description"].as_str().expect("description");
     let sum = sub["summary"].as_str().expect("summary");
-    assert!(desc.ends_with('…'));
-    assert!(sum.ends_with('…'));
+    assert_eq!(desc, expected_desc);
+    assert_eq!(sum, expected_summary);
+    assert!(!desc.contains("[REDACT") && !sum.contains("[REDACT"));
     assert!(!desc.contains(secret) && !desc.contains(secret_prefix));
     assert!(!sum.contains(secret) && !sum.contains(secret_prefix));
 
@@ -1564,7 +1567,8 @@ printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":10,\"
         .find(|t| t["id"] == "child-bnd")
         .expect("child thread");
     let title = child_thread["title"].as_str().expect("thread title");
-    assert!(title.ends_with('…'));
+    assert_eq!(title, expected_desc);
+    assert!(!title.contains("[REDACT"));
     assert!(!title.contains(secret) && !title.contains(secret_prefix));
 
     let (detail_st, detail) = http_req_with_token(

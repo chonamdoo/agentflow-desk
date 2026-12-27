@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use af_desk_db::truncate_utf8_chars;
 use af_redact::{redact_sensitive_text_untruncated, strip_untrusted_control_and_bidi_chars};
@@ -13,6 +14,7 @@ const MAX_ID_CHARS: usize = 200;
 const MAX_TODO_ID_CHARS: usize = 128;
 const MAX_TODO_TEXT_CHARS: usize = 280;
 const MAX_AGENT_TYPE_CHARS: usize = 96;
+const MAX_RAW_SUBAGENT_TEXT_CHARS: usize = 4_096;
 const MAX_TODO_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,8 +142,8 @@ pub enum NormalizedProgressEvent {
         status: NormalizedItemStatus,
         child_started: bool,
         agent_type: Option<String>,
-        description: Option<String>,
-        summary: Option<String>,
+        description: Option<Arc<str>>,
+        summary: Option<Arc<str>>,
         stats: Option<NormalizedSubagentStats>,
         claude_stop_task_id: Option<String>,
     },
@@ -166,7 +168,7 @@ enum PendingClaudeTodoOp {
 struct TrackedClaudeSubagent {
     parent_child_id: Option<String>,
     agent_type: Option<String>,
-    description: Option<String>,
+    description: Option<Arc<str>>,
     started: bool,
 }
 
@@ -445,6 +447,7 @@ impl LiveProgressParser {
         let item_val = Value::Object(item.clone());
         let fallback_agent_type = extract_agent_type(&item_val);
         let fallback_description = extract_description(&item_val);
+        let mut fallback_summary: Option<Option<Arc<str>>> = None;
 
         for child_id in child_ids {
             let state_val = agents_states.and_then(|states| states.get(&child_id));
@@ -465,9 +468,11 @@ impl LiveProgressParser {
                 .and_then(extract_description)
                 .or_else(|| fallback_description.clone());
             let summary = if status.is_terminal() {
-                state_val
-                    .and_then(extract_summary)
-                    .or_else(|| extract_summary(&item_val))
+                state_val.and_then(extract_summary).or_else(|| {
+                    fallback_summary
+                        .get_or_insert_with(|| extract_summary(&item_val))
+                        .clone()
+                })
             } else {
                 None
             };
@@ -1196,15 +1201,16 @@ fn first_display_text(val: &Value, keys: &[&str], max_chars: usize) -> Option<St
     })
 }
 
-fn non_empty_raw_text(raw: &str) -> Option<String> {
-    let cleaned = strip_untrusted_control_and_bidi_chars(raw, false);
+fn non_empty_raw_text(raw: &str) -> Option<Arc<str>> {
+    let bounded = truncate_utf8_chars(raw, MAX_RAW_SUBAGENT_TEXT_CHARS);
+    let cleaned = strip_untrusted_control_and_bidi_chars(bounded, false);
     if cleaned.trim().is_empty() {
         return None;
     }
-    Some(raw.to_string())
+    Some(Arc::from(bounded))
 }
 
-fn first_raw_text(val: &Value, keys: &[&str]) -> Option<String> {
+fn first_raw_text(val: &Value, keys: &[&str]) -> Option<Arc<str>> {
     keys.iter().find_map(|key| {
         val.get(*key)
             .and_then(Value::as_str)
@@ -1358,11 +1364,11 @@ fn extract_agent_type(val: &Value) -> Option<String> {
     )
 }
 
-fn extract_description(val: &Value) -> Option<String> {
+fn extract_description(val: &Value) -> Option<Arc<str>> {
     first_raw_text(val, &["description", "title", "nickname", "name"])
 }
 
-fn extract_summary(val: &Value) -> Option<String> {
+fn extract_summary(val: &Value) -> Option<Arc<str>> {
     first_raw_text(val, &["summary", "message"])
 }
 
@@ -2049,5 +2055,52 @@ mod tests {
                 panic!("expected subagent")
             }
         }
+    }
+
+    #[test]
+    fn oversized_subagent_text_is_capped_and_shared_across_codex_children() {
+        let mut parser = LiveProgressParser::new(StreamDialect::CodexJsonl);
+        let secret = "amber-harbor-lantern-9472";
+        let big_desc = format!("{} {} {}", "d".repeat(232), secret, "x".repeat(65_536));
+        let big_summary = format!("{} {} {}", "s".repeat(232), secret, "y".repeat(65_536));
+        let events = parser.observe_value(&json!({
+            "type": "item.completed",
+            "item": {
+                "id": "wait-big",
+                "type": "collab_agent_tool_call",
+                "tool": "wait",
+                "status": "completed",
+                "receiver_thread_ids": ["child-1", "child-2"],
+                "description": big_desc,
+                "summary": big_summary,
+                "agents_states": {
+                    "child-1": { "status": "completed" },
+                    "child-2": { "status": "completed" }
+                }
+            }
+        }));
+        assert_eq!(events.len(), 2);
+        let (desc_a, sum_a) = match &events[0] {
+            NormalizedProgressEvent::Subagent {
+                description: Some(d),
+                summary: Some(s),
+                ..
+            } => (d, s),
+            _ => panic!("expected subagent with description and summary"),
+        };
+        let (desc_b, sum_b) = match &events[1] {
+            NormalizedProgressEvent::Subagent {
+                description: Some(d),
+                summary: Some(s),
+                ..
+            } => (d, s),
+            _ => panic!("expected subagent with description and summary"),
+        };
+        assert_eq!(desc_a.chars().count(), MAX_RAW_SUBAGENT_TEXT_CHARS);
+        assert_eq!(sum_a.chars().count(), MAX_RAW_SUBAGENT_TEXT_CHARS);
+        assert!(desc_a.contains(secret));
+        assert!(sum_a.contains(secret));
+        assert!(Arc::ptr_eq(desc_a, desc_b));
+        assert!(Arc::ptr_eq(sum_a, sum_b));
     }
 }
