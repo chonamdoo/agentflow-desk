@@ -2800,6 +2800,17 @@ pub async fn handle(
                 body.get("startMeta").or_else(|| body.get("start_meta")),
             );
         crate::policy_shadow::strip_client_policy_start_meta(&mut body_create);
+        let is_mobile_standard_create = ctx.actor == crate::http_primitives::SCOPE_MOBILE_STANDARD
+            || ctx.actor.starts_with("mobile:standard:");
+        let create_actor_label = ctx.actor.to_string();
+        let create_mobile_device_id = if is_mobile_standard_create {
+            ctx.bearer_token
+                .and_then(|token| ctx.b2.verify_cds_token(token))
+                .filter(|v| v.scope == crate::http_primitives::SCOPE_MOBILE_STANDARD)
+                .map(|v| v.session_id)
+        } else {
+            None
+        };
         let provider_update_create = Arc::clone(&ctx.state.env.provider_update);
         let resolved_res = run_db(ctx.db, move |db| {
             if has_initial_turn
@@ -2875,6 +2886,29 @@ pub async fn handle(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            if is_mobile_standard_create
+                && explicit_req_account.is_some()
+                && !af_desk_db::read_mobile_allow_conversation_account_switch_from_dir(&data_dir)
+            {
+                let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+                    actor_kind: &create_actor_label,
+                    device_id: create_mobile_device_id.as_deref(),
+                    provider: &norm_prov,
+                    account_id: explicit_req_account.as_deref(),
+                    project_id,
+                    session_id: None,
+                    action: "session_create_account_select",
+                    outcome: "denied",
+                    reason_code: Some("mobile_account_switch_forbidden"),
+                    auth_generation: None,
+                });
+                return Err(DbError::Forbidden {
+                    code: "mobile_account_switch_forbidden",
+                    message:
+                        "Mobile conversation account switching is not permitted for this session"
+                            .to_string(),
+                });
+            }
             let project_default_account = project_id
                 .and_then(|pid| db.get_project(pid).ok())
                 .and_then(|proj| proj.default_accounts.get(&norm_prov).cloned());

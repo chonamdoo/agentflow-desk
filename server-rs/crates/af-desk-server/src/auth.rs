@@ -388,6 +388,7 @@ pub type LiveSurfaceTicketVerifier<'a> =
     &'a dyn Fn(&str, &str, Option<&str>, Option<&str>) -> Option<String>;
 pub type CdsBearerVerifier<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
 pub type AttachCookieVerifier<'a> = &'a dyn Fn(&str) -> Option<VerifiedAttachSession>;
+pub type MobileAccountManagementVerifier<'a> = &'a dyn Fn() -> bool;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum IngressMode {
@@ -407,6 +408,7 @@ pub struct AuthVerifiers<'a> {
     pub live_surface_ticket: Option<LiveSurfaceTicketVerifier<'a>>,
     pub cds_bearer: Option<CdsBearerVerifier<'a>>,
     pub attach_cookie: Option<AttachCookieVerifier<'a>>,
+    pub mobile_account_management: Option<MobileAccountManagementVerifier<'a>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -834,8 +836,15 @@ pub fn authorize_request_with_verifiers_and_mode(
                 .cds_bearer
                 .and_then(|verify| verify(bearer, &normalized_host))
         {
-            if is_cds_denied_path(&parts.method, &decoded_path, &scope)
-                || is_session_todos_request_denied(parts.uri.path(), &decoded_path)
+            let allow_mobile_account_management = scope == "mobile:standard"
+                && matches_path_prefix(&decoded_path, "/api/provider-accounts")
+                && verifiers.mobile_account_management.is_some_and(|f| f());
+            if is_cds_denied_path_with_flags(
+                &parts.method,
+                &decoded_path,
+                &scope,
+                allow_mobile_account_management,
+            ) || is_session_todos_request_denied(parts.uri.path(), &decoded_path)
             {
                 let (code, message) = if scope == "qa:node" {
                     (
@@ -1231,6 +1240,15 @@ pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
 }
 
 pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
+    is_cds_denied_path_with_flags(method, path, scope, false)
+}
+
+pub fn is_cds_denied_path_with_flags(
+    method: &Method,
+    path: &str,
+    scope: &str,
+    allow_mobile_account_management: bool,
+) -> bool {
     let is_read = *method == Method::GET || *method == Method::HEAD;
     if scope == "qa:node" {
         let allowed =
@@ -1260,10 +1278,18 @@ pub fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return true;
     }
     if !is_read && matches_path_prefix(path, "/api/provider-accounts") {
-        return true;
+        let allowed_mgmt = scope == "mobile:standard" && allow_mobile_account_management;
+        if !allowed_mgmt {
+            return true;
+        }
     }
     if is_provider_account_host_only_read_path(path) {
-        return true;
+        let allowed_impact = scope == "mobile:standard"
+            && allow_mobile_account_management
+            && is_provider_account_impact_path(path);
+        if !allowed_impact {
+            return true;
+        }
     }
     if !is_read && matches_path_prefix(path, "/api/qa-evidence") {
         return true;
@@ -1422,6 +1448,16 @@ fn is_live_surface_mutation_path(method: &Method, path: &str) -> bool {
             .is_some_and(|id| !id.is_empty() && !id.contains('/'));
     }
     false
+}
+
+fn is_provider_account_impact_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/provider-accounts/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    matches!(parts.next(), Some(id) if !id.is_empty() && id != "active-env")
+        && matches!(parts.next(), Some("impact"))
+        && parts.next().is_none()
 }
 
 fn is_provider_account_host_only_read_path(path: &str) -> bool {
@@ -2167,6 +2203,42 @@ mod cds_denied_path_tests {
             "/api/sessions/sess-1/switch-account",
             "mobile:readonly"
         ));
+        for (method, path) in [
+            (Method::POST, "/api/provider-accounts"),
+            (Method::PATCH, "/api/provider-accounts/acc-1"),
+            (Method::DELETE, "/api/provider-accounts/acc-1"),
+            (Method::POST, "/api/provider-accounts/reorder"),
+            (Method::POST, "/api/provider-accounts/probe-all"),
+            (Method::POST, "/api/provider-accounts/acc-1/probe"),
+            (Method::POST, "/api/provider-accounts/acc-1/login-command"),
+            (Method::POST, "/api/provider-accounts/acc-1/logout"),
+            (Method::GET, "/api/provider-accounts/acc-1/impact"),
+            (
+                Method::POST,
+                "/api/provider-accounts/login-sessions/att-1/callback",
+            ),
+        ] {
+            assert!(
+                !super::is_cds_denied_path_with_flags(&method, path, "mobile:standard", true),
+                "expected {method} {path} allowed for mobile:standard when opted in"
+            );
+            assert!(
+                super::is_cds_denied_path_with_flags(&method, path, "mobile:readonly", true),
+                "expected {method} {path} denied for mobile:readonly even when opted in"
+            );
+        }
+        assert!(super::is_cds_denied_path_with_flags(
+            &Method::GET,
+            "/api/provider-accounts/active-env",
+            "mobile:standard",
+            true
+        ));
+        assert!(super::is_cds_denied_path_with_flags(
+            &Method::GET,
+            "/api/providers/claude/update",
+            "mobile:standard",
+            true
+        ));
         assert!(is_cds_denied_path(
             &Method::POST,
             "/api/provider-accounts/acc-1/login-command",
@@ -2198,6 +2270,7 @@ mod cds_denied_path_tests {
                 live_surface_ticket: None,
                 cds_bearer: Some(&verify),
                 attach_cookie: None,
+                mobile_account_management: None,
             };
             let decision = super::authorize_request_with_verifiers_and_mode(
                 &parts,

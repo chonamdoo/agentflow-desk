@@ -82,6 +82,17 @@ pub struct ProviderLoginStartOptions {
     pub generation_reader: Option<AuthGenerationReader>,
     pub before_new_spawn: Option<BeforeNewSpawnHook>,
     pub verify_after_exit: Option<VerifyAfterExitHook>,
+    pub allow_mobile_device_code: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveLoopbackSession {
+    pub attempt_id: String,
+    pub account_id: String,
+    pub owner_session: String,
+    pub auth_generation: u64,
+    pub assigned_port: u16,
+    pub assigned_path: Option<String>,
 }
 
 pub trait ProviderLoginRunner: Send + Sync {
@@ -241,12 +252,21 @@ pub fn parse_login_command_request(
 }
 
 pub fn sanitize_response_for_actor(
-    mut resp: ProviderLoginSessionResponse,
+    resp: ProviderLoginSessionResponse,
     actor: &str,
 ) -> ProviderLoginSessionResponse {
-    if !actor.starts_with("desktop_owner:")
-        || resp.interaction != ProviderLoginInteraction::DeviceCode
-    {
+    sanitize_response_for_actor_with_device_code(resp, actor, false)
+}
+
+pub fn sanitize_response_for_actor_with_device_code(
+    mut resp: ProviderLoginSessionResponse,
+    actor: &str,
+    allow_mobile_device_code: bool,
+) -> ProviderLoginSessionResponse {
+    let device_code_allowed = actor.starts_with("desktop_owner:")
+        || (allow_mobile_device_code
+            && (actor == "mobile:standard" || actor.starts_with("mobile:standard:")));
+    if !device_code_allowed || resp.interaction != ProviderLoginInteraction::DeviceCode {
         resp.device_user_code = None;
     } else {
         resp.device_user_code = resp
@@ -387,6 +407,56 @@ fn detect_untrusted_http_url(cleaned: &str) -> bool {
     false
 }
 
+fn parse_loopback_listener_parts(candidate: &str) -> Option<(u16, String)> {
+    if candidate.contains('\\') {
+        return None;
+    }
+    let parsed = url::Url::parse(candidate).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let is_loopback_host = match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.octets() == [127, 0, 0, 1],
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        _ => false,
+    };
+    if !is_loopback_host {
+        return None;
+    }
+    let port = parsed.port().filter(|&p| p > 0)?;
+    let path = parsed.path();
+    if !path.starts_with('/') || path.starts_with("//") || path.contains("..") {
+        return None;
+    }
+    Some((port, path.to_owned()))
+}
+
+fn extract_loopback_listener_from_line(cleaned: &str) -> Option<(u16, String)> {
+    let lower = cleaned.to_ascii_lowercase();
+    for (idx, _) in lower.match_indices("https://") {
+        let candidate = slice_http_url_candidate(&cleaned[idx..]);
+        if let Ok(parsed) = url::Url::parse(candidate) {
+            for (k, v) in parsed.query_pairs() {
+                if (k == "redirect_uri" || k == "callback_url")
+                    && let Some(found) = parse_loopback_listener_parts(&v)
+                {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    for (idx, _) in lower.match_indices("http://") {
+        let candidate = slice_http_url_candidate(&cleaned[idx..]);
+        if let Some(found) = parse_loopback_listener_parts(candidate) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn has_diagnostic_code_prefix(lower_before: &str) -> bool {
     if let Some(prev_ch) = lower_before.chars().next_back()
         && !prev_ch.is_whitespace()
@@ -488,6 +558,7 @@ struct OutputScanState {
     pending_line: String,
     line_overflowed: bool,
     untrusted_url_detected: bool,
+    loopback_listener: Option<(u16, String)>,
 }
 
 impl OutputScanState {
@@ -498,10 +569,11 @@ impl OutputScanState {
             pending_line: String::new(),
             line_overflowed: false,
             untrusted_url_detected: false,
+            loopback_listener: None,
         }
     }
 
-    fn push_bytes(&mut self, chunk: &[u8]) -> (Option<String>, bool) {
+    fn push_bytes(&mut self, chunk: &[u8]) -> (Option<String>, Option<(u16, String)>, bool) {
         if self.buf.len() < PROVIDER_LOGIN_MAX_OUTPUT_BYTES {
             let room = PROVIDER_LOGIN_MAX_OUTPUT_BYTES - self.buf.len();
             let take = chunk.len().min(room);
@@ -514,11 +586,15 @@ impl OutputScanState {
         }
         let text = String::from_utf8_lossy(chunk);
         let mut device_code = None;
+        let mut listener = None;
         for ch in text.chars() {
             if matches!(ch, '\n' | '\r') {
-                let (code, bad_url) = self.flush_line();
+                let (code, found_listener, bad_url) = self.flush_line();
                 if device_code.is_none() {
                     device_code = code;
+                }
+                if listener.is_none() {
+                    listener = found_listener;
                 }
                 if bad_url {
                     self.untrusted_url_detected = true;
@@ -536,32 +612,41 @@ impl OutputScanState {
                 }
             }
         }
-        (device_code, self.untrusted_url_detected)
+        (device_code, listener, self.untrusted_url_detected)
     }
 
-    fn finish(&mut self) -> (Option<String>, bool, String) {
-        let (code, bad_url) = self.flush_line();
+    fn finish(&mut self) -> (Option<String>, Option<(u16, String)>, bool, String) {
+        let (code, listener, bad_url) = self.flush_line();
         if bad_url {
             self.untrusted_url_detected = true;
         }
         let captured = String::from_utf8_lossy(&self.buf).into_owned();
-        (code, self.untrusted_url_detected, captured)
+        (code, listener, self.untrusted_url_detected, captured)
     }
 
-    fn flush_line(&mut self) -> (Option<String>, bool) {
+    fn flush_line(&mut self) -> (Option<String>, Option<(u16, String)>, bool) {
         let overflowed = std::mem::take(&mut self.line_overflowed);
         if self.pending_line.is_empty() {
-            return (None, false);
+            return (None, None, false);
         }
         let raw = std::mem::take(&mut self.pending_line);
         let cleaned = strip_ansi_escape_sequences(&raw);
         let bad_url = detect_untrusted_http_url(&cleaned);
+        let listener = if bad_url || overflowed {
+            None
+        } else {
+            let found = extract_loopback_listener_from_line(&cleaned);
+            if self.loopback_listener.is_none() {
+                self.loopback_listener = found.clone();
+            }
+            found
+        };
         let code = if bad_url || overflowed {
             None
         } else {
             extract_device_user_code_from_line(&cleaned)
         };
-        (code, bad_url)
+        (code, listener, bad_url)
     }
 }
 
@@ -583,35 +668,53 @@ where
             match reader.read(&mut chunk).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let (maybe_code, bad_url) = scanner.push_bytes(&chunk[..n]);
+                    let (maybe_code, maybe_listener, bad_url) = scanner.push_bytes(&chunk[..n]);
                     if bad_url {
                         untrusted_tx.send_replace(true);
-                    } else if let Some(code) = maybe_code {
+                    } else if maybe_code.is_some() || maybe_listener.is_some() {
                         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(rec) = guard.attempts.get_mut(&attempt_id)
                             && !rec.state.is_terminal()
                             && rec.state == ProviderLoginAttemptState::AwaitingUser
-                            && rec.device_user_code.is_none()
                         {
-                            rec.interaction = ProviderLoginInteraction::DeviceCode;
-                            rec.device_user_code = Some(code);
+                            if let Some((port, path)) = maybe_listener
+                                && rec.assigned_loopback_port.is_none()
+                            {
+                                rec.assigned_loopback_port = Some(port);
+                                rec.assigned_loopback_path = Some(path);
+                            }
+                            if let Some(code) = maybe_code
+                                && rec.device_user_code.is_none()
+                            {
+                                rec.interaction = ProviderLoginInteraction::DeviceCode;
+                                rec.device_user_code = Some(code);
+                            }
                         }
                     }
                 }
             }
         }
-        let (maybe_code, bad_url, captured) = scanner.finish();
+        let (maybe_code, maybe_listener, bad_url, captured) = scanner.finish();
         if bad_url {
             untrusted_tx.send_replace(true);
-        } else if let Some(code) = maybe_code {
+        } else if maybe_code.is_some() || maybe_listener.is_some() {
             let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rec) = guard.attempts.get_mut(&attempt_id)
                 && !rec.state.is_terminal()
                 && rec.state == ProviderLoginAttemptState::AwaitingUser
-                && rec.device_user_code.is_none()
             {
-                rec.interaction = ProviderLoginInteraction::DeviceCode;
-                rec.device_user_code = Some(code);
+                if let Some((port, path)) = maybe_listener
+                    && rec.assigned_loopback_port.is_none()
+                {
+                    rec.assigned_loopback_port = Some(port);
+                    rec.assigned_loopback_path = Some(path);
+                }
+                if let Some(code) = maybe_code
+                    && rec.device_user_code.is_none()
+                {
+                    rec.interaction = ProviderLoginInteraction::DeviceCode;
+                    rec.device_user_code = Some(code);
+                }
             }
         }
         captured
@@ -711,6 +814,9 @@ struct AttemptRecord {
     expires_at: String,
     deadline: Instant,
     device_user_code: Option<String>,
+    assigned_loopback_port: Option<u16>,
+    assigned_loopback_path: Option<String>,
+    allow_device_code: bool,
     reason_code: Option<String>,
     message: Option<String>,
     recheck_required: Option<bool>,
@@ -964,6 +1070,60 @@ impl ProviderLoginSessionManager {
         self.poll_interval_ms
     }
 
+    pub fn active_loopback_session(
+        &self,
+        attempt_id: &str,
+    ) -> Result<ActiveLoopbackSession, ProviderLoginError> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = inner.sweep_expired(now);
+        let rec = inner
+            .attempts
+            .get(attempt_id)
+            .ok_or(ProviderLoginError::NotFound)?;
+        if rec.state.is_terminal() {
+            return Err(ProviderLoginError::Conflict("login_session_not_active"));
+        }
+        let assigned_port =
+            rec.assigned_loopback_port
+                .filter(|&p| p > 0)
+                .ok_or(ProviderLoginError::Conflict(
+                    "callback_listener_unavailable",
+                ))?;
+        Ok(ActiveLoopbackSession {
+            attempt_id: rec.attempt_id.clone(),
+            account_id: rec.account_id.clone(),
+            owner_session: rec.owner_session.clone(),
+            auth_generation: rec.auth_generation,
+            assigned_port,
+            assigned_path: rec.assigned_loopback_path.clone(),
+        })
+    }
+
+    pub fn set_attempt_loopback_listener(
+        &self,
+        attempt_id: &str,
+        port: u16,
+        expected_path: Option<String>,
+    ) -> Result<(), ProviderLoginError> {
+        if port == 0 {
+            return Err(ProviderLoginError::Conflict(
+                "callback_listener_unavailable",
+            ));
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rec = inner
+            .attempts
+            .get_mut(attempt_id)
+            .ok_or(ProviderLoginError::NotFound)?;
+        if rec.state.is_terminal() {
+            return Err(ProviderLoginError::Conflict("login_session_not_active"));
+        }
+        rec.assigned_loopback_port = Some(port);
+        rec.assigned_loopback_path = expected_path;
+        Ok(())
+    }
+
     pub async fn start(
         &self,
         ctx: ProviderLoginStartContext,
@@ -977,6 +1137,7 @@ impl ProviderLoginSessionManager {
                 generation_reader,
                 before_new_spawn: None,
                 verify_after_exit: None,
+                allow_mobile_device_code: false,
             },
         )
         .await
@@ -992,6 +1153,7 @@ impl ProviderLoginSessionManager {
             generation_reader,
             before_new_spawn,
             verify_after_exit,
+            allow_mobile_device_code,
         } = options;
         let now = Instant::now();
         let (expired_reaps, stale_reap, placeholder_or_done) = {
@@ -1011,9 +1173,10 @@ impl ProviderLoginSessionManager {
                 if let Some(existing_id) = inner.by_request_id.get(&dedup_key).cloned()
                     && let Some(existing) = inner.attempts.get(&existing_id)
                 {
-                    let resp = sanitize_response_for_actor(
+                    let resp = sanitize_response_for_actor_with_device_code(
                         existing.to_response(Some(true)),
                         &ctx.owner_session,
+                        existing.allow_device_code,
                     );
                     (expired, None, Ok(Err(resp)))
                 } else {
@@ -1039,9 +1202,10 @@ impl ProviderLoginSessionManager {
                                 "login_already_in_progress",
                             )));
                         } else {
-                            let resp = sanitize_response_for_actor(
+                            let resp = sanitize_response_for_actor_with_device_code(
                                 active.to_response(Some(true)),
                                 &ctx.owner_session,
+                                active.allow_device_code,
                             );
                             early_done = Some(Ok(Err(resp)));
                         }
@@ -1064,6 +1228,9 @@ impl ProviderLoginSessionManager {
                             expires_at: format_expiry(self.ttl),
                             deadline: now + self.ttl,
                             device_user_code: None,
+                            assigned_loopback_port: None,
+                            assigned_loopback_path: None,
+                            allow_device_code: allow_mobile_device_code,
                             reason_code: None,
                             message: None,
                             recheck_required: None,
@@ -1198,9 +1365,10 @@ impl ProviderLoginSessionManager {
                 rec.has_watcher = true;
                 let _ = rec.transition_to(ProviderLoginAttemptState::AwaitingUser);
                 deadline = rec.deadline;
-                Some(sanitize_response_for_actor(
+                Some(sanitize_response_for_actor_with_device_code(
                     rec.to_response(Some(false)),
                     &ctx.owner_session,
+                    rec.allow_device_code,
                 ))
             }
         };
@@ -1277,9 +1445,10 @@ impl ProviderLoginSessionManager {
                 }
                 Some(rec) => (
                     None,
-                    Ok(sanitize_response_for_actor(
+                    Ok(sanitize_response_for_actor_with_device_code(
                         rec.to_response(None),
                         owner_session,
+                        rec.allow_device_code,
                     )),
                 ),
             };
@@ -1339,9 +1508,10 @@ impl ProviderLoginSessionManager {
                         Err(ProviderLoginError::StaleAttempt)
                     } else {
                         let rec = inner.attempts.get(attempt_id).expect("attempt present");
-                        Ok(sanitize_response_for_actor(
+                        Ok(sanitize_response_for_actor_with_device_code(
                             rec.to_response(None),
                             owner_session,
+                            rec.allow_device_code,
                         ))
                     };
                     (reap_target, outcome)
@@ -2309,6 +2479,7 @@ mod tests {
                     generation_reader: None,
                     before_new_spawn: Some(make_hook(Arc::clone(&bumps), 2)),
                     verify_after_exit: None,
+                    allow_mobile_device_code: false,
                 },
             )
             .await
@@ -2324,6 +2495,7 @@ mod tests {
                     generation_reader: None,
                     before_new_spawn: Some(make_hook(Arc::clone(&bumps), 3)),
                     verify_after_exit: None,
+                    allow_mobile_device_code: false,
                 },
             )
             .await
@@ -2341,6 +2513,7 @@ mod tests {
                     generation_reader: None,
                     before_new_spawn: Some(make_hook(Arc::clone(&bumps), 4)),
                     verify_after_exit: None,
+                    allow_mobile_device_code: false,
                 },
             )
             .await
@@ -2694,13 +2867,13 @@ mod tests {
         }
         let mut long_scan = OutputScanState::new();
         let long_payload = format!("{} http://evil.com/login", "a".repeat(1200));
-        let (_, bad_during) = long_scan.push_bytes(long_payload.as_bytes());
-        let (_, bad_after, _) = long_scan.finish();
+        let (_, _, bad_during) = long_scan.push_bytes(long_payload.as_bytes());
+        let (_, _, bad_after, _) = long_scan.finish();
         assert!(bad_during || bad_after, "long line bypass not caught");
 
         let mut split_scan = OutputScanState::new();
         let split_payload = format!("{} http://evil.com/login\n", "b".repeat(1018));
-        let (_, bad_split) = split_scan.push_bytes(split_payload.as_bytes());
+        let (_, _, bad_split) = split_scan.push_bytes(split_payload.as_bytes());
         assert!(bad_split, "boundary-spanning untrusted URL not caught");
 
         assert_eq!(
@@ -2778,6 +2951,7 @@ mod tests {
                             }
                         })
                     })),
+                    allow_mobile_device_code: false,
                 },
             )
             .await

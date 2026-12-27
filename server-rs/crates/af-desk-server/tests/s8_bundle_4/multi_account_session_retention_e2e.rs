@@ -2958,3 +2958,556 @@ exit 0
         "secret leaked in server stderr"
     );
 }
+
+#[tokio::test]
+async fn mobile_m_acc_02_permission_gate_and_session_create_bypass_fix() {
+    use af_desk_server::providers::SupportedProvider;
+
+    let fx = ServerFx::start("m-acc-02-gate", &[]).await;
+    let pid_a = fx.create_project("Mobile Acc A", "proj-a").await;
+    let _pid_b = fx.create_project("Mobile Acc B", "proj-b").await;
+
+    let providers: Vec<&str> = SupportedProvider::ALL.iter().map(|p| p.id()).collect();
+    assert!(providers.len() >= 3, "expected all registered providers");
+
+    let mut primary_sessions = Vec::new();
+    for prov in &providers {
+        let a1 = format!("acc-{prov}-p1");
+        let a2 = format!("acc-{prov}-p2");
+        fx.create_account(&a1, prov, &format!("{prov} One")).await;
+        fx.create_account(&a2, prov, &format!("{prov} Two")).await;
+
+        let (ro_st, reordered) = fx
+            .api(
+                Method::POST,
+                "/api/provider-accounts/reorder",
+                Some(json!({ "orderedIds": [a2, a1] })),
+            )
+            .await;
+        assert_eq!(ro_st, StatusCode::OK, "{prov}: {reordered}");
+        let matching_ids: Vec<&str> = reordered["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .filter(|row| row["account"]["providerKind"] == *prov)
+            .filter_map(|row| row["account"]["id"].as_str())
+            .collect();
+        assert_eq!(matching_ids, vec![a2.as_str(), a1.as_str()], "{prov}");
+
+        let sid = fx.create_session(&pid_a, prov, Some(&a1)).await["sessionId"]
+            .as_str()
+            .expect("sessionId")
+            .to_string();
+        primary_sessions.push((*prov, a1, a2, sid));
+    }
+
+    let (std_tok, _) = fx
+        .pair_mobile("m-acc-std", "mobile:standard", &[&pid_a])
+        .await;
+    let (ro_tok, _) = fx
+        .pair_mobile("m-acc-ro", "mobile:readonly", &[&pid_a])
+        .await;
+
+    let (s_st, s_body) = fx
+        .api_bearer(Method::GET, "/api/settings", None, &std_tok)
+        .await;
+    assert_eq!(s_st, StatusCode::OK, "{s_body}");
+    assert_eq!(s_body["mobile"]["allowAccountManagement"], false);
+    assert_eq!(s_body["mobile"]["allowConversationAccountSwitch"], false);
+
+    let (dev_st, dev_body) = fx
+        .api_bearer(Method::GET, "/api/mobile/devices", None, &std_tok)
+        .await;
+    assert_eq!(dev_st, StatusCode::OK, "{dev_body}");
+    assert_eq!(dev_body["mobile"]["allowAccountManagement"], false);
+    assert_eq!(dev_body["mobile"]["allowConversationAccountSwitch"], false);
+
+    let (list_st, list_body) = fx
+        .api_bearer(Method::GET, "/api/provider-accounts", None, &std_tok)
+        .await;
+    assert_eq!(list_st, StatusCode::OK, "{list_body}");
+    assert_eq!(list_body["mobileAllowAccountManagement"], false);
+
+    let (self_en_st, self_en_err) = fx
+        .api_bearer(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "mobile": { "allowAccountManagement": true } })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(self_en_st, StatusCode::FORBIDDEN, "{self_en_err}");
+    assert_eq!(self_en_err["error"]["code"], "owner_required");
+
+    for (prov, _a1, a2, sid) in &primary_sessions {
+        let (cr_st, cr_err) = fx
+            .api_bearer(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": pid_a,
+                    "role": "agent",
+                    "provider": prov,
+                    "accountId": a2,
+                    "purpose": "bypass check"
+                })),
+                &std_tok,
+            )
+            .await;
+        assert_eq!(cr_st, StatusCode::FORBIDDEN, "{prov}: {cr_err}");
+        assert_eq!(cr_err["error"]["code"], "mobile_account_switch_forbidden");
+
+        let (sw_st, sw_err) = fx
+            .api_bearer(
+                Method::POST,
+                &format!("/api/sessions/{sid}/switch-account"),
+                Some(json!({ "accountId": a2 })),
+                &std_tok,
+            )
+            .await;
+        assert_eq!(sw_st, StatusCode::FORBIDDEN, "{prov}: {sw_err}");
+        assert_eq!(sw_err["error"]["code"], "mobile_account_switch_forbidden");
+    }
+
+    let (cb_off_st, cb_off_err) = fx
+        .api_bearer(
+            Method::POST,
+            "/api/provider-accounts/login-sessions/att-missing/callback",
+            Some(json!({ "code": "blocked-code" })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(cb_off_st, StatusCode::FORBIDDEN, "{cb_off_err}");
+    assert_eq!(cb_off_err["error"]["code"], "forbidden");
+
+    let (en_sw_st, en_sw_body) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "mobile": { "allowConversationAccountSwitch": true } })),
+        )
+        .await;
+    assert_eq!(en_sw_st, StatusCode::OK, "{en_sw_body}");
+    assert_eq!(en_sw_body["mobile"]["allowConversationAccountSwitch"], true);
+
+    for (prov, _a1, a2, sid) in &primary_sessions {
+        let (cr_st, cr_body) = fx
+            .api_bearer(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": pid_a,
+                    "role": "agent",
+                    "provider": prov,
+                    "accountId": a2,
+                    "purpose": "allowed explicit create"
+                })),
+                &std_tok,
+            )
+            .await;
+        assert_eq!(cr_st, StatusCode::CREATED, "{prov}: {cr_body}");
+
+        let (sw_st, sw_body) = fx
+            .api_bearer(
+                Method::POST,
+                &format!("/api/sessions/{sid}/switch-account"),
+                Some(json!({ "accountId": a2 })),
+                &std_tok,
+            )
+            .await;
+        assert_eq!(sw_st, StatusCode::OK, "{prov}: {sw_body}");
+        assert_eq!(sw_body["accountId"], *a2);
+
+        let (ro_sw_st, ro_sw_err) = fx
+            .api_bearer(
+                Method::POST,
+                &format!("/api/sessions/{sid}/switch-account"),
+                Some(json!({ "accountId": a2 })),
+                &ro_tok,
+            )
+            .await;
+        assert_eq!(ro_sw_st, StatusCode::FORBIDDEN, "{prov}: {ro_sw_err}");
+        assert_eq!(ro_sw_err["error"]["code"], "forbidden");
+    }
+
+    let (en_am_st, en_am_body) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "mobile": { "allowAccountManagement": true } })),
+        )
+        .await;
+    assert_eq!(en_am_st, StatusCode::OK, "{en_am_body}");
+    assert_eq!(en_am_body["mobile"]["allowAccountManagement"], true);
+
+    let (dev2_st, dev2_body) = fx
+        .api_bearer(Method::GET, "/api/mobile/devices", None, &std_tok)
+        .await;
+    assert_eq!(dev2_st, StatusCode::OK, "{dev2_body}");
+    assert_eq!(dev2_body["mobile"]["allowAccountManagement"], true);
+
+    let (list2_st, list2_body) = fx
+        .api_bearer(Method::GET, "/api/provider-accounts", None, &std_tok)
+        .await;
+    assert_eq!(list2_st, StatusCode::OK, "{list2_body}");
+    assert_eq!(list2_body["mobileAllowAccountManagement"], true);
+
+    let first_prov = providers[0];
+    let mob_acc_id = format!("acc-mob-created-{first_prov}");
+    let (mc_st, mc_body) = fx
+        .api_bearer(
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": mob_acc_id,
+                "providerKind": first_prov,
+                "label": "Mobile Created",
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/{mob_acc_id}")
+            })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(mc_st, StatusCode::CREATED, "{mc_body}");
+
+    let (mp_st, mp_body) = fx
+        .api_bearer(
+            Method::PATCH,
+            &format!("/api/provider-accounts/{mob_acc_id}"),
+            Some(json!({ "label": "Mobile Updated" })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(mp_st, StatusCode::OK, "{mp_body}");
+
+    let (imp_st, imp_body) = fx
+        .api_bearer(
+            Method::GET,
+            &format!("/api/provider-accounts/{mob_acc_id}/impact"),
+            None,
+            &std_tok,
+        )
+        .await;
+    assert_eq!(imp_st, StatusCode::OK, "{imp_body}");
+
+    let (mr_st, mr_body) = fx
+        .api_bearer(
+            Method::POST,
+            "/api/provider-accounts/reorder",
+            Some(json!({ "orderedIds": [mob_acc_id] })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(mr_st, StatusCode::OK, "{mr_body}");
+
+    let (md_st, md_body) = fx
+        .api_bearer(
+            Method::DELETE,
+            &format!("/api/provider-accounts/{mob_acc_id}"),
+            None,
+            &std_tok,
+        )
+        .await;
+    assert_eq!(md_st, StatusCode::OK, "{md_body}");
+
+    for (method, path, body) in [
+        (Method::GET, "/api/provider-accounts/active-env", None),
+        (
+            Method::GET,
+            &format!("/api/providers/{first_prov}/update"),
+            None,
+        ),
+    ] {
+        let (st, err) = fx.api_bearer(method, path, body, &std_tok).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {err}");
+        assert_eq!(err["error"]["code"], "forbidden");
+    }
+
+    let (proj_st, proj_err) = fx
+        .api_bearer(
+            Method::PATCH,
+            &format!("/api/projects/{pid_a}"),
+            Some(json!({ "defaultAccounts": { first_prov: primary_sessions[0].1 } })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(proj_st, StatusCode::FORBIDDEN, "{proj_err}");
+    assert_eq!(proj_err["error"]["code"], "owner_required");
+
+    let target_acc = &primary_sessions[0].1;
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({ "id": "acc-ro-denied", "providerKind": first_prov, "label": "No" })),
+        ),
+        (
+            Method::PATCH,
+            &format!("/api/provider-accounts/{target_acc}"),
+            Some(json!({ "label": "No" })),
+        ),
+        (
+            Method::DELETE,
+            &format!("/api/provider-accounts/{target_acc}"),
+            None,
+        ),
+        (
+            Method::POST,
+            "/api/provider-accounts/reorder",
+            Some(json!({ "orderedIds": [target_acc] })),
+        ),
+        (
+            Method::GET,
+            &format!("/api/provider-accounts/{target_acc}/impact"),
+            None,
+        ),
+        (
+            Method::POST,
+            &format!("/api/provider-accounts/{target_acc}/login-command"),
+            Some(json!({ "action": "start", "requestId": "ro-req-1" })),
+        ),
+        (
+            Method::POST,
+            "/api/provider-accounts/login-sessions/att-missing/callback",
+            Some(json!({ "code": "ro-code" })),
+        ),
+    ] {
+        let (st, err) = fx.api_bearer(method, path, body, &ro_tok).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {err}");
+        assert_eq!(err["error"]["code"], "forbidden");
+    }
+}
+
+#[tokio::test]
+async fn mobile_m_acc_02_loopback_oauth_callback_relay_and_ssrf_guards() {
+    use af_desk_server::providers::SupportedProvider;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let provider = SupportedProvider::ALL
+        .into_iter()
+        .find(|p| p.account_capabilities().official_login)
+        .expect("at least one official_login provider");
+    let pid = provider.id();
+    let bin_name = provider.descriptor().binary_name;
+
+    let fx = ServerFx::start("m-acc-02-relay", &[]).await;
+    let project_id = fx.create_project("Relay Proj", "proj-a").await;
+    let acc_id = format!("acc-relay-{pid}");
+    fx.create_account(&acc_id, pid, "Relay Acc").await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let cb_port = listener.local_addr().expect("addr").port();
+    let wrong_port = cb_port.saturating_add(1).max(1025);
+
+    let received = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let received_bg = Arc::clone(&received);
+    let listener_task = tokio::spawn(async move {
+        for idx in 0..3 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0_u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first_line = req_text.lines().next().unwrap_or("").to_owned();
+            received_bg.lock().await.push(first_line);
+            let resp = if idx == 2 {
+                "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    write_exec(
+        &fx.sub(&format!("bin/{bin_name}")),
+        &format!("#!/bin/sh\necho 'Open http://127.0.0.1:{cb_port}/callback'\nsleep 30\n"),
+    );
+
+    let (en_st, en_body) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "mobile": { "allowAccountManagement": true } })),
+        )
+        .await;
+    assert_eq!(en_st, StatusCode::OK, "{en_body}");
+
+    let (std_tok, _) = fx
+        .pair_mobile("m-relay-std", "mobile:standard", &[&project_id])
+        .await;
+    let (ro_tok, _) = fx
+        .pair_mobile("m-relay-ro", "mobile:readonly", &[&project_id])
+        .await;
+
+    let (st_start, started) = fx
+        .api_bearer(
+            Method::POST,
+            &format!("/api/provider-accounts/{acc_id}/login-command"),
+            Some(json!({ "action": "start", "requestId": "relay-req-1" })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(st_start, StatusCode::OK, "{started}");
+    let attempt_id = started["attemptId"]
+        .as_str()
+        .expect("attemptId")
+        .to_string();
+
+    let relay_path = format!("/api/provider-accounts/login-sessions/{attempt_id}/callback");
+
+    let secret_code_1 = "fake-secret-code-relay-1";
+    let secret_state_1 = "fake-secret-state-relay-1";
+    let mut delivered = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let (st, body) = fx
+            .api_bearer(
+                Method::POST,
+                &relay_path,
+                Some(json!({
+                    "callbackUrl": format!("http://127.0.0.1:{cb_port}/callback?code={secret_code_1}&state={secret_state_1}")
+                })),
+                &std_tok,
+            )
+            .await;
+        if st == StatusCode::OK {
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["forwardedStatus"], 200);
+            let raw = serde_json::to_string(&body).unwrap_or_default();
+            assert!(!raw.contains(secret_code_1));
+            assert!(!raw.contains(secret_state_1));
+            delivered = true;
+            break;
+        }
+        assert_eq!(
+            body["error"]["code"], "callback_listener_unavailable",
+            "unexpected status={st}: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        delivered,
+        "loopback callback listener was not captured in time"
+    );
+
+    let secret_code_2 = "fake-secret-code-relay-2";
+    let secret_state_2 = "fake-secret-state-relay-2";
+    let (st_code, body_code) = fx
+        .api_bearer(
+            Method::POST,
+            &relay_path,
+            Some(json!({ "code": secret_code_2, "state": secret_state_2 })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(st_code, StatusCode::OK, "{body_code}");
+    assert_eq!(body_code["forwardedStatus"], 200);
+
+    for (payload, expected_status, expected_code, secret_probe) in [
+        (
+            json!({ "callbackUrl": format!("http://169.254.169.254:{cb_port}/callback?code=ssrf-probe-99") }),
+            StatusCode::BAD_REQUEST,
+            "callback_host_forbidden",
+            "ssrf-probe-99",
+        ),
+        (
+            json!({ "callbackUrl": format!("http://127.0.0.1:{wrong_port}/callback?code=wrong-port-99") }),
+            StatusCode::BAD_REQUEST,
+            "callback_port_mismatch",
+            "wrong-port-99",
+        ),
+        (
+            json!({ "callbackUrl": format!("https://127.0.0.1:{cb_port}/callback?code=scheme-probe-99") }),
+            StatusCode::BAD_REQUEST,
+            "callback_scheme_forbidden",
+            "scheme-probe-99",
+        ),
+    ] {
+        let (st, err) = fx
+            .api_bearer(Method::POST, &relay_path, Some(payload), &std_tok)
+            .await;
+        assert_eq!(st, expected_status, "{err}");
+        assert_eq!(err["error"]["code"], expected_code, "{err}");
+        let raw = serde_json::to_string(&err).unwrap_or_default();
+        assert!(!raw.contains(secret_probe), "secret echoed in error: {raw}");
+    }
+
+    let (st_unk, err_unk) = fx
+        .api_bearer(
+            Method::POST,
+            "/api/provider-accounts/login-sessions/att-does-not-exist/callback",
+            Some(json!({ "code": "unknown-probe-99" })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(st_unk, StatusCode::NOT_FOUND, "{err_unk}");
+    assert_eq!(err_unk["error"]["code"], "login_attempt_not_found");
+
+    let (st_ro, err_ro) = fx
+        .api_bearer(
+            Method::POST,
+            &relay_path,
+            Some(json!({ "code": "ro-probe-99" })),
+            &ro_tok,
+        )
+        .await;
+    assert_eq!(st_ro, StatusCode::FORBIDDEN, "{err_ro}");
+    assert_eq!(err_ro["error"]["code"], "forbidden");
+
+    let (st_redir, err_redir) = fx
+        .api_bearer(
+            Method::POST,
+            &relay_path,
+            Some(json!({ "code": "redir-probe-99" })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(st_redir, StatusCode::BAD_GATEWAY, "{err_redir}");
+    assert_eq!(err_redir["error"]["code"], "callback_relay_failed");
+    assert_eq!(err_redir["forwardedStatus"], 302);
+
+    let (st_cancel, _) = fx
+        .api_bearer(
+            Method::POST,
+            &format!("/api/provider-accounts/{acc_id}/login-command"),
+            Some(json!({ "action": "cancel", "attemptId": attempt_id })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(st_cancel, StatusCode::OK);
+
+    listener_task.abort();
+    let seen = received.lock().await.clone();
+    assert!(
+        seen.iter()
+            .any(|l| l.contains(&format!("code={secret_code_1}"))),
+        "first callback missing: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .any(|l| l.contains(&format!("code={secret_code_2}"))),
+        "second callback missing: {seen:?}"
+    );
+
+    let server_stderr = fs::read_to_string(fx.sub("server.stderr")).unwrap_or_default();
+    for secret in [
+        secret_code_1,
+        secret_state_1,
+        secret_code_2,
+        secret_state_2,
+        "ssrf-probe-99",
+        "wrong-port-99",
+        "scheme-probe-99",
+        "unknown-probe-99",
+        "redir-probe-99",
+    ] {
+        assert!(
+            !server_stderr.contains(secret),
+            "secret leaked in server stderr: {secret}"
+        );
+    }
+}

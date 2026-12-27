@@ -290,6 +290,19 @@ pub fn read_mobile_allow_conversation_account_switch_from_dir(data_dir: &Path) -
     read_mobile_allow_conversation_account_switch(&read_settings_json(data_dir))
 }
 
+pub fn read_mobile_allow_account_management(settings: &Value) -> bool {
+    settings
+        .get("mobile")
+        .and_then(Value::as_object)
+        .and_then(|mobile| mobile.get("allowAccountManagement"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+pub fn read_mobile_allow_account_management_from_dir(data_dir: &Path) -> bool {
+    read_mobile_allow_account_management(&read_settings_json(data_dir))
+}
+
 pub(crate) fn validate_mobile_settings_patch(patch: &Value) -> Result<(), DbError> {
     let Some(mobile) = patch.get("mobile") else {
         return Ok(());
@@ -297,10 +310,12 @@ pub(crate) fn validate_mobile_settings_patch(patch: &Value) -> Result<(), DbErro
     let obj = mobile
         .as_object()
         .ok_or_else(|| invalid_settings_patch("mobile must be a JSON object"))?;
-    if let Some(k) = obj
-        .keys()
-        .find(|k| k.as_str() != "allowConversationAccountSwitch")
-    {
+    if let Some(k) = obj.keys().find(|k| {
+        !matches!(
+            k.as_str(),
+            "allowConversationAccountSwitch" | "allowAccountManagement"
+        )
+    }) {
         return Err(invalid_settings_patch(format!(
             "Unknown mobile setting field '{k}'"
         )));
@@ -311,6 +326,14 @@ pub(crate) fn validate_mobile_settings_patch(patch: &Value) -> Result<(), DbErro
     {
         return Err(invalid_settings_patch(
             "mobile.allowConversationAccountSwitch must be a boolean",
+        ));
+    }
+    if obj
+        .get("allowAccountManagement")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(invalid_settings_patch(
+            "mobile.allowAccountManagement must be a boolean",
         ));
     }
     Ok(())
@@ -2908,7 +2931,8 @@ pub fn default_settings_json() -> Value {
             }
         },
         "mobile": {
-            "allowConversationAccountSwitch": false
+            "allowConversationAccountSwitch": false,
+            "allowAccountManagement": false
         },
         "compaction": {
             "idleCompactEnabled": false,
