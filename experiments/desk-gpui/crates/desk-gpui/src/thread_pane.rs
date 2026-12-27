@@ -11186,6 +11186,41 @@ fn compact_single_line(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn working_card_tool_text(item: &ThreadItemView) -> String {
+    let body = item.body.trim();
+    let notice = crate::backend::REDACTED_OUTPUT_NOTICE;
+    if body.contains(notice) {
+        return body.to_string();
+    }
+    let error_has_notice = item
+        .error_summary
+        .as_deref()
+        .is_some_and(|err| err.contains(notice));
+    if !error_has_notice {
+        return body.to_string();
+    }
+    if body.is_empty() {
+        notice.to_string()
+    } else {
+        format!("{body} · {notice}")
+    }
+}
+
+fn compact_preserving_redacted_notice(raw: &str, max_chars: usize) -> String {
+    let notice = crate::backend::REDACTED_OUTPUT_NOTICE;
+    let suffix = format!(" · {notice}");
+    if let Some(head) = raw.strip_suffix(&suffix) {
+        let joined = head.split_whitespace().collect::<Vec<_>>().join(" ");
+        let suffix_len = suffix.chars().count();
+        if joined.chars().count() + suffix_len <= max_chars {
+            return format!("{joined}{suffix}");
+        }
+        let head_max = max_chars.saturating_sub(suffix_len + 1);
+        return format!("{}{suffix}", compact_single_line(&joined, head_max));
+    }
+    compact_single_line(raw, max_chars)
+}
+
 fn is_file_read_tool_item(item: &ThreadItemView) -> bool {
     let badge_lower = item.badge.trim().to_ascii_lowercase();
     badge_lower.contains("read")
@@ -11384,7 +11419,7 @@ pub(crate) fn build_thread_working_card_data(
     for item in turn_items {
         match item.role_kind {
             ThreadRoleKind::Tool => {
-                let body_trimmed = item.body.trim();
+                let tool_text = working_card_tool_text(item);
                 let is_read = is_file_read_tool_item(item);
                 let kind = if is_read {
                     WorkingStepKind::ReadFiles
@@ -11392,14 +11427,14 @@ pub(crate) fn build_thread_working_card_data(
                     WorkingStepKind::RunCommand
                 };
                 if is_read {
-                    if !body_trimmed.is_empty() {
+                    if !tool_text.is_empty() {
                         files.push(WorkingFileEntry {
-                            path: compact_single_line(body_trimmed, 96),
+                            path: compact_preserving_redacted_notice(&tool_text, 96),
                             line_count_label: item.meta.clone(),
                         });
                     }
-                } else if !body_trimmed.is_empty() {
-                    commands.push(body_trimmed.to_string());
+                } else if !tool_text.is_empty() {
+                    commands.push(tool_text);
                 }
                 let phase_label = classify_tool_phase_label(item, is_read);
                 let step = match item.meta.as_deref().map(str::trim) {
@@ -15284,6 +15319,70 @@ mod tests {
             genui_blocks: None,
         };
         assert_eq!(tool_row_error_state(&ok), (false, None));
+    }
+
+    #[test]
+    fn working_card_preserves_redacted_output_notice_for_commands_and_files() {
+        let base = std::time::Instant::now();
+        let notice = crate::backend::REDACTED_OUTPUT_NOTICE;
+        let long_path = format!("/tmp/{}", "a".repeat(120));
+        let items = vec![
+            ThreadItemView {
+                id: "cmd-ok".to_string(),
+                badge: "명령 실행".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: format!("cat .env · {notice}"),
+                meta: Some("12ms".to_string()),
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "cmd-err-only".to_string(),
+                badge: "명령 실행".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: "printenv".to_string(),
+                meta: Some("실패 (exit 1)".to_string()),
+                error_summary: Some(format!("E_SECRET: {notice}")),
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "file-read-long".to_string(),
+                badge: "file_read".to_string(),
+                role_kind: ThreadRoleKind::Tool,
+                body: format!("{long_path} · {notice}"),
+                meta: Some("5ms".to_string()),
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+        ];
+        let card = build_thread_working_card_data(
+            "sess-redacted",
+            "working",
+            false,
+            &items,
+            None,
+            Some(base),
+            Some(base),
+            None,
+            false,
+            false,
+            base + std::time::Duration::from_secs(2),
+        )
+        .expect("working card should build");
+        assert_eq!(
+            card.details.commands,
+            vec![
+                format!("cat .env · {notice}"),
+                format!("printenv · {notice}"),
+            ]
+        );
+        assert_eq!(card.details.files.len(), 1);
+        assert!(card.details.files[0].path.ends_with(notice));
+        assert!(card.details.files[0].path.starts_with("/tmp/"));
+        assert!(card.details.files[0].path.chars().count() <= 96);
     }
 
     #[test]
