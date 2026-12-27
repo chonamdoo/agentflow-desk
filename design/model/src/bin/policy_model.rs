@@ -214,6 +214,15 @@ struct Cfg {
     contract_after_model: bool,
     contract_escalation_rejects: bool,
     contract_order_swapped: bool,
+    optin_allows_legacy_auto_switch: bool,
+    optin_ignores_class_b_off: bool,
+    optin_allows_non_owner: bool,
+    optin_allows_unverified_provider: bool,
+    optin_allows_post_side_effect: bool,
+    optin_allows_client_blocked: bool,
+    optin_allows_billing_inactive_target: bool,
+    optin_allows_cross_provider: bool,
+    optin_allows_direct_api: bool,
 }
 
 fn stop_decision(c: &Cfg, g: &Gate) -> Option<&'static str> {
@@ -889,6 +898,130 @@ fn check_tables(c: &Cfg, f: &mut Found) {
     check_runtime_table(c, f);
     check_save_table(c, f);
     check_owner_write_table(c, f);
+    check_owner_opt_in_rotation_table(c, f);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OptInRotationTrigger {
+    RateLimitOrProactive,
+    PostSideEffect,
+    ClientBlocked,
+    AuthError,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OptInRotationTarget {
+    HealthySameProvider,
+    BillingInactive,
+    Unverified,
+    CrossProvider,
+    NoneAvailable,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OptInRotationCase {
+    runtime: AllowlistRuntime,
+    owner_auto_rotate: bool,
+    legacy_auto_switch_on_limit: bool,
+    class_b_off: bool,
+    owner_initiated: bool,
+    provider_isolated_verified: bool,
+    trigger: OptInRotationTrigger,
+    target: OptInRotationTarget,
+}
+
+fn owner_opt_in_rotation_allowed(c: &Cfg, case: &OptInRotationCase) -> bool {
+    if case.runtime == AllowlistRuntime::DirectApi && !c.optin_allows_direct_api {
+        return false;
+    }
+    let opt_in_gate = case.owner_auto_rotate
+        || (c.optin_allows_legacy_auto_switch && case.legacy_auto_switch_on_limit);
+    if !opt_in_gate {
+        return false;
+    }
+    if case.class_b_off && !c.optin_ignores_class_b_off {
+        return false;
+    }
+    if !case.owner_initiated && !c.optin_allows_non_owner {
+        return false;
+    }
+    if !case.provider_isolated_verified && !c.optin_allows_unverified_provider {
+        return false;
+    }
+    match case.trigger {
+        OptInRotationTrigger::RateLimitOrProactive => {}
+        OptInRotationTrigger::PostSideEffect => {
+            if !c.optin_allows_post_side_effect {
+                return false;
+            }
+        }
+        OptInRotationTrigger::ClientBlocked => {
+            if !c.optin_allows_client_blocked {
+                return false;
+            }
+        }
+        OptInRotationTrigger::AuthError => return false,
+    }
+    match case.target {
+        OptInRotationTarget::HealthySameProvider => true,
+        OptInRotationTarget::BillingInactive => c.optin_allows_billing_inactive_target,
+        OptInRotationTarget::Unverified => false,
+        OptInRotationTarget::CrossProvider => c.optin_allows_cross_provider,
+        OptInRotationTarget::NoneAvailable => false,
+    }
+}
+
+fn check_owner_opt_in_rotation_table(c: &Cfg, f: &mut Found) {
+    let b = [false, true];
+    for runtime in [AllowlistRuntime::Installed, AllowlistRuntime::DirectApi] {
+        for owner_auto_rotate in b {
+            for legacy_auto_switch_on_limit in b {
+                for class_b_off in b {
+                    for owner_initiated in b {
+                        for provider_isolated_verified in b {
+                            for trigger in [
+                                OptInRotationTrigger::RateLimitOrProactive,
+                                OptInRotationTrigger::PostSideEffect,
+                                OptInRotationTrigger::ClientBlocked,
+                                OptInRotationTrigger::AuthError,
+                            ] {
+                                for target in [
+                                    OptInRotationTarget::HealthySameProvider,
+                                    OptInRotationTarget::BillingInactive,
+                                    OptInRotationTarget::Unverified,
+                                    OptInRotationTarget::CrossProvider,
+                                    OptInRotationTarget::NoneAvailable,
+                                ] {
+                                    let case = OptInRotationCase {
+                                        runtime,
+                                        owner_auto_rotate,
+                                        legacy_auto_switch_on_limit,
+                                        class_b_off,
+                                        owner_initiated,
+                                        provider_isolated_verified,
+                                        trigger,
+                                        target,
+                                    };
+                                    f.inputs += 1;
+                                    let got = owner_opt_in_rotation_allowed(c, &case);
+                                    let want = runtime == AllowlistRuntime::Installed
+                                        && owner_auto_rotate
+                                        && !class_b_off
+                                        && owner_initiated
+                                        && provider_isolated_verified
+                                        && trigger == OptInRotationTrigger::RateLimitOrProactive
+                                        && target == OptInRotationTarget::HealthySameProvider;
+                                    if got != want {
+                                        f.hit("P26", || format!("{case:?} => allowed={got}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1924,7 +2057,7 @@ fn check_save_table(c: &Cfg, f: &mut Found) {
     }
 }
 
-const PROPS: [(&str, &str); 25] = [
+const PROPS: [(&str, &str); 26] = [
     (
         "P1",
         "정지가 걸린 범위에서는 어떤 실행 종류도 시작하지 않고 돌던 Desk 실행은 끊되 코딩 af run에 묶인 것에는 신호를 보내지 않는다",
@@ -2018,6 +2151,10 @@ const PROPS: [(&str, &str); 25] = [
     (
         "P25",
         "계약을 지키는 제공자의 결과는 계약 판정 전과 같고 부모 상한을 넘는 권한 요청은 거부하지 않고 부모 상한 이하로 좁힌다",
+    ),
+    (
+        "P26",
+        "소유자 명시 옵트인(ownerAutoRotate=true) 구독 자동 순환은 설치형 런타임·Class B 활성·소유자 시작·격리 신원 검증 제공자·부작용 전 한도/선제 임계치·정상 동종 제공자 대상일 때만 허용하며, 구형 autoSwitchOnLimit·직접 API·비소유자·AFDESK_B_OFF·부작용 후·클라이언트 차단·billing_inactive/미검증·타 제공자에서는 0회로 차단한다",
     ),
 ];
 
@@ -2851,6 +2988,87 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
                 ..d()
             },
             &["P24"],
+        ),
+        (
+            "optin_allows_legacy_auto_switch",
+            "구형 autoSwitchOnLimit=true만으로 소유자 옵트인 자동 순환 허용",
+            Cfg {
+                optin_allows_legacy_auto_switch: true,
+                ..d()
+            },
+            &["P26"],
+        ),
+        (
+            "optin_ignores_class_b_off",
+            "AFDESK_B_OFF=1 상태에서 소유자 옵트인 자동 순환 허용",
+            Cfg {
+                optin_ignores_class_b_off: true,
+                ..d()
+            },
+            &["P26"],
+        ),
+        (
+            "optin_allows_non_owner",
+            "비소유자 시작 요청에서 소유자 옵트인 자동 순환 허용",
+            Cfg {
+                optin_allows_non_owner: true,
+                ..d()
+            },
+            &["P26"],
+        ),
+        (
+            "optin_allows_unverified_provider",
+            "격리·신원 미검증 제공자에서 소유자 옵트인 자동 순환 허용",
+            Cfg {
+                optin_allows_unverified_provider: true,
+                ..d()
+            },
+            &["P26"],
+        ),
+        (
+            "optin_allows_post_side_effect",
+            "부작용 발생 뒤 턴 내 자동 순환 재시도 허용",
+            Cfg {
+                optin_allows_post_side_effect: true,
+                ..d()
+            },
+            &["P26"],
+        ),
+        (
+            "optin_allows_client_blocked",
+            "클라이언트 전역 차단 오류에서 형제 계정 연쇄 순환 허용",
+            Cfg {
+                optin_allows_client_blocked: true,
+                ..d()
+            },
+            &["P26"],
+        ),
+        (
+            "optin_allows_billing_inactive_target",
+            "billing_inactive 대상 계정으로 자동 순환 허용",
+            Cfg {
+                optin_allows_billing_inactive_target: true,
+                ..d()
+            },
+            &["P26"],
+        ),
+        (
+            "optin_allows_cross_provider",
+            "소유자 옵트인 자동 순환에서 교차 제공자 점프 허용",
+            Cfg {
+                optin_allows_cross_provider: true,
+                ..d()
+            },
+            &["P26"],
+        ),
+        (
+            "optin_allows_direct_api",
+            "직접 API 런타임에서 소유자 옵트인 자동 순환 허용",
+            Cfg {
+                optin_allows_direct_api: true,
+                ..d()
+            },
+            &["P26"],
         ),
     ]
 }

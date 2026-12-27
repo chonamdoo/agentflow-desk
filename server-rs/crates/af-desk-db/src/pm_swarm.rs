@@ -1,4 +1,5 @@
 pub use af_desk_db_sessions::pm_swarm::*;
+pub mod coordination;
 pub mod work;
 use crate::migrate::DeskDb;
 use af_desk_db_core::DbError;

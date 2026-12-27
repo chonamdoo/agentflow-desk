@@ -353,6 +353,7 @@ impl Batch3State {
     }
 
     /// Returns how many wakes are parked for `session_id`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn parked_turn_wake_count(&self, session_id: &str) -> usize {
         self.session
             .queued_turn_wakes
@@ -1035,6 +1036,7 @@ pub(crate) use crate::session_runner::{
     validate_provider_effort_patch,
 };
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn try_handle_batch3(
     method: &Method,
     decoded_path: &str,
@@ -1056,6 +1058,9 @@ pub async fn try_handle_batch3_with_headers(
     }
     if *method == Method::POST && decoded_path == crate::personal_connections::slack::LINK {
         return Some(crate::personal_connections::slack::link_connector(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::imap::LINK {
+        return Some(crate::personal_connections::imap::link_connector(ctx).await);
     }
     if *method == Method::PUT
         && decoded_path == crate::personal_connections::actions::ACTION_PERMISSION

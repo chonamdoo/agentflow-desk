@@ -1260,6 +1260,49 @@ pub async fn build_session_genui_blocks_in(
     })
 }
 
+pub fn genui_block_project_id(block: &Value) -> Option<String> {
+    [
+        "/projectId",
+        "/content/projectId",
+        "/content/payload/projectId",
+        "/payload/projectId",
+    ]
+    .into_iter()
+    .find_map(|p| {
+        block
+            .pointer(p)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+pub fn build_genui_ws_content(merged: &Value) -> Value {
+    let content_obj = merged.get("content").filter(|v| v.is_object());
+    let payload_obj = merged.get("payload").filter(|v| v.is_object());
+    let mut ws_c = content_obj
+        .or(payload_obj)
+        .cloned()
+        .unwrap_or_else(|| merged.clone());
+    if let Some(obj) = ws_c.as_object_mut() {
+        if content_obj.is_some()
+            && !obj.contains_key("payload")
+            && let Some(p) = payload_obj
+        {
+            obj.insert("payload".into(), p.clone());
+        }
+        for k in ["kind", "componentType", "title", "subtitle"] {
+            if !obj.contains_key(k)
+                && let Some(v) = merged.get(k).filter(|v| !v.is_null())
+            {
+                obj.insert(k.into(), v.clone());
+            }
+        }
+    }
+    ws_c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

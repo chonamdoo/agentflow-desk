@@ -167,6 +167,14 @@ impl LexedFile {
 }
 
 pub fn lex_source(language: Language, source: &str) -> LexedFile {
+    lex_source_inner(language, source, true)
+}
+
+pub(crate) fn lex_code_scan(language: Language, source: &str) -> LexedFile {
+    lex_source_inner(language, source, false)
+}
+
+fn lex_source_inner(language: Language, source: &str, full: bool) -> LexedFile {
     let normalized = source.replace("\r\n", "\n");
     let line_starts = compute_line_starts(&normalized);
     let mut scanner = Scanner::new(language, &normalized);
@@ -177,24 +185,29 @@ pub fn lex_source(language: Language, source: &str) -> LexedFile {
     let comments = scanner.comments;
     let strings = scanner.strings;
     let jsx_texts = scanner.jsx_texts;
-    let lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
-    let code_only_lines: Vec<&str> = code_only.split('\n').collect();
-    let code_no_str_lines: Vec<&str> = code_no_strings.split('\n').collect();
+    let (lines, line_views, body_ranges, containers, test_ranges) = if full {
+        let lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
+        let code_only_lines: Vec<&str> = code_only.split('\n').collect();
+        let code_no_str_lines: Vec<&str> = code_no_strings.split('\n').collect();
 
-    let mut line_views = Vec::with_capacity(lines.len());
-    for idx in 0..lines.len() {
-        line_views.push(LineView {
-            line_no: idx + 1,
-            code_only: code_only_lines.get(idx).copied().unwrap_or("").to_string(),
-            code_no_strings: code_no_str_lines
-                .get(idx)
-                .copied()
-                .unwrap_or("")
-                .to_string(),
-        });
-    }
+        let mut line_views = Vec::with_capacity(lines.len());
+        for idx in 0..lines.len() {
+            line_views.push(LineView {
+                line_no: idx + 1,
+                code_only: code_only_lines.get(idx).copied().unwrap_or("").to_string(),
+                code_no_strings: code_no_str_lines
+                    .get(idx)
+                    .copied()
+                    .unwrap_or("")
+                    .to_string(),
+            });
+        }
 
-    let (body_ranges, containers, test_ranges) = analyze_scopes(language, &code_no_strings);
+        let (body_ranges, containers, test_ranges) = analyze_scopes(language, &code_no_strings);
+        (lines, line_views, body_ranges, containers, test_ranges)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    };
 
     LexedFile {
         language,

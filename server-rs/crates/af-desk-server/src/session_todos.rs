@@ -204,16 +204,17 @@ fn find_automation_id_on_conn(
     if !has_table_on_conn(conn, "automation_runs")? {
         return Ok(None);
     }
-    conn.query_row(
-        "SELECT automation_id FROM automation_runs
-         WHERE session_id = ?1
-         ORDER BY started_at DESC
+    let sql = format!(
+        "SELECT r.automation_id FROM automation_runs r
+         JOIN sessions s ON s.id = r.session_id
+         WHERE r.session_id = ?1 AND {}
+         ORDER BY r.started_at DESC
          LIMIT 1",
-        [session_id],
-        |r| r.get(0),
-    )
-    .optional()
-    .map_err(DbError::from)
+        af_desk_db::write::automation_run_owns_session_sql("s")
+    );
+    conn.query_row(&sql, [session_id], |r| r.get(0))
+        .optional()
+        .map_err(DbError::from)
 }
 
 fn is_unattended_on_conn(conn: &Connection, session: &SessionRecord) -> bool {

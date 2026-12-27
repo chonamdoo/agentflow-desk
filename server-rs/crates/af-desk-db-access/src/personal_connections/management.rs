@@ -60,6 +60,7 @@ fn assignments(tx: &Connection, link: &Link) -> Result<Vec<Value>, DbError> {
                 (link.kind.as_str(), kind.as_str(), op.as_str()),
                 ("gmail", "workflow" | "direct", "mail.list")
                     | ("gmail", "direct", "mail.read")
+                    | ("imap_smtp", "direct", "mail.list" | "mail.read")
                     | ("google_calendar", "direct", "calendar.availability")
                     | ("slack", "direct", "channel.history")
             )
@@ -85,7 +86,7 @@ impl crate::AccessDb<'_> {
                 e.config_json_nonsecret,e.allowlist_json
                 FROM personal_connections c
                 LEFT JOIN personal_oauth_sources s ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
-                LEFT JOIN external_connectors e ON e.id=c.connector AND e.kind='slack' AND e.state='connected'
+                LEFT JOIN external_connectors e ON e.id=c.connector AND e.kind IN ('slack','imap_smtp') AND e.state='connected'
                 LEFT JOIN personal_connection_display d ON d.connection_id=c.id
                 WHERE c.owner=?1 AND c.binding=?2 AND (c.status='pending' OR (c.status='active' AND (s.kind IS NOT NULL OR e.id IS NOT NULL)))
                 ORDER BY d.number,c.id")?;
@@ -132,7 +133,7 @@ impl crate::AccessDb<'_> {
             let owner=owner(tx)?.ok_or_else(missing)?;
             let actual=tx.query_row("SELECT c.version FROM personal_connections c JOIN personal_connection_display d ON d.connection_id=c.id
                 LEFT JOIN personal_oauth_sources s ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
-                LEFT JOIN external_connectors e ON e.id=c.connector AND e.kind='slack' AND e.state='connected'
+                LEFT JOIN external_connectors e ON e.id=c.connector AND e.kind IN ('slack','imap_smtp') AND e.state='connected'
                 WHERE c.id=?1 AND c.owner=?2 AND c.binding=?3 AND c.status='active' AND (s.connector IS NOT NULL OR e.id IS NOT NULL)",params![id,owner.account,owner.binding],|row|row.get::<_,i64>(0)).optional()?.ok_or_else(missing)?;
             if actual!=version{return Err(DbError::Conflict{code:"permission_changed",message:"Connection changed".into()});}
             if tx.execute("UPDATE personal_connection_display SET alias=NULLIF(?2,'') WHERE connection_id=?1",params![id,alias])?!=1 {return Err(missing());}

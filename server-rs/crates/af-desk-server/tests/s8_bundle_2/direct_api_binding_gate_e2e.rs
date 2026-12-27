@@ -1471,6 +1471,9 @@ async fn direct_api_full_journey_all_three_runtimes() {
             "{tool_events_json}"
         );
         assert_eq!(fake.hits(), 2, "{kind}");
+        for (uri, _) in fake.recorded() {
+            assert!(!uri.contains("?key="), "{kind}: leaked query key in {uri}");
+        }
 
         let call0 = srv
             .db()
@@ -1523,6 +1526,39 @@ async fn direct_api_full_journey_all_three_runtimes() {
         assert_eq!(cache_hdr.as_deref(), Some("no-store"));
         assert_eq!(budget_after["settledMicroUsd"], json!(settled_total));
         assert_eq!(budget_after["reservedMicroUsd"], json!(0));
+        let owner_ledger_rows: i64 = restarted
+            .db()
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM usage_ledger \
+                     WHERE source = 'direct_api' AND initiator_kind = 'owner' \
+                     AND provider = ?1 AND account_id = ?2",
+                    af_desk_db::rusqlite::params![kind, account_id],
+                    |r| r.get(0),
+                )?)
+            })
+            .expect("count direct_api usage_ledger rows");
+        assert_eq!(owner_ledger_rows, 2, "{kind}");
+        let secret_needle = format!("sk-e2e-{kind}-secret");
+        let leaked_in_db: bool = restarted
+            .db()
+            .with_conn(|conn| {
+                for sql in [
+                    "SELECT COUNT(*) FROM direct_api_call_reservations WHERE \
+                     bot_id || turn_id || runtime || model || account_id LIKE ?1",
+                    "SELECT COUNT(*) FROM usage_ledger WHERE \
+                     session_id || turn_id || provider || model || COALESCE(account_id, '') LIKE ?1",
+                ] {
+                    let count: i64 =
+                        conn.query_row(sql, [format!("%{secret_needle}%")], |r| r.get(0))?;
+                    if count > 0 {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .expect("scan db for key");
+        assert!(!leaked_in_db, "{kind}: secret leaked into DB");
         restarted.shutdown();
     }
 }
@@ -1545,6 +1581,8 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
             "answer_then_rebind",
             "estop_on",
             "estop_on_off",
+            "bot_paused",
+            "account_disabled",
             "host_removed",
             "model_removed",
             "runtime_disabled",
@@ -1801,6 +1839,26 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
                         .await;
                     assert_eq!(st, StatusCode::OK, "{case}: {r}");
                 }
+                "bot_paused" => {
+                    let (st, r) = srv
+                        .send(
+                            "PATCH",
+                            &format!("/api/bots/{bot_id}"),
+                            Some(&json!({ "state": "paused" })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                }
+                "account_disabled" => {
+                    let (st, r) = srv
+                        .send(
+                            "PATCH",
+                            &format!("/api/provider-accounts/{account_id}"),
+                            Some(&json!({ "enabled": false })),
+                        )
+                        .await;
+                    assert_eq!(st, StatusCode::OK, "{case}: {r}");
+                }
                 "host_removed" => {
                     let (st, r) = srv
                         .send(
@@ -1882,6 +1940,8 @@ async fn direct_api_mid_turn_refusals_stop_with_zero_follow_up_http() {
                 "answer_then_rebind" => &["bot_not_active"],
                 "estop_on" => &["estop_active", "direct_api_cancelled"],
                 "estop_on_off" => &["estop_active", "binding_changed", "direct_api_cancelled"],
+                "bot_paused" => &["scope_paused", "direct_api_cancelled"],
+                "account_disabled" => &["binding_changed"],
                 "host_removed" => &["direct_api_host_not_allowed"],
                 "model_removed" => &["model_not_allowed"],
                 "runtime_disabled" => &["provider_disabled"],

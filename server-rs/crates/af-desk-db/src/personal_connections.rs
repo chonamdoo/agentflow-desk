@@ -7,7 +7,8 @@ use actions::{
     ProposePersonalActionInput, ReconcileTarget, RejectPersonalActionInput,
 };
 pub use af_desk_db_access::personal_connections::{
-    ReadContext, ReadPermit, ReadPrincipal, actions, chat, device, reply_drafts,
+    ImapLinkCheck, ImapLinkSnapshot, ReadContext, ReadPermit, ReadPrincipal, actions, chat, device,
+    reply_drafts,
 };
 pub(crate) use af_desk_db_access::personal_connections::{
     ensure_schema, read_permit, verify_connector_owner,
@@ -31,6 +32,23 @@ impl DeskDb {
         account: &str,
     ) -> Result<String, crate::DbError> {
         AccessDb(&self.handle).link_verified_personal_account(owner, connector, account)
+    }
+
+    pub fn imap_link_snapshot(
+        &self,
+        connector: &str,
+    ) -> Result<Option<ImapLinkSnapshot>, crate::DbError> {
+        AccessDb(&self.handle).imap_link_snapshot(connector)
+    }
+
+    pub fn link_verified_imap_account(
+        &self,
+        owner: &str,
+        connector: &str,
+        account: &str,
+        check: &ImapLinkCheck<'_>,
+    ) -> Result<String, crate::DbError> {
+        AccessDb(&self.handle).link_verified_imap_account(owner, connector, account, check)
     }
 
     pub fn set_personal_read_permission(
