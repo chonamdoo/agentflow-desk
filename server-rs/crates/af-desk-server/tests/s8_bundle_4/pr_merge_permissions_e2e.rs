@@ -62,6 +62,7 @@ echo "$@" >> "{root}/gh.log"
 case "$1 $2" in
   "api user") echo '{{"login":"octocat"}}' ;;
   "issue list") echo '[]' ;;
+  "issue create") echo 'https://github.com/example/proj-a/issues/42' ;;
   "pr list") /bin/cat "{root}/prs.json" ;;
   "pr view") echo '{view}' ;;
   "pr merge") echo "Merged" ;;
@@ -181,6 +182,14 @@ esac
         self.bearer(token, &path, body).await
     }
 
+    fn all_gh_calls(&self) -> Vec<String> {
+        fs::read_to_string(self.root.join("gh.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(ToString::to_string)
+            .collect()
+    }
+
     fn gh_calls(&self) -> Vec<String> {
         fs::read_to_string(self.root.join("gh.log"))
             .unwrap_or_default()
@@ -222,11 +231,12 @@ fn pr_json(number: i64) -> Value {
     })
 }
 
-async fn post(
+async fn send(
     port: u16,
+    method: Method,
     path: &str,
     headers: &[(&str, &str)],
-    body: Value,
+    body: Option<Value>,
 ) -> (StatusCode, Option<String>, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
@@ -235,16 +245,18 @@ async fn post(
         .await
         .expect("handshake");
     tokio::spawn(conn);
-    let mut request = Request::builder()
-        .method(Method::POST)
-        .uri(path)
-        .header("content-type", "application/json");
+    let mut request = Request::builder().method(method).uri(path);
+    let payload = match body {
+        Some(value) => {
+            request = request.header("content-type", "application/json");
+            bytes::Bytes::from(value.to_string())
+        }
+        None => bytes::Bytes::new(),
+    };
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
-    let request = request
-        .body(Full::new(bytes::Bytes::from(body.to_string())))
-        .expect("request");
+    let request = request.body(Full::new(payload)).expect("request");
     let response = sender.send_request(request).await.expect("send");
     let status = response.status();
     let cookie = response
@@ -264,6 +276,32 @@ async fn post(
         cookie,
         serde_json::from_slice(&raw).unwrap_or(Value::Null),
     )
+}
+
+async fn post(
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Value,
+) -> (StatusCode, Option<String>, Value) {
+    send(port, Method::POST, path, headers, Some(body)).await
+}
+
+async fn bearer_req(
+    port: u16,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let host = format!("127.0.0.1:{port}");
+    let auth = format!("Bearer {token}");
+    let mut headers = vec![("host", host.as_str())];
+    if !token.is_empty() {
+        headers.push(("authorization", auth.as_str()));
+    }
+    let (status, _, value) = send(port, method, path, &headers, body).await;
+    (status, value)
 }
 
 #[tokio::test]
@@ -386,4 +424,146 @@ async fn phones_merge_pull_requests_in_allowed_projects() {
     for number in PR_NUMBERS {
         assert_eq!(desk.state(number), "merged");
     }
+}
+
+#[tokio::test]
+async fn restricted_phone_cannot_read_or_write_foreign_github_routes_including_padded_ids() {
+    let desk = Desk::start().await;
+    let only_a = desk
+        .phone("mobile:standard", Some(json!([desk.project_a])))
+        .await;
+    let any_project = desk.phone("mobile:standard", None).await;
+    let before = desk.all_gh_calls();
+
+    for (method, path, body) in [
+        (Method::GET, format!("/api/prs/{}:7", desk.project_b), None),
+        (
+            Method::GET,
+            format!("/api/prs/7?projectId={}", desk.project_b),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/prs/{}:7/diff", desk.project_b),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/projects/{}/github/prs", desk.project_b),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/projects/{}/github/issues", desk.project_b),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/projects/{}/github/issues/1", desk.project_b),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{}/github/issues", desk.project_b),
+            Some(json!({ "title": "Foreign issue" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{}/github/sync", desk.project_b),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{}%20/github/issues", desk.project_b),
+            Some(json!({ "title": "Padded foreign issue" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/projects/{}%20/github/sync", desk.project_b),
+            Some(json!({})),
+        ),
+    ] {
+        let (status, answer) = bearer_req(desk.port, &only_a, method.clone(), &path, body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {answer}");
+    }
+    assert_eq!(
+        desk.all_gh_calls(),
+        before,
+        "foreign github/pr requests must make zero gh calls"
+    );
+
+    let (status, allowed_issue) = bearer_req(
+        desk.port,
+        &only_a,
+        Method::POST,
+        &format!("/api/projects/{}/github/issues", desk.project_a),
+        Some(json!({ "title": "Allowed issue" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{allowed_issue}");
+
+    for token in [&any_project, OWNER_TOKEN] {
+        let (status, prs) = bearer_req(
+            desk.port,
+            token,
+            Method::GET,
+            &format!("/api/projects/{}/github/prs", desk.project_b),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{prs}");
+        let (status, pr) = bearer_req(
+            desk.port,
+            token,
+            Method::GET,
+            &format!("/api/prs/{}:7", desk.project_b),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pr}");
+    }
+
+    let before_reserved = desk.all_gh_calls();
+    let (miss_st, miss_body) = bearer_req(
+        desk.port,
+        &only_a,
+        Method::POST,
+        "/api/projects/board/github/sync",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(miss_st, StatusCode::NOT_FOUND, "{miss_body}");
+    assert_eq!(
+        miss_body["error"]["code"], "project_not_found",
+        "{miss_body}"
+    );
+    let board_dir = desk.root.join("proj-board");
+    fs::create_dir_all(board_dir.join(".git")).expect("mkdir proj-board");
+    fs::write(
+        board_dir.join(".git/config"),
+        "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/example/proj-board.git\n",
+    )
+    .expect("write proj-board git config");
+    let db = DeskDb::open(&desk.root.join("data/agentflow.db"), None).expect("open db");
+    db.create_project(&json!({"id": "board", "name": "Board", "path": board_dir}))
+        .expect("create board project");
+    drop(db);
+    let (foreign_st, foreign_body) = bearer_req(
+        desk.port,
+        &only_a,
+        Method::POST,
+        "/api/projects/board/github/sync",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(foreign_st, StatusCode::NOT_FOUND, "{foreign_body}");
+    assert_eq!(
+        foreign_body, miss_body,
+        "reserved project id must not reveal existence"
+    );
+    assert_eq!(
+        desk.all_gh_calls(),
+        before_reserved,
+        "reserved project id requests must make zero gh calls"
+    );
 }
