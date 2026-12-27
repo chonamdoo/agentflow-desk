@@ -90,7 +90,7 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
                 onClick={() => go({ tab: item.id })}
                 style={active ? { boxShadow: "inset 0 -2px 0 var(--ember)" } : undefined}
                 className={cn(
-                  "shrink-0 px-3.5 py-2.5 text-[12.5px] whitespace-nowrap transition-colors hover:text-fg",
+                  "shrink-0 px-3.5 py-2.5 text-[length:var(--t-ui)] whitespace-nowrap transition-colors hover:text-fg",
                   active ? "font-semibold text-fg" : "font-normal text-fg3",
                 )}
               >

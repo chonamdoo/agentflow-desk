@@ -10,17 +10,17 @@ export function EffortGlyph({
   of: number;
   className?: string;
 }) {
+  const bars = Array.from({ length: of }, (_, i) => i + 1);
   return (
-    <span className={cn("flex h-3 shrink-0 items-end gap-[2px]", className)} aria-hidden>
-      {Array.from({ length: of }, (_, i) => (
+    <span className={cn("flex h-3 shrink-0 items-end gap-[var(--s0_5u)]", className)} aria-hidden>
+      {bars.map((bar) => (
         <span
-          // biome-ignore lint/suspicious/noArrayIndexKey: bars are positional.
-          key={i}
+          key={bar}
           className={cn(
-            "w-[3px] rounded-[1px]",
-            i < level ? "bg-primary" : "bg-muted-foreground/30",
+            "w-0.75 rounded-full",
+            bar <= level ? "bg-primary" : "bg-muted-foreground/30",
           )}
-          style={{ height: `${4 + (i * 8) / Math.max(1, of - 1)}px` }}
+          style={{ height: `${4 + ((bar - 1) * 8) / Math.max(1, of - 1)}px` }}
         />
       ))}
     </span>

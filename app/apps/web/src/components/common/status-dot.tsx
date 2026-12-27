@@ -44,7 +44,7 @@ export function StatusDot({
         className={cn(
           "relative inline-block size-2 rounded-full",
           toneClass[t],
-          (t === "waiting" || t === "needs") && "ring-[3px] ring-needs/20",
+          (t === "waiting" || t === "needs") && "ring-3 ring-needs/20",
         )}
       />
     </span>

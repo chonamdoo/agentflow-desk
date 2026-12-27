@@ -44,7 +44,7 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
   const shownError = shown.reason && isHiddenMarker(error?.message) ? undefined : error;
   if (entry.kind === "reasoning") {
     return (
-      <p className="text-[13px] leading-relaxed whitespace-pre-wrap wrap-break-word text-muted-foreground italic">
+      <p className="text-[length:var(--t-ui)] leading-relaxed whitespace-pre-wrap wrap-break-word text-muted-foreground italic">
         {entry.text || entry.summary}
       </p>
     );
@@ -63,7 +63,7 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
             hidden={shown.reason !== null}
           />
           {shownError && (
-            <p className="mt-1.5 font-mono text-[11.5px] text-status-failed">
+            <p className="mt-1.5 font-mono text-[length:var(--t-2xs)] text-status-failed">
               {shownError.message}
             </p>
           )}
@@ -115,7 +115,7 @@ function Details({ sessionId, entry }: { sessionId: string; entry: WorkEntry }) 
       if (!input && !output && !shown.notice && !entry.error) return null;
       return (
         // Long unbroken tokens (ids, URLs, compact JSON) wrap anywhere so they never widen the row.
-        <div className="space-y-1.5 rounded-lg border border-border bg-surface p-2.5 font-mono text-[11.5px] wrap-anywhere text-muted-foreground">
+        <div className="space-y-1.5 rounded-lg border border-border bg-surface p-2.5 font-mono text-[length:var(--t-2xs)] wrap-anywhere text-muted-foreground">
           {input && <pre className="whitespace-pre-wrap">{input}</pre>}
           {shown.notice}
           {output && (
@@ -182,7 +182,7 @@ function ToolRowView({ sessionId, entry, defaultOpen = false }: ToolRowProps) {
         onClick={() => setOpen((v) => !v)}
         aria-expanded={showDetails}
         className={cn(
-          "group/tool grid h-[26px] pointer-coarse:h-10 w-full min-w-0 items-center rounded-md px-1.5 text-left text-[13px] transition-colors hover:bg-accent/50",
+          "group/tool grid h-[var(--sz-control-sm)] pointer-coarse:h-10 w-full min-w-0 items-center rounded-md px-1.5 text-left text-[length:var(--t-ui)] transition-colors hover:bg-accent/50",
           ROW_COLUMNS,
         )}
       >
@@ -207,7 +207,7 @@ function ToolRowView({ sessionId, entry, defaultOpen = false }: ToolRowProps) {
           <span
             title={target}
             className={cn(
-              "col-start-3 ml-2 truncate font-mono text-[12px]",
+              "col-start-3 ml-2 truncate font-mono text-[length:var(--t-2xs)]",
               failed ? "text-status-failed/90" : "text-foreground/80",
             )}
           >

@@ -46,7 +46,7 @@ export function EmptyView({
       ) : (
         icon
       )}
-      <div className="grid justify-items-center gap-[7px]">
+      <div className="grid justify-items-center gap-[var(--s2u)]">
         <div className="t-title text-fg">{title}</div>
         {description && <div className="t-2xs ink3 measure">{description}</div>}
       </div>
@@ -54,7 +54,7 @@ export function EmptyView({
         <div className="flex flex-wrap items-center justify-center gap-[var(--s2u)]">{actions}</div>
       )}
       {cappedSuggestions && cappedSuggestions.length > 0 && (
-        <div className="mt-[var(--s2u)] w-full max-w-[720px]">
+        <div className="mt-[var(--s2u)] w-full max-w-180">
           <div className="grid grid-cols-1 gap-[var(--s3u)] sm:grid-cols-2">
             {cappedSuggestions.map((item) => (
               <button
@@ -99,7 +99,7 @@ export function RowSkeleton({ count = 3, className }: { count?: number; classNam
           <span className="grid min-w-0 flex-1 gap-[var(--s2u)]">
             <span className="sk h-3 w-[62%]" />
             <span className="sk h-2.5 w-[40%]" />
-            <span className="sk h-[17px] w-[116px] rounded-full" />
+            <span className="sk h-4 w-29 rounded-full" />
           </span>
         </div>
       ))}

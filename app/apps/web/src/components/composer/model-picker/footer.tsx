@@ -19,7 +19,7 @@ export function PickerFooterChoice({
       aria-checked={active}
       onClick={onClick}
       className={cn(
-        "flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:bg-accent",
+        "flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-[length:var(--t-ui)] text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:bg-accent",
         active && "text-foreground",
       )}
     >

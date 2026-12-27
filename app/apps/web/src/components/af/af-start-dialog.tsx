@@ -688,7 +688,7 @@ export function AfStartDialog({
     <Dialog open onOpenChange={onOpenChange}>
       <DialogContent
         data-testid="af-start-dialog"
-        className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-[560px]"
+        className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-140"
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -728,7 +728,7 @@ export function AfStartDialog({
                 <div className="font-semibold">{formattedRefusal.title}</div>
                 <div className="text-[var(--fg2)]">{formattedRefusal.summary}</div>
                 {formattedRefusal.findings.length > 0 && (
-                  <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-[var(--fg2)]">
+                  <ul className="list-disc space-y-0.5 pl-4 text-[length:var(--t-2xs)] text-[var(--fg2)]">
                     {formattedRefusal.findings.map((finding) => (
                       <li key={finding.detail}>{finding.summary}</li>
                     ))}
@@ -769,7 +769,7 @@ export function AfStartDialog({
               <details
                 data-diagnostics-drawer="true"
                 data-testid="af-start-refusal-diagnostics"
-                className="rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--s1)]/80 px-2.5 py-1.5 text-[11px]"
+                className="rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--s1)]/80 px-2.5 py-1.5 text-[length:var(--t-2xs)]"
               >
                 <summary className="cursor-pointer select-none font-semibold text-[var(--fg3)] hover:text-[var(--fg)]">
                   문제 해결 정보
@@ -1007,7 +1007,7 @@ export function AfStartDialog({
                       applyWorkflowDefaultForSelector(item.selector);
                     }}
                     className={cn(
-                      "inline-flex items-center gap-1.5 rounded-[var(--r-md)] border px-2 py-1 text-[11px] transition-colors",
+                      "inline-flex items-center gap-1.5 rounded-[var(--r-md)] border px-2 py-1 text-[length:var(--t-2xs)] transition-colors",
                       active
                         ? "border-[var(--ember)] bg-[var(--s2)] font-medium text-[var(--fg)]"
                         : "border-[var(--line)] bg-[var(--sunk)] text-[var(--fg2)] hover:bg-[var(--s2)]/70",
@@ -1031,7 +1031,7 @@ export function AfStartDialog({
               >
                 <div className="text-[var(--fg2)]">{activeCompositionItem.summary}</div>
                 {previewNodes.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-1 text-[length:var(--t-2xs)]">
                     {previewNodes.map((node, idx) => (
                       <span key={node.name} className="inline-flex items-center gap-1">
                         <span className="chip t-3xs py-0 text-[var(--fg2)]">

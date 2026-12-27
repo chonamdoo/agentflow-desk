@@ -25,14 +25,14 @@ export function ResizeHandle({
   const start = useRef<{ pos: number; value: number } | null>(null);
   const vertical = orientation === "vertical";
 
-  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const onPointerDown = (e: ReactPointerEvent<HTMLHRElement>) => {
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     start.current = { pos: vertical ? e.clientX : e.clientY, value };
     document.body.style.cursor = vertical ? "col-resize" : "row-resize";
     document.body.style.userSelect = "none";
   };
-  const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const onPointerMove = (e: ReactPointerEvent<HTMLHRElement>) => {
     if (!start.current) return;
     const delta = (vertical ? e.clientX : e.clientY) - start.current.pos;
     onResize(start.current.value + delta * direction);
@@ -44,9 +44,7 @@ export function ResizeHandle({
   };
 
   return (
-    // biome-ignore lint/a11y/useSemanticElements: a draggable separator needs pointer handlers on a div.
-    <div
-      role="separator"
+    <hr
       aria-orientation={vertical ? "vertical" : "horizontal"}
       aria-label={label}
       aria-valuenow={Math.round(value)}
@@ -57,20 +55,13 @@ export function ResizeHandle({
       onPointerCancel={end}
       onDoubleClick={onReset}
       className={cn(
-        "group relative z-10 shrink-0 bg-border transition-colors",
-        vertical ? "w-px cursor-col-resize" : "h-px cursor-row-resize",
+        "relative z-10 shrink-0 overflow-visible border-0 bg-border transition-colors",
+        "before:absolute before:transition-colors hover:before:bg-primary/40 active:before:bg-primary/70 after:absolute",
+        vertical
+          ? "h-auto w-px cursor-col-resize before:inset-y-0 before:-left-[var(--border-focus)] before:w-0.75 after:inset-y-0 after:-left-1.5 after:w-3"
+          : "h-px cursor-row-resize before:inset-x-0 before:-top-[var(--border-focus)] before:h-0.75 after:inset-x-0 after:-top-1.5 after:h-3",
         className,
       )}
-    >
-      <div
-        className={cn(
-          "absolute transition-colors group-hover:bg-primary/40 group-active:bg-primary/70",
-          vertical ? "inset-y-0 -left-[1.5px] w-[3px]" : "inset-x-0 -top-[1.5px] h-[3px]",
-        )}
-      />
-      <div
-        className={cn("absolute", vertical ? "inset-y-0 -left-1.5 w-3" : "inset-x-0 -top-1.5 h-3")}
-      />
-    </div>
+    />
   );
 }

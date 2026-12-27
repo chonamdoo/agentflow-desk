@@ -114,7 +114,7 @@ function NextRow({ run }: { run: ScheduledRun }) {
   });
   return (
     <div
-      className={cn("lrow py-2.5 text-[13px]", run.skipped && "opacity-65")}
+      className={cn("lrow py-2.5 text-[length:var(--t-ui)]", run.skipped && "opacity-65")}
       data-testid="next-run"
       data-skipped={run.skipped || undefined}
       title={`${run.workKey} · ${formatAt(run.at, lang)}`}

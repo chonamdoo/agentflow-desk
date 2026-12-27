@@ -270,7 +270,7 @@ export function LiveSurfaceMirrorDialog({
       <DialogContent
         data-testid="live-surface-dialog"
         showCloseButton={false}
-        className="flex max-h-[92vh] w-[min(96vw,560px)] flex-col gap-0 overflow-hidden border-[var(--line)] bg-[var(--s1)] p-0 sm:max-w-[560px]"
+        className="flex max-h-[92vh] w-[min(96vw,560px)] flex-col gap-0 overflow-hidden border-[var(--line)] bg-[var(--s1)] p-0 sm:max-w-140"
       >
         <DialogTitle className="sr-only">실행 화면 {activeSurface.displayName}</DialogTitle>
         <div className="relative flex items-center gap-1 border-b border-[var(--line)] px-2 py-2">
@@ -431,7 +431,7 @@ export function LiveSurfaceMirrorDialog({
           )}
         </div>
 
-        <div className="flex min-h-[260px] flex-1 items-center justify-center bg-[var(--s2)] p-3">
+        <div className="flex min-h-65 flex-1 items-center justify-center bg-[var(--s2)] p-3">
           <div
             data-testid="live-surface-canvas"
             role="application"

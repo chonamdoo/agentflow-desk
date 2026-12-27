@@ -163,7 +163,7 @@ export function QuestionCard({
         {item.questions.map((q, qi) => (
           <section key={q.id} className="min-w-0 space-y-2 px-3.5 py-3" aria-label={q.question}>
             {/* The header chip sits inline, so a long question wraps around it instead of squeezing it. */}
-            <p className="mb-2 text-[14px] font-medium wrap-break-word">
+            <p className="mb-2 text-[length:var(--t-body)] font-medium wrap-break-word">
               {q.header && (
                 <span className="mr-2 inline-block max-w-full rounded bg-muted px-1.5 py-px text-3xs font-medium text-muted-foreground uppercase">
                   {q.header}
@@ -194,7 +194,7 @@ export function QuestionCard({
                       aria-hidden="true"
                     />
                     <span className="min-w-0 flex-1 wrap-break-word">
-                      <span className="block text-[13px]">{o.label}</span>
+                      <span className="block text-[length:var(--t-ui)]">{o.label}</span>
                       {o.description && (
                         <span className="block text-2xs text-muted-foreground">
                           {o.description}
@@ -217,7 +217,7 @@ export function QuestionCard({
                 onChange={(e) => setFreeText((p) => ({ ...p, [q.id]: e.target.value }))}
                 aria-invalid={problem(q) !== undefined}
                 aria-describedby={problem(q) ? `${errorId}-${qi}` : undefined}
-                className="h-8 text-[13px]"
+                className="h-8 text-[length:var(--t-ui)]"
               />
             )}
             {problem(q) && (

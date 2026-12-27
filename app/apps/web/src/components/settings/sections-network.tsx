@@ -201,7 +201,7 @@ function AddressCard({ address }: { address: NetworkAddress }) {
         </div>
         <button
           type="button"
-          className="mono mt-2 flex max-w-full items-center gap-1.5 text-[12px] text-muted-foreground hover:text-foreground pointer-coarse:min-h-10"
+          className="mono mt-2 flex max-w-full items-center gap-1.5 text-[length:var(--t-2xs)] text-muted-foreground hover:text-foreground pointer-coarse:min-h-10"
           onClick={() => void copyWithFeedback(address.url, t("settings.network.addressCopied"))}
           title={t("settings.network.copyAddress")}
         >
@@ -244,7 +244,7 @@ function DeviceRow({
       <Icon className="size-4 shrink-0 text-muted-foreground" />
       <div className="min-w-0 flex-1">
         <div
-          className="flex items-center gap-2 truncate text-[13.5px] font-medium"
+          className="flex items-center gap-2 truncate text-[length:var(--t-ui)] font-medium"
           title={device.label}
         >
           <span className="truncate">
@@ -570,7 +570,7 @@ function TailscaleMobileSection({
         description={t("settings.network.tsRemoteDesc")}
       >
         <p
-          className="px-4 py-3.5 text-[13px] text-muted-foreground"
+          className="px-4 py-3.5 text-[length:var(--t-ui)] text-muted-foreground"
           data-testid="tailscale-remote-readonly"
         >
           {t("settings.network.tsRemoteBody")}
@@ -587,7 +587,7 @@ function TailscaleMobileSection({
         description={t("settings.network.tsRemoteDesc")}
       >
         <p
-          className="px-4 py-3.5 text-[13px] text-muted-foreground"
+          className="px-4 py-3.5 text-[length:var(--t-ui)] text-muted-foreground"
           data-testid="tailscale-disabled-notice"
         >
           {disabled ? t("settings.network.tsDisabledBody") : tsError.message}
@@ -740,7 +740,7 @@ function TailscaleMobileSection({
                   data-testid="tailscale-pair-scope"
                   value={scope}
                   onChange={(e) => setScope(e.target.value as MobileScope)}
-                  className="in h-9 w-auto px-2.5 text-[13px]"
+                  className="in h-9 w-auto px-2.5 text-[length:var(--t-ui)]"
                 >
                   <option value="mobile:standard">
                     {t(
@@ -892,7 +892,9 @@ export function NetworkSettings() {
   if (error) {
     return (
       <SettingsSection title={t("settings.network.title")}>
-        <p className="p-4 text-[13px] text-muted-foreground">{t("settings.network.unavailable")}</p>
+        <p className="p-4 text-[length:var(--t-ui)] text-muted-foreground">
+          {t("settings.network.unavailable")}
+        </p>
         {error instanceof ApiRequestError && error.status === 403 && (
           <MobileSecretRequestsRow ownerDevice={false} />
         )}
@@ -1047,7 +1049,7 @@ export function NetworkSettings() {
         description={t("settings.network.signedInDevicesDesc")}
       >
         {nonMobileDevices.length === 0 && (
-          <p className="px-4 py-3.5 text-[13px] text-muted-foreground">
+          <p className="px-4 py-3.5 text-[length:var(--t-ui)] text-muted-foreground">
             {t(
               qaNodes.length > 0
                 ? "settings.qaNodes.othersAbove"

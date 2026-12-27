@@ -129,19 +129,19 @@ export function WorkGroup({
       </Button>
 
       {open ? (
-        <div className="relative mt-0.5 ml-[13px] border-l border-border pl-2.5">
+        <div className="relative mt-0.5 ml-[calc(var(--s3u)+var(--border-hairline))] border-l border-border pl-2.5">
           <Steps sessionId={sessionId} entries={work} />
         </div>
       ) : current ? (
         <div
-          className="relative mt-0.5 ml-[13px] border-l border-border pl-2.5"
+          className="relative mt-0.5 ml-[calc(var(--s3u)+var(--border-hairline))] border-l border-border pl-2.5"
           title={t("thread.work.nowPrefix", { verb: entryLabel(current).verb })}
         >
           <ToolRow sessionId={sessionId} entry={current} />
         </div>
       ) : (
         lastFailed && (
-          <div className="relative mt-0.5 ml-[13px] border-l border-status-failed/40 pl-2.5">
+          <div className="relative mt-0.5 ml-[calc(var(--s3u)+var(--border-hairline))] border-l border-status-failed/40 pl-2.5">
             <ToolRow sessionId={sessionId} entry={lastFailed} />
           </div>
         )

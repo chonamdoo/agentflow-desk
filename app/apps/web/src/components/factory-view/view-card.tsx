@@ -35,7 +35,7 @@ export function TypeBadge({
   return (
     <span
       className={cn(
-        "min-w-0 truncate rounded px-1 text-[10px] leading-4 font-medium",
+        "min-w-0 truncate rounded px-1 text-[length:var(--t-2xs)] leading-4 font-medium",
         TYPE_CLASS[type],
       )}
       title={TYPE_LABEL[type]}
@@ -96,7 +96,7 @@ function Pill({
       title={title}
       data-testid={testId}
       className={cn(
-        "inline-flex shrink-0 items-center gap-0.5 rounded-full border px-1.5 text-[10px] leading-4",
+        "inline-flex max-w-full shrink-0 items-center gap-0.5 rounded-full border px-1.5 text-[length:var(--t-2xs)] leading-4",
         tone === "person" && "border-status-waiting/40 text-status-waiting",
         tone === "failed" && "border-status-failed/40 text-status-failed",
         !tone && "border-border text-muted-foreground",
@@ -147,7 +147,9 @@ export function ViewCardButton({
     >
       <div className="flex min-w-0 items-center gap-1 overflow-hidden">
         <StateMarker state={card.state} />
-        <span className="shrink-0 font-mono text-[11px] text-muted-foreground">{number}</span>
+        <span className="shrink-0 font-mono text-[length:var(--t-2xs)] text-muted-foreground">
+          {number}
+        </span>
         <TypeBadge type={w.type} fit />
         {w.trust === "admitted" && (
           <ShieldAlert
@@ -156,13 +158,15 @@ export function ViewCardButton({
           />
         )}
         <span
-          className="ml-auto shrink-0 text-[10px] text-muted-foreground tabular-nums"
+          className="ml-auto shrink-0 text-[length:var(--t-2xs)] text-muted-foreground tabular-nums"
           title={`In this step since ${new Date(card.since).toLocaleString()}`}
         >
           {since === "now" ? "just now" : since}
         </span>
       </div>
-      <div className="mt-1 line-clamp-2 text-[12.5px] leading-snug font-medium">{w.title}</div>
+      <div className="mt-1 line-clamp-2 text-[length:var(--t-ui)] leading-snug font-medium">
+        {w.title}
+      </div>
       {(w.attempts > 0 || card.waitBadge || pr || checks || card.ownerLabel || cost) && (
         <div className="mt-1 flex flex-wrap items-center gap-1">
           {w.attempts > 0 && (
@@ -192,7 +196,7 @@ export function ViewCardButton({
           )}
           {card.ownerLabel && (
             <Pill testId="factory-view-card-owner" title={card.ownerLabel}>
-              {card.ownerLabel}
+              <span className="truncate">{card.ownerLabel}</span>
             </Pill>
           )}
           {cost && (

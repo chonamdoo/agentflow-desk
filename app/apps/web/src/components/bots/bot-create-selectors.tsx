@@ -105,11 +105,11 @@ export function BotCreateSelectors({
               </option>
             ))}
           </select>
-          <p className="text-[10.5px] leading-[1.4] text-muted-foreground">
+          <p className="text-[length:var(--t-2xs)] leading-[1.4] text-muted-foreground">
             {hostOutcomeHint(selectedHost)}
           </p>
           {addingHost ? (
-            <div className="mt-1 flex flex-col gap-1.5 rounded-[9px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-2">
+            <div className="mt-1 flex flex-col gap-1.5 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-2">
               <select
                 aria-label="호스트 종류"
                 value={hostKind}
@@ -136,7 +136,9 @@ export function BotCreateSelectors({
                 className={AF_INPUT_CLASS}
               />
               {hostError ? (
-                <p className="text-[10px] text-[var(--failed,var(--status-failed))]">{hostError}</p>
+                <p className="text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]">
+                  {hostError}
+                </p>
               ) : null}
               <div className="flex justify-end gap-1.5">
                 <button
@@ -145,7 +147,7 @@ export function BotCreateSelectors({
                   onClick={() => {
                     void handleRegisterHost();
                   }}
-                  className={`${AF_BTN_SECONDARY} px-2 py-1 text-[10px]`}
+                  className={`${AF_BTN_SECONDARY} px-2 py-1 text-[length:var(--t-2xs)]`}
                 >
                   {hostBusy ? "저장 중..." : "등록"}
                 </button>
@@ -173,7 +175,7 @@ export function BotCreateSelectors({
               ))
             )}
           </select>
-          <span className="text-[10.5px] leading-[1.4] text-muted-foreground">
+          <span className="text-[length:var(--t-2xs)] leading-[1.4] text-muted-foreground">
             {selectedAgent
               ? `${selectedAgent.label} 런타임으로 대화와 작업 초안을 처리합니다.`
               : "기본 연결된 에이전트 런타임으로 작업을 처리합니다."}
@@ -184,7 +186,7 @@ export function BotCreateSelectors({
       {blockedHosts.length > 0 ? (
         <div
           data-testid="blocked-hosts-list"
-          className="flex flex-col gap-1.5 rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-2.5 text-[11px]"
+          className="flex flex-col gap-1.5 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-2.5 text-[length:var(--t-2xs)]"
         >
           <span className="font-semibold text-muted-foreground">선택 불가 호스트 안내</span>
           <ul className="flex flex-col gap-1.5">
@@ -194,11 +196,11 @@ export function BotCreateSelectors({
               return (
                 <li
                   key={host.hostId}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1.5"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1.5"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="font-medium text-foreground">{host.label}</div>
-                    <div className="text-[10.5px] text-muted-foreground">
+                    <div className="text-[length:var(--t-2xs)] text-muted-foreground">
                       {isResolving ? reason.resolveHint : reason.label}
                     </div>
                   </div>
@@ -212,7 +214,7 @@ export function BotCreateSelectors({
                       onClick={() =>
                         setResolvingHostId((prev) => (prev === host.hostId ? null : host.hostId))
                       }
-                      className={`${AF_BTN_SECONDARY} px-2 py-0.5 text-[10px]`}
+                      className={`${AF_BTN_SECONDARY} px-2 py-0.5 text-[length:var(--t-2xs)]`}
                     >
                       {isResolving ? "닫기" : "해결"}
                     </button>

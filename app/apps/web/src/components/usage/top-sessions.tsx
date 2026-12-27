@@ -78,7 +78,7 @@ export function TopSessionsTable({
             </TableCell>
             <TableCell>
               <span className="inline-flex items-center gap-1.5 font-mono text-3xs text-fg3">
-                <ProviderMark provider={s.provider} className="size-3.5 text-[8px]" />
+                <ProviderMark provider={s.provider} className="size-3.5" />
                 {s.model}
               </span>
             </TableCell>

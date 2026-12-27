@@ -158,7 +158,7 @@ export function TodoCard({
     <div className="rounded-xl border border-border bg-card px-3.5 py-3">
       <div className="mb-2.5 flex items-center gap-2">
         <ListTodo className="size-4 text-muted-foreground" />
-        <span className="text-[13px] font-medium">Todos</span>
+        <span className="text-[length:var(--t-ui)] font-medium">Todos</span>
         <span className="ml-auto text-2xs text-muted-foreground tabular-nums">
           {done}/{item.todos.length} done
         </span>

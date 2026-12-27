@@ -2740,7 +2740,7 @@ function ScopedBotsPage({
               value={roomCreateName}
               onChange={(event) => setRoomCreateName(event.target.value)}
               placeholder="예시 · 배포 점검"
-              className="h-10 rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--sunk)] px-[var(--s3u)] text-sm text-foreground outline-none focus:border-[var(--fg3)] focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px]"
+              className="h-10 rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--sunk)] px-[var(--s3u)] text-sm text-foreground outline-none focus:border-[var(--fg3)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
             />
           </label>
           <div className="flex flex-col gap-[var(--s2u)] text-xs">

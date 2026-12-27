@@ -89,7 +89,7 @@ const OPTIONS: MarkdownOptions = {
 
 function Contents({ sections, className }: { sections: GuideSection[]; className?: string }) {
   return (
-    <ol className={cn("space-y-0.5 text-[13px]", className)}>
+    <ol className={cn("space-y-0.5 text-[length:var(--t-ui)]", className)}>
       {sections.map((s, i) => (
         <li key={s.id}>
           <a
@@ -139,7 +139,7 @@ export function FactoryGuideSheet() {
         onCloseAutoFocus={restoreOpener}
       >
         <SheetHeader className="shrink-0 border-b border-border pr-12">
-          <SheetTitle className="flex items-center gap-2 text-[15px]">
+          <SheetTitle className="flex items-center gap-2 text-[length:var(--t-title)]">
             <BookOpen className="size-4 shrink-0 text-primary" aria-hidden />
             {guide.title}
           </SheetTitle>
@@ -198,7 +198,7 @@ export function FactoryGuideSheet() {
               >
                 <h2
                   id={`${domId(s.id)}-title`}
-                  className="border-b border-border pb-1.5 text-[17px] font-semibold tracking-tight"
+                  className="border-b border-border pb-1.5 text-[length:var(--t-h2)] font-semibold tracking-tight"
                 >
                   {s.title}
                 </h2>

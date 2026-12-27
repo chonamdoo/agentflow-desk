@@ -145,7 +145,9 @@ export function DsApprovalCard({
             <DsIcon name={isHighRisk ? "face" : "check"} size={15} />
             <span>{isHighRisk ? "생체 인증으로 승인" : "이번만 승인"}</span>
           </Button>
-          {!isHighRisk && <p className="mt-[5px] t-3xs ink4">CAS single-use 토큰 1회 소비</p>}
+          {!isHighRisk && (
+            <p className="mt-[var(--s1u)] t-3xs ink4">CAS single-use 토큰 1회 소비</p>
+          )}
         </li>
 
         {!isHighRisk && allowSession && (
@@ -159,7 +161,7 @@ export function DsApprovalCard({
             >
               <span>이 세션 동안 허용</span>
             </Button>
-            <p className="mt-[5px] t-3xs ink4">policy_epoch가 바뀌면 자동 무효</p>
+            <p className="mt-[var(--s1u)] t-3xs ink4">policy_epoch가 바뀌면 자동 무효</p>
           </li>
         )}
 
@@ -174,7 +176,7 @@ export function DsApprovalCard({
             >
               <span>항상 허용</span>
             </Button>
-            <p className="mt-[5px] t-3xs ink4">
+            <p className="mt-[var(--s1u)] t-3xs ink4">
               일일 허용 한도로 전환합니다. 되돌리려면 데스크톱에서 안전 규칙을 변경해야 합니다
             </p>
           </li>

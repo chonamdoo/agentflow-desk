@@ -323,7 +323,7 @@ export function ProviderHeadroom({
     <section
       ref={sectionRef}
       data-testid="provider-headroom"
-      className="mt-[var(--s3u)] flex w-full max-w-[560px] flex-col items-center gap-2"
+      className="mt-[var(--s3u)] flex w-full max-w-140 flex-col items-center gap-2"
     >
       <div className="flex w-full flex-wrap items-center justify-center gap-2">
         <button

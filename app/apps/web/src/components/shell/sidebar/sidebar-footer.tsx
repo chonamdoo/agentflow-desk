@@ -302,7 +302,7 @@ export function SidebarFooter({
     <div
       className={cn(
         "flex border-t border-[var(--line)] px-2.5 py-1.5",
-        compact ? "flex-col items-center gap-1" : "min-h-[38px] items-center gap-0.5",
+        compact ? "flex-col items-center gap-1" : "min-h-9.5 items-center gap-0.5",
       )}
     >
       {!compact && (

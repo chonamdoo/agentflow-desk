@@ -37,12 +37,12 @@ export function ScoutCard({ scout, projectId }: { scout: ScoutStatus; projectId:
           <Link
             to="/sessions/$sessionId"
             params={{ sessionId: scout.sessionId }}
-            className="text-[12px] font-medium hover:underline"
+            className="text-[length:var(--t-2xs)] font-medium hover:underline"
           >
             Scout
           </Link>
         ) : (
-          <span className="text-[12px] font-medium">Scout</span>
+          <span className="text-[length:var(--t-2xs)] font-medium">Scout</span>
         )}
         <span className="font-mono text-3xs text-fg4">
           {active ? `round ${scout.rounds}` : `${scout.rounds} rounds`}
@@ -60,7 +60,7 @@ export function ScoutCard({ scout, projectId }: { scout: ScoutStatus; projectId:
               <Link
                 to="/sessions/$sessionId"
                 params={{ sessionId: l.sessionId }}
-                className="chip px-1.5 py-0.5 text-[10px] leading-4"
+                className="chip px-1.5 py-0.5 text-[length:var(--t-2xs)] leading-4"
                 data-tone={l.reported || l.active ? "" : undefined}
                 style={l.reported ? DONE_TONE : l.active ? RUNNING_TONE : undefined}
                 title={

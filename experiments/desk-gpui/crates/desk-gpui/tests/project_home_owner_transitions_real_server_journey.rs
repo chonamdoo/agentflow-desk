@@ -71,7 +71,9 @@ fn write_turnless_claude_stub(home: &Path) -> PathBuf {
     });
     std::fs::write(
         &claude_bin,
-        format!("#!/bin/sh\nread -r line\nprintf '%s\\n' '{discovery}'\n"),
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n*--version*) echo '2.1.300 (Claude Code)'; exit 0;;\n*\"auth status\"*) echo '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"stub@example.com\"}}'; exit 0;;\nesac\nread -r line\nprintf '%s\\n' '{discovery}'\n"
+        ),
     )
     .expect("write turnless claude stub");
     std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
@@ -125,6 +127,10 @@ fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, C
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
         .env("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1")
+        .env(
+            "AFDESK_ISOLATED_BIN_DIR",
+            claude_stub.parent().expect("stub bin dir"),
+        )
         .env("AFDESK_TEST_PROVIDER_BIN", &claude_stub)
         .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", &claude_stub)
         .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent-codex"))

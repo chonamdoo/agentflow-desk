@@ -366,7 +366,7 @@ export function BotCardView({
     <article
       data-testid={`bot-card-${card.cardId}`}
       data-card-kind={card.kind}
-      className={`ds-card-enter flex flex-col gap-3 rounded-[16px] bg-[var(--s1,var(--card))] p-4 ${
+      className={`ds-card-enter flex flex-col gap-3 rounded-[var(--r-lg)] bg-[var(--s1,var(--card))] p-4 ${
         needsHighlight && meta.tone === "needs" ? "ds-amber-rim" : ""
       }`}
       style={
@@ -388,10 +388,10 @@ export function BotCardView({
           testId={`bot-card-avatar-${card.cardId}`}
         />
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[12.5px] leading-[18px] font-semibold text-foreground">
+          <div className="truncate text-[length:var(--t-ui)] leading-[var(--lh-2xs)] font-semibold text-foreground">
             {card.botName}
           </div>
-          <div className="truncate font-mono text-[10px] leading-[13px] text-muted-foreground">
+          <div className="truncate font-mono text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] text-muted-foreground">
             {card.approvalId} · {card.runId}
           </div>
         </div>
@@ -407,20 +407,20 @@ export function BotCardView({
 
       <div
         data-testid={`desk-action-summary-${card.cardId}`}
-        className="authority rounded-[12px] bg-[var(--s2,var(--secondary))] p-3"
+        className="authority rounded-[var(--r-md)] bg-[var(--s2,var(--secondary))] p-3"
         style={{
           boxShadow:
             "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--fg) 20%, transparent)",
         }}
       >
-        <p className="mb-2 flex items-center gap-1.5 text-[10px] leading-[13px] font-bold tracking-[0.1em] text-foreground/80 uppercase">
+        <p className="mb-2 flex items-center gap-1.5 text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] font-bold tracking-[0.1em] text-foreground/80 uppercase">
           <StatusGlyph kind="shield" className="size-3.5 shrink-0" />
           <span>Nara 검증 요약</span>
         </p>
-        <div className="mb-2 break-keep text-[13px] leading-[19px] font-medium text-foreground">
+        <div className="mb-2 break-keep text-[length:var(--t-ui)] leading-[var(--lh-ui)] font-medium text-foreground">
           {verifiedSummary}
         </div>
-        <dl className="kv text-[11px] leading-[15px]">
+        <dl className="kv text-[length:var(--t-2xs)] leading-[var(--lh-2xs)]">
           <dt className="font-semibold text-muted-foreground">작업</dt>
           <dd className="font-mono break-all text-foreground">
             {card.descriptor.tool}{" "}
@@ -456,12 +456,12 @@ export function BotCardView({
         </dl>
         <details
           data-diagnostics-drawer="true"
-          className="mt-2 border-t border-[var(--line,var(--border))] pt-1.5 text-[10.5px] text-muted-foreground"
+          className="mt-2 border-t border-[var(--line,var(--border))] pt-1.5 text-[length:var(--t-2xs)] text-muted-foreground"
         >
           <summary className="cursor-pointer select-none font-medium hover:text-foreground">
             {t("bots.card.verificationDetails")}
           </summary>
-          <dl className="kv mt-1.5 text-[10.5px]">
+          <dl className="kv mt-1.5 text-[length:var(--t-2xs)]">
             <dt className="font-semibold text-muted-foreground">payload sha256</dt>
             <dd className="font-mono break-all text-foreground">
               {(card.payloadSha256 ?? "").slice(0, 12)}
@@ -481,9 +481,9 @@ export function BotCardView({
       {card.botExplanation ? (
         <div
           data-testid={`bot-explanation-${card.cardId}`}
-          className="bot-prose rounded-[12px] border border-dashed border-foreground/25 bg-foreground/[0.04] p-3 font-mono text-[11px] leading-[1.65] whitespace-pre-wrap text-muted-foreground"
+          className="bot-prose rounded-[var(--r-md)] border border-dashed border-foreground/25 bg-foreground/[0.04] p-3 font-mono text-[length:var(--t-2xs)] leading-[1.65] whitespace-pre-wrap text-muted-foreground"
         >
-          <span className="mb-1.5 block font-sans text-[10px] leading-[13px] font-bold tracking-[0.1em] text-muted-foreground/80 uppercase">
+          <span className="mb-1.5 block font-sans text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] font-bold tracking-[0.1em] text-muted-foreground/80 uppercase">
             봇이 쓴 글 (참고용, 판정 입력 아님)
           </span>
           {sanitizeBotSummaryDisplay(card.botExplanation)}
@@ -492,7 +492,7 @@ export function BotCardView({
 
       {isHighRisk && !isAfReadOnlyLink ? (
         <p
-          className="flex items-center gap-1.5 text-[11px] font-semibold"
+          className="flex items-center gap-1.5 text-[length:var(--t-2xs)] font-semibold"
           style={{ color: TONE_VARS.failed }}
         >
           <StatusGlyph kind="lock" className="size-3.5 shrink-0" />
@@ -515,7 +515,7 @@ export function BotCardView({
               return (
                 <label
                   key={`${card.cardId}-opt-${opt}-${count}`}
-                  className={`ds-press flex cursor-pointer items-center gap-1.5 rounded-[9px] border px-2.5 py-1.5 text-xs font-medium ${
+                  className={`ds-press flex cursor-pointer items-center gap-1.5 rounded-[var(--r-md)] border px-2.5 py-1.5 text-xs font-medium ${
                     checked
                       ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] text-foreground shadow-[var(--lift-1)]"
                       : "border-[var(--line-2,var(--border))] bg-[var(--sunk,var(--panel))] text-muted-foreground hover:text-foreground"
@@ -537,7 +537,7 @@ export function BotCardView({
       ) : null}
 
       {card.kind === "signoff" && !isAfReadOnlyLink ? (
-        <label className="flex cursor-pointer items-center gap-2 rounded-[9px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-xs text-foreground">
+        <label className="flex cursor-pointer items-center gap-2 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2 text-xs text-foreground">
           <input
             type="checkbox"
             checked={confirmedHuman}
@@ -564,7 +564,7 @@ export function BotCardView({
             >
               <span>프로젝트에서 승인 열기</span>
             </a>
-            <span className="font-mono text-[10px] text-muted-foreground">
+            <span className="font-mono text-[length:var(--t-2xs)] text-muted-foreground">
               여기에는 승인·머지 실행 버튼이 없습니다.
             </span>
           </div>

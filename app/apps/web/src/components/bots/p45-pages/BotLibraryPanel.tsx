@@ -69,7 +69,7 @@ export function BotLibraryPanel({ entries, onSelectEntry }: BotLibraryPanelProps
                 role="tab"
                 aria-selected={active}
                 onClick={() => setCategory(tab)}
-                className={`rounded-[var(--r-pill)] px-[var(--s3u)] py-[var(--s1u)] text-[length:var(--t-2xs)] font-semibold transition-colors focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px] max-md:min-h-[var(--sz-control-lg)] ${
+                className={`rounded-[var(--r-pill)] px-[var(--s3u)] py-[var(--s1u)] text-[length:var(--t-2xs)] font-semibold transition-colors focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] max-md:min-h-[var(--sz-control-lg)] ${
                   active
                     ? "bg-[var(--sel)] text-fg"
                     : "text-fg3 hover:bg-[var(--hov)] hover:text-fg"
@@ -115,7 +115,7 @@ export function BotLibraryPanel({ entries, onSelectEntry }: BotLibraryPanelProps
               <button
                 type="button"
                 onClick={() => onSelectEntry?.(entry)}
-                className="flex min-h-[var(--sz-control-lg)] w-full flex-wrap items-center gap-[var(--s2_5u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s2u)] text-left text-[length:var(--t-2xs)] transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px]"
+                className="flex min-h-[var(--sz-control-lg)] w-full flex-wrap items-center gap-[var(--s2_5u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s2u)] text-left text-[length:var(--t-2xs)] transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
               >
                 <span className="font-medium text-fg">{entry.title}</span>
                 <span

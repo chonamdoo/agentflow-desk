@@ -194,7 +194,7 @@ function ConfirmRaise({
           </AlertDialogDescription>
         </AlertDialogHeader>
         <ul
-          className="max-h-60 min-w-0 space-y-1.5 overflow-y-auto text-[13px]"
+          className="max-h-60 min-w-0 space-y-1.5 overflow-y-auto text-[length:var(--t-ui)]"
           data-testid="apply-level-raises"
         >
           {raised.map((c) => (

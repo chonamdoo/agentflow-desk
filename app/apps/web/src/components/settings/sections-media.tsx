@@ -78,7 +78,7 @@ export function NotificationSettings() {
               className="flex items-start justify-between gap-3 rounded-[var(--r-lg,12px)] border border-border bg-[var(--s1,var(--card))] px-3.5 py-3 shadow-[var(--lift-1)]"
             >
               <div className="min-w-0">
-                <div className="text-[13px] font-medium">{t(c.labelKey)}</div>
+                <div className="text-[length:var(--t-ui)] font-medium">{t(c.labelKey)}</div>
                 <div className="mt-0.5 text-2xs leading-relaxed text-muted-foreground">
                   {t(c.helpKey)}
                 </div>

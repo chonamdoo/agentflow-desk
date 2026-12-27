@@ -36,7 +36,7 @@ export function ScoutNode({
   const roundHint = <InfoHint label="rounds">{ROUND_HELP}</InfoHint>;
   return (
     <div
-      className="node flex min-h-[64px] w-[132px] shrink-0 flex-col items-center gap-1 text-center"
+      className="node flex min-h-16 w-33 shrink-0 flex-col items-center gap-1 text-center"
       data-testid="pipeline-scout"
     >
       <Badge kind="scout" hint={SCOUT_HELP} />
@@ -47,12 +47,12 @@ export function ScoutNode({
           scout.sessionId &&
           void navigate({ to: "/sessions/$sessionId", params: { sessionId: scout.sessionId } })
         }
-        className="text-[12px] leading-tight font-medium hover:text-primary disabled:hover:text-foreground"
+        className="text-[length:var(--t-2xs)] leading-tight font-medium hover:text-primary disabled:hover:text-foreground"
         title={scout.sessionId ? "Open the scout's session" : undefined}
       >
         Find improvements
       </button>
-      <span className="text-[10px] leading-tight text-muted-foreground">
+      <span className="text-[length:var(--t-2xs)] leading-tight text-muted-foreground">
         {phase}
         {scout.rounds > 0 ? (
           <span className="flex items-center justify-center gap-1">
@@ -72,7 +72,7 @@ export function ScoutNode({
               onClick={() =>
                 void navigate({ to: "/sessions/$sessionId", params: { sessionId: l.sessionId } })
               }
-              className="flex items-center gap-1 rounded-md border border-border px-1 text-[10px] hover:border-primary/60"
+              className="flex items-center gap-1 rounded-md border border-border px-1.5 text-[length:var(--t-2xs)] hover:border-primary/60"
               title={`${AREA_LABEL[l.area]} review: ${l.reported ? "reported" : "reviewing"}`}
               aria-label={`${AREA_LABEL[l.area]} review: ${l.reported ? "reported" : "reviewing"}. Open its session`}
             >
@@ -87,7 +87,9 @@ export function ScoutNode({
         </div>
       )}
       {scout.phase === "filing" || scout.filed > 0 ? (
-        <span className="text-[10px] text-muted-foreground">{scout.filed} filed this round</span>
+        <span className="text-[length:var(--t-2xs)] text-muted-foreground">
+          {scout.filed} filed this round
+        </span>
       ) : null}
       <HeldFollowUps projectId={projectId} held={scout.heldFollowUps} />
     </div>

@@ -821,7 +821,7 @@ export function AfWorkflowDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         data-testid="af-workflow-dialog"
-        className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-[960px]"
+        className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-240"
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -874,7 +874,7 @@ export function AfWorkflowDialog({
           )}
         </div>
 
-        <div className="grid min-h-[420px] grid-cols-1 gap-4 md:grid-cols-[240px_1fr]">
+        <div className="grid min-h-105 grid-cols-1 gap-4 md:grid-cols-[240px_1fr]">
           <aside className="flex flex-col gap-3 rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--sunk)] p-3">
             <div className="space-y-1.5">
               <div className="t-3xs caps font-semibold text-[var(--fg4)]">
@@ -948,7 +948,7 @@ export function AfWorkflowDialog({
               <div className="t-3xs caps font-semibold text-[var(--fg4)]">이 저장소의 흐름</div>
               <div className="space-y-1" data-testid="af-workflow-customs-list">
                 {customs.length === 0 ? (
-                  <p className="rounded-[var(--r-md)] border border-dashed border-[var(--line)] px-2.5 py-2 text-[11px] text-[var(--fg4)]">
+                  <p className="rounded-[var(--r-md)] border border-dashed border-[var(--line)] px-2.5 py-2 text-[length:var(--t-2xs)] text-[var(--fg4)]">
                     저장된 사용자 정의 흐름이 없습니다.
                   </p>
                 ) : (
@@ -1156,7 +1156,7 @@ export function AfWorkflowDialog({
                           <span className="text-xs font-medium text-[var(--fg2)]">
                             실행 단계 ({parsed.doc.stages.length}단계)
                           </span>
-                          <span className="text-[11px] text-[var(--fg4)]">
+                          <span className="text-[length:var(--t-2xs)] text-[var(--fg4)]">
                             완료 방식:{" "}
                             {formatDispositionLabel(
                               parsed.doc.stages.find((s) => s.kind === "done")?.disposition ??
@@ -1188,7 +1188,7 @@ export function AfWorkflowDialog({
                                       <span className="font-medium text-[var(--fg)]">
                                         {formatStageKindLabel(stage.kind)}
                                       </span>
-                                      <span className="font-mono text-[11px] text-[var(--fg4)]">
+                                      <span className="font-mono text-[length:var(--t-2xs)] text-[var(--fg4)]">
                                         {stage.name}
                                       </span>
                                       {parsed.doc.entry === stage.name && (
@@ -1198,7 +1198,7 @@ export function AfWorkflowDialog({
                                       {stage.kind === "review" && reviewStageSummary && (
                                         <span
                                           data-testid="af-review-stage-summary"
-                                          className="text-[11px] text-[var(--fg3)]"
+                                          className="text-[length:var(--t-2xs)] text-[var(--fg3)]"
                                         >
                                           {reviewStageSummary}
                                         </span>
@@ -1315,7 +1315,7 @@ export function AfWorkflowDialog({
                           <div className="space-y-1">
                             <label
                               htmlFor="af-inspector-kind"
-                              className="text-[11px] font-medium text-[var(--fg3)]"
+                              className="text-[length:var(--t-2xs)] font-medium text-[var(--fg3)]"
                             >
                               단계 유형
                             </label>
@@ -1357,7 +1357,7 @@ export function AfWorkflowDialog({
                           <div className="flex items-center justify-between gap-2">
                             <div>
                               <div className="font-medium text-[var(--fg2)]">반복 허용</div>
-                              <div className="text-[11px] text-[var(--fg4)]">
+                              <div className="text-[length:var(--t-2xs)] text-[var(--fg4)]">
                                 이후 단계에서 이 단계로 되돌아올 수 있습니다.
                               </div>
                             </div>
@@ -1384,7 +1384,7 @@ export function AfWorkflowDialog({
                                 <span className="font-medium text-[var(--fg2)]">
                                   최대 반복 횟수
                                 </span>
-                                <label className="flex items-center gap-1.5 text-[11px] text-[var(--fg3)]">
+                                <label className="flex items-center gap-1.5 text-[length:var(--t-2xs)] text-[var(--fg3)]">
                                   <input
                                     type="checkbox"
                                     disabled={draft.readOnly}
@@ -1404,7 +1404,7 @@ export function AfWorkflowDialog({
                                 </label>
                               </div>
                               {typeof selectedStage.roundsMax === "string" ? (
-                                <div className="text-[11px] text-[var(--fg3)]">
+                                <div className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
                                   정책 기본값 사용
                                 </div>
                               ) : (
@@ -1455,7 +1455,7 @@ export function AfWorkflowDialog({
                             <div className="space-y-1">
                               <label
                                 htmlFor="af-inspector-prompt-ref"
-                                className="text-[11px] font-medium text-[var(--fg3)]"
+                                className="text-[length:var(--t-2xs)] font-medium text-[var(--fg3)]"
                               >
                                 안내 문서 경로
                               </label>
@@ -1481,7 +1481,7 @@ export function AfWorkflowDialog({
                             <div className="space-y-1">
                               <label
                                 htmlFor="af-inspector-disposition"
-                                className="text-[11px] font-medium text-[var(--fg3)]"
+                                className="text-[length:var(--t-2xs)] font-medium text-[var(--fg3)]"
                               >
                                 완료 결과 형태
                               </label>
@@ -1509,14 +1509,14 @@ export function AfWorkflowDialog({
                             <div className="space-y-2 border-t border-[var(--line)] pt-2">
                               <div className="font-medium text-[var(--fg2)]">결과별 다음 단계</div>
                               {Object.entries(selectedStage.routes).length === 0 ? (
-                                <p className="text-[11px] text-[var(--fg4)]">
+                                <p className="text-[length:var(--t-2xs)] text-[var(--fg4)]">
                                   연결된 분기 경로가 없습니다.
                                 </p>
                               ) : (
                                 <div className="space-y-1.5">
                                   {Object.entries(selectedStage.routes).map(([key, target]) => (
                                     <div key={key} className="flex items-center gap-1.5">
-                                      <span className="w-28 shrink-0 truncate text-[11px] text-[var(--fg3)]">
+                                      <span className="w-28 shrink-0 truncate text-[length:var(--t-2xs)] text-[var(--fg3)]">
                                         {formatRouteKeyLabel(key)}
                                       </span>
                                       <select
@@ -1571,7 +1571,7 @@ export function AfWorkflowDialog({
                                     aria-label="추가할 결과 키"
                                     value={newRouteKey}
                                     onChange={(e) => setNewRouteKey(e.target.value)}
-                                    className="in h-7 flex-1 px-2 text-[11px] outline-none focus:ring-2 focus:ring-[var(--ring)]"
+                                    className="in h-7 flex-1 px-2 text-[length:var(--t-2xs)] outline-none focus:ring-2 focus:ring-[var(--ring)]"
                                   >
                                     {AF_OUTCOME_KEY_OPTIONS.map((opt) => (
                                       <option key={opt.key} value={opt.key}>
@@ -1928,17 +1928,19 @@ export function AfWorkflowDialog({
                         <Badge tone={draft.readOnly ? "idle" : "done"}>
                           {draft.readOnly ? "읽기 전용" : "편집 가능"}
                         </Badge>
-                        <span className="text-[11px] text-[var(--fg4)]">{lineCount}줄</span>
+                        <span className="text-[length:var(--t-2xs)] text-[var(--fg4)]">
+                          {lineCount}줄
+                        </span>
                       </div>
-                      <span className="font-mono text-[11px] text-[var(--fg3)]">
+                      <span className="font-mono text-[length:var(--t-2xs)] text-[var(--fg3)]">
                         {draft.relPath ?? `.agent-flow/compositions/${draft.id}.yaml`}
                       </span>
                     </div>
-                    <div className="flex max-h-[340px] min-h-[260px] overflow-auto">
+                    <div className="flex max-h-85 min-h-65 overflow-auto">
                       <div
                         aria-hidden="true"
                         data-testid="af-yaml-line-numbers"
-                        className="select-none border-r border-[var(--line)] bg-[var(--s2)]/40 px-2.5 py-2 text-right font-mono text-[11px] leading-5 text-[var(--fg4)]"
+                        className="select-none border-r border-[var(--line)] bg-[var(--s2)]/40 px-2.5 py-2 text-right font-mono text-[length:var(--t-2xs)] leading-5 text-[var(--fg4)]"
                       >
                         {Array.from({ length: rawYamlLines.length }, (_v, n) => n + 1).map(
                           (lineNo) => (
@@ -1955,7 +1957,7 @@ export function AfWorkflowDialog({
                           setDraft({ ...draft, rawYaml: e.target.value });
                           setTabLockError(null);
                         }}
-                        className="min-h-[260px] flex-1 resize-none rounded-none border-0 bg-transparent px-3 py-2 font-mono text-xs leading-5 focus-visible:ring-0"
+                        className="min-h-65 flex-1 resize-none rounded-none border-0 bg-transparent px-3 py-2 font-mono text-xs leading-5 focus-visible:ring-0"
                       />
                     </div>
                   </div>
@@ -1969,7 +1971,7 @@ export function AfWorkflowDialog({
                   <summary className="cursor-pointer select-none font-semibold text-[var(--fg3)] hover:text-[var(--fg)]">
                     문제 해결 정보
                   </summary>
-                  <div className="mt-2 space-y-1 border-t border-[var(--line)] pt-2 font-mono text-[11px] text-[var(--fg2)]">
+                  <div className="mt-2 space-y-1 border-t border-[var(--line)] pt-2 font-mono text-[length:var(--t-2xs)] text-[var(--fg2)]">
                     <div>id: {draft.id}</div>
                     <div>selector: {draft.selector}</div>
                     <div>path: {activeYamlPath}</div>

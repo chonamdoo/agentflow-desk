@@ -68,7 +68,7 @@ export function ChecksToggle({
           className="items-start py-1.5"
         >
           <span className="min-w-0 flex-1">
-            <span className="block text-[13px]">Keep going until checks pass</span>
+            <span className="block text-[length:var(--t-ui)]">Keep going until checks pass</span>
             <span className="block text-2xs text-muted-foreground">
               After each turn Nara runs the checks and sends failures back to the agent.
             </span>
@@ -85,7 +85,7 @@ export function ChecksToggle({
               key={n}
               value={String(n)}
               onSelect={(e) => e.preventDefault()}
-              className="text-[13px]"
+              className="text-[length:var(--t-ui)]"
             >
               {n} {n === 1 ? "round" : "rounds"}
               {n === DEFAULT_CHECK_ROUNDS && (
@@ -98,7 +98,10 @@ export function ChecksToggle({
         <DropdownMenuLabel className="text-2xs">The project's checks</DropdownMenuLabel>
         <ul className="space-y-0.5 px-2 pb-1.5">
           {checks.map((c) => (
-            <li key={c.command} className="truncate font-mono text-[11.5px] text-muted-foreground">
+            <li
+              key={c.command}
+              className="truncate font-mono text-[length:var(--t-2xs)] text-muted-foreground"
+            >
               {c.command}
             </li>
           ))}

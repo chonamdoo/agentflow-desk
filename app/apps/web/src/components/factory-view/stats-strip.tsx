@@ -30,7 +30,7 @@ export function StatsStrip({ f }: { f: FactoryStatus }) {
       {tiles.map((t) => (
         <div key={t.id} className="stat min-w-0 px-3.5 py-2.5" data-stat={t.id}>
           <dt className="l truncate">{t.label}</dt>
-          <dd className="v mt-1.5 flex items-baseline gap-1.5 text-[22px] leading-7">
+          <dd className="v mt-1.5 flex items-baseline gap-1.5 text-[length:var(--t-display)] leading-7">
             <span className={cn("shrink-0 whitespace-nowrap", t.alert && "text-[var(--failed)]")}>
               {t.value}
             </span>

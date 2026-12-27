@@ -76,13 +76,16 @@ function HideHistoryDialog({ provider, onClose }: { provider: ProviderInfo; onCl
         <DialogHeader>
           <DialogTitle>Hide Nara's sessions from {app}</DialogTitle>
           <DialogDescription>
-            Only sessions Nara started, found by its own record of them. They are archived in{" "}
-            {app}, not deleted.
+            Only sessions Nara started, found by its own record of them. They are archived in {app},
+            not deleted.
           </DialogDescription>
         </DialogHeader>
 
         {done ? (
-          <div className="space-y-1 text-[13px]" data-testid="hide-provider-history-result">
+          <div
+            className="space-y-1 text-[length:var(--t-ui)]"
+            data-testid="hide-provider-history-result"
+          >
             <p>
               Hid {plural(done.hidden.length, "session")} from {app}.
             </p>
@@ -99,20 +102,20 @@ function HideHistoryDialog({ provider, onClose }: { provider: ProviderInfo; onCl
             )}
           </div>
         ) : preview.isPending ? (
-          <p className="flex items-center gap-2 text-[13px] text-muted-foreground">
+          <p className="flex items-center gap-2 text-[length:var(--t-ui)] text-muted-foreground">
             <Loader2 className="size-4 animate-spin" /> Looking for Nara's sessions in {app}...
           </p>
         ) : preview.isError ? (
-          <p className="text-[13px] text-status-failed">{preview.error.message}</p>
+          <p className="text-[length:var(--t-ui)] text-status-failed">{preview.error.message}</p>
         ) : entries.length === 0 ? (
-          <p className="text-[13px] text-muted-foreground">
+          <p className="text-[length:var(--t-ui)] text-muted-foreground">
             None of Nara's sessions are listed in {app}.
           </p>
         ) : (
           <div className="space-y-2">
-            <p className="text-[13px]">
-              {plural(entries.length, "session")} Nara started{" "}
-              {entries.length === 1 ? "is" : "are"} listed in {app}:
+            <p className="text-[length:var(--t-ui)]">
+              {plural(entries.length, "session")} Nara started {entries.length === 1 ? "is" : "are"}{" "}
+              listed in {app}:
             </p>
             <ul
               className="max-h-72 overflow-y-auto rounded-lg border border-border"
@@ -121,7 +124,7 @@ function HideHistoryDialog({ provider, onClose }: { provider: ProviderInfo; onCl
               {entries.map((e) => (
                 <li key={e.resumeToken} className="border-b border-border px-3 py-2 last:border-0">
                   <div className="flex items-baseline justify-between gap-3">
-                    <span className="truncate text-[13px] font-medium">
+                    <span className="truncate text-[length:var(--t-ui)] font-medium">
                       {e.sessionTitle ?? (e.preview || e.resumeToken)}
                     </span>
                     {e.updatedAt && (

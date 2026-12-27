@@ -1,10 +1,12 @@
 use crate::theme::{component_size, space};
 use std::ops::Range;
 
+use desk_protocol::secret_requests::wipe_string;
 use gpui::{
-    App, Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
-    KeyDownEvent, MouseButton, Pixels, Point, Render, ShapedLine, SharedString, UTF16Selection,
-    Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
+    EventEmitter, FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, Render, ShapedLine,
+    SharedString, UTF16Selection, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba,
+    size,
 };
 
 use crate::composer::{
@@ -52,6 +54,12 @@ impl BrowserField {
         }
     }
 
+    pub fn clear_and_wipe(&mut self, cx: &mut Context<Self>) {
+        self.buffer.wipe();
+        self.layout = None;
+        cx.notify();
+    }
+
     pub fn set_theme(&mut self, theme: ThemeMode, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
@@ -60,6 +68,10 @@ impl BrowserField {
     pub fn set_placeholder(&mut self, placeholder: &'static str, cx: &mut Context<Self>) {
         self.placeholder = placeholder;
         cx.notify();
+    }
+
+    pub fn focus(&self, window: &mut Window) {
+        self.focus.focus(window);
     }
 
     pub fn is_focused(&self, window: &Window) -> bool {
@@ -83,15 +95,23 @@ impl BrowserField {
             "a" => self.buffer.select_all(),
             "c" | "x" => {
                 if let Some(text) = self.buffer.selected_text() {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                     if key == "x" {
                         self.buffer.backspace();
                     }
                 }
             }
             "v" => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|clip| clip.text()) {
-                    self.replace_text_in_range(None, &text, window, cx);
+                let entries = cx
+                    .read_from_clipboard()
+                    .into_iter()
+                    .flat_map(ClipboardItem::into_entries);
+                for entry in entries {
+                    if let ClipboardEntry::String(copied) = entry {
+                        let mut text = copied.into_text();
+                        self.replace_text_in_range(None, &text, window, cx);
+                        wipe_string(&mut text);
+                    }
                 }
             }
             _ => return false,
@@ -311,8 +331,9 @@ impl EntityInputHandler for BrowserField {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.buffer
-            .replace_text_in_range(range, &text.replace(['\r', '\n'], " "));
+        let mut line = text.replace(['\r', '\n'], " ");
+        self.buffer.replace_text_in_range(range, &line);
+        wipe_string(&mut line);
         cx.notify();
     }
 

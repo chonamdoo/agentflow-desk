@@ -56,7 +56,7 @@ export function LocalWhisperCard({ recommended }: { recommended: boolean }) {
         />
       </div>
       {using && (
-        <div className="flex flex-col gap-3 pr-5 pb-4 pl-[60px]">
+        <div className="flex flex-col gap-3 pr-5 pb-4 pl-[calc(var(--s8u)+var(--s3u))]">
           <WhisperModelSelect
             status={local.data}
             value={dictation.local.model}

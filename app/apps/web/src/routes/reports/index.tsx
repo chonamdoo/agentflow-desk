@@ -132,7 +132,7 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
       />
       <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
         <div
-          className="mx-auto w-full max-w-[1120px] space-y-6 px-6 pt-6 pb-14"
+          className="mx-auto w-full max-w-280 space-y-6 px-6 pt-6 pb-[var(--s8u)]"
           data-testid="reports-page"
         >
           <div className="flex flex-wrap items-center gap-2">
@@ -188,7 +188,7 @@ export function ReportsPage({ projectId }: { projectId?: string }) {
               <div className="space-y-3">
                 <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
                   {[0, 1, 2, 3, 4].map((i) => (
-                    <Skeleton key={i} className="h-[88px] rounded-xl" />
+                    <Skeleton key={i} className="h-22 rounded-xl" />
                   ))}
                 </div>
                 <Skeleton className="h-96 rounded-xl" />

@@ -409,7 +409,7 @@ export function BotPagesViewer({
             <button
               type="button"
               onClick={onShareRequest}
-              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[length:var(--t-2xs)]`}
             >
               Share Page
             </button>
@@ -418,7 +418,7 @@ export function BotPagesViewer({
             <button
               type="button"
               onClick={onRevokeShare}
-              className={`${AF_BTN_DANGER} px-2.5 py-1 text-[11px]`}
+              className={`${AF_BTN_DANGER} px-2.5 py-1 text-[length:var(--t-2xs)]`}
             >
               Revoke Share
             </button>
@@ -441,7 +441,7 @@ export function BotPagesViewer({
               <span
                 data-verified={String(kpi.verified)}
                 style={tonePillStyle(kpi.verified ? "sealed" : "failed")}
-                className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                className="rounded-full px-2 py-0.5 text-[length:var(--t-2xs)] font-semibold"
               >
                 {kpi.verified ? "KPI_VERIFIED" : "KPI_MISMATCH"}
               </span>
@@ -537,7 +537,7 @@ export function BotPagesViewer({
             onClick={() =>
               setCarouselIndex((i) => Math.max(0, Math.min(i, bundle.assets.length - 1) - 1))
             }
-            className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+            className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[length:var(--t-2xs)]`}
           >
             Prev Slide
           </button>
@@ -549,7 +549,7 @@ export function BotPagesViewer({
                 Math.min(bundle.assets.length - 1, Math.min(i, bundle.assets.length - 1) + 1),
               )
             }
-            className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+            className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[length:var(--t-2xs)]`}
           >
             Next Slide
           </button>
@@ -563,7 +563,7 @@ export function BotPagesViewer({
               <span
                 key={asset.assetId}
                 data-testid={`carousel-item-${asset.assetId}`}
-                className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] ${
+                className={`rounded-full px-2.5 py-0.5 font-mono text-[length:var(--t-2xs)] ${
                   asset.assetId === activeAsset?.assetId
                     ? "bg-[var(--action,var(--foreground))] font-semibold text-[var(--action-ink,var(--background))]"
                     : "border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-muted-foreground"
@@ -584,7 +584,7 @@ export function BotPagesViewer({
           title={bundle.title}
           sandbox=""
           srcDoc={bundle.html}
-          className="min-h-[280px] w-full rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-white"
+          className="min-h-70 w-full rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-white"
         />
       )}
     </section>

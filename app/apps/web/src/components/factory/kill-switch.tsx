@@ -286,13 +286,13 @@ export function KillSwitchButton({
               <AlertDialogDescription>{COPY[confirm].body(global)}</AlertDialogDescription>
             </AlertDialogHeader>
             {confirm === "drain" && (
-              <div className="flex items-center justify-between gap-3 text-[13px]">
+              <div className="flex items-center justify-between gap-3 text-[length:var(--t-ui)]">
                 <span className="text-muted-foreground" id="drain-limit-hint">
                   If work is still in flight after this long, stop it all at once
                 </span>
                 <Select value={limit} onValueChange={setLimit}>
                   <SelectTrigger
-                    className="h-8 w-40 text-[13px]"
+                    className="h-8 w-40 text-[length:var(--t-ui)]"
                     aria-label="Drain time limit"
                     aria-describedby="drain-limit-hint"
                   >

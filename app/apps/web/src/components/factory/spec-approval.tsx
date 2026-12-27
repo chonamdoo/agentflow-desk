@@ -102,7 +102,7 @@ export function SpecDecision({
             maxLength={SPEC_FEEDBACK_MAX}
             placeholder={t("factory.spec.changesPlaceholder")}
             aria-label="What to change in the spec"
-            className="min-h-20 text-[13px]"
+            className="min-h-20 text-[length:var(--t-ui)]"
             autoFocus
           />
           <Button
@@ -239,7 +239,7 @@ export function SpecApprovalCard({ item, projectId }: { item: FactoryItem; proje
           <SpecDecision projectId={projectId} itemId={item.id} version={spec.requestedAt} />
         </div>
       ) : (
-        <div className="rounded-xl border border-border bg-card p-4 text-[13px]">
+        <div className="rounded-xl border border-border bg-card p-4 text-[length:var(--t-ui)]">
           <SpecOutcome item={item} spec={spec} />
         </div>
       )}

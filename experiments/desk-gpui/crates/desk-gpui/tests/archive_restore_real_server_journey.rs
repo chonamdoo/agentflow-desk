@@ -814,6 +814,343 @@ async fn a_view_only_connection_says_why(
     stage.close_archive().await
 }
 
+async fn a_restored_session_with_held_queue_shows_guidance_without_auto_send(
+    stage: &mut Stage<'_>,
+    world: &World,
+) -> Result<(), String> {
+    let held_title = "대기 말 보관 대화";
+    let held_session = created_id(&http_post_json(
+        &world.base_url,
+        &world.token,
+        "/api/sessions",
+        &json!({
+            "projectId": world.project,
+            "provider": "claude",
+            "role": "agent",
+            "title": held_title,
+            "purpose": held_title,
+            "createWorktree": false
+        }),
+    ));
+    sqlite(
+        &world.database,
+        &format!(
+            "INSERT INTO queued_messages (id, session_id, input, created_at) VALUES \
+             ('qm-archive-held-1', '{held_session}', '{{\"text\":\"보관 전 남겨둔 말\"}}', '2026-12-20T00:00:00.000Z')"
+        ),
+    )?;
+    world
+        .runtime
+        .block_on(world.owner.archive_session(&held_session, false))
+        .map_err(|err| err.to_string())?;
+    let parked_db_state = sqlite(
+        &world.database,
+        "SELECT held_state FROM queued_messages WHERE id = 'qm-archive-held-1'",
+    )?;
+    check(
+        parked_db_state == "archived_leftover",
+        &format!("archive must park queued message as archived_leftover: {parked_db_state:?}"),
+    )?;
+    let parked = world
+        .runtime
+        .block_on(world.owner.list_session_queue(&held_session))
+        .map_err(|err| err.to_string())?;
+    check(
+        parked.len() == 1 && !parked[0].is_held(),
+        &format!("server shapes archived_leftover without wire held state: {parked:?}"),
+    )?;
+
+    stage.connect(world, &world.token).await?;
+    stage.open_archive(2).await?;
+    stage.choose(held_title)?;
+    stage.press(RESTORE, 1)?;
+    stage
+        .until("the idle-queue restore notice", |app, cx| {
+            app.global_search_modal
+                .read(cx)
+                .directory_lines()
+                .iter()
+                .any(|line| {
+                    line.contains(held_title)
+                        && line.contains("대기 중인 말 1건")
+                        && line.contains("진행 중인 답이 없어 자동 전송되지 않아요")
+                })
+        })
+        .await?;
+    let after_unarchive_db_state = sqlite(
+        &world.database,
+        "SELECT held_state FROM queued_messages WHERE id = 'qm-archive-held-1'",
+    )?;
+    let after_unarchive = world
+        .runtime
+        .block_on(world.owner.list_session_queue(&held_session))
+        .map_err(|err| err.to_string())?;
+    check(
+        after_unarchive_db_state == "archived_leftover" && after_unarchive.len() == 1,
+        &format!(
+            "unarchive must preserve queued message without auto-dispatch: db={after_unarchive_db_state:?} wire={after_unarchive:?}"
+        ),
+    )?;
+    stage.close_archive().await?;
+    world
+        .backend
+        .ui_tx
+        .try_send(BackendMsg::SelectSession(held_session.clone()))
+        .map_err(|err| err.to_string())?;
+    stage
+        .until(
+            "the idle queued message loaded in thread pane",
+            |app, cx| {
+                let pane = app.thread_pane.read(cx);
+                pane.displayed_session_id.as_deref() == Some(held_session.as_str())
+                    && pane.queued_messages.len() == 1
+            },
+        )
+        .await?;
+    let (is_running, has_held) = stage.read(|app, cx| {
+        let pane = app.thread_pane.read(cx);
+        (
+            crate::thread_pane::can_interrupt_session(&pane.session_status),
+            pane.queued_messages.iter().any(|m| m.is_held()),
+        )
+    })?;
+    check(
+        !is_running && !has_held,
+        "unarchived leftover-queue session must be idle without wire held state",
+    )?;
+    check(
+        !crate::ui_components::nara::should_show_queued_after_turn(is_running),
+        "after-turn action must be hidden when idle",
+    )?;
+    stage.draw()?;
+    check(
+        stage
+            .placed(&stage.thread, "thread-queue-idle-guide")
+            .is_some()
+            && stage
+                .placed(&stage.thread, "thread-queue-send-now-warning")
+                .is_none(),
+        "idle queued-message session must render idle guidance and no send-now warning",
+    )?;
+    check(
+        crate::thread_pane::queue_tray_guidance_lines(
+            true,
+            has_held,
+            is_running,
+            true,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        ) == vec![(
+            "thread-queue-idle-guide",
+            crate::thread_pane::QUEUE_IDLE_GUIDE_KO,
+        )],
+        "idle queued-message session must expose idle guidance copy",
+    )?;
+    check(
+        crate::thread_pane::queue_tray_guidance_lines(
+            true,
+            true,
+            true,
+            true,
+            crate::ui_components::nara::NaraDisplayLang::Ko,
+        ) == vec![
+            (
+                "thread-queue-send-now-warning",
+                crate::thread_pane::QUEUE_SEND_NOW_WARNING_KO,
+            ),
+            (
+                "thread-queue-idle-guide",
+                crate::thread_pane::QUEUE_HELD_GUIDE_KO,
+            ),
+        ],
+        "running held-queue session must expose both interrupt warning and held guidance",
+    )?;
+    Ok(())
+}
+
+async fn a_side_chat_delivery_preserves_draft_and_blocks_archived_parent(
+    stage: &mut Stage<'_>,
+    world: &World,
+) -> Result<(), String> {
+    let parent_id = created_id(&http_post_json(
+        &world.base_url,
+        &world.token,
+        "/api/sessions",
+        &json!({
+            "projectId": world.project,
+            "provider": "claude",
+            "role": "agent",
+            "title": "본 대화 테스트",
+            "purpose": "본 대화 테스트",
+            "createWorktree": false
+        }),
+    ));
+    let started = world
+        .runtime
+        .block_on(world.owner.start_side_chat(
+            &parent_id,
+            &desk_protocol::StartSideChatRequest {
+                question: None,
+                turn_id: None,
+            },
+        ))
+        .map_err(|err| err.to_string())?;
+    let side_id = started.session_id;
+    let side_snap = world
+        .runtime
+        .block_on(world.owner.get_session_snapshot(&side_id, None))
+        .map_err(|err| err.to_string())?;
+    let root_thread_id = side_snap
+        .threads
+        .iter()
+        .find(|t| t.parent_thread_id.is_none())
+        .map(|t| t.id.clone())
+        .ok_or_else(|| "side chat root thread missing".to_string())?;
+    sqlite(
+        &world.database,
+        &format!(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at) VALUES \
+             ('{side_id}', 'turn-sc-done', '{root_thread_id}', 'completed', '2026-12-20T00:00:00.000Z', '2026-12-20T00:00:01.000Z'); \
+             INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES \
+             ('{side_id}', 'item-sc-answer', '{root_thread_id}', 'turn-sc-done', 1, 'assistant_message', 'completed', \
+              '{{\"id\":\"item-sc-answer\",\"kind\":\"assistant_message\",\"status\":\"completed\",\"text\":\"사이드 핵심 결론\"}}', \
+              '2026-12-20T00:00:01.000Z', '2026-12-20T00:00:01.000Z');"
+        ),
+    )?;
+    check(
+        side_snap
+            .session
+            .forked_from
+            .as_ref()
+            .and_then(|f| f.kind.as_deref())
+            == Some("side_chat")
+            && side_snap
+                .session
+                .forked_from
+                .as_ref()
+                .map(|f| f.session_id.as_str())
+                == Some(parent_id.as_str()),
+        "server side-chat snapshot must preserve forkedFrom parent linkage",
+    )?;
+
+    stage.connect(world, &world.token).await?;
+    stage
+        .until("side chat metadata synced", |app, _| {
+            app.sessions_meta.contains_key(&parent_id) && app.sessions_meta.contains_key(&side_id)
+        })
+        .await?;
+    world
+        .backend
+        .ui_tx
+        .try_send(BackendMsg::SelectSession(parent_id.clone()))
+        .map_err(|err| err.to_string())?;
+    stage
+        .until("parent session active", |app, cx| {
+            app.active_session_id.as_deref() == Some(parent_id.as_str())
+                && app.thread_pane.read(cx).displayed_session_id.as_deref()
+                    == Some(parent_id.as_str())
+        })
+        .await?;
+    stage.update(|app, cx| {
+        app.thread_pane.update(cx, |pane, _| {
+            crate::project_home_starters::set_composer_text_cursor_end(
+                &mut pane.composer,
+                "기존 초안",
+            );
+        });
+        app.checkpoint_thread_draft(cx);
+    })?;
+    world
+        .backend
+        .ui_tx
+        .try_send(BackendMsg::SelectSession(side_id.clone()))
+        .map_err(|err| err.to_string())?;
+    stage
+        .until("side chat session active", |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            app.active_session_id.as_deref() == Some(side_id.as_str())
+                && pane.displayed_session_id.as_deref() == Some(side_id.as_str())
+                && !pane.show_header
+                && pane.side_chat_completed_answer.as_deref() == Some("사이드 핵심 결론")
+                && app.side_chat_sessions.contains(&side_id)
+                && app.side_chat_parents.get(&side_id).map(String::as_str)
+                    == Some(parent_id.as_str())
+        })
+        .await?;
+    stage.draw()?;
+    check(
+        stage
+            .placed(&stage.thread, "thread-side-chat-readonly-badge")
+            .is_some()
+            && stage
+                .placed(&stage.thread, "thread-side-chat-add-to-parent")
+                .is_some(),
+        "side chat bar and add-to-parent button must render with show_header disabled",
+    )?;
+    let clicked =
+        stage.read(|app, cx| app.thread_pane.read(cx).trigger_side_chat_add_to_parent())?;
+    check(clicked, "add-to-parent button handler must be enabled")?;
+    stage
+        .until("side chat answer added to parent draft", |app, cx| {
+            app.active_session_id.as_deref() == Some(parent_id.as_str())
+                && app.thread_pane.read(cx).composer.text() == "기존 초안\n\n사이드 핵심 결론"
+                && app.action_notice == Some(("본 대화 입력창에 넣었어요".to_string(), false))
+        })
+        .await?;
+
+    world
+        .runtime
+        .block_on(world.owner.archive_session(&parent_id, false))
+        .map_err(|err| err.to_string())?;
+    world.backend.refresh_snapshot();
+    stage
+        .until("archived parent synced from real server", |app, _| {
+            app.sessions_meta
+                .get(&parent_id)
+                .is_some_and(|meta| meta.archived)
+                || !app.sessions_meta.contains_key(&parent_id)
+        })
+        .await?;
+    world
+        .backend
+        .ui_tx
+        .try_send(BackendMsg::SelectSession(side_id.clone()))
+        .map_err(|err| err.to_string())?;
+    stage
+        .until("side chat active again with blocked parent", |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            app.active_session_id.as_deref() == Some(side_id.as_str())
+                && pane.displayed_session_id.as_deref() == Some(side_id.as_str())
+                && pane.side_chat_parent_blocked_reason
+                    == Some("본 대화를 보관해서 넣을 수 없어요.")
+        })
+        .await?;
+    stage.draw()?;
+    check(
+        stage
+            .placed(&stage.thread, "thread-side-chat-blocked-reason")
+            .is_some(),
+        "archived parent must render blocked reason bar below side chat bar",
+    )?;
+    let blocked_reason =
+        stage.read(|app, cx| app.thread_pane.read(cx).side_chat_parent_blocked_reason)?;
+    check(
+        blocked_reason == Some("본 대화를 보관해서 넣을 수 없어요."),
+        &format!(
+            "archived parent must show exact archived reason, not unknown: {blocked_reason:?}"
+        ),
+    )?;
+    let blocked_click =
+        stage.read(|app, cx| app.thread_pane.read(cx).trigger_side_chat_add_to_parent())?;
+    check(
+        !blocked_click,
+        "add-to-parent button must refuse when parent is archived",
+    )?;
+    let _ = world
+        .runtime
+        .block_on(world.owner.unarchive_session(&parent_id));
+    Ok(())
+}
+
 async fn a_lost_connection_says_why(stage: &mut Stage<'_>, world: &World) -> Result<(), String> {
     stage.connect(world, &world.token).await?;
     stage.open_archive(1).await?;
@@ -855,6 +1192,8 @@ async fn walk(stage: &mut Stage<'_>, world: &World) -> Result<(), String> {
     a_refused_restore_keeps_the_row_and_says_why(stage, world).await?;
     an_opened_conversation_is_read_only_until_it_is_restored(stage, world).await?;
     a_view_only_connection_says_why(stage, world).await?;
+    a_restored_session_with_held_queue_shows_guidance_without_auto_send(stage, world).await?;
+    a_side_chat_delivery_preserves_draft_and_blocks_archived_parent(stage, world).await?;
     a_lost_connection_says_why(stage, world).await
 }
 

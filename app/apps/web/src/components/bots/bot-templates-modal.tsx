@@ -199,17 +199,17 @@ export function BotTemplatesModal({
   const categoryLabelMap = new Map(data.categories.map((c) => [c.id, c.labelKo]));
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
       <div
         role="dialog"
         aria-modal="true"
         aria-label="봇 고르기"
         data-testid="bot-templates-modal"
-        className="flex max-h-[88vh] w-full max-w-[960px] flex-col gap-[var(--s3u)] overflow-hidden rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s1)] p-[var(--s5u)] text-foreground shadow-[var(--lift-3)]"
+        className="flex max-h-[88vh] w-full max-w-240 flex-col gap-[var(--s3u)] overflow-hidden rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s1)] p-[var(--s5u)] text-foreground shadow-[var(--lift-3)]"
       >
         <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line,var(--border))] pb-3">
           <div>
-            <h2 className="text-[16px] font-semibold tracking-tight">봇 고르기</h2>
+            <h2 className="text-[length:var(--t-title)] font-semibold tracking-tight">봇 고르기</h2>
             <p className="text-xs text-muted-foreground">
               내 봇과 템플릿을 한 창에서 비교하고, 추가 전 어떤 동작과 연결이 포함되는지 미리
               봅니다.
@@ -274,7 +274,7 @@ export function BotTemplatesModal({
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="내 봇과 템플릿 찾기"
-            className={`${AF_INPUT_CLASS} max-w-[240px]`}
+            className={`${AF_INPUT_CLASS} max-w-60`}
           />
         </div>
 
@@ -282,13 +282,13 @@ export function BotTemplatesModal({
           <div className="flex min-h-0 min-w-0 flex-col gap-2 overflow-y-auto bg-[var(--s1,var(--card))] pr-1 pb-6 scroll-pb-6 scroll-thin">
             {showMyBots ? (
               <div className="flex flex-col gap-1.5">
-                <p className="px-1 text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+                <p className="px-1 text-[length:var(--t-2xs)] font-semibold tracking-wider text-muted-foreground uppercase">
                   내 봇 {bots.length > 0 ? filteredBots.length : ""}
                 </p>
                 {filteredBots.length === 0 ? (
                   <div
                     data-testid="picker-my-bots-empty"
-                    className="rounded-[10px] border border-dashed border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2.5 text-[11.5px] text-muted-foreground"
+                    className="rounded-[var(--r-md)] border border-dashed border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2.5 text-[length:var(--t-2xs)] text-muted-foreground"
                   >
                     아직 봇이 없습니다. 아래에서 고르거나 위의 <strong>빈 봇</strong>으로
                     시작하세요.
@@ -306,7 +306,7 @@ export function BotTemplatesModal({
                         data-testid={`picker-my-bot-${bot.botId}`}
                         aria-pressed={selected}
                         onClick={() => setSelectedItemKey(`bot:${bot.botId}`)}
-                        className={`flex items-center gap-2.5 rounded-[12px] border p-2.5 text-left transition ${
+                        className={`flex items-center gap-2.5 rounded-[var(--r-md)] border p-2.5 text-left transition ${
                           selected
                             ? "border-[var(--brand-accent)] bg-[var(--s2,var(--secondary))]"
                             : "border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] hover:border-[var(--line-2,var(--border))]"
@@ -322,7 +322,7 @@ export function BotTemplatesModal({
                           <div className="truncate text-xs font-semibold text-foreground">
                             {bot.name}
                           </div>
-                          <div className="truncate text-[11px] text-muted-foreground">
+                          <div className="truncate text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] text-muted-foreground">
                             {statusInfo.label}
                           </div>
                         </div>
@@ -341,7 +341,7 @@ export function BotTemplatesModal({
               filteredTemplates.length === 0 ? (
                 <div
                   data-testid="template-category-empty"
-                  className="flex flex-col items-center justify-center gap-2 rounded-[12px] border border-dashed border-[var(--line,var(--border))] px-4 py-10 text-center text-xs text-muted-foreground"
+                  className="flex flex-col items-center justify-center gap-2 rounded-[var(--r-md)] border border-dashed border-[var(--line,var(--border))] px-4 py-[var(--s7u)] text-center text-xs text-muted-foreground"
                 >
                   <p>이 분류에는 아직 기본 템플릿이 없습니다.</p>
                   <button type="button" onClick={onOpenBlankBot} className={AF_BTN_SECONDARY}>
@@ -361,7 +361,7 @@ export function BotTemplatesModal({
                       data-testid={`template-list-item-${tpl.templateId}`}
                       aria-pressed={selected}
                       onClick={() => setSelectedItemKey(`tpl:${tpl.templateId}`)}
-                      className={`flex items-start gap-2.5 rounded-[12px] border p-3 text-left transition ${
+                      className={`flex items-start gap-2.5 rounded-[var(--r-md)] border p-3 text-left transition ${
                         selected
                           ? "border-[var(--brand-accent)] bg-[var(--s2,var(--secondary))]"
                           : "border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] hover:border-[var(--line-2,var(--border))]"
@@ -398,7 +398,7 @@ export function BotTemplatesModal({
                             )}
                           </div>
                         </div>
-                        <p className="mt-1 line-clamp-2 text-[11px] leading-[1.45] text-muted-foreground">
+                        <p className="mt-1 line-clamp-2 text-[length:var(--t-2xs)] leading-[1.45] text-muted-foreground">
                           {tpl.summaryKo}
                         </p>
                       </div>
@@ -409,7 +409,7 @@ export function BotTemplatesModal({
             ) : null}
           </div>
 
-          <div className="flex min-h-0 min-w-0 flex-col justify-between gap-3 overflow-y-auto rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-4 pb-6 text-xs scroll-pb-6 scroll-thin">
+          <div className="flex min-h-0 min-w-0 flex-col justify-between gap-3 overflow-y-auto rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-4 pb-6 text-xs scroll-pb-6 scroll-thin">
             {activeSelection?.kind === "bot" ? (
               (() => {
                 const myBot = activeSelection.bot;
@@ -431,10 +431,10 @@ export function BotTemplatesModal({
                         ground="var(--s2, var(--secondary))"
                       />
                       <div className="min-w-0 flex-1">
-                        <h3 className="truncate text-[14px] font-semibold text-foreground">
+                        <h3 className="truncate text-[length:var(--t-body)] font-semibold text-foreground">
                           {myBot.name}
                         </h3>
-                        <p className="mt-0.5 text-[11.5px] text-muted-foreground">
+                        <p className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                           내 봇 · {statusInfo.label}
                         </p>
                       </div>
@@ -465,12 +465,12 @@ export function BotTemplatesModal({
                     </div>
 
                     <div>
-                      <div className="text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+                      <div className="text-[length:var(--t-2xs)] font-semibold tracking-wider text-muted-foreground uppercase">
                         지금 하는 일
                       </div>
-                      <div className="mt-1.5 rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
+                      <div className="mt-1.5 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
                         {activeRuns.length === 0 ? (
-                          <p className="text-[11.5px] text-muted-foreground">
+                          <p className="text-[length:var(--t-2xs)] text-muted-foreground">
                             지금 진행 중인 작업이 없습니다. 열기로 들어가 바로 대화를 시작하세요.
                           </p>
                         ) : (
@@ -478,10 +478,10 @@ export function BotTemplatesModal({
                             {activeRuns.slice(0, 3).map((run) => (
                               <li
                                 key={run.runId}
-                                className="flex items-center justify-between gap-2 text-[11.5px]"
+                                className="flex items-center justify-between gap-2 text-[length:var(--t-2xs)]"
                               >
                                 <span className="truncate text-foreground">{run.prompt}</span>
-                                <span className="shrink-0 text-[10.5px] text-muted-foreground">
+                                <span className="shrink-0 text-[length:var(--t-2xs)] text-muted-foreground">
                                   {run.state === "RUNNING" ? "진행 중" : "대기"}
                                 </span>
                               </li>
@@ -492,14 +492,14 @@ export function BotTemplatesModal({
                     </div>
 
                     <div>
-                      <div className="text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+                      <div className="text-[length:var(--t-2xs)] font-semibold tracking-wider text-muted-foreground uppercase">
                         마지막 대화
                       </div>
-                      <div className="mt-1.5 rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
-                        <p className="text-[11px] font-semibold text-muted-foreground">
+                      <div className="mt-1.5 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3">
+                        <p className="text-[length:var(--t-2xs)] font-semibold text-muted-foreground">
                           {myBot.name} · 최근 대화
                         </p>
-                        <p className="mt-1 text-[11.5px] leading-[1.55] text-foreground">
+                        <p className="mt-1 text-[length:var(--t-2xs)] leading-[1.55] text-foreground">
                           {lastMessage
                             ? sanitizeBotSummaryDisplay(lastMessage.content)
                             : "아직 주고받은 대화가 없습니다."}
@@ -508,7 +508,7 @@ export function BotTemplatesModal({
                     </div>
 
                     <div>
-                      <div className="text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+                      <div className="text-[length:var(--t-2xs)] font-semibold tracking-wider text-muted-foreground uppercase">
                         켜져 있는 것
                       </div>
                       <div className="mt-1.5 flex flex-wrap gap-1.5">
@@ -525,7 +525,7 @@ export function BotTemplatesModal({
                           </ToneBadge>
                         ))}
                       </div>
-                      <p className="mt-2 text-[11px] text-muted-foreground">
+                      <p className="mt-2 text-[length:var(--t-2xs)] text-muted-foreground">
                         여기서 바꾸지 않습니다. 고치려면 열기로 들어가야 하고, 이 창은 고르는
                         자리입니다.
                       </p>
@@ -546,7 +546,7 @@ export function BotTemplatesModal({
                       {duplicateBot ? (
                         <div
                           data-testid="template-duplicate-banner"
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-3 py-2 text-[11.5px]"
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_40%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_12%,transparent)] px-3 py-2 text-[length:var(--t-2xs)]"
                         >
                           <span className="min-w-0 flex-1 text-foreground">
                             이미 <strong>{duplicateBot.name}</strong> 봇이 있습니다. 또 만들어도
@@ -560,7 +560,7 @@ export function BotTemplatesModal({
                                 onSelectExistingBot(duplicateBot.botId);
                                 onClose();
                               }}
-                              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+                              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[length:var(--t-2xs)]`}
                             >
                               있는 봇 열기
                             </button>
@@ -570,13 +570,13 @@ export function BotTemplatesModal({
 
                       <div className="flex items-start justify-between gap-2">
                         <div>
-                          <h3 className="text-[14px] font-semibold text-foreground">
+                          <h3 className="text-[length:var(--t-body)] font-semibold text-foreground">
                             {activeTemplate.titleKo}
                           </h3>
-                          <p className="mt-0.5 text-[11px] text-muted-foreground">
+                          <p className="mt-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                             {categoryLabel} · Nara 제공
                           </p>
-                          <p className="mt-1.5 text-[11.5px] text-muted-foreground">
+                          <p className="mt-1.5 text-[length:var(--t-2xs)] text-muted-foreground">
                             {activeTemplate.summaryKo}
                           </p>
                         </div>
@@ -589,26 +589,26 @@ export function BotTemplatesModal({
 
                       <div
                         data-testid="template-first-message-preview"
-                        className="rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
+                        className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+                          <span className="text-[length:var(--t-2xs)] font-semibold tracking-wider text-muted-foreground uppercase">
                             첫 메시지는 이렇게 옵니다
                           </span>
                           <ToneBadge tone="idle" glyph="idle">
                             설치 전 예시
                           </ToneBadge>
                         </div>
-                        <pre className="mt-1.5 whitespace-pre-wrap font-sans text-[11.5px] leading-[1.55] text-foreground">
+                        <pre className="mt-1.5 whitespace-pre-wrap font-sans text-[length:var(--t-2xs)] leading-[1.55] text-foreground">
                           {activeTemplate.sampleChatMd}
                         </pre>
                       </div>
 
                       <div>
-                        <div className="text-[10.5px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        <div className="text-[length:var(--t-2xs)] font-semibold uppercase tracking-wider text-muted-foreground">
                           첫 단계
                         </div>
-                        <ol className="mt-1.5 flex flex-col gap-1 text-[11.5px] text-foreground">
+                        <ol className="mt-1.5 flex flex-col gap-1 text-[length:var(--t-2xs)] text-foreground">
                           {activeTemplate.firstStepsKo.map((step, idx) => (
                             <li key={step}>
                               {idx + 1}. {step}
@@ -619,17 +619,17 @@ export function BotTemplatesModal({
 
                       <div
                         data-testid="template-bundle-disclosure"
-                        className="rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
+                        className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+                          <span className="text-[length:var(--t-2xs)] font-semibold tracking-wider text-muted-foreground uppercase">
                             함께 설치됩니다
                           </span>
-                          <span className="text-[10.5px] text-muted-foreground">
+                          <span className="text-[length:var(--t-2xs)] text-muted-foreground">
                             자동화는 꺼진 채로 추가
                           </span>
                         </div>
-                        <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
+                        <div className="mt-2 flex flex-wrap gap-1.5 text-[length:var(--t-2xs)]">
                           {activeTemplate.integrations.map((conn) => {
                             const connected = conn.state === "connected";
                             return (
@@ -661,7 +661,7 @@ export function BotTemplatesModal({
                       {errorMsg ? (
                         <p
                           role="alert"
-                          className="text-[11px] text-[var(--failed,var(--status-failed))]"
+                          className="text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
                         >
                           {errorMsg}
                         </p>

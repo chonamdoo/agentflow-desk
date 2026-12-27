@@ -21,7 +21,7 @@ export function PageHeader({
   return (
     <header
       data-slot="page-header"
-      className="ph min-h-[52px] shrink-0 flex-wrap gap-y-1.5 bg-[var(--paper)] px-4 py-1.5 sm:min-h-[52px] sm:px-6 sm:py-1.5"
+      className="ph min-h-13 shrink-0 flex-wrap gap-y-1.5 bg-[var(--paper)] px-4 py-1.5 sm:px-6 sm:py-1.5"
     >
       <MobileNavButton />
       {onBack && (
@@ -37,7 +37,7 @@ export function PageHeader({
           <ArrowLeft />
         </Button>
       )}
-      {icon && <span className="pi shrink-0 text-fg3 [&_svg]:size-[18px]">{icon}</span>}
+      {icon && <span className="pi shrink-0 text-fg3 [&_svg]:size-4.5">{icon}</span>}
       <h1 className="t min-w-[5rem] max-w-full flex-1 truncate t-title text-fg sm:flex-initial">
         {title}
       </h1>

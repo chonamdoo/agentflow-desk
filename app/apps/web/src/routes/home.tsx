@@ -566,9 +566,9 @@ function OrchestratorEmpty({
             data-testid="home-starters-loading"
             className="request-grid"
           >
-            <div className="min-h-[112px] animate-pulse rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)]" />
-            <div className="min-h-[112px] animate-pulse rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)]" />
-            <div className="min-h-[112px] animate-pulse rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)]" />
+            <div className="min-h-28 animate-pulse rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)]" />
+            <div className="min-h-28 animate-pulse rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)]" />
+            <div className="min-h-28 animate-pulse rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)]" />
           </div>
         ) : (
           <>

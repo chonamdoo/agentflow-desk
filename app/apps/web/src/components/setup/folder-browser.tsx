@@ -113,7 +113,7 @@ export function FolderBrowser({
             <div
               key={e.path}
               className={cn(
-                "group flex h-8 w-full items-center rounded-[var(--r-md,9px)] text-[13px] hover:bg-[var(--s2,var(--accent))]",
+                "group flex h-8 w-full items-center rounded-[var(--r-md,9px)] text-[length:var(--t-ui)] hover:bg-[var(--s2,var(--accent))]",
                 value === e.path &&
                   "bg-[color-mix(in_oklch,var(--ember,var(--primary))_10%,transparent)] ring-1 ring-[color-mix(in_oklch,var(--ember,var(--primary))_40%,transparent)]",
               )}

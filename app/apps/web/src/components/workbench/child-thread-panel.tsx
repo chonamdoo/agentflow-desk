@@ -67,7 +67,9 @@ export function ChildThreadPanel({
           <Bot className="size-3.5" />
         </span>
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[13px] font-medium">{thread.title ?? "Subagent"}</div>
+          <div className="truncate text-[length:var(--t-ui)] font-medium">
+            {thread.title ?? "Subagent"}
+          </div>
           {thread.agentType && (
             <div className="font-mono text-3xs text-muted-foreground">{thread.agentType}</div>
           )}

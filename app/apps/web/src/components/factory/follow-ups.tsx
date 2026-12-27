@@ -88,7 +88,7 @@ export function FollowUps({
           return (
             <div
               key={f.title}
-              className="flex items-center gap-3 border-b border-border px-3.5 py-2.5 text-[13px] last:border-0"
+              className="flex items-center gap-3 border-b border-border px-3.5 py-2.5 text-[length:var(--t-ui)] last:border-0"
             >
               <span className="min-w-0 flex-1">{f.title}</span>
               <Facts f={f} />

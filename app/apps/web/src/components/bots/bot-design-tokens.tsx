@@ -62,7 +62,7 @@ export function BotFilterButton({
 export const AF_BTN_DANGER = AF_BTN_SECONDARY;
 
 export const AF_INPUT_CLASS =
-  "rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--sunk)] px-[var(--s2_5u)] py-[var(--s1_5u)] text-xs text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px] disabled:opacity-[var(--op-muted)]";
+  "rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--sunk)] px-[var(--s2_5u)] py-[var(--s1_5u)] text-xs text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] disabled:opacity-[var(--op-muted)]";
 
 export type StatusGlyphKind =
   | "queued"

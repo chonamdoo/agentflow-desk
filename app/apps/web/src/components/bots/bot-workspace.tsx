@@ -4914,7 +4914,7 @@ export function BotWorkspace({
                   </button>
                 </div>
               ) : null}
-              <ul className="flex flex-col gap-3.5 pb-3 [&>li:focus]:outline-[1.5px] [&>li:focus]:outline-[var(--fg3)] [&>li:focus]:outline-offset-[-1.5px]">
+              <ul className="flex flex-col gap-3.5 pb-3 [&>li:focus]:outline-[length:var(--border-focus)] [&>li:focus]:outline-[var(--fg3)] [&>li:focus]:outline-offset-[calc(-1*var(--border-focus))]">
                 {chronologicalMessages.map((msg) => {
                   const speaker = resolveBotChatSpeaker(msg, activeBot, orderedBots);
                   const isCtxOpen = msgContextMenu?.messageId === msg.messageId;
@@ -5193,7 +5193,7 @@ export function BotWorkspace({
                               )}
                               <details
                                 data-testid={`bot-run-activity-${run.runId}`}
-                                className="pt-1 text-[11px] text-muted-foreground"
+                                className="pt-1 text-[length:var(--t-2xs)] text-muted-foreground"
                               >
                                 <summary className="cursor-pointer select-none font-medium hover:text-foreground">
                                   작업 단계 보기
@@ -5524,7 +5524,7 @@ export function BotWorkspace({
         )}
         <ComposerFrame
           aria-label={directBotRecipientLabel}
-          className="border-line focus-within:border-[var(--fg3)] has-[.message-body:focus-visible]:outline-[1.5px] has-[.message-body:focus-visible]:outline-[var(--fg3)] has-[.message-body:focus-visible]:outline-offset-[-1.5px]"
+          className="border-line focus-within:border-[var(--fg3)] has-[.message-body:focus-visible]:outline-[length:var(--border-focus)] has-[.message-body:focus-visible]:outline-[var(--fg3)] has-[.message-body:focus-visible]:outline-offset-[calc(-1*var(--border-focus))]"
         >
           <legend className="sr-only">{directBotRecipientLabel}</legend>
           <input
@@ -6608,7 +6608,7 @@ export function BotWorkspace({
                   aria-label="그룹 대화 메시지 입력"
                   className={
                     roomDragging
-                      ? "bg-[var(--sel)] outline-[1.5px] outline-[var(--fg3)] outline-offset-[-1.5px]"
+                      ? "bg-[var(--sel)] outline-[length:var(--border-focus)] outline-[var(--fg3)] outline-offset-[calc(-1*var(--border-focus))]"
                       : undefined
                   }
                 >

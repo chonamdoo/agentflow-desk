@@ -32,7 +32,9 @@ function GeneratedPassword({ value, onDone }: { value: string; onDone: () => voi
         {t("settings.network.pw.yours")}
       </div>
       <div className="mt-1.5 flex flex-wrap items-center gap-2">
-        <code className="min-w-0 flex-1 font-mono text-[15px] break-all select-all">{value}</code>
+        <code className="min-w-0 flex-1 font-mono text-[length:var(--t-title)] break-all select-all">
+          {value}
+        </code>
         <Button
           size="sm"
           variant="outline"

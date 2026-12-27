@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { matchesCombo } from "@/lib/shortcuts";
+import { isTyping, matchesCombo } from "@/lib/shortcuts";
 
 describe("OS-aware keyboard shortcuts", () => {
   it.each([true, false])("rejects mixed and composing key events on mac=%s", (mac) => {
@@ -28,5 +28,20 @@ describe("OS-aware keyboard shortcuts", () => {
         { mac },
       ),
     ).toBe(false);
+  });
+});
+
+describe("isTyping", () => {
+  it.each([
+    ['<input type="radio">', false],
+    ['<input type="RADIO">', false],
+    ['<input type="text">', true],
+    ['<input type="search">', true],
+    ["<input>", true],
+    ["<textarea></textarea>", true],
+  ])("reports %s as typing=%s", (html, typing) => {
+    const host = document.createElement("div");
+    host.innerHTML = html;
+    expect(isTyping(host.firstElementChild)).toBe(typing);
   });
 });

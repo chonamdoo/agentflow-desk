@@ -193,7 +193,7 @@ function Agent({ agent, names }: { agent: ScorecardAgent | null; names: Provider
   if (!agent) return <span className="text-muted-foreground">{t("usage.cost.noReview")}</span>;
   return (
     <span className="inline-flex min-w-0 items-center gap-1.5" title={agentLabel(agent, names)}>
-      <ProviderMark provider={agent.provider} className="size-3.5 text-[8px]" />
+      <ProviderMark provider={agent.provider} className="size-3.5" />
       <span className="font-medium">{names(agent.provider)}</span>
       <span className="truncate font-mono text-2xs text-muted-foreground">
         {agent.model ?? t("usage.cost.defaultModel")}

@@ -158,6 +158,7 @@ export function leavesTypingAlone(combo: string): boolean {
 export function isTyping(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
   if (!el) return false;
+  if (el.tagName === "INPUT" && (el as HTMLInputElement).type === "radio") return false;
   return (
     el.isContentEditable ||
     ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) ||

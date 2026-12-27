@@ -286,6 +286,8 @@ fn connector(id: &str, kind: ExternalConnectorKind, account: &str) -> ExternalCo
         account_label: Some(account.into()),
         scopes: vec!["read".into()],
         allowlist: ChannelAllowlistRule::default(),
+        auto_receive: None,
+        polling_active: None,
         bound_bot_count: 1,
         last_inbound_at: None,
         last_outbound_at: None,

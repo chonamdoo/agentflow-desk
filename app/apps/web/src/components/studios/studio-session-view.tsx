@@ -412,7 +412,7 @@ export function StudioSessionView({
                     ? `사람 확인 확정 — ${pendingSignOff.artifact.filename}`
                     : `재검수 요청 확정 — ${pendingSignOff.artifact.filename}`}
                 </p>
-                <span className="font-mono text-[11px] text-muted-foreground">
+                <span className="font-mono text-[length:var(--t-2xs)] text-muted-foreground">
                   SHA-256: {pendingSignOff.artifact.sha256.slice(0, 16)}
                 </span>
               </div>
@@ -476,13 +476,13 @@ export function StudioSessionView({
           <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
             시각 근거 콘택트시트 ({evidence.length})
           </h3>
-          <div className="inline-flex items-center gap-0.5 rounded-full bg-[var(--sunk,var(--muted))] p-[2px] shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+          <div className="inline-flex items-center gap-0.5 rounded-full bg-[var(--sunk,var(--muted))] p-[var(--s0_5u)] shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
             <button
               type="button"
               aria-pressed={gridMode === "contact_sheet"}
               onClick={() => setGridMode("contact_sheet")}
               className={cn(
-                "rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors",
+                "rounded-full px-2.5 py-0.5 text-[length:var(--t-2xs)] font-medium transition-colors",
                 gridMode === "contact_sheet"
                   ? "bg-[var(--s2,var(--card))] text-foreground shadow-[var(--lift-1)]"
                   : "text-muted-foreground hover:text-foreground",
@@ -495,7 +495,7 @@ export function StudioSessionView({
               aria-pressed={gridMode === "cardnews_4x2"}
               onClick={() => setGridMode("cardnews_4x2")}
               className={cn(
-                "rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors",
+                "rounded-full px-2.5 py-0.5 text-[length:var(--t-2xs)] font-medium transition-colors",
                 gridMode === "cardnews_4x2"
                   ? "bg-[var(--s2,var(--card))] text-foreground shadow-[var(--lift-1)]"
                   : "text-muted-foreground hover:text-foreground",
@@ -556,14 +556,14 @@ export function StudioSessionView({
                   {item.timestampLabel && (
                     <span
                       data-testid={`evidence-timestamp-${item.id}`}
-                      className="absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white"
+                      className="absolute left-1.5 top-1.5 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[length:var(--t-2xs)] font-medium text-white"
                     >
                       {item.timestampLabel}
                     </span>
                   )}
                   <div className="flex flex-col gap-0.5 p-2">
                     <span className="truncate text-xs font-medium">{item.filename}</span>
-                    <span className="truncate text-[11px] text-muted-foreground">
+                    <span className="truncate text-[length:var(--t-2xs)] text-muted-foreground">
                       {item.caption ?? `${item.mimeType} · ${formatBytes(item.sizeBytes)}`}
                     </span>
                   </div>
@@ -580,7 +580,7 @@ export function StudioSessionView({
                   {selectedEvidence.filename}
                   {selectedEvidence.timestampLabel ? ` (${selectedEvidence.timestampLabel})` : ""}
                 </span>
-                <span className="font-mono text-[11px] text-muted-foreground">
+                <span className="font-mono text-[length:var(--t-2xs)] text-muted-foreground">
                   sha256: {selectedEvidence.sha256.slice(0, 16)}
                 </span>
               </div>
@@ -617,7 +617,7 @@ export function StudioSessionView({
                 <span>{artifact.filename}</span>
                 <span
                   className={cn(
-                    "rounded-full px-1.5 py-0.5 text-[10px]",
+                    "rounded-full px-1.5 py-0.5 text-[length:var(--t-2xs)]",
                     artifact.verified
                       ? "bg-status-done/12 text-status-done"
                       : artifact.verificationStatus === "recheck_requested"
@@ -646,7 +646,7 @@ export function StudioSessionView({
               <span className="text-muted-foreground">
                 크기: {formatBytes(selectedArtifact.sizeBytes)}
               </span>
-              <span className="font-mono text-[11px] text-muted-foreground">
+              <span className="font-mono text-[length:var(--t-2xs)] text-muted-foreground">
                 SHA-256: {selectedArtifact.sha256.slice(0, 12)}
               </span>
             </div>

@@ -127,11 +127,11 @@ export function PlanApprovalCard({
         </span>
       </div>
       <div className="space-y-2.5 px-3.5 py-3 wrap-break-word">
-        <p className="text-[14px] font-medium text-[var(--fg,var(--foreground))]">
+        <p className="text-[length:var(--t-body)] font-medium text-[var(--fg,var(--foreground))]">
           Start implementing this plan?
         </p>
         {!compact && (
-          <p className="text-[13px] leading-relaxed text-[var(--fg3,var(--muted-foreground))]">
+          <p className="text-[length:var(--t-ui)] leading-relaxed text-[var(--fg3,var(--muted-foreground))]">
             Approve to let the agent make the changes with this session's permissions, or keep it
             planning and say what to change.
           </p>
@@ -155,7 +155,7 @@ export function PlanApprovalCard({
             }}
             placeholder="What should change in the plan? (optional)"
             aria-label="Feedback on the plan"
-            className="min-h-20 text-[13px]"
+            className="min-h-20 text-[length:var(--t-ui)]"
           />
         )}
         {blockedReason ? (

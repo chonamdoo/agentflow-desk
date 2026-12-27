@@ -248,6 +248,18 @@ screens! {
         frame: Modal,
         required: [Typical, Busy, Blocked, LongText],
     },
+    RemoteLoginModal => {
+        key: "modal.remote-login",
+        entries: fixtures::remote_login_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Dense, Busy, Blocked, LongText],
+    },
+    HostOnboardingModal => {
+        key: "modal.host-onboarding",
+        entries: fixtures::host_onboarding_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Empty, Dense, Busy, Blocked, LongText],
+    },
     GlobalSearchModal => {
         key: "modal.global-search",
         entries: fixtures::global_search_modal::ENTRIES,

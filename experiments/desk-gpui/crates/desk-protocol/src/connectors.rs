@@ -190,6 +190,10 @@ pub struct ExternalConnectorStatus {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub allowlist: ChannelAllowlistRule,
+    #[serde(default)]
+    pub auto_receive: Option<bool>,
+    #[serde(default)]
+    pub polling_active: Option<bool>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub bound_bot_count: u64,
     #[serde(default)]
@@ -387,6 +391,35 @@ impl From<&OutboundSendPreview> for OutboundSendPreviewInput {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OutboundSendRequestBody {
+    pub bot_id: String,
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<i64>,
+    pub preview: OutboundSendPreviewInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboundSendRequestResponse {
+    pub approval_id: String,
+    pub bot_id: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub action_id: Option<String>,
+    pub action_class: String,
+    pub policy_epoch: u64,
+    pub status: String,
+    pub expires_at: String,
+    pub preview: OutboundSendPreview,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SendExecuteRequest {
     pub approval_id: String,
     pub bot_id: String,
@@ -542,6 +575,44 @@ impl DeskClient {
             .connector_send_json(Method::DELETE, &path, Option::<&()>::None)
             .await?;
         Ok(())
+    }
+
+    pub async fn configure_channel_connector(
+        &self,
+        provider: &str,
+        connector_id: &str,
+        config: Value,
+    ) -> Result<Value, DeskError> {
+        let path = format!("api/channels/connectors/{}", urlencoding(provider));
+        let body = serde_json::json!({
+            "connectorId": connector_id,
+            "config": config,
+        });
+        self.connector_send_json(Method::PUT, &path, Some(&body))
+            .await
+    }
+
+    pub async fn set_telegram_auto_receive(
+        &self,
+        connector_id: &str,
+        auto_receive: bool,
+    ) -> Result<Value, DeskError> {
+        self.configure_channel_connector(
+            "telegram",
+            connector_id,
+            serde_json::json!({ "autoReceive": auto_receive }),
+        )
+        .await
+    }
+
+    pub async fn request_connector_send(
+        &self,
+        connector_id: &str,
+        body: &OutboundSendRequestBody,
+    ) -> Result<OutboundSendRequestResponse, DeskError> {
+        let path = format!("api/connectors/{}/send-request", urlencoding(connector_id));
+        self.connector_send_json(Method::POST, &path, Some(body))
+            .await
     }
 
     pub async fn execute_connector_send(
@@ -713,7 +784,10 @@ mod tests {
             parsed.connectors[0].transport_mode,
             ConnectorTransportMode::Socket
         );
-        assert_eq!(parsed.connectors[0].state, ExternalConnectorState::Connected);
+        assert_eq!(
+            parsed.connectors[0].state,
+            ExternalConnectorState::Connected
+        );
         assert_eq!(parsed.mcp_connectors.len(), 1);
         assert!(parsed.oauth_configured_providers.is_empty());
 
@@ -804,6 +878,91 @@ mod tests {
         assert_eq!(dispatch["kind"], "ticket");
         assert_eq!(dispatch["ticket"], ticket);
         assert_eq!(dispatch["reason"], "rejected_from_gpui");
+    }
+
+    #[test]
+    fn telegram_auto_receive_and_polling_active_deserialize_optionally() {
+        let raw = json!({
+            "id": "tg-ops",
+            "kind": "telegram",
+            "label": "Telegram Ops",
+            "transportMode": "polling",
+            "state": "connected",
+            "hasCredentials": true,
+            "autoReceive": false,
+            "pollingActive": false,
+            "boundBotCount": 1
+        });
+        let status: ExternalConnectorStatus = serde_json::from_value(raw).unwrap();
+        assert_eq!(status.auto_receive, Some(false));
+        assert_eq!(status.polling_active, Some(false));
+
+        let omitted: ExternalConnectorStatus = serde_json::from_value(json!({
+            "id": "slack-ops",
+            "kind": "slack",
+            "label": "Slack Ops",
+            "transportMode": "socket",
+            "state": "connected"
+        }))
+        .unwrap();
+        assert_eq!(omitted.auto_receive, None);
+        assert_eq!(omitted.polling_active, None);
+    }
+
+    #[test]
+    fn outbound_send_request_and_response_match_server_schema() {
+        let req = OutboundSendRequestBody {
+            bot_id: "bot-1".to_string(),
+            run_id: "run-1".to_string(),
+            action_id: None,
+            action_class: None,
+            ttl_ms: None,
+            preview: OutboundSendPreviewInput {
+                connector_id: "slack-primary".to_string(),
+                kind: ExternalConnectorKind::Slack,
+                account_label: "OpsTeam".to_string(),
+                recipients_or_target: vec!["C_OPS".to_string()],
+                subject: None,
+                body_preview: "hello team".to_string(),
+                attachment_count: 0,
+                attachment_sha256s: Vec::new(),
+                thread_id: None,
+            },
+        };
+        let encoded = serde_json::to_value(&req).unwrap();
+        assert_eq!(encoded["botId"], "bot-1");
+        assert_eq!(encoded["runId"], "run-1");
+        assert!(encoded.get("actionId").is_none());
+        assert_eq!(encoded["preview"]["connectorId"], "slack-primary");
+        assert_eq!(encoded["preview"]["recipientsOrTarget"], json!(["C_OPS"]));
+
+        let resp: OutboundSendRequestResponse = serde_json::from_value(json!({
+            "approvalId": "apr-1",
+            "botId": "bot-1",
+            "runId": "run-1",
+            "actionId": null,
+            "actionClass": "send",
+            "policyEpoch": 2,
+            "status": "pending",
+            "expiresAt": "2026-12-28T00:00:00.000Z",
+            "preview": {
+                "connectorId": "slack-primary",
+                "kind": "slack",
+                "accountLabel": "OpsTeam",
+                "recipientsOrTarget": ["C_OPS"],
+                "subject": null,
+                "bodyPreview": "hello team",
+                "attachmentCount": 0,
+                "attachmentSha256s": [],
+                "threadId": null,
+                "payloadSha256": "e".repeat(64)
+            }
+        }))
+        .unwrap();
+        assert_eq!(resp.approval_id, "apr-1");
+        assert_eq!(resp.policy_epoch, 2);
+        assert_eq!(resp.status, "pending");
+        assert_eq!(resp.preview.payload_sha256, "e".repeat(64));
     }
 
     #[test]

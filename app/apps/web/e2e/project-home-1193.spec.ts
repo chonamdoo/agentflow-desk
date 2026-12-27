@@ -436,9 +436,9 @@ for (const theme of ["dark", "light"] as const) {
 
       const resize = async (size: { width: number; height: number }) => {
         await page.setViewportSize(size);
-        await expect(page.locator('[role="separator"][aria-label="Resize sidebar"]')).toHaveCount(
-          size.width >= 1280 ? 1 : 0,
-        );
+        await expect(
+          page.getByRole("separator", { name: "Resize sidebar", includeHidden: true }),
+        ).toHaveCount(size.width >= 1280 ? 1 : 0);
       };
 
       const captureOtherSizes = async (name: string, prepare: () => Promise<unknown>) => {

@@ -106,7 +106,7 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
   return (
     <div
       data-testid="bot-connector-bindings"
-      className="flex flex-col gap-3 rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4"
+      className="flex flex-col gap-3 rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4"
     >
       <div className="flex items-center gap-2">
         <Link2 className="size-4 text-muted-foreground" />
@@ -186,7 +186,7 @@ export function BotConnectorBindings({ botId, connectors }: BotConnectorBindings
           {bindings.map((b) => (
             <div
               key={`${b.botId}:${b.connectorId}`}
-              className="flex items-center justify-between rounded-[10px] bg-[var(--sunk,var(--panel))] px-3 py-2 text-xs"
+              className="flex items-center justify-between rounded-[var(--r-md)] bg-[var(--sunk,var(--panel))] px-3 py-2 text-xs"
             >
               <span>
                 <strong className="font-mono text-foreground">{b.connectorId}</strong> ·{" "}

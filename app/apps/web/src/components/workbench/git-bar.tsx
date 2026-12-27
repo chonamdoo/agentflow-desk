@@ -143,7 +143,7 @@ export function GitBar({ sessionId, title }: { sessionId: string; title: string 
           <Textarea
             value={message}
             onChange={(e) => setMessage(e.target.value)}
-            className="min-h-24 font-mono text-[13px]"
+            className="min-h-24 font-mono text-[length:var(--t-ui)]"
             aria-label={t("git.commitMessageLabel")}
           />
           <div className="flex justify-end gap-2">

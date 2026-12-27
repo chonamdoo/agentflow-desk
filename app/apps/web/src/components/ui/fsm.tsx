@@ -270,7 +270,7 @@ export function FsmStateCard({
       data-end={terminal ? "" : undefined}
       className={cn("fsm-s", className)}
     >
-      <p className="flex items-center gap-[9px]">
+      <p className="flex items-center gap-[var(--s2u)]">
         {tone && (
           <span
             className="size-2 shrink-0 rounded-full"

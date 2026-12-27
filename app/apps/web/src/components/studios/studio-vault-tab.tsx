@@ -226,7 +226,7 @@ export function StudioVaultTab({
                   </div>
                   <span
                     className={cn(
-                      "shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium",
+                      "shrink-0 rounded-full px-2.5 py-0.5 text-[length:var(--t-2xs)] font-medium",
                       entry.deliverable.verified
                         ? "bg-status-done/12 text-status-done shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--status-done)_28%,transparent)]"
                         : entry.deliverable.verificationStatus === "recheck_requested"
@@ -254,7 +254,9 @@ export function StudioVaultTab({
             <>
               <div className="flex items-start justify-between gap-2 border-b border-border pb-3">
                 <div className="min-w-0">
-                  <p className="text-[11px] text-muted-foreground">{selectedEntry.studioName}</p>
+                  <p className="text-[length:var(--t-2xs)] text-muted-foreground">
+                    {selectedEntry.studioName}
+                  </p>
                   <h3 className="truncate text-sm font-semibold">
                     {selectedEntry.deliverable.filename}
                   </h3>
@@ -271,7 +273,7 @@ export function StudioVaultTab({
                 <dt className="text-muted-foreground">크기</dt>
                 <dd className="tabular-nums">{formatBytes(selectedEntry.deliverable.sizeBytes)}</dd>
                 <dt className="text-muted-foreground">SHA-256</dt>
-                <dd className="break-all font-mono text-[11px]">
+                <dd className="break-all font-mono text-[length:var(--t-2xs)]">
                   {selectedEntry.deliverable.sha256}
                 </dd>
                 <dt className="text-muted-foreground">검증 상태</dt>
@@ -335,7 +337,7 @@ export function StudioVaultTab({
                       data-testid="vault-signoff-confirm-panel"
                       className="flex flex-col gap-2 rounded-[var(--r-md,9px)] bg-[var(--sunk,var(--muted))] p-2.5 shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
                     >
-                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <div className="flex items-center justify-between gap-2 text-[length:var(--t-2xs)]">
                         <span className="font-semibold">
                           대상: {pendingSignOff.entry.deliverable.filename}
                         </span>
@@ -362,7 +364,7 @@ export function StudioVaultTab({
                         className="h-7 rounded-[var(--r-md,9px)] border border-border bg-background px-2 text-xs"
                       />
                       {signOffError && (
-                        <p role="alert" className="text-[11px] text-status-failed">
+                        <p role="alert" className="text-[length:var(--t-2xs)] text-status-failed">
                           {signOffError}
                         </p>
                       )}

@@ -188,7 +188,7 @@ export function SpotCheckDecision({
             maxLength={SPOT_CHECK_NOTE_MAX}
             placeholder="What you found, specific enough for an agent to fix it"
             aria-label="What you found"
-            className="min-h-28 text-[13px]"
+            className="min-h-28 text-[length:var(--t-ui)]"
             autoFocus
           />
           <label htmlFor={switchId} className="flex items-start gap-2 text-xs">
