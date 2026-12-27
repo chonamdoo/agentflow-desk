@@ -695,6 +695,29 @@ final class SessionQueuedCancelledTests: XCTestCase {
         state = ProjectSessionReducer().reduce(state: state, intent: .realtimeSubagentUpdated(sessionId: "s-time", subagent: update)).state
         XCTAssertEqual(ProjectSessionView.currentSubagents(state: state).map(\.id), ["done", "live"])
         XCTAssertEqual(state.observedSubagents.last?.elapsedSeconds(at: startedAt.addingTimeInterval(40)), 40)
+
+        state.observedSubagents = [
+            SessionObservedSubagent(id: "done-1", turnId: "t-2", childThreadId: "c-1", status: .completed, description: "첫 작업"),
+            SessionObservedSubagent(id: "done-2", turnId: "t-2", childThreadId: "c-2", status: .completed, description: "둘째 작업")
+        ]
+        let completedDeck = ProjectSessionView.deckEntries(state: state, isTurnInFlight: true, now: startedAt.addingTimeInterval(20_820))
+        XCTAssertEqual(completedDeck.first?.detail, "5시간 47분 · 하위 작업 2")
+        XCTAssertEqual(completedDeck.last?.id, "subagents")
+        XCTAssertEqual(completedDeck.last?.title, "하위 작업 2")
+    }
+
+    func testActiveStartIgnoresQueuedTurnInterruptedAfterRunningStarted() throws {
+        let base = Date(timeIntervalSince1970: 1_766_739_600)
+        func ts(_ offset: TimeInterval) throws -> FlexibleTimestamp {
+            let quoted = "\"\(ISO8601DateFormatter().string(from: base.addingTimeInterval(offset)))\""
+            return try JSONDecoder().decode(FlexibleTimestamp.self, from: Data(quoted.utf8))
+        }
+        let turns = [
+            SessionTurnDTO(id: "t-1", status: "completed", threadId: "th", startedAt: try ts(0), completedAt: try ts(100)),
+            SessionTurnDTO(id: "t-2", status: "running", threadId: "th", startedAt: try ts(50), completedAt: nil),
+            SessionTurnDTO(id: "t-q", status: "interrupted", threadId: "th", startedAt: try ts(60), completedAt: try ts(200))
+        ]
+        XCTAssertEqual(SessionTurnDTO.activeStart(in: turns), base.addingTimeInterval(100), "activeStart expected 100")
     }
 
     #if os(macOS)
@@ -723,6 +746,9 @@ final class SessionQueuedCancelledTests: XCTestCase {
         coordinator.dismissSheet()
         XCTAssertTrue(screen.press("session-card-deck-summary"))
         XCTAssertTrue(screen.press("session-card-deck-subagents"))
+        XCTAssertEqual(coordinator.activeSheetId, "session-subagents")
+        coordinator.dismissSheet()
+        XCTAssertTrue(screen.press("session-card-deck-run"))
         XCTAssertEqual(coordinator.activeSheetId, "session-subagents")
 
         var sent: [String] = []
@@ -755,6 +781,23 @@ final class SessionQueuedCancelledTests: XCTestCase {
         XCTAssertTrue(readonly.shows("말 q-1"))
         XCTAssertNil(readonly.element("session-queue-sheet-send-now-q-1"))
         XCTAssertNil(readonly.element("session-queue-sheet-cancel-q-1"))
+
+        let paused = HostedScreen(
+            ProjectSessionView(
+                sessionId: "s-sheet",
+                projectName: "P",
+                initialTitle: "시트",
+                store: store,
+                cachedSession: session,
+                sessionScope: .standard
+            )
+            .environment(\.naraMotionPausedAt, Date())
+            .environment(\.naraSheetCoordinator, coordinator)
+        )
+        defer { paused.close() }
+        XCTAssertTrue(paused.shows("글은 남겨 두고, 이어지면 보낼 수 있어요"))
+        XCTAssertNil(paused.element("composer-stop-button"))
+        XCTAssertFalse(paused.press("project-composer-send"))
     }
     #endif
 }

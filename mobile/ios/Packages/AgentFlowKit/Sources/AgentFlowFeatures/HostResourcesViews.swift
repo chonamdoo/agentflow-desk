@@ -138,24 +138,29 @@ public struct HostResourcesSheetView: View {
     private let onShowAgain: () -> Void
     private let onClose: () -> Void
 
+    private let now: Date
+
     public init(
         state: HostResourcesState,
         currentProjectId: String?,
+        now: Date = Date(),
         onSnooze: @escaping (HostPressureSnoozeChoice) -> Void,
         onShowAgain: @escaping () -> Void,
         onClose: @escaping () -> Void
     ) {
         self.state = state
         self.currentProjectId = currentProjectId
+        self.now = now
         self.onSnooze = onSnooze
         self.onShowAgain = onShowAgain
         self.onClose = onClose
     }
 
     public var body: some View {
-        let alert = state.isOffline
-            ? nil
-            : HostResourcesFormatter.formatPressureAlert(state.hostResources, compact: false)
+        let visibleKind = state.visiblePressureKind(now: now)
+        let alert = visibleKind.flatMap {
+            HostResourcesFormatter.formatPressureAlert(state.hostResources, kind: $0, compact: false)
+        }
         NaraSheet(title: "호스트 상태", onClose: onClose) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 if let alert {
@@ -172,6 +177,8 @@ public struct HostResourcesSheetView: View {
                     if alert.kind != .disk {
                         snoozeSection
                     }
+                } else if state.isPressureSnoozed(now: now) {
+                    snoozeSection
                 }
                 HostServersSectionView(
                     servers: state.servers,
@@ -180,6 +187,7 @@ public struct HostResourcesSheetView: View {
             }
             .padding(.top, AgentFlowSpace.u2)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("host-resources-sheet")
         }
     }
@@ -187,7 +195,7 @@ public struct HostResourcesSheetView: View {
     @ViewBuilder
     private var snoozeSection: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        if state.isPressureSnoozed() {
+        if state.isPressureSnoozed(now: now) {
             Button("숨긴 알림 다시 보기", action: onShowAgain)
                 .buttonStyle(SurfaceSecondaryButtonStyle())
                 .accessibilityIdentifier("host-pressure-snooze-clear")

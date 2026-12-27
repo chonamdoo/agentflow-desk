@@ -47,7 +47,6 @@ public struct HostLinkState: Sendable, Equatable {
 
     public mutating func resume(at now: Date) {
         guard lostAt != nil else { return }
-        lostAt = now
         retryStartedAt = now
     }
 

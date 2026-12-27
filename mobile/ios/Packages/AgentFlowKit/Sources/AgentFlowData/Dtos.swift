@@ -640,12 +640,20 @@ public struct SessionTurnDTO: Decodable, Sendable {
     }
 
     static func activeStart(in turns: [SessionTurnDTO]) -> Date? {
-        turns.filter { ["running", "starting"].contains($0.normalizedStatus) }.compactMap { running -> Date? in
+        let indexed = Array(turns.enumerated())
+        return indexed.filter { ["running", "starting"].contains($0.element.normalizedStatus) }.compactMap { runningIndex, running -> Date? in
             guard let started = running.startedAt?.date else { return nil }
-            let previousEnds = turns.filter {
-                $0.threadId == running.threadId
-                    && !["running", "starting", "queued", "cancelled", "canceled"].contains($0.normalizedStatus)
-            }.compactMap { $0.completedAt?.date }
+            let previousEnds = indexed.filter { candidateIndex, candidate in
+                guard candidate.threadId == running.threadId,
+                      !["running", "starting", "queued", "cancelled", "canceled"].contains(candidate.normalizedStatus),
+                      candidateIndex < runningIndex else {
+                    return false
+                }
+                if let candidateStart = candidate.startedAt?.date, candidateStart > started {
+                    return false
+                }
+                return true
+            }.compactMap { $0.element.completedAt?.date }
             return previousEnds.reduce(started, max)
         }.min()
     }

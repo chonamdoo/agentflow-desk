@@ -53,6 +53,44 @@ final class NaraToolsUsageSettingsTests: XCTestCase {
         XCTAssertEqual(UsageView.limitStatusLabel(for: unknownWindow), "미확인")
         XCTAssertEqual(UsageView.limitStatusTone(for: unknownWindow), .idle)
         XCTAssertEqual(NaraNum.displayText(value: nil, failed: true), NaraCopy.loadFailed)
+
+        let zeroRemainingWarning = UsageLimitWindow(
+            id: "claude-warn-zero",
+            label: "5시간 한도",
+            status: .warning,
+            usedPercent: 100,
+            resetsAt: nil
+        )
+        XCTAssertTrue(UsageView.isWindowAtLimit(zeroRemainingWarning))
+        XCTAssertEqual(UsageView.limitStatusTone(for: zeroRemainingWarning), .failed)
+
+        let partialWarning = UsageLimitWindow(
+            id: "claude-warn-12",
+            label: "5시간 한도",
+            status: .warning,
+            usedPercent: 88,
+            resetsAt: nil
+        )
+        XCTAssertFalse(UsageView.isWindowAtLimit(partialWarning))
+        XCTAssertEqual(UsageView.limitStatusTone(for: partialWarning), .idle)
+
+        let okBudget = UsageBudgetRow(
+            id: "b-ok",
+            scopeName: "프로젝트",
+            isDaily: true,
+            warnAtPercent: 80,
+            state: .ok,
+            spentUsd: 6,
+            limitUsd: 10
+        )
+        let okPresentation = UsageView.budgetPresentation(for: okBudget)
+        XCTAssertEqual(okPresentation.remainingFraction, 0.4, accuracy: 0.0001)
+        XCTAssertFalse(okPresentation.isAtLimit)
+        XCTAssertEqual(UsageView.budgetStatusTone(.ok), .idle)
+        XCTAssertEqual(UsageView.budgetStatusTone(.warning), .idle)
+        XCTAssertEqual(UsageView.budgetStatusTone(.exceeded), .failed)
+        XCTAssertTrue(UsageView.budgetPresentation(for: exceededBudget).isAtLimit)
+        XCTAssertEqual(UsageView.budgetPresentation(for: exceededBudget).remainingFraction, 0)
     }
 
     func testElapsedAndResetLabelsSwitchUnitsAtTheirBoundaries() {

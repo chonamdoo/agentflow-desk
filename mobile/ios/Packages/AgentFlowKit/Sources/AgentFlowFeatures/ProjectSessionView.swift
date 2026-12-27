@@ -444,7 +444,7 @@ public struct ProjectSessionView: View {
                 || $0.state.requiresRepair
                 || ($0.state.health == nil && !$0.state.isCheckingHealth && $0.state.errorMessage != nil)
         } ?? false
-        return connectionOffline || state.isOffline
+        return connectionOffline || state.isOffline || linkPausedAt != nil
     }
 
     public var body: some View {
@@ -466,12 +466,7 @@ public struct ProjectSessionView: View {
         let isTurnInFlight = state.isTurnInFlight
             || (state.session == nil && cachedSession?.isActiveTurn == true)
         let requiresRepair = connectionStore?.state.requiresRepair ?? false
-        let connectionOffline = connectionStore.map {
-            $0.state.activeProfile == nil
-                || $0.state.requiresRepair
-                || ($0.state.health == nil && !$0.state.isCheckingHealth && $0.state.errorMessage != nil)
-        } ?? false
-        let disconnected = connectionOffline || state.isOffline
+        let disconnected = isDisconnected(state: state)
         let turnTransitionKey = "\(sessionId)|\(isTurnInFlight)|\(state.session?.status ?? "")"
 
         ScrollView {
@@ -1078,12 +1073,30 @@ public struct ProjectSessionView: View {
             : (state.liveProgressLabel?.isEmpty == false ? state.liveProgressLabel! : "답을 만들고 있어요")
         let actor = session?.provider.map { ComposerModelFormatters.providerDisplayName($0, providers: providers) } ?? "어시스턴트"
         let runState: NaraRunState = waitsForAnswer ? .waiting("내 답") : .running
+        let subagents = Self.currentSubagents(state: state)
+        let subagentLabel = subagents.isEmpty ? nil : "하위 작업 \(subagents.count)"
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
         return NaraRun(
             actor: actor,
             summary: baseLabel,
             timestamp: seconds >= 1 ? DurationCopy.elapsed(seconds: seconds) : "방금",
+            progressLabel: subagentLabel,
             state: runState,
-            detail: { EmptyView() }
+            detail: {
+                if let subagentLabel {
+                    Button {
+                        openDetailSheet(.subagents)
+                    } label: {
+                        NaraRow(title: subagentLabel, state: .normal) {
+                            Image(systemName: "person.2")
+                                .font(.system(size: AgentFlowComponentSize.iconMd))
+                                .foregroundStyle(palette.fg2)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("session-run-subagents-button")
+                }
+            }
         )
     }
 
@@ -1141,8 +1154,9 @@ public struct ProjectSessionView: View {
 
     static func deckEntries(state: ProjectSessionState, isTurnInFlight: Bool, now: Date = Date()) -> [DeckEntry] {
         var entries: [DeckEntry] = []
-        let runningSubagent = state.observedSubagents.first { $0.status == .running }
-        let subagentLabel = runningSubagent.map { _ in "하위 작업 \(currentSubagents(state: state).count)" }
+        let subagents = currentSubagents(state: state)
+        let runningSubagent = subagents.first { $0.status == .running }
+        let subagentLabel = subagents.isEmpty ? nil : "하위 작업 \(subagents.count)"
         if isTurnInFlight {
             let runDetail = [
                 turnStart(state: state).map { DurationCopy.elapsed(seconds: now.timeIntervalSince($0)) },
@@ -1187,7 +1201,7 @@ public struct ProjectSessionView: View {
                     id: subagentsEntryId,
                     icon: "person.2",
                     title: subagentLabel,
-                    detail: runningSubagent?.description
+                    detail: runningSubagent?.description ?? subagents.last?.description
                 )
             )
         }
@@ -1206,7 +1220,11 @@ public struct ProjectSessionView: View {
             if isTurnInFlight {
                 TimelineView(.periodic(from: .now, by: 1.0)) { context in
                     cardDeck(
-                        entries: Self.deckEntries(state: state, isTurnInFlight: true, now: context.date),
+                        entries: Self.deckEntries(
+                            state: state,
+                            isTurnInFlight: true,
+                            now: min(context.date, linkPausedAt ?? context.date)
+                        ),
                         palette: palette
                     )
                 }
@@ -1220,7 +1238,8 @@ public struct ProjectSessionView: View {
     private func cardDeck(entries: [DeckEntry], palette: AgentFlowPalette) -> some View {
         if let head = entries.first {
             let extra = entries.count - 1
-            let opensSubagents = extra == 0 && head.id == Self.subagentsEntryId
+            let hasSubagents = entries.contains { $0.id == Self.subagentsEntryId }
+            let opensSubagents = extra == 0 && (head.id == Self.subagentsEntryId || (head.id == "run" && hasSubagents))
             let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 if cardDeckExpanded && extra > 0 {
@@ -1243,11 +1262,12 @@ public struct ProjectSessionView: View {
                     }
                     .padding(.horizontal, AgentFlowSpace.u3)
                     ForEach(entries) { entry in
+                        let rowOpensSubagents = entry.id == Self.subagentsEntryId || (entry.id == "run" && hasSubagents)
                         NaraRow(
                             title: entry.title,
                             subtitle: entry.detail,
                             state: .normal,
-                            action: entry.id == Self.subagentsEntryId ? { openDetailSheet(.subagents) } : nil
+                            action: rowOpensSubagents ? { openDetailSheet(.subagents) } : nil
                         ) {
                             Image(systemName: entry.icon)
                                 .font(.system(size: AgentFlowComponentSize.iconMd))
@@ -1477,7 +1497,7 @@ public struct ProjectSessionView: View {
                     Button {
                         openDetailSheet(.queue)
                     } label: {
-                        Text("기다리는 말 \(visibleQueued.count)")
+                        Text("기다리는 말 \(visibleQueued.count - 1)")
                             .font(AgentFlowFont.xxxs.weight(.semibold))
                             .foregroundStyle(palette.fg3)
                             .padding(.horizontal, AgentFlowSpace.u2_5)
@@ -1966,9 +1986,9 @@ public struct ProjectSessionView: View {
 
     @ViewBuilder
     private func composerBar(state: ProjectSessionState, disconnected: Bool, palette: AgentFlowPalette) -> some View {
-        let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = canCompose && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty)
         let disconnected = isDisconnected(state: state)
+        let trimmed = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSend = canCompose && !disconnected && !state.accessState.isUnavailable && !state.isSendBusy && (!trimmed.isEmpty || !state.attachments.isEmpty)
 
         if !canCompose {
             let session = state.session ?? cachedSession
@@ -2085,6 +2105,14 @@ public struct ProjectSessionView: View {
                         onDismiss: { store.send(.dismissFollowupSuggestion) }
                     )
                 }
+                if disconnected {
+                    Text("글은 남겨 두고, 이어지면 보낼 수 있어요")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, AgentFlowSpace.u4)
+                        .accessibilityIdentifier("project-composer-disconnected-hint")
+                }
                 UnifiedChatComposer(
                     text: Binding(
                         get: { state.composerText },
@@ -2099,7 +2127,7 @@ public struct ProjectSessionView: View {
                     isDisconnected: disconnected,
                     isRunning: isTurnInFlight,
                     isStopping: state.isInterrupting,
-                    onStop: (canCompose && !state.accessState.isUnavailable && !state.isInterrupting) ? {
+                    onStop: (canCompose && !disconnected && !state.accessState.isUnavailable && !state.isInterrupting) ? {
                         requestStopConfirmation(isTurnInFlight: isTurnInFlight)
                     } : nil,
                     isFocused: $composerFocused,

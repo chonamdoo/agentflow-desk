@@ -669,10 +669,11 @@ final class PhoneActionsRealServerTests: XCTestCase {
             let sessionId = try XCTUnwrap(session["sessionId"] as? String)
             _ = try await owner(server, "POST", "/api/sessions/\(sessionId)/messages", ["input": ["text": "HOLD_TURN_MARKER"]])
             try await wait("턴 실행") { FileManager.default.fileExists(atPath: server.holdingFile.path) }
-            for text in ["먼저 할 말", "나중 할 말"] {
+            for text in ["먼저 할 말", "바로 보낼 말", "나중 할 말"] {
                 _ = try await owner(server, "POST", "/api/sessions/\(sessionId)/queue", ["input": ["text": text]])
             }
             let phone = try await pair(server, scope: .standard)
+            let viewer = try await pair(server, scope: .readonly)
             let (stores, router, window) = openApp(phone)
             defer { closeApp(window) }
             try await wait("컴퓨터 연결") { stores.projects.state.loadedRevision > 0 && stores.connection.state.hasCheckedDevices }
@@ -682,11 +683,22 @@ final class PhoneActionsRealServerTests: XCTestCase {
             XCTAssertNotNil(state.session?.isActiveTurn == true ? state.turnStartedAt : nil)
 
             let first = try XCTUnwrap(state.queuedMessages.first { $0.text == "먼저 할 말" }?.id)
+            let second = try XCTUnwrap(state.queuedMessages.first { $0.text == "바로 보낼 말" }?.id)
             XCTAssertTrue(press("session-queue-earlier-toggle", in: window))
             try await wait("대기열 시트에서 첫 말 취소") {
                 NSApp.windows.contains { $0 !== window && self.press("session-queue-sheet-cancel-\(first)", in: $0) }
             }
             try await wait("서버에서 첫 말만 취소") {
+                try await phone.repository.fetchSessionDetail(sessionId: sessionId).queuedMessages.map(\.text) == ["바로 보낼 말", "나중 할 말"]
+            }
+            let readonlySendNow = try await refusalCode {
+                _ = try await viewer.repository.sendQueuedMessageNow(sessionId: sessionId, messageId: second)
+            }
+            XCTAssertEqual(readonlySendNow, "mobile_readonly")
+            try await wait("대기열 시트에서 둘째 말 지금 보내기") {
+                NSApp.windows.contains { $0 !== window && self.press("session-queue-sheet-send-now-\(second)", in: $0) }
+            }
+            try await wait("나머지 대기 말 순서 유지") {
                 try await phone.repository.fetchSessionDetail(sessionId: sessionId).queuedMessages.map(\.text) == ["나중 할 말"]
             }
             router.sheetCoordinator.dismissSheet()

@@ -126,7 +126,7 @@ public struct UsageView: View {
                                         now: now
                                     ),
                                     failed: windowLoadState.isFailed,
-                                    isAtLimit: Self.limitStatusTone(for: window) == .failed
+                                    isAtLimit: Self.isWindowAtLimit(window)
                                 )
                             }
                             .accessibilityElement(children: .contain)
@@ -144,6 +144,7 @@ public struct UsageView: View {
                             isStale: overviewState == .offline,
                             hasLoadError: false
                         )
+                        let budgetPresentation = Self.budgetPresentation(for: budget)
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                             HStack(spacing: AgentFlowSpace.u2) {
                                 Text(verbatim: budget.scopeName)
@@ -159,10 +160,11 @@ public struct UsageView: View {
                                 label: budget.periodLabelKo,
                                 value: UsageFormat.usd(budget.spentUsd),
                                 unit: "/ \(UsageFormat.usd(budget.limitUsd))",
-                                comparison: budget.state.labelKo,
-                                ratio: budget.fraction,
+                                comparison: budgetPresentation.comparison,
+                                ratio: budgetPresentation.remainingFraction,
                                 sampledAt: budgetLoadState == .offline ? "이전 값 표시 중" : nil,
-                                failed: budgetLoadState.isFailed
+                                failed: budgetLoadState.isFailed,
+                                isAtLimit: budgetPresentation.isAtLimit
                             )
                         }
                     }
@@ -223,9 +225,12 @@ public struct UsageView: View {
         return limitStatusLabel(window.status)
     }
 
+    public static func isWindowAtLimit(_ window: UsageLimitWindow) -> Bool {
+        window.remainingPercent == 0
+    }
+
     public static func limitStatusTone(for window: UsageLimitWindow) -> StatusTone {
-        guard window.usedPercent != nil else { return .idle }
-        return limitStatusTone(window.status)
+        isWindowAtLimit(window) ? .failed : .idle
     }
 
     public static func limitStatusLabel(_ status: UsageLimitWindow.Status) -> String {
@@ -241,11 +246,24 @@ public struct UsageView: View {
     }
 
     public static func budgetStatusTone(_ state: UsageBudgetRow.State) -> StatusTone {
-        switch state {
-        case .ok: return .done
-        case .warning: return .needs
-        case .exceeded: return .failed
-        }
+        state == .exceeded ? .failed : .idle
+    }
+
+    nonisolated struct BudgetPresentation: Equatable, Sendable {
+        let comparison: String
+        let remainingFraction: Double
+        let isAtLimit: Bool
+    }
+
+    nonisolated static func budgetPresentation(for budget: UsageBudgetRow) -> BudgetPresentation {
+        let remainingFraction = max(0, 1 - budget.fraction)
+        let remainingUsd = max(0, budget.limitUsd - budget.spentUsd)
+        let isAtLimit = budget.state == .exceeded || (budget.limitUsd > 0 && remainingFraction <= 0)
+        return BudgetPresentation(
+            comparison: "\(UsageFormat.usd(remainingUsd)) 남음 · \(budget.state.labelKo)",
+            remainingFraction: remainingFraction,
+            isAtLimit: isAtLimit
+        )
     }
 
     nonisolated struct LimitPresentation: Equatable, Sendable {

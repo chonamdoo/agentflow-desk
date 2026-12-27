@@ -219,8 +219,9 @@ private struct SubscriptionRail: View {
                     Text(label ?? "").foregroundStyle(palette.fg2)
                 }
             }
-            if let observed = service.observed {
-                LabeledContent("확인 시각", value: UserFacingCopy.formatDateTimeKo(observed, dateStyle: .abbreviated))
+            if let observed = service.observed,
+               let label = UsageView.limitMeasuredLabel(observed, isStale: false, now: now) {
+                LabeledContent("잰 시각", value: label)
             }
         }
     }

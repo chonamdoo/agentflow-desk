@@ -1548,8 +1548,8 @@ public enum ReviewPolicyLogic {
         let isFiveHour = id.contains("5h") || id.contains("five") || id.contains("session")
         let isWeekly = id.contains("week") || id.contains("7d")
         guard isFiveHour || isWeekly else { return nil }
-        let resetNote = window.resetsAt.flatMap { $0.isEmpty ? nil : "다음 조회 기준 \($0)" } ?? "초기화 시각 미확인"
-        let pct = window.usedPercent.map { "사용 \(Int($0.rounded()))%" } ?? "한도 상태 보고됨"
+        let resetNote = window.resetsAt.flatMap { $0.isEmpty ? nil : "초기화 \($0)" } ?? "초기화 시각 미확인"
+        let pct = window.usedPercent.map { "\(max(0, 100 - Int($0.rounded())))% 남음" } ?? "한도 상태 보고됨"
         let limited = window.status.lowercased() == "limited"
         return ReviewLifecycleBadge(
             id: "\(provider)-\(isFiveHour ? "quota_5h" : "quota_weekly")",

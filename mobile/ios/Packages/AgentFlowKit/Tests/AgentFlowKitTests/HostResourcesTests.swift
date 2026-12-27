@@ -368,7 +368,59 @@ final class HostResourcesTests: XCTestCase {
         XCTAssertEqual(link.phase(at: t0.addingTimeInterval(51)), .failed)
         link.networkChanged(isOnline: true, at: t0.addingTimeInterval(60))
         XCTAssertEqual(link.phase(at: t0.addingTimeInterval(60)), .reconnecting)
+
+        let originalLostAt = link.lostAt
+        link.resume(at: t0.addingTimeInterval(85))
+        XCTAssertEqual(link.lostAt, originalLostAt)
+        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(85)), .reconnecting)
+        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(114)), .reconnecting)
+        XCTAssertEqual(link.phase(at: t0.addingTimeInterval(115)), .failed)
     }
+
+    #if os(macOS)
+    @MainActor
+    func testHostResourcesSheetMatchesVisiblePressureKindWhenSnoozed() throws {
+        let now = Date(timeIntervalSince1970: 1_766_739_600)
+        let snooze = HostPressureSnooze(kind: .cpu, choice: .oneHour, now: now)
+        let cpuOnly = HostResourcesState(
+            hostId: "host-a",
+            hostResources: HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: true, pressureKind: "cpu", diskLow: false),
+            pressureSnooze: snooze
+        )
+        let hiddenScreen = HostedScreen(
+            HostResourcesSheetView(
+                state: cpuOnly,
+                currentProjectId: nil,
+                now: now,
+                onSnooze: { _ in },
+                onShowAgain: {},
+                onClose: {}
+            )
+        )
+        defer { hiddenScreen.close() }
+        XCTAssertNil(hiddenScreen.element("host-resource-detail-note"))
+        XCTAssertNotNil(hiddenScreen.element("host-pressure-snooze-clear"))
+
+        let withDisk = HostResourcesState(
+            hostId: "host-a",
+            hostResources: HostResourcesSnapshot(hostName: "맥", cpuCores: 8, overloaded: true, pressureKind: "cpu", diskFreeBytes: 4_200_000_000, diskLow: true),
+            pressureSnooze: snooze
+        )
+        let diskScreen = HostedScreen(
+            HostResourcesSheetView(
+                state: withDisk,
+                currentProjectId: nil,
+                now: now,
+                onSnooze: { _ in },
+                onShowAgain: {},
+                onClose: {}
+            )
+        )
+        defer { diskScreen.close() }
+        XCTAssertTrue(diskScreen.shows("저장 공간이 부족해요"))
+        XCTAssertNil(diskScreen.element("host-pressure-snooze-untilCleared"))
+    }
+    #endif
 
     func testCurrentHostProjectIdFollowsSelectedTabPath() {
         let homeSession = AppRoute.projectSession(projectId: "proj-home", sessionId: "s-home", projectName: "Home", initialTitle: "Home")
