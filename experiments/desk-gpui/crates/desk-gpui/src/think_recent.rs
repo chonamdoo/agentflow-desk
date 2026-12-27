@@ -5,7 +5,7 @@ use gpui::{
 
 use super::{EverydaySessionMode, StudiosThinkPane};
 use crate::task_pane::normalize_session_title;
-use crate::theme::{ThemePalette, danger_pill_colors, radius, space, type_scale};
+use crate::theme::{ThemePalette, opacity, radius, space, type_scale};
 
 const RECENT_LIMIT: usize = 12;
 
@@ -104,6 +104,8 @@ impl StudiosThinkPane {
         self.busy = true;
         self.error_message = None;
         self.status_message = Some(format!("{label}로 저장하는 중…"));
+        let req_gen = self.read_generation;
+        let req_config = self.loaded_config.clone();
         cx.notify();
         let req = PromoteSessionRequest::for_target(target);
         let (tx, rx) = async_channel::bounded(1);
@@ -117,6 +119,9 @@ impl StudiosThinkPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.read_generation != req_gen || pane.loaded_config != req_config {
+                        return;
+                    }
                     pane.busy = false;
                     match res {
                         Ok(saved) => {
@@ -208,13 +213,15 @@ impl StudiosThinkPane {
                                     .py(px(space::S0_5U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
                                     .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg2))
                                     .whitespace_nowrap()
-                                    .cursor_pointer()
+                                    .when(self.busy, |d| d.opacity(opacity::MUTED).cursor_default())
+                                    .when(!self.busy, |d| {
+                                        d.cursor_pointer().hover(|s| s.bg(rgb(palette.s3)))
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.promote_recent(
@@ -232,13 +239,15 @@ impl StudiosThinkPane {
                                     .py(px(space::S0_5U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
                                     .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg2))
                                     .whitespace_nowrap()
-                                    .cursor_pointer()
+                                    .when(self.busy, |d| d.opacity(opacity::MUTED).cursor_default())
+                                    .when(!self.busy, |d| {
+                                        d.cursor_pointer().hover(|s| s.bg(rgb(palette.s3)))
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.promote_recent(
@@ -256,13 +265,15 @@ impl StudiosThinkPane {
                                     .py(px(space::S0_5U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
                                     .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg2))
                                     .whitespace_nowrap()
-                                    .cursor_pointer()
+                                    .when(self.busy, |d| d.opacity(opacity::MUTED).cursor_default())
+                                    .when(!self.busy, |d| {
+                                        d.cursor_pointer().hover(|s| s.bg(rgb(palette.s3)))
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.promote_recent(
@@ -276,50 +287,21 @@ impl StudiosThinkPane {
                     ),
             );
         }
-        let mut container = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(space::S2U))
-            .child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg3))
-                    .child("최근 생각 정리"),
-            );
-        if let Some(status) = self.status_message.as_deref() {
-            container = container.child(
-                div()
-                    .id("st-think-promote-status")
-                    .px(px(space::S3U))
-                    .py(px(space::S1_5U))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s2))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg2))
-                    .child(status.to_string()),
-            );
-        }
-        if let Some(err) = self.error_message.as_deref() {
-            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-            container = container.child(
-                div()
-                    .id("st-think-promote-error")
-                    .px(px(space::S3U))
-                    .py(px(space::S1_5U))
-                    .rounded(px(radius::MD))
-                    .bg(danger_bg)
-                    .border_1()
-                    .border_color(danger_border)
-                    .text_size(px(type_scale::XS2))
-                    .text_color(danger_fg)
-                    .child(err.to_string()),
-            );
-        }
-        Some(container.child(list))
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg3))
+                        .child("최근 생각 정리"),
+                )
+                .child(list),
+        )
     }
 }
 

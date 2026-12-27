@@ -6293,12 +6293,17 @@ impl DeskApp {
             };
         let pending_startup_target_resolution = startup_target_resolution_pending
             .unwrap_or_else(|| uses_saved_startup_target(args) && cloud_hosts_load_error.is_some());
-        let swarm_revise_backend = backend.clone();
+        let swarm_revise_tx = backend.ui_tx.clone();
         let swarm_revise_editor = cx.new(|cx| {
             swarm_revise_editor::SwarmReviseEditor::new(
                 cx,
                 Arc::new(move |project_id, batch_id, req, generation| {
-                    swarm_revise_backend.revise_swarm_batch(project_id, batch_id, req, generation);
+                    let _ = swarm_revise_tx.try_send(BackendMsg::SwarmBatchReviseSubmit {
+                        project_id,
+                        batch_id,
+                        req,
+                        generation,
+                    });
                 }),
                 Arc::new(|| {}),
             )
@@ -10440,6 +10445,8 @@ impl DeskApp {
                 .expect("swarm_decision_dispatch")
                 .reset_for_connection(generation);
             self.swarm_batches_state.reset_for_connection();
+            self.swarm_revise_editor
+                .update(cx, |editor, cx| editor.close(cx));
             self.swarm_inbox_snapshot.clear();
             self.resolved_inbox.clear();
             self.last_snapshot_inbox.clear();
@@ -12268,6 +12275,32 @@ impl DeskApp {
                 self.sync_swarm_submit_guard();
                 cx.notify();
             }
+            BackendMsg::SwarmBatchReviseSubmit {
+                project_id,
+                batch_id,
+                req,
+                generation,
+            } => {
+                let guard = self.swarm_action_guard();
+                match self.swarm_batches_state.begin_submit_revise(
+                    &project_id,
+                    &batch_id,
+                    generation,
+                    guard,
+                ) {
+                    Ok(()) => {
+                        self.backend
+                            .revise_swarm_batch(project_id, batch_id, req, generation);
+                    }
+                    Err(msg) => {
+                        self.swarm_revise_editor.update(cx, |editor, cx| {
+                            editor.set_submit_error(msg.to_string(), cx);
+                        });
+                    }
+                }
+                self.sync_swarm_submit_guard();
+                cx.notify();
+            }
             BackendMsg::SwarmBatchRevised {
                 project_id,
                 batch_id,
@@ -12280,19 +12313,20 @@ impl DeskApp {
                     generation,
                     result,
                 ) {
-                    Ok(refresh) => {
+                    swarm_batches::SwarmReviseFinishOutcome::Applied(refresh) => {
                         self.swarm_revise_editor.update(cx, |editor, cx| {
-                            editor.finish_submit(Ok(()), cx);
+                            editor.finish_submit(&project_id, &batch_id, generation, Ok(()), cx);
                         });
                         if let Some((pid, project_gen, epoch)) = refresh {
                             self.backend.load_swarm_batches(pid, project_gen, epoch);
                         }
                     }
-                    Err(err) => {
+                    swarm_batches::SwarmReviseFinishOutcome::Failed(err) => {
                         self.swarm_revise_editor.update(cx, |editor, cx| {
-                            editor.finish_submit(Err(err), cx);
+                            editor.finish_submit(&project_id, &batch_id, generation, Err(err), cx);
                         });
                     }
+                    swarm_batches::SwarmReviseFinishOutcome::Stale => {}
                 }
                 self.sync_swarm_submit_guard();
                 cx.notify();
@@ -19690,7 +19724,21 @@ impl DeskApp {
         self.connections_pane.update(cx, |p, cx| {
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
+        let current_sid = self.session_slot.lock().expect("sid").clone();
+        let active_af_run = self.active_qa_run.clone().or_else(|| {
+            self.active_project().and_then(|p| {
+                p.tasks
+                    .iter()
+                    .find(|t| {
+                        current_sid
+                            .as_deref()
+                            .is_some_and(|sid| t.session_id.as_deref() == Some(sid))
+                    })
+                    .and_then(|t| t.af_run.clone())
+            })
+        });
         self.diff_pane.update(cx, |p, cx| {
+            p.set_af_run_id(active_af_run, cx);
             p.set_capabilities(caps_for_panes.clone(), cx);
         });
         self.live_surface_panel.update(cx, |p, cx| {
@@ -24339,11 +24387,17 @@ impl DeskApp {
                             cx,
                         ) {
                             chat_col = chat_col.child(swarm_panel);
-                            if self.swarm_revise_editor.read(cx).is_open() {
-                                let editor_panel = self
-                                    .swarm_revise_editor
-                                    .update(cx, |editor, cx| editor.render_panel(palette, cx));
-                                chat_col = chat_col.child(editor_panel);
+                            let revise_open = self.swarm_revise_editor.read(cx).is_open();
+                            if revise_open {
+                                let mode = self.theme_mode;
+                                let active_pid = self.active_project_id.clone();
+                                self.swarm_revise_editor.update(cx, |editor, cx| {
+                                    editor.set_theme(mode, cx);
+                                    editor.close_if_project_changed(active_pid.as_deref(), cx);
+                                });
+                                if self.swarm_revise_editor.read(cx).is_open() {
+                                    chat_col = chat_col.child(self.swarm_revise_editor.clone());
+                                }
                             }
                         }
                     }

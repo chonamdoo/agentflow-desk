@@ -473,6 +473,12 @@ pub enum BackendMsg {
         generation: u64,
         result: Result<desk_protocol::SwarmBatchRetryResponse, desk_protocol::DeskError>,
     },
+    SwarmBatchReviseSubmit {
+        project_id: String,
+        batch_id: String,
+        req: desk_protocol::SwarmBatchReviseRequest,
+        generation: u64,
+    },
     SwarmBatchRevised {
         project_id: String,
         batch_id: String,
@@ -8142,13 +8148,13 @@ impl BackendController {
     }
 
     pub fn load_bot_role_packs(&self) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::BotRolePacksLoaded(Err(
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::BotRolePacksLoaded(Err(
                 "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .list_bot_role_packs(None)

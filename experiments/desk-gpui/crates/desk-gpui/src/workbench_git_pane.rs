@@ -548,6 +548,37 @@ pub struct WorkbenchGitPane {
     pub(crate) layout_probe: Option<ChildLayoutProbe>,
 }
 
+fn format_af_gc_outcome(
+    res: Result<desk_protocol::AfOperationResult, String>,
+    lang: NaraDisplayLang,
+) -> Result<&'static str, String> {
+    match res {
+        Ok(op) if op.code == 0 && !op.timed_out => Ok(lang.text(
+            "워크트리 정리(GC)를 완료했습니다.",
+            "Worktree cleanup (GC) completed.",
+        )),
+        Ok(op) if op.timed_out => Err(lang
+            .text(
+                "워크트리 정리(GC) 시간이 초과되었습니다.",
+                "Worktree cleanup (GC) timed out.",
+            )
+            .to_string()),
+        Ok(op) => Err(if !op.stderr.trim().is_empty() {
+            op.stderr.trim().to_string()
+        } else if !op.stdout.trim().is_empty() {
+            op.stdout.trim().to_string()
+        } else {
+            lang_format!(
+                lang,
+                "워크트리 정리에 실패했습니다 (종료 코드 {}).",
+                "Worktree cleanup failed (exit code {}).",
+                op.code
+            )
+        }),
+        Err(err) => Err(err),
+    }
+}
+
 impl WorkbenchGitPane {
     /// Creates a new [`WorkbenchGitPane`] bound to the shared Tokio runtime.
     pub fn new(
@@ -689,16 +720,10 @@ impl WorkbenchGitPane {
                         cx.notify();
                         return;
                     }
-                    match res {
-                        Ok(_) => {
+                    match format_af_gc_outcome(res, lang) {
+                        Ok(msg) => {
                             pane.error_message = None;
-                            pane.status_message = Some(
-                                lang.text(
-                                    "워크트리 정리(GC)를 완료했습니다.",
-                                    "Worktree cleanup (GC) completed.",
-                                )
-                                .to_string(),
-                            );
+                            pane.status_message = Some(msg.to_string());
                         }
                         Err(err) => {
                             pane.error_message = Some(lang_format!(
@@ -3533,5 +3558,55 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn af_gc_outcome_checks_exit_code_timeout_and_stderr() {
+        let ok = desk_protocol::AfOperationResult {
+            code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            ..Default::default()
+        };
+        assert!(format_af_gc_outcome(Ok(ok), NaraDisplayLang::En).is_ok());
+
+        let nonzero = desk_protocol::AfOperationResult {
+            code: 1,
+            stdout: String::new(),
+            stderr: "worktree still dirty".to_string(),
+            timed_out: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_af_gc_outcome(Ok(nonzero), NaraDisplayLang::En).unwrap_err(),
+            "worktree still dirty"
+        );
+
+        let nonzero_no_stderr = desk_protocol::AfOperationResult {
+            code: 2,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            ..Default::default()
+        };
+        assert!(
+            format_af_gc_outcome(Ok(nonzero_no_stderr), NaraDisplayLang::En)
+                .unwrap_err()
+                .contains("exit code 2")
+        );
+
+        let timed_out = desk_protocol::AfOperationResult {
+            code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+            ..Default::default()
+        };
+        assert!(
+            format_af_gc_outcome(Ok(timed_out), NaraDisplayLang::En)
+                .unwrap_err()
+                .contains("timed out")
+        );
     }
 }

@@ -496,6 +496,12 @@ fn reconcile_batch_with_observation(
     batch
 }
 
+pub enum SwarmReviseFinishOutcome {
+    Applied(Option<(String, u64, u64)>),
+    Failed(String),
+    Stale,
+}
+
 impl SwarmBatchesState {
     pub fn active_project_id(&self) -> Option<&str> {
         self.active_project_id.as_deref()
@@ -1190,17 +1196,46 @@ impl SwarmBatchesState {
         self.batches.iter().find(|batch| batch.batch_id == batch_id)
     }
 
+    pub fn begin_submit_revise(
+        &mut self,
+        project_id: &str,
+        batch_id: &str,
+        generation: u64,
+        guard: SwarmActionGuardInput,
+    ) -> Result<(), &'static str> {
+        self.can_mutate(guard)?;
+        if self.active_project_id.as_deref() != Some(project_id)
+            || generation != self.project_generation
+        {
+            return Err("프로젝트가 바뀌어 수정 저장을 중단했어요.");
+        }
+        let batch = self
+            .batches
+            .iter()
+            .find(|b| b.batch_id == batch_id)
+            .ok_or("대상 계획을 찾을 수 없어요.")?;
+        if batch.state != SwarmBatchState::Proposed {
+            return Err("이미 결정된 계획은 수정할 수 없어요.");
+        }
+        if !self.in_flight_batches.insert(batch_id.to_string()) {
+            return Err("이미 다른 작업이 진행 중이에요.");
+        }
+        self.action_notice = None;
+        self.action_notice_source = None;
+        Ok(())
+    }
+
     pub fn finish_revise(
         &mut self,
         project_id: &str,
         batch_id: &str,
         generation: u64,
         result: Result<desk_protocol::orchestration::SwarmBatchReviseResponse, DeskError>,
-    ) -> Result<Option<(String, u64, u64)>, String> {
+    ) -> SwarmReviseFinishOutcome {
         if self.active_project_id.as_deref() != Some(project_id)
             || generation != self.project_generation
         {
-            return Ok(None);
+            return SwarmReviseFinishOutcome::Stale;
         }
         self.in_flight_batches.remove(batch_id);
         match result {
@@ -1211,12 +1246,12 @@ impl SwarmBatchesState {
                     NaraDisplayLang::En => format!("Plan revised (new sha {short_sha})."),
                 };
                 self.set_plain_action_notice(msg, false);
-                Ok(self.begin_refresh_active())
+                SwarmReviseFinishOutcome::Applied(self.begin_refresh_active())
             }
             Err(err) => {
                 let text = format_swarm_error_ko(&err);
                 self.set_plain_action_notice(text.clone(), true);
-                Err(text)
+                SwarmReviseFinishOutcome::Failed(text)
             }
         }
     }

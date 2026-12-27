@@ -646,7 +646,7 @@ fn render_role_packs_section(
                 ),
         );
 
-    if import_state.loading_role_packs && import_state.role_packs.is_empty() {
+    if import_state.loading_role_packs {
         section = section.child(
             div()
                 .id("bot-role-packs-loading")
@@ -654,7 +654,8 @@ fn render_role_packs_section(
                 .text_color(rgb(palette.fg3))
                 .child("역할 팩 목록을 불러오는 중입니다…"),
         );
-    } else if let Some(err) = import_state.role_packs_error.as_deref() {
+    }
+    if let Some(err) = import_state.role_packs_error.as_deref() {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         section = section.child(
             div()
@@ -670,14 +671,17 @@ fn render_role_packs_section(
                 .text_color(danger_fg)
                 .child(format!("역할 팩을 불러오지 못했습니다: {err}")),
         );
-    } else if import_state.role_packs.is_empty() {
-        section = section.child(
-            div()
-                .id("bot-role-packs-empty")
-                .text_size(px(type_scale::XS2))
-                .text_color(rgb(palette.fg3))
-                .child("사용 가능한 역할 팩이 없습니다."),
-        );
+    }
+    if import_state.role_packs.is_empty() {
+        if !import_state.loading_role_packs && import_state.role_packs_error.is_none() {
+            section = section.child(
+                div()
+                    .id("bot-role-packs-empty")
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child("사용 가능한 역할 팩이 없습니다."),
+            );
+        }
     } else {
         for pack in import_state.role_packs.iter().take(12) {
             section = section.child(

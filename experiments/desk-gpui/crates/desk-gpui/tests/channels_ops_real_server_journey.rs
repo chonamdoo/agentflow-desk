@@ -279,17 +279,76 @@ fn seed_real_pairings_and_verify_501(
                 ),
             )
             .await;
-        assert!(matches!(
-            promote_err,
-            Err(desk_protocol::DeskError::HttpStatus { .. })
-        ));
+        match promote_err {
+            Err(desk_protocol::DeskError::HttpStatus { status, message }) => {
+                assert_eq!(status, 404, "expected 404 for missing session: {message}");
+                assert!(
+                    message.contains("not_found") || message.contains("session"),
+                    "unexpected promote error body: {message}"
+                );
+            }
+            other => panic!("expected 404 promote error, got {other:?}"),
+        }
+        let revise_err = client
+            .revise_swarm_batch(
+                "nonexistent-proj",
+                "missing-batch",
+                &desk_protocol::SwarmBatchReviseRequest {
+                    plan_sha: "abcdef0123456789".to_string(),
+                    base_oid: None,
+                    slices: vec![
+                        desk_protocol::SwarmBatchReviseSliceRequest {
+                            slice_ref: "s1".to_string(),
+                            task: "Task one".to_string(),
+                            owned_paths: vec!["a.rs".to_string()],
+                            acceptance_command: "cargo test".to_string(),
+                            provider: "provider-a".to_string(),
+                            model: "model-x".to_string(),
+                            effort: None,
+                            composition: None,
+                        },
+                        desk_protocol::SwarmBatchReviseSliceRequest {
+                            slice_ref: "s2".to_string(),
+                            task: "Task two".to_string(),
+                            owned_paths: vec!["b.rs".to_string()],
+                            acceptance_command: "cargo test".to_string(),
+                            provider: "provider-a".to_string(),
+                            model: "model-x".to_string(),
+                            effort: None,
+                            composition: None,
+                        },
+                    ],
+                },
+            )
+            .await;
+        match revise_err {
+            Err(desk_protocol::DeskError::HttpStatus { status, message }) => {
+                assert!(
+                    matches!(status, 400 | 404 | 409),
+                    "unexpected revise status {status}: {message}"
+                );
+            }
+            other => panic!("expected structured revise error, got {other:?}"),
+        }
         let gc_err = client
             .post_af_gc("nonexistent-proj", "01900000-0000-7000-8000-000000000000")
             .await;
-        assert!(matches!(
-            gc_err,
-            Err(desk_protocol::DeskError::HttpStatus { .. })
-        ));
+        match gc_err {
+            Err(desk_protocol::DeskError::HttpStatus { status, message }) => {
+                assert!(
+                    matches!(status, 404 | 409 | 501 | 503),
+                    "unexpected gc status {status}: {message}"
+                );
+                assert!(
+                    message.contains("not_found")
+                        || message.contains("capability_unavailable")
+                        || message.contains("af.gc_run")
+                        || message.contains("project"),
+                    "unexpected gc error body: {message}"
+                );
+            }
+            other => panic!("expected structured gc error, got {other:?}"),
+        }
         let _ = client
             .patch_settings(&serde_json::json!({ "autonomy": { "unattendedCap": null } }))
             .await;

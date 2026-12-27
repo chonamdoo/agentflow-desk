@@ -285,6 +285,7 @@ impl StudiosThinkPane {
             self.error_message = None;
             self.status_message = None;
             self.loading = false;
+            self.busy = false;
             self.loaded_config = next_config;
         }
         self.client = client;
