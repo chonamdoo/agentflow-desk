@@ -5401,8 +5401,10 @@ impl SettingsPane {
         let notif = self.settings.notifications.clone();
         let mut notif_card = Self::render_section_card(
             palette,
-            "알림 설정",
-            Some("토스트, 시스템 알림, 경고음 및 수신함 알림 카테고리를 제어합니다."),
+            "알림 설정 (웹 전용)",
+            Some(
+                "웹 콘솔의 토스트, 시스템 알림, 경고음, 알림 카테고리를 설정합니다. Mac 앱에는 아직 적용되지 않으며 서버 설정에만 저장됩니다.",
+            ),
         );
         notif_card = notif_card
             .child(Self::render_setting_row(
@@ -5428,7 +5430,7 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "시스템 알림 (창 비활성 시)",
+                "시스템 알림 (창 비활성 시 · 웹 전용)",
                 None,
                 Self::render_toggle_button(
                     "settings-notif-browser",
@@ -5449,7 +5451,7 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "알림음",
+                "알림음 (웹 전용)",
                 None,
                 Self::render_toggle_button(
                     "settings-notif-sound",
@@ -5909,9 +5911,9 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "받아쓰기 언어 · 로컬 모델",
+                "받아쓰기 언어 · 로컬 모델 (웹 전용)",
                 Some(format!(
-                    "언어: {} · 모델: {}",
+                    "Mac 받아쓰기는 로컬 도우미를 사용하며, 아래 언어·모델 값은 웹 콘솔·서버 설정에만 저장됩니다. 언어: {} · 모델: {}",
                     voice.dictation.language.as_deref().unwrap_or("auto"),
                     voice.dictation.local.model
                 )),
@@ -5978,8 +5980,8 @@ impl SettingsPane {
             ))
             .child(Self::render_setting_row(
                 palette,
-                "응답 읽어주기 (Read Aloud)",
-                Some("턴 완료 시 요약(TL;DR) 또는 전체 본문을 음성으로 재생합니다.".to_string()),
+                "응답 읽어주기 (Read Aloud · 웹 전용)",
+                Some("Mac 앱은 음성 읽어주기를 지원하지 않습니다. 아래 설정은 웹 콘솔·서버에만 저장됩니다.".to_string()),
                 div()
                     .flex()
                     .flex_wrap()

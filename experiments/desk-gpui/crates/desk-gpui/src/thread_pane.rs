@@ -2699,6 +2699,7 @@ pub struct ThreadPane {
     on_load_work_item_history: Option<WorkItemHistoryHandler>,
     pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     followups_enabled: bool,
+    followups_send_on_click: bool,
     has_pending_user_question: bool,
     followup_state: FollowupSuggestionState,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
@@ -2968,6 +2969,7 @@ impl ThreadPane {
             on_load_work_item_history: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             followups_enabled: true,
+            followups_send_on_click: false,
             has_pending_user_question: false,
             followup_state: FollowupSuggestionState::default(),
             layout_probe: None,
@@ -2986,6 +2988,14 @@ impl ThreadPane {
             return false;
         }
         self.followups_enabled = enabled;
+        true
+    }
+
+    pub fn set_followups_send_on_click(&mut self, enabled: bool) -> bool {
+        if self.followups_send_on_click == enabled {
+            return false;
+        }
+        self.followups_send_on_click = enabled;
         true
     }
 
@@ -3068,6 +3078,14 @@ impl ThreadPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.followups_send_on_click
+            && let Some(prompt) = self.visible_followup_suggestion().map(|s| s.prompt.clone())
+            && self.can_send()
+        {
+            self.submit_content(prompt, Vec::new(), cx);
+            self.focus_handle.focus(window);
+            return true;
+        }
         if !self.insert_active_followup_draft(cx) {
             return false;
         }

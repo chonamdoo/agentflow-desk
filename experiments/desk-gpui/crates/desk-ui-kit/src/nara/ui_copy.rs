@@ -146,7 +146,7 @@ define_ui_copy_keys!(
     SettingsThemeLight => ("settings.theme.light", "라이트", "Light"),
     SettingsThemeToggle => ("settings.theme.toggle", "테마 전환", "Switch theme"),
     SettingsLanguageRow => ("settings.language.row", "표시 언어", "Display language"),
-    SettingsLanguageDesc => ("settings.language.desc", "웹 콘솔 및 서버 기본 언어 설정과 동기화됩니다.", "Synced with the web console and server default language."),
+    SettingsLanguageDesc => ("settings.language.desc", "Mac에서는 공통 UI·설정 화면 문구만 바뀌며, 웹 콘솔·서버 기본 언어 설정과 동기화됩니다.", "Changes shared UI and settings labels on Mac; synced with the web console and server default language."),
     SettingsLanguageKo => ("settings.language.ko", "한국어", "한국어"),
     SettingsLanguageEn => ("settings.language.en", "English", "English"),
     SettingsLoadingRetry => ("settings.loading_retry", "설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.", "Loading settings. Please try again shortly."),

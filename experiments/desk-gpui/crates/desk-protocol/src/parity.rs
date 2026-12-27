@@ -470,6 +470,26 @@ pub fn parse_bot_result_checklist_value(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMaterialRef {
+    pub id: String,
+    pub project_id: String,
+    pub sha256: String,
+    pub kind: String,
+}
+
+impl ProjectMaterialRef {
+    pub fn from_item(item: &ProjectMaterialItemView) -> Self {
+        Self {
+            id: item.material_id.clone(),
+            project_id: item.project_id.clone(),
+            sha256: item.sha256.clone(),
+            kind: item.kind.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectMaterialItemView {
     pub material_id: String,

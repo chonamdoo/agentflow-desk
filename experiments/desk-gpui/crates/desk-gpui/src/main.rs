@@ -2875,6 +2875,7 @@ pub struct DeskApp {
     pending_thread_focus: bool,
     new_task_draft_mode: bool,
     starting_fresh_home: bool,
+    starting_fresh_pm_project: Option<String>,
     session_slot: Arc<Mutex<Option<String>>>,
     draft_project_slot: Arc<Mutex<Option<String>>>,
     draft_model_slot: Arc<Mutex<Option<ModelSelection>>>,
@@ -5196,6 +5197,31 @@ impl DeskApp {
                         for_send,
                     );
                 }));
+            let bot_mat_send_backend = backend.clone();
+            pane.on_run_prompt_with_material_ref = Some(Arc::new(
+                move |bot_id, prompt, deep_drill, attachments, material_ref, ticket| {
+                    bot_mat_send_backend.run_bot_prompt_with_material_ref(
+                        bot_id,
+                        prompt,
+                        deep_drill,
+                        attachments,
+                        material_ref,
+                        ticket,
+                    );
+                },
+            ));
+            let checklist_load_backend = backend.clone();
+            pane.on_load_result_checklist = Some(Arc::new(move |bot_id, block_id| {
+                checklist_load_backend.load_bot_result_checklist(bot_id, block_id);
+            }));
+            let checklist_patch_backend = backend.clone();
+            pane.on_toggle_result_checklist_item = Some(Arc::new(
+                move |bot_id, block_id, item_id, checked, conv_id| {
+                    checklist_patch_backend.patch_bot_result_checklist_item(
+                        bot_id, block_id, item_id, checked, conv_id,
+                    );
+                },
+            ));
             let harness_backend = backend.clone();
             pane.on_load_harness_progress = Some(Arc::new(move |project_id, serial| {
                 harness_backend.load_harness_progress(project_id, None, serial);
@@ -6252,6 +6278,7 @@ impl DeskApp {
             pending_thread_focus: false,
             new_task_draft_mode: false,
             starting_fresh_home: false,
+            starting_fresh_pm_project: None,
             session_slot: session_slot.clone(),
             draft_project_slot,
             draft_model_slot,
@@ -9461,6 +9488,34 @@ impl DeskApp {
         self.starting_fresh_home = true;
         self.action_notice = None;
         self.backend.start_fresh_orchestrator();
+        cx.notify();
+    }
+
+    fn start_fresh_project_pm(
+        &mut self,
+        project_id: String,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.starting_fresh_pm_project.is_some() {
+            return;
+        }
+        if !self.surface_state.can_start_work() {
+            self.action_notice = Some((
+                if !self.surface_state.connection.connected {
+                    "연결이 끊겨 새 담당 PM 대화를 시작할 수 없습니다.".to_string()
+                } else {
+                    "지금은 새 담당 PM 대화를 시작할 수 없어요. 위쪽 알림을 먼저 확인해 주세요."
+                        .to_string()
+                },
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        self.starting_fresh_pm_project = Some(project_id.clone());
+        self.action_notice = None;
+        self.backend.start_fresh_project_pm(project_id, session_id);
         cx.notify();
     }
 
@@ -15159,6 +15214,54 @@ impl DeskApp {
                     cx.notify();
                 });
             }
+            BackendMsg::BotResultChecklistLoaded {
+                bot_id,
+                block_id,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_bot_result_checklist_loaded(&bot_id, &block_id, result, cx);
+                });
+            }
+            BackendMsg::BotResultChecklistItemPatched {
+                bot_id,
+                block_id,
+                item_id,
+                checked: _,
+                result,
+            } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_bot_result_checklist_item_patched(
+                        &bot_id, &block_id, &item_id, result, cx,
+                    );
+                });
+            }
+            BackendMsg::ProjectPmStartedFresh { project_id, result } => {
+                if self.starting_fresh_pm_project.as_deref() == Some(project_id.as_str()) {
+                    self.starting_fresh_pm_project = None;
+                }
+                match result {
+                    Ok(Some(new_sid)) => {
+                        self.action_notice = Some((
+                            "기존 담당 PM 대화를 보관하고 새 대화를 열었습니다.".to_string(),
+                            false,
+                        ));
+                        let _ = self
+                            .backend
+                            .ui_tx
+                            .try_send(BackendMsg::SelectSession(new_sid));
+                    }
+                    Ok(None) => {
+                        self.action_notice =
+                            Some(("기존 담당 PM 대화를 보관했습니다.".to_string(), false));
+                    }
+                    Err(err) => {
+                        self.action_notice =
+                            Some((format!("담당 PM 새 대화 시작 실패: {err}"), true));
+                    }
+                }
+                cx.notify();
+            }
             BackendMsg::HarnessProgressLoaded { serial, result } => {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.harness_panel
@@ -17675,8 +17778,11 @@ impl DeskApp {
                     let factory = doc.factory.clone();
                     let self_improvement = doc.self_improvement.clone();
                     let followups_enabled = doc.followups.enabled;
+                    let followups_send_on_click = doc.followups.send_on_click;
                     self.thread_pane.update(cx, |p, cx| {
-                        if p.set_followups_enabled(followups_enabled) {
+                        let changed_enabled = p.set_followups_enabled(followups_enabled);
+                        let changed_send = p.set_followups_send_on_click(followups_send_on_click);
+                        if changed_enabled || changed_send {
                             cx.notify();
                         }
                     });
@@ -23000,28 +23106,66 @@ impl DeskApp {
                             .child("진행 중인 담당 PM 대화가 없습니다."),
                     );
                 }
+                let starting_fresh_pm =
+                    self.starting_fresh_pm_project.as_deref() == Some(project.id.as_str());
                 for session in sessions {
+                    let project_id_fresh = project.id.clone();
+                    let session_id_fresh = session.id.clone();
                     body = body.child(
-                        ui_components::render_secondary_button_frame(
-                            SharedString::from(format!("overview-pm-{}", session.id)),
-                            palette,
-                        )
-                        .tab_index(0)
-                        .focus(|s| s.border_color(rgb(palette.ring)))
-                        .max_w_full()
-                        .child(
-                            div()
-                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
-                                .truncate()
-                                .child(session.title),
-                        )
-                        .child(session.detail)
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            let _ = this
-                                .backend
-                                .ui_tx
-                                .try_send(BackendMsg::SelectSession(session.id.clone()));
-                        })),
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(space::S2U))
+                            .child(
+                                ui_components::render_secondary_button_frame(
+                                    SharedString::from(format!("overview-pm-{}", session.id)),
+                                    palette,
+                                )
+                                .tab_index(0)
+                                .focus(|s| s.border_color(rgb(palette.ring)))
+                                .max_w_full()
+                                .child(
+                                    div()
+                                        .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                        .truncate()
+                                        .child(session.title),
+                                )
+                                .child(session.detail)
+                                .on_click(cx.listener(
+                                    move |this, _, _, _| {
+                                        let _ = this.backend.ui_tx.try_send(
+                                            BackendMsg::SelectSession(session.id.clone()),
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                ui_components::render_secondary_button(
+                                    SharedString::from(format!(
+                                        "overview-pm-start-fresh-{}",
+                                        session_id_fresh
+                                    )),
+                                    if starting_fresh_pm {
+                                        "초기화 중…"
+                                    } else {
+                                        "보관하고 새 대화"
+                                    },
+                                    palette,
+                                )
+                                .tab_index(0)
+                                .focus(|s| s.border_color(rgb(palette.ring)))
+                                .when(!starting_fresh_pm, |btn| {
+                                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                                        this.start_fresh_project_pm(
+                                            project_id_fresh.clone(),
+                                            session_id_fresh.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                }),
+                            ),
                     );
                 }
                 body = body.child(

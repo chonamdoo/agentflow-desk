@@ -1257,6 +1257,106 @@ async fn verify_wave3_2373_live_server(client: &DeskClient) {
     );
 }
 
+async fn verify_issue_2561_live_server(client: &DeskClient) {
+    let created = client
+        .create_bot(&desk_protocol::CreateBotRequest {
+            slug: "bot-2561-wire".to_string(),
+            display_name: "Issue 2561 Wire Check".to_string(),
+            kind: "worker".to_string(),
+            role: "research_watch".to_string(),
+            autonomy_level: 1,
+            execution_mode: Some("single_pass".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("create bot for #2561");
+    let bot_id = created.bot_id.clone();
+
+    let patched = client
+        .patch_bot(
+            &bot_id,
+            &desk_protocol::BotPatchRequest {
+                execution_mode: Some("rewrite_and_execute".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("patch execution_mode");
+    assert_eq!(
+        patched.execution_mode.as_deref(),
+        Some("rewrite_and_execute")
+    );
+
+    let toggled_on = client
+        .patch_bot_result_checklist_item(&bot_id, "blk-2561", "item-1", true, None)
+        .await
+        .expect("patch checklist item true");
+    assert!(!toggled_on.is_run_done_truth);
+    assert!(!toggled_on.creates_approval);
+    assert!(
+        toggled_on
+            .items
+            .iter()
+            .any(|it| it.item_id == "item-1" && it.checked)
+    );
+
+    let loaded = client
+        .get_bot_result_checklist(&bot_id, "blk-2561")
+        .await
+        .expect("get persisted checklist");
+    assert!(!loaded.is_run_done_truth);
+    assert!(!loaded.creates_approval);
+    assert!(
+        loaded
+            .items
+            .iter()
+            .any(|it| it.item_id == "item-1" && it.checked)
+    );
+
+    let toggled_off = client
+        .patch_bot_result_checklist_item(&bot_id, "blk-2561", "item-1", false, None)
+        .await
+        .expect("patch checklist item false");
+    assert!(
+        toggled_off
+            .items
+            .iter()
+            .any(|it| it.item_id == "item-1" && !it.checked)
+    );
+
+    let mat_err = client
+        .send_bot_message_request(
+            &bot_id,
+            &desk_protocol::BotChatSendRequest {
+                content: "check material".to_string(),
+                prompt: Some("check material".to_string()),
+                text: None,
+                conversation_id: None,
+                client_message_id: Some("msg-2561-mat".to_string()),
+                deep_drill: None,
+                attachments: Vec::new(),
+                material_ref: Some(desk_protocol::parity::ProjectMaterialRef {
+                    id: "nonexistent-material".to_string(),
+                    project_id: "proj-nav-1".to_string(),
+                    sha256: "0".repeat(64),
+                    kind: "document".to_string(),
+                }),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            mat_err,
+            desk_protocol::DeskError::HttpStatus {
+                status: 403 | 409 | 410 | 503,
+                ..
+            }
+        ),
+        "expected server material_ref rejection, got {mat_err:?}"
+    );
+}
+
 #[path = "support/incident_values.rs"]
 pub(crate) mod incident_values;
 
@@ -1790,6 +1890,7 @@ pub fn run() {
                 runtime.block_on(verify_wave2_2368_live_server(&client, &oldest_archive));
                 automation_edit_journey::verify(cx, &app_entity, any_win, &client, &runtime).await;
                 runtime.block_on(verify_wave3_2373_live_server(&client));
+                runtime.block_on(verify_issue_2561_live_server(&client));
                 verify_factory_readouts(cx, runtime, client, bounds).await;
                 backend.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {

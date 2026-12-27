@@ -58,14 +58,21 @@ Additional flags:
 
 ## Keyboard Shortcuts
 
-- `Cmd+1`: Focus **Tasks** (`af.runs` & `sessions`, `Up`/`Down`/`Enter`, `+ New Session`)
-- `Cmd+2`: Focus **Thread** (transcript + Korean-IME-safe composer: `Enter` send, `Shift+Enter` newline, `Cmd+V` paste)
-- `Cmd+3`: Focus **Terminal** (multi-tab PTY + Korean IME + `Cmd+V` bracketed paste)
+Registered in `build_app_keybindings()` (`experiments/desk-gpui/crates/desk-gpui/src/main.rs`):
+
+- `Cmd+1`: Focus **Tasks** (`af.runs` & `sessions`)
+- `Cmd+2`: Focus **Thread** (transcript + Korean-IME-safe composer: `Enter` send, `Shift+Enter` newline, `Cmd+V` paste, `Cmd+C`/`Cmd+X`/`Cmd+A`/`Cmd+F` selection & find)
+- `Cmd+3`: Focus **Home** (orchestrator workspace)
 - `Cmd+4`: Focus **Diff** (virtualized file list & unified diff lines)
 - `Cmd+5`: Focus **Inbox** (open approvals/notices, Approve/Deny/Dismiss, Jump to Session; `af:` items read-only)
-- `Cmd+6`: Focus **Bots** (native Bot Workspace: bot rail, starter auto-fill, Korean-IME-safe prompt composer, runs, pause/resume & E-STOP)
+- `Cmd+6`: Focus **Bots** (native Bot Workspace; `Cmd+V`/`Cmd+C`/`Cmd+X`/`Cmd+A`/`Cmd+F` in composer/transcript)
+- `Cmd+K`: Focus global search
+- `Cmd+P`: Pick project
+- `Cmd+Shift+P`: Pick recipient
+- `Cmd+,`: Open **Settings**
+- `Cmd+\`: Toggle sidebar
+- `Cmd+Shift+T`: Toggle **Dark / Light** theme
 - `Cmd+Shift+W`: **Open Web UI** (opens the connected loopback Nara URL in the default browser)
-- `Cmd+K`: Focus sidebar quick filter (Korean-IME-safe; `Esc` clears/blurs)
-- `Cmd+Shift+T`: Toggle Nara v2 **Dark / Light** theme across all panes and Terminal ANSI palette
 - `Cmd+N`: Open **New Session** modal (`Enter` start, `Shift+Enter` newline, `Esc` cancel)
-- `Cmd+W` / `Cmd+Q`: Close window / quit (detaches PTY sockets cleanly and shuts down any GPUI-spawned standalone Nara server without touching external servers)
+- `Cmd+Shift+Up` / `Cmd+Shift+Down`: Select previous / next project
+- `Cmd+W` / `Cmd+Q`: Close window / quit (on non-macOS, `Alt+F4` also quits)
