@@ -382,7 +382,9 @@ async fn run_main_ws(
     let mut ephemeral_rx = realtime.subscribe_ephemeral();
     let mut frame_rx = realtime.subscribe_frames();
     let mut personal_capability_rx = realtime.subscribe_personal_capability_changed();
-    let head_seq = run_db(&db, |d| d.head_seq()).await.unwrap_or(0);
+    let Ok(head_seq) = run_db(&db, |d| d.head_seq()).await else {
+        return;
+    };
     let mut welcome = json!({
         "type": "hello",
         "protocolVersion": 1,

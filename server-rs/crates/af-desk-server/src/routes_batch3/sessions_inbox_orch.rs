@@ -3401,13 +3401,19 @@ pub async fn handle(
                 .ok()
                 .map(|()| ctx.actor.to_owned());
             let turn_res = run_db(ctx.db, move |db| {
-                let turn_val = db.append_initial_session_turn_publishing(
+                let last_key = crate::policy_shadow::last_turn_provenance_key(&sid_c);
+                let last_val = create_provenance.encode();
+                let last_prov = af_desk_db::write_sessions::LastTurnProvenanceWrite {
+                    key: &last_key,
+                    value: &last_val,
+                };
+                let turn_val = db.append_initial_session_turn_publishing_with_provenance(
                     &sid_c,
                     &sanitized_body,
                     initial_guard.as_ref(),
-                    turn_force.as_ref(),
-                    turn_owner.as_deref(),
+                    (turn_force.as_ref(), turn_owner.as_deref()),
                     Some(&mut || pending_uploads.publish()),
+                    &last_prov,
                 )?;
                 let saved_attachments = pending_uploads.finish();
                 let is_dup = turn_val.get("duplicate").and_then(Value::as_bool) == Some(true);
@@ -3432,11 +3438,6 @@ pub async fn handle(
                             scope: &create_recall_scope,
                         },
                     );
-                    crate::policy_shadow::record_last_turn_provenance_db(
-                        db,
-                        &sid_c,
-                        create_provenance,
-                    )?;
                 }
                 if !is_dup && !saved_attachments.is_empty() {
                     let (thread_id, item_id) = match (
@@ -5351,19 +5352,19 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
         let side_turn_prov = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
         let data_dir_side_turn = ctx.data_dir.to_path_buf();
         let turn_res = run_db(ctx.db, move |db| {
-            let turn_val = db.append_session_turn_message(
+            let last_key = crate::policy_shadow::last_turn_provenance_key(&child_id);
+            let last_val = side_turn_prov.encode();
+            let last_prov = af_desk_db::write_sessions::LastTurnProvenanceWrite {
+                key: &last_key,
+                value: &last_val,
+            };
+            let turn_val = db.append_session_turn_message_with_provenance(
                 &child_id,
                 "messages",
                 &json!({ "text": prompt_for_db }),
                 TurnOrigin::Owner,
+                &last_prov,
             )?;
-            if turn_val.get("duplicate").and_then(Value::as_bool) != Some(true) {
-                crate::policy_shadow::record_last_turn_provenance_db(
-                    db,
-                    &child_id,
-                    side_turn_prov,
-                )?;
-            }
             let mut refreshed = db.get_session(&child_id)?;
             crate::policy_shadow::populate_session_effective_autonomy_on_db(
                 db,
