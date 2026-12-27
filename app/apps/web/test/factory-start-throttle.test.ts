@@ -1,12 +1,8 @@
 import type { Project } from "@codeden/contracts";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { httpFactoryApi } from "@/lib/api/factory-api";
 import type { Fetcher } from "@/lib/api/http";
 import { projects } from "@/lib/api/mock/fixtures/world";
-
-vi.mock("@/components/factory-view/floor/floor-scene", () => ({
-  FloorScene: () => <div data-testid="floor-scene" />,
-}));
 
 const storefront = projects.find((p) => p.id === "p-storefront") as Project;
 

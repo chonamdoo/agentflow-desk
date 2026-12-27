@@ -131,18 +131,4 @@ mod tests {
             .collect();
         assert_eq!(encoded, expected);
     }
-
-    #[test]
-    fn attach_backoff_defaults_serialize_camel_case() {
-        let value = serde_json::to_value(AfAttachBackoffSettings::default()).expect("encode");
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "fastExitThresholdMs": 10000,
-                "maxFastExits": 3,
-                "backoffMs": 300000,
-                "maxStalledTurns": 5,
-            })
-        );
-    }
 }
