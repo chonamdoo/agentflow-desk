@@ -774,6 +774,14 @@ public struct NewProjectSessionView: View {
         return "\(projectName) · 일반 새 대화 · 직접 보내야 시작됩니다."
     }
 
+    private var newChatProvider: String? {
+        let defaultProvider = projectsStore?.state.projects.first { $0.id == projectId }?.defaultProvider
+        let override = NewChatAccountOverride.resolve(
+            defaultProvider: defaultProvider, selected: selectedNewChatAccounts, providers: providers
+        )
+        return override?.provider ?? defaultProvider
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
 
@@ -932,11 +940,7 @@ public struct NewProjectSessionView: View {
                     isInputDisabled: viewModel.isSending || recallController.isVerifyingQuotes,
                     isFocused: $composerFocused,
                     directoryTarget: .project(projectId),
-                    directoryProvider: NewChatAccountOverride.resolve(
-                        defaultProvider: projectsStore?.state.projects.first { $0.id == projectId }?.defaultProvider,
-                        selected: selectedNewChatAccounts,
-                        providers: providers
-                    )?.provider,
+                    directoryProvider: newChatProvider,
                     onRecallQuote: canOpenRecallSearch ? { showRecallSearch = true } : nil,
                     attachments: Binding(
                         get: { viewModel.attachments },
