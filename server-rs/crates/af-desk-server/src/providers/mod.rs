@@ -2393,6 +2393,10 @@ impl ResolvedPermission {
         }
     }
 
+    pub const fn allows_mutating_external_mcp(self) -> bool {
+        self.allows_mutating_external_mcp
+    }
+
     pub const fn allows_mutating_external_mcp_for_provider(
         self,
         provider: SupportedProvider,

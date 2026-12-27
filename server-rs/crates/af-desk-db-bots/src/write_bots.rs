@@ -9071,6 +9071,23 @@ impl BotsDb<'_> {
         input: ProposeBotToolInput<'_>,
         input_schema: Option<&Value>,
     ) -> Result<Value, DbError> {
+        self.evaluate_and_gate_bot_tool_action_with_schema_mode(input, input_schema, true)
+    }
+
+    pub fn evaluate_non_interactive_bot_tool_action_with_schema(
+        &self,
+        input: ProposeBotToolInput<'_>,
+        input_schema: Option<&Value>,
+    ) -> Result<Value, DbError> {
+        self.evaluate_and_gate_bot_tool_action_with_schema_mode(input, input_schema, false)
+    }
+
+    fn evaluate_and_gate_bot_tool_action_with_schema_mode(
+        &self,
+        input: ProposeBotToolInput<'_>,
+        input_schema: Option<&Value>,
+        allow_approval_parking: bool,
+    ) -> Result<Value, DbError> {
         if input
             .channel
             .is_some_and(|ch| ch.eq_ignore_ascii_case("email"))
@@ -9324,6 +9341,15 @@ impl BotsDb<'_> {
                             "bindingGeneration": binding_generation
                         }))
                     }
+                    DecisionEffect::Ask if !allow_approval_parking => Ok(json!({
+                        "effect": "deny",
+                        "reasonCode": decision.reason_code,
+                        "actionClass": eff_class.as_str(),
+                        "reversible": eff_reversible,
+                        "payloadSha256": payload_sha,
+                        "policyEpoch": policy_epoch,
+                        "bindingGeneration": binding_generation
+                    })),
                     DecisionEffect::Ask => {
                         ensure_not_estopped_on_conn(tx)?;
                         let payload_sha = if eff_class == ActionClass::AfDelegate {
