@@ -1077,11 +1077,12 @@ esac
   }
   setPr(head1)
   const standIn = String.raw`
-const {writeFileSync}=require('node:fs')
+const {readFileSync,writeFileSync}=require('node:fs')
 const {createHash}=require('node:crypto')
-const {AFDESK_FACTORY_EVIDENCE_DIR:folder,BASE:base_sha,HEAD:head_sha,FAIL_ROLE,PLAN_FAIL,PLAN_HUMAN}=process.env
+const {AFDESK_FACTORY_EVIDENCE_DIR:folder,BASE:base_sha,HEAD:head_sha,FAIL_ROLE,PLAN_FAIL,PLAN_HUMAN,MANAGED_LOG,TOOL_ERR}=process.env
 const [role,...args]=process.argv.slice(2)
 const print=value=>console.log(JSON.stringify(value))
+const sha=buf=>createHash('sha256').update(buf).digest('hex')
 if (role!=='tools') {
   if (FAIL_ROLE===role) process.exit(1)
   print({...JSON.parse(args.at(-1).split('\n').find(line=>line.startsWith('{"head_sha"'))),verdict:'approve'})
@@ -1090,9 +1091,35 @@ if (role!=='tools') {
   if (PLAN_FAIL) process.exit(1)
   print({head_sha,base_sha,manifest_sha256:'a'.repeat(64),round:Number(args[args.indexOf('--round')+1]),paths:['source']})
 } else {
-  const [project,run]=args.slice(4,6)
+  if (!args.includes('--managed')) { process.stderr.write('verify-change: missing_managed_flag\n'); process.exit(1) }
+  const managed=JSON.parse(readFileSync(0,'utf8'))
+  const round=Number(args[args.indexOf('--round')+1])
+  if (managed.schema!=='af-local-review-execution/1' || managed.round!==round || managed.head!==head_sha || managed.mergeBase!==base_sha ||
+    !Number.isInteger(managed.generation) || managed.generation<1 ||
+    typeof managed.manifest!=='string' || !/^[0-9a-f]{64}$/.test(managed.manifest) ||
+    !Array.isArray(managed.reviewers) || managed.reviewers.length!==2) {
+    process.stderr.write('verify-change: invalid_managed_execution\n'); process.exit(1)
+  }
+  const actualHistory=readFileSync(managed.historyPath)
+  if (sha(actualHistory)!==managed.historyDigest) {
+    process.stderr.write('verify-change: managed_history_mismatch\n'); process.exit(1)
+  }
+  const pos=args.filter(a=>a!=='--managed' && a!=='--round' && a!==String(round))
+  const [project,run,left,right]=pos.slice(2,6)
+  const files=[left,right]
+  for (const rv of managed.reviewers) {
+    if (!Number.isInteger(rv.slot) || (rv.slot!==0 && rv.slot!==1) ||
+      !Number.isInteger(rv.attempt) || rv.attempt<1 || rv.attempt>2 ||
+      typeof rv.session!=='string' || rv.session.length===0 ||
+      typeof rv.submissionDigest!=='string' ||
+      sha(readFileSync(files[rv.slot]))!==rv.submissionDigest) {
+      process.stderr.write('verify-change: managed_submission_mismatch\n'); process.exit(1)
+    }
+  }
+  if (MANAGED_LOG) writeFileSync(MANAGED_LOG, JSON.stringify({args,managed}))
+  if (TOOL_ERR) { process.stderr.write('verify-change: '+TOOL_ERR+'\n'); process.exit(1) }
   const report='d'.repeat(64)
-  const name=createHash('sha256').update([project,run,head_sha].join('\0')).digest('hex')
+  const name=sha([project,run,head_sha].join('\0'))
   writeFileSync(folder+'/'+name+'.json',JSON.stringify({target:{project,run,head:head_sha},regressions:2,report}))
   print({head_sha,base_sha,regressions:2,report_sha256:report})
 }
@@ -1351,4 +1378,38 @@ test('execute persists legacy_infra_hold for two trailing legacy incomplete reco
   })
   assert.equal(metricsRes.status, 0, metricsRes.stderr)
   assert.equal(JSON.parse(metricsRes.stdout).infraEscalated, 1)
+})
+
+test('execute invokes verify-change with --managed binding and propagates invariant rejection', t => {
+  const { home, baseSha, head1, git, runVerify, historyPath } = makeCliFixture(t)
+  git('checkout', '-q', head1)
+  const logPath = join(home, 'managed-call.json')
+  const okRes = runVerify(['7', 'm-ok'], { MANAGED_LOG: logPath })
+  assert.equal(okRes.status, 0, okRes.stderr)
+  const call = JSON.parse(readFileSync(logPath, 'utf8'))
+  assert.ok(call.args.includes('--managed'))
+  assert.equal(call.managed.schema, 'af-local-review-execution/1')
+  assert.equal(call.managed.number, 7)
+  assert.equal(call.managed.project, 'fixture')
+  assert.equal(call.managed.run, 'm-ok')
+  assert.equal(call.managed.round, 1)
+  assert.equal(call.managed.head, head1)
+  assert.equal(call.managed.mergeBase, baseSha)
+  assert.equal(call.managed.historyPath, historyPath)
+  assert.ok(Number.isInteger(call.managed.generation) && call.managed.generation >= 1)
+  assert.equal(call.managed.manifest, 'a'.repeat(64))
+  assert.equal(call.managed.reviewers.length, 2)
+  for (const rv of call.managed.reviewers) {
+    assert.ok(Number.isInteger(rv.attempt) && rv.attempt >= 1 && rv.attempt <= 2)
+    assert.ok(typeof rv.session === 'string' && rv.session.length > 0)
+  }
+  assert.match(call.managed.historyDigest, /^[0-9a-f]{64}$/)
+  const envBytes = readFileSync(historyPath)
+  const envPayload = JSON.parse(JSON.parse(envBytes.toString('utf8')).payload)
+  assert.equal(envPayload.revision, call.managed.historyRevision + 1)
+  assert.equal(envPayload.rounds[0].outcome, 'passed')
+
+  const rejRes = runVerify(['7', 'm-rej'], { TOOL_ERR: 'round_state_invariant_violation' })
+  assert.equal(rejRes.status, 1)
+  assert.match(rejRes.stderr, /round_state_invariant_violation/)
 })
