@@ -3595,6 +3595,10 @@ impl BackendController {
                     if discovery_attempt_gen.load(Ordering::Acquire) != attempt_gen {
                         return;
                     }
+                    let _ = host_pool
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .mark_disconnected(&HostId::local(), Some(err.to_string()));
                     let _ = tx
                         .send(BackendMsg::ServerDiscoveryFailed(err.to_string()))
                         .await;
@@ -3634,7 +3638,14 @@ impl BackendController {
                         || discovery_attempt_gen.load(Ordering::Acquire) != attempt_gen
                     {
                         if let Some(mut managed) = conn.managed_server.take() {
-                            if managed.is_adopted() {
+                            let is_active_shared_pid = found_pid.is_some_and(|pid| {
+                                managed_slot
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .as_ref()
+                                    .is_some_and(|cur| cur.pid() == pid)
+                            });
+                            if managed.is_adopted() || is_active_shared_pid {
                                 let _ =
                                     tokio::task::spawn_blocking(move || managed.leave_running())
                                         .await;
@@ -3732,9 +3743,28 @@ impl BackendController {
                     start_realtime_on(client, rt_slot, rt_gen, expected_gen, tx).await;
                 }
                 Ok(ResolvedConnection::DiscoveryFailed { error }) => {
+                    if discovery_attempt_gen.load(Ordering::Acquire) != attempt_gen {
+                        return;
+                    }
+                    let _ = host_pool
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .mark_disconnected(&HostId::local(), Some(error.clone()));
                     let _ = tx.send(BackendMsg::ServerDiscoveryFailed(error)).await;
                 }
                 Ok(ResolvedConnection::RemoteAttachFailed { destination, error }) => {
+                    if discovery_attempt_gen.load(Ordering::Acquire) != attempt_gen {
+                        return;
+                    }
+                    if let Some(host_id) = HostId::remote(&destination) {
+                        let old = host_pool
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .mark_disconnected(&host_id, Some(error.clone()));
+                        if let Some(mut tunnel) = old {
+                            let _ = tokio::task::spawn_blocking(move || tunnel.shutdown()).await;
+                        }
+                    }
                     let _ = tx
                         .send(BackendMsg::RemoteAttachFailed {
                             destination,
@@ -3743,6 +3773,13 @@ impl BackendController {
                         .await;
                 }
                 Err(err) => {
+                    if discovery_attempt_gen.load(Ordering::Acquire) != attempt_gen {
+                        return;
+                    }
+                    let _ = host_pool
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .mark_disconnected(&HostId::local(), Some(err.to_string()));
                     let _ = tx
                         .send(BackendMsg::ServerDiscoveryFailed(err.to_string()))
                         .await;
@@ -5804,15 +5841,17 @@ impl BackendController {
                 .await
                 .map_err(|e| format_start_session_error(&e));
             if is_active_host {
-                let still_active = rt_gen.load(Ordering::Acquire) == expected_gen
-                    && mode_slot
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .as_ref()
-                        .and_then(host_id_for_mode)
-                        .as_ref()
-                        == Some(&host_id);
-                if still_active {
+                let is_still_active = || {
+                    rt_gen.load(Ordering::Acquire) == expected_gen
+                        && mode_slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .as_ref()
+                            .and_then(host_id_for_mode)
+                            .as_ref()
+                            == Some(&host_id)
+                };
+                if is_still_active() {
                     if matches!(
                         res,
                         Ok(StartSessionOutcome::Started { .. }
@@ -5821,7 +5860,16 @@ impl BackendController {
                     ) {
                         refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
                     }
-                    let _ = tx.send(BackendMsg::SessionStarted(res)).await;
+                    if is_still_active() {
+                        let _ = tx.send(BackendMsg::SessionStarted(res)).await;
+                    } else {
+                        let _ = tx
+                            .send(BackendMsg::HostSessionStarted {
+                                host_id,
+                                result: res,
+                            })
+                            .await;
+                    }
                 } else {
                     let _ = tx
                         .send(BackendMsg::HostSessionStarted {

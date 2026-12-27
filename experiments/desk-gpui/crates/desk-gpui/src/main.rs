@@ -10357,7 +10357,7 @@ impl DeskApp {
             BackendMsg::RemoteTunnelExited { reason } => {
                 self.backend
                     .reap_revoked_remote_tunnels(Some(reason.clone()));
-                if self.backend.has_live_remote_tunnel() {
+                if !self.connection_mode.is_remote() || self.backend.has_live_remote_tunnel() {
                     return;
                 }
                 self.previous_problems.reset_connection();
