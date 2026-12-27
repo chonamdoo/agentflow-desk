@@ -1,8 +1,9 @@
 use std::sync::{Arc, OnceLock};
 
 use desk_protocol::{
-    Capabilities, CapabilityId, CapabilityState, FactoryItemRecord, FactoryLoopRecord,
-    FactoryProjectState, FactoryStartThrottle, FactoryThrottleReason, FactoryWorkerRefusal,
+    Capabilities, CapabilityId, CapabilityState, CapabilityUnavailableReason, FactoryItemRecord,
+    FactoryLoopRecord, FactoryProjectState, FactoryStartThrottle, FactoryThrottleReason,
+    FactoryWorkerRefusal,
 };
 use gpui::{AppContext, IntoElement, ParentElement, Styled, div};
 use serde_json::{Value, json};
@@ -111,7 +112,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         screen: ScreenId::FactoryAutonomy,
         state: "post-merge-watch-failed",
         class: StateClass::Blocked,
-        build: post_merge_watch_failed,
+        build: |fx| post_merge_watch_fixture(fx, true),
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
@@ -122,6 +123,25 @@ pub const ENTRIES: &[GalleryEntry] = &[
                 "배포 기록 없음".into(),
                 "되돌리기 PR #42".into(),
                 "이 병합을 그대로 되돌리는 내용입니다".into(),
+                "!text:Paused: regression".into(),
+            ]
+        }),
+        min_nodes: None,
+    },
+    GalleryEntry {
+        screen: ScreenId::FactoryAutonomy,
+        state: "post-merge-watch-hidden",
+        class: StateClass::Typical,
+        build: |fx| post_merge_watch_fixture(fx, false),
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+        expect: Some(|| {
+            vec![
+                "!text:병합 뒤 배포 감시".into(),
+                "!text:읽기 전용 · 웹에서 변경".into(),
+                "!text:배포 기록 없음".into(),
+                "!text:되돌리기 PR #42".into(),
                 "!text:Paused: regression".into(),
             ]
         }),
@@ -171,7 +191,7 @@ fn budget_missing(fx: &mut FixtureCx) -> GalleryView {
     pane_view(fx, "manual", None, None, FactoryProjectState::default())
 }
 
-fn post_merge_watch_failed(fx: &mut FixtureCx) -> GalleryView {
+fn post_merge_watch_fixture(fx: &mut FixtureCx, available: bool) -> GalleryView {
     let theme = fx.theme;
     let factory_stop = fx.app.new(|_| FactoryStopControl::new(|_| false));
     let pane = fx.app.new(|cx| {
@@ -180,7 +200,13 @@ fn post_merge_watch_failed(fx: &mut FixtureCx) -> GalleryView {
         let mut caps = Capabilities::default();
         caps.items.insert(
             CapabilityId::FactoryRegressionWatch.id().to_string(),
-            CapabilityState::Available,
+            if available {
+                CapabilityState::Available
+            } else {
+                CapabilityState::Unavailable {
+                    reason: CapabilityUnavailableReason::Disabled,
+                }
+            },
         );
         pane.set_capabilities(Some(caps), cx);
         pane.set_context(

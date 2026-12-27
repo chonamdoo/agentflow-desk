@@ -323,29 +323,75 @@ pub struct FactoryItemRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn deserialize_strict_enum_str<'de, D, T>(
+    deserializer: D,
+    parse: fn(&str) -> T,
+    fallback: T,
+) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(s) => parse(&s),
+        _ => fallback,
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostMergeResult {
     Watching,
     Passed,
     Failed,
     #[default]
-    #[serde(other)]
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+impl PostMergeResult {
+    fn from_wire_str(raw: &str) -> Self {
+        match raw {
+            "watching" => Self::Watching,
+            "passed" => Self::Passed,
+            "failed" => Self::Failed,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PostMergeResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_strict_enum_str(deserializer, Self::from_wire_str, Self::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostMergeSignalSource {
     Ci,
     Deployment,
     Health,
     #[default]
-    #[serde(other)]
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+impl PostMergeSignalSource {
+    fn from_wire_str(raw: &str) -> Self {
+        match raw {
+            "ci" => Self::Ci,
+            "deployment" => Self::Deployment,
+            "health" => Self::Health,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PostMergeSignalSource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_strict_enum_str(deserializer, Self::from_wire_str, Self::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostMergeRevertCheck {
     Pending,
@@ -353,11 +399,28 @@ pub enum PostMergeRevertCheck {
     Different,
     Conflict,
     #[default]
-    #[serde(other)]
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+impl PostMergeRevertCheck {
+    fn from_wire_str(raw: &str) -> Self {
+        match raw {
+            "pending" => Self::Pending,
+            "exact" => Self::Exact,
+            "different" => Self::Different,
+            "conflict" => Self::Conflict,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PostMergeRevertCheck {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_strict_enum_str(deserializer, Self::from_wire_str, Self::Unknown)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostMergeHumanReason {
     RepoChanged,
@@ -373,8 +436,33 @@ pub enum PostMergeHumanReason {
     CreateFailed,
     RevertClosed,
     #[default]
-    #[serde(other)]
     Unknown,
+}
+
+impl PostMergeHumanReason {
+    fn from_wire_str(raw: &str) -> Self {
+        match raw {
+            "repo_changed" => Self::RepoChanged,
+            "previous_not_green" => Self::PreviousNotGreen,
+            "later_merge" => Self::LaterMerge,
+            "migration_changed" => Self::MigrationChanged,
+            "protected_path" => Self::ProtectedPath,
+            "is_revert" => Self::IsRevert,
+            "multi_commit_rebase" => Self::MultiCommitRebase,
+            "gh_unavailable" => Self::GhUnavailable,
+            "gh_permission" => Self::GhPermission,
+            "conflict" => Self::Conflict,
+            "create_failed" => Self::CreateFailed,
+            "revert_closed" => Self::RevertClosed,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PostMergeHumanReason {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_strict_enum_str(deserializer, Self::from_wire_str, Self::Unknown)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -387,7 +475,7 @@ pub struct PostMergeRevert {
     pub check: PostMergeRevertCheck,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PostMergeState {
     #[serde(default)]
@@ -407,17 +495,85 @@ pub struct PostMergeState {
 }
 
 impl PostMergeState {
+    pub fn from_json_value(raw: &Value) -> Self {
+        let Some(obj) = raw.as_object() else {
+            return Self::default();
+        };
+        let result = match obj.get("result") {
+            Some(Value::String(s)) => PostMergeResult::from_wire_str(s),
+            _ => PostMergeResult::Unknown,
+        };
+        let source = match obj.get("source") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(PostMergeSignalSource::from_wire_str(s)),
+            Some(_) => Some(PostMergeSignalSource::Unknown),
+        };
+        let human_reason = match obj.get("humanReason") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(PostMergeHumanReason::from_wire_str(s)),
+            Some(_) => Some(PostMergeHumanReason::Unknown),
+        };
+        let since = obj
+            .get("since")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let until = obj
+            .get("until")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let deployment_record = obj
+            .get("deploymentRecord")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let revert = match obj.get("revert") {
+            Some(Value::Object(rev_obj)) => {
+                rev_obj
+                    .get("number")
+                    .and_then(Value::as_u64)
+                    .map(|number| PostMergeRevert {
+                        number,
+                        url: rev_obj
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        check: match rev_obj.get("check") {
+                            Some(Value::String(s)) => PostMergeRevertCheck::from_wire_str(s),
+                            _ => PostMergeRevertCheck::Unknown,
+                        },
+                    })
+            }
+            _ => None,
+        };
+        Self {
+            result,
+            source,
+            since,
+            until,
+            human_reason,
+            deployment_record,
+            revert,
+        }
+    }
+
     pub fn has_no_deployment_record(&self) -> bool {
         self.deployment_record.as_deref() == Some("none")
     }
 }
 
+impl<'de> Deserialize<'de> for PostMergeState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Value::deserialize(deserializer)?;
+        Ok(Self::from_json_value(&raw))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PostMergeWatchSettings {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default)]
     pub environments: Vec<String>,
     #[serde(default)]
     pub health_url: Option<String>,
@@ -428,7 +584,7 @@ pub struct PostMergeWatchSettings {
 impl PostMergeWatchSettings {
     pub fn from_limits(limits: Option<&Value>) -> Option<Self> {
         let raw = limits?.get("postMergeWatch")?;
-        if raw.is_null() {
+        if !raw.is_object() {
             return None;
         }
         serde_json::from_value(raw.clone()).ok()
@@ -446,7 +602,7 @@ impl FactoryItemRecord {
         if raw.is_null() {
             return None;
         }
-        Some(serde_json::from_value(raw.clone()).unwrap_or_default())
+        Some(PostMergeState::from_json_value(raw))
     }
 }
 
@@ -3043,6 +3199,56 @@ mod tests {
         let legacy = legacy_no_record_field.post_merge().expect("legacy");
         assert_eq!(legacy.result, PostMergeResult::Unknown);
         assert!(!legacy.has_no_deployment_record());
+
+        let array_shape: FactoryItemRecord = serde_json::from_value(json!({
+            "id": "item-957",
+            "stage": "watching",
+            "item": { "postMerge": ["passed"] }
+        }))
+        .expect("deserialize array postMerge");
+        assert_eq!(
+            array_shape.post_merge().expect("array fail-closed").result,
+            PostMergeResult::Unknown
+        );
+        assert_eq!(
+            serde_json::from_value::<PostMergeState>(json!(["passed"]))
+                .expect("direct array postMerge")
+                .result,
+            PostMergeResult::Unknown
+        );
+
+        let map_enums: FactoryItemRecord = serde_json::from_value(json!({
+            "id": "item-958",
+            "stage": "watching",
+            "item": {
+                "postMerge": {
+                    "result": { "passed": null },
+                    "source": { "ci": null },
+                    "humanReason": { "conflict": null },
+                    "deploymentRecord": ["none"],
+                    "revert": {
+                        "number": 12,
+                        "url": "https://github.com/org/repo/pull/12",
+                        "check": { "exact": null }
+                    }
+                }
+            }
+        }))
+        .expect("deserialize map-enum postMerge");
+        let pm_map = map_enums.post_merge().expect("map-enum fail-closed");
+        assert_eq!(pm_map.result, PostMergeResult::Unknown);
+        assert_eq!(pm_map.source, Some(PostMergeSignalSource::Unknown));
+        assert_eq!(pm_map.human_reason, Some(PostMergeHumanReason::Unknown));
+        assert!(!pm_map.has_no_deployment_record());
+        assert_eq!(
+            pm_map.revert.expect("revert").check,
+            PostMergeRevertCheck::Unknown
+        );
+        assert_eq!(
+            serde_json::from_value::<PostMergeResult>(json!({ "passed": null }))
+                .expect("direct map result"),
+            PostMergeResult::Unknown
+        );
     }
 
     #[test]
@@ -3075,6 +3281,32 @@ mod tests {
         let parsed_empty =
             PostMergeWatchSettings::from_limits(Some(&no_migrations)).expect("settings empty");
         assert_eq!(parsed_empty.migration_paths, Some(Vec::new()));
+
+        let omitted_envs = json!({
+            "postMergeWatch": { "enabled": true }
+        });
+        let parsed_omitted =
+            PostMergeWatchSettings::from_limits(Some(&omitted_envs)).expect("omitted envs");
+        assert!(parsed_omitted.enabled);
+        assert!(parsed_omitted.environments.is_empty());
+
+        let unknown_field = json!({
+            "postMergeWatch": { "enabled": true, "later": 1 }
+        });
+        assert_eq!(
+            PostMergeWatchSettings::from_limits(Some(&unknown_field)),
+            None
+        );
+
+        let null_envs = json!({
+            "postMergeWatch": { "enabled": true, "environments": null }
+        });
+        assert_eq!(PostMergeWatchSettings::from_limits(Some(&null_envs)), None);
+
+        assert_eq!(
+            PostMergeWatchSettings::from_limits(Some(&json!({ "postMergeWatch": ["enabled"] }))),
+            None
+        );
 
         assert_eq!(PostMergeWatchSettings::from_limits(None), None);
         assert_eq!(

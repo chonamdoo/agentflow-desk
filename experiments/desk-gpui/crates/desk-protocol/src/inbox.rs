@@ -178,8 +178,6 @@ impl InboxItem {
             .get("factoryInboxKind")?
             .get("kind")?
             .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
     }
 
     pub fn is_factory_paused_notice(&self) -> bool {
@@ -299,6 +297,14 @@ mod tests {
 
         let plain_message = sample_inbox_item("message", None);
         assert!(!plain_message.is_factory_paused_notice());
+
+        let padded_kind = sample_inbox_item(
+            "message",
+            Some(json!({
+                "factoryInboxKind": { "kind": " loop_paused ", "reason": "regression" }
+            })),
+        );
+        assert!(!padded_kind.is_factory_paused_notice());
 
         let pr_review = sample_inbox_item(
             "pr_review",

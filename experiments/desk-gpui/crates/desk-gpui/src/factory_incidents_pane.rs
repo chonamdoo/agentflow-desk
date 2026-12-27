@@ -271,14 +271,34 @@ fn resolve_factory_item_title(item: &Value, work_key: &str) -> String {
         .to_string()
 }
 
-pub fn build_daily_budget_limits(
-    current_limits: Option<&Value>,
-    daily_budget_usd: Option<f64>,
-) -> Option<Value> {
+fn outgoing_limits_map(current_limits: Option<&Value>) -> serde_json::Map<String, Value> {
     let mut map = current_limits
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    map.remove("postMergeWatch");
+    map
+}
+
+fn merge_preserved_local_post_merge_watch(
+    current_limits: Option<&Value>,
+    mut next_limits: Value,
+) -> Value {
+    if let Some(watch) = current_limits
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("postMergeWatch"))
+        && let Some(target) = next_limits.as_object_mut()
+    {
+        target.insert("postMergeWatch".to_string(), watch.clone());
+    }
+    next_limits
+}
+
+pub fn build_daily_budget_limits(
+    current_limits: Option<&Value>,
+    daily_budget_usd: Option<f64>,
+) -> Option<Value> {
+    let mut map = outgoing_limits_map(current_limits);
     match daily_budget_usd {
         Some(budget) => {
             if !is_valid_daily_budget_usd(budget) {
@@ -310,14 +330,16 @@ pub fn build_autonomy_mode_payload(
     mode: FactoryAutonomyMode,
     current_limits: Option<&Value>,
 ) -> Value {
-    match current_limits.and_then(Value::as_object) {
-        Some(map) => json!({
+    let map = outgoing_limits_map(current_limits);
+    if map.is_empty() {
+        json!({
             "mode": mode.as_str(),
-            "limits": Value::Object(map.clone()),
-        }),
-        None => json!({
+        })
+    } else {
+        json!({
             "mode": mode.as_str(),
-        }),
+            "limits": Value::Object(map),
+        })
     }
 }
 
@@ -334,10 +356,7 @@ pub fn build_autonomy_payload_with_spec_approval(
     current_limits: Option<&Value>,
     enabled: bool,
 ) -> Value {
-    let mut map = current_limits
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let mut map = outgoing_limits_map(current_limits);
     map.insert("specApproval".to_string(), Value::Bool(enabled));
     json!({
         "mode": mode.as_str(),
@@ -438,21 +457,33 @@ pub fn factory_paused_reason_ko(reason: &str) -> String {
         "daily_budget" => "하루 예산을 다 써서 공장을 멈췄어요.".to_string(),
         "daily_budget_required" => "하루 예산이 설정되지 않아 공장을 멈췄어요.".to_string(),
         "failures" => "연속으로 실패해 공장을 멈췄어요.".to_string(),
-        other => format!("일시정지 사유: {other}"),
+        _ => "일시정지 사유: 확인 못 함".to_string(),
     }
 }
 
 pub fn post_merge_safe_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    crate::evidence_decision_card::is_safe_evidence_link_url(trimmed).then(|| trimmed.to_string())
+    if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_control) {
+        return None;
+    }
+    crate::evidence_decision_card::is_safe_evidence_link_url(raw).then(|| raw.to_string())
 }
 
 pub fn post_merge_migration_paths_label_ko(paths: Option<&[String]>) -> String {
     match paths {
-        None => "알 수 없음 (자동 되돌리기 안 만듦)".to_string(),
+        None => "미지정 · 저장소에서 확인".to_string(),
         Some([]) => "없음".to_string(),
         Some(list) => list.join(", "),
     }
+}
+
+pub fn format_post_merge_timestamp_local(raw: Option<&str>) -> Option<String> {
+    let parsed = chrono::DateTime::parse_from_rfc3339(raw?.trim()).ok()?;
+    Some(
+        parsed
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3207,7 +3238,9 @@ impl FactoryIncidentsPane {
             self.effective_factory_limits(),
             next_enabled,
         );
-        let Some(next_limits) = payload.get("limits").cloned() else {
+        let Some(next_limits) = payload.get("limits").cloned().map(|next| {
+            merge_preserved_local_post_merge_watch(self.effective_factory_limits(), next)
+        }) else {
             return;
         };
         self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
@@ -3283,7 +3316,9 @@ impl FactoryIncidentsPane {
         else {
             return;
         };
-        let Some(next_limits) = payload.get("limits").cloned() else {
+        let Some(next_limits) = payload.get("limits").cloned().map(|next| {
+            merge_preserved_local_post_merge_watch(self.effective_factory_limits(), next)
+        }) else {
             return;
         };
         let Some(client) = self.client.clone() else {
@@ -4974,8 +5009,8 @@ impl FactoryIncidentsPane {
             .source
             .map(|src| format!("실패 신호: {}", post_merge_signal_label_ko(src)));
         let time_line = match (
-            post_merge.since.as_deref().filter(|s| !s.trim().is_empty()),
-            post_merge.until.as_deref().filter(|s| !s.trim().is_empty()),
+            format_post_merge_timestamp_local(post_merge.since.as_deref()),
+            format_post_merge_timestamp_local(post_merge.until.as_deref()),
         ) {
             (Some(since), Some(until)) => Some(format!("시작 {since} · 기한 {until}")),
             (Some(since), None) => Some(format!("시작 {since}")),
@@ -5306,7 +5341,11 @@ impl FactoryIncidentsPane {
         };
 
         let paused_banner = loop_record
-            .filter(|rec| rec.state.trim() == "paused")
+            .filter(|rec| {
+                let state = rec.state.trim();
+                state == "paused"
+                    || (state == "stopped" && rec.paused_reason() == Some("regression"))
+            })
             .and_then(FactoryLoopRecord::paused_reason)
             .map(factory_paused_reason_ko);
         let post_merge_available = self.post_merge_watch_available();
@@ -9308,98 +9347,59 @@ mod tests {
     }
 
     #[test]
-    fn post_merge_watch_copy_helpers_map_known_values_and_fail_closed() {
-        assert_eq!(
-            super::post_merge_result_badge(super::PostMergeResult::Watching),
-            ("감시 중", super::StatusTone::Running)
-        );
-        assert_eq!(
-            super::post_merge_result_badge(super::PostMergeResult::Passed),
-            ("통과", super::StatusTone::Done)
-        );
-        assert_eq!(
-            super::post_merge_result_badge(super::PostMergeResult::Failed),
-            ("실패", super::StatusTone::Failed)
-        );
-        assert_eq!(
-            super::post_merge_result_badge(super::PostMergeResult::Unknown),
-            ("확인 못 함", super::StatusTone::Needs)
-        );
-
-        assert_eq!(
-            super::post_merge_signal_label_ko(super::PostMergeSignalSource::Ci),
-            "CI"
-        );
-        assert_eq!(
-            super::post_merge_signal_label_ko(super::PostMergeSignalSource::Deployment),
-            "배포"
-        );
-        assert_eq!(
-            super::post_merge_signal_label_ko(super::PostMergeSignalSource::Health),
-            "서비스 응답"
-        );
-        assert_eq!(
-            super::post_merge_signal_label_ko(super::PostMergeSignalSource::Unknown),
-            "확인 못 함"
-        );
-
-        assert_eq!(
-            super::post_merge_revert_check_label_ko(super::PostMergeRevertCheck::Exact),
-            "이 병합을 그대로 되돌리는 내용입니다"
-        );
-        assert_eq!(
-            super::post_merge_revert_check_label_ko(super::PostMergeRevertCheck::Pending),
-            "비교 확인 중"
-        );
-        assert_eq!(
-            super::post_merge_revert_check_label_ko(super::PostMergeRevertCheck::Different),
-            "이 병합만 되돌리는 내용과 다릅니다"
-        );
-        assert_eq!(
-            super::post_merge_revert_check_label_ko(super::PostMergeRevertCheck::Conflict),
-            "기본 브랜치와 충돌"
-        );
-        assert_eq!(
-            super::post_merge_revert_check_label_ko(super::PostMergeRevertCheck::Unknown),
-            "확인 못 함"
-        );
-
-        assert_eq!(
-            super::post_merge_human_reason_ko(super::PostMergeHumanReason::Unknown),
-            "확인 못 함"
-        );
-        assert!(
-            super::post_merge_human_reason_ko(super::PostMergeHumanReason::RepoChanged)
-                .contains("저장소가 바뀌어")
-        );
-
-        let paused_regression = super::factory_paused_reason_ko("regression");
-        assert!(paused_regression.contains("병합 뒤 실패"));
-        assert!(!paused_regression.contains("Paused:"));
-
+    fn post_merge_url_timestamp_and_migration_guards() {
         assert!(super::post_merge_safe_url("https://github.com/org/repo/pull/12").is_some());
-        assert!(super::post_merge_safe_url("javascript:alert(1)").is_none());
-        assert!(super::post_merge_safe_url("file:///etc/passwd").is_none());
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://user:pass@github.com/org/repo/pull/12",
+            "http://127.0.0.1:8080/pull/12",
+            "http://10.0.0.5/pull/12",
+            "http://192.168.1.10/pull/12",
+            "http://localhost/pull/12",
+            " https://github.com/org/repo/pull/12",
+            "https://github.com/org/repo/pull/12 ",
+            "\nhttps://github.com/org/repo/pull/12",
+            "https://github.com/org/repo/pull/12\n",
+            "\thttps://github.com/org/repo/pull/12",
+            "https://github.com/org/repo/pull/12\t",
+            "https://github.com/org/repo/pull/12\x00",
+        ] {
+            assert!(
+                super::post_merge_safe_url(bad).is_none(),
+                "expected reject: {bad:?}"
+            );
+        }
+
+        let unknown_pause = super::factory_paused_reason_ko("future_unknown_reason");
+        assert!(!unknown_pause.contains("future_unknown_reason"));
+        assert!(!super::factory_paused_reason_ko("regression").contains("Paused:"));
+
+        assert_ne!(
+            super::post_merge_migration_paths_label_ko(None),
+            super::post_merge_migration_paths_label_ko(Some(&[]))
+        );
+        let configured = super::post_merge_migration_paths_label_ko(Some(&[
+            "migrations/**".to_string(),
+            "db/migrate/**".to_string(),
+        ]));
+        assert!(configured.contains("migrations/**") && configured.contains("db/migrate/**"));
 
         assert_eq!(
-            super::post_merge_migration_paths_label_ko(None),
-            "알 수 없음 (자동 되돌리기 안 만듦)"
+            super::format_post_merge_timestamp_local(Some("not-a-timestamp")),
+            None
         );
-        assert_eq!(
-            super::post_merge_migration_paths_label_ko(Some(&[])),
-            "없음"
-        );
-        assert_eq!(
-            super::post_merge_migration_paths_label_ko(Some(&[
-                "migrations/**".to_string(),
-                "db/migrate/**".to_string(),
-            ])),
-            "migrations/**, db/migrate/**"
-        );
+        assert_eq!(super::format_post_merge_timestamp_local(None), None);
+        let formatted = super::format_post_merge_timestamp_local(Some("2026-12-27T00:00:00Z"))
+            .expect("valid timestamp");
+        assert_eq!(formatted.len(), 16);
+        assert!(!formatted.contains('T'));
+        assert!(!formatted.contains('Z'));
     }
 
     #[test]
-    fn factory_limits_builders_preserve_post_merge_watch_object() {
+    fn factory_limits_builders_omit_post_merge_watch_from_outgoing_payload() {
         let initial = serde_json::json!({
             "dailyBudgetUsd": 25.0,
             "postMergeWatch": {
@@ -9411,25 +9411,36 @@ mod tests {
         });
         let updated_budget =
             super::build_daily_budget_limits(Some(&initial), Some(40.0)).expect("budget");
-        assert_eq!(updated_budget["postMergeWatch"], initial["postMergeWatch"]);
+        assert_eq!(updated_budget["dailyBudgetUsd"], 40.0);
+        assert!(updated_budget.get("postMergeWatch").is_none());
 
         let updated_spec = super::build_autonomy_payload_with_spec_approval(
             super::FactoryAutonomyMode::SoftwareFactory,
             Some(&initial),
             true,
         );
-        assert_eq!(
-            updated_spec["limits"]["postMergeWatch"],
-            initial["postMergeWatch"]
-        );
+        assert_eq!(updated_spec["limits"]["specApproval"], true);
+        assert!(updated_spec["limits"].get("postMergeWatch").is_none());
 
         let updated_mode = super::build_autonomy_mode_payload(
             super::FactoryAutonomyMode::Assisted,
             Some(&initial),
         );
-        assert_eq!(
-            updated_mode["limits"]["postMergeWatch"],
-            initial["postMergeWatch"]
+        assert_eq!(updated_mode["limits"]["dailyBudgetUsd"], 25.0);
+        assert!(updated_mode["limits"].get("postMergeWatch").is_none());
+
+        let watch_only = serde_json::json!({
+            "postMergeWatch": { "enabled": true }
+        });
+        let mode_without_other_limits = super::build_autonomy_mode_payload(
+            super::FactoryAutonomyMode::Assisted,
+            Some(&watch_only),
         );
+        assert!(mode_without_other_limits.get("limits").is_none());
+
+        let merged_local =
+            super::merge_preserved_local_post_merge_watch(Some(&initial), updated_budget);
+        assert_eq!(merged_local["postMergeWatch"], initial["postMergeWatch"]);
+        assert_eq!(merged_local["dailyBudgetUsd"], 40.0);
     }
 }

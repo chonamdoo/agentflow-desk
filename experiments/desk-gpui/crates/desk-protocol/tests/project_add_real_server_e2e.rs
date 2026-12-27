@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     CapabilityId, CapabilityState, CapabilityUnavailableReason, DeskClient, DeskConfig, DeskError,
-    is_capability_available, resolve_capability_state,
+    PostMergeResult, PostMergeRevertCheck, PostMergeSignalSource, is_capability_available,
+    resolve_capability_state,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
@@ -475,24 +476,107 @@ async fn real_server_reports_regression_watch_gate_factory_state_and_resume() {
         other => panic!("expected HttpStatus 503, got {other:?}"),
     }
 
+    let item_json = json!({
+        "id": "item-950",
+        "issue": {
+            "repo": "acme/demo",
+            "number": 950,
+            "title": "Regression watch test",
+            "author": "owner",
+            "labels": [],
+            "created_at": 1_764_892_800
+        },
+        "work_type": "bug",
+        "trust": "trusted",
+        "last_request_id": "req-950",
+        "data": {
+            "stage": "watching",
+            "merge_sha": "deadbeef",
+            "since": 1_764_892_800
+        },
+        "postMerge": {
+            "result": "failed",
+            "failedSignals": ["ci"],
+            "noDeploymentRecord": true,
+            "since": 1_764_892_800,
+            "until": 1_764_900_000,
+            "revert": {
+                "number": 42,
+                "url": "https://github.com/org/repo/pull/42",
+                "check": "exact"
+            }
+        }
+    });
+    let loop_json = json!({
+        "mode": "software_factory",
+        "pausedReason": "regression",
+        "resumeSeq": 0
+    });
+    let inbox_resolution_json = json!({
+        "factoryInboxKind": {
+            "kind": "loop_paused",
+            "reason": "regression"
+        }
+    });
+    let sql = format!(
+        "INSERT INTO factory_items (id, project_id, stage, work_key, item, created_at, updated_at) \
+         VALUES ('item-950', '{project_id}', 'watching', 'issue:acme/demo#950', '{}', \
+         '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z');\
+         INSERT INTO factory_loops (project_id, state, loop, updated_at) \
+         VALUES ('{project_id}', 'paused', '{}', '2026-12-27T00:00:00Z') \
+         ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at;\
+         INSERT INTO inbox_items (id, kind, status, priority, notify, title, body, project_id, item_id, resolution, attempts, created_at, updated_at) \
+         VALUES ('factory:{project_id}:item-950', 'message', 'open', 'high', 'needs_you', '병합 뒤 CI 실패: #950 Regression watch test', '되돌리기 PR #42', '{project_id}', 'item-950', '{}', 1, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z');",
+        item_json.to_string().replace('\'', "''"),
+        loop_json.to_string().replace('\'', "''"),
+        inbox_resolution_json.to_string().replace('\'', "''"),
+    );
+    let sqlite_status = Command::new("sqlite3")
+        .arg("-cmd")
+        .arg(".timeout 5000")
+        .arg(data_dir.join("agentflow.db"))
+        .arg(&sql)
+        .status()
+        .expect("run sqlite3");
+    assert!(
+        sqlite_status.success(),
+        "seed sqlite failed: {sqlite_status}"
+    );
+
     let factory_state = client
         .get_factory_state(&project_id)
         .await
         .expect("get factory state");
     assert_eq!(factory_state.project_id, project_id);
-    for item in &factory_state.items {
-        assert_eq!(item.post_merge(), None);
-    }
+    let seeded_loop = factory_state.loop_state.as_ref().expect("seeded loop");
+    assert_eq!(seeded_loop.state, "paused");
+    assert_eq!(seeded_loop.paused_reason(), Some("regression"));
 
-    let stopped = client
-        .trigger_factory_control(&project_id, "kill-switch", Some(&json!({ "active": true })))
-        .await
-        .expect("kill-switch");
-    assert_eq!(stopped.state, "stopped");
+    let seeded_item = factory_state
+        .items
+        .iter()
+        .find(|item| item.id == "item-950")
+        .expect("seeded factory item");
+    let pm = seeded_item.post_merge().expect("decoded postMerge");
+    assert_eq!(pm.result, PostMergeResult::Failed);
+    assert_eq!(pm.source, Some(PostMergeSignalSource::Ci));
+    assert!(pm.has_no_deployment_record());
+    let revert = pm.revert.expect("revert pr");
+    assert_eq!(revert.number, 42);
+    assert_eq!(revert.url, "https://github.com/org/repo/pull/42");
+    assert_eq!(revert.check, PostMergeRevertCheck::Exact);
+
+    let inbox = client.list_inbox().await.expect("list inbox");
+    let paused_notice = inbox
+        .iter()
+        .find(|entry| entry.id == format!("factory:{project_id}:item-950"))
+        .expect("seeded loop_paused inbox notice");
+    assert!(paused_notice.is_factory_paused_notice());
 
     let resumed = client
         .trigger_factory_control(&project_id, "factory/resume", None)
         .await
         .expect("factory resume");
-    assert_ne!(resumed.state, "paused");
+    assert_eq!(resumed.state, "idle");
+    assert_eq!(resumed.paused_reason(), None);
 }
