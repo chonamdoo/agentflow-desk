@@ -139,6 +139,8 @@ private final class MockLiveSurfaceClient: LiveSurfaceClientProtocol, @unchecked
 
     func deleteSurface(surfaceId: String) async throws {}
 
+    func listDevices() async throws -> [LiveSurfaceDevice] { [] }
+
     func issueTicket(surfaceId: String) async throws -> LiveSurfaceTicketResponse {
         let err = lock.withLock { () -> Error? in
             ticketCallCount += 1

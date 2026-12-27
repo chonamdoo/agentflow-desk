@@ -100,13 +100,7 @@ public struct PhaseBServerCapabilities: Sendable, Equatable, Hashable {
             sessionsInlineReports: items[PhaseBCapabilityContract.sessionsInlineReports] ?? .unavailable(reason: nil),
             sessionsCompletionChecks: items[PhaseBCapabilityContract.sessionsCompletionChecks] ?? .unavailable(reason: nil),
             sessionsSideChat: items[PhaseBCapabilityContract.sessionsSideChat] ?? .unavailable(reason: nil),
-            liveSurface: LiveSurfaceCapabilities(
-                surface: items[LiveSurfaceContract.capLiveSurface]?.isAvailable == true,
-                android: items[LiveSurfaceContract.capLiveAndroid]?.isAvailable == true,
-                ios: items[LiveSurfaceContract.capLiveIOS]?.isAvailable == true,
-                chrome: items[LiveSurfaceContract.capLiveChrome]?.isAvailable == true,
-                remoteControl: items[LiveSurfaceContract.capLiveRemoteControl]?.isAvailable == true
-            )
+            liveSurface: LiveSurfaceCapabilities.from(schema: schema, items: items)
         )
     }
 }

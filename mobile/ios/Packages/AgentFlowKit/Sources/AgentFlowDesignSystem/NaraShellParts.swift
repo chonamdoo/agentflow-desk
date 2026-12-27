@@ -264,17 +264,23 @@ public struct NaraHeadAction: Identifiable {
     public let id: String
     public let systemImage: String
     public let label: String
+    public let detail: String?
+    public let isEnabled: Bool
     public let action: () -> Void
 
     public init(
         id: String,
         systemImage: String,
         label: String,
+        detail: String? = nil,
+        isEnabled: Bool = true,
         action: @escaping () -> Void
     ) {
         self.id = id
         self.systemImage = systemImage
         self.label = label
+        self.detail = detail
+        self.isEnabled = isEnabled
         self.action = action
     }
 }
@@ -282,6 +288,9 @@ public struct NaraHeadAction: Identifiable {
 public struct NaraHead: View {
     @Environment(\.colorScheme) private var colorScheme
     private let title: String
+    private let subtitle: String?
+    private let titleActions: [NaraHeadAction]
+    private let titleActionLabel: String
     private let isLoading: Bool
     private let leading: NaraHeadAction?
     private let actions: [NaraHeadAction]
@@ -289,12 +298,18 @@ public struct NaraHead: View {
 
     public init(
         title: String,
+        subtitle: String? = nil,
+        titleActions: [NaraHeadAction] = [],
+        titleActionLabel: String = "",
         isLoading: Bool = false,
         leading: NaraHeadAction? = nil,
         actions: [NaraHeadAction] = [],
         overflowActions: [NaraHeadAction] = []
     ) {
         self.title = title
+        self.subtitle = subtitle
+        self.titleActions = titleActions
+        self.titleActionLabel = titleActionLabel
         self.isLoading = isLoading
         self.leading = leading
         self.actions = Array(actions.prefix(3))
@@ -312,13 +327,27 @@ public struct NaraHead: View {
                     .fill(palette.s2)
                     .frame(maxWidth: AgentFlowComponentSize.controlLg * 3, minHeight: AgentFlowSpace.u5)
                     .accessibilityLabel(title)
-            } else {
-                Text(title)
-                    .font(AgentFlowFont.title)
-                    .foregroundStyle(palette.fg)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+            } else if titleActions.isEmpty {
+                titleBlock(palette: palette)
+                    .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isHeader)
+            } else {
+                Menu {
+                    menuItems(titleActions)
+                } label: {
+                    HStack(spacing: AgentFlowSpace.u1) {
+                        titleBlock(palette: palette)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: AgentFlowComponentSize.iconSm, weight: .semibold))
+                            .foregroundStyle(palette.fg3)
+                    }
+                    .frame(minHeight: AgentFlowComponentSize.controlMd)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .layoutPriority(1)
+                .accessibilityLabel("\(titleActionLabel), 지금 \(title)")
+                .accessibilityIdentifier("nara-head-title-menu")
             }
             Spacer(minLength: AgentFlowSpace.u1)
             ForEach(actions) { item in
@@ -326,11 +355,7 @@ public struct NaraHead: View {
             }
             if !overflowActions.isEmpty {
                 Menu {
-                    ForEach(overflowActions) { item in
-                        Button(action: item.action) {
-                            Label(item.label, systemImage: item.systemImage)
-                        }
-                    }
+                    menuItems(overflowActions)
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
@@ -347,6 +372,35 @@ public struct NaraHead: View {
         .background(palette.bg)
     }
 
+    private func titleBlock(palette: AgentFlowPalette) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title)
+                .font(subtitle == nil ? AgentFlowFont.title : AgentFlowFont.ui.weight(.semibold))
+                .foregroundStyle(palette.fg)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            if let subtitle {
+                Text(subtitle)
+                    .font(AgentFlowFont.xxxs)
+                    .foregroundStyle(palette.fg3)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private func menuItems(_ items: [NaraHeadAction]) -> some View {
+        ForEach(items) { item in
+            Button(action: item.action) {
+                Label(item.label, systemImage: item.systemImage)
+                if let detail = item.detail {
+                    Text(detail)
+                }
+            }
+            .disabled(!item.isEnabled)
+            .accessibilityIdentifier(item.id)
+        }
+    }
+
     private func iconButton(_ item: NaraHeadAction, palette: AgentFlowPalette) -> some View {
         Button(action: item.action) {
             Image(systemName: item.systemImage)
@@ -356,6 +410,7 @@ public struct NaraHead: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(TactilePillButtonStyle())
+        .disabled(!item.isEnabled)
         .accessibilityLabel(item.label)
         .accessibilityIdentifier(item.id)
     }

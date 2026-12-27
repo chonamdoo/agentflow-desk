@@ -43,6 +43,10 @@ private final class CountingLiveSurfaceClient: LiveSurfaceClientProtocol, @unche
         return try await base.issueTicket(surfaceId: surfaceId)
     }
 
+    func listDevices() async throws -> [LiveSurfaceDevice] {
+        try await base.listDevices()
+    }
+
     func webSocketURL(surfaceId: String, ticket: String) async -> URL? {
         await base.webSocketURL(surfaceId: surfaceId, ticket: ticket)
     }
@@ -52,8 +56,199 @@ private final class CountingLiveSurfaceClient: LiveSurfaceClientProtocol, @unche
     }
 }
 
+private struct DeviceTools {
+    static let emulatorId = "emulator-5554"
+    static let simulatorId = "12345678-1234-4234-8234-1234567890AB"
+
+    let folder: URL
+
+    init(installed: Bool = true) throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("af-live-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard installed else {
+            try script("xcrun", "exit 1")
+            return
+        }
+        try show("mDreamingLockscreen=false")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]
+            + [0, 0, 1, 0, 0, 0, 2, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0]).write(to: folder.appendingPathComponent("screen.png"))
+        try Data([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x02, 0x00, 0x01, 0x00]
+            + [0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9])
+            .write(to: folder.appendingPathComponent("screen.jpg"))
+        try script("adb", """
+        if [ "$1" = "devices" ]; then
+          printf 'List of devices attached\\n\(Self.emulatorId) device product:sdk model:Pixel_10 device:emu\\n'
+        elif [ "$3" = "exec-out" ]; then
+          cat "\(folder.path)/screen.png"
+        elif [ "$4" = "dumpsys" ]; then
+          cat "\(folder.path)/window.txt"
+        elif [ "$3" = "emu" ]; then
+          printf 'Pixel_10\\nOK\\n'
+        fi
+        exit 0
+        """)
+        try script("xcrun", """
+        if [ "$1" = "--find" ]; then exit 0; fi
+        if [ "$2" = "list" ] && [ "$3" = "devicetypes" ]; then
+          printf '{"devicetypes":[{"identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17","bundlePath":"\(folder.path)"}]}'
+        elif [ "$2" = "list" ]; then
+          printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-0":[{"udid":"\(Self.simulatorId)","name":"iPhone 17","state":"Booted","isAvailable":true,"deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17"}]}}'
+        else
+          cat "\(folder.path)/screen.jpg"
+        fi
+        exit 0
+        """)
+        try script("plutil", #"printf '{"capabilities":{"displays":[{"scale":3.0}]}}'"#)
+        try script("idb", "exit 0")
+    }
+
+    var environment: [String: String] {
+        ["PATH": "\(folder.path):/usr/bin:/bin:/usr/sbin:/sbin", "ANDROID_HOME": "", "ANDROID_SDK_ROOT": ""]
+    }
+
+    func show(_ window: String) throws {
+        try Data("\(window)\n".utf8).write(to: folder.appendingPathComponent("window.txt"), options: .atomic)
+    }
+
+    func remove() {
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private func script(_ name: String, _ body: String) throws {
+        let file = folder.appendingPathComponent(name)
+        try Data("#!/bin/sh\n\(body)\n".utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+    }
+}
+
 @MainActor
 final class LiveSurfaceRealServerTests: XCTestCase {
+    private func run(
+        installed: Bool = true,
+        _ body: @MainActor (LiveDesk, DeviceTools) async throws -> Void
+    ) async throws {
+        let tools = try DeviceTools(installed: installed)
+        defer { tools.remove() }
+        try await LiveDesk.run(extraEnvironment: tools.environment) { try await body($0, tools) }
+    }
+
+    private func liveClient(_ phone: PairedPhone) -> LiveSurfaceClient {
+        LiveSurfaceClient(api: phone.api, profileStore: phone.profiles, boundHost: phone.profile)
+    }
+
+    private func choice(_ model: LiveSurfaceMirrorViewModel, _ kind: LiveSurfaceKind) throws -> LiveSurfaceChoice {
+        try XCTUnwrap(model.choices.first { $0.kind == kind })
+    }
+
+    func testPhoneOpensSwitchesAndClosesDevicesFromReportedCapabilities() async throws {
+        try await run { desk, _ in
+            let sessionId = try await makeSession(on: desk, suffix: "devices")
+            let otherId = try await makeSession(on: desk, suffix: "other")
+            let client = liveClient(try await desk.pair(.standard))
+            try await desk.wait("서버가 iOS 도구를 확인함") { try await client.fetchCapabilities().ios }
+            let caps = try await client.fetchCapabilities()
+            XCTAssertTrue(caps.surface && caps.android && caps.remoteControl, "\(caps)")
+
+            let model = LiveSurfaceMirrorViewModel()
+            await model.load(sessionId: sessionId, scope: .standard, client: client)
+            await model.openDevices(client: client)
+            XCTAssertEqual(model.capabilities, caps)
+            let android = try choice(model, .android)
+            XCTAssertEqual(android.targetId, DeviceTools.emulatorId)
+            XCTAssertEqual(try choice(model, .ios).name, "iPhone 17")
+
+            await model.open(android, client: client)
+            XCTAssertNil(model.errorMessage)
+            try await desk.wait("Android 화면") { model.isShowingOverlay && model.latestFrameData != nil }
+            let androidId = try XCTUnwrap(model.activeSurface?.surfaceId)
+
+            let other = LiveSurfaceMirrorViewModel()
+            await other.load(sessionId: otherId, scope: .standard, client: client)
+            await other.openDevices(client: client)
+            await other.open(try choice(other, .android), client: client)
+            XCTAssertEqual(other.errorMessage, "다른 대화에서 이 기기를 쓰고 있어요. 그 대화에서 닫으면 열 수 있어요.")
+            XCTAssertEqual(other.presentation, .devices)
+            other.close()
+
+            await model.open(try choice(model, .ios), client: client)
+            try await desk.wait("iOS 화면") { model.activeSurface?.kind == .ios && model.latestFrameData != nil }
+            let iosId = try XCTUnwrap(model.activeSurface?.surfaceId)
+            try await desk.wait("서버에 iOS만 남음") {
+                try await client.listSurfaces(sessionId: sessionId).surfaces.map(\.surfaceId) == [iosId]
+            }
+            await model.refreshSurfaces(client: client)
+
+            await model.open(try choice(model, .android), client: client)
+            try await desk.wait("Android 다시 열림") { model.activeSurface?.kind == .android && model.latestFrameData != nil }
+            XCTAssertNotEqual(model.activeSurface?.surfaceId, androidId)
+
+            model.close()
+            try await desk.wait("서버에서 모두 닫힘") {
+                try await client.listSurfaces(sessionId: sessionId).surfaces.isEmpty
+            }
+        }
+    }
+
+    func testMissingToolsRefuseWithReportedReason() async throws {
+        try await run(installed: false) { desk, _ in
+            let sessionId = try await makeSession(on: desk, suffix: "missing")
+            let client = liveClient(try await desk.pair(.standard))
+            let caps = try await client.fetchCapabilities()
+            XCTAssertFalse(caps.android)
+            XCTAssertFalse(caps.ios)
+            await assertRefused("Android 도구 없음", codes: [LiveSurfaceContract.errorCapabilityUnavailable]) {
+                _ = try await client.createSurface(
+                    sessionId: sessionId,
+                    request: LiveSurfaceCreateRequest(kind: .android, targetId: DeviceTools.emulatorId)
+                )
+            }
+            let stale = LiveSurfaceCapabilities(surface: true, android: true, ios: true, chrome: true, remoteControl: true)
+            let model = LiveSurfaceMirrorViewModel()
+            await model.load(sessionId: sessionId, scope: .standard, capabilities: stale, client: client)
+            await model.openDevices(client: client)
+            let android = LiveSurfaceChoice(
+                kind: .android, targetId: DeviceTools.emulatorId, name: "Pixel 10", availability: .closed
+            )
+            await model.open(android, client: client)
+            XCTAssertEqual(model.errorMessage, "컴퓨터에 Android 개발 도구가 없어요. 설치하면 열 수 있어요.")
+            XCTAssertEqual(model.capabilities, caps)
+            XCTAssertNotNil(try choice(model, .android).unavailableReason)
+            model.close()
+        }
+    }
+
+    func testForcedPauseHidesTheScreenAndComesBackByItself() async throws {
+        try await run { desk, tools in
+            let sessionId = try await makeSession(on: desk, suffix: "forced")
+            let client = liveClient(try await desk.pair(.standard))
+            let model = LiveSurfaceMirrorViewModel()
+            await model.load(sessionId: sessionId, scope: .standard, client: client)
+            await model.openDevices(client: client)
+            await model.open(try choice(model, .android), client: client)
+            try await desk.wait("첫 화면") { model.latestFrameData != nil }
+
+            let secure = "mCurrentFocus=Window{111 u0 com.example.app/Auth}\nWindow #0 Window{111 u0 com.example.app/Auth}:\n  mAttrs=fl=FLAG_SECURE"
+            let restrictions = [
+                (secure, LiveSurfaceContract.errorSensitiveScreen),
+                ("mDreamingLockscreen=true", LiveSurfaceContract.errorDeviceLocked)
+            ]
+            for (window, reason) in restrictions {
+                try tools.show(window)
+                try await desk.wait("\(reason) 멈춤") {
+                    model.activeSurface?.state == .paused && model.activeSurface?.reasonCode == reason
+                }
+                XCTAssertNil(model.latestFrameData)
+                try await Task.sleep(for: .milliseconds(600))
+                XCTAssertNil(model.latestFrameData)
+                try tools.show("mDreamingLockscreen=false")
+                try await desk.wait("\(reason) 뒤 새 화면") {
+                    model.activeSurface?.state == .live && model.latestFrameData != nil
+                }
+            }
+            model.close()
+        }
+    }
+
     private func makeSession(on desk: LiveDesk, suffix: String) async throws -> String {
         let dir = desk.homeDir.appendingPathComponent("proj-\(suffix)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -78,7 +273,7 @@ final class LiveSurfaceRealServerTests: XCTestCase {
     }
 
     func testSnapshotCapabilitiesListCreateTicketWebSocketAndDeleteAgainstRealServer() async throws {
-        try await LiveDesk.run { desk in
+        try await run { desk, _ in
             let sessionId = try await makeSession(on: desk, suffix: "main")
             let standardPhone = try await desk.pair(.standard)
             let client = LiveSurfaceClient(
@@ -88,8 +283,8 @@ final class LiveSurfaceRealServerTests: XCTestCase {
             )
 
             let caps = try await client.fetchCapabilities()
-            XCTAssertFalse(caps.surface)
-            XCTAssertFalse(caps.allowsRemoteControl(kind: .android, scope: .standard))
+            XCTAssertTrue(caps.allowsRemoteControl(kind: .android, scope: .standard))
+            XCTAssertFalse(caps.allowsRemoteControl(kind: .android, scope: .readonly))
 
             let empty = try await client.listSurfaces(sessionId: sessionId)
             XCTAssertTrue(empty.surfaces.isEmpty)
@@ -99,7 +294,7 @@ final class LiveSurfaceRealServerTests: XCTestCase {
                 sessionId: sessionId,
                 request: LiveSurfaceCreateRequest(
                     kind: .android,
-                    targetId: "emu-test-1",
+                    targetId: DeviceTools.emulatorId,
                     viewerMode: .mobileSingle,
                     maxFps: 15
                 )
@@ -156,7 +351,7 @@ final class LiveSurfaceRealServerTests: XCTestCase {
     }
 
     func testReadonlyPhoneAndMissingSessionBoundariesAgainstRealServer() async throws {
-        try await LiveDesk.run { desk in
+        try await run { desk, _ in
             let sessionId = try await makeSession(on: desk, suffix: "readonly")
             let standardPhone = try await desk.pair(.standard)
             let readonlyPhone = try await desk.pair(.readonly)
@@ -174,8 +369,8 @@ final class LiveSurfaceRealServerTests: XCTestCase {
             let created = try await standardClient.createSurface(
                 sessionId: sessionId,
                 request: LiveSurfaceCreateRequest(
-                    kind: .chrome,
-                    targetId: "tab-1",
+                    kind: .android,
+                    targetId: DeviceTools.emulatorId,
                     viewerMode: .mobileSingle,
                     maxFps: 10
                 )
@@ -189,15 +384,25 @@ final class LiveSurfaceRealServerTests: XCTestCase {
             XCTAssertTrue(readonlyTicket.isValidScope)
             XCTAssertFalse(readonlyTicket.canControl)
 
+            let watcher = LiveSurfaceMirrorViewModel()
+            await watcher.load(sessionId: sessionId, scope: .readonly, client: readonlyClient)
+            await watcher.openDevices(client: readonlyClient)
+            await watcher.open(try choice(watcher, .android), client: readonlyClient)
+            try await desk.wait("readonly phone sees the screen") { watcher.latestFrameData != nil }
+            XCTAssertTrue(watcher.isInputLocked)
+            XCTAssertEqual(watcher.activeSurface?.canControl, false)
+            XCTAssertNotNil(try choice(watcher, .ios).unavailableReason)
+
             await assertRefused("readonly create live surface") {
                 _ = try await readonlyClient.createSurface(
                     sessionId: sessionId,
-                    request: LiveSurfaceCreateRequest(kind: .ios, targetId: "sim-1")
+                    request: LiveSurfaceCreateRequest(kind: .ios, targetId: DeviceTools.simulatorId)
                 )
             }
             await assertRefused("readonly delete live surface") {
                 try await readonlyClient.deleteSurface(surfaceId: created.surfaceId)
             }
+            watcher.close()
             await assertRefused("missing session live surfaces", codes: ["session_not_found"]) {
                 _ = try await standardClient.listSurfaces(sessionId: "missing-session-id")
             }
@@ -205,7 +410,7 @@ final class LiveSurfaceRealServerTests: XCTestCase {
     }
 
     func testCloseAndReopenAfterThreeSecondsDoesNotLoopForever() async throws {
-        try await LiveDesk.run { desk in
+        try await run { desk, _ in
             let sessionId = try await makeSession(on: desk, suffix: "reopen")
             let phone = try await desk.pair(.standard)
             let client = LiveSurfaceClient(
@@ -217,7 +422,7 @@ final class LiveSurfaceRealServerTests: XCTestCase {
                 sessionId: sessionId,
                 request: LiveSurfaceCreateRequest(
                     kind: .android,
-                    targetId: "emu-reopen",
+                    targetId: DeviceTools.emulatorId,
                     viewerMode: .mobileSingle,
                     maxFps: 15
                 )
@@ -249,7 +454,7 @@ final class LiveSurfaceRealServerTests: XCTestCase {
     }
 
     func testTwoViewersDistinguishLocalAndRemoteControlLease() async throws {
-        try await LiveDesk.run { desk in
+        try await run { desk, _ in
             let sessionId = try await makeSession(on: desk, suffix: "twoviewers")
             let phoneA = try await desk.pair(.standard)
             let phoneB = try await desk.pair(.standard)
@@ -267,7 +472,7 @@ final class LiveSurfaceRealServerTests: XCTestCase {
                 sessionId: sessionId,
                 request: LiveSurfaceCreateRequest(
                     kind: .android,
-                    targetId: "emu-two",
+                    targetId: DeviceTools.emulatorId,
                     viewerMode: .mobileSingle,
                     maxFps: 15
                 )
@@ -280,7 +485,7 @@ final class LiveSurfaceRealServerTests: XCTestCase {
 
             vmA.openOverlay(client: clientA)
             try await desk.wait("viewer A opened") { vmA.isShowingOverlay && vmA.activeSurface?.surfaceId == created.surfaceId }
-            try await Task.sleep(for: .milliseconds(250))
+            try await desk.wait("viewer A sees the live screen") { vmA.activeSurface?.state == .live && vmA.latestFrameData != nil }
 
             vmA.toggleControl()
             try await desk.wait("viewer A holds control") { vmA.holdsLocalControlLease && vmA.activeSurface?.controlOwner == .user }
@@ -297,6 +502,7 @@ final class LiveSurfaceRealServerTests: XCTestCase {
                 "다른 기기에서 다루는 중"
             )
 
+            try await desk.wait("viewer B sees the live screen") { vmB.activeSurface?.state == .live && vmB.latestFrameData != nil }
             vmB.toggleControl()
             try await desk.wait("viewer B takes over control") { vmB.holdsLocalControlLease && vmB.activeSurface?.controlOwner == .user }
             try await desk.wait("viewer A loses control lease") { !vmA.holdsLocalControlLease }

@@ -1,0 +1,367 @@
+#if os(macOS)
+@testable import AgentFlowData
+@testable import AgentFlowDomain
+@testable import AgentFlowFeatures
+import Foundation
+import SwiftUI
+import XCTest
+
+private final class QuietSocket: LiveSurfaceWebSocketTask, @unchecked Sendable {
+    private let lock = NSLock()
+    private var texts: [String] = []
+    private var waiting: CheckedContinuation<URLSessionWebSocketTask.Message, Error>?
+    private var cancelled = false
+
+    func types() -> [String] {
+        lock.withLock { texts }.compactMap {
+            (try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["type"] as? String
+        }
+    }
+
+    var isCancelled: Bool { lock.withLock { cancelled } }
+
+    func resume() {}
+
+    func send(_ message: URLSessionWebSocketTask.Message) async throws {
+        if case .string(let text) = message { lock.withLock { texts.append(text) } }
+    }
+
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        try await withCheckedThrowingContinuation { next in
+            let closed = lock.withLock {
+                if !cancelled { waiting = next }
+                return cancelled
+            }
+            if closed { next.resume(throwing: CancellationError()) }
+        }
+    }
+
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        let current = lock.withLock {
+            cancelled = true
+            defer { waiting = nil }
+            return waiting
+        }
+        current?.resume(throwing: CancellationError())
+    }
+}
+
+private final class DeskStub: LiveSurfaceClientProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var open: [LiveSurfaceSummary]
+    private var created: [LiveSurfaceCreateRequest] = []
+    private var opened: [(id: String, socket: QuietSocket)] = []
+    private let refusal: DomainError?
+    private var latest: LiveSurfaceCapabilities
+    private let canControl: Bool
+
+    init(
+        open: [LiveSurfaceSummary] = [],
+        refusal: DomainError? = nil,
+        latest: LiveSurfaceCapabilities = allTools,
+        canControl: Bool = true
+    ) {
+        self.open = open
+        self.refusal = refusal
+        self.latest = latest
+        self.canControl = canControl
+    }
+
+    var requests: [LiveSurfaceCreateRequest] { lock.withLock { created } }
+    var sockets: [(id: String, socket: QuietSocket)] { lock.withLock { opened } }
+
+    func fetchCapabilities() async throws -> LiveSurfaceCapabilities { lock.withLock { latest } }
+
+    func report(_ next: LiveSurfaceCapabilities) { lock.withLock { latest = next } }
+
+    func listSurfaces(sessionId: String) async throws -> LiveSurfaceListResponse {
+        LiveSurfaceListResponse(surfaces: lock.withLock { open }, mobileSingleSurfaceEnforced: true)
+    }
+
+    func createSurface(sessionId: String, request: LiveSurfaceCreateRequest) async throws -> LiveSurfaceSummary {
+        try lock.withLock {
+            created.append(request)
+            if let refusal { throw refusal }
+            let made = surface("made-\(created.count)", request.kind, name: request.targetId ?? "Chrome", canControl: canControl)
+            open.append(made)
+            return made
+        }
+    }
+
+    func fetchSurface(surfaceId: String) async throws -> LiveSurfaceSummary {
+        try XCTUnwrap(lock.withLock { open.first { $0.surfaceId == surfaceId } })
+    }
+
+    func deleteSurface(surfaceId: String) async throws {
+        lock.withLock { open.removeAll { $0.surfaceId == surfaceId } }
+    }
+
+    func issueTicket(surfaceId: String) async throws -> LiveSurfaceTicketResponse {
+        LiveSurfaceTicketResponse(
+            surfaceId: surfaceId, ticket: "lst_test", wsPath: "/ws/live-surface", expiresAt: "2026-12-28T15:00:00Z",
+            ttlSecs: 30, ticketScope: "live_surface", canControl: canControl
+        )
+    }
+
+    func listDevices() async throws -> [LiveSurfaceDevice] { devices }
+
+    func webSocketURL(surfaceId: String, ticket: String) async -> URL? {
+        URL(string: "wss://desk.tail.ts.net/ws/live-surface?surfaceId=\(surfaceId)")
+    }
+
+    func makeWebSocket(url: URL) -> any LiveSurfaceWebSocketTask {
+        let socket = QuietSocket()
+        let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value ?? ""
+        lock.withLock { opened.append((id, socket)) }
+        return socket
+    }
+}
+
+private let simulatorId = "12345678-1234-4234-8234-1234567890AB"
+private let allTools = LiveSurfaceCapabilities(surface: true, android: true, ios: true, chrome: true, remoteControl: true)
+private let devices = [
+    LiveSurfaceDevice(platform: .android, deviceId: "emulator-5554", name: "Pixel 10", state: "device"),
+    LiveSurfaceDevice(platform: .android, deviceId: "avd:Tablet", name: "Tablet", state: "stopped"),
+    LiveSurfaceDevice(platform: .ios, deviceId: simulatorId, name: "iPhone 17", state: "Booted")
+]
+
+private func surface(
+    _ id: String,
+    _ kind: LiveSurfaceKind,
+    name: String,
+    canControl: Bool = true
+) -> LiveSurfaceSummary {
+    LiveSurfaceSummary(
+        surfaceId: id, sessionId: "s-1", kind: kind, state: .live, displayName: name,
+        actions: LiveSurfaceActionCapabilities(tap: true, swipe: true, unicodeText: true, home: true, back: true, enter: true),
+        controlEpoch: 1, controlOwner: .agent, canControl: canControl
+    )
+}
+
+private func frame(_ seq: UInt8) -> Data {
+    Data([0x41, 0x46, 0x4C, 0x53, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, seq]
+        + [0, 0, 0, 0, 0, 0, 0, 10, 0x01, 0x00, 0x02, 0x00, 0x89, 0x50, 0x4E, 0x47])
+}
+
+@MainActor
+final class LiveSurfaceDevicesTests: XCTestCase {
+    private func loaded(
+        _ stub: DeskStub,
+        scope: MobileScope? = .standard,
+        capabilities: LiveSurfaceCapabilities = allTools
+    ) async -> LiveSurfaceMirrorViewModel {
+        let model = LiveSurfaceMirrorViewModel(reconnectSleep: { _ in try? await Task.sleep(for: .milliseconds(5)) })
+        await model.load(sessionId: "s-1", contextKey: "desk", scope: scope, capabilities: capabilities, client: stub)
+        await model.openDevices(client: stub)
+        return model
+    }
+
+    private func choice(_ model: LiveSurfaceMirrorViewModel, _ kind: LiveSurfaceKind) throws -> LiveSurfaceChoice {
+        try XCTUnwrap(model.choices.first { $0.kind == kind })
+    }
+
+    private func state(_ next: LiveSurfaceState, _ reason: String? = nil) -> LiveSurfaceServerEvent {
+        .state(
+            surfaceId: "made-1", state: next, generation: 1, lastFrameAt: nil,
+            pauseReason: nil, reasonCode: reason, message: nil
+        )
+    }
+
+    func testCapabilitiesOpenOnlyWhatTheServerReports() async throws {
+        let mixed = LiveSurfaceCapabilities.from(schema: 1, items: [
+            LiveSurfaceContract.capLiveSurface: .available,
+            LiveSurfaceContract.capLiveAndroid: .unavailable(reason: "missing_dependency"),
+            LiveSurfaceContract.capLiveIOS: .unavailable(reason: "unsupported_platform"),
+            LiveSurfaceContract.capLiveChrome: .available
+        ])
+        let model = await loaded(DeskStub(latest: mixed), capabilities: mixed)
+        XCTAssertEqual(model.choices.map(\.kind), [.android, .ios, .chrome])
+        XCTAssertEqual(try choice(model, .android).unavailableReason, "컴퓨터에 Android 개발 도구가 없어요. 설치하면 열 수 있어요.")
+        XCTAssertEqual(try choice(model, .ios).unavailableReason, "Mac에 연결했을 때만 열 수 있어요.")
+        XCTAssertEqual(try choice(model, .chrome).availability, .closed)
+        XCTAssertFalse(mixed.allowsRemoteControl(kind: .chrome, scope: .standard))
+
+        for closed in [LiveSurfaceCapabilities.from(schema: 1, items: nil), .from(schema: 2, items: [LiveSurfaceContract.capLiveSurface: .available])] {
+            let hidden = await loaded(DeskStub(latest: closed), capabilities: closed)
+            XCTAssertFalse(hidden.canOpenDevices)
+            XCTAssertFalse(hidden.isPresented)
+            XCTAssertTrue(hidden.choices.allSatisfy { $0.unavailableReason != nil })
+        }
+    }
+
+    func testOpensAndSwitchesOneDeviceAtATime() async throws {
+        let stub = DeskStub()
+        let model = await loaded(stub)
+        XCTAssertEqual(model.choices.map(\.name), ["Pixel 10", "iPhone 17", "Chrome"])
+
+        await model.open(try choice(model, .android), client: stub)
+        await waitForScreen("Android 연결") { stub.sockets.count == 1 }
+        XCTAssertTrue(model.isShowingOverlay)
+        XCTAssertEqual(model.activeSurface.map(model.displayName), "Pixel 10")
+        model.handleBinaryFrame(frame(1))
+        XCTAssertNotNil(model.latestFrameData)
+
+        await model.open(try choice(model, .ios), client: stub)
+        await waitForScreen("iOS 연결") { stub.sockets.count == 2 }
+        XCTAssertNil(model.latestFrameData)
+        XCTAssertTrue(stub.sockets[0].socket.isCancelled)
+
+        await model.open(try choice(model, .android), client: stub)
+        await waitForScreen("Android 다시 연결") { stub.sockets.count == 3 }
+        XCTAssertEqual(stub.requests, [
+            LiveSurfaceCreateRequest(kind: .android, targetId: "emulator-5554"),
+            LiveSurfaceCreateRequest(kind: .ios, targetId: simulatorId)
+        ])
+        XCTAssertEqual(stub.sockets.map(\.id), ["made-1", "made-2", "made-1"])
+
+        model.closeOverlay(client: stub)
+        XCTAssertEqual(model.presentation, .devices)
+        model.close()
+        XCTAssertFalse(model.isPresented)
+        XCTAssertTrue(model.surfaces.isEmpty)
+        XCTAssertTrue(stub.sockets.allSatisfy(\.socket.isCancelled))
+    }
+
+    func testRefusalsShowKoreanReasonsAndStayOnTheList() async throws {
+        let missing = LiveSurfaceCapabilities.from(schema: 1, items: [
+            LiveSurfaceContract.capLiveSurface: .available,
+            LiveSurfaceContract.capLiveAndroid: .unavailable(reason: "missing_dependency")
+        ])
+        let cases = [
+            ("in_use", "다른 대화에서 이 기기를 쓰고 있어요. 그 대화에서 닫으면 열 수 있어요."),
+            ("capability_unavailable", "컴퓨터에 Android 개발 도구가 없어요. 설치하면 열 수 있어요."),
+            ("live_surface_limit_exceeded", "열어 둔 화면이 너무 많아요. 하나를 닫고 다시 열어 주세요.")
+        ]
+        for (code, message) in cases {
+            let stub = DeskStub(refusal: .serverRefused(code: code, message: "refused"))
+            let model = await loaded(stub)
+            stub.report(missing)
+            await model.open(try choice(model, .android), client: stub)
+            XCTAssertEqual(model.errorMessage, message, code)
+            XCTAssertEqual(model.presentation, .devices, code)
+            XCTAssertNil(model.openingChoice, code)
+            XCTAssertTrue(stub.sockets.isEmpty, code)
+            XCTAssertEqual(try choice(model, .android).unavailableReason != nil, code == "capability_unavailable", code)
+        }
+    }
+
+    func testForcedPauseResumesOnlyInForegroundAfterServerIsLive() async throws {
+        let stub = DeskStub()
+        let model = await loaded(stub)
+        await model.open(try choice(model, .android), client: stub)
+        await waitForScreen("연결") { stub.sockets.first?.socket.types().contains("watch") == true }
+        let socket = stub.sockets[0].socket
+        model.handleServerEvent(state(.starting))
+        model.toggleControl()
+        XCTAssertEqual(model.statusToast, "화면이 나오면 다시 눌러 주세요")
+        model.handleServerEvent(state(.live))
+        func resumes() -> Int { socket.types().filter { $0 == "resume" }.count }
+
+        for (index, reason) in [LiveSurfaceContract.errorSensitiveScreen, LiveSurfaceContract.errorDeviceLocked].enumerated() {
+            model.handleBinaryFrame(frame(UInt8(index * 2 + 1)))
+            XCTAssertNotNil(model.latestFrameData)
+            model.handleServerEvent(state(.paused, reason))
+            XCTAssertNil(model.latestFrameData)
+            model.handleBinaryFrame(frame(UInt8(index * 2 + 2)))
+            XCTAssertNil(model.latestFrameData)
+            model.handleServerEvent(state(.live))
+            await waitForScreen("\(reason) 뒤 이어 보기") { resumes() == index + 1 }
+        }
+        model.handleServerEvent(state(.live))
+
+        model.handleServerEvent(state(.paused, LiveSurfaceContract.errorDeviceLocked))
+        model.handleScenePhase(.background, client: stub)
+        model.handleServerEvent(state(.live))
+        await waitForScreen("숨김 알림") { socket.types().last == "pause" }
+        XCTAssertEqual(resumes(), 2)
+
+        model.handleServerEvent(state(.paused, LiveSurfaceContract.errorDeviceLocked))
+        model.handleScenePhase(.active, client: stub)
+        await waitForScreen("돌아와서 이어 보기") { resumes() == 3 }
+        model.handleServerEvent(.error(
+            code: LiveSurfaceContract.errorDeviceLocked, message: "locked",
+            retryable: true, controlEpoch: nil, inputId: nil
+        ))
+        model.handleServerEvent(state(.live))
+        await waitForScreen("거절 뒤 다시 이어 보기") { resumes() == 4 }
+        model.close()
+    }
+
+    func testReadonlyPhoneOnlyWatchesOpenDevices() async throws {
+        let stub = DeskStub(open: [surface("made-1", .android, name: "emulator-5554", canControl: false)], canControl: false)
+        let model = await loaded(stub, scope: .readonly)
+        XCTAssertTrue(model.isInputLocked)
+        XCTAssertEqual(model.statusText(of: try choice(model, .android)), "보기만")
+        for kind in [LiveSurfaceKind.ios, .chrome] {
+            await model.open(try choice(model, kind), client: stub)
+            XCTAssertEqual(model.errorMessage, LiveSurfaceOpenCopy.readonlyClosed)
+        }
+        await model.open(try choice(model, .android), client: stub)
+        await waitForScreen("보기 연결") { stub.sockets.first?.socket.types().contains("watch") == true }
+        model.handleBinaryFrame(frame(1))
+        XCTAssertNotNil(model.latestFrameData)
+        XCTAssertFalse(model.canCaptureCurrentFrame)
+        model.toggleControl()
+        model.sendTap(x: 0.5, y: 0.5)
+        model.sendKey(.home)
+        model.openTextInput()
+
+        let screen = HostedScreen(LiveSurfaceStageView(viewModel: model, client: stub), height: 844)
+        defer { screen.close() }
+        XCTAssertTrue(screen.texts().contains { $0.contains("보기만 할 수 있어요") }, "\(screen.texts())")
+        for hidden in ["live-surface-key-home", "live-surface-key-back", "live-surface-control-toggle", "live-surface-text-input"] {
+            XCTAssertNil(screen.element(hidden), hidden)
+        }
+        XCTAssertTrue(stub.requests.isEmpty)
+        XCTAssertTrue(Set(stub.sockets[0].socket.types()).isSubset(of: ["hello", "watch", "frame.ack"]), "\(stub.sockets[0].socket.types())")
+
+        let toolless = LiveSurfaceCapabilities(surface: true, android: true)
+        await model.load(sessionId: "s-1", contextKey: "desk", scope: .standard, capabilities: toolless, client: stub)
+        XCTAssertTrue(model.isInputLocked)
+        model.close()
+    }
+
+    func testDeviceListAndMirrorFitNarrowPhones() async throws {
+        let blocked = LiveSurfaceCapabilities(
+            surface: true, android: true, chrome: true, remoteControl: true,
+            unavailableReasons: [LiveSurfaceContract.capLiveIOS: "missing_dependency"]
+        )
+        for width in [320, 390] as [CGFloat] {
+            for scheme in [ColorScheme.light, .dark] {
+                let name = "\(width) \(scheme)"
+                let stub = DeskStub(open: [surface("made-1", .android, name: "emulator-5554")], latest: blocked)
+                let model = await loaded(stub, capabilities: blocked)
+                let list = HostedScreen(LiveSurfaceStageView(viewModel: model, client: stub), colorScheme: scheme, width: width, height: 700)
+                let tiles = try ["android", "ios", "chrome"].map { try XCTUnwrap(list.frame("live-surface-tile-\($0)"), $0) }
+                XCTAssertEqual(tiles[0].width, tiles[2].width, accuracy: 1, name)
+                XCTAssertGreaterThanOrEqual(tiles[1].minX - tiles[0].maxX, 8, name)
+                XCTAssertGreaterThanOrEqual(tiles[2].minX - tiles[1].maxX, 8, name)
+                XCTAssertEqual(tiles[2].maxX - tiles[0].minX, width - 32, accuracy: 1, name)
+                let reason = try XCTUnwrap(list.frame("live-surface-reason-ios"), name)
+                XCTAssertLessThanOrEqual(reason.width, width - 32, name)
+                XCTAssertLessThanOrEqual(reason.maxY, (tiles.map(\.minY).min() ?? 0) - 8, name)
+                XCTAssertFalse(list.isEnabled("live-surface-tile-ios"), name)
+                XCTAssertTrue(list.press("live-surface-tile-android"), name)
+                await waitForScreen("큰 화면 \(name)") { model.isShowingOverlay && stub.sockets.count == 1 }
+                list.close()
+
+                let mirror = HostedScreen(LiveSurfaceStageView(viewModel: model, client: stub), colorScheme: scheme, width: width, height: 700)
+                let controls = try [
+                    "live-surface-close", "nara-head-title-menu", "live-surface-key-home", "live-surface-key-back"
+                ].map { try XCTUnwrap(mirror.frame($0), "\($0) \(mirror.identifiers())") }
+                for (left, right) in zip(controls, controls.dropFirst()) {
+                    XCTAssertLessThanOrEqual(left.maxX, right.minX + 1, name)
+                }
+                for control in controls where control != controls[1] { XCTAssertGreaterThanOrEqual(control.height, 44, name) }
+                XCTAssertLessThanOrEqual((controls.last?.maxX ?? 0) - (controls.first?.minX ?? 0), width, name)
+                let toggle = try XCTUnwrap(mirror.frame("live-surface-control-toggle"), "\(mirror.identifiers())")
+                let viewport = try XCTUnwrap(mirror.frame("live-surface-viewport"), "\(mirror.identifiers())")
+                XCTAssertGreaterThanOrEqual(viewport.minY - toggle.maxY, 8, name)
+                XCTAssertGreaterThanOrEqual(controls[0].minY - viewport.maxY, 8, name)
+                mirror.close()
+                model.close()
+            }
+        }
+    }
+}
+#endif
