@@ -1918,6 +1918,13 @@ fn sample_audit_work_items() -> Vec<SessionWorkItem> {
             verbatim_constraint: constraint.map(ToString::to_string),
             status: status.to_string(),
             evidence_ref: (status == "verified_done").then(|| "test:passed".to_string()),
+            done_report: (status == "in_progress").then(|| {
+                desk_protocol::SessionWorkItemDoneReport {
+                    evidence: "체크리스트 레이아웃 검증 통과".to_string(),
+                    reported_at: "2026-12-27T04:00:00Z".to_string(),
+                }
+            }),
+            revision: 1,
             created_at: "2026-12-04T00:00:00Z".to_string(),
             updated_at: "2026-12-04T00:00:00Z".to_string(),
         };
@@ -1979,6 +1986,8 @@ fn sample_bulk_audit_work_items(count: usize) -> Vec<SessionWorkItem> {
                 )),
                 status: status.to_string(),
                 evidence_ref: (status == "verified_done").then(|| "audit:verified".to_string()),
+                done_report: None,
+                revision: 1,
                 created_at: "2026-12-04T00:00:00Z".to_string(),
                 updated_at: "2026-12-04T00:00:00Z".to_string(),
             }
@@ -2043,36 +2052,141 @@ fn measure_thread_work_items_bar(
         p
     });
 
-    let cases: [(&str, bool, bool, bool, &[SessionWorkItem]); 8] = [
-        ("collapsed_open", false, false, false, &sample_items),
-        ("collapsed_all_done", false, false, false, &all_closed_items),
-        ("expanded_open_only", true, false, false, &sample_items),
-        (
-            "expanded_with_completed_toggle",
-            true,
-            true,
-            false,
-            &sample_items,
-        ),
-        ("expanded_bulk15", true, true, false, &bulk_items),
-        (
-            "all_done_expanded_default",
-            true,
-            false,
-            false,
-            &all_closed_items,
-        ),
-        (
-            "all_done_expanded_history",
-            true,
-            true,
-            false,
-            &all_closed_items,
-        ),
-        ("archived_readonly", true, false, true, &sample_items),
+    struct WorkItemsAuditCase<'a> {
+        state_label: &'a str,
+        expanded: bool,
+        show_closed: bool,
+        archived: bool,
+        add_open: bool,
+        history_open: bool,
+        show_error: bool,
+        items: &'a [SessionWorkItem],
+    }
+
+    let cases = [
+        WorkItemsAuditCase {
+            state_label: "collapsed_open",
+            expanded: false,
+            show_closed: false,
+            archived: false,
+            add_open: false,
+            history_open: false,
+            show_error: false,
+            items: &sample_items,
+        },
+        WorkItemsAuditCase {
+            state_label: "collapsed_all_done",
+            expanded: false,
+            show_closed: false,
+            archived: false,
+            add_open: false,
+            history_open: false,
+            show_error: false,
+            items: &all_closed_items,
+        },
+        WorkItemsAuditCase {
+            state_label: "expanded_open_only",
+            expanded: true,
+            show_closed: false,
+            archived: false,
+            add_open: false,
+            history_open: false,
+            show_error: false,
+            items: &sample_items,
+        },
+        WorkItemsAuditCase {
+            state_label: "expanded_with_completed_toggle",
+            expanded: true,
+            show_closed: true,
+            archived: false,
+            add_open: false,
+            history_open: false,
+            show_error: false,
+            items: &sample_items,
+        },
+        WorkItemsAuditCase {
+            state_label: "expanded_bulk15",
+            expanded: true,
+            show_closed: true,
+            archived: false,
+            add_open: false,
+            history_open: false,
+            show_error: false,
+            items: &bulk_items,
+        },
+        WorkItemsAuditCase {
+            state_label: "all_done_expanded_default",
+            expanded: true,
+            show_closed: false,
+            archived: false,
+            add_open: false,
+            history_open: false,
+            show_error: false,
+            items: &all_closed_items,
+        },
+        WorkItemsAuditCase {
+            state_label: "all_done_expanded_history",
+            expanded: true,
+            show_closed: true,
+            archived: false,
+            add_open: false,
+            history_open: false,
+            show_error: false,
+            items: &all_closed_items,
+        },
+        WorkItemsAuditCase {
+            state_label: "archived_readonly",
+            expanded: true,
+            show_closed: false,
+            archived: true,
+            add_open: false,
+            history_open: false,
+            show_error: false,
+            items: &sample_items,
+        },
+        WorkItemsAuditCase {
+            state_label: "add_open",
+            expanded: false,
+            show_closed: false,
+            archived: false,
+            add_open: true,
+            history_open: false,
+            show_error: false,
+            items: &sample_items,
+        },
+        WorkItemsAuditCase {
+            state_label: "history_open",
+            expanded: false,
+            show_closed: false,
+            archived: false,
+            add_open: false,
+            history_open: true,
+            show_error: false,
+            items: &sample_items,
+        },
+        WorkItemsAuditCase {
+            state_label: "error_banner",
+            expanded: true,
+            show_closed: false,
+            archived: false,
+            add_open: false,
+            history_open: false,
+            show_error: true,
+            items: &sample_items,
+        },
     ];
 
-    for (state_label, expanded, show_closed, archived, items) in cases {
+    for WorkItemsAuditCase {
+        state_label,
+        expanded,
+        show_closed,
+        archived,
+        add_open,
+        history_open,
+        show_error,
+        items,
+    } in cases
+    {
         let child_probe: ChildLayoutProbe = Rc::new(RefCell::new(Vec::new()));
         let pane_probe = new_probe();
         pane.update(cx, |p, cx| {
@@ -2080,6 +2194,33 @@ fn measure_thread_work_items_bar(
             p.session_archived = archived;
             p.work_items_expanded = expanded;
             p.work_items_show_closed = show_closed;
+            p.work_item_add_open = add_open;
+            p.work_items_history_open = history_open;
+            p.work_items_history = if history_open {
+                vec![desk_protocol::SessionWorkItemHistoryEntry {
+                    id: 1,
+                    session_id: "audit-work-items-sess".to_string(),
+                    work_item_id: "wi-1".to_string(),
+                    revision: 2,
+                    action: "transitioned".to_string(),
+                    actor: "user_host".to_string(),
+                    from_status: Some("open".to_string()),
+                    to_status: "in_progress".to_string(),
+                    title: "결제 웹훅 서명 검증 및 재시도 상한 적용".to_string(),
+                    assignee: None,
+                    depends_on: Vec::new(),
+                    verbatim_constraint: None,
+                    evidence_ref: None,
+                    idempotency_key: None,
+                    created_at: "2026-12-27T04:00:00Z".to_string(),
+                }]
+            } else {
+                Vec::new()
+            };
+            p.work_items_error = show_error.then(|| {
+                "다른 기기나 AI가 먼저 이 할 일을 바꿨어요. 최신 목록을 다시 불러왔으니 확인한 뒤 다시 눌러 주세요."
+                    .to_string()
+            });
             p.layout_probe = Some(Arc::clone(&pane_probe));
             p.work_items_layout_probe = Some(Rc::clone(&child_probe));
             cx.notify();
@@ -2183,15 +2324,25 @@ fn measure_thread_work_items_bar(
             required_tags.push(format!("work-items-header-left[{header_left_next_idx}]"));
         }
         if open_count > 0 && !archived {
-            required_tags.push("work-items-header-actions[1]".to_string());
-        } else if archived
-            && probed
+            for action_idx in 1..=4 {
+                required_tags.push(format!("work-items-header-actions[{action_idx}]"));
+            }
+        } else if !archived {
+            for action_idx in 1..=3 {
+                required_tags.push(format!("work-items-header-actions[{action_idx}]"));
+            }
+        } else {
+            for action_idx in 1..=2 {
+                required_tags.push(format!("work-items-header-actions[{action_idx}]"));
+            }
+            if probed
                 .iter()
-                .any(|(t, _)| t == "work-items-header-actions[1]")
-        {
-            failures.push(format!(
-                "{scope}: archived session rendered mutation CTA in work-items-header-actions[1]"
-            ));
+                .any(|(t, _)| t == "work-items-header-actions[3]")
+            {
+                failures.push(format!(
+                    "{scope}: archived session rendered mutation CTA in work-items-header-actions[3]"
+                ));
+            }
         }
         let mut chip_exact: Vec<String> = Vec::new();
         if expanded {
@@ -2207,14 +2358,16 @@ fn measure_thread_work_items_bar(
                 required_tags.push(format!("work-items-row-left-{idx}[0]"));
                 required_tags.push(format!("work-items-row-left-{idx}[1]"));
                 chip_exact.push(format!("work-items-row-left-{idx}[0]"));
-                if item.is_open() && !archived {
+                if !archived {
                     required_tags.push(format!("work-items-row-{idx}[1]"));
                     required_tags.push(format!("work-items-row-actions-{idx}[0]"));
-                    required_tags.push(format!("work-items-row-actions-{idx}[1]"));
-                } else if archived
-                    && probed
-                        .iter()
-                        .any(|(t, _)| t == &format!("work-items-row-actions-{idx}[0]"))
+                    if item.is_open() {
+                        required_tags.push(format!("work-items-row-actions-{idx}[1]"));
+                        required_tags.push(format!("work-items-row-actions-{idx}[2]"));
+                    }
+                } else if probed
+                    .iter()
+                    .any(|(t, _)| t == &format!("work-items-row-actions-{idx}[0]"))
                 {
                     failures.push(format!(
                         "{scope}: archived session rendered row mutation buttons for row {idx}"
@@ -6940,6 +7093,8 @@ fn measure_w7c_thread_memory_soak(window: &mut Window, cx: &mut App, failures: &
                     verbatim_constraint: None,
                     status: "in_progress".to_string(),
                     evidence_ref: None,
+                    done_report: None,
+                    revision: 1,
                     created_at: "2026-12-08T00:00:00Z".to_string(),
                     updated_at: "2026-12-08T00:00:00Z".to_string(),
                 }],
