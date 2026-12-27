@@ -225,9 +225,30 @@ const PERMANENT_ACCOUNT_EXCLUSION_SIGNALS: &[&str] = &[
     "account deactivated",
     "account_suspended",
     "account suspended",
-    "token_revoked",
-    "refresh_token_revoked",
-    "invalid_grant",
+];
+
+const SOFT_BILLING_DOWNGRADE_SIGNALS: &[&str] = &[
+    "plan_downgraded",
+    "plan downgraded",
+    "free_tier_only",
+    "free tier only",
+    "subscription_grace_period",
+    "subscription grace period",
+    "billing_past_due",
+    "billing past due",
+    "payment_past_due",
+    "payment past due",
+    "seat_downgraded",
+    "seat downgraded",
+];
+
+const HTTP_402_BILLING_WORDING_SIGNALS: &[&str] = &[
+    "billing",
+    "subscription",
+    "payment",
+    "plan expired",
+    "plan_expired",
+    "no active plan",
 ];
 
 const CLIENT_ACCESS_DISABLED_SIGNALS: &[&str] = &[
@@ -251,6 +272,10 @@ const CLIENT_ACCESS_DISABLED_SIGNALS: &[&str] = &[
 
 pub fn is_permanent_account_exclusion_error(raw: &str) -> bool {
     contains_any_ci(raw, PERMANENT_ACCOUNT_EXCLUSION_SIGNALS)
+}
+
+pub fn is_soft_billing_downgrade_error(raw: &str) -> bool {
+    contains_any_ci(raw, SOFT_BILLING_DOWNGRADE_SIGNALS)
 }
 
 pub fn is_client_access_disabled_error(raw: &str) -> bool {
@@ -337,8 +362,10 @@ impl BillingDowngradeTracker {
     pub fn record_error_hint(&self, account_id: &str, raw: &str) -> BillingExclusionStatus {
         if is_permanent_account_exclusion_error(raw) {
             self.record_permanent_exclusion(account_id)
-        } else {
+        } else if is_soft_billing_downgrade_error(raw) {
             self.record_soft_downgrade(account_id)
+        } else {
+            self.status(account_id)
         }
     }
 
@@ -500,20 +527,20 @@ pub fn classify_cli_failure(
         });
     }
 
-    let billing_inactive = status_code == Some(402)
+    let billing_inactive = (status_code == Some(402)
+        && contains_any_ci(&combined, HTTP_402_BILLING_WORDING_SIGNALS))
         || tags.iter().any(|t| {
             matches!(
                 t.as_str(),
                 "billing_inactive"
                     | "subscription_inactive"
                     | "subscription_expired"
+                    | "subscription_canceled"
+                    | "subscription_cancelled"
                     | "plan_expired"
                     | "payment_required"
                     | "account_deactivated"
                     | "account_suspended"
-                    | "token_revoked"
-                    | "refresh_token_revoked"
-                    | "invalid_grant"
             )
         })
         || is_permanent_account_exclusion_error(&combined);
@@ -521,7 +548,7 @@ pub fn classify_cli_failure(
         return Some(ClassifiedCliFailure {
             code: "billing_inactive",
             failure_class: AccountFailureClass::BillingInactive,
-            message_prefix: "구독이 비활성화되었거나 계정이 정지·철회되어 실행할 수 없습니다",
+            message_prefix: "구독이 비활성화되었거나 계정이 정지되어 실행할 수 없습니다",
         });
     }
 
@@ -531,6 +558,9 @@ pub fn classify_cli_failure(
             "token_expired"
                 | "login_required"
                 | "auth_expired"
+                | "token_revoked"
+                | "refresh_token_revoked"
+                | "invalid_grant"
                 | "unauthenticated"
                 | "session_expired"
         ) || (is_api_key_mode && t == "invalid_api_key")
@@ -547,6 +577,9 @@ pub fn classify_cli_failure(
             "token has expired",
             "oauth token has expired",
             "refresh token expired",
+            "refresh token revoked",
+            "token_revoked",
+            "invalid_grant",
             "re-authenticate",
             "reauthenticate",
             "not authenticated",
@@ -1426,8 +1459,6 @@ mod tests {
             "HTTP 402 Payment Required",
             "account_deactivated by workspace admin",
             "account_suspended",
-            "token_revoked",
-            "invalid_grant: refresh token revoked",
         ] {
             assert!(is_permanent_account_exclusion_error(sample), "{sample}");
             let classified = classify_cli_failure(None, &[], Some(sample), None, false)
@@ -1440,8 +1471,31 @@ mod tests {
             );
         }
 
-        let http_402 = classify_cli_failure(Some(402), &[], Some("upgrade plan"), None, false)
-            .expect("402 classified");
+        for auth_sample in [
+            "token_revoked",
+            "refresh_token_revoked",
+            "invalid_grant: token_revoked, please re-authenticate",
+        ] {
+            assert!(
+                !is_permanent_account_exclusion_error(auth_sample),
+                "{auth_sample}"
+            );
+            let classified = classify_cli_failure(None, &[], Some(auth_sample), None, false)
+                .expect("classified auth expired");
+            assert_eq!(classified.code, "auth_required", "{auth_sample}");
+            assert_eq!(
+                classified.failure_class,
+                AccountFailureClass::CliAuthExpired,
+                "{auth_sample}"
+            );
+        }
+
+        assert!(
+            classify_cli_failure(Some(402), &[], Some("upstream glitch"), None, false).is_none()
+        );
+        let http_402 =
+            classify_cli_failure(Some(402), &[], Some("billing payment overdue"), None, false)
+                .expect("402 with billing wording classified");
         assert_eq!(http_402.failure_class, AccountFailureClass::BillingInactive);
 
         for block_msg in [
@@ -1460,7 +1514,17 @@ mod tests {
         assert_eq!(tracker.status("acc-1"), BillingExclusionStatus::Active);
         assert!(!tracker.is_excluded("acc-1"));
 
-        let first = tracker.record_soft_downgrade("acc-1");
+        assert_eq!(
+            tracker.record_error_hint("acc-unrelated", "rate limit exceeded"),
+            BillingExclusionStatus::Active
+        );
+        assert_eq!(
+            tracker.record_error_hint("acc-unrelated", "rate limit exceeded"),
+            BillingExclusionStatus::Active
+        );
+        assert!(!tracker.is_excluded("acc-unrelated"));
+
+        let first = tracker.record_error_hint("acc-1", "billing_past_due");
         assert_eq!(
             first,
             BillingExclusionStatus::SoftWarning {
@@ -1469,7 +1533,7 @@ mod tests {
         );
         assert!(!tracker.is_excluded("acc-1"));
 
-        let second = tracker.record_soft_downgrade("acc-1");
+        let second = tracker.record_error_hint("acc-1", "plan_downgraded");
         assert_eq!(second, BillingExclusionStatus::ExcludedConfirmedDowngrade);
         assert!(tracker.is_excluded("acc-1"));
         assert_eq!(tracker.excluded_account_ids(), vec!["acc-1".to_string()]);

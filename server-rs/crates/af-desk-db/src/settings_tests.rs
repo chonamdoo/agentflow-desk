@@ -1003,3 +1003,131 @@ fn desktop_keep_awake_defaults_true_and_honors_boolean_setting() {
     ));
     assert!(read_desktop_keep_awake(&json!({ "desktop": null })));
 }
+
+#[test]
+fn owner_auto_rotate_requires_owner_and_tolerates_orphan_backups_while_rejecting_wrong_provider() {
+    let dir = std::env::temp_dir().join(format!("af-owner-rotate-db-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).expect("mkdir");
+    let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+    for (id, kind) in [
+        ("acc-c1", "claude"),
+        ("acc-c2", "claude"),
+        ("acc-arch", "claude"),
+        ("acc-x1", "codex"),
+    ] {
+        db.create_provider_account(&json!({
+            "id": id,
+            "providerKind": kind,
+            "label": id,
+            "enabled": true,
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": format!("profiles/{id}")
+        }))
+        .expect("create account");
+    }
+    db.delete_provider_account("acc-arch")
+        .expect("archive acc-arch");
+
+    for denied_patch in [
+        json!({"providers": {"accountFailover": {"claude": {"ownerAutoRotate": true}}}}),
+        json!({"providers": {"accountFailover": {"claude": {"proactiveSwitchRemainingPct": 15}}}}),
+        json!({"providers": {"accountFailover": {"claude": {"ownerAutoRotate": false}}}}),
+    ] {
+        let err = db
+            .patch_settings_json_for_actor(&dir, &denied_patch, SettingsWriter::Other)
+            .expect_err("non-owner must be rejected");
+        assert!(
+            matches!(
+                err,
+                DbError::Forbidden {
+                    code: "owner_required",
+                    ..
+                }
+            ),
+            "{denied_patch}: {err:?}"
+        );
+    }
+
+    let wrong_provider = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({
+                "providers": {
+                    "accountFailover": {
+                        "claude": {
+                            "ownerAutoRotate": true,
+                            "backupAccountIds": ["acc-x1"]
+                        }
+                    }
+                }
+            }),
+            SettingsWriter::LocalOwner,
+        )
+        .expect_err("wrong provider backup must fail");
+    assert!(
+        matches!(
+            wrong_provider,
+            DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                ..
+            }
+        ),
+        "{wrong_provider:?}"
+    );
+
+    let saved = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({
+                "providers": {
+                    "accountFailover": {
+                        "claude": {
+                            "ownerAutoRotate": true,
+                            "proactiveSwitchRemainingPct": 15,
+                            "backupAccountIds": ["missing-orphan", "acc-arch", "acc-c2"]
+                        }
+                    }
+                }
+            }),
+            SettingsWriter::LocalOwner,
+        )
+        .expect("owner opt-in tolerates and strips orphan/archived ids");
+    assert_eq!(
+        saved["providers"]["accountFailover"]["claude"]["ownerAutoRotate"],
+        json!(true)
+    );
+    assert_eq!(
+        saved["providers"]["accountFailover"]["claude"]["proactiveSwitchRemainingPct"],
+        json!(15)
+    );
+    assert_eq!(
+        saved["providers"]["accountFailover"]["claude"]["backupAccountIds"],
+        json!(["acc-c2"])
+    );
+
+    let non_owner_backup_tamper = db
+        .patch_settings_json_for_actor(
+            &dir,
+            &json!({
+                "providers": {
+                    "accountFailover": {
+                        "claude": {
+                            "backupAccountIds": ["acc-c1"]
+                        }
+                    }
+                }
+            }),
+            SettingsWriter::Other,
+        )
+        .expect_err("non-owner cannot modify active backupAccountIds");
+    assert!(matches!(
+        non_owner_backup_tamper,
+        DbError::Forbidden {
+            code: "owner_required",
+            ..
+        }
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -274,9 +274,11 @@ impl AccountFailoverSettingsData {
 }
 
 pub fn is_valid_account_failover_provider_key(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.is_empty() || bytes.len() > 40 || !bytes[0].is_ascii_lowercase() {
+    if raw.is_empty() || raw.len() > 64 || raw != raw.trim() {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if !bytes[0].is_ascii_lowercase() {
         return false;
     }
     if !bytes[1..]
@@ -285,7 +287,56 @@ pub fn is_valid_account_failover_provider_key(raw: &str) -> bool {
     {
         return false;
     }
-    af_protocol::policy::normalize_provider_key(trimmed) == trimmed
+    af_protocol::policy::normalize_provider_key(raw) == raw
+}
+
+pub fn patch_touches_owner_account_failover_opt_in(
+    patch: &Value,
+    persisted: Option<&Value>,
+) -> bool {
+    let Some(section) = patch
+        .get("providers")
+        .and_then(Value::as_object)
+        .and_then(|providers| providers.get("accountFailover"))
+    else {
+        return false;
+    };
+    let Some(map) = section.as_object() else {
+        return false;
+    };
+    let persisted_section = persisted
+        .and_then(|root| root.get("providers"))
+        .and_then(Value::as_object)
+        .and_then(|providers| providers.get("accountFailover"))
+        .and_then(Value::as_object);
+    for (provider, entry) in map {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if obj.contains_key("ownerAutoRotate") || obj.contains_key("proactiveSwitchRemainingPct") {
+            return true;
+        }
+        if obj.contains_key("backupAccountIds") {
+            let persisted_opt_in = persisted_section
+                .and_then(|pmap| pmap.get(provider))
+                .and_then(Value::as_object)
+                .and_then(|pobj| pobj.get("ownerAutoRotate"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if persisted_opt_in {
+                return true;
+            }
+            if persisted.is_none()
+                && obj
+                    .get("backupAccountIds")
+                    .and_then(Value::as_array)
+                    .is_none_or(|arr| !arr.is_empty())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn is_valid_fallback_model_id(raw: &str) -> bool {
@@ -461,16 +512,13 @@ pub fn read_account_failover_settings(settings: &Value) -> AccountFailoverSettin
         .collect();
     if let Some(map) = section {
         for raw_key in map.keys() {
-            let canonical = af_protocol::policy::normalize_provider_key(raw_key);
-            if !is_valid_account_failover_provider_key(&canonical) {
+            if !is_valid_account_failover_provider_key(raw_key) {
                 continue;
             }
-            if raw_key == &canonical || !map.contains_key(&canonical) {
-                policies.insert(
-                    canonical,
-                    read_single_provider_account_failover(section, raw_key),
-                );
-            }
+            policies.insert(
+                raw_key.clone(),
+                read_single_provider_account_failover(section, raw_key),
+            );
         }
     }
     AccountFailoverSettingsData { policies }
@@ -3672,6 +3720,12 @@ mod tests {
             .is_ok()
         );
 
+        let padded_newline_key = format!("acme\n{}", " ".repeat(9000));
+        let mut padded_map = Map::new();
+        padded_map.insert(padded_newline_key, json!({"ownerAutoRotate": true}));
+        let overlong_key = "a".repeat(65);
+        let mut overlong_map = Map::new();
+        overlong_map.insert(overlong_key, json!({"ownerAutoRotate": true}));
         for bad in [
             json!({"providers":{"accountFailover":{"claude":{"ownerAutoRotate":"yes"}}}}),
             json!({"providers":{"accountFailover":{"claude":{"proactiveSwitchRemainingPct":0}}}}),
@@ -3680,6 +3734,10 @@ mod tests {
             json!({"providers":{"accountFailover":{"claude":{"proactiveSwitchRemainingPct":"15"}}}}),
             json!({"providers":{"accountFailover":{"claude-code":{"ownerAutoRotate":true}}}}),
             json!({"providers":{"accountFailover":{"BadKey":{"ownerAutoRotate":true}}}}),
+            json!({"providers":{"accountFailover":{" claude ":{"ownerAutoRotate":true}}}}),
+            json!({"providers":{"accountFailover":{"acme\t":{"ownerAutoRotate":true}}}}),
+            json!({"providers":{"accountFailover": Value::Object(padded_map)}}),
+            json!({"providers":{"accountFailover": Value::Object(overlong_map)}}),
         ] {
             assert!(validate_account_failover_patch(&bad).is_err(), "{bad}");
         }

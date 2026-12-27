@@ -101,6 +101,51 @@ pub fn lookup_requested_account_for_provider(
     AccountLookup::HostOrDefault
 }
 
+fn account_is_fallback_eligible_subscription(account: &Value, norm_provider: &str) -> bool {
+    if !account_matches_enabled_provider(account, norm_provider)
+        || account_is_billing_inactive(account)
+    {
+        return false;
+    }
+    let is_subscription = account
+        .get("authMode")
+        .or_else(|| account.get("auth_mode"))
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("subscription_cli"));
+    if !is_subscription {
+        return false;
+    }
+    if let Some(verification) = account
+        .get("verificationState")
+        .or_else(|| account.get("verification_state"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !verification.eq_ignore_ascii_case("verified")
+    {
+        return false;
+    }
+    if let Some(isolation) = account
+        .get("isolationStatus")
+        .or_else(|| account.get("isolation_status"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !isolation.eq_ignore_ascii_case("isolated_verified")
+    {
+        return false;
+    }
+    if account
+        .get("profileIsolation")
+        .or_else(|| account.get("profile_isolation"))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("host_default"))
+    {
+        return false;
+    }
+    true
+}
+
 pub fn select_active_account_for_provider_with_fallback(
     accounts: &[Value],
     provider: &str,
@@ -115,11 +160,14 @@ pub fn select_active_account_for_provider_with_fallback(
                 if !allow_unavailable_fallback {
                     return None;
                 }
+                return accounts
+                    .iter()
+                    .find(|a| account_is_fallback_eligible_subscription(a, norm_provider))
+                    .cloned();
             }
             AccountLookup::HostOrDefault => {
-                if !allow_unavailable_fallback
-                    && SupportedProvider::from_id(norm_provider)
-                        .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(req_id))
+                if SupportedProvider::from_id(norm_provider)
+                    .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(req_id))
                 {
                     return None;
                 }
@@ -228,22 +276,59 @@ mod tests {
             "id": "acc-1",
             "providerKind": "codex",
             "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "authMode": "subscription_cli",
             "enabled": false,
         });
         let billing_inactive = json!({
             "id": "acc-2",
             "providerKind": "codex",
             "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "authMode": "subscription_cli",
             "enabled": true,
             "failureClass": "billing_inactive",
+        });
+        let api_key_account = json!({
+            "id": "acc-api",
+            "providerKind": "codex",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "authMode": "api_key",
+            "enabled": true,
+        });
+        let unverified_sub = json!({
+            "id": "acc-unverified",
+            "providerKind": "codex",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "authMode": "subscription_cli",
+            "verificationState": "unverified",
+            "isolationStatus": "isolated_verified",
+            "enabled": true,
+        });
+        let host_shared_sub = json!({
+            "id": "acc-host",
+            "providerKind": "codex",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "authMode": "subscription_cli",
+            "verificationState": "verified",
+            "isolationStatus": "host_shared",
+            "enabled": true,
         });
         let healthy = json!({
             "id": "acc-3",
             "providerKind": "codex",
             "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "authMode": "subscription_cli",
+            "verificationState": "verified",
+            "isolationStatus": "isolated_verified",
             "enabled": true,
         });
-        let accounts = vec![disabled.clone(), billing_inactive.clone(), healthy];
+        let accounts = vec![
+            disabled.clone(),
+            billing_inactive.clone(),
+            api_key_account.clone(),
+            unverified_sub,
+            host_shared_sub,
+            healthy,
+        ];
 
         assert!(select_active_account_for_provider(&accounts, "codex", Some("acc-1")).is_none());
         assert!(select_active_account_for_provider(&accounts, "codex", Some("acc-2")).is_none());
@@ -265,6 +350,34 @@ mod tests {
         )
         .expect("2->1 fallback for billing_inactive account");
         assert_eq!(fallback_billing["id"], "acc-3");
+
+        let sub_disabled_and_api_key = vec![disabled.clone(), api_key_account];
+        assert!(
+            select_active_account_for_provider_with_fallback(
+                &sub_disabled_and_api_key,
+                "codex",
+                Some("acc-1"),
+                true
+            )
+            .is_none()
+        );
+
+        let agy_accounts = vec![json!({
+            "id": "acc-agy-1",
+            "providerKind": "agy",
+            "source": af_protocol::providers::AccountSource::Registered.as_str(),
+            "authMode": "subscription_cli",
+            "enabled": true,
+        })];
+        assert!(
+            select_active_account_for_provider_with_fallback(
+                &agy_accounts,
+                "agy",
+                Some("legacy:agy"),
+                true
+            )
+            .is_none()
+        );
 
         let none_healthy = vec![disabled, billing_inactive];
         assert!(

@@ -82,7 +82,7 @@ T4 (5)의 예외를 여는 전제다. **아직 확인하지 않았다.** 아래�
   1. **단일 공식 ACP 로그인:** 기존 T2 허용 범위(`agy acp`, `agy acp --login`)의 공식 브라우저·터미널 인증을 먼저 제공한다. `agy login` 하위 명령은 T2 허용 목록 밖이므로 이 개정으로 열지 않는다.
   2. **수동·옵트인 N-계정 격리 실측 전제:** 2026-12-27 `agy 1.6.4` 라이브 프로브에서 격리 `HOME` 설정 시 독립 `.gemini/antigravity-cli` 디렉터리가 생성됨을 확인했으나, 실제 2개 계정 동시/교차 로그인 격리(`isolatedMultiProfile` + `identityVerification`)는 아직 `[미확인]`이다. 따라서 실측 2-계정 로그인 격리 증거가 확보되기 전까지 `agy`의 해당 능력 필드는 `false`(fail-closed)로 유지한다.
   3. **개별 로그아웃 · 동시 실행 · 계정별 사용량:** `individualLogout`, `concurrentMultiAccount`, `perAccountUsageSource`는 각각 독립 증거를 확보한 뒤 개별적으로 연다.
-- **전 제공자 공통 금지 유지.** 구독 계정 자동 전환, 무음 대체, 다른 계정 원문 전달, 토큰 중계는 현행·향후 모든 제공자와 모델에서 영구 금지한다(`409 account_auto_switch_forbidden`, `409 account_switch_retry_transfer_forbidden`, `409 account_switch_new_session_required`). 원클릭 공식 CLI 로그인 세션 계약(`POST /api/provider-accounts/:id/login-command`의 `{}`·`start`·`status`·`cancel`)과 공용 합성 fixture는 `CONTRACTS.md` §26.7, `server-rs/crates/af-protocol/src/provider_login.rs`, `design/fixtures/provider-login/v1/`를 정본으로 삼는다.
+- **전 제공자 공통 기본 금지 및 `B9-optin` 경계 유지.** 구형 자동 전환, 무음 대체, 다른 계정 원문 전달, 토큰 중계는 현행·향후 모든 제공자와 모델에서 영구 금지한다(`409 account_auto_switch_forbidden`, `409 account_switch_retry_transfer_forbidden`, `409 account_switch_new_session_required`). 동종 프로바이더 N-계정 자동 순환은 §2.4 T4와 §4의 `B9-optin` 경계(소유자 명시 `ownerAutoRotate: true`, `AFDESK_B_OFF=1` 비활성, 격리·신원 검증 완료 프로필, 부작용 0건 가드)에서만 예외적으로 허용한다. 원클릭 공식 CLI 로그인 세션 계약(`POST /api/provider-accounts/:id/login-command`의 `{}`·`start`·`status`·`cancel`)과 공용 합성 fixture는 `CONTRACTS.md` §26.7, `server-rs/crates/af-protocol/src/provider_login.rs`, `design/fixtures/provider-login/v1/`를 정본으로 삼는다.
 
 ## 3. 대안 및 영향 비교
 

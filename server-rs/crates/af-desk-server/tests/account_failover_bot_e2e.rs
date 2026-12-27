@@ -126,8 +126,9 @@ impl ChildFixture {
         panic!("server did not become healthy");
     }
 
-    async fn try_api(
+    async fn try_api_with_token(
         &self,
+        token: Option<&str>,
         method: Method,
         path: &str,
         body: Option<Value>,
@@ -145,8 +146,10 @@ impl ChildFixture {
         let mut req = Request::builder()
             .method(method)
             .uri(path)
-            .header("host", format!("127.0.0.1:{}", self.port))
-            .header("authorization", format!("Bearer {TEST_TOKEN}"));
+            .header("host", format!("127.0.0.1:{}", self.port));
+        if let Some(tok) = token {
+            req = req.header("authorization", format!("Bearer {tok}"));
+        }
         if !bytes.is_empty() {
             req = req.header("content-type", "application/json");
         }
@@ -159,8 +162,60 @@ impl ChildFixture {
         Some((st, serde_json::from_slice(&raw).unwrap_or(Value::Null)))
     }
 
+    async fn try_api(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Option<(StatusCode, Value)> {
+        self.try_api_with_token(Some(TEST_TOKEN), method, path, body)
+            .await
+    }
+
     async fn api(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
         self.try_api(method, path, body).await.expect("http")
+    }
+
+    async fn api_with_token(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        self.try_api_with_token(Some(token), method, path, body)
+            .await
+            .expect("http")
+    }
+
+    async fn pair_mobile_standard_token(&self) -> String {
+        let (st, pair_resp) = self
+            .api(
+                Method::POST,
+                "/api/network/mobile-pair",
+                Some(json!({"scope": "mobile:standard", "allowLoopback": true})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pair_resp}");
+        let code = pair_resp["code"].as_str().expect("pair code");
+        let (st, ex_body) = self
+            .try_api_with_token(
+                None,
+                Method::POST,
+                "/api/auth/pair/exchange",
+                Some(json!({
+                    "code": code,
+                    "deviceName": "Loopback Mobile",
+                    "host": format!("127.0.0.1:{}", self.port)
+                })),
+            )
+            .await
+            .expect("exchange");
+        assert_eq!(st, StatusCode::OK, "{ex_body}");
+        ex_body["sessionToken"]
+            .as_str()
+            .expect("sessionToken")
+            .to_string()
     }
 
     async fn patch_settings(&self, patch: Value) -> Value {
@@ -310,7 +365,8 @@ async fn b1_settings_api_validates_per_provider_failover_and_isolates_legacy_glo
                 "autoSwitchOnLimit": false,
                 "backupAccountIds": [],
                 "autoDowngradeModelOnLimit": false,
-                "fallbackModels": []
+                "fallbackModels": [],
+                "ownerAutoRotate": false
             })
         );
         assert_eq!(
@@ -354,8 +410,8 @@ async fn b1_settings_api_validates_per_provider_failover_and_isolates_legacy_glo
     );
     let bad_raw = [
         r#"{"providers":{"accountFailover":"bad"}}"#,
-        r#"{"providers":{"accountFailover":{"gemini":{"autoSwitchOnLimit":true}}}}"#,
-        r#"{"providers":{"accountFailover":{"acme":{"autoSwitchOnLimit":true}}}}"#,
+        r#"{"providers":{"accountFailover":{"claude-code":{"autoSwitchOnLimit":true}}}}"#,
+        r#"{"providers":{"accountFailover":{"Bad Key\n":{"autoSwitchOnLimit":true}}}}"#,
         r#"{"providers":{"accountFailover":{"claude":{"autoSwitchOnLimit":"true"}}}}"#,
         r#"{"providers":{"accountFailover":{"claude":{"backupAccountIds":[""]}}}}"#,
         r#"{"providers":{"accountFailover":{"claude":{"backupAccountIds":["acc-x1"]}}}}"#,
@@ -383,6 +439,117 @@ async fn b1_settings_api_validates_per_provider_failover_and_isolates_legacy_glo
         after_bad["providers"]["accountFailover"],
         patched["providers"]["accountFailover"]
     );
+
+    let owner_opt_in = fx
+        .patch_settings(json!({
+            "providers": {
+                "accountFailover": {
+                    "acme": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": 15,
+                        "backupAccountIds": []
+                    },
+                    "claude": {
+                        "ownerAutoRotate": true,
+                        "proactiveSwitchRemainingPct": 20,
+                        "backupAccountIds": ["missing-orphan", "acc-arch", "acc-c2"]
+                    }
+                }
+            }
+        }))
+        .await;
+    assert_eq!(
+        owner_opt_in["providers"]["accountFailover"]["acme"]["ownerAutoRotate"],
+        json!(true)
+    );
+    assert_eq!(
+        owner_opt_in["providers"]["accountFailover"]["acme"]["proactiveSwitchRemainingPct"],
+        json!(15)
+    );
+    assert_eq!(
+        owner_opt_in["providers"]["accountFailover"]["claude"]["backupAccountIds"],
+        json!(["acc-c2"])
+    );
+    let (st, read_back) = fx.api(Method::GET, "/api/settings", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        read_back["providers"]["accountFailover"]["acme"]["ownerAutoRotate"],
+        json!(true)
+    );
+    assert_eq!(
+        read_back["providers"]["accountFailover"]["acme"]["proactiveSwitchRemainingPct"],
+        json!(15)
+    );
+
+    let (st, wrong_prov_err) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": {
+                    "accountFailover": {
+                        "claude": {
+                            "ownerAutoRotate": true,
+                            "backupAccountIds": ["acc-x1"]
+                        }
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(
+        (st, wrong_prov_err["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_settings_patch")),
+        "{wrong_prov_err}"
+    );
+
+    let mobile_token = fx.pair_mobile_standard_token().await;
+    for non_owner_patch in [
+        json!({"providers":{"accountFailover":{"codex":{"ownerAutoRotate":true}}}}),
+        json!({"providers":{"accountFailover":{"codex":{"proactiveSwitchRemainingPct":15}}}}),
+        json!({"providers":{"accountFailover":{"claude":{"backupAccountIds":["acc-c1"]}}}}),
+    ] {
+        let (st, err) = fx
+            .api_with_token(
+                &mobile_token,
+                Method::PATCH,
+                "/api/settings",
+                Some(non_owner_patch),
+            )
+            .await;
+        assert_eq!(
+            (st, err["error"]["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("owner_required")),
+            "{err}"
+        );
+    }
+
+    let probes_path = fx.sub("data").join("provider-account-probes.json");
+    fs::write(
+        &probes_path,
+        json!({
+            "acc-c1": {
+                "authState": "error",
+                "lastCheckedAt": "2026-12-27T12:00:00Z",
+                "errorMessage": "subscription_expired",
+                "verificationState": "unverified",
+                "isolationStatus": "isolated_verified",
+                "failureClass": "billing_inactive"
+            }
+        })
+        .to_string(),
+    )
+    .expect("write billing_inactive probe snapshot");
+    fs::set_permissions(&probes_path, fs::Permissions::from_mode(0o600)).expect("chmod probes");
+    let (st, accounts_resp) = fx.api(Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(st, StatusCode::OK, "{accounts_resp}");
+    let acc_c1 = accounts_resp["accounts"]
+        .as_array()
+        .expect("accounts array")
+        .iter()
+        .find(|a| a["id"] == "acc-c1")
+        .expect("acc-c1 present");
+    assert_eq!(acc_c1["status"]["failureClass"], json!("billing_inactive"));
 }
 
 #[tokio::test]
