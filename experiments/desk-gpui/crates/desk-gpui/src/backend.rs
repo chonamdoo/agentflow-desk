@@ -76,7 +76,7 @@ use crate::features::workflows::af_workflow_modal::AfWorkflowSave;
 use crate::features::workflows::workflow_edit::{WorkflowEditOutcome, send_workflow_edits};
 use crate::host_pool::{
     ActionEligibility, HostCapabilityAction, HostDispatchError, HostId, HostPoolEntrySnapshot,
-    MultiHostPool, SubmitJobOutcome,
+    MultiHostPool,
 };
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::{NewSessionSubmit, StarterIssueRevalidationRequest};
@@ -1806,7 +1806,7 @@ fn host_id_for_mode(mode: &ConnectionMode) -> Option<HostId> {
             destination,
             instance_id,
             ..
-        } => HostId::new(destination).or_else(|| HostId::new(instance_id)),
+        } => HostId::remote(destination).or_else(|| HostId::remote(instance_id)),
     }
 }
 
@@ -1815,11 +1815,19 @@ fn register_connected_in_pool(
     client: &DeskClient,
     mode: &ConnectionMode,
     host_mode: Option<HostMode>,
+    tunnel: Option<ManagedSshTunnel>,
 ) -> Option<ManagedSshTunnel> {
     let host_id = host_id_for_mode(mode)?;
     pool.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .register_connected(host_id, client.clone(), mode.clone(), None, host_mode, None)
+        .register_connected(
+            host_id,
+            client.clone(),
+            mode.clone(),
+            None,
+            host_mode,
+            tunnel,
+        )
 }
 
 #[derive(Debug, Default)]
@@ -2258,6 +2266,7 @@ async fn supervise_managed_server_with_restart<F, Fut>(
                         &restarted.client,
                         &restarted.connection_mode,
                         restarted.initial_host_mode,
+                        None,
                     ) {
                         let _ = tokio::task::spawn_blocking(move || old_tunnel.shutdown()).await;
                     }
@@ -2473,7 +2482,6 @@ pub struct BackendController {
     managed_supervisor_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     shutdown_tx: watch::Sender<bool>,
     manual_reset_tx: watch::Sender<u64>,
-    remote_tunnel_slot: Arc<Mutex<Option<ManagedSshTunnel>>>,
     active_bot_slot: Arc<Mutex<Option<String>>>,
     active_bot_conversations: Arc<Mutex<HashMap<String, String>>>,
     active_qa_scope: Arc<Mutex<Option<QaScope>>>,
@@ -2780,7 +2788,6 @@ impl BackendController {
         let managed_supervisor_handle = Arc::new(Mutex::new(None));
         let (shutdown_tx, _) = watch::channel(false);
         let (manual_reset_tx, _) = watch::channel(0);
-        let remote_tunnel_slot = Arc::new(Mutex::new(None));
         let active_bot_slot = Arc::new(Mutex::new(None));
         let active_bot_conversations = Arc::new(Mutex::new(HashMap::new()));
         let active_qa_scope = Arc::new(Mutex::new(None));
@@ -2818,7 +2825,6 @@ impl BackendController {
             managed_supervisor_handle,
             shutdown_tx,
             manual_reset_tx,
-            remote_tunnel_slot,
             active_bot_slot,
             active_bot_conversations,
             active_qa_scope,
@@ -2856,36 +2862,27 @@ impl BackendController {
     }
 
     pub fn has_live_remote_tunnel(&self) -> bool {
-        self.remote_tunnel_slot
+        self.host_pool
             .lock()
-            .expect("remote tunnel slot")
-            .as_ref()
-            .is_some_and(|tunnel| !tunnel.gate().is_revoked())
+            .unwrap_or_else(PoisonError::into_inner)
+            .has_live_remote_tunnel()
     }
 
     pub(crate) fn bump_host_status_epoch(&self) -> u64 {
         self.host_status_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    pub fn set_remote_tunnel(&self, tunnel: Option<ManagedSshTunnel>) {
-        let prev = {
-            let mut guard = self.remote_tunnel_slot.lock().expect("remote tunnel slot");
-            std::mem::replace(&mut *guard, tunnel)
-        };
-        if let Some(mut old) = prev {
-            old.shutdown();
-        }
+    pub fn active_host_id(&self) -> Option<HostId> {
+        let mode = self
+            .connection_mode_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        host_id_for_mode(&mode)
     }
 
     pub fn shutdown_remote_tunnel(&self) {
-        let tunnel = self
-            .remote_tunnel_slot
-            .lock()
-            .expect("remote tunnel slot")
-            .take();
-        if let Some(mut t) = tunnel {
-            t.shutdown();
-        }
+        self.shutdown_pool_tunnels();
     }
 
     pub fn pool_snapshot(&self) -> Vec<HostPoolEntrySnapshot> {
@@ -2893,16 +2890,6 @@ impl BackendController {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .snapshot_hosts()
-    }
-
-    pub fn client_for_host(
-        &self,
-        host_id: &HostId,
-    ) -> std::result::Result<DeskClient, HostDispatchError> {
-        self.host_pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .resolve_client_for_host(host_id)
     }
 
     pub fn check_host_action(
@@ -2916,35 +2903,83 @@ impl BackendController {
             .check_action(host_id, action)
     }
 
-    pub fn submit_host_job(
-        &self,
-        host_id: HostId,
-        project_id: String,
-        request_id: String,
-        action: HostCapabilityAction,
-    ) -> std::result::Result<SubmitJobOutcome, HostDispatchError> {
-        self.host_pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .submit_job_binding(host_id, project_id, request_id, action)
-    }
-
-    pub fn cancel_host_job(&self, request_id: &str) -> bool {
-        self.host_pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cancel_job_binding(request_id)
-    }
-
-    pub fn update_pool_capabilities(
+    pub fn prepare_host_dispatch(
         &self,
         host_id: &HostId,
-        capabilities: desk_protocol::Capabilities,
-    ) {
+        action: HostCapabilityAction,
+    ) -> std::result::Result<DeskClient, HostDispatchError> {
         self.host_pool
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .update_host_capabilities(host_id, capabilities);
+            .prepare_dispatch(host_id, action)
+    }
+
+    pub fn register_pool_host(
+        &self,
+        host_id: HostId,
+        client: DeskClient,
+        mode: ConnectionMode,
+        capabilities: Option<desk_protocol::Capabilities>,
+        host_mode: Option<HostMode>,
+        tunnel: Option<ManagedSshTunnel>,
+    ) {
+        let replaced = self
+            .host_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .register_connected(host_id, client, mode, capabilities, host_mode, tunnel);
+        if let Some(mut old_tunnel) = replaced {
+            self.runtime.spawn_blocking(move || {
+                old_tunnel.shutdown();
+            });
+        }
+    }
+
+    pub fn update_active_host_capabilities(&self, capabilities: desk_protocol::Capabilities) {
+        if let Some(host_id) = self.active_host_id() {
+            self.host_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .update_host_capabilities(&host_id, capabilities);
+        }
+    }
+
+    pub fn update_active_host_mode(&self, host_mode: HostMode) {
+        if let Some(host_id) = self.active_host_id() {
+            self.update_pool_host_mode(&host_id, host_mode);
+        }
+    }
+
+    pub fn update_pool_host_mode(&self, host_id: &HostId, host_mode: HostMode) {
+        self.host_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .update_host_mode(host_id, host_mode);
+    }
+
+    pub fn reap_revoked_remote_tunnels(&self, reason: Option<String>) {
+        let mut tunnels = {
+            let mut pool = self
+                .host_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut reaped = pool.reap_revoked_remote_tunnels(reason.clone());
+            if !pool.has_live_remote_tunnel()
+                && let Some(active) = self.active_host_id()
+                && !active.is_local()
+                && let Some(tunnel) = pool.mark_disconnected(&active, reason)
+            {
+                reaped.push(tunnel);
+            }
+            reaped
+        };
+        if !tunnels.is_empty() {
+            self.runtime.spawn_blocking(move || {
+                for tunnel in &mut tunnels {
+                    tunnel.shutdown();
+                }
+            });
+        }
     }
 
     pub fn disconnect_pool_host(&self, host_id: &HostId, reason: Option<String>) {
@@ -2967,7 +3002,7 @@ impl BackendController {
             .host_pool
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .drain_tunnels();
+            .drain_all_tunnels();
         for mut tunnel in tunnels {
             tunnel.shutdown();
         }
@@ -3229,6 +3264,16 @@ impl BackendController {
     }
 
     pub fn connect_client_with_mode(&self, client: DeskClient, mode: ConnectionMode) {
+        self.connect_client_with_host_state(client, mode, None, None);
+    }
+
+    pub fn connect_client_with_host_state(
+        &self,
+        client: DeskClient,
+        mode: ConnectionMode,
+        host_mode: Option<HostMode>,
+        tunnel: Option<ManagedSshTunnel>,
+    ) {
         let expected_gen = install_desk_client_with_mode(
             &self.client_slot,
             &self.connection_mode_slot,
@@ -3237,7 +3282,7 @@ impl BackendController {
             mode.clone(),
         );
         if let Some(mut old_tunnel) =
-            register_connected_in_pool(&self.host_pool, &client, &mode, None)
+            register_connected_in_pool(&self.host_pool, &client, &mode, host_mode, tunnel)
         {
             self.runtime.spawn_blocking(move || {
                 old_tunnel.shutdown();
@@ -3281,14 +3326,16 @@ impl BackendController {
         args.remote_ssh = None;
         args.remote_ssh_key = None;
         args.remote_attach_port = crate::cli::DEFAULT_REMOTE_ATTACH_PORT;
-        let tunnel = self
-            .remote_tunnel_slot
+        let mut tunnels = self
+            .host_pool
             .lock()
-            .expect("remote tunnel slot")
-            .take();
-        if let Some(mut old_tunnel) = tunnel {
+            .unwrap_or_else(PoisonError::into_inner)
+            .disconnect_all_remote(Some("switched to local host".to_string()));
+        if !tunnels.is_empty() {
             self.runtime.spawn_blocking(move || {
-                old_tunnel.shutdown();
+                for tunnel in &mut tunnels {
+                    tunnel.shutdown();
+                }
             });
         }
         self.retry_discovery(args);
@@ -3297,16 +3344,48 @@ impl BackendController {
     pub fn retry_discovery(&self, args: Args) {
         self.stop_managed_server_supervisor();
         self.trigger_manual_reconnect_reset();
-        {
+        let prev_mode = {
             let mut slot = self.client_slot.lock().expect("client slot");
             self.realtime_gen.fetch_add(1, Ordering::AcqRel);
             if let Some(prev) = slot.take() {
                 prev.clear_ws_connection_id();
             }
-            *self
-                .connection_mode_slot
+            self.connection_mode_slot
                 .lock()
-                .expect("connection mode slot") = None;
+                .expect("connection mode slot")
+                .take()
+        };
+        let target_host_id = if args.is_remote_mode() {
+            args.remote_ssh.as_deref().and_then(HostId::remote)
+        } else {
+            Some(HostId::local())
+        };
+        let mut stale_tunnels = Vec::new();
+        {
+            let mut pool = self
+                .host_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(prev_id) = prev_mode.as_ref().and_then(host_id_for_mode)
+                && target_host_id.as_ref() != Some(&prev_id)
+                && !prev_id.is_local()
+                && let Some(tunnel) =
+                    pool.mark_disconnected(&prev_id, Some("switched target host".to_string()))
+            {
+                stale_tunnels.push(tunnel);
+            }
+            if let Some(target_id) = target_host_id.clone()
+                && let Some(tunnel) = pool.mark_connecting(target_id)
+            {
+                stale_tunnels.push(tunnel);
+            }
+        }
+        if !stale_tunnels.is_empty() {
+            self.runtime.spawn_blocking(move || {
+                for tunnel in &mut stale_tunnels {
+                    tunnel.shutdown();
+                }
+            });
         }
         self.clear_all_bot_patch_state();
         let tx = self.ui_tx.clone();
@@ -3321,16 +3400,26 @@ impl BackendController {
         let supervisor_handle = self.managed_supervisor_handle.clone();
         let shutdown_rx = self.shutdown_tx.subscribe();
         let reset_rx = self.manual_reset_tx.subscribe();
-        let tunnel_slot = self.remote_tunnel_slot.clone();
 
         self.runtime.spawn(async move {
             if args.is_remote_mode() {
                 let opts = match RemoteAttachOptions::from_args(&args) {
                     Ok(o) => o,
                     Err(err) => {
+                        let destination = args.remote_ssh.clone().unwrap_or_default();
+                        if let Some(host_id) = HostId::remote(&destination) {
+                            let old = host_pool
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .mark_disconnected(&host_id, Some(err.to_string()));
+                            if let Some(mut tunnel) = old {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || tunnel.shutdown()).await;
+                            }
+                        }
                         let _ = tx
                             .send(BackendMsg::RemoteAttachFailed {
-                                destination: args.remote_ssh.clone().unwrap_or_default(),
+                                destination,
                                 reason: err.to_string(),
                             })
                             .await;
@@ -3340,13 +3429,6 @@ impl BackendController {
                 let destination = opts.destination.clone();
                 match connect_remote_desk(&opts, Some(tx.clone())).await {
                     Ok(attached) => {
-                        let prev_tunnel = {
-                            let mut guard = tunnel_slot.lock().expect("remote tunnel slot");
-                            (*guard).replace(attached.tunnel)
-                        };
-                        if let Some(mut old) = prev_tunnel {
-                            let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
-                        }
                         let remote_mode = ConnectionMode::Remote {
                             destination: attached.destination.clone(),
                             instance_id: attached.instance_id.clone(),
@@ -3364,6 +3446,7 @@ impl BackendController {
                             &attached.client,
                             &remote_mode,
                             attached.host_mode,
+                            Some(attached.tunnel),
                         ) {
                             let _ = tokio::task::spawn_blocking(move || {
                                 old_pool_tunnel.shutdown();
@@ -3389,6 +3472,16 @@ impl BackendController {
                         start_realtime_on(attached.client, rt_slot, rt_gen, expected_gen, tx).await;
                     }
                     Err(err) => {
+                        if let Some(host_id) = HostId::remote(&destination) {
+                            let old = host_pool
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .mark_disconnected(&host_id, Some(err.to_string()));
+                            if let Some(mut tunnel) = old {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || tunnel.shutdown()).await;
+                            }
+                        }
                         let _ = tx
                             .send(BackendMsg::RemoteAttachFailed {
                                 destination,
@@ -3441,7 +3534,7 @@ impl BackendController {
                         client,
                         auto_discovered,
                         managed_server,
-                        remote_tunnel: _,
+                        remote_tunnel,
                         mut connection_mode,
                         initial_host_mode,
                     } = *conn;
@@ -3468,6 +3561,7 @@ impl BackendController {
                         &client,
                         &connection_mode,
                         initial_host_mode,
+                        remote_tunnel,
                     ) {
                         let _ = tokio::task::spawn_blocking(move || {
                             old_pool_tunnel.shutdown();
@@ -5552,12 +5646,21 @@ impl BackendController {
     }
 
     pub fn start_session(&self, submit: NewSessionSubmit) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::SessionStarted(Err(
-                "Not connected to Nara server".to_string(),
-            )));
-            return;
-        };
+        let host_id = self.active_host_id().unwrap_or_else(HostId::local);
+        self.start_session_on_host(host_id, submit);
+    }
+
+    pub fn start_session_on_host(&self, host_id: HostId, submit: NewSessionSubmit) {
+        let client =
+            match self.prepare_host_dispatch(&host_id, HostCapabilityAction::InteractiveSession) {
+                Ok(client) => client,
+                Err(err) => {
+                    let _ = self
+                        .ui_tx
+                        .try_send(BackendMsg::SessionStarted(Err(err.to_string())));
+                    return;
+                }
+            };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
@@ -12377,7 +12480,6 @@ impl BackendController {
             });
         }
         self.shutdown_pool_tunnels();
-        self.shutdown_remote_tunnel();
         self.shutdown_managed_server();
     }
 }
@@ -12392,7 +12494,6 @@ impl Drop for BackendController {
             handle.abort();
         }
         self.shutdown_pool_tunnels();
-        self.shutdown_remote_tunnel();
         self.shutdown_managed_server();
     }
 }
