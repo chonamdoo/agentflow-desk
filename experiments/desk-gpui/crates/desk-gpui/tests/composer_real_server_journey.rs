@@ -1447,7 +1447,7 @@ fn typed_triggers_select_server_skill_and_room_member_without_starting_a_run() {
         .block_on(client.list_global_slash_commands(None))
         .expect("server slash commands");
     let (range, query) = extract_slash_command_query("/", 1).expect("slash query");
-    let items = build_slash_suggestions(&commands, &query, None, None, false);
+    let items = build_slash_suggestions(&commands, &query, None, None, false, false);
     let skill = items
         .iter()
         .find(|item| item.name == "composer-review")
