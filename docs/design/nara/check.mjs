@@ -863,7 +863,7 @@ const mirror = async ([device, width, height, light]) => {
       }
       const home = () => $$(`${head} [data-a="mky:home"]`);
       show("보기만", { ls }); expect(!home().length && !$$(".mst .b").length && $$(".mst")[0].innerText.includes("보기만 할 수 있어요"), "보기만인데 조작 버튼이 있음");
-      if (ph()) { click(`${head} [data-a="mm:more"]`); look("보기만 더 보기"); expect(!labels(".mmn").includes("글자 입력"), "보기만인데 글자 입력이 있음"); }
+      if (ph()) { click(`${head} [data-a="mm:more"]`); look("보기만 더 보기"); expect(!labels(".mmn").some(x => ["글자 입력", "화면 캡처"].includes(x)), "보기만인데 글자 입력이나 화면 캡처가 있음"); }
       show("보기만", { ls, mdv: ["and"] }); look("하나만 보기만"); expect(!$$(`${head} button.mnm`).length, "바꿀 것이 없는데 전환 버튼이 있음");
       for (const mr of ["다시 연결하는 중", "끊김"]) { show(mr, { ls }); expect(home()[0].disabled && $$(".lost").length === 1 && $$(".mst")[0].innerText.includes("14:52까지 받은 화면이에요"), `${mr} 표시가 다름`); }
       click('.mst [data-a="mrc"]'); expect(!home()[0].disabled && !$$(".lost").length, "다시 연결이 안 됨");
@@ -986,6 +986,12 @@ const vault = async ([device, width, height, light]) => {
     click(".srq [data-a=srs]"); gone("저장"); expect($$(".sxb")[0].innerText.trim() === "보안 저장됨 · 원문 비공개", `저장 글 ${$$(".sxb")[0].innerText}`);
     show("AI가 비밀 값을 요청할 때"); type(inputs()[0], secret); inputs()[0].dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); gone("Enter 저장");
     show("AI가 비밀 값을 요청할 때"); type(inputs()[0], secret); click(".srq [data-a=srd]"); gone("거절"); expect($$(".sxb")[0].innerText.trim() === "거절됨", "거절 글");
+    const odd = 'abc&amp;123<"x';
+    show("AI가 비밀 값을 요청할 때"); type(inputs()[0], odd); draw(); expect(inputs()[0].value === odd, `다시 그리면 값이 바뀜 ${inputs()[0].value}`);
+    type(inputs()[0], secret); click(".srq [data-a^=sre]"); S.tab = "st"; draw();
+    const previews = [...document.querySelectorAll("#stage .srf input")];
+    expect(previews.length === 10 && previews.every(e => e.value === "" && !e.dataset.z && e.closest("[inert]")) && !document.querySelector("#stage").innerHTML.includes(secret), `상황 탭에 적던 비밀 값이 보임 ${previews.length}`);
+    S.tab = "job"; draw(); expect(inputs()[0].value === secret, "상황 탭을 다녀오면 적던 값이 사라짐");
     show("비밀 값을 여덟 개 요청할 때"); look("여덟 칸"); expect(inputs().length === 8, `칸 ${inputs().length}개`);
     for (const [t, x] of [["비밀 값 요청이 끝난 뒤", "요청 종료됨"], ["비밀 값을 24시간 안에 넣지 않았을 때", "시간 초과"]]) { show(t); expect($$(".sxb")[0].innerText.trim() === x && !$$(".sxb input, .sxb button").length && box($$(".sxb .adn")[0]).height <= 48, `${t} ${$$(".sxb")[0].innerText}`); }
     for (const t of ["비밀 값을 넣을 권한이 없을 때", "보기만 되는 기기에서 비밀 값 요청을 볼 때", "비밀 값 요청을 지난 기록에서 볼 때", "비밀 값 요청 받기를 껐을 때"]) { show(t); expect($$(".srq p").length === 1 && !$$(".srq input, .srq button").length, `${t} 누를 것이 있음`); }
@@ -998,9 +1004,12 @@ const vault = async ([device, width, height, light]) => {
       const toggle = () => pane().querySelector("[role=switch]");
       expect(toggle().getAttribute("aria-checked") === "false", `${p} 처음부터 켜짐`);
       expect(toggle().disabled === ph(), `${p} 휴대폰 잠금이 다름`);
+      const heads = () => [...pane().querySelectorAll("h3")].map(e => e.innerText.trim());
+      expect(heads().includes("계정") && !heads().includes("이어 쓸 계정") && !/제외됨|남은 계정으로 실행/.test(pane().innerText) && (p !== CX || pane().innerText.includes("결제가 멈춰 쓸 수 없어요")), `${p} 꺼져 있는데 전환하는 것처럼 보임 ${heads()}`);
+      expect(pane().innerText.includes("휴대폰에서 시작한 일은 자동으로 전환하지 않아요") === ph(), `${p} 휴대폰에서 시작한 일 안내`);
       small(`${ph() ? ".log" : ".dock"} .trm`, "구독 약관 허용 범위 내에서 소유자 본인 계정만 자동 전환합니다");
       if (ph()) { Z.v[`apv/${p}//${ART}`] = true; draw(); } else { toggle().click(); }
-      expect(toggle().getAttribute("aria-checked") === "true" && pane().innerText.includes("미리 바꾸기"), `${p} 켜지지 않음`);
+      expect(toggle().getAttribute("aria-checked") === "true" && pane().innerText.includes("미리 바꾸기") && heads().includes("이어 쓸 계정"), `${p} 켜지지 않음`);
       shapes.push([...pane().querySelectorAll(".fs0 *, .trm")].map(e => e.tagName + e.className).join());
       if (ph()) expect(!pane().querySelector(".fs0 button:not(:disabled)"), `${p} 휴대폰에서 눌림`);
       else {
@@ -1016,8 +1025,13 @@ const vault = async ([device, width, height, light]) => {
     expect(badge.closest(".rw").innerText.includes("자동 전환에서 제외됨 · 남은 계정으로 실행") && !$$(".note0.bad").length, "남은 계정이 있는데 막힘으로 보임");
     show("자동 전환할 계정이 남지 않았을 때");
     expect(getComputedStyle($$(".bdg")[0]).color === token("--red") && $$(".note0.bad").length === 1 && !$$(".bdg")[0].closest(".rw").innerText.includes("남은 계정으로 실행"), "남은 계정이 없는데 막힘으로 안 보임");
+    const left = () => $$(`${ph() ? ".log" : ".dock"} .pgx`)[0].innerText.match(/[1-9]\d*% 남음/g);
+    HD.apv(CX); draw(); expect(!left(), `다시 고르니 남은 계정이 생김 ${left()}`);
+    show("쓸 수 있는 계정이 하나도 없을 때"); $$("button").find(e => e.innerText.trim() === "계정 보기").click();
+    expect(S.at === "acauto" && !left() && $$(".note0.bad").length === 1, `남은 계정이 없다더니 남아 있음 ${left()}`);
     show("소유자가 아닌 사람이 자동 전환을 볼 때");
     expect(!$$(`${ph() ? ".log" : ".dock"} .fs0 button:not(:disabled)`).length && $$(".pcn").some(e => e.innerText.includes("소유자만")), "소유자가 아닌데 바꿀 수 있음");
+    for (const p of [CX, CL, CX]) { HD.apv(p); draw(); expect(!$$(`${ph() ? ".log" : ".dock"} .fs0 button:not(:disabled)`).length && $$(".pcn").some(e => e.innerText.includes("소유자만")), `${p}를 다시 고르니 잠금이 풀림`); }
 
     const line = () => {
       const e = $$(".flo")[0], s = getComputedStyle(e), out = [];
@@ -1053,9 +1067,22 @@ const vault = async ([device, width, height, light]) => {
         click('.mir [aria-label="닫기"]'); expect($$(".mtl").length === 3 && S.pan === "live", `${k} 닫으면 세 화면으로 안 돌아옴`);
       }
       expect($$(".mtl.on").length === 3, "켠 화면이 남지 않음");
+      const mine = () => S.me || $$(".mst")[0].innerText.includes("내가 다루는 중");
+      click('[data-a="mop:ios"]'); click(".mst .b"); expect(mine(), "넘겨받지 못함"); click('.mir [aria-label="닫기"]');
+      click('[data-a="mop:and"]'); expect(!mine(), "타일로 바꿨는데 내가 다루는 중");
+      click(".mst .b"); HD.mm("sw"); draw(); click('.mmn [data-a="mlv:ios"]'); expect(S.lv === "ios" && !mine(), "목록으로 바꿨는데 내가 다루는 중");
       show("휴대폰에서 세 화면을 보기만 할 때"); expect(!tiles().length, tiles().join());
       expect($$(".mtl").map(e => e.disabled).join() === "false,false,true", "보기만인데 켤 수 있음");
+      for (const q of ["", "1"]) {
+        S.qm = q; S.qf = +q; draw();
+        const writes = $$('.ovr .acts, .ovr input, .ovr textarea, .ovr .qsw, .ovr .qac, .ovr button.rw, .ovr [data-a^="toast:"], .ovr [data-a^="q"]');
+        expect(!writes.length, `보기만인데 쓰는 버튼이 있음 ${writes.map(e => e.className)}`);
+      }
+      S.qm = ""; S.qf = 0; draw();
       click('[data-a="mop:ios"]'); expect(!$$('.mst .b, [data-a^="mky"]').length, "보기만인데 다룰 수 있음");
+      click('.mir [aria-label="닫기"]'); S.pan = ""; draw();
+      expect($$(".comp textarea, .comp input").length && $$(".comp textarea, .comp input, .comp button").every(e => e.disabled), "보기만인데 입력창이 열림");
+      click('[data-a="sheet:n_c_queue"]'); expect($$(".wqr p").length === 2 && !$$('.wqr button, #wqw').length, "보기만인데 기다리는 말을 보내거나 취소할 수 있음");
     }
     const caught = (t, css, f) => { show(t); const e = document.head.appendChild(document.createElement("style")); e.textContent = css; expect(f().length, `일부러 깨기를 못 잡음 ${css}`); e.remove(); };
     caught("AI가 비밀 값을 요청할 때", ".srq .acts{flex-direction:row-reverse!important;justify-content:flex-start!important}.srq.v .acts{flex-direction:column-reverse!important}", actions);

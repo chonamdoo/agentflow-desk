@@ -1,6 +1,7 @@
 const PK=['out','todo','diff','links','files','live','side','sent','cal','num','hist','info']
 const Z={v:{},al:null,VS:[]}
-const esq=x=>String(x).replace(/"/g,'&quot;')
+const esh=x=>String(x).replace(/"/g,'&quot;')
+const esq=x=>esh(String(x).replace(/&/g,'&amp;').replace(/</g,'&lt;'))
 const reg=o=>Z.VS.push(o)-1
 const val=(k,d)=>k in Z.v?Z.v[k]:d
 const sh=(p,s,h,c='',t='div',x='')=>pt(p,h,c,t,`data-shape="${s}" ${x}`)
@@ -24,7 +25,7 @@ const pc=()=>ph()?sh('note','보기만',`${i('pc',16)}컴퓨터에서 바꿀 수
 const HR=(ic,t,b,L)=>ic?sh('head','얼굴 머리',`${ic}<div><b>${t}</b><p>${b}</p></div>`,'bd'):sh('head','큰 머리',`<h2>${t}</h2>${b?`<p>${b}</p>`:''}${(L||[]).join('')}`,'wel')
 const CK=(t,L,many)=>{if(L.some(x=>x[1].startsWith('zv:'))){const k='ck/'+t+L.map(x=>x[2]).join('/'),v=val(k,L.flatMap((x,n)=>x[0]?[n]:[]));L=L.map((x,n)=>[v.includes(n),'ck:'+reg({k,n,many,v}),...x.slice(2)])}return sh('pick',many?'여러 개 고르기':'하나 고르기',`${t?`<legend>${t}</legend>`:''}${L.map(([on,a,l,s,ic])=>`<button role="${many?'checkbox':'radio'}" aria-checked="${!!on}" data-a="${a}"><i class="${many?'sq':''}">${on?i('ok',16):''}</i>${ic||''}<span>${l}${s?`<small>${s}</small>`:''}</span></button>`).join('')}`,'a-c','fieldset')}
 const FI=(l,x)=>sh('form','적는 칸',`<span>${l}</span>${x}`,'a-f','label')
-const fld=(l,p,k,big)=>FI(l,big?`<textarea data-z="${k||l}" placeholder="${p}">${val(k||l,'')}</textarea>`:`<input data-z="${k||l}" placeholder="${p}" value="${esq(val(k||l,''))}">`)
+const fld=(l,p,k,big)=>FI(l,big?`<textarea data-z="${k||l}" placeholder="${p}">${esq(val(k||l,''))}</textarea>`:`<input data-z="${k||l}" placeholder="${p}" value="${esq(val(k||l,''))}">`)
 const seg=(k,L)=>{const c=val(k,L[0]);return sh('pick','나눠 보기',L.map(x=>`<button data-a="zv:${k}:${x}" aria-pressed="${c==x}">${x}</button>`).join(''),'sgm')}
 const PB=(l,x)=>sh('num','막대',`<span>${l}</span><div class="br"><i style="width:${x}%"></i></div>`,'a-p')
 const BX=(k,h)=>k=='row'?`<div class="a-row ${h.length>2?'gr':''}">${h.join('')}</div>`:k=='list'?`<ul class="a-list">${h.map(x=>`<li>${x}</li>`).join('')}</ul>`:`<div class="a-col">${h.join('')}</div>`
