@@ -162,18 +162,26 @@ pub fn build_slash_suggestions(
     side_chat_disabled_reason: Option<&str>,
     compact_disabled_reason: Option<&str>,
     include_compact: bool,
+    workflow_btw_priority: bool,
 ) -> Vec<SlashSuggestion> {
+    let (btw_description, btw_disabled_reason) = if workflow_btw_priority {
+        ("현재 워크플로우 진행 상태와 막힌 지점을 조회합니다", None)
+    } else {
+        (
+            "메인 스레드를 바꾸지 않고 읽기 전용으로 빠르게 질문합니다",
+            side_chat_disabled_reason.map(ToString::to_string),
+        )
+    };
     let mut host_entries: Vec<SlashSuggestion> = vec![
         to_suggestion(
             SlashCommand {
                 name: "btw".to_string(),
-                description: "메인 스레드를 바꾸지 않고 읽기 전용으로 빠르게 질문합니다"
-                    .to_string(),
+                description: btw_description.to_string(),
                 kind: SlashCommandKind::Command,
                 provider: None,
                 argument_hint: Some("<질문>".to_string()),
             },
-            side_chat_disabled_reason.map(ToString::to_string),
+            btw_disabled_reason,
         ),
         to_suggestion(
             SlashCommand {
@@ -515,6 +523,7 @@ mod tests {
             Some(SIDE_CHAT_NEEDS_REPLY_REASON_KO),
             None,
             true,
+            false,
         );
         let labels: Vec<&str> = all.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(
@@ -533,7 +542,27 @@ mod tests {
         );
         assert_eq!(all[2].disabled_reason, None);
 
-        let skill_only = build_slash_suggestions(&server, "skill:react", None, None, true);
+        let workflow_all = build_slash_suggestions(
+            &server,
+            "",
+            Some(SIDE_CHAT_NEEDS_REPLY_REASON_KO),
+            None,
+            true,
+            true,
+        );
+        assert_eq!(workflow_all[0].label, "/btw");
+        assert_eq!(workflow_all[0].disabled_reason, None);
+        assert_eq!(
+            workflow_all[0].description,
+            "현재 워크플로우 진행 상태와 막힌 지점을 조회합니다"
+        );
+        assert_eq!(workflow_all[1].label, "/side");
+        assert_eq!(
+            workflow_all[1].disabled_reason.as_deref(),
+            Some(SIDE_CHAT_NEEDS_REPLY_REASON_KO)
+        );
+
+        let skill_only = build_slash_suggestions(&server, "skill:react", None, None, true, false);
         assert_eq!(skill_only.len(), 1);
         assert_eq!(skill_only[0].insert, "/skill:react-best-practices");
 

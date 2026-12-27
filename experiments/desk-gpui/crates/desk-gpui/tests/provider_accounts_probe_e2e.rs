@@ -1,16 +1,19 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    AccountAuthState, CreateProviderAccountRequest, DeskClient, DeskConfig, ProviderAccountAuthMode,
+    AccountAuthState, CreateProviderAccountRequest, DeskClient, DeskConfig,
+    ProviderAccountAuthMode, StartSideChatRequest, UpdateProviderAccountRequest,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const TOKEN: &str = "g30-g61-gpui-e2e-token-0123456789abcdef";
 
@@ -48,7 +51,10 @@ fn write_executable(path: &Path, body: &str) {
 }
 
 fn resolve_server_binary() -> PathBuf {
-    if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
+    if let Some(bin) = std::env::var_os("AFDESK_SERVER_BIN")
+        .or_else(|| std::env::var_os("AF_DESK_SERVER_BIN"))
+        .filter(|v| !v.is_empty())
+    {
         return PathBuf::from(bin);
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -357,5 +363,306 @@ async fn subscriptions_are_listed_with_provider_mode_and_label_before_account_ma
                 .all(|row| row.remaining_percent.is_none())
         );
     }
+    server.shutdown();
+}
+
+fn raw_post_json(base_url: &str, path: &str, body: &Value) -> (u16, String) {
+    let host_port = base_url
+        .strip_prefix("http://")
+        .expect("http local base url");
+    let mut stream = TcpStream::connect(host_port).expect("connect local server");
+    let payload = serde_json::to_string(body).expect("serialize request body");
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nhost: {host_port}\r\nauthorization: Bearer {TOKEN}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).expect("write request");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read response");
+    let (head, resp_body) = raw.split_once("\r\n\r\n").expect("http response framing");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("http status code");
+    (status, resp_body.to_string())
+}
+
+fn write_skill(base: &Path, rel_dir: &str, name: &str) {
+    let dir = base.join(rel_dir).join(name);
+    fs::create_dir_all(&dir).expect("mkdir skill");
+    fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: Test skill {name}\n---\n\nBody.\n"),
+    )
+    .expect("write skill");
+}
+
+#[tokio::test]
+async fn real_server_slash_commands_provider_override_and_multi_account_lifecycle() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("af-mac-parity-{}-{nanos}", std::process::id()));
+    let data_dir = root.join("data");
+    let bin_dir = root.join("bin");
+    let fake_home = root.join("home");
+    let proj_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&fake_home).expect("mkdir home");
+    fs::create_dir_all(&proj_dir).expect("mkdir repo");
+    let _guard = TempDirGuard(root.clone());
+
+    write_skill(&proj_dir, ".claude/skills", "proj-claude-only");
+    write_skill(&proj_dir, ".agents/skills", "proj-agents-only");
+
+    let (base_url, mut server) = spawn_isolated_server(&root, &data_dir, &bin_dir, &fake_home);
+    let client =
+        DeskClient::new(DeskConfig::new(&base_url, TOKEN).expect("config")).expect("client");
+
+    let (proj_status, proj_body) = raw_post_json(
+        &base_url,
+        "/api/projects",
+        &json!({
+            "name": "MacParityProj",
+            "path": proj_dir.to_str().expect("proj utf8"),
+        }),
+    );
+    assert!(
+        (200..300).contains(&proj_status),
+        "create project failed: {proj_status} {proj_body}"
+    );
+    let proj_json: Value = serde_json::from_str(&proj_body).expect("project json");
+    let project_id = proj_json["project"]["id"]
+        .as_str()
+        .or_else(|| proj_json["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let proj_claude_cmds = client
+        .list_project_slash_commands(&project_id, Some("claude"))
+        .await
+        .expect("project claude commands");
+    let proj_claude_names: Vec<&str> = proj_claude_cmds.iter().map(|c| c.name.as_str()).collect();
+    assert!(proj_claude_names.contains(&"proj-claude-only"));
+    assert!(!proj_claude_names.contains(&"proj-agents-only"));
+
+    let proj_codex_cmds = client
+        .list_project_slash_commands(&project_id, Some("codex"))
+        .await
+        .expect("project codex commands");
+    let proj_codex_names: Vec<&str> = proj_codex_cmds.iter().map(|c| c.name.as_str()).collect();
+    assert!(proj_codex_names.contains(&"proj-agents-only"));
+    assert!(!proj_codex_names.contains(&"proj-claude-only"));
+
+    let (sess_status, sess_body) = raw_post_json(
+        &base_url,
+        "/api/sessions",
+        &json!({
+            "projectId": project_id,
+            "provider": "claude",
+        }),
+    );
+    assert!(
+        (200..300).contains(&sess_status),
+        "create session failed: {sess_status} {sess_body}"
+    );
+    let sess_json: Value = serde_json::from_str(&sess_body).expect("session json");
+    let session_id = sess_json["id"]
+        .as_str()
+        .or_else(|| sess_json["sessionId"].as_str())
+        .or_else(|| sess_json["session"]["id"].as_str())
+        .expect("session id")
+        .to_string();
+
+    let sess_default_cmds = client
+        .list_session_slash_commands(&session_id, None)
+        .await
+        .expect("session default commands");
+    let sess_default_names: Vec<&str> = sess_default_cmds.iter().map(|c| c.name.as_str()).collect();
+    assert!(sess_default_names.contains(&"proj-claude-only"));
+    assert!(!sess_default_names.contains(&"proj-agents-only"));
+
+    let sess_override_cmds = client
+        .list_session_slash_commands(&session_id, Some("codex"))
+        .await
+        .expect("session codex override commands");
+    let sess_override_names: Vec<&str> =
+        sess_override_cmds.iter().map(|c| c.name.as_str()).collect();
+    assert!(sess_override_names.contains(&"proj-agents-only"));
+    assert!(!sess_override_names.contains(&"proj-claude-only"));
+
+    let bad_provider = client
+        .list_session_slash_commands(&session_id, Some("unsupported-provider-x"))
+        .await;
+    assert!(bad_provider.is_err());
+
+    let bad_turn = client
+        .start_side_chat(
+            &session_id,
+            &StartSideChatRequest {
+                question: Some("check turn boundary".to_string()),
+                turn_id: Some("turn-does-not-exist".to_string()),
+            },
+        )
+        .await;
+    let bad_turn_err = bad_turn.expect_err("invalid turnId must fail closed");
+    assert!(
+        bad_turn_err.to_string().contains("turn_not_found")
+            || bad_turn_err.to_string().contains("404"),
+        "unexpected side-chat error: {bad_turn_err}"
+    );
+
+    let work = client
+        .create_provider_account(&CreateProviderAccountRequest {
+            provider_kind: "claude".to_string(),
+            label: Some("Work Claude".to_string()),
+            display_alias: None,
+            auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+            profile_isolation: Some("isolated_dir".to_string()),
+            api_key: None,
+            endpoint_url: None,
+            default_model: None,
+            default_effort: None,
+        })
+        .await
+        .expect("create work claude");
+    let personal = client
+        .create_provider_account(&CreateProviderAccountRequest {
+            provider_kind: "claude".to_string(),
+            label: Some("Personal Claude".to_string()),
+            display_alias: None,
+            auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+            profile_isolation: Some("isolated_dir".to_string()),
+            api_key: None,
+            endpoint_url: None,
+            default_model: None,
+            default_effort: None,
+        })
+        .await
+        .expect("create personal claude");
+    let codex = client
+        .create_provider_account(&CreateProviderAccountRequest {
+            provider_kind: "codex".to_string(),
+            label: Some("Work Codex".to_string()),
+            display_alias: None,
+            auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+            profile_isolation: Some("isolated_dir".to_string()),
+            api_key: None,
+            endpoint_url: None,
+            default_model: None,
+            default_effort: None,
+        })
+        .await
+        .expect("create work codex");
+
+    let listed = client
+        .list_provider_accounts()
+        .await
+        .expect("list multi accounts");
+    let listed_ids: Vec<&str> = listed
+        .accounts
+        .iter()
+        .map(|a| a.account.id.as_str())
+        .collect();
+    assert!(listed_ids.contains(&work.account.id.as_str()));
+    assert!(listed_ids.contains(&personal.account.id.as_str()));
+    assert!(listed_ids.contains(&codex.account.id.as_str()));
+
+    let reordered = client
+        .reorder_provider_accounts(&[
+            personal.account.id.clone(),
+            work.account.id.clone(),
+            codex.account.id.clone(),
+        ])
+        .await
+        .expect("reorder accounts");
+    let reordered_ids: Vec<&str> = reordered.iter().map(|a| a.account.id.as_str()).collect();
+    let personal_pos = reordered_ids
+        .iter()
+        .position(|id| *id == personal.account.id)
+        .expect("personal present");
+    let work_pos = reordered_ids
+        .iter()
+        .position(|id| *id == work.account.id)
+        .expect("work present");
+    assert!(personal_pos < work_pos);
+
+    let patched_disabled = client
+        .update_provider_account(
+            &personal.account.id,
+            &UpdateProviderAccountRequest {
+                label: None,
+                display_alias: Some(Some("주계정".to_string())),
+                enabled: Some(false),
+                api_key: None,
+                default_model: None,
+                default_effort: None,
+                endpoint_url: None,
+            },
+        )
+        .await
+        .expect("patch disable personal");
+    assert!(!patched_disabled.account.enabled);
+    assert_eq!(
+        patched_disabled.account.display_alias.as_deref(),
+        Some("주계정")
+    );
+
+    let patched_enabled = client
+        .update_provider_account(
+            &personal.account.id,
+            &UpdateProviderAccountRequest {
+                label: None,
+                display_alias: None,
+                enabled: Some(true),
+                api_key: None,
+                default_model: None,
+                default_effort: None,
+                endpoint_url: None,
+            },
+        )
+        .await
+        .expect("patch re-enable personal");
+    assert!(patched_enabled.account.enabled);
+
+    let mut default_map = BTreeMap::new();
+    default_map.insert("claude".to_string(), Some(personal.account.id.clone()));
+    let saved_defaults = client
+        .set_project_default_accounts(&project_id, &default_map)
+        .await
+        .expect("set project default accounts");
+    assert_eq!(
+        saved_defaults["defaultAccounts"]["claude"].as_str(),
+        Some(personal.account.id.as_str())
+    );
+    let snap = client.get_snapshot().await.expect("snapshot");
+    let snap_proj = snap
+        .projects
+        .iter()
+        .find(|p| p.id == project_id)
+        .expect("project in snapshot");
+    assert_eq!(
+        snap_proj.default_accounts.get("claude").map(String::as_str),
+        Some(personal.account.id.as_str())
+    );
+
+    let (auto_status, auto_body) = raw_post_json(
+        &base_url,
+        &format!("/api/sessions/{session_id}/switch-account"),
+        &json!({
+            "accountId": work.account.id,
+            "autoSwitchOnLimit": true,
+        }),
+    );
+    assert_eq!(auto_status, 409, "autoSwitchOnLimit must be rejected");
+    assert!(
+        auto_body.contains("account_auto_switch_forbidden"),
+        "unexpected switch-account error body: {auto_body}"
+    );
+
     server.shutdown();
 }

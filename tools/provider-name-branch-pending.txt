@@ -25,7 +25,7 @@ app/packages/contracts/src/ws.ts 5
 experiments/desk-gpui/crates/desk-gpui/src/backend.rs 3
 experiments/desk-gpui/crates/desk-gpui/src/features/workflows/af_start_modal.rs 2
 experiments/desk-gpui/crates/desk-gpui/src/icons.rs 3
-experiments/desk-gpui/crates/desk-gpui/src/main.rs 4
+experiments/desk-gpui/crates/desk-gpui/src/main.rs 3
 experiments/desk-gpui/crates/desk-gpui/src/mcp_install_modal.rs 1
 experiments/desk-gpui/crates/desk-gpui/src/provider_accounts_view.rs 3
 experiments/desk-gpui/crates/desk-gpui/src/realtime_sync_regressions.rs 3

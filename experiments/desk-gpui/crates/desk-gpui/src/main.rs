@@ -4278,6 +4278,7 @@ impl DeskApp {
             &thread_pane,
             |this, _, _: &thread_pane::ModelPickerSelectionUpdated, cx| {
                 this.sync_thread_model_picker(cx);
+                this.refresh_thread_slash_commands(cx);
             },
         )
         .detach();
@@ -4293,6 +4294,7 @@ impl DeskApp {
                         .expect("draft_models_by_project")
                         .remove(pid);
                     this.sync_thread_model_picker(cx);
+                    this.refresh_thread_slash_commands(cx);
                 }
             },
         )
@@ -8773,13 +8775,25 @@ impl DeskApp {
         });
     }
 
-    fn refresh_thread_slash_commands(&mut self, _cx: &mut Context<Self>) {
+    fn refresh_thread_slash_commands(&mut self, cx: &mut Context<Self>) {
+        let pane_provider = self.thread_pane.read(cx).selected_provider_id();
         if let Some(sid) = self.active_session_id.clone() {
-            let key = format!("session:{sid}");
-            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
-                self.slash_commands_scope_key = Some(key.clone());
-                self.backend.load_session_slash_commands(key, sid);
+            let raw_provider = pane_provider.or_else(|| {
+                self.session_providers_slot
+                    .lock()
+                    .expect("session_providers")
+                    .get(&sid)
+                    .cloned()
+            });
+            let provider = raw_provider
+                .map(|p| normalize_session_provider_id(&self.provider_registry, &p))
+                .filter(|p| !p.is_empty());
+            let key = format!("session:{sid}:{}", provider.as_deref().unwrap_or("default"));
+            if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
+                return;
             }
+            self.slash_commands_scope_key = Some(key.clone());
+            self.backend.load_session_slash_commands(key, sid, provider);
         } else if let Some(pid) = self
             .draft_project_slot
             .lock()
@@ -8787,24 +8801,61 @@ impl DeskApp {
             .clone()
             .or_else(|| self.active_project_id.clone())
         {
-            let provider = self
-                .project_defaults
-                .get(&pid)
-                .and_then(|d| d.provider.clone())
-                .filter(|p| !p.is_empty())
-                .unwrap_or_else(|| "claude".to_string());
-            let key = format!("project:{pid}:{provider}");
-            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
-                self.slash_commands_scope_key = Some(key.clone());
-                self.backend.load_project_slash_commands(key, pid, provider);
+            let raw_provider = self
+                .draft_model_slot
+                .lock()
+                .expect("draft_model")
+                .as_ref()
+                .map(|m| m.provider.clone())
+                .or_else(|| {
+                    self.draft_models_by_project
+                        .lock()
+                        .expect("draft_models_by_project")
+                        .get(&pid)
+                        .map(|m| m.provider.clone())
+                })
+                .or_else(|| {
+                    self.project_defaults
+                        .get(&pid)
+                        .and_then(|d| d.provider.clone())
+                })
+                .or_else(|| self.picker_providers.first().map(|p| p.id.clone()));
+            let provider = raw_provider
+                .map(|p| normalize_session_provider_id(&self.provider_registry, &p))
+                .filter(|p| !p.is_empty());
+            let key = format!("project:{pid}:{}", provider.as_deref().unwrap_or("all"));
+            if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
+                return;
             }
+            self.slash_commands_scope_key = Some(key.clone());
+            self.backend.load_project_slash_commands(key, pid, provider);
         } else {
-            let key = "global".to_string();
-            if self.slash_commands_scope_key.as_deref() != Some(key.as_str()) {
-                self.slash_commands_scope_key = Some(key.clone());
-                self.backend.load_global_slash_commands(key, None);
+            let raw_provider = self
+                .draft_model_slot
+                .lock()
+                .expect("draft_model")
+                .as_ref()
+                .map(|m| m.provider.clone())
+                .or_else(|| {
+                    self.draft_home_model
+                        .lock()
+                        .expect("draft_home_model")
+                        .as_ref()
+                        .map(|m| m.provider.clone())
+                });
+            let provider = raw_provider
+                .map(|p| normalize_session_provider_id(&self.provider_registry, &p))
+                .filter(|p| !p.is_empty());
+            let key = format!("global:{}", provider.as_deref().unwrap_or("all"));
+            if self.slash_commands_scope_key.as_deref() == Some(key.as_str()) {
+                return;
             }
+            self.slash_commands_scope_key = Some(key.clone());
+            self.backend.load_global_slash_commands(key, provider);
         }
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.set_slash_commands(Vec::new(), cx);
+        });
     }
 
     fn navigate_home(&mut self, session_slot: &Arc<Mutex<Option<String>>>, cx: &mut Context<Self>) {
@@ -9771,6 +9822,7 @@ impl DeskApp {
             } => {
                 self.workflow_records = Default::default();
                 self.workflow_drawer = Default::default();
+                self.sync_thread_side_chat_context(cx);
                 self.factory_settings = None;
                 self.factory_settings_busy = false;
                 self.factory_settings_error = None;
@@ -11778,6 +11830,7 @@ impl DeskApp {
                 self.self_improvement_project_state = None;
                 self.workflow_drawer = Default::default();
                 self.workflow_records = Default::default();
+                self.sync_thread_side_chat_context(cx);
                 self.resolved_inbox.clear();
                 self.last_snapshot_inbox.clear();
                 self.last_resolved_inbox_seq = 0;
@@ -14400,6 +14453,7 @@ impl DeskApp {
                 }
                 if self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     self.sync_thread_model_picker(cx);
+                    self.refresh_thread_slash_commands(cx);
                 }
             }
             BackendMsg::SessionModelPatchFailed {
@@ -14430,6 +14484,7 @@ impl DeskApp {
                     self.fail_limit_switch_patch(&session_id, patch_gen, &message, cx);
                 if matched && self.active_session_id.as_deref() == Some(session_id.as_str()) {
                     self.sync_thread_model_picker(cx);
+                    self.refresh_thread_slash_commands(cx);
                     if !is_limit_switch {
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.error_message = Some(message);
@@ -18455,8 +18510,6 @@ impl DeskApp {
         self.project_defaults = project_defaults;
         self.project_paths = project_paths;
         self.sync_pane_workspace_roots(cx);
-        self.sync_thread_side_chat_context(cx);
-        self.refresh_thread_slash_commands(cx);
         if let Some(active_sid) = self.active_session_id.clone() {
             let (repo_label, branch, worktree_path) =
                 self.resolve_workspace_context_for_session(&active_sid);
@@ -18570,6 +18623,8 @@ impl DeskApp {
             self.bench.lock().expect("bench").update_seq(seq);
         }
         self.workflow_records = state.snapshot.map(Into::into).unwrap_or_default();
+        self.sync_thread_side_chat_context(cx);
+        self.refresh_thread_slash_commands(cx);
         cx.notify();
     }
 }

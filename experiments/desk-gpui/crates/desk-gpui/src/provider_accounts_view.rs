@@ -934,7 +934,7 @@ impl ProviderAccountsViewState {
     }
 
     pub fn active_account_ids_by_provider(&self) -> HashMap<String, String> {
-        let mut selected: HashMap<String, (u8, String)> = HashMap::new();
+        let mut selected: HashMap<String, (u8, u32, String)> = HashMap::new();
         for item in &self.accounts {
             if !item.account.enabled
                 || item.account.archived_at.is_some()
@@ -953,17 +953,23 @@ impl ProviderAccountsViewState {
                 _ => continue,
             };
             let provider_key = self.registry.normalize_or_raw(&item.account.provider_kind);
+            let candidate_rank = (tier, item.account.priority, item.account.id.as_str());
             let replace = match selected.get(&provider_key) {
                 None => true,
-                Some((best_tier, _)) => tier < *best_tier,
+                Some((best_tier, best_priority, best_id)) => {
+                    candidate_rank < (*best_tier, *best_priority, best_id.as_str())
+                }
             };
             if replace {
-                selected.insert(provider_key, (tier, item.account.id.clone()));
+                selected.insert(
+                    provider_key,
+                    (tier, item.account.priority, item.account.id.clone()),
+                );
             }
         }
         selected
             .into_iter()
-            .map(|(provider, (_, id))| (provider, id))
+            .map(|(provider, (_, _, id))| (provider, id))
             .collect()
     }
 
@@ -2283,9 +2289,11 @@ fn render_provider_accounts_settings_observed_internal(
                 && let Some(project_id) = state.active_project_id.clone()
                 && acct.enabled
             {
+                let norm_provider = state.registry.normalize_or_raw(&acct.provider_kind);
                 let is_proj_default = state
                     .active_project_default_accounts
                     .get(&acct.provider_kind)
+                    .or_else(|| state.active_project_default_accounts.get(&norm_provider))
                     .map(String::as_str)
                     == Some(acct.id.as_str());
                 let def_cb = on_action.clone();
@@ -4080,6 +4088,35 @@ mod tests {
         assert!(!state.is_active_account("claude-login"));
         assert!(!state.is_active_account("codex-expiring"));
         assert!(!state.is_active_account("gemini-disabled-provider"));
+
+        let mut low_priority = mk_acct(
+            "claude-low-priority",
+            "claude",
+            "Claude Low",
+            AccountAuthState::Ready,
+            true,
+        );
+        low_priority.account.priority = 20;
+        let mut high_priority = mk_acct(
+            "claude-high-priority",
+            "claude",
+            "Claude High",
+            AccountAuthState::Ready,
+            true,
+        );
+        high_priority.account.priority = 5;
+        let unsorted_state = ProviderAccountsViewState {
+            registry: sample_accounts_test_registry(),
+            accounts: vec![low_priority, high_priority],
+            ..Default::default()
+        };
+        assert_eq!(
+            unsorted_state
+                .active_account_ids_by_provider()
+                .get("claude")
+                .map(String::as_str),
+            Some("claude-high-priority")
+        );
     }
 
     #[test]

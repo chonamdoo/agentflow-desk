@@ -4147,13 +4147,21 @@ impl BackendController {
         });
     }
 
-    pub fn load_session_slash_commands(&self, scope_key: String, session_id: String) {
+    pub fn load_session_slash_commands(
+        &self,
+        scope_key: String,
+        session_id: String,
+        provider: Option<String>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            if let Ok(commands) = client.list_session_slash_commands(&session_id).await {
+            if let Ok(commands) = client
+                .list_session_slash_commands(&session_id, provider.as_deref())
+                .await
+            {
                 let _ = tx
                     .send(BackendMsg::SlashCommandsLoaded {
                         scope_key,
@@ -4168,7 +4176,7 @@ impl BackendController {
         &self,
         scope_key: String,
         project_id: String,
-        provider: String,
+        provider: Option<String>,
     ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
@@ -4176,7 +4184,7 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             if let Ok(commands) = client
-                .list_project_slash_commands(&project_id, &provider)
+                .list_project_slash_commands(&project_id, provider.as_deref())
                 .await
             {
                 let _ = tx

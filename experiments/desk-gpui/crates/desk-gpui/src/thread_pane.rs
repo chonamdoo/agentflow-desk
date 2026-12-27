@@ -5396,6 +5396,7 @@ impl ThreadPane {
             self.side_chat_disabled_reason(),
             compact_disabled,
             self.session_id.is_some(),
+            self.workflow_btw_priority,
         );
         let active_ix = if items.is_empty() {
             0
@@ -5513,6 +5514,22 @@ impl ThreadPane {
             self.model_picker.resolved_model = resolved;
             cx.notify();
         }
+    }
+
+    pub fn selected_provider_id(&self) -> Option<String> {
+        self.model_picker
+            .model_selection
+            .as_ref()
+            .map(|sel| sel.provider.as_str())
+            .or_else(|| {
+                self.model_picker
+                    .resolved_model
+                    .as_ref()
+                    .and_then(|res| res.selection.as_ref().map(|sel| sel.provider.as_str()))
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
     }
 
     pub fn effective_resolved_model(&self) -> Option<ResolvedModelSelection> {
@@ -7242,7 +7259,9 @@ impl ThreadPane {
                 }
             }
         }
-        if is_workflow_lookup(self.composer.text()) {
+        if is_workflow_lookup(self.composer.text())
+            && (self.workflow_btw_priority || self.on_side_chat.is_none())
+        {
             cx.emit(InspectWorkflow(self.session_id.clone()));
             return;
         }
@@ -9462,7 +9481,8 @@ impl Render for ThreadPane {
         let has_draft =
             !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
         let turn_active = self.is_turn_active();
-        let lookup = is_workflow_lookup(self.composer.text())
+        let lookup = (is_workflow_lookup(self.composer.text())
+            && (self.workflow_btw_priority || self.on_side_chat.is_none()))
             || parse_side_chat_draft(self.composer.text()).is_some()
             || (is_compact_draft(self.composer.text()) && self.session_id.is_some());
         let send_enabled = lookup || (!turn_active && can_send && has_draft);
@@ -17823,6 +17843,7 @@ mod tests {
             Some(slash_commands::SIDE_CHAT_NEEDS_REPLY_REASON_KO),
             None,
             false,
+            false,
         );
         assert!(
             home_items
@@ -17854,6 +17875,7 @@ mod tests {
             None,
             Some(slash_commands::COMPACT_RUNNING_REASON_KO),
             true,
+            false,
         );
         assert!(
             running_session_items
@@ -17876,6 +17898,7 @@ mod tests {
             Some(slash_commands::SIDE_CHAT_NESTED_REASON_KO),
             None,
             true,
+            false,
         );
         assert_eq!(
             nested_items
@@ -17883,6 +17906,31 @@ mod tests {
                 .find(|s| s.name == "side")
                 .and_then(|s| s.disabled_reason.as_deref()),
             Some(slash_commands::SIDE_CHAT_NESTED_REASON_KO)
+        );
+
+        let workflow_items = slash_commands::build_slash_suggestions(
+            &remote_cmds,
+            "",
+            Some(slash_commands::SIDE_CHAT_NEEDS_REPLY_REASON_KO),
+            None,
+            true,
+            true,
+        );
+        let wf_btw = workflow_items
+            .iter()
+            .find(|s| s.name == "btw")
+            .expect("workflow btw item");
+        assert!(wf_btw.disabled_reason.is_none());
+        assert_eq!(
+            wf_btw.description,
+            "현재 워크플로우 진행 상태와 막힌 지점을 조회합니다"
+        );
+        assert_eq!(
+            workflow_items
+                .iter()
+                .find(|s| s.name == "side")
+                .and_then(|s| s.disabled_reason.as_deref()),
+            Some(slash_commands::SIDE_CHAT_NEEDS_REPLY_REASON_KO)
         );
 
         assert!(is_workflow_lookup("/btw current blocker?"));
