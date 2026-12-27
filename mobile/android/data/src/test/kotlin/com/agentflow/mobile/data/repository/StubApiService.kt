@@ -137,6 +137,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getRecentProjectMaterialKind(projectId: String, binding: HostBinding): Response<ProjectMaterialKindsDto> = unused()
     override suspend fun getAuthStatus(): Response<AuthStatusDto> = Response.success(AuthStatusDto())
     override suspend fun getSnapshot(): Response<SnapshotResponseDto> = Response.success(SnapshotResponseDto())
+    override suspend fun getSnapshotIfNoneMatch(ifNoneMatch: String): Response<SnapshotResponseDto> = getSnapshot()
     override suspend fun getBots(): Response<BotsListResponseDto> = Response.success(BotsListResponseDto())
     override suspend fun getBotsStatus(): Response<BotsStatusDto> = Response.success(BotsStatusDto())
     override suspend fun getBotApprovals(): Response<BotApprovalsResponseDto> =

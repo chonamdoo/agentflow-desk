@@ -569,7 +569,7 @@ class ProjectSessionSubagentViewModelAndUiTest {
         val repo = object : TestProjectSessionRepository {
             override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
                 loadCalls += 1
-                val subagents = if (loadCalls == 1) persistentListOf(observeOnlyChild) else persistentListOf(boundChild)
+                val subagents = if (loadCalls <= 2) persistentListOf(observeOnlyChild) else persistentListOf(boundChild)
                 return Result.success(
                     ProjectSessionDetail(
                         session = ProjectSessionSummary(sessionId = sessionId, projectId = "proj-1", title = "부모", status = "running"),
@@ -588,21 +588,24 @@ class ProjectSessionSubagentViewModelAndUiTest {
             hostRepository = FakeHostRepo(MobileScope.MOBILE_STANDARD.wire),
         )
 
-        vm.openSession("sess-1", "proj")
-        runCurrent()
-        assertEquals(1, loadCalls)
-        assertNull(vm.state.value.subagents.items.single().controlId)
+        try {
+            vm.openSession("sess-1", "proj")
+            runCurrent()
+            assertEquals(1, loadCalls)
+            assertNull(vm.state.value.subagents.items.single().controlId)
 
-        rt.events.emit(DeskRealtimeEvent.Reconnected("ws_connected", 1_000L, hasConnectionId = false))
-        runCurrent()
-        assertEquals(1, loadCalls)
+            rt.events.emit(DeskRealtimeEvent.Reconnected("ws_connected", 1_000L, hasConnectionId = false))
+            runCurrent()
+            assertEquals(2, loadCalls)
+            assertNull(vm.state.value.subagents.items.single().controlId)
 
-        rt.events.emit(DeskRealtimeEvent.Reconnected("ws_connected", 1_500L, hasConnectionId = true))
-        runCurrent()
-        assertEquals(2, loadCalls)
-        assertEquals("ctrl-bound-1", vm.state.value.subagents.items.single().controlId)
-
-        vm.resetConnection()
+            rt.events.emit(DeskRealtimeEvent.Reconnected("ws_connected", 1_500L, hasConnectionId = true))
+            runCurrent()
+            assertEquals(3, loadCalls)
+            assertEquals("ctrl-bound-1", vm.state.value.subagents.items.single().controlId)
+        } finally {
+            vm.resetConnection()
+        }
         assertTrue(vm.state.value.subagents.items.isEmpty())
     }
 

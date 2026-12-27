@@ -413,6 +413,7 @@ class ProjectSessionViewModel internal constructor(
     private var subagentStopEpoch: Long = 0L
     private var hasSeenRealtimeDisconnect: Boolean = false
     private var isRealtimeOpen: Boolean = false
+    private var lastLoadSucceeded: Boolean = false
     private var reportedTodoRevision: Long = 0L
     private var followupsRevision: Long = 0L
 
@@ -766,6 +767,7 @@ class ProjectSessionViewModel internal constructor(
         realtimeJob?.cancel()
         realtimeJob = null
         isRealtimeOpen = false
+        lastLoadSucceeded = false
         workItemsJob?.cancel()
         workItemsJob = null
         workItemsMutationJob?.cancel()
@@ -782,6 +784,7 @@ class ProjectSessionViewModel internal constructor(
         cancelSubagentStopJobs()
         hasSeenRealtimeDisconnect = false
         isRealtimeOpen = false
+        lastLoadSucceeded = false
         subagentCoordinator.reset("")
         starterRequestGuard.invalidate()
         workItemsGeneration += 1L
@@ -848,6 +851,7 @@ class ProjectSessionViewModel internal constructor(
                 cancelSubagentStopJobs()
                 hasSeenRealtimeDisconnect = false
                 isRealtimeOpen = false
+                lastLoadSucceeded = false
                 subagentCoordinator.clearAllControlIds()
             } else {
                 current.subagents
@@ -895,6 +899,7 @@ class ProjectSessionViewModel internal constructor(
             cancelSubagentStopJobs()
             hasSeenRealtimeDisconnect = false
             isRealtimeOpen = false
+            lastLoadSucceeded = false
             val resetSubagents = subagentCoordinator.reset(sessionId)
             starterRequestGuard.invalidate()
             workItemsGeneration += 1L
@@ -976,6 +981,7 @@ class ProjectSessionViewModel internal constructor(
         realtimeJob?.cancel()
         realtimeJob = null
         isRealtimeOpen = false
+        lastLoadSucceeded = false
         workItemsJob?.cancel()
         workItemsJob = null
         workItemsMutationJob?.cancel()
@@ -1051,6 +1057,7 @@ class ProjectSessionViewModel internal constructor(
                 realtimeJob?.cancel()
                 realtimeJob = null
                 isRealtimeOpen = false
+                lastLoadSucceeded = false
                 workItemsJob?.cancel()
                 workItemsJob = null
                 workItemsMutationJob?.cancel()
@@ -1316,10 +1323,57 @@ class ProjectSessionViewModel internal constructor(
                             mutableSecretRequestChanges.tryEmit(SecretRequestChange(sessionId, event))
                         }
                     }
+                    is DeskRealtimeEvent.SessionLifecycleChanged -> {
+                        if (!mutableState.value.isDeleted && (event.sessionId.isEmpty() || event.sessionId == sessionId)) {
+                            val isTurnStart = event.eventType == "agent.turn.started"
+                            val needsRefresh = isTurnStart ||
+                                event.eventType == "session.todo_plan.changed" ||
+                                event.eventType == "session.archived" ||
+                                event.eventType == "session.finished" ||
+                                event.eventType == "session.failed" ||
+                                event.eventType == "session.needs_input" ||
+                                event.eventType == "session.pr_feedback" ||
+                                event.eventType == "message.queued" ||
+                                event.eventType == "message.dequeued" ||
+                                event.eventType == "message.edited" ||
+                                event.eventType == "conflict.resolved" ||
+                                event.eventType == "checkpoint.created" ||
+                                event.eventType.startsWith("session.queue.")
+                            if (needsRefresh) {
+                                loadInternal(
+                                    sessionId = sessionId,
+                                    forcePoll = isTurnStart || isTurnLikelyActive(mutableState.value),
+                                    suppressFailureUi = mutableState.value.messages.isNotEmpty(),
+                                )
+                            }
+                        }
+                    }
+                    is DeskRealtimeEvent.ProviderLimitReached -> {
+                        if (!mutableState.value.isDeleted && (event.sessionId.isEmpty() || event.sessionId == sessionId)) {
+                            loadInternal(
+                                sessionId = sessionId,
+                                forcePoll = false,
+                                suppressFailureUi = mutableState.value.messages.isNotEmpty(),
+                            )
+                        }
+                    }
+                    is DeskRealtimeEvent.WorkspaceDomainUpdated -> {
+                        val currentProjectId = mutableState.value.session?.projectId
+                        val matchesDomain = event.eventType == "git.updated" || event.eventType == "github.updated"
+                        val matchesSession = event.sessionId == null || event.sessionId == sessionId
+                        val matchesProject = event.projectId == null || currentProjectId == null || event.projectId == currentProjectId
+                        if (!mutableState.value.isDeleted && matchesDomain && matchesSession && matchesProject) {
+                            loadInternal(
+                                sessionId = sessionId,
+                                forcePoll = false,
+                                suppressFailureUi = mutableState.value.messages.isNotEmpty(),
+                            )
+                        }
+                    }
                     is DeskRealtimeEvent.Reconnected -> {
                         if (mutableState.value.isDeleted) return@collect
                         isRealtimeOpen = true
-                        if (pollJob?.isActive == true && !isTurnLikelyActive(mutableState.value) && expectActivePollsRemaining == 0) {
+                        if (pollJob?.isActive == true && lastLoadSucceeded && !isTurnLikelyActive(mutableState.value) && expectActivePollsRemaining == 0) {
                             pollJob?.cancel()
                             pollJob = null
                             pollJobIsActiveMode = false
@@ -1350,10 +1404,12 @@ class ProjectSessionViewModel internal constructor(
                                 loadStarterIssuesInternal(sessionId, currentProjectId)
                                 loadNextSessionMemoriesInternal(sessionId, currentProjectId)
                             }
-                        } else if (event.hasConnectionId) {
-                            cancelSubagentStopJobs()
-                            val cleared = subagentCoordinator.clearAllControlIds()
-                            mutableState.value = mutableState.value.copy(subagents = cleared)
+                        } else {
+                            if (event.hasConnectionId) {
+                                cancelSubagentStopJobs()
+                                val cleared = subagentCoordinator.clearAllControlIds()
+                                mutableState.value = mutableState.value.copy(subagents = cleared)
+                            }
                             loadInternal(
                                 sessionId = sessionId,
                                 forcePoll = isTurnLikelyActive(mutableState.value),
@@ -3842,10 +3898,12 @@ class ProjectSessionViewModel internal constructor(
             }
             when (outcome) {
                 LoadOutcome.APPLIED -> {
+                    lastLoadSucceeded = true
                     val isActiveTurn = mutableState.value.session?.isActiveTurn == true
                     ensurePolling(sessionId, forceActive = forcePoll || isActiveTurn)
                 }
                 LoadOutcome.FAILED -> {
+                    lastLoadSucceeded = false
                     ensurePolling(sessionId, forceActive = forcePoll)
                 }
                 LoadOutcome.SUPERSEDED -> Unit
@@ -4130,7 +4188,7 @@ class ProjectSessionViewModel internal constructor(
         if (forceActive && expectActivePollsRemaining == 0) {
             expectActivePollsRemaining = 1
         }
-        if (isRealtimeOpen && !desiredActiveMode) {
+        if (isRealtimeOpen && lastLoadSucceeded && !desiredActiveMode) {
             pollJob?.cancel()
             pollJob = null
             pollJobIsActiveMode = false
@@ -4148,7 +4206,7 @@ class ProjectSessionViewModel internal constructor(
             try {
                 while (isActive && visibleSessionId == sessionId && mutableState.value.sessionId == sessionId) {
                     val isTurnActive = expectActivePollsRemaining > 0 || isTurnLikelyActive(mutableState.value)
-                    if (isRealtimeOpen && !isTurnActive) {
+                    if (isRealtimeOpen && lastLoadSucceeded && !isTurnActive) {
                         break
                     }
                     val useActiveInterval = isTurnActive && activePolls < maxActivePolls
@@ -4172,6 +4230,7 @@ class ProjectSessionViewModel internal constructor(
                     val suppressFailureUi = consecutiveFailures + 1 < MAX_SILENT_POLL_FAILURES
                     when (fetchSessionDetail(sessionId, suppressFailureUi = suppressFailureUi)) {
                         LoadOutcome.APPLIED -> {
+                            lastLoadSucceeded = true
                             consecutiveFailures = 0
                             val nowActive = mutableState.value.session?.isActiveTurn == true
                             if (nowActive) {
@@ -4187,6 +4246,7 @@ class ProjectSessionViewModel internal constructor(
                             consecutiveFailures = 0
                         }
                         LoadOutcome.FAILED -> {
+                            lastLoadSucceeded = false
                             consecutiveFailures += 1
                         }
                     }

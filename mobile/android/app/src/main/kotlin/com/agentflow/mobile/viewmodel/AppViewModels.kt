@@ -222,6 +222,8 @@ class HomeViewModel internal constructor(
     private val onSyncHostDevice: suspend (HostProfile) -> Unit = {},
     private val onReachabilityChanged: (HostProfile?, Boolean) -> Unit = { _, _ -> },
     private val realtimeRepository: DeskRealtimeRepository? = null,
+    private val safetyPollIntervalMs: Long = SAFETY_POLL_INTERVAL_MS,
+    private val eventRefreshDebounceMs: Long = EVENT_REFRESH_DEBOUNCE_MS,
 ) : ViewModel() {
 
     @Inject
@@ -294,12 +296,29 @@ class HomeViewModel internal constructor(
 
     private val isForeground = MutableStateFlow(true)
     private val isRealtimeOpen = MutableStateFlow(false)
-    private var hasSeenRealtimeDisconnect = false
+    private val lastRefreshSucceeded = MutableStateFlow(false)
+    private val canSlowPoll = MutableStateFlow(false)
     private var wasForeground = isForeground.value
     private var pollJob: Job? = null
     private var realtimeJob: Job? = null
+    private var eventRefreshJob: Job? = null
     private var deviceSyncJob: Job? = null
     private var lastSyncedHost: HostProfile? = null
+
+    private fun updateCanSlowPoll() {
+        canSlowPoll.value = isRealtimeOpen.value && lastRefreshSucceeded.value
+    }
+
+    private fun scheduleEventRefresh(host: HostProfile) {
+        eventRefreshJob?.cancel()
+        eventRefreshJob = viewModelScope.launch {
+            if (eventRefreshDebounceMs > 0L) {
+                delay(eventRefreshDebounceMs)
+            }
+            if (!isActive || sessionExpiry.isExpired(host) || host != hostRepository.activeProfile.value) return@launch
+            refreshNow(forceFresh = true)
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -321,8 +340,11 @@ class HomeViewModel internal constructor(
                 pollJob = null
                 realtimeJob?.cancel()
                 realtimeJob = null
+                eventRefreshJob?.cancel()
+                eventRefreshJob = null
                 isRealtimeOpen.value = false
-                hasSeenRealtimeDisconnect = false
+                lastRefreshSucceeded.value = false
+                updateCanSlowPoll()
                 if (host == null) {
                     deviceSyncJob?.cancel()
                     deviceSyncJob = null
@@ -364,18 +386,37 @@ class HomeViewModel internal constructor(
                         rt.observePersonalEvents().collect { event ->
                             when (event) {
                                 is DeskRealtimeEvent.Reconnected -> {
-                                    val shouldRefresh = hasSeenRealtimeDisconnect || event.sameConnection || event.reason != "ws_connected"
-                                    hasSeenRealtimeDisconnect = false
                                     isRealtimeOpen.value = true
-                                    if (shouldRefresh && !sessionExpiry.isExpired(host)) {
-                                        refreshNow()
+                                    updateCanSlowPoll()
+                                    if (!sessionExpiry.isExpired(host)) {
+                                        refreshNow(forceFresh = true)
                                     }
                                 }
                                 is DeskRealtimeEvent.Disconnected,
                                 is DeskRealtimeEvent.PersonalAccessRevoked,
                                 -> {
-                                    hasSeenRealtimeDisconnect = true
                                     isRealtimeOpen.value = false
+                                    updateCanSlowPoll()
+                                }
+                                is DeskRealtimeEvent.SessionUpdated,
+                                is DeskRealtimeEvent.SessionDeleted,
+                                is DeskRealtimeEvent.SessionLifecycleChanged,
+                                is DeskRealtimeEvent.AgentTurnTerminal,
+                                is DeskRealtimeEvent.SessionToolApprovalsChanged,
+                                is DeskRealtimeEvent.BotApprovalsChanged,
+                                is DeskRealtimeEvent.BotUpdated,
+                                is DeskRealtimeEvent.BotPageUpdated,
+                                is DeskRealtimeEvent.EstopChanged,
+                                is DeskRealtimeEvent.InboxChanged,
+                                is DeskRealtimeEvent.ProjectUpdated,
+                                is DeskRealtimeEvent.WorkspaceDomainUpdated,
+                                is DeskRealtimeEvent.SettingsUpdated,
+                                is DeskRealtimeEvent.ProvidersUpdated,
+                                is DeskRealtimeEvent.SwarmBatchUpdated,
+                                -> {
+                                    if (!sessionExpiry.isExpired(host)) {
+                                        scheduleEventRefresh(host)
+                                    }
                                 }
                                 else -> Unit
                             }
@@ -383,21 +424,28 @@ class HomeViewModel internal constructor(
                     }
                 }
                 pollJob = viewModelScope.launch {
-                    refreshNow()
+                    refreshNow(forceFresh = false)
                     if (sessionExpiry.isExpired(host)) return@launch
                     while (isActive) {
-                        if (isRealtimeOpen.value) {
-                            isRealtimeOpen.first { !it }
-                            if (!isActive || sessionExpiry.isExpired(host)) break
-                            refreshNow()
-                            if (sessionExpiry.isExpired(host)) break
-                        } else {
-                            delay(pollIntervalMs)
-                            if (!isActive || sessionExpiry.isExpired(host)) break
-                            if (!isRealtimeOpen.value) {
-                                refreshNow()
+                        val wasOpen = isRealtimeOpen.value
+                        val waitMs = if (canSlowPoll.value) safetyPollIntervalMs else pollIntervalMs
+                        val stateFlipped = withTimeoutOrNull(waitMs) {
+                            if (canSlowPoll.value) {
+                                canSlowPoll.first { !it }
+                            } else {
+                                canSlowPoll.first { it }
+                            }
+                            true
+                        } ?: false
+                        if (!isActive || sessionExpiry.isExpired(host)) break
+                        if (stateFlipped) {
+                            if (wasOpen && !isRealtimeOpen.value) {
+                                refreshNow(forceFresh = true)
                                 if (sessionExpiry.isExpired(host)) break
                             }
+                        } else {
+                            refreshNow(forceFresh = false)
+                            if (sessionExpiry.isExpired(host)) break
                         }
                     }
                 }
@@ -429,24 +477,28 @@ class HomeViewModel internal constructor(
     }
 
     fun refresh() {
-        viewModelScope.launch { refreshNow() }
+        viewModelScope.launch { refreshNow(forceFresh = true) }
     }
 
     private var refreshGeneration = 0L
 
-    private suspend fun refreshNow() {
+    private suspend fun refreshNow(forceFresh: Boolean = false) {
         val host = hostRepository.activeProfile.value ?: return
         if (sessionExpiry.isExpired(host)) return
         val generation = ++refreshGeneration
         mutableState.value = HomeReducer.reduce(mutableState.value, HomeUiIntent.Refresh).state
-        val result = loadHomeDashboard()
+        val result = loadHomeDashboard(forceFresh = forceFresh)
         if (host != hostRepository.activeProfile.value || host != mutableState.value.activeHost) return
         if (result.exceptionOrNull() is UnauthorizedSessionException) {
+            lastRefreshSucceeded.value = false
+            updateCanSlowPoll()
             sessionExpiry.expire(host)
             return
         }
         if (generation != refreshGeneration || sessionExpiry.isExpired(host)) return
         result.onSuccess { snapshot ->
+                lastRefreshSucceeded.value = true
+                updateCanSlowPoll()
                 mutableState.value = HomeReducer.reduce(
                     mutableState.value,
                     HomeUiIntent.SnapshotLoaded(snapshot),
@@ -454,6 +506,8 @@ class HomeViewModel internal constructor(
                 onSnapshotAlerts(snapshot)
             }
             .onFailure { error ->
+                lastRefreshSucceeded.value = false
+                updateCanSlowPoll()
                 onReachabilityChanged(host, false)
                 dispatch(HomeUiIntent.LoadFailed(error.message ?: "상태를 불러오지 못했습니다"))
             }
@@ -468,6 +522,8 @@ class HomeViewModel internal constructor(
 
     internal companion object {
         const val POLL_INTERVAL_MS = 15_000L
+        const val SAFETY_POLL_INTERVAL_MS = 120_000L
+        const val EVENT_REFRESH_DEBOUNCE_MS = 300L
 
         internal fun alertNewApprovals(
             approvals: List<BotApprovalItem>,

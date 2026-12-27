@@ -28,6 +28,7 @@ import com.agentflow.mobile.core.network.dto.EstopRequestDto
 import com.agentflow.mobile.core.network.dto.IssueBotTicketRequestDto
 import com.agentflow.mobile.core.network.dto.ResolveInboxRequestDto
 import com.agentflow.mobile.core.network.dto.SignedTicketDispatchRequestDto
+import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.CompletionCheckMapper
@@ -55,101 +56,246 @@ import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.usecase.GenUiThread
 import java.io.IOException
+import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.serialization.SerializationException
 
-internal class SharedSnapshotFetcher<K : Any, V> {
+internal class SharedSnapshotFetcher<K : Any, C, V>(
+    private val workScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+    private val maxCacheEntries: Int = MAX_ETAG_CACHE_ENTRIES,
+) {
+    private class CachedEntry<C>(
+        val etag: String,
+        val value: C,
+    )
+
     private class Flight<K : Any, V>(
         val key: K,
-        val generation: Long,
+        val epoch: Long,
         val deferred: CompletableDeferred<Result<V>> = CompletableDeferred(),
+        var waiterCount: Int = 0,
+        var job: Job? = null,
+        var cancelled: Boolean = false,
     )
 
     private val lock = Any()
+    private val etagCache = LinkedHashMap<K, CachedEntry<C>>(maxCacheEntries, 0.75f, true)
     private var activeFlight: Flight<K, V>? = null
-    private var currentGeneration: Long = 0L
+    private var currentEpoch: Long = 0L
 
     fun invalidate() {
         synchronized(lock) {
-            currentGeneration += 1L
+            currentEpoch += 1L
             activeFlight = null
+            etagCache.clear()
+        }
+    }
+
+    fun currentEpoch(): Long = synchronized(lock) { currentEpoch }
+
+    fun cachedEntryCount(): Int = synchronized(lock) { etagCache.size }
+
+    fun readCachedEtag(key: K, expectedEpoch: Long): String? = synchronized(lock) {
+        if (currentEpoch != expectedEpoch) return@synchronized null
+        etagCache[key]?.etag
+    }
+
+    fun readCachedValue(key: K, expectedEpoch: Long): C? = synchronized(lock) {
+        if (currentEpoch != expectedEpoch) return@synchronized null
+        etagCache[key]?.value
+    }
+
+    fun storeEtag(key: K, expectedEpoch: Long, etag: String, value: C) {
+        val cleanEtag = etag.trim()
+        if (cleanEtag.isEmpty()) return
+        synchronized(lock) {
+            if (currentEpoch != expectedEpoch) return
+            etagCache[key] = CachedEntry(etag = cleanEtag, value = value)
+            while (etagCache.size > maxCacheEntries) {
+                val eldest = etagCache.entries.iterator()
+                if (!eldest.hasNext()) break
+                eldest.next()
+                eldest.remove()
+            }
+        }
+    }
+
+    fun clearEtagEntry(key: K) {
+        synchronized(lock) {
+            etagCache.remove(key)
         }
     }
 
     suspend fun fetch(
         key: K,
-        block: suspend () -> Result<V>,
+        forceFresh: Boolean = false,
+        block: suspend (flightEpoch: Long) -> Result<V>,
     ): Result<V> {
-        while (true) {
-            val existing: Flight<K, V>?
-            val leader: Flight<K, V>?
-            synchronized(lock) {
-                val current = activeFlight
-                if (current != null && current.key == key && current.generation == currentGeneration) {
-                    existing = current
-                    leader = null
-                } else {
-                    if (current != null && current.key != key) {
-                        currentGeneration += 1L
-                        activeFlight = null
-                    }
-                    val created = Flight<K, V>(key = key, generation = currentGeneration)
-                    activeFlight = created
-                    existing = null
-                    leader = created
+        val flight: Flight<K, V>
+        val shouldLaunch: Boolean
+        synchronized(lock) {
+            val current = activeFlight
+            if (!forceFresh && current != null && !current.cancelled && !current.deferred.isCompleted &&
+                current.key == key && current.epoch == currentEpoch
+            ) {
+                current.waiterCount += 1
+                flight = current
+                shouldLaunch = false
+            } else {
+                if (forceFresh || (current != null && current.key != key)) {
+                    currentEpoch += 1L
+                    activeFlight = null
                 }
-            }
-            if (existing != null) {
-                return try {
-                    existing.deferred.await()
-                } catch (ce: CancellationException) {
-                    if (!currentCoroutineContext().isActive) throw ce
-                    continue
-                }
-            }
-            val created = leader!!
-            return try {
-                val result = block()
-                synchronized(lock) {
-                    if (activeFlight === created) {
-                        activeFlight = null
-                    }
-                }
-                created.deferred.complete(result)
-                result
-            } catch (ce: CancellationException) {
-                synchronized(lock) {
-                    if (activeFlight === created) {
-                        activeFlight = null
-                    }
-                }
-                created.deferred.cancel(ce)
-                throw ce
-            } catch (t: Throwable) {
-                val failure = Result.failure<V>(t)
-                synchronized(lock) {
-                    if (activeFlight === created) {
-                        activeFlight = null
-                    }
-                }
-                created.deferred.complete(failure)
-                failure
+                val created = Flight<K, V>(
+                    key = key,
+                    epoch = currentEpoch,
+                    waiterCount = 1,
+                )
+                activeFlight = created
+                flight = created
+                shouldLaunch = true
             }
         }
+        if (shouldLaunch) {
+            val launched = workScope.launch {
+                val outcome = try {
+                    block(flight.epoch)
+                } catch (ce: CancellationException) {
+                    synchronized(lock) {
+                        if (activeFlight === flight) {
+                            activeFlight = null
+                        }
+                    }
+                    flight.deferred.cancel(ce)
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+                synchronized(lock) {
+                    if (activeFlight === flight) {
+                        activeFlight = null
+                    }
+                }
+                flight.deferred.complete(outcome)
+            }
+            val cancelNow = synchronized(lock) {
+                flight.job = launched
+                flight.cancelled
+            }
+            if (cancelNow) {
+                launched.cancel()
+            }
+        }
+        return try {
+            flight.deferred.await()
+        } catch (ce: CancellationException) {
+            val jobToCancel: Job?
+            synchronized(lock) {
+                flight.waiterCount = (flight.waiterCount - 1).coerceAtLeast(0)
+                if (flight.waiterCount == 0 && !flight.deferred.isCompleted && !flight.cancelled) {
+                    flight.cancelled = true
+                    if (activeFlight === flight) {
+                        activeFlight = null
+                    }
+                    jobToCancel = flight.job
+                } else {
+                    jobToCancel = null
+                }
+            }
+            if (jobToCancel != null) {
+                jobToCancel.cancel(ce)
+                flight.deferred.cancel(ce)
+            }
+            throw ce
+        }
+    }
+
+    companion object {
+        const val MAX_ETAG_CACHE_ENTRIES: Int = 4
+    }
+}
+
+@Singleton
+class SnapshotRequestCoordinator internal constructor(
+    registry: ActiveHostRegistry?,
+    workScope: CoroutineScope,
+) {
+    @Inject
+    constructor(registry: ActiveHostRegistry) : this(
+        registry = registry,
+        workScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    )
+
+    constructor() : this(
+        registry = null,
+        workScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+    )
+
+    internal data class SnapshotCacheKey(
+        val hostKey: HostSessionKey,
+        val scope: String,
+        val tokenHash: String,
+        val url: String,
+    )
+
+    internal val fetcher = SharedSnapshotFetcher<SnapshotCacheKey, SnapshotResponseDto, DeskSnapshot>(
+        workScope = workScope,
+    )
+
+    init {
+        registry?.addInvalidationListener {
+            invalidateAll()
+        }
+    }
+
+    fun invalidateAll() {
+        fetcher.invalidate()
+    }
+
+    fun invalidateForMutation() {
+        fetcher.invalidate()
+    }
+
+    internal fun buildKey(host: HostProfile, bearerToken: String?, url: String = SNAPSHOT_URL_PATH): SnapshotCacheKey =
+        SnapshotCacheKey(
+            hostKey = host.toSessionKey(),
+            scope = host.scope,
+            tokenHash = hashToken(bearerToken),
+            url = url,
+        )
+
+    private fun hashToken(token: String?): String {
+        if (token.isNullOrEmpty()) return ""
+        val digest = MessageDigest.getInstance("SHA-256").digest(token.toByteArray(Charsets.UTF_8))
+        return buildString(digest.size * 2) {
+            for (byte in digest) {
+                val value = byte.toInt() and 0xFF
+                append(HEX_CHARS[value ushr 4])
+                append(HEX_CHARS[value and 0x0F])
+            }
+        }
+    }
+
+    companion object {
+        const val SNAPSHOT_URL_PATH: String = "/api/snapshot"
+        private const val HEX_CHARS: String = "0123456789abcdef"
     }
 }
 
@@ -159,18 +305,21 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
     private val apiService: AgentFlowApiService,
     private val approvalFeedStore: ApprovalFeedStateStore,
     private val dispatchLedger: ApprovalDispatchLedger,
+    private val snapshotCoordinator: SnapshotRequestCoordinator,
 ) : DeskSnapshotRepository {
 
-    private data class SnapshotFlightKey(
-        val sessionKey: HostSessionKey,
-        val scope: String,
-        val bearerToken: String?,
-    ) {
-        override fun toString(): String =
-            "SnapshotFlightKey(sessionKey=$sessionKey, scope=$scope, hasToken=${!bearerToken.isNullOrBlank()})"
-    }
-
-    private val snapshotFetcher = SharedSnapshotFetcher<SnapshotFlightKey, DeskSnapshot>()
+    constructor(
+        hostRepository: HostConnectionRepository,
+        apiService: AgentFlowApiService,
+        approvalFeedStore: ApprovalFeedStateStore,
+        dispatchLedger: ApprovalDispatchLedger,
+    ) : this(
+        hostRepository = hostRepository,
+        apiService = apiService,
+        approvalFeedStore = approvalFeedStore,
+        dispatchLedger = dispatchLedger,
+        snapshotCoordinator = SnapshotRequestCoordinator(),
+    )
 
     constructor(
         hostRepository: HostConnectionRepository,
@@ -180,7 +329,14 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
         apiService = apiService,
         approvalFeedStore = ApprovalFeedStateStore(),
         dispatchLedger = ApprovalDispatchLedger(),
+        snapshotCoordinator = SnapshotRequestCoordinator(),
     )
+
+    internal fun invalidateForHostChange() {
+        snapshotCoordinator.invalidateAll()
+    }
+
+    internal fun cachedEtagCount(): Int = snapshotCoordinator.fetcher.cachedEntryCount()
 
     override suspend fun dismissInboxItems(ids: List<String>): Result<InboxDismissResult> = runSuspendCatching {
         val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
@@ -202,10 +358,13 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
             }
             throw IllegalStateException(err?.message?.takeIf { it.isNotBlank() } ?: fallback)
         }
+        snapshotCoordinator.invalidateForMutation()
         InboxDismissResult(updated = body.updated, skippedAfIds = body.skippedAfIds)
     }
 
-    override suspend fun fetchSnapshot(): Result<DeskSnapshot> {
+    override suspend fun fetchSnapshot(): Result<DeskSnapshot> = fetchSnapshot(forceFresh = false)
+
+    override suspend fun fetchSnapshot(forceFresh: Boolean): Result<DeskSnapshot> {
         val requestHost = hostRepository.activeProfile.value
             ?: return Result.failure(HostNotConnectedException())
         val bearerToken = hostRepository.activeBearerToken()
@@ -218,23 +377,29 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
         }
         val finalHost = hostRepository.activeProfile.value
             ?: return Result.failure(HostNotConnectedException())
-        val flightKey = SnapshotFlightKey(
-            sessionKey = finalHost.toSessionKey(),
-            scope = finalHost.scope,
-            bearerToken = if (finalHost == verifiedHost) effectiveToken else hostRepository.activeBearerToken(),
-        )
-        return snapshotFetcher.fetch(flightKey) {
-            fetchSnapshotNetwork(finalHost)
+        val finalToken = if (finalHost == verifiedHost) effectiveToken else hostRepository.activeBearerToken()
+        val cacheKey = snapshotCoordinator.buildKey(finalHost, finalToken)
+        return snapshotCoordinator.fetcher.fetch(cacheKey, forceFresh = forceFresh) { flightEpoch ->
+            fetchSnapshotNetwork(finalHost, cacheKey, flightEpoch)
         }
     }
 
-    private suspend fun fetchSnapshotNetwork(requestHost: HostProfile): Result<DeskSnapshot> {
+    private suspend fun fetchSnapshotNetwork(
+        requestHost: HostProfile,
+        cacheKey: SnapshotRequestCoordinator.SnapshotCacheKey,
+        flightEpoch: Long,
+    ): Result<DeskSnapshot> {
         val sessionKey = requestHost.toSessionKey()
         val generation = approvalFeedStore.nextGeneration()
         val ledgerGeneration = dispatchLedger.currentGeneration()
         return try {
-            val snapRes = try {
-                apiService.getSnapshot()
+            val cachedEtag = snapshotCoordinator.fetcher.readCachedEtag(cacheKey, flightEpoch)
+            val initialRes = try {
+                if (cachedEtag != null) {
+                    apiService.getSnapshotIfNoneMatch(cachedEtag)
+                } else {
+                    apiService.getSnapshot()
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (io: IOException) {
@@ -271,13 +436,29 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 )
                 throw arg
             }
+            val resolvedBodyFromNotModified: SnapshotResponseDto?
+            val snapRes: retrofit2.Response<SnapshotResponseDto>
+            if (initialRes.code() == 304 && cachedEtag != null) {
+                val cachedBody = snapshotCoordinator.fetcher.readCachedValue(cacheKey, flightEpoch)
+                if (cachedBody != null) {
+                    resolvedBodyFromNotModified = cachedBody
+                    snapRes = initialRes
+                } else {
+                    resolvedBodyFromNotModified = null
+                    snapRes = apiService.getSnapshot()
+                }
+            } else {
+                resolvedBodyFromNotModified = null
+                snapRes = initialRes
+            }
             if (snapRes.code() == 401) {
+                snapshotCoordinator.invalidateAll()
                 if (isStillActiveHost(requestHost)) {
                     approvalFeedStore.clearForSession(sessionKey)
                 }
                 throw UnauthorizedSessionException()
             }
-            if (!snapRes.isSuccessful) {
+            if (resolvedBodyFromNotModified == null && !snapRes.isSuccessful) {
                 val message = "스냅샷 조회 실패 (HTTP ${snapRes.code()})"
                 recordFeedIfActive(
                     requestHost = requestHost,
@@ -291,7 +472,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                 )
                 throw IllegalStateException(message)
             }
-            val snapBody = snapRes.body() ?: run {
+            val snapBody = resolvedBodyFromNotModified ?: snapRes.body() ?: run {
                 val message = "스냅샷 본문이 비어 있습니다"
                 recordFeedIfActive(
                     requestHost = requestHost,
@@ -304,6 +485,12 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     ),
                 )
                 throw IllegalStateException(message)
+            }
+            if (resolvedBodyFromNotModified == null && snapRes.isSuccessful) {
+                val responseEtag = snapRes.headers()["ETag"]?.trim()?.takeIf { it.isNotEmpty() }
+                if (responseEtag != null && isStillActiveHost(requestHost)) {
+                    snapshotCoordinator.fetcher.storeEtag(cacheKey, flightEpoch, responseEtag, snapBody)
+                }
             }
             val (botsRes, approvalFeedState, approvalsBody, statusRes, roomsRes) = coroutineScope {
                 val botsDeferred = async { runSuspendCatching { apiService.getBots() }.getOrNull() }
@@ -416,6 +603,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     ?: "알림을 처리하지 못했어요. (HTTP ${response.code()})",
             )
         }
+        snapshotCoordinator.invalidateForMutation()
     }
 
     private data class SnapshotReads(
@@ -521,7 +709,21 @@ class ApprovalRepositoryImpl @Inject constructor(
     private val apiService: AgentFlowApiService,
     private val signer: BiometricSigner,
     private val dispatchLedger: ApprovalDispatchLedger,
+    private val snapshotCoordinator: SnapshotRequestCoordinator,
 ) : ApprovalRepository {
+
+    constructor(
+        hostRepository: HostConnectionRepository,
+        apiService: AgentFlowApiService,
+        signer: BiometricSigner,
+        dispatchLedger: ApprovalDispatchLedger,
+    ) : this(
+        hostRepository = hostRepository,
+        apiService = apiService,
+        signer = signer,
+        dispatchLedger = dispatchLedger,
+        snapshotCoordinator = SnapshotRequestCoordinator(),
+    )
 
     constructor(
         hostRepository: HostConnectionRepository,
@@ -532,6 +734,7 @@ class ApprovalRepositoryImpl @Inject constructor(
         apiService = apiService,
         signer = signer,
         dispatchLedger = ApprovalDispatchLedger(),
+        snapshotCoordinator = SnapshotRequestCoordinator(),
     )
 
     override suspend fun resolveApproval(decision: ApprovalDecision): Result<ApprovalOutcome> {
@@ -569,7 +772,13 @@ class ApprovalRepositoryImpl @Inject constructor(
                 ),
             )
         }
-        decision.stoppedRun?.let { return cancelStoppedRun(apiService, dispatchLedger, decision, it) }
+        decision.stoppedRun?.let { stopped ->
+            return cancelStoppedRun(apiService, dispatchLedger, decision, stopped).also { res ->
+                if (res.getOrNull()?.accepted == true) {
+                    snapshotCoordinator.invalidateForMutation()
+                }
+            }
+        }
         val normalizedDigest = decision.payloadSha256.trim().lowercase()
         if (!SHA256_HEX_REGEX.matches(normalizedDigest) || decision.policyEpoch < 1) {
             dispatchLedger.recordBlockedBeforeDispatch(
@@ -754,6 +963,7 @@ class ApprovalRepositoryImpl @Inject constructor(
                     expectedGeneration = flightGeneration,
                 )
                 flightSettled = true
+                snapshotCoordinator.invalidateForMutation()
                 Result.success(
                     ApprovalOutcome(
                         approvalId = decision.approvalId,
@@ -1024,12 +1234,20 @@ class EstopRepositoryImpl @Inject constructor(
     private val apiService: AgentFlowApiService,
     private val registry: ActiveHostRegistry,
     private val sessionExpiry: SessionExpiry,
+    private val snapshotCoordinator: SnapshotRequestCoordinator,
 ) : EstopRepository {
+
+    constructor(
+        hostRepository: HostConnectionRepository,
+        apiService: AgentFlowApiService,
+        registry: ActiveHostRegistry,
+        sessionExpiry: SessionExpiry,
+    ) : this(hostRepository, apiService, registry, sessionExpiry, SnapshotRequestCoordinator())
 
     internal constructor(
         hostRepository: HostConnectionRepository,
         apiService: AgentFlowApiService,
-    ) : this(hostRepository, apiService, ActiveHostRegistry(), SessionExpiry())
+    ) : this(hostRepository, apiService, ActiveHostRegistry(), SessionExpiry(), SnapshotRequestCoordinator())
 
     override suspend fun engage(reason: String): Result<EstopState> = runSuspendCatching {
         val (host, endpoint) = requireHostSession()
@@ -1040,6 +1258,7 @@ class EstopRepositoryImpl @Inject constructor(
         }
         val body = response.body()
         if (response.isSuccessful && body != null) {
+            snapshotCoordinator.invalidateForMutation()
             EstopState(active = body.estop, updatedAtEpochMs = System.currentTimeMillis())
         } else {
             throw IllegalStateException(estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 봇 멈춤 요청 실패"))
@@ -1075,7 +1294,7 @@ class EstopRepositoryImpl @Inject constructor(
         }
         val body = response.body()
         if (response.isSuccessful && body != null) {
-            // The host's answer is the only proof: it reports estop=false once it actually released.
+            snapshotCoordinator.invalidateForMutation()
             EstopState(active = body.estop, updatedAtEpochMs = System.currentTimeMillis())
         } else {
             throw IllegalStateException(estopFailure(response.code(), parseApiError(response.errorBody()?.string())?.code, "전체 봇 멈춤 해제 요청 실패"))

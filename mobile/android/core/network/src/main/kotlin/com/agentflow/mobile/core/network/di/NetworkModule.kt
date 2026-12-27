@@ -1,6 +1,5 @@
 package com.agentflow.mobile.core.network.di
 
-import android.content.Context
 import com.agentflow.mobile.core.agui.AgUiSseClient
 import com.agentflow.mobile.core.network.api.AccountManagementApi
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
@@ -24,14 +23,11 @@ import com.agentflow.mobile.core.network.realtime.LiveSurfaceWsClient
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
-import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
-import java.io.File
 import java.util.concurrent.TimeUnit
 import javax.inject.Qualifier
 import javax.inject.Singleton
 import kotlinx.serialization.json.Json
-import okhttp3.Cache
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -69,50 +65,18 @@ object NetworkModule {
         .writeTimeout(90, TimeUnit.SECONDS)
         .build()
 
-    const val HTTP_CACHE_DIR_NAME: String = "af_http_cache"
-    const val HTTP_CACHE_SIZE_BYTES: Long = 10L * 1024L * 1024L
-
-    @Provides
-    @Singleton
-    fun provideHttpCache(
-        @ApplicationContext context: Context,
-    ): Cache = createHttpCache(File(context.cacheDir, HTTP_CACHE_DIR_NAME), HTTP_CACHE_SIZE_BYTES)
-
-    internal fun createHttpCache(
-        directory: File,
-        maxSizeBytes: Long = HTTP_CACHE_SIZE_BYTES,
-    ): Cache = Cache(directory, maxSizeBytes)
-
-    fun provideOkHttpClient(
-        dynamicHostInterceptor: DynamicHostInterceptor,
-    ): OkHttpClient = buildOkHttpClient(dynamicHostInterceptor = dynamicHostInterceptor, httpCache = null)
-
     @Provides
     @Singleton
     fun provideOkHttpClient(
         dynamicHostInterceptor: DynamicHostInterceptor,
-        httpCache: Cache,
-    ): OkHttpClient = buildOkHttpClient(dynamicHostInterceptor = dynamicHostInterceptor, httpCache = httpCache)
-
-    internal fun buildOkHttpClient(
-        dynamicHostInterceptor: DynamicHostInterceptor,
-        httpCache: Cache?,
     ): OkHttpClient = OkHttpClient.Builder()
-        .apply {
-            if (httpCache != null) {
-                cache(httpCache)
-            }
-        }
         .addInterceptor(dynamicHostInterceptor)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(90, TimeUnit.SECONDS)
         .build()
         .also { client ->
-            dynamicHostInterceptor.bindConnectionEviction {
-                client.connectionPool.evictAll()
-                runCatching { httpCache?.evictAll() }
-            }
+            dynamicHostInterceptor.bindConnectionEviction { client.connectionPool.evictAll() }
         }
 
     @Provides

@@ -8,7 +8,6 @@ import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.HostProfile
-import com.agentflow.mobile.core.model.LiveSurfaceCapabilities
 import com.agentflow.mobile.core.model.LiveSurfaceKind
 import com.agentflow.mobile.core.model.LiveSurfaceSummary
 import com.agentflow.mobile.core.model.LiveSurfaceTarget
@@ -31,6 +30,7 @@ import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.LiveSurfaceViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
+import java.io.IOException
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -111,7 +111,7 @@ class NetworkOptimizationPolling3309Test {
     }
 
     @Test
-    fun homeViewModelPauses15sPollWhileWsOpenAndResumesOnDisconnect() = runTest(testDispatcher) {
+    fun homeViewModelSyncsOnHandshakeRelaxesToSafetyPollRetriesOnFailureAndDebouncesEvents() = runTest(testDispatcher) {
         val disconnectedFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
         var disconnectedFetches = 0
         val disconnectedVm = HomeViewModel(
@@ -147,12 +147,13 @@ class NetworkOptimizationPolling3309Test {
 
         val wsFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
         var wsFetches = 0
+        var shouldFail = false
         val wsVm = HomeViewModel(
             loadHomeDashboard = LoadHomeDashboardUseCase(
                 object : DeskSnapshotRepository {
                     override suspend fun fetchSnapshot(): Result<DeskSnapshot> {
                         wsFetches += 1
-                        return Result.success(emptySnapshot())
+                        return if (shouldFail) Result.failure(IOException("transient")) else Result.success(emptySnapshot())
                     }
                 },
                 OrderApprovalsNarrowFirstUseCase(),
@@ -163,6 +164,7 @@ class NetworkOptimizationPolling3309Test {
             onClearAlerts = {},
             onSyncPush = {},
             pollIntervalMs = HomeViewModel.POLL_INTERVAL_MS,
+            safetyPollIntervalMs = HomeViewModel.SAFETY_POLL_INTERVAL_MS,
             realtimeRepository = object : DeskRealtimeRepository {
                 override fun observeEvents(): Flow<DeskRealtimeEvent> = wsFlow
             },
@@ -173,25 +175,43 @@ class NetworkOptimizationPolling3309Test {
 
             wsFlow.tryEmit(DeskRealtimeEvent.Reconnected(reason = "ws_connected", timestampEpochMs = 1_000L))
             runCurrent()
-            advanceTimeBy(60_000L)
-            runCurrent()
-            assertEquals(1, wsFetches)
+            assertEquals(2, wsFetches)
 
-            wsFlow.tryEmit(DeskRealtimeEvent.Disconnected(reason = "ws_closed", timestampEpochMs = 61_000L))
+            advanceTimeBy(60_000L)
             runCurrent()
             assertEquals(2, wsFetches)
 
-            advanceTimeBy(15_000L)
+            advanceTimeBy(60_000L)
             runCurrent()
             assertEquals(3, wsFetches)
 
-            wsFlow.tryEmit(DeskRealtimeEvent.Reconnected(reason = "ws_reconnected", timestampEpochMs = 76_000L))
+            wsFlow.tryEmit(DeskRealtimeEvent.BotUpdated("b1", "bot.updated", 121_000L))
+            wsFlow.tryEmit(DeskRealtimeEvent.WorkspaceDomainUpdated("project.created", "p1", null, 121_050L))
+            advanceTimeBy(HomeViewModel.EVENT_REFRESH_DEBOUNCE_MS)
             runCurrent()
             assertEquals(4, wsFetches)
 
+            wsFlow.tryEmit(DeskRealtimeEvent.Disconnected(reason = "ws_closed", timestampEpochMs = 122_000L))
+            runCurrent()
+            assertEquals(5, wsFetches)
+
+            advanceTimeBy(15_000L)
+            runCurrent()
+            assertEquals(6, wsFetches)
+
+            shouldFail = true
+            wsFlow.tryEmit(DeskRealtimeEvent.Reconnected(reason = "ws_reconnected", timestampEpochMs = 138_000L))
+            runCurrent()
+            assertEquals(7, wsFetches)
+
+            shouldFail = false
+            advanceTimeBy(15_000L)
+            runCurrent()
+            assertEquals(8, wsFetches)
+
             advanceTimeBy(60_000L)
             runCurrent()
-            assertEquals(4, wsFetches)
+            assertEquals(8, wsFetches)
         } finally {
             wsVm.setForeground(false)
             runCurrent()
@@ -199,14 +219,16 @@ class NetworkOptimizationPolling3309Test {
     }
 
     @Test
-    fun projectSessionViewModelPauses5sIdlePollWhileWsOpenAndResumesOnDisconnect() = runTest(testDispatcher) {
+    fun projectSessionViewModelSyncsReadOnlyRetriesFailuresAndHandlesNewEvents() = runTest(testDispatcher) {
         val disconnectedFlow = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
         var disconnectedLoads = 0
         var sessionStatus = "idle"
+        var failLoads = false
         val repoFactory = { counter: () -> Unit ->
             object : TestProjectSessionRepository {
                 override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
                     counter()
+                    if (failLoads) return Result.failure(IOException("transient"))
                     return Result.success(
                         ProjectSessionDetail(
                             session = ProjectSessionSummary(
@@ -258,46 +280,62 @@ class NetworkOptimizationPolling3309Test {
             runCurrent()
             assertEquals(1, wsLoads)
 
-            wsFlow.tryEmit(DeskRealtimeEvent.Reconnected(reason = "ws_connected", timestampEpochMs = 1_000L))
-            runCurrent()
-            advanceTimeBy(60_000L)
-            runCurrent()
-            assertEquals(1, wsLoads)
-
-            wsFlow.tryEmit(DeskRealtimeEvent.Disconnected(reason = "ws_closed", timestampEpochMs = 61_000L))
-            runCurrent()
-            advanceTimeBy(5_000L)
-            runCurrent()
-            assertEquals(2, wsLoads)
-
-            advanceTimeBy(5_000L)
-            runCurrent()
-            assertEquals(3, wsLoads)
-
-            wsFlow.tryEmit(DeskRealtimeEvent.Reconnected(reason = "ws_reconnected", timestampEpochMs = 71_000L))
-            runCurrent()
-            assertEquals(4, wsLoads)
-
-            advanceTimeBy(60_000L)
-            runCurrent()
-            assertEquals(4, wsLoads)
-
-            sessionStatus = "running"
             wsFlow.tryEmit(
-                DeskRealtimeEvent.AgentTurnProgress(
-                    sessionId = "s1",
-                    turnId = "t1",
-                    label = "working",
-                    phase = "tool",
-                    heartbeat = true,
-                    hasOutput = false,
-                    timestampEpochMs = 132_000L,
+                DeskRealtimeEvent.Reconnected(
+                    reason = "ws_connected",
+                    timestampEpochMs = 1_000L,
+                    hasConnectionId = false,
                 ),
             )
             runCurrent()
-            advanceTimeBy(2_000L)
+            assertEquals(2, wsLoads)
+
+            advanceTimeBy(60_000L)
+            runCurrent()
+            assertEquals(2, wsLoads)
+
+            wsFlow.tryEmit(DeskRealtimeEvent.SessionLifecycleChanged("s1", "p1", "session.queue.updated", null, 61_000L))
+            runCurrent()
+            assertEquals(3, wsLoads)
+
+            wsFlow.tryEmit(DeskRealtimeEvent.WorkspaceDomainUpdated("git.updated", "p1", "s1", 62_000L))
+            runCurrent()
+            assertEquals(4, wsLoads)
+
+            failLoads = true
+            wsFlow.tryEmit(DeskRealtimeEvent.SessionLifecycleChanged("s1", "p1", "checkpoint.created", null, 63_000L))
             runCurrent()
             assertEquals(5, wsLoads)
+
+            failLoads = false
+            advanceTimeBy(5_000L)
+            runCurrent()
+            assertEquals(6, wsLoads)
+
+            advanceTimeBy(60_000L)
+            runCurrent()
+            assertEquals(6, wsLoads)
+
+            wsFlow.tryEmit(DeskRealtimeEvent.Disconnected(reason = "ws_closed", timestampEpochMs = 130_000L))
+            runCurrent()
+            advanceTimeBy(5_000L)
+            runCurrent()
+            assertEquals(7, wsLoads)
+
+            wsFlow.tryEmit(DeskRealtimeEvent.Reconnected(reason = "ws_reconnected", timestampEpochMs = 136_000L))
+            runCurrent()
+            assertEquals(8, wsLoads)
+
+            sessionStatus = "running"
+            wsFlow.tryEmit(
+                DeskRealtimeEvent.SessionLifecycleChanged("s1", "p1", "agent.turn.started", "running", 137_000L),
+            )
+            runCurrent()
+            assertEquals(9, wsLoads)
+
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertEquals(10, wsLoads)
         } finally {
             wsVm.closeSession("s1")
             runCurrent()

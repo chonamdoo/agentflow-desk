@@ -42,10 +42,11 @@ class LoadHomeDashboardUseCase @Inject constructor(
     private val snapshotRepository: DeskSnapshotRepository,
     private val orderApprovals: OrderApprovalsNarrowFirstUseCase,
 ) {
-    suspend operator fun invoke(): Result<DeskSnapshot> =
-        snapshotRepository.fetchSnapshot().map { snapshot ->
-            snapshot.copy(approvals = orderApprovals(snapshot.approvals))
-        }
+    suspend operator fun invoke(forceFresh: Boolean = false): Result<DeskSnapshot> =
+        (if (forceFresh) snapshotRepository.fetchSnapshot(forceFresh = true) else snapshotRepository.fetchSnapshot())
+            .map { snapshot ->
+                snapshot.copy(approvals = orderApprovals(snapshot.approvals))
+            }
 }
 
 class ResolveApprovalUseCase @Inject constructor(

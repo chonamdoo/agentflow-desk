@@ -6,20 +6,19 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.RealtimeConnectionIdStore
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
-import java.nio.file.Files
+import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
@@ -28,12 +27,18 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NetworkOptimization3309Test {
+
+    @Test
+    fun noDiskCacheConfiguredOnProvidedOkHttpClient() {
+        val registry = ActiveHostRegistry()
+        val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+        assertNull(client.cache)
+    }
 
     @Test
     fun fourConcurrentCollectorsShareOneWebSocketAndCloseWhenLastUnsubscribes() = runBlocking {
@@ -167,9 +172,6 @@ class NetworkOptimization3309Test {
             val baseUrl = server.url("/").toString().trimEnd('/')
             val client = DeskRealtimeClient(OkHttpClient(), initialReconnectDelayMs = 100L, maxReconnectDelayMs = 500L)
 
-            val jobA = launch {
-                client.observePersonalEvents(baseUrl, "tok_a").first { it is DeskRealtimeEvent.Reconnected }
-            }
             val readyA = CompletableDeferred<Unit>()
             val readyB = CompletableDeferred<Unit>()
             val holdA = launch {
@@ -183,7 +185,6 @@ class NetworkOptimization3309Test {
                 }
             }
             withTimeout(5_000L) {
-                jobA.join()
                 readyA.await()
                 readyB.await()
             }
@@ -197,107 +198,140 @@ class NetworkOptimization3309Test {
     }
 
     @Test
-    fun okHttpCacheHandlesETag304NoStoreAndEvictsOnHostSwitch() {
-        val cacheDir = Files.createTempDirectory("af-http-cache-test").toFile()
-        val cache = NetworkModule.createHttpCache(cacheDir, maxSizeBytes = 10L * 1024L * 1024L)
-        val snapshotHits = AtomicInteger(0)
-        val noStoreHits = AtomicInteger(0)
-        val seenIfNoneMatch = mutableListOf<String?>()
-
-        try {
-            MockWebServer().use { serverA ->
-                MockWebServer().use { serverB ->
-                    serverA.dispatcher = object : Dispatcher() {
-                        override fun dispatch(request: RecordedRequest): MockResponse {
-                            return when (request.path) {
-                                "/api/snapshot" -> {
-                                    seenIfNoneMatch += request.getHeader("If-None-Match")
-                                    if (snapshotHits.incrementAndGet() == 1) {
-                                        MockResponse()
-                                            .setResponseCode(200)
-                                            .setHeader("ETag", "\"snap-v1\"")
-                                            .setHeader("Cache-Control", "no-cache")
-                                            .setBody("""{"serverVersion":"a1"}""")
-                                    } else {
-                                        MockResponse().setResponseCode(304)
-                                    }
-                                }
-                                "/api/secret" -> {
-                                    noStoreHits.incrementAndGet()
-                                    MockResponse()
-                                        .setResponseCode(200)
-                                        .setHeader("ETag", "\"sec-v1\"")
-                                        .setHeader("Cache-Control", "no-store")
-                                        .setBody("""{"ok":true}""")
-                                }
-                                else -> MockResponse().setResponseCode(404)
-                            }
-                        }
-                    }
-                    serverB.enqueue(
-                        MockResponse()
-                            .setResponseCode(200)
-                            .setHeader("ETag", "\"snap-b1\"")
-                            .setHeader("Cache-Control", "no-cache")
-                            .setBody("""{"serverVersion":"b1"}"""),
-                    )
-                    serverA.start()
-                    serverB.start()
-
-                    val urlA = serverA.url("/").toString().trimEnd('/')
-                    val urlB = serverB.url("/").toString().trimEnd('/')
-                    val registry = ActiveHostRegistry().apply {
-                        update(urlA, "tok_a", hostId = "a", pairedAtEpochMs = 1L)
-                    }
-                    val interceptor = DynamicHostInterceptor(registry)
-                    val client = NetworkModule.buildOkHttpClient(interceptor, cache)
-
-                    val reqSnapshot = Request.Builder()
-                        .url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/snapshot")
-                        .build()
-
-                    val firstBody = client.newCall(reqSnapshot).execute().use { res ->
-                        assertEquals(200, res.code)
-                        assertEquals(200, res.networkResponse?.code)
-                        assertNull(res.cacheResponse)
-                        res.body?.string()
-                    }
-                    assertEquals("""{"serverVersion":"a1"}""", firstBody)
-
-                    val secondBody = client.newCall(reqSnapshot).execute().use { res ->
-                        assertEquals(200, res.code)
-                        assertEquals(304, res.networkResponse?.code)
-                        assertNotNull(res.cacheResponse)
-                        res.body?.string()
-                    }
-                    assertEquals("""{"serverVersion":"a1"}""", secondBody)
-                    assertEquals(listOf(null, "\"snap-v1\""), seenIfNoneMatch)
-
-                    val reqSecret = Request.Builder()
-                        .url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/secret")
-                        .build()
-                    client.newCall(reqSecret).execute().use { assertEquals(200, it.code) }
-                    client.newCall(reqSecret).execute().use { res ->
-                        assertEquals(200, res.code)
-                        assertNull(res.cacheResponse)
-                    }
-                    assertEquals(2, noStoreHits.get())
-                    assertTrue(cache.size() > 0L)
-
-                    registry.update(urlB, "tok_b", hostId = "b", pairedAtEpochMs = 2L)
-                    assertEquals(0L, cache.size())
-
-                    val hostBBody = client.newCall(reqSnapshot).execute().use { res ->
-                        assertEquals(200, res.code)
-                        assertNull(res.cacheResponse)
-                        res.body?.string()
-                    }
-                    assertEquals("""{"serverVersion":"b1"}""", hostBBody)
+    fun terminatedHubJoinCompletesWithoutHangingAndCleansUpRefCount() = runBlocking {
+        val upgrades = AtomicInteger(0)
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    upgrades.incrementAndGet()
+                    return MockResponse().setResponseCode(401).setBody("""{"error":{"code":"unauthorized"}}""")
                 }
             }
-        } finally {
-            runCatching { cache.close() }
-            cacheDir.deleteRecursively()
+            server.start()
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val client = DeskRealtimeClient(
+                httpClient = OkHttpClient(),
+                initialReconnectDelayMs = 20L,
+                maxReconnectDelayMs = 40L,
+            )
+
+            withTimeout(5_000L) {
+                val results = List(3) {
+                    launch {
+                        val events = client.observeEvents(baseUrl, "tok_revoked").toList()
+                        assertTrue(events.isEmpty())
+                    }
+                }
+                results.forEach { it.join() }
+            }
+            assertEquals(0, client.activeHubCount())
+            assertTrue(upgrades.get() >= 1)
+        }
+    }
+
+    @Test
+    fun bufferOverflowForcesReconnectWithoutAdvancingLastSeenSeq() = runBlocking {
+        val subscribeFrames = CopyOnWriteArrayList<String>()
+        val connectionCount = AtomicInteger(0)
+        val reconnected = CompletableDeferred<Unit>()
+        val overflowObserved = CompletableDeferred<Unit>()
+
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val conn = connectionCount.incrementAndGet()
+                    return MockResponse().withWebSocketUpgrade(
+                        object : WebSocketListener() {
+                            override fun onOpen(webSocket: WebSocket, response: Response) {
+                                webSocket.send("""{"type":"hello","seq":100}""")
+                            }
+
+                            override fun onMessage(webSocket: WebSocket, text: String) {
+                                subscribeFrames.add(text)
+                                if (conn == 1) {
+                                    val batch = (101..120).joinToString(",") { seq ->
+                                        """{"seq":$seq,"type":"bots.estop.updated","ts":1764755172000,"payload":{"estop":true}}"""
+                                    }
+                                    webSocket.send("""{"type":"events","events":[$batch]}""")
+                                } else {
+                                    reconnected.complete(Unit)
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+            server.start()
+
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val client = DeskRealtimeClient(
+                httpClient = OkHttpClient(),
+                initialReconnectDelayMs = 20L,
+                maxReconnectDelayMs = 40L,
+                jitterRandom = { 0.5 },
+                eventBufferCapacity = 1,
+            )
+
+            val job = launch {
+                client.observeEvents(baseUrl, "tok_overflow").collect { ev ->
+                    if (ev is DeskRealtimeEvent.EstopChanged) {
+                        overflowObserved.complete(Unit)
+                        delay(500L)
+                    }
+                }
+            }
+            try {
+                withTimeout(5_000L) {
+                    overflowObserved.await()
+                    reconnected.await()
+                }
+                assertTrue(subscribeFrames.size >= 2)
+                assertEquals("""{"type":"subscribe","fromSeq":100}""", subscribeFrames[0])
+                assertEquals("""{"type":"subscribe","fromSeq":100}""", subscribeFrames[1])
+            } finally {
+                job.cancelAndJoin()
+            }
+            assertEquals(0, client.activeHubCount())
+        }
+    }
+
+    @Test
+    fun parsesExpandedServerRealtimeEvents() {
+        val types = listOf(
+            "session.created",
+            "session.archived",
+            "session.finished",
+            "session.failed",
+            "session.needs_input",
+            "session.queue.updated",
+            "session.todo_plan.changed",
+            "session.pr_feedback",
+            "message.queued",
+            "message.dequeued",
+            "message.edited",
+            "agent.turn.started",
+            "conflict.resolved",
+            "checkpoint.created",
+            "bot.created",
+            "bot.updated",
+            "bot.run.started",
+            "projects.reordered",
+            "project.created",
+            "project.archived",
+            "project.removed",
+            "project.github_disconnected",
+            "af.delegation.started",
+            "github.updated",
+            "git.updated",
+            "issue.created",
+            "pr.updated",
+            "qa.passed",
+            "factory.step",
+        )
+        for (type in types) {
+            val raw = """{"type":"$type","sessionId":"s1","projectId":"p1","botId":"b1","ts":1764755172000}"""
+            val parsed = DeskRealtimeEventParser.parseFrame(raw)
+            assertEquals("Expected event for $type", 1, parsed.size)
         }
     }
 

@@ -93,7 +93,13 @@ class BotBrowserRepositoryImpl @Inject constructor(
 class BotOperationsRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: AgentFlowApiService,
+    private val snapshotCoordinator: SnapshotRequestCoordinator,
 ) : BotOperationsRepository {
+
+    constructor(
+        hostRepository: HostConnectionRepository,
+        api: AgentFlowApiService,
+    ) : this(hostRepository, api, SnapshotRequestCoordinator())
 
     override suspend fun loadBotDetail(botId: String): Result<BotDetailSummary> = runSuspendCatching {
         hostRepository.requireConnectedHost()
@@ -178,6 +184,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
                 mapMutationError(response.code(), err?.code, err?.message, "봇 상태를 변경하지 못했습니다"),
             )
         }
+        snapshotCoordinator.invalidateForMutation()
         DeskMappers.mapBot(botDto)
     }
 
@@ -318,6 +325,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
                 mapMutationError(response.code(), err?.code, err?.message, "봇을 삭제하지 못했습니다"),
             )
         }
+        snapshotCoordinator.invalidateForMutation()
     }
 
     override suspend fun loadScheduleCalendar(tzOffsetMinutes: Int): Result<ScheduleCalendarSnapshot> =
@@ -489,6 +497,7 @@ class BotOperationsRepositoryImpl @Inject constructor(
                     mapMutationError(response.code(), err?.code, err?.message, "실행 모드를 변경하지 못했습니다"),
                 )
             }
+            snapshotCoordinator.invalidateForMutation()
             DeskMappers.mapBot(botDto)
         }
 

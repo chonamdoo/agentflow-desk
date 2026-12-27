@@ -175,7 +175,17 @@ class RoomRepositoryImpl @Inject constructor(
     private val registry: ActiveHostRegistry,
     private val outbox: RoomOutbox,
     private val expiry: SessionExpiry,
+    private val snapshotCoordinator: SnapshotRequestCoordinator,
 ) : RoomRepository {
+
+    constructor(
+        hostRepository: HostConnectionRepository,
+        api: AgentFlowApiService,
+        realtimeRepository: DeskRealtimeRepository,
+        registry: ActiveHostRegistry,
+        outbox: RoomOutbox,
+        expiry: SessionExpiry,
+    ) : this(hostRepository, api, realtimeRepository, registry, outbox, expiry, SnapshotRequestCoordinator())
 
     override suspend fun listRooms(): Result<List<RoomSummary>> = runSuspendCatching {
         val (active, snap) = requireConnectedSession()
@@ -347,6 +357,7 @@ class RoomRepositoryImpl @Inject constructor(
                 mapRoomError(response.code(), err?.code, err?.message, "그룹 대화를 만들지 못했습니다"),
             )
         }
+        snapshotCoordinator.invalidateForMutation()
         DeskMappers.decodeRoomPayload(body)
     }
 
@@ -397,6 +408,7 @@ class RoomRepositoryImpl @Inject constructor(
                 mapRoomError(response.code(), err?.code, err?.message, "그룹 대화 설정을 변경하지 못했습니다"),
             )
         }
+        snapshotCoordinator.invalidateForMutation()
         DeskMappers.decodeRoomPayload(body)
     }
 
@@ -561,6 +573,7 @@ class RoomRepositoryImpl @Inject constructor(
                 mapRoomError(response.code(), err?.code, err?.message, "그룹 대화를 멈추지 못했습니다"),
             )
         }
+        snapshotCoordinator.invalidateForMutation()
         DeskMappers.decodeRoomPayload(body)
     }
 
