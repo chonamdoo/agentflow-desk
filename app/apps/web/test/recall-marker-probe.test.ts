@@ -45,7 +45,7 @@ describe("recall marker probe stdin", () => {
     ["claude", CLAUDE_ARGV],
     ["codex", CODEX_ARGV],
   ])("%s counts a marker that arrives after a long delay", async (protocol, argv) => {
-    const { child, closed } = start(argv, 500);
+    const { child, closed } = start(argv);
     await pause(150);
     child.stdin.end(MARKER);
     expect((await closed).code).toBe(0);
