@@ -5034,9 +5034,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             if only.is_none() {
                 let session = get_session_on_conn(conn, session_id)?;
-                if crate::session_todos::is_session_or_project_archived_on_conn(conn, &session)?
-                    || session.status == "stopped"
-                {
+                if crate::session_todos::is_session_or_project_archived_on_conn(conn, &session)? {
                     return Ok(None);
                 }
             }
@@ -5173,9 +5171,7 @@ impl DeskDb {
     ) -> Result<bool, DbError> {
         crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, sid)?;
         let session = get_session_on_conn(tx, sid)?;
-        if crate::session_todos::is_session_or_project_archived_on_conn(tx, &session)?
-            || session.status == "stopped"
-        {
+        if crate::session_todos::is_session_or_project_archived_on_conn(tx, &session)? {
             return Ok(false);
         }
         let changed = tx.execute(
@@ -6559,6 +6555,18 @@ impl DeskDb {
         let sid = session_id.to_string();
         reject_reserved_client_message_id(input)?;
         let client_message_id = extract_client_message_id(input)?;
+        if let Some(raw_quotes) = input
+            .get("quoteRefs")
+            .or_else(|| input.get("input").and_then(|v| v.get("quoteRefs")))
+            .filter(|v| !v.is_null())
+        {
+            crate::conversation_recall::parse_and_validate_quote_refs(raw_quotes)?;
+        }
+        crate::approved_recall::parse_exclude_memory_ids(
+            input
+                .get("excludeMemoryIds")
+                .or_else(|| input.get("input").and_then(|v| v.get("excludeMemoryIds"))),
+        )?;
         let input_json = serde_json::to_string(input)?;
         let sender_owned = sender.map(ToString::to_string);
         let sender_dev_id = sender_device
@@ -6821,7 +6829,33 @@ impl DeskDb {
                     )?;
                     return Ok(PromoteQueuedOutcome::SkippedAdvance);
                 };
-                let client_message_id = extract_client_message_id(&current.record.input)?;
+                let client_message_id = match extract_client_message_id(&current.record.input) {
+                    Ok(cmid) => cmid,
+                    Err(_) => {
+                        tx.execute(
+                            "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
+                            params![mid, sid],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                            params![
+                                queued_msg_artifacts_flag_key(&sid, &mid),
+                                format!("turn_sender:{sid}:{mid}")
+                            ],
+                        )?;
+                        append_event_on_conn(
+                            tx,
+                            Some(&sid),
+                            "session.queue.deleted",
+                            &json!({
+                                "sessionId": sid,
+                                "messageId": mid,
+                                "reason": "invalid_client_message_id"
+                            }),
+                        )?;
+                        return Ok(PromoteQueuedOutcome::SkippedAdvance);
+                    }
+                };
                 let mut idempotency_payload = current.record.input.clone();
                 if let Value::Object(ref mut map) = idempotency_payload {
                     for key in [
@@ -6839,6 +6873,74 @@ impl DeskDb {
                         }
                     }
                 }
+                let validated_quote_refs = match idempotency_payload
+                    .get("quoteRefs")
+                    .filter(|v| !v.is_null())
+                {
+                    Some(raw_quotes) => {
+                        match crate::conversation_recall::parse_and_validate_quote_refs(raw_quotes)
+                        {
+                            Ok(parsed) => {
+                                crate::conversation_recall::canonicalize_quote_refs(parsed)
+                            }
+                            Err(_) => {
+                                tx.execute(
+                                    "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
+                                    params![mid, sid],
+                                )?;
+                                tx.execute(
+                                    "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                                    params![
+                                        queued_msg_artifacts_flag_key(&sid, &mid),
+                                        format!("turn_sender:{sid}:{mid}")
+                                    ],
+                                )?;
+                                append_event_on_conn(
+                                    tx,
+                                    Some(&sid),
+                                    "session.queue.deleted",
+                                    &json!({
+                                        "sessionId": sid,
+                                        "messageId": mid,
+                                        "reason": "invalid_quote_or_recall_metadata"
+                                    }),
+                                )?;
+                                return Ok(PromoteQueuedOutcome::SkippedAdvance);
+                            }
+                        }
+                    }
+                    None => Vec::new(),
+                };
+                let validated_exclude_memory_ids =
+                    match crate::approved_recall::parse_exclude_memory_ids(
+                        idempotency_payload.get("excludeMemoryIds"),
+                    ) {
+                        Ok(ids) => ids,
+                        Err(_) => {
+                            tx.execute(
+                                "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
+                                params![mid, sid],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                                params![
+                                    queued_msg_artifacts_flag_key(&sid, &mid),
+                                    format!("turn_sender:{sid}:{mid}")
+                                ],
+                            )?;
+                            append_event_on_conn(
+                                tx,
+                                Some(&sid),
+                                "session.queue.deleted",
+                                &json!({
+                                    "sessionId": sid,
+                                    "messageId": mid,
+                                    "reason": "invalid_quote_or_recall_metadata"
+                                }),
+                            )?;
+                            return Ok(PromoteQueuedOutcome::SkippedAdvance);
+                        }
+                    };
                 if let Some(cmid) = client_message_id.as_deref()
                     && let Some(existing) = find_turn_by_client_message_id_on_conn(tx, &sid, cmid)?
                 {
@@ -6923,18 +7025,9 @@ impl DeskDb {
                 if effort_patch != TurnEffortPatch::Unchanged {
                     item_json["turnEffortPatch"] = serde_json::to_value(&effort_patch)?;
                 }
-                if let Some(quote_refs) = idempotency_payload
-                    .get("quoteRefs")
-                    .and_then(Value::as_array)
-                    && !quote_refs.is_empty()
-                {
-                    let validated_refs = crate::conversation_recall::parse_and_validate_quote_refs(
-                        &Value::Array(quote_refs.clone()),
-                    )?;
-                    let canonical_refs =
-                        crate::conversation_recall::canonicalize_quote_refs(validated_refs);
+                if !validated_quote_refs.is_empty() {
                     let applied_quotes: Vec<crate::conversation_recall::AppliedQuoteRecord> =
-                        canonical_refs
+                        validated_quote_refs
                             .iter()
                             .map(|r| crate::conversation_recall::AppliedQuoteRecord {
                                 session_id: r.session_id.clone(),
@@ -6943,14 +7036,12 @@ impl DeskDb {
                                 promoted_to_memory: false,
                             })
                             .collect();
-                    item_json["quoteRefs"] = serde_json::to_value(&canonical_refs)?;
+                    item_json["quoteRefs"] = serde_json::to_value(&validated_quote_refs)?;
                     item_json["appliedQuotes"] = serde_json::to_value(&applied_quotes)?;
                 }
-                let exclude_memory_ids = crate::approved_recall::parse_exclude_memory_ids(
-                    idempotency_payload.get("excludeMemoryIds"),
-                )?;
-                if !exclude_memory_ids.is_empty() {
-                    item_json["excludeMemoryIds"] = serde_json::to_value(&exclude_memory_ids)?;
+                if !validated_exclude_memory_ids.is_empty() {
+                    item_json["excludeMemoryIds"] =
+                        serde_json::to_value(&validated_exclude_memory_ids)?;
                 }
                 if let Some(material) = idempotency_payload
                     .get(crate::material_refs::MATERIAL_REF_KEY)

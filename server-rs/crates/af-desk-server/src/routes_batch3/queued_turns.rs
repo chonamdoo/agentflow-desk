@@ -306,6 +306,23 @@ pub(super) async fn send_now(
     let provider_update = Arc::clone(&ctx.state.env.provider_update);
     let taken = run_db(ctx.db, move |db| {
         let session = db.get_session(&sid_db)?;
+        if db.is_session_or_project_archived(&sid_db)? {
+            let code = if session.archived_at.is_some()
+                || session.status.eq_ignore_ascii_case("archived")
+            {
+                if matches!(session.role.as_str(), "orchestrator" | "pm") {
+                    "role_session_archived"
+                } else {
+                    "session_archived"
+                }
+            } else {
+                "project_archived"
+            };
+            return Err(DbError::Conflict {
+                code,
+                message: format!("Session {sid_db} or its project is archived"),
+            });
+        }
         super::prior_work_attempt::reject_if_prior_attempt_on_db(db, &sid_db)?;
         let input = db.queued_owner_input(&sid_db, &tid_db)?;
         let selected = db.turn_subscription_model(&sid_db, &tid_db)?;

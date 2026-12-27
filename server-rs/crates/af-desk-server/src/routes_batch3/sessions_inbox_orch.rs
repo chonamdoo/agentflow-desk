@@ -5796,9 +5796,19 @@ async fn handle_queue(
             .get("clientMessageId")
             .or_else(|| body.get("client_message_id"))
             .cloned();
+        let top_quote_refs = body.get("quoteRefs").cloned();
+        let top_exclude_memory_ids = body.get("excludeMemoryIds").cloned();
         let mut raw_input = queued_input(body);
-        if let (Some(cmid), Some(obj)) = (top_client_message_id, raw_input.as_object_mut()) {
-            obj.entry("clientMessageId".to_string()).or_insert(cmid);
+        if let Some(obj) = raw_input.as_object_mut() {
+            if let Some(cmid) = top_client_message_id {
+                obj.entry("clientMessageId".to_string()).or_insert(cmid);
+            }
+            if let Some(qr) = top_quote_refs {
+                obj.entry("quoteRefs".to_string()).or_insert(qr);
+            }
+            if let Some(ex) = top_exclude_memory_ids {
+                obj.entry("excludeMemoryIds".to_string()).or_insert(ex);
+            }
         }
         if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&raw_input)
         {
@@ -5829,17 +5839,32 @@ async fn handle_queue(
             }
         };
         let data_dir_for_db = ctx.data_dir.to_path_buf();
+        let actor_for_quotes = ctx.actor.to_string();
+        let quote_scope = queue_recall_scope.clone();
         let sent_by = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
         let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
         let lock = ctx.state.session_lock(&sid);
         let _guard = lock.lock().await;
         let res = run_db(ctx.db, move |db| {
+            let mut input_checked = input;
+            if let Err(recall_err) =
+                crate::conversation_recall::validate_and_prepare_session_message_quotes_on_db(
+                    db,
+                    &data_dir_for_db,
+                    &actor_for_quotes,
+                    &quote_scope,
+                    &sid,
+                    &mut input_checked,
+                )
+            {
+                return Ok(Err(recall_err));
+            }
             let mut pending = saved_attachments;
             let new_ids = pending.artifact_ids();
             let mut added = false;
             let result = db.enqueue_session_message_with_sender(
                 &sid,
-                &input,
+                &input_checked,
                 sender.as_deref(),
                 &new_ids,
                 sender_device.as_ref(),
@@ -5864,14 +5889,14 @@ async fn handle_queue(
                     &saved_attachments,
                 );
             }
-            Ok(result)
+            Ok(Ok(result))
         })
         .await;
-        if res.is_ok() {
+        if matches!(res, Ok(Ok(_))) {
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         return Some(match res {
-            Ok((created, messages)) => json_response_opts(
+            Ok(Ok((created, messages))) => json_response_opts(
                 StatusCode::CREATED,
                 &json!({
                     "message": crate::held_queue::shape_queued_message_json(&created, is_owner),
@@ -5880,6 +5905,7 @@ async fn handle_queue(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
+            Ok(Err(recall_err)) => recall_err.into_response(ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
         });
     }
@@ -5915,14 +5941,21 @@ async fn handle_queue(
         let provider_update_peek = Arc::clone(&ctx.state.env.provider_update);
         let (peeked, rights) = match run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_peek)?;
-            if current.archived_at.is_some() || current.status == "archived" {
-                return Err(DbError::Conflict {
-                    code: if matches!(current.role.as_str(), "orchestrator" | "pm") {
+            if db.is_session_or_project_archived(&sid_peek)? {
+                let code = if current.archived_at.is_some()
+                    || current.status.eq_ignore_ascii_case("archived")
+                {
+                    if matches!(current.role.as_str(), "orchestrator" | "pm") {
                         "role_session_archived"
                     } else {
                         "session_archived"
-                    },
-                    message: format!("Session {sid_peek} is archived"),
+                    }
+                } else {
+                    "project_archived"
+                };
+                return Err(DbError::Conflict {
+                    code,
+                    message: format!("Session {sid_peek} or its project is archived"),
                 });
             }
             let queued = db.peek_queued_message(&sid_peek, &mid_peek)?;
@@ -6109,7 +6142,17 @@ async fn handle_queue(
             if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&body) {
                 return Some(db_error_response(err, &b1));
             }
+            let top_quote_refs = body.get("quoteRefs").cloned();
+            let top_exclude_memory_ids = body.get("excludeMemoryIds").cloned();
             let mut raw_input = queued_input(body);
+            if let Some(obj) = raw_input.as_object_mut() {
+                if let Some(qr) = top_quote_refs {
+                    obj.entry("quoteRefs".to_string()).or_insert(qr);
+                }
+                if let Some(ex) = top_exclude_memory_ids {
+                    obj.entry("excludeMemoryIds".to_string()).or_insert(ex);
+                }
+            }
             if let Err(resp) = accept_session_material(ctx, &mut raw_input, &sid).await {
                 return Some(*resp);
             }
@@ -6131,14 +6174,29 @@ async fn handle_queue(
                 }
             };
             let data_dir_for_db = ctx.data_dir.to_path_buf();
+            let actor_for_quotes = ctx.actor.to_string();
+            let quote_scope = queue_recall_scope.clone();
             let edited_id = mid_owned.clone();
             let res = run_db(ctx.db, move |db| {
+                let mut input_checked = input;
+                if let Err(recall_err) =
+                    crate::conversation_recall::validate_and_prepare_session_message_quotes_on_db(
+                        db,
+                        &data_dir_for_db,
+                        &actor_for_quotes,
+                        &quote_scope,
+                        &sid,
+                        &mut input_checked,
+                    )
+                {
+                    return Ok(Err(recall_err));
+                }
                 let mut pending = saved_attachments;
                 let new_ids = pending.artifact_ids();
                 let result = db.update_queued_message_with_publish(
                     &sid,
                     &mid_owned,
-                    &input,
+                    &input_checked,
                     &new_ids,
                     is_owner,
                     Some(&mut || pending.publish()),
@@ -6156,14 +6214,14 @@ async fn handle_queue(
                         &saved_attachments,
                     );
                 }
-                Ok(result)
+                Ok(Ok(result))
             })
             .await;
-            if res.is_ok() {
+            if matches!(res, Ok(Ok(_))) {
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             }
             return Some(match res {
-                Ok(messages) => {
+                Ok(Ok(messages)) => {
                     let Some(edited) = messages.iter().find(|message| message.id == edited_id)
                     else {
                         return Some(ctx.err(
@@ -6189,6 +6247,7 @@ async fn handle_queue(
                     ));
                     json_response_opts(StatusCode::OK, &response, ctx.csp_host, ctx.skip_csp)
                 }
+                Ok(Err(recall_err)) => recall_err.into_response(ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, &b1),
             });
         }

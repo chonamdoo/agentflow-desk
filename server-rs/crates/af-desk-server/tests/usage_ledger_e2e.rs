@@ -1880,6 +1880,211 @@ async fn queued_message_drain_r3_fifo_archive_effort_cmid_and_events() {
         "queued"
     );
 
+    let (s_send_arch, _) = db
+        .create_session(
+            &json!({ "projectId": project.id, "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_send_arch");
+    let (qm_send_arch, _) = db
+        .enqueue_session_message_with_sender(
+            &s_send_arch.id,
+            &json!({ "text": "send-now-on-archived-project" }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .expect("enqueue send arch");
+    let held_arch_tid = uuid::Uuid::new_v4().to_string();
+    let held_arch_iid = uuid::Uuid::new_v4().to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind, held_state, held_reason) VALUES (?1, ?2, ?3, 'queued', ?4, 'messages', 'held', 'phone_access_changed')",
+            af_desk_db::rusqlite::params![&s_send_arch.id, &held_arch_tid, &s_send_arch.id, arch_ts],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, 'user_message', 'completed', ?5, ?6, ?6)",
+            af_desk_db::rusqlite::params![
+                &s_send_arch.id,
+                &held_arch_iid,
+                &s_send_arch.id,
+                &held_arch_tid,
+                json!({ "id": &held_arch_iid, "kind": "user_message", "status": "completed", "input": { "text": "held-arch", "attachments": [], "origin": "owner" } }).to_string(),
+                arch_ts
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed held owner turn on archived project");
+    let (st_sn_qm, sn_qm_body) = fx
+        .request(
+            Method::POST,
+            &format!(
+                "/api/sessions/{}/queue/{}/send-now",
+                s_send_arch.id, qm_send_arch.id
+            ),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_sn_qm, StatusCode::CONFLICT, "{sn_qm_body}");
+    assert_eq!(sn_qm_body["error"]["code"], "project_archived");
+    let (st_sn_turn, sn_turn_body) = fx
+        .request(
+            Method::POST,
+            &format!(
+                "/api/sessions/{}/queue/turn-{held_arch_tid}/send-now",
+                s_send_arch.id
+            ),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_sn_turn, StatusCode::CONFLICT, "{sn_turn_body}");
+    assert_eq!(sn_turn_body["error"]["code"], "project_archived");
+    assert_eq!(
+        db.with_conn(|conn| {
+            let hs: Option<String> = conn.query_row(
+                "SELECT held_state FROM turns WHERE session_id = ?1 AND id = ?2",
+                af_desk_db::rusqlite::params![&s_send_arch.id, &held_arch_tid],
+                |r| r.get(0),
+            )?;
+            Ok(hs)
+        })
+        .expect("check held state untouched")
+        .as_deref(),
+        Some("held")
+    );
+
+    let (s_stopped_send, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_stopped_send");
+    let stopped_tid = uuid::Uuid::new_v4().to_string();
+    let stopped_iid = uuid::Uuid::new_v4().to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET status = 'stopped' WHERE id = ?1",
+            [&s_stopped_send.id],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind, held_state, held_reason) VALUES (?1, ?2, ?3, 'queued', ?4, 'messages', 'held', 'phone_access_changed')",
+            af_desk_db::rusqlite::params![&s_stopped_send.id, &stopped_tid, &s_stopped_send.id, "2026-12-01T10:15:00Z"],
+        )?;
+        conn.execute(
+            "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, 'user_message', 'completed', ?5, ?6, ?6)",
+            af_desk_db::rusqlite::params![
+                &s_stopped_send.id,
+                &stopped_iid,
+                &s_stopped_send.id,
+                &stopped_tid,
+                json!({ "id": &stopped_iid, "kind": "user_message", "status": "completed", "input": { "text": "queue-second-followup", "attachments": [], "origin": "owner" } }).to_string(),
+                "2026-12-01T10:15:00Z"
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed stopped held turn");
+    let (st_sn_stop, sn_stop_body) = fx
+        .request(
+            Method::POST,
+            &format!(
+                "/api/sessions/{}/queue/turn-{stopped_tid}/send-now",
+                s_stopped_send.id
+            ),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st_sn_stop, StatusCode::OK, "{sn_stop_body}");
+    let stopped_snap = fx.wait_session_idle(&s_stopped_send.id, 1).await;
+    assert_eq!(
+        stopped_snap["turns"][0]["id"], stopped_tid,
+        "{stopped_snap}"
+    );
+    assert_eq!(
+        stopped_snap["turns"][0]["status"], "completed",
+        "{stopped_snap}"
+    );
+
+    let (s_quotes, _) = db
+        .create_session(
+            &json!({ "provider": "codex", "model": "gpt-5.4", "cwd": cwd }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("s_quotes");
+    let too_many_quotes: Vec<Value> = (0..9)
+        .map(|i| json!({ "sessionId": s_quotes.id, "itemId": format!("it-{i}"), "contentRevision": 1 }))
+        .collect();
+    let (st_bad_q, bad_q_body) = fx
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{}/queue", s_quotes.id),
+            Some(json!({ "input": { "text": "bad quotes", "quoteRefs": too_many_quotes } })),
+        )
+        .await;
+    assert!(
+        st_bad_q.is_client_error() || st_bad_q == StatusCode::SERVICE_UNAVAILABLE,
+        "expected rejection for 9 quoteRefs, got {st_bad_q}: {bad_q_body}"
+    );
+    assert!(
+        db.enqueue_session_message_with_sender(
+            &s_quotes.id,
+            &json!({ "text": "bad quotes", "quoteRefs": too_many_quotes }),
+            Some("user"),
+            &[],
+            None,
+            None,
+        )
+        .is_err(),
+        "DB enqueue must reject 9 quoteRefs"
+    );
+    assert!(
+        db.list_queued_messages(&s_quotes.id)
+            .expect("no invalid quote row saved")
+            .is_empty()
+    );
+    let seq_bad_legacy = db.head_seq().expect("seq before legacy bad quote");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO queued_messages (id, session_id, input, sender, created_at) VALUES ('legacy-bad-quotes', ?1, ?2, 'user', '2026-12-01T10:00:00Z')",
+            af_desk_db::rusqlite::params![
+                &s_quotes.id,
+                json!({ "text": "legacy-bad", "quoteRefs": too_many_quotes }).to_string()
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO queued_messages (id, session_id, input, sender, created_at) VALUES ('valid-after-bad-quote', ?1, ?2, 'user', '2026-12-01T10:00:05Z')",
+            af_desk_db::rusqlite::params![
+                &s_quotes.id,
+                json!({ "text": "queue-second-followup" }).to_string()
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed legacy bad quote row");
+    af_desk_server::session_runner::drain_next_queued_turn(
+        db,
+        session_state,
+        realtime,
+        &data_dir,
+        &s_quotes.id,
+    )
+    .await;
+    let quotes_snap = fx.wait_session_idle(&s_quotes.id, 1).await;
+    assert_eq!(
+        quotes_snap["turns"][0]["status"], "completed",
+        "{quotes_snap}"
+    );
+    let legacy_events = db
+        .list_events_in_range(seq_bad_legacy, i64::MAX, 20)
+        .expect("legacy bad quote events");
+    assert!(legacy_events.iter().any(|e| {
+        e.event_type == "session.queue.deleted"
+            && e.payload["messageId"] == "legacy-bad-quotes"
+            && e.payload["reason"] == "invalid_quote_or_recall_metadata"
+    }));
+
     fx.finish().await;
 }
 

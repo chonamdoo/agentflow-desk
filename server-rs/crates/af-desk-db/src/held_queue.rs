@@ -1151,9 +1151,7 @@ impl DeskDb {
                     return Ok((PreStartTurnOutcome::NotQueued, false));
                 }
                 let session = get_session_on_conn(tx, session_id)?;
-                if crate::session_todos::is_session_or_project_archived_on_conn(tx, &session)?
-                    || session.status == "stopped"
-                {
+                if crate::session_todos::is_session_or_project_archived_on_conn(tx, &session)? {
                     return Ok((PreStartTurnOutcome::BlockedByHeld, false));
                 }
                 if !allow_held {

@@ -2603,6 +2603,7 @@ pub async fn drain_next_queued_turn(
     session_id: &str,
 ) {
     let mut needs_redrain = false;
+    let mut progressed = false;
     drain_next_queued_turn_once(
         db,
         state,
@@ -2610,6 +2611,7 @@ pub async fn drain_next_queued_turn(
         data_dir,
         session_id,
         &mut needs_redrain,
+        &mut progressed,
     )
     .await;
     if needs_redrain {
@@ -2619,9 +2621,12 @@ pub async fn drain_next_queued_turn(
         let data_dir_next = data_dir.to_path_buf();
         let sid_next = session_id.to_string();
         tokio::spawn(async move {
+            let mut stale_only_redrains = 0usize;
+            const MAX_STALE_ONLY_REDRAINS: usize = 4;
             loop {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 let mut again = false;
+                let mut progressed = false;
                 drain_next_queued_turn_once(
                     &db_next,
                     &state_next,
@@ -2629,10 +2634,19 @@ pub async fn drain_next_queued_turn(
                     &data_dir_next,
                     &sid_next,
                     &mut again,
+                    &mut progressed,
                 )
                 .await;
                 if !again {
                     break;
+                }
+                if progressed {
+                    stale_only_redrains = 0;
+                } else {
+                    stale_only_redrains += 1;
+                    if stale_only_redrains >= MAX_STALE_ONLY_REDRAINS {
+                        break;
+                    }
                 }
             }
         });
@@ -2646,6 +2660,7 @@ async fn drain_next_queued_turn_once(
     data_dir: &Path,
     session_id: &str,
     needs_redrain: &mut bool,
+    progressed: &mut bool,
 ) {
     if has_active_turn(state, session_id) {
         return;
@@ -2670,16 +2685,10 @@ async fn drain_next_queued_turn_once(
     }
     let drain_host_mode = state.current_host_mode();
     let sid_arch = session_id.to_string();
-    let archived_or_stopped = run_db(db, move |d| {
-        if d.is_session_or_project_archived(&sid_arch)? {
-            return Ok(true);
-        }
-        let session = d.get_session(&sid_arch)?;
-        Ok(session.status == "stopped")
-    })
-    .await
-    .unwrap_or(true);
-    if archived_or_stopped {
+    let archived = run_db(db, move |d| d.is_session_or_project_archived(&sid_arch))
+        .await
+        .unwrap_or(true);
+    if archived {
         return;
     }
     let stop_blocked = run_db(db, move |d| {
@@ -2717,6 +2726,7 @@ async fn drain_next_queued_turn_once(
     const MAX_LEGACY_QUEUE_DRAIN_STEPS: usize = 8;
     let mut drained_empty = false;
     let mut skipped_any = false;
+    let mut stale_any = false;
     for _ in 0..MAX_LEGACY_QUEUE_DRAIN_STEPS {
         if has_active_turn(state, session_id) {
             return;
@@ -2857,9 +2867,13 @@ async fn drain_next_queued_turn_once(
             }
             DrainLegacyQueueStep::SkippedAdvance => {
                 skipped_any = true;
+                *progressed = true;
                 sync_db_events_and_notify(db, realtime).await;
             }
-            DrainLegacyQueueStep::Stale => continue,
+            DrainLegacyQueueStep::Stale => {
+                stale_any = true;
+                continue;
+            }
             DrainLegacyQueueStep::Promoted {
                 thread_id,
                 turn_id,
@@ -2906,7 +2920,7 @@ async fn drain_next_queued_turn_once(
         }
     }
     if !drained_empty {
-        if skipped_any {
+        if skipped_any || stale_any {
             *needs_redrain = true;
         }
         return;
