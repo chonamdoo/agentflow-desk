@@ -6301,5 +6301,87 @@ async fn queued_start_keeps_waiting_after_busy_and_at_capacity() {
     fx.shutdown_server().await;
 }
 
+#[tokio::test]
+async fn degraded_project_counts_attached_live_worker_until_it_exits() {
+    const HOLD_UNTIL_GO: &str = "while [ ! -f go ]; do sleep 0.02; done; rm -f go";
+    let mut fx = AttachFixture::start_with(
+        "stale-host-child",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        HOLD_UNTIL_GO,
+        HOLD_UNTIL_GO,
+    )
+    .await;
+    fx.af.knob("turns_to_done", "100");
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let rt = fx.server().orchestration();
+    let run = fx.start_fake_run(
+        "card:stale-worker",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    let board_raw = fx.af.run(&["status", "--all", "--board", "--json"]);
+    assert_eq!(board_raw.status.code(), Some(0));
+    let board_json: Value = serde_json::from_slice(&board_raw.stdout).expect("board json");
+    let proj_path = board_json["projects"][0]["path"]
+        .as_str()
+        .expect("board project path")
+        .to_string();
+    let project_id = "desk-stale-host-proj".to_string();
+    let (st, created_proj) = fx
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({
+                "id": project_id,
+                "name": "Stale Host Proj",
+                "path": proj_path,
+                "defaultBranch": "main"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_proj}");
+    tick_attach_running(&attach, &run).await;
+
+    let now = std::time::Instant::now();
+    rt.fleet.with_projector(|p| {
+        p.register_project(project_id.clone(), now);
+        p.apply_poll_result(
+            &project_id,
+            af_desk_server::fleet_projector::ProjectPollResult::TimedOut,
+            now,
+        );
+    });
+
+    let live_snaps = af_desk_server::orchestration::pm_runtime::capacity_snapshots_from_fleet(
+        rt,
+        &std::collections::BTreeMap::new(),
+    );
+    let summary = rt.fair.with_scheduler(|s| s.summarize(&live_snaps));
+    assert_eq!(summary.degraded_projects, 1);
+    assert_eq!(summary.global_usage, 1);
+    assert_eq!(summary.live_worker_processes, 1);
+    assert_eq!(summary.provider_usage.get("claude"), Some(&1));
+    assert_eq!(summary.provider_live_processes.get("claude"), Some(&1));
+
+    fs::write(fx.af.worktree(&run).join("go"), "").expect("release worker");
+    wait_until_async("attached worker exits", || {
+        !attach.attach_status().active_runs.contains(&run)
+    })
+    .await;
+
+    let after_snaps = af_desk_server::orchestration::pm_runtime::capacity_snapshots_from_fleet(
+        rt,
+        &std::collections::BTreeMap::new(),
+    );
+    let after_summary = rt.fair.with_scheduler(|s| s.summarize(&after_snaps));
+    assert_eq!(after_summary.degraded_projects, 1);
+    assert_eq!(after_summary.global_usage, 0);
+    assert_eq!(after_summary.live_worker_processes, 0);
+    assert!(after_summary.provider_usage.is_empty());
+    fx.shutdown_server().await;
+}
+
 #[path = "support/worker_autonomy_cap.rs"]
 mod worker_autonomy_cap;
