@@ -230,12 +230,12 @@ class StateJourneyUiContractTest {
         val commands = listOf(
             AndroidJourneyCommand.ConfigChangeProcessRestoreAndDeepLink("tab:bots"),
             AndroidJourneyCommand.SendDisconnectAndCancel(
-                provider = AndroidJourneyProvider.CLAUDE,
+                provider = AndroidJourneyProvider("claude"),
                 turnKey = "turn-ui-893",
                 actor = AndroidJourneyActor.MOBILE_STANDARD,
             ),
             AndroidJourneyCommand.DisconnectDuplicateOutOfOrderReconcile(
-                provider = AndroidJourneyProvider.CODEX,
+                provider = AndroidJourneyProvider("codex"),
                 sequenceKey = "seq-ui-893",
             ),
         )
@@ -260,7 +260,7 @@ class StateJourneyUiContractTest {
 
             val artifact = AndroidCounterexampleArtifact.create(
                 seed = 893L,
-                provider = AndroidJourneyProvider.CLAUDE,
+                provider = AndroidJourneyProvider("claude"),
                 buildId = "app-893-unit",
                 commitSha = "local-head",
                 serverBinSha256 = serverSha,

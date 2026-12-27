@@ -104,6 +104,7 @@ internal object NaraHeldQueueCopy {
     const val LABEL: String = "멈춘 말"
     const val HELD_GUIDE: String = "휴대폰 권한이 바뀌어 멈춘 말이에요. 컴퓨터에서 보내거나 지워 주세요."
     const val BEHIND_GUIDE: String = "앞에 멈춘 말이 있어 지금 보낼 수 없어요. 취소는 할 수 있어요."
+    const val IDLE_QUEUE_GUIDE: String = "진행 중인 답이 없어 자동으로 보내지 않아요. 하나씩 보내거나 취소할 수 있어요."
 }
 
 private fun isBehindHeld(items: List<NaraQueuedMessageItem>, index: Int): Boolean {
@@ -158,6 +159,7 @@ internal fun NaraPendingQueueBubble(
     modifier: Modifier = Modifier,
     noticeMessage: String? = null,
     controlsEnabled: Boolean = true,
+    isRunning: Boolean = true,
 ) {
     var sheetOpen by rememberSaveable { mutableStateOf(false) }
     if (sheetOpen && items.isEmpty()) sheetOpen = false
@@ -167,6 +169,7 @@ internal fun NaraPendingQueueBubble(
             items = items,
             offline = offline,
             controlsEnabled = controlsEnabled,
+            isRunning = isRunning,
             noticeMessage = noticeMessage,
             onSendNow = onSendNow,
             onCancel = onCancel,
@@ -224,7 +227,7 @@ internal fun NaraPendingQueueBubble(
                     text = when {
                         latest.busy -> "처리 중…"
                         latest.held -> NaraHeldQueueCopy.LABEL
-                        latest.holdForTurnEnd -> "답이 끝나면 보내요"
+                        latest.holdForTurnEnd && isRunning -> "답이 끝나면 보내요"
                         else -> "대기 중"
                     },
                     style = MaterialTheme.typography.labelSmall,
@@ -257,7 +260,7 @@ internal fun NaraPendingQueueBubble(
                 text = when {
                     latest.held -> NaraHeldQueueCopy.HELD_GUIDE
                     behindHeld -> NaraHeldQueueCopy.BEHIND_GUIDE
-                    else -> queueGuideText(offline, controlsEnabled)
+                    else -> queueGuideText(offline, controlsEnabled, isRunning)
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = tokens.fg3,
@@ -267,9 +270,14 @@ internal fun NaraPendingQueueBubble(
     }
 }
 
-private fun queueGuideText(offline: Boolean, controlsEnabled: Boolean): String = when {
+private fun queueGuideText(
+    offline: Boolean,
+    controlsEnabled: Boolean,
+    isRunning: Boolean,
+): String = when {
     offline -> "연결이 끊겨 대기 말 작업을 잠시 잠갔어요."
     !controlsEnabled -> "지금은 대기 말을 바꾸거나 바로 보낼 수 없어요."
+    !isRunning -> NaraHeldQueueCopy.IDLE_QUEUE_GUIDE
     else -> NaraStoppedWorkCopy.SEND_NOW_WARNING
 }
 
@@ -314,6 +322,7 @@ private fun NaraPendingQueueSheet(
     items: List<NaraQueuedMessageItem>,
     offline: Boolean,
     controlsEnabled: Boolean,
+    isRunning: Boolean,
     noticeMessage: String?,
     onSendNow: (String) -> Unit,
     onCancel: (String) -> Unit,
@@ -322,7 +331,7 @@ private fun NaraPendingQueueSheet(
     val tokens = AgentFlowTokens.colors
     NaraSheet(title = "기다리는 말", onDismiss = onDismiss, sheetId = "session-queue") {
         Text(
-            text = queueGuideText(offline, controlsEnabled),
+            text = queueGuideText(offline, controlsEnabled, isRunning),
             style = MaterialTheme.typography.bodyMedium,
             color = tokens.fg2,
             modifier = Modifier.fillMaxWidth().testTag("nara-queue-sheet-guide"),

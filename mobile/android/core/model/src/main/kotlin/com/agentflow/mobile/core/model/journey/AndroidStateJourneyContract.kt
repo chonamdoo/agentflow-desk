@@ -20,15 +20,11 @@ object AndroidStateJourneyContract {
 }
 
 @Serializable
-enum class AndroidJourneyProvider(val wire: String) {
-    @SerialName("claude")
-    CLAUDE("claude"),
-
-    @SerialName("codex")
-    CODEX("codex"),
-
-    @SerialName("agy")
-    AGY("agy"),
+@JvmInline
+value class AndroidJourneyProvider(val wire: String) {
+    init {
+        require(wire.isNotBlank()) { "provider wire id must not be blank" }
+    }
 }
 
 @Serializable

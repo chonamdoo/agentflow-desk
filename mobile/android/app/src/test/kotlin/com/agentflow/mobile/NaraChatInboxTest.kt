@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
@@ -38,6 +39,7 @@ import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.subagent.SubagentUiState
 import com.agentflow.mobile.ui.screens.NaraConversationCardDeck
 import com.agentflow.mobile.ui.screens.NaraDeckEntry
+import com.agentflow.mobile.ui.screens.NaraHeldQueueCopy
 import com.agentflow.mobile.ui.screens.NaraInboxSiftPolicy
 import com.agentflow.mobile.ui.screens.NaraPendingQueueBubble
 import com.agentflow.mobile.ui.screens.NaraQueuedMessageItem
@@ -322,6 +324,37 @@ class NaraChatInboxTest {
         compose.onNodeWithTag("nara-queue-send-now").assertIsNotEnabled()
         compose.onNodeWithTag("nara-queue-after-turn").assertIsNotEnabled()
         compose.onNodeWithTag("nara-queue-cancel").assertIsNotEnabled()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun idlePendingQueueShowsWaitingStateAndManualGuide() {
+        var isRunning by mutableStateOf(false)
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                NaraPendingQueueBubble(
+                    items = listOf(
+                        NaraQueuedMessageItem("q1", "남은 말", holdForTurnEnd = true),
+                    ),
+                    offline = false,
+                    controlsEnabled = true,
+                    isRunning = isRunning,
+                    onSendNow = {},
+                    onKeepAfterTurn = {},
+                    onCancel = {},
+                )
+            }
+        }
+        compose.onNodeWithText("대기 중").assertIsDisplayed()
+        compose.onNodeWithText("답이 끝나면 보내요").assertDoesNotExist()
+        compose.onNodeWithText(NaraHeldQueueCopy.IDLE_QUEUE_GUIDE).assertIsDisplayed()
+        compose.onNodeWithText(NaraStoppedWorkCopy.SEND_NOW_WARNING).assertDoesNotExist()
+        compose.onNodeWithTag("nara-queue-send-now").assertIsEnabled()
+        compose.onNodeWithTag("nara-queue-cancel").assertIsEnabled()
+
+        compose.runOnIdle { isRunning = true }
+        compose.onNodeWithText("답이 끝나면 보내요").assertIsDisplayed()
+        compose.onNodeWithText(NaraStoppedWorkCopy.SEND_NOW_WARNING).assertIsDisplayed()
     }
 
     @Test

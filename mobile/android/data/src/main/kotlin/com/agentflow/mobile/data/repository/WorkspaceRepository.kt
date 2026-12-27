@@ -103,6 +103,10 @@ class WorkspaceRepository @Inject constructor(
         DeliveryMapper.codingFlows(api.compositions(binding, project).delivered())
     }
 
+    override suspend fun queuedCount(host: HostProfile, session: String): Result<Int> = request(host) { binding ->
+        api.sessionQueue(binding, session).value().messages.size
+    }
+
     override suspend fun saveCodingFlow(
         host: HostProfile,
         project: String,

@@ -2079,6 +2079,7 @@ class ProjectSessionViewModel internal constructor(
         if (refusesHeldQueueAction(messageId, waitsBehindHeld = true)) return
         val current = mutableState.value
         val sid = current.sessionId
+        val wasRunning = current.session?.isActiveTurn == true || !current.liveProgressLabel.isNullOrBlank()
         if (sid.isBlank() || messageId in current.busyQueuedMessageIds) return
         mutableState.value = current.copy(
             busyQueuedMessageIds = (current.busyQueuedMessageIds + messageId).toImmutableSet(),
@@ -2093,7 +2094,7 @@ class ProjectSessionViewModel internal constructor(
                         queuedMessages = latest.queuedMessages.filterNot { it.messageId == messageId }.toImmutableList(),
                         heldQueuedMessageIds = (latest.heldQueuedMessageIds - messageId).toImmutableSet(),
                         busyQueuedMessageIds = (latest.busyQueuedMessageIds - messageId).toImmutableSet(),
-                        queueNoticeMessage = "하던 답을 멈추고 보냈어요.",
+                        queueNoticeMessage = if (wasRunning) "하던 답을 멈추고 보냈어요." else "지금 보냈어요.",
                     )
                     refresh()
                 }

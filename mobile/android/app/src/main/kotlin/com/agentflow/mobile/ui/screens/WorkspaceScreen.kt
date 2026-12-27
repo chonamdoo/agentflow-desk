@@ -737,7 +737,12 @@ internal fun ArchiveList(
                 workspace.apply(host, WorkspaceEdit.Archive(session.sessionId, restore = true))
                     .onSuccess {
                         rows = rows.filterNot { row -> row.sessionId == session.sessionId }
-                        unarchiveNotice = "${session.title} 대화의 보관을 해제했어요."
+                        val waitingCount = workspace.queuedCount(host, session.sessionId).getOrDefault(0)
+                        unarchiveNotice = if (waitingCount > 0) {
+                            "${session.title} 대화의 보관을 해제했어요. 기다리는 말 ${waitingCount}개는 자동으로 보내지 않아요. 대화에서 하나씩 보내거나 취소할 수 있어요."
+                        } else {
+                            "${session.title} 대화의 보관을 해제했어요."
+                        }
                         onUnarchived()
                     }
                     .onFailure { failure ->

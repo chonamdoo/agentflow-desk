@@ -876,6 +876,7 @@ fun ProjectSessionScreen(
             },
             offline = effectiveOffline,
             controlsEnabled = canSendRole,
+            isRunning = isTurnActive,
             noticeMessage = state.queueNoticeMessage,
             onSendNow = queueActions.onSendNow,
             onKeepAfterTurn = queueActions.onKeepAfterTurn,
