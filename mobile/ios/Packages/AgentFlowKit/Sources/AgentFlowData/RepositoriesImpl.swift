@@ -220,19 +220,22 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     private let signer: any BiometricSigner
     private let assetGate: BoundedConcurrencyGate
     private let genUiAuthority: GenUiSubmissionAuthority
+    private let realtimeClient: LiveDeskRoomRealtimeClient?
 
     public init(
         apiClient: AgentFlowAPIClient,
         profileStore: RemoteProfileStore,
         signer: any BiometricSigner,
         assetGate: BoundedConcurrencyGate = BoundedConcurrencyGate(),
-        genUiAuthority: GenUiSubmissionAuthority = GenUiSubmissionAuthority()
+        genUiAuthority: GenUiSubmissionAuthority = GenUiSubmissionAuthority(),
+        realtimeClient: LiveDeskRoomRealtimeClient? = nil
     ) {
         self.genUiAuthority = genUiAuthority
         self.apiClient = apiClient
         self.profileStore = profileStore
         self.signer = signer
         self.assetGate = assetGate
+        self.realtimeClient = realtimeClient
     }
 
     private func activeContext() async throws -> (profile: RemoteHostProfile, token: String?) {
@@ -1871,7 +1874,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     package func workspace(for profile: RemoteHostProfile) -> WorkspaceClient {
-        WorkspaceClient(api: apiClient, profiles: profileStore, host: profile)
+        WorkspaceClient(api: apiClient, profiles: profileStore, host: profile, realtime: realtimeClient)
     }
 
     public func fetchProjects() async throws -> [ProjectSummary] {
@@ -2579,7 +2582,8 @@ public extension Container {
                 apiClient: self.apiClient(),
                 profileStore: self.remoteProfileStore(),
                 signer: self.biometricSigner(),
-                genUiAuthority: self.genUiSubmissionAuthority()
+                genUiAuthority: self.genUiSubmissionAuthority(),
+                realtimeClient: self.deskRealtimeClient()
             )
         }.singleton
     }

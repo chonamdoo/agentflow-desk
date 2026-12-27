@@ -217,6 +217,7 @@ public final class AppStores {
 
     func resetRoomConnection() {
         roomConnection.current += 1
+        invalidateRealtimeState()
         roomDetail.send(.resetForConnectionChange)
     }
     public let projects: ProjectsStore
@@ -241,6 +242,7 @@ public final class AppStores {
 
     public let roomRealtimeClient: any RoomRealtimeClient
     public let realtimeSignals = DeskRealtimeSignals()
+    private let invalidateRealtimeState: @Sendable () -> Void
     private let biometrics: any BiometricAuthenticator
     private let signer: any BiometricSigner
     let composerModelRepository: any ComposerModelRepository & ComposerUsageRepository & SessionCompactionPolicyRepository
@@ -464,8 +466,16 @@ public final class AppStores {
         let clearRealtimeConnectionId: @Sendable () -> Void = {
             apiClient.connectionIdStore.clearAll()
         }
+        let invalidateRealtimeState: @Sendable () -> Void = {
+            apiClient.connectionIdStore.clearAll()
+            Task { await apiClient.clearSnapshotCache() }
+            if let liveRealtime = roomRealtimeClient as? LiveDeskRoomRealtimeClient {
+                liveRealtime.invalidateHub()
+            }
+        }
         self.roomRealtimeClient = roomRealtimeClient
         self.clearRealtimeConnectionId = clearRealtimeConnectionId
+        self.invalidateRealtimeState = invalidateRealtimeState
         self.biometrics = biometrics
         self.signer = signer
         self.composerModelRepository = container.liveRepository()
@@ -512,7 +522,7 @@ public final class AppStores {
             liveRealtime.setUnauthorizedHandler { [weak connection] profileId in
                 Task { @MainActor in
                     guard let connection, connection.state.activeProfile?.id == profileId else { return }
-                    clearRealtimeConnectionId()
+                    invalidateRealtimeState()
                     connection.send(.sessionUnauthorized)
                 }
             }
@@ -1763,7 +1773,7 @@ public final class AppStores {
             requiresRepair: connection.state.requiresRepair
         )
         if shouldReset {
-            clearRealtimeConnectionId()
+            invalidateRealtimeState()
             checklistConnection.current += 1
             pushSync.reset()
             Self.resetStoresForConnectionBoundary(
@@ -1867,10 +1877,14 @@ public final class AppStores {
     public func syncSessionScope() {
         syncInboxBoundary()
         let scope = connection.state.activeProfile?.scope
+        let scopeChanged = lastBotScope != scope
         if lastBotScope == .standard && scope != .standard {
             checklistConnection.current += 1
         }
         lastBotScope = scope
+        if scopeChanged {
+            invalidateRealtimeState()
+        }
         if scope != .standard {
             clearRealtimeConnectionId()
             projectSession.send(.clearSubagentControls)

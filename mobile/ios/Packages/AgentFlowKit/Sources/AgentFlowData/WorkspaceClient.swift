@@ -17,6 +17,19 @@ package struct WorkspaceClient: Sendable {
     let api: AgentFlowAPIClient
     let profiles: RemoteProfileStore
     let host: RemoteHostProfile
+    let realtime: LiveDeskRoomRealtimeClient?
+
+    init(
+        api: AgentFlowAPIClient,
+        profiles: RemoteProfileStore,
+        host: RemoteHostProfile,
+        realtime: LiveDeskRoomRealtimeClient? = nil
+    ) {
+        self.api = api
+        self.profiles = profiles
+        self.host = host
+        self.realtime = realtime
+    }
 
     func execute<T: Sendable>(
         write: Bool = false,
@@ -392,7 +405,7 @@ package struct WorkspaceClient: Sendable {
     }
 
     package func botDashboardMemoryClient() -> LiveBotDashboardMemoryClient {
-        LiveBotDashboardMemoryClient(api: api, profileStore: profiles, boundHost: host)
+        LiveBotDashboardMemoryClient(api: api, profileStore: profiles, boundHost: host, realtime: realtime)
     }
 
     package func starterIssuesRepository() -> LiveStarterIssuesRepository {

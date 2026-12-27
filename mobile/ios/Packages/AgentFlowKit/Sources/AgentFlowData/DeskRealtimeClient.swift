@@ -703,6 +703,8 @@ package enum PersonalAssistNotice: Sendable, Equatable {
 }
 
 public struct DeskRealtimeReconnectState: Sendable, Equatable {
+    public static let defaultJitterRatio: Double = 0.2
+
     public private(set) var lastSeenSeq: Int64?
     public private(set) var hasConnectedBefore: Bool
     public private(set) var consecutiveFailures: Int
@@ -763,9 +765,427 @@ public struct DeskRealtimeReconnectState: Sendable, Equatable {
         return true
     }
 
-    public mutating func recordFailureDelaySeconds() -> Double {
+    public static func applyJitter(
+        to baseDelay: Double,
+        jitterRatio: Double = defaultJitterRatio,
+        randomUnit: () -> Double = { Double.random(in: 0.0...1.0) }
+    ) -> Double {
+        let clampedBase = max(0.0, baseDelay)
+        let clampedRatio = max(0.0, min(1.0, jitterRatio))
+        let unit = max(0.0, min(1.0, randomUnit()))
+        let factor = 1.0 + (unit * 2.0 - 1.0) * clampedRatio
+        return clampedBase * factor
+    }
+
+    public mutating func recordFailureDelaySeconds(
+        jitterRatio: Double = 0.0,
+        randomUnit: () -> Double = { Double.random(in: 0.0...1.0) }
+    ) -> Double {
         consecutiveFailures += 1
-        return min(15.0, 0.75 * pow(2.0, Double(max(0, consecutiveFailures - 1))))
+        let base = min(15.0, 0.75 * pow(2.0, Double(max(0, consecutiveFailures - 1))))
+        guard jitterRatio > 0 else { return base }
+        return Self.applyJitter(to: base, jitterRatio: jitterRatio, randomUnit: randomUnit)
+    }
+}
+
+public final class DeskRealtimeHub: @unchecked Sendable {
+    struct EndpointKey: Equatable, Sendable {
+        let profileId: String
+        let environmentId: String?
+        let baseURL: URL
+        let scope: MobileScope
+        let token: String?
+    }
+
+    enum Event: Sendable {
+        case hello(
+            headSeq: Int64,
+            connectionId: String?,
+            profile: RemoteHostProfile,
+            subscribeFromSeq: Int64,
+            shouldResync: Bool,
+            previousSeq: Int64?
+        )
+        case resync(DeskRealtimeFrameParser.ResyncFrame, previousSeq: Int64?)
+        case data(Data, profile: RemoteHostProfile)
+        case disconnected
+        case finished
+    }
+
+    private struct Subscriber {
+        let onEvent: @Sendable (Event) -> Void
+        let requiresStrictSubscribeSend: Bool
+        let boundHost: RemoteHostProfile?
+    }
+
+    private let lock = NSLock()
+    private let profileStore: RemoteProfileStore
+    private let webSocketFactory: @Sendable (URLRequest) -> any DeskWebSocketConnection
+    private let retrySleep: @Sendable (Double) async -> Void
+    private let jitterRatio: Double
+    private let randomUnit: @Sendable () -> Double
+    private let connectionIdStore: RealtimeConnectionIdStore?
+    private let unauthorizedHandlerBox: UnauthorizedHandlerBox
+
+    private var subscribers: [UUID: Subscriber] = [:]
+    private var runTask: Task<Void, Never>?
+    private var runGeneration: UInt64 = 0
+    private var activeSocket: (any DeskWebSocketConnection)?
+    private var activeEndpoint: EndpointKey?
+    private var reconnectState = DeskRealtimeReconnectState()
+    private var isConnected = false
+    private var lastHello: (headSeq: Int64, connectionId: String?, profile: RemoteHostProfile)?
+    private var skipNextBackoff = false
+    private var openedSockets = 0
+
+    init(
+        profileStore: RemoteProfileStore,
+        webSocketFactory: @escaping @Sendable (URLRequest) -> any DeskWebSocketConnection,
+        retrySleep: @escaping @Sendable (Double) async -> Void,
+        jitterRatio: Double = DeskRealtimeReconnectState.defaultJitterRatio,
+        randomUnit: @escaping @Sendable () -> Double = { Double.random(in: 0.0...1.0) },
+        connectionIdStore: RealtimeConnectionIdStore?,
+        unauthorizedHandlerBox: UnauthorizedHandlerBox
+    ) {
+        self.profileStore = profileStore
+        self.webSocketFactory = webSocketFactory
+        self.retrySleep = retrySleep
+        self.jitterRatio = jitterRatio
+        self.randomUnit = randomUnit
+        self.connectionIdStore = connectionIdStore
+        self.unauthorizedHandlerBox = unauthorizedHandlerBox
+    }
+
+    public var subscriberCount: Int {
+        lock.withLock { subscribers.count }
+    }
+
+    public var openedSocketCount: Int {
+        lock.withLock { openedSockets }
+    }
+
+    public var isSocketOpen: Bool {
+        lock.withLock { isConnected }
+    }
+
+    func subscribe(
+        requiresStrictSubscribeSend: Bool,
+        boundHost: RemoteHostProfile? = nil,
+        onEvent: @escaping @Sendable (Event) -> Void
+    ) -> UUID {
+        let id = UUID()
+        let replayHello: Event?
+        let shouldStartLoop: Bool
+        let generationToStart: UInt64
+        (replayHello, shouldStartLoop, generationToStart) = lock.withLock {
+            subscribers[id] = Subscriber(
+                onEvent: onEvent,
+                requiresStrictSubscribeSend: requiresStrictSubscribeSend,
+                boundHost: boundHost
+            )
+            let replay: Event?
+            if isConnected, let lastHello {
+                replay = .hello(
+                    headSeq: lastHello.headSeq,
+                    connectionId: lastHello.connectionId,
+                    profile: lastHello.profile,
+                    subscribeFromSeq: lastHello.headSeq,
+                    shouldResync: false,
+                    previousSeq: reconnectState.lastSeenSeq
+                )
+            } else {
+                replay = nil
+            }
+            if runTask == nil {
+                runGeneration &+= 1
+                return (replay, true, runGeneration)
+            }
+            return (replay, false, runGeneration)
+        }
+        if let replayHello {
+            onEvent(replayHello)
+        }
+        if shouldStartLoop {
+            let task = Task<Void, Never> { [weak self] in
+                guard let self else { return }
+                await self.runLoop(generation: generationToStart)
+            }
+            let shouldCancel = lock.withLock { () -> Bool in
+                guard runGeneration == generationToStart, !subscribers.isEmpty else {
+                    return true
+                }
+                runTask = task
+                return false
+            }
+            if shouldCancel {
+                task.cancel()
+            }
+        }
+        return id
+    }
+
+    func unsubscribe(_ id: UUID) {
+        let socketToClose: (any DeskWebSocketConnection)?
+        let taskToCancel: Task<Void, Never>?
+        (socketToClose, taskToCancel) = lock.withLock {
+            subscribers.removeValue(forKey: id)
+            guard subscribers.isEmpty else {
+                return (nil, nil)
+            }
+            runGeneration &+= 1
+            let task = runTask
+            runTask = nil
+            let socket = activeSocket
+            activeSocket = nil
+            activeEndpoint = nil
+            isConnected = false
+            lastHello = nil
+            skipNextBackoff = false
+            reconnectState = DeskRealtimeReconnectState()
+            return (socket, task)
+        }
+        taskToCancel?.cancel()
+        socketToClose?.cancel(with: .normalClosure, reason: nil)
+    }
+
+    public func invalidate() {
+        let socketToClose: (any DeskWebSocketConnection)? = lock.withLock {
+            guard activeSocket != nil || isConnected else {
+                reconnectState = DeskRealtimeReconnectState()
+                activeEndpoint = nil
+                return nil
+            }
+            let socket = activeSocket
+            activeSocket = nil
+            activeEndpoint = nil
+            isConnected = false
+            lastHello = nil
+            skipNextBackoff = true
+            reconnectState = DeskRealtimeReconnectState()
+            return socket
+        }
+        socketToClose?.cancel(with: .goingAway, reason: nil)
+    }
+
+    func cancelActiveSocket() {
+        let socketToClose: (any DeskWebSocketConnection)? = lock.withLock {
+            activeSocket
+        }
+        socketToClose?.cancel(with: .goingAway, reason: nil)
+    }
+
+    private func broadcast(_ event: Event) {
+        let targets = lock.withLock { Array(subscribers.values) }
+        for target in targets {
+            target.onEvent(event)
+        }
+    }
+
+    private func hasActiveSubscribers(generation: UInt64) -> Bool {
+        lock.withLock {
+            runGeneration == generation && !subscribers.isEmpty
+        }
+    }
+
+    private func runLoop(generation: UInt64) async {
+        while !Task.isCancelled && hasActiveSubscribers(generation: generation) {
+            guard let profile = await profileStore.activeProfile(),
+                  let wsURL = LiveDeskRoomRealtimeClient.webSocketURL(for: profile) else {
+                lock.withLock {
+                    isConnected = false
+                    lastHello = nil
+                    activeEndpoint = nil
+                    if runGeneration == generation {
+                        runTask = nil
+                    }
+                }
+                broadcast(.disconnected)
+                broadcast(.finished)
+                return
+            }
+            let (rejectedSubscribers, shouldReturn) = lock.withLock { () -> ([Subscriber], Bool) in
+                var rejected: [Subscriber] = []
+                for (id, sub) in subscribers {
+                    if let boundHost = sub.boundHost,
+                       !LiveDeskRoomRealtimeClient.isSameDesk(boundHost, profile) {
+                        rejected.append(sub)
+                        subscribers.removeValue(forKey: id)
+                    }
+                }
+                if subscribers.isEmpty {
+                    isConnected = false
+                    lastHello = nil
+                    activeEndpoint = nil
+                    if runGeneration == generation {
+                        runTask = nil
+                    }
+                    return (rejected, true)
+                }
+                return (rejected, false)
+            }
+            for rejected in rejectedSubscribers {
+                rejected.onEvent(.disconnected)
+                rejected.onEvent(.finished)
+            }
+            if shouldReturn {
+                return
+            }
+            let rawToken = await profileStore.bearerToken(for: profile.id)
+            let endpoint = EndpointKey(
+                profileId: profile.id,
+                environmentId: profile.environmentId,
+                baseURL: profile.baseURL,
+                scope: profile.scope,
+                token: rawToken
+            )
+            guard !Task.isCancelled && hasActiveSubscribers(generation: generation) else {
+                return
+            }
+            let isSecure = profile.transport == .loopback || wsURL.scheme == "wss"
+            var request = URLRequest(url: wsURL)
+            request.timeoutInterval = .infinity
+            if isSecure, let token = rawToken, !token.isEmpty {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+            let socket = webSocketFactory(request)
+            let shouldProceed = lock.withLock { () -> Bool in
+                guard runGeneration == generation, !subscribers.isEmpty else {
+                    return false
+                }
+                if let previousEndpoint = activeEndpoint, previousEndpoint != endpoint {
+                    reconnectState = DeskRealtimeReconnectState()
+                }
+                activeEndpoint = endpoint
+                activeSocket = socket
+                isConnected = false
+                lastHello = nil
+                skipNextBackoff = false
+                openedSockets += 1
+                return true
+            }
+            guard shouldProceed else {
+                socket.cancel(with: .normalClosure, reason: nil)
+                return
+            }
+            socket.resume()
+            var shouldStopForUnauthorized = false
+
+            do {
+                while !Task.isCancelled && hasActiveSubscribers(generation: generation) {
+                    let message = try await socket.receive()
+                    let data: Data
+                    switch message {
+                    case .string(let text):
+                        data = Data(text.utf8)
+                    case .data(let raw):
+                        data = raw
+                    @unknown default:
+                        continue
+                    }
+                    if let hello = DeskRealtimeFrameParser.helloFrame(from: data) {
+                        let (previous, decision, strictSend) = lock.withLock { () -> (Int64?, (subscribeFromSeq: Int64, shouldResync: Bool), Bool) in
+                            let prev = reconnectState.lastSeenSeq
+                            let dec = reconnectState.handleHello(headSeq: hello.seq)
+                            isConnected = true
+                            lastHello = (hello.seq, hello.connectionId, profile)
+                            let strict = subscribers.values.contains { $0.requiresStrictSubscribeSend }
+                            return (prev, dec, strict)
+                        }
+                        let subscribePayload = #"{"type":"subscribe","fromSeq":\#(decision.subscribeFromSeq)}"#
+                        if strictSend {
+                            try await socket.send(.string(subscribePayload))
+                        } else {
+                            try? await socket.send(.string(subscribePayload))
+                        }
+                        broadcast(
+                            .hello(
+                                headSeq: hello.seq,
+                                connectionId: hello.connectionId,
+                                profile: profile,
+                                subscribeFromSeq: decision.subscribeFromSeq,
+                                shouldResync: decision.shouldResync,
+                                previousSeq: previous
+                            )
+                        )
+                        continue
+                    }
+                    if let resync = DeskRealtimeFrameParser.resyncFrame(from: data) {
+                        let previous = lock.withLock { () -> Int64? in
+                            let prev = reconnectState.lastSeenSeq
+                            _ = reconnectState.recordResync(resync)
+                            return prev
+                        }
+                        broadcast(.resync(resync, previousSeq: previous))
+                        continue
+                    }
+                    let maxSeq = DeskRealtimeFrameParser.maxEventSequence(from: data)
+                    lock.withLock {
+                        reconnectState.recordFrame(maxEventSeq: maxSeq)
+                    }
+                    broadcast(.data(data, profile: profile))
+                }
+            } catch {
+                lock.withLock {
+                    isConnected = false
+                    lastHello = nil
+                    activeSocket = nil
+                }
+                if !Task.isCancelled,
+                   hasActiveSubscribers(generation: generation),
+                   LiveDeskRoomRealtimeClient.isUnauthorizedClosure(
+                       closeCodeRawValue: socket.closeCodeRawValue,
+                       httpStatusCode: socket.httpStatusCode
+                   ) {
+                    let activeId = await profileStore.activeProfile()?.id
+                    let currentToken = await profileStore.bearerToken(for: profile.id)
+                    if activeId == profile.id && currentToken == rawToken {
+                        shouldStopForUnauthorized = true
+                        connectionIdStore?.clear(for: profile.baseURL)
+                        unauthorizedHandlerBox.notify(profile.id)
+                    }
+                }
+                socket.cancel(with: .goingAway, reason: nil)
+                if !Task.isCancelled && !shouldStopForUnauthorized && hasActiveSubscribers(generation: generation) {
+                    broadcast(.disconnected)
+                }
+            }
+
+            let delaySeconds: Double? = lock.withLock {
+                isConnected = false
+                lastHello = nil
+                activeSocket = nil
+                if shouldStopForUnauthorized || runGeneration != generation || subscribers.isEmpty {
+                    if runGeneration == generation {
+                        runTask = nil
+                    }
+                    return nil
+                }
+                if skipNextBackoff {
+                    skipNextBackoff = false
+                    return 0.0
+                }
+                return reconnectState.recordFailureDelaySeconds(
+                    jitterRatio: jitterRatio,
+                    randomUnit: randomUnit
+                )
+            }
+            socket.cancel(with: .normalClosure, reason: nil)
+            if shouldStopForUnauthorized {
+                broadcast(.finished)
+                return
+            }
+            guard !Task.isCancelled, let delaySeconds else {
+                return
+            }
+            if delaySeconds > 0 {
+                await retrySleep(delaySeconds)
+            }
+        }
+        lock.withLock {
+            if runGeneration == generation {
+                runTask = nil
+            }
+        }
     }
 }
 
@@ -815,7 +1235,17 @@ private final class URLSessionDeskWebSocketConnection: DeskWebSocketConnection, 
     }
 }
 
-private final class UnauthorizedHandlerBox: @unchecked Sendable {
+private final class DeskRealtimeSubscriptionState: @unchecked Sendable {
+    let lock = NSLock()
+    var cursor = DeskRealtimeFrameParser.SessionCursor()
+    var needsReconnectResync = false
+    var lastConnectionId: String?
+    var hasSeenHello = false
+    var subscriptionId: UUID?
+    var terminated = false
+}
+
+final class UnauthorizedHandlerBox: @unchecked Sendable {
     private let lock = NSLock()
     private var handler: (@Sendable (String) -> Void)?
 
@@ -840,10 +1270,9 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     public static let unauthorizedCloseCode = 4001
 
     private let profileStore: RemoteProfileStore
-    private let webSocketFactory: @Sendable (URLRequest) -> any DeskWebSocketConnection
-    private let retrySleep: @Sendable (Double) async -> Void
     private let connectionIdStore: RealtimeConnectionIdStore?
     private let unauthorizedHandlerBox: UnauthorizedHandlerBox
+    public let hub: DeskRealtimeHub
 
     public init(
         profileStore: RemoteProfileStore,
@@ -851,29 +1280,49 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         connectionIdStore: RealtimeConnectionIdStore? = nil,
         onUnauthorized: (@Sendable (String) -> Void)? = nil
     ) {
+        let handlerBox = UnauthorizedHandlerBox(onUnauthorized)
         self.profileStore = profileStore
         self.connectionIdStore = connectionIdStore
-        self.unauthorizedHandlerBox = UnauthorizedHandlerBox(onUnauthorized)
-        self.webSocketFactory = { request in
-            URLSessionDeskWebSocketConnection(session.webSocketTask(with: request))
-        }
-        self.retrySleep = { delaySeconds in
-            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
-        }
+        self.unauthorizedHandlerBox = handlerBox
+        self.hub = DeskRealtimeHub(
+            profileStore: profileStore,
+            webSocketFactory: { request in
+                URLSessionDeskWebSocketConnection(session.webSocketTask(with: request))
+            },
+            retrySleep: { delaySeconds in
+                try? await Task.sleep(nanoseconds: UInt64(max(0, delaySeconds) * 1_000_000_000))
+            },
+            connectionIdStore: connectionIdStore,
+            unauthorizedHandlerBox: handlerBox
+        )
     }
 
     init(
         profileStore: RemoteProfileStore,
         webSocketFactory: @escaping @Sendable (URLRequest) -> any DeskWebSocketConnection,
         retrySleep: @escaping @Sendable (Double) async -> Void = { _ in },
+        jitterRatio: Double = DeskRealtimeReconnectState.defaultJitterRatio,
+        randomUnit: @escaping @Sendable () -> Double = { Double.random(in: 0.0...1.0) },
         connectionIdStore: RealtimeConnectionIdStore? = nil,
         onUnauthorized: (@Sendable (String) -> Void)? = nil
     ) {
+        let handlerBox = UnauthorizedHandlerBox(onUnauthorized)
         self.profileStore = profileStore
-        self.webSocketFactory = webSocketFactory
-        self.retrySleep = retrySleep
         self.connectionIdStore = connectionIdStore
-        self.unauthorizedHandlerBox = UnauthorizedHandlerBox(onUnauthorized)
+        self.unauthorizedHandlerBox = handlerBox
+        self.hub = DeskRealtimeHub(
+            profileStore: profileStore,
+            webSocketFactory: webSocketFactory,
+            retrySleep: retrySleep,
+            jitterRatio: jitterRatio,
+            randomUnit: randomUnit,
+            connectionIdStore: connectionIdStore,
+            unauthorizedHandlerBox: handlerBox
+        )
+    }
+
+    public func invalidateHub() {
+        hub.invalidate()
     }
 
     public func setUnauthorizedHandler(_ handler: (@Sendable (String) -> Void)?) {
@@ -1034,7 +1483,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         }
     }
 
-    private static func isSameDesk(_ bound: RemoteHostProfile, _ active: RemoteHostProfile) -> Bool {
+    static func isSameDesk(_ bound: RemoteHostProfile, _ active: RemoteHostProfile) -> Bool {
         bound.id == active.id && bound.baseURL == active.baseURL && bound.environmentId == active.environmentId
     }
 
@@ -1047,155 +1496,138 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         boundHost: RemoteHostProfile? = nil,
         decode: @escaping @Sendable (Data, inout DeskRealtimeFrameParser.SessionCursor) -> [Element]
     ) -> AsyncStream<Element> {
-        let profileStore = self.profileStore
-        let webSocketFactory = self.webSocketFactory
-        let retrySleep = self.retrySleep
+        let hub = self.hub
         let connectionIdStore = trackConnectionId ? self.connectionIdStore : nil
-        let unauthorizedHandlerBox = self.unauthorizedHandlerBox
         let streamOwner = UUID()
+        let state = DeskRealtimeSubscriptionState()
         return AsyncStream { continuation in
-            let task = Task {
-                defer {
-                    connectionIdStore?.clear(owner: streamOwner)
-                }
-                var reconnectState = DeskRealtimeReconnectState()
-                var cursor = DeskRealtimeFrameParser.SessionCursor()
-                var needsReconnectResync = false
-                var lastConnectionId: String?
-                while !Task.isCancelled {
-                    connectionIdStore?.clear(owner: streamOwner)
-                    guard let profile = await profileStore.activeProfile(),
-                          boundHost.map({ Self.isSameDesk($0, profile) }) ?? true,
-                          let wsURL = Self.webSocketURL(for: profile) else {
-                        lastConnectionId = nil
-                        if !needsReconnectResync, let disconnectItem = onDisconnect?() {
-                            needsReconnectResync = true
-                            continuation.yield(disconnectItem)
-                        }
-                        break
-                    }
-                    let rawToken = await profileStore.bearerToken(for: profile.id)
-                    let isSecure = profile.transport == .loopback || wsURL.scheme == "wss"
-                    var request = URLRequest(url: wsURL)
-                    request.timeoutInterval = .infinity
-                    if isSecure, let token = rawToken, !token.isEmpty {
-                        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                    }
-                    let socket = webSocketFactory(request)
-                    socket.resume()
-                    var shouldStopForUnauthorized = false
-
-                    do {
-                        while !Task.isCancelled {
-                            let message = try await socket.receive()
-                            let data: Data
-                            switch message {
-                            case .string(let text):
-                                data = Data(text.utf8)
-                            case .data(let raw):
-                                data = raw
-                            @unknown default:
-                                continue
-                            }
-                            if let hello = DeskRealtimeFrameParser.helloFrame(from: data) {
-                                let headSeq = hello.seq
-                                let previous = reconnectState.lastSeenSeq
-                                let decision = reconnectState.handleHello(headSeq: headSeq)
-                                let nextConnectionId: String?
-                                if trackConnectionId && profile.scope == .standard {
-                                    if let connectionIdStore {
-                                        nextConnectionId = connectionIdStore.set(
-                                            hello.connectionId,
-                                            baseURL: profile.baseURL,
-                                            owner: streamOwner,
-                                            onInvalidate: {
-                                                socket.cancel(with: .goingAway, reason: nil)
-                                            }
-                                        )
-                                    } else {
-                                        nextConnectionId = hello.connectionId
-                                    }
-                                } else {
-                                    connectionIdStore?.clear(owner: streamOwner)
-                                    nextConnectionId = nil
-                                }
-                                let receivedNewConnectionId = nextConnectionId != nil && nextConnectionId != lastConnectionId
-                                lastConnectionId = nextConnectionId
-                                let shouldResync = emitResyncOnInitialHello
-                                    || decision.shouldResync
-                                    || needsReconnectResync
-                                    || receivedNewConnectionId
-                                cursor.resume(from: headSeq, subscribingFrom: decision.subscribeFromSeq, previous: previous)
-                                let subscribePayload = #"{"type":"subscribe","fromSeq":\#(decision.subscribeFromSeq)}"#
-                                if emitResyncOnInitialHello {
-                                    try await socket.send(.string(subscribePayload))
-                                } else {
-                                    try? await socket.send(.string(subscribePayload))
-                                }
-                                needsReconnectResync = false
-                                if shouldResync, let resyncItem = onResync?() {
-                                    continuation.yield(resyncItem)
-                                }
-                                continue
-                            }
-                            if let resync = DeskRealtimeFrameParser.resyncFrame(from: data) {
-                                let previous = reconnectState.lastSeenSeq
-                                let needsResync = reconnectState.recordResync(resync)
-                                if resync.reason == "server_restarted", let seq = resync.resumeSeq, seq >= 0 {
-                                    cursor.resume(from: seq, subscribingFrom: seq, previous: previous)
-                                }
-                                if needsResync {
-                                    let resyncItem = resync.reason == "server_restarted"
-                                        ? onResync?()
-                                        : (onSameConnectionResync?(resync.reason) ?? onResync?())
-                                    if let resyncItem {
-                                        continuation.yield(resyncItem)
-                                    }
-                                }
-                                continue
-                            }
-                            reconnectState.recordFrame(
-                                maxEventSeq: DeskRealtimeFrameParser.maxEventSequence(from: data)
-                            )
-                            for item in decode(data, &cursor) {
-                                continuation.yield(item)
-                            }
-                        }
-                    } catch {
+            let subscriptionId = hub.subscribe(
+                requiresStrictSubscribeSend: emitResyncOnInitialHello,
+                boundHost: boundHost
+            ) { event in
+                switch event {
+                case .hello(let headSeq, let connectionId, let profile, let subscribeFromSeq, let hubShouldResync, let previousSeq):
+                    if let boundHost, !Self.isSameDesk(boundHost, profile) {
                         connectionIdStore?.clear(owner: streamOwner)
-                        lastConnectionId = nil
-                        if !Task.isCancelled,
-                           Self.isUnauthorizedClosure(
-                               closeCodeRawValue: socket.closeCodeRawValue,
-                               httpStatusCode: socket.httpStatusCode
-                           ) {
-                            let activeId = await profileStore.activeProfile()?.id
-                            let currentToken = await profileStore.bearerToken(for: profile.id)
-                            if activeId == profile.id && currentToken == rawToken {
-                                shouldStopForUnauthorized = true
-                                connectionIdStore?.clear(for: profile.baseURL)
-                                unauthorizedHandlerBox.notify(profile.id)
-                            }
+                        let shouldEmitDisconnect = state.lock.withLock { () -> Bool in
+                            guard !state.terminated else { return false }
+                            state.terminated = true
+                            state.lastConnectionId = nil
+                            guard !state.needsReconnectResync else { return false }
+                            state.needsReconnectResync = true
+                            return true
                         }
-                        socket.cancel(with: .goingAway, reason: nil)
-                        if !Task.isCancelled, !needsReconnectResync, let disconnectItem = onDisconnect?() {
-                            needsReconnectResync = true
+                        if shouldEmitDisconnect, let disconnectItem = onDisconnect?() {
                             continuation.yield(disconnectItem)
                         }
+                        continuation.finish()
+                        return
                     }
-
+                    let nextConnectionId: String?
+                    if trackConnectionId && profile.scope == .standard {
+                        if let connectionIdStore {
+                            nextConnectionId = connectionIdStore.set(
+                                connectionId,
+                                baseURL: profile.baseURL,
+                                owner: streamOwner,
+                                onInvalidate: {
+                                    hub.cancelActiveSocket()
+                                }
+                            )
+                        } else {
+                            nextConnectionId = connectionId
+                        }
+                    } else {
+                        connectionIdStore?.clear(owner: streamOwner)
+                        nextConnectionId = nil
+                    }
+                    let shouldResync = state.lock.withLock { () -> Bool in
+                        guard !state.terminated else { return false }
+                        let receivedNewConnectionId = nextConnectionId != nil && nextConnectionId != state.lastConnectionId
+                        state.lastConnectionId = nextConnectionId
+                        let isReconnect = state.hasSeenHello || hubShouldResync
+                        state.hasSeenHello = true
+                        let emit = emitResyncOnInitialHello
+                            || isReconnect
+                            || state.needsReconnectResync
+                            || receivedNewConnectionId
+                        state.cursor.resume(from: headSeq, subscribingFrom: subscribeFromSeq, previous: previousSeq)
+                        state.needsReconnectResync = false
+                        return emit
+                    }
+                    if shouldResync, let resyncItem = onResync?() {
+                        continuation.yield(resyncItem)
+                    }
+                case .resync(let resync, let previousSeq):
+                    let resyncItem: Element? = state.lock.withLock {
+                        guard !state.terminated else { return nil }
+                        if resync.reason == "server_restarted", let seq = resync.resumeSeq, seq >= 0 {
+                            state.cursor.resume(from: seq, subscribingFrom: seq, previous: previousSeq)
+                        }
+                        return resync.reason == "server_restarted"
+                            ? onResync?()
+                            : (onSameConnectionResync?(resync.reason) ?? onResync?())
+                    }
+                    if let resyncItem {
+                        continuation.yield(resyncItem)
+                    }
+                case .data(let data, let profile):
+                    if let boundHost, !Self.isSameDesk(boundHost, profile) {
+                        return
+                    }
+                    let items: [Element] = state.lock.withLock {
+                        guard !state.terminated else { return [] }
+                        return decode(data, &state.cursor)
+                    }
+                    for item in items {
+                        continuation.yield(item)
+                    }
+                case .disconnected:
                     connectionIdStore?.clear(owner: streamOwner)
-                    lastConnectionId = nil
-                    socket.cancel(with: .normalClosure, reason: nil)
-                    if Task.isCancelled || shouldStopForUnauthorized { break }
-                    let delaySeconds = reconnectState.recordFailureDelaySeconds()
-                    await retrySleep(delaySeconds)
+                    let shouldEmitDisconnect = state.lock.withLock { () -> Bool in
+                        guard !state.terminated else { return false }
+                        state.lastConnectionId = nil
+                        guard !state.needsReconnectResync else { return false }
+                        state.needsReconnectResync = true
+                        return true
+                    }
+                    if shouldEmitDisconnect, let disconnectItem = onDisconnect?() {
+                        continuation.yield(disconnectItem)
+                    }
+                case .finished:
+                    connectionIdStore?.clear(owner: streamOwner)
+                    let shouldFinish = state.lock.withLock { () -> Bool in
+                        guard !state.terminated else { return false }
+                        state.terminated = true
+                        state.lastConnectionId = nil
+                        return true
+                    }
+                    if shouldFinish {
+                        continuation.finish()
+                    }
                 }
-                continuation.finish()
+            }
+            let alreadyTerminated = state.lock.withLock { () -> Bool in
+                if state.terminated {
+                    return true
+                }
+                state.subscriptionId = subscriptionId
+                return false
+            }
+            if alreadyTerminated {
+                hub.unsubscribe(subscriptionId)
             }
             continuation.onTermination = { _ in
                 connectionIdStore?.clear(owner: streamOwner)
-                task.cancel()
+                let idToRemove = state.lock.withLock { () -> UUID? in
+                    state.terminated = true
+                    let id = state.subscriptionId
+                    state.subscriptionId = nil
+                    return id
+                }
+                if let idToRemove {
+                    hub.unsubscribe(idToRemove)
+                }
             }
         }
     }

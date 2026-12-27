@@ -918,7 +918,7 @@ public struct ProjectSessionView: View {
         .sheet(item: $sideChatTarget, onDismiss: invalidateSideChatRequest) { target in
             sideChatSheet(target: target, palette: palette)
         }
-        .task(id: "\(hostId ?? "")-\(sessionId)-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)-\(isTurnInFlight)") {
+        .task(id: "\(hostId ?? "")-\(sessionId)-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)-\(isTurnInFlight)-\(store.state.isRealtimeConnected)") {
             guard scenePhase == .active, !requiresRepair else { return }
             let refresh: @MainActor () -> Void = {
                 workItemsRefreshToken &+= 1
@@ -927,6 +927,7 @@ public struct ProjectSessionView: View {
                 sessionId: sessionId,
                 store: store,
                 cachedSession: cachedSession,
+                gateOnRealtimeConnected: realtimeClient != nil,
                 onRefresh: refresh
             )
         }
@@ -1004,13 +1005,20 @@ public struct ProjectSessionView: View {
         store: ProjectSessionStore,
         cachedSession: ProjectSessionSummary?,
         policy: ProjectSessionPollPolicy = .default,
+        gateOnRealtimeConnected: Bool = false,
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
             try await Task.sleep(for: .seconds(seconds))
         },
         onRefresh: (@MainActor () -> Void)? = nil
     ) async {
+        if gateOnRealtimeConnected && store.state.isRealtimeConnected {
+            return
+        }
         var activePolls = 0
         while !Task.isCancelled {
+            if gateOnRealtimeConnected && store.state.isRealtimeConnected {
+                break
+            }
             let matchesSession = store.state.sessionId == sessionId
             let currentSession = matchesSession ? (store.state.session ?? cachedSession) : cachedSession
             let isActiveTurn = (currentSession?.isActiveTurn == true)
@@ -1023,6 +1031,7 @@ public struct ProjectSessionView: View {
                 break
             }
             if Task.isCancelled { break }
+            if gateOnRealtimeConnected && store.state.isRealtimeConnected { break }
             if store.state.isDeleted { break }
             if store.state.sessionId.isEmpty { continue }
             guard store.state.sessionId == sessionId else { break }

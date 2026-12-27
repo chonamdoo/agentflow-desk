@@ -83,7 +83,8 @@ extension WorkspaceClient: PersonalDraftAccess {
     private static let noticeSession = URLSessionAgUiStreamClient.makeStreamSession()
 
     package func personalAssistNotices() -> AsyncStream<PersonalAssistNotice> {
-        LiveDeskRoomRealtimeClient(profileStore: profiles, session: Self.noticeSession).streamPersonalAssistNotices()
+        let client = realtime ?? LiveDeskRoomRealtimeClient(profileStore: profiles, session: Self.noticeSession)
+        return client.streamPersonalAssistNotices()
     }
 
     package func createPersonalDraft(

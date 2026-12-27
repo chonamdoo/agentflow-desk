@@ -603,13 +603,15 @@ public struct RootView: View {
                 router.push(.settings)
             }
         )
-        .task(id: scenePhase == .active && stores.shouldPoll) {
+        .task(id: "\(scenePhase == .active)-\(stores.shouldPoll)-\(stores.hostLink.isRealtimeOpen)-\(stores.connection.state.activeProfile?.id ?? "")") {
             guard scenePhase == .active, stores.shouldPoll else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(20))
-                guard !Task.isCancelled, scenePhase == .active, stores.shouldPoll else { break }
-                stores.refreshData()
-            }
+            await Self.runSnapshotPollLoop(
+                isRealtimeOpen: stores.hostLink.isRealtimeOpen,
+                refresh: {
+                    guard scenePhase == .active, stores.shouldPoll else { return }
+                    stores.refreshData()
+                }
+            )
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active, stores.shouldPoll {
@@ -1238,6 +1240,27 @@ public struct RootView: View {
             CapabilitiesView()
         case .resultCodes:
             ResultCodesView()
+        }
+    }
+
+    @MainActor
+    public static func runSnapshotPollLoop(
+        isRealtimeOpen: Bool,
+        intervalSeconds: TimeInterval = 20,
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
+            try await Task.sleep(for: .seconds(seconds))
+        },
+        refresh: @MainActor () -> Void
+    ) async {
+        guard !isRealtimeOpen else { return }
+        while !Task.isCancelled {
+            do {
+                try await sleep(intervalSeconds)
+            } catch {
+                break
+            }
+            guard !Task.isCancelled else { break }
+            refresh()
         }
     }
 
