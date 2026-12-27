@@ -4584,11 +4584,24 @@ fn capture_automation_cursor_and_subscribe(
     realtime: &Batch4State,
 ) -> (
     Option<i64>,
+    String,
     broadcast::Receiver<crate::event_hub::RealtimeEvent>,
 ) {
     let initial_seq = db.head_seq().ok();
+    let subscribed_at_ts = chrono::Utc::now().to_rfc3339();
     let event_rx = realtime.subscribe();
-    (initial_seq, event_rx)
+    (initial_seq, subscribed_at_ts, event_rx)
+}
+
+fn load_event_seq_floor_before_ts(db: &DeskDb, ts: &str) -> Result<i64, DbError> {
+    db.with_conn(|conn| {
+        let floor_seq: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE ts < ?1",
+            [ts],
+            |row| row.get(0),
+        )?;
+        Ok(floor_seq)
+    })
 }
 
 fn record_uninitialized_live_event_seq(
@@ -4712,6 +4725,7 @@ struct AutomationRecoveryState {
     last_event_seq: Option<i64>,
     earliest_live_seq_seen: Option<i64>,
     saw_uninitialized_lag: bool,
+    subscribed_at_ts: String,
     pending_non_persisted: VecDeque<(crate::event_hub::RealtimeEvent, HashSet<String>)>,
     completed_by_seq: HashMap<i64, HashSet<String>>,
     needs_replay: bool,
@@ -4719,10 +4733,15 @@ struct AutomationRecoveryState {
 
 impl AutomationRecoveryState {
     fn new(last_event_seq: Option<i64>) -> Self {
+        Self::new_with_subscribed_at(last_event_seq, chrono::Utc::now().to_rfc3339())
+    }
+
+    fn new_with_subscribed_at(last_event_seq: Option<i64>, subscribed_at_ts: String) -> Self {
         Self {
             last_event_seq,
             earliest_live_seq_seen: None,
             saw_uninitialized_lag: false,
+            subscribed_at_ts,
             pending_non_persisted: VecDeque::new(),
             completed_by_seq: HashMap::new(),
             needs_replay: true,
@@ -4741,6 +4760,15 @@ async fn recover_automation_cursor_after_drain(
             Ok(seq) => seq,
             Err(_) => return false,
         };
+        let subscribed_at_ts = recovery.subscribed_at_ts.clone();
+        let floor_seq = match run_db_err(&runtime.db, move |db| {
+            load_event_seq_floor_before_ts(db, &subscribed_at_ts)
+        })
+        .await
+        {
+            Ok(seq) => seq,
+            Err(_) => return false,
+        };
         drain_pending_uninitialized_events(
             event_rx,
             events_open,
@@ -4752,11 +4780,13 @@ async fn recover_automation_cursor_after_drain(
         let init_seq = if recovery.saw_uninitialized_lag {
             recovery.earliest_live_seq_seen = None;
             recovery.saw_uninitialized_lag = false;
-            0
+            floor_seq
         } else {
             match recovery.earliest_live_seq_seen.take() {
-                Some(earliest) if earliest > 0 => head_seq.min(earliest.saturating_sub(1)),
-                _ => head_seq,
+                Some(earliest) if earliest > 0 => {
+                    head_seq.min(earliest.saturating_sub(1)).max(floor_seq)
+                }
+                _ => head_seq.max(floor_seq),
             }
         };
         recovery.last_event_seq = Some(init_seq);
@@ -4901,7 +4931,8 @@ pub fn spawn_automation_scheduler(
     power_gate: Arc<PowerGate>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let (last_event_seq, mut event_rx) = capture_automation_cursor_and_subscribe(&db, &realtime);
+    let (last_event_seq, subscribed_at_ts, mut event_rx) =
+        capture_automation_cursor_and_subscribe(&db, &realtime);
     let runtime = AutomationRuntime {
         db,
         state,
@@ -4919,7 +4950,8 @@ pub fn spawn_automation_scheduler(
             );
         })
         .await;
-        let mut recovery = AutomationRecoveryState::new(last_event_seq);
+        let mut recovery =
+            AutomationRecoveryState::new_with_subscribed_at(last_event_seq, subscribed_at_ts);
         if let Some(ref mut seq) = recovery.last_event_seq
             && let Ok((_, deferred)) =
                 replay_automation_events_from_cursor(&runtime, seq, &mut recovery.completed_by_seq)
@@ -9143,7 +9175,7 @@ mod tests {
             }))
             .expect("create event automation");
 
-        let (captured_cursor_opt, _rx) =
+        let (captured_cursor_opt, _subscribed_at_ts, _rx) =
             capture_automation_cursor_and_subscribe(&runtime.db, &runtime.realtime);
         let mut captured_cursor = captured_cursor_opt.expect("initial cursor");
         let baseline_seq = captured_cursor;
@@ -10016,11 +10048,29 @@ mod tests {
             }))
             .expect("create auto");
 
+        let history_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let subscribed_at_ts = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        runtime
+            .db
+            .with_conn(|conn| {
+                for i in 0..2 {
+                    let payload = json!({ "projectId": pid, "phase": "history", "n": i }).to_string();
+                    conn.execute(
+                        "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'session.finished', ?1, ?2)",
+                        [payload.as_str(), history_ts.as_str()],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("seed pre-subscription history");
+
         let mut event_rx = runtime.realtime.subscribe();
         let mut tick_rx = runtime.realtime.subscribe();
         let mut events_open = true;
-        let mut recovery = AutomationRecoveryState::new(None);
-        let mut tick_recovery = AutomationRecoveryState::new(None);
+        let mut recovery =
+            AutomationRecoveryState::new_with_subscribed_at(None, subscribed_at_ts.clone());
+        let mut tick_recovery =
+            AutomationRecoveryState::new_with_subscribed_at(None, subscribed_at_ts);
 
         let mut seeded_seqs = Vec::new();
         for i in 0..3 {
@@ -10084,6 +10134,122 @@ mod tests {
         assert!(!tick_recovery.saw_uninitialized_lag);
         assert_eq!(tick_recovery.earliest_live_seq_seen, None);
         assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 6);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pre_init_lag_preserves_flag_across_head_seq_failure_and_recovers_after_floor() {
+        let (root, runtime, pid) = test_db_runtime("3508b-r5-m1-retry-lag");
+        let auto = runtime
+            .db
+            .create_automation(&json!({
+                "name": "Retry Lag Auto",
+                "enabled": true,
+                "trigger": { "type": "event", "event": "session.finished" },
+                "action": {
+                    "type": "start_session",
+                    "prompt": "recover after db error",
+                    "provider": "never-registered"
+                },
+                "target": { "type": "project", "projectId": pid }
+            }))
+            .expect("create auto");
+
+        let history_ts = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let subscribed_at_ts = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        runtime
+            .db
+            .with_conn(|conn| {
+                let payload = json!({ "projectId": pid, "phase": "history" }).to_string();
+                conn.execute(
+                    "INSERT INTO events (session_id, type, payload, ts) VALUES (NULL, 'session.finished', ?1, ?2)",
+                    [payload.as_str(), history_ts.as_str()],
+                )?;
+                Ok(())
+            })
+            .expect("seed pre-subscription history");
+
+        let mut event_rx = runtime.realtime.subscribe();
+        let mut events_open = true;
+        let mut recovery = AutomationRecoveryState::new_with_subscribed_at(None, subscribed_at_ts);
+
+        let mut seeded_seqs = Vec::new();
+        for i in 0..2 {
+            runtime
+                .db
+                .with_conn(|conn| {
+                    let _ = af_desk_db::write::append_event_on_conn(
+                        conn,
+                        None,
+                        "session.finished",
+                        &json!({ "projectId": pid, "n": i }),
+                    )?;
+                    Ok(())
+                })
+                .expect("seed persisted event");
+            let seq = runtime.db.head_seq().expect("seq");
+            seeded_seqs.push(seq);
+            runtime.realtime.publish_event(
+                seq,
+                "session.finished",
+                None,
+                None,
+                json!({ "projectId": pid, "n": i }),
+            );
+        }
+        for pad in 0..1024 {
+            runtime.realtime.publish_event(
+                seeded_seqs[1] + 1 + pad,
+                "noop.lag",
+                None,
+                None,
+                json!({}),
+            );
+        }
+
+        assert!(matches!(
+            event_rx.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+
+        runtime
+            .db
+            .with_conn(|conn| {
+                conn.execute_batch("ALTER TABLE events RENAME TO events_hidden;")
+                    .map_err(Into::into)
+            })
+            .expect("hide events table");
+
+        assert!(
+            !handle_automation_event_lag(&runtime, &mut event_rx, &mut events_open, &mut recovery)
+                .await
+        );
+        assert!(recovery.saw_uninitialized_lag);
+        assert_eq!(recovery.last_event_seq, None);
+        assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 0);
+
+        runtime
+            .db
+            .with_conn(|conn| {
+                conn.execute_batch("ALTER TABLE events_hidden RENAME TO events;")
+                    .map_err(Into::into)
+            })
+            .expect("restore events table");
+
+        assert!(
+            recover_automation_cursor_after_drain(
+                &runtime,
+                &mut event_rx,
+                &mut events_open,
+                &mut recovery,
+            )
+            .await
+        );
+        assert!(!recovery.saw_uninitialized_lag);
+        assert_eq!(recovery.earliest_live_seq_seen, None);
+        assert_eq!(recovery.last_event_seq, Some(seeded_seqs[1]));
+        assert_eq!(stored_run_statuses(&runtime, &auto.id).len(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }
