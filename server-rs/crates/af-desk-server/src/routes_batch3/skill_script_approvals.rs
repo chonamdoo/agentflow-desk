@@ -20,7 +20,10 @@ use crate::routes_batch3::{Batch3Context, recall_scope_for_request};
 use crate::routes_wave0::json_response_opts;
 
 enum Target {
-    Approval(String),
+    Approval {
+        approval_id: String,
+        path_bot_id: Option<String>,
+    },
     Ticket(String),
 }
 
@@ -32,7 +35,10 @@ impl Target {
         let route = trimmed.strip_prefix("/bots/")?;
         match route {
             "tickets/issue" => {
-                return body_text(body, "/approvalId").map(Self::Approval);
+                return body_text(body, "/approvalId").map(|approval_id| Self::Approval {
+                    approval_id,
+                    path_bot_id: None,
+                });
             }
             "tickets/dispatch" => {
                 return body_text(body, "/ticket/ticketId").map(Self::Ticket);
@@ -40,19 +46,29 @@ impl Target {
             _ => {}
         }
         if let Some(rest) = route.strip_prefix("approvals/") {
-            return rest
-                .strip_suffix("/deny")
-                .map(|id| Self::Approval(try_decode_uri_component(id)));
+            return rest.strip_suffix("/deny").map(|id| Self::Approval {
+                approval_id: try_decode_uri_component(id),
+                path_bot_id: None,
+            });
         }
-        let (_, tail) = route.split_once('/')?;
+        let (raw_bot_id, tail) = route.split_once('/')?;
         let (raw_approval_id, decision) = tail.strip_prefix("approvals/")?.rsplit_once('/')?;
-        matches!(decision, "approve" | "execute" | "deny" | "answer")
-            .then(|| Self::Approval(try_decode_uri_component(raw_approval_id)))
+        matches!(decision, "approve" | "execute" | "deny" | "answer").then(|| Self::Approval {
+            approval_id: try_decode_uri_component(raw_approval_id),
+            path_bot_id: Some(try_decode_uri_component(raw_bot_id)),
+        })
+    }
+
+    fn path_bot_id(&self) -> Option<&str> {
+        match self {
+            Self::Approval { path_bot_id, .. } => path_bot_id.as_deref(),
+            Self::Ticket(_) => None,
+        }
     }
 
     fn bot_id(self, db: &DeskDb) -> Result<Option<String>, DbError> {
         let approval_id = match self {
-            Self::Approval(approval_id) => approval_id,
+            Self::Approval { approval_id, .. } => approval_id,
             Self::Ticket(ticket_id) => match db.load_bot_action_ticket(&ticket_id)? {
                 Some(ticket) => ticket.approval_id,
                 None => return Ok(None),
@@ -104,8 +120,26 @@ pub(super) async fn refuse_out_of_scope(
         return None;
     }
     let b1 = ctx.as_batch1();
-    let is_deny = matches!(target, Target::Approval(_)) && trimmed.ends_with("/deny");
-    let bot_id = match run_db(ctx.db, move |db| target.bot_id(db)).await {
+    let path_bot_id = target.path_bot_id().map(ToString::to_string);
+    let lookup = run_db(ctx.db, move |db| {
+        let Some(owner_bot_id) = target.bot_id(db)? else {
+            return Ok(None);
+        };
+        if let Some(req_bot_id) = path_bot_id {
+            let matches_owner = db
+                .get_bot(&req_bot_id)
+                .ok()
+                .and_then(|bot| bot["botId"].as_str().map(str::to_string))
+                .as_deref()
+                == Some(owner_bot_id.as_str());
+            if !matches_owner {
+                return Ok(None);
+            }
+        }
+        Ok(Some(owner_bot_id))
+    })
+    .await;
+    let bot_id = match lookup {
         Ok(bot_id) => bot_id?,
         Err(err) => return Some(db_error_response(err, &b1)),
     };
@@ -119,11 +153,6 @@ pub(super) async fn refuse_out_of_scope(
     .await;
     match allowed {
         Ok(true) => None,
-        Ok(false) if is_deny => Some(ctx.err(
-            StatusCode::NOT_FOUND,
-            "approval_not_found",
-            "Approval not found",
-        )),
         Ok(false) => Some(ctx.err(
             StatusCode::FORBIDDEN,
             "project_forbidden",

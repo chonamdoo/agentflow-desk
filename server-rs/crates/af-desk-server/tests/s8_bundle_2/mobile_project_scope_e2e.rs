@@ -1501,26 +1501,87 @@ async fn issue_2777_approval_deny_ticket_dispatch_and_kill_switch_scope_guards()
     })
     .expect("seed 2777 regression rows");
 
-    let (sk_foreign_st, sk_foreign_body, sk_foreign_raw) = send_json(
+    for (route, body, expected_status, expected_code) in [
+        (
+            "deny",
+            json!({}),
+            StatusCode::NOT_FOUND,
+            "approval_not_found",
+        ),
+        (
+            "approve",
+            json!({}),
+            StatusCode::NOT_FOUND,
+            "approval_not_found",
+        ),
+        (
+            "execute",
+            json!({}),
+            StatusCode::NOT_FOUND,
+            "approval_not_found",
+        ),
+        (
+            "answer",
+            json!({ "runId": "run-alpha-2777", "selectedOption": "continue" }),
+            StatusCode::CONFLICT,
+            "resume_approval_not_found",
+        ),
+    ] {
+        let (sk_foreign_st, sk_foreign_body, sk_foreign_raw) = send_json(
+            fx.port,
+            STANDARD_PHONES[0],
+            "POST",
+            &format!("/api/bots/bot-alpha/approvals/approval-skill-bravo-2777/{route}"),
+            Some(&body),
+        )
+        .await;
+        let (sk_missing_st, _, sk_missing_raw) = send_json(
+            fx.port,
+            STANDARD_PHONES[0],
+            "POST",
+            &format!("/api/bots/bot-alpha/approvals/nonexistent-skill-2777/{route}"),
+            Some(&body),
+        )
+        .await;
+        assert_eq!(sk_foreign_st, expected_status, "{route}: {sk_foreign_raw}");
+        assert_eq!(sk_foreign_st, sk_missing_st, "{route}");
+        assert_eq!(sk_foreign_body["error"]["code"], expected_code, "{route}");
+        assert_eq!(sk_foreign_raw, sk_missing_raw, "{route}");
+    }
+
+    let (syn_mm_st, syn_mm_body, syn_mm_raw) = send_json(
         fx.port,
-        STANDARD_PHONES[0],
+        TEST_TOKEN,
         "POST",
-        "/api/bots/bot-alpha/approvals/approval-skill-bravo-2777/deny",
-        Some(&json!({})),
+        "/api/bots/tickets/dispatch",
+        Some(&json!({
+            "kind": "answer",
+            "botId": "bot-alpha",
+            "runId": "run-alpha-2777",
+            "approvalId": "needs_you:run-other-2777",
+            "selectedOption": "cancel"
+        })),
     )
     .await;
-    let (sk_missing_st, _, sk_missing_raw) = send_json(
+    assert_eq!(syn_mm_st, StatusCode::NOT_FOUND, "{syn_mm_raw}");
+    assert_eq!(syn_mm_body["error"]["code"], "needs_you_run_not_found");
+
+    let (syn_ok_st, syn_ok_body, syn_ok_raw) = send_json(
         fx.port,
-        STANDARD_PHONES[0],
+        TEST_TOKEN,
         "POST",
-        "/api/bots/bot-alpha/approvals/nonexistent-skill-2777/deny",
-        Some(&json!({})),
+        "/api/bots/tickets/dispatch",
+        Some(&json!({
+            "kind": "answer",
+            "botId": "bot-alpha",
+            "runId": "run-alpha-2777",
+            "approvalId": "needs_you:run-alpha-2777",
+            "selectedOption": "cancel"
+        })),
     )
     .await;
-    assert_eq!(sk_foreign_st, StatusCode::NOT_FOUND, "{sk_foreign_raw}");
-    assert_eq!(sk_foreign_st, sk_missing_st);
-    assert_eq!(sk_foreign_body["error"]["code"], "approval_not_found");
-    assert_eq!(sk_foreign_raw, sk_missing_raw);
+    assert_eq!(syn_ok_st, StatusCode::OK, "{syn_ok_raw}");
+    assert_eq!(syn_ok_body["status"], "CANCELLED", "{syn_ok_raw}");
 
     let (bio_foreign_st, bio_foreign_body, bio_foreign_raw) = send_json(
         fx.port,
