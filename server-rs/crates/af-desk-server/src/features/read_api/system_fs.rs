@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use af_desk_db::{
     ArtifactRecord, DbError, DeskDb, is_provider_disabled, normalize_provider_id,
@@ -8,6 +11,7 @@ use af_desk_db::{
 };
 use af_protocol::image_engines::ImageEngine;
 use af_protocol::is_executable_file;
+use af_redact::redact_sensitive_text_untruncated;
 use bytes::Bytes;
 use chrono::{DateTime, Local};
 use http::StatusCode;
@@ -39,6 +43,215 @@ pub use crate::setup_status::{SetupProbeEnv, find_executable};
 
 const MAX_DIR_ENTRIES: usize = 2_000;
 const MAX_CONFIG_READ_BYTES: u64 = 2 * 1024 * 1024;
+const DOCKER_DETECT_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_DOCKER_DETAIL_CHARS: usize = 200;
+const DOCKER_INSTALL_FIX: &str = "Docker Desktop 또는 Docker Engine을 설치하세요";
+const DOCKER_START_FIX: &str = "Docker Desktop 또는 Docker 서비스를 시작한 뒤 다시 시도하세요";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DockerBackendStatus {
+    available: bool,
+    code: &'static str,
+    version: Option<String>,
+    reason: Option<String>,
+    fix: Option<String>,
+}
+
+impl DockerBackendStatus {
+    fn into_backend_json(self) -> Value {
+        json!({
+            "id": "docker",
+            "backend": "docker",
+            "available": self.available,
+            "code": self.code,
+            "version": self.version,
+            "label": "Docker",
+            "reason": self.reason,
+            "fix": self.fix,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DockerProbeOutcome {
+    Exited {
+        code: Option<i32>,
+        stdout: String,
+        stderr: String,
+    },
+    TimedOut,
+    SpawnError(String),
+}
+
+fn sanitize_docker_detail(raw: &str) -> String {
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let redacted = redact_sensitive_text_untruncated(first_line);
+    if redacted.chars().count() <= MAX_DOCKER_DETAIL_CHARS {
+        redacted
+    } else {
+        let mut out: String = redacted.chars().take(MAX_DOCKER_DETAIL_CHARS).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn is_docker_daemon_unreachable(stderr: &str, stdout: &str) -> bool {
+    let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    [
+        "cannot connect to the docker daemon",
+        "is the docker daemon running",
+        "error during connect",
+        "connection refused",
+        "no such file or directory",
+        "daemon is not running",
+        "failed to connect",
+        "docker engine is not running",
+        "pipe/docker",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
+}
+
+fn classify_docker_probe_outcome(outcome: DockerProbeOutcome) -> DockerBackendStatus {
+    match outcome {
+        DockerProbeOutcome::TimedOut => DockerBackendStatus {
+            available: false,
+            code: "daemon_down",
+            version: None,
+            reason: Some("Docker 데몬 응답이 시간 초과되었습니다".to_string()),
+            fix: Some(DOCKER_START_FIX.to_string()),
+        },
+        DockerProbeOutcome::SpawnError(err) => DockerBackendStatus {
+            available: false,
+            code: "detect_failed",
+            version: None,
+            reason: Some(format!(
+                "Docker 상태를 확인하지 못했습니다: {}",
+                sanitize_docker_detail(&err)
+            )),
+            fix: None,
+        },
+        DockerProbeOutcome::Exited {
+            code: Some(0),
+            stdout,
+            ..
+        } => match stdout.lines().map(str::trim).find(|line| !line.is_empty()) {
+            Some(version) => DockerBackendStatus {
+                available: true,
+                code: "ok",
+                version: Some(version.to_string()),
+                reason: None,
+                fix: None,
+            },
+            None => DockerBackendStatus {
+                available: false,
+                code: "detect_failed",
+                version: None,
+                reason: Some("Docker 서버 버전을 확인하지 못했습니다".to_string()),
+                fix: Some(DOCKER_START_FIX.to_string()),
+            },
+        },
+        DockerProbeOutcome::Exited {
+            code,
+            stdout,
+            stderr,
+        } => {
+            if is_docker_daemon_unreachable(&stderr, &stdout) {
+                return DockerBackendStatus {
+                    available: false,
+                    code: "daemon_down",
+                    version: None,
+                    reason: Some("Docker 데몬에 연결할 수 없습니다".to_string()),
+                    fix: Some(DOCKER_START_FIX.to_string()),
+                };
+            }
+            let detail = sanitize_docker_detail(if stderr.trim().is_empty() {
+                &stdout
+            } else {
+                &stderr
+            });
+            let reason = if !detail.is_empty() {
+                format!("Docker 상태를 확인하지 못했습니다: {detail}")
+            } else if let Some(exit) = code {
+                format!("Docker 상태 확인이 종료 코드 {exit}(으)로 실패했습니다")
+            } else {
+                "Docker 상태를 확인하지 못했습니다".to_string()
+            };
+            DockerBackendStatus {
+                available: false,
+                code: "detect_failed",
+                version: None,
+                reason: Some(reason),
+                fix: None,
+            }
+        }
+    }
+}
+
+async fn run_docker_version_probe(
+    program: PathBuf,
+    timeout: Duration,
+    path: String,
+    home: PathBuf,
+) -> DockerProbeOutcome {
+    let mut cmd = tokio::process::Command::new(program);
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.env_remove(crate::config::TOKEN_ENV_VAR);
+    cmd.args(["version", "--format", "{{.Server.Version}}"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("PATH", path)
+        .env("HOME", home);
+
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return DockerProbeOutcome::SpawnError(err.to_string()),
+    };
+
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => DockerProbeOutcome::Exited {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        },
+        Ok(Err(err)) => DockerProbeOutcome::SpawnError(err.to_string()),
+        Err(_) => DockerProbeOutcome::TimedOut,
+    }
+}
+
+async fn detect_docker_backend_with<F, Fut>(
+    probe_env: &SetupProbeEnv,
+    run_probe: F,
+) -> DockerBackendStatus
+where
+    F: FnOnce(PathBuf, Duration, String, PathBuf) -> Fut,
+    Fut: Future<Output = DockerProbeOutcome>,
+{
+    let Some(program) = find_executable("docker", probe_env) else {
+        return DockerBackendStatus {
+            available: false,
+            code: "not_found",
+            version: None,
+            reason: Some("Docker CLI가 설치되지 않았습니다".to_string()),
+            fix: Some(DOCKER_INSTALL_FIX.to_string()),
+        };
+    };
+    let timeout = probe_env.command_timeout.min(DOCKER_DETECT_TIMEOUT);
+    let outcome = run_probe(
+        program,
+        timeout,
+        probe_env.path.clone(),
+        probe_env.home.clone(),
+    )
+    .await;
+    classify_docker_probe_outcome(outcome)
+}
 
 pub(crate) fn resolve_path_for_guard(path: &Path) -> Option<PathBuf> {
     let abs = if path.is_absolute() {
@@ -150,6 +363,13 @@ fn artifact_in_scope(
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     if path == "/execution/backends" {
+        let probe_env = ctx
+            .model_discovery
+            .and_then(|cache| cache.isolated_probe_env(ctx.data_dir))
+            .unwrap_or_else(|| SetupProbeEnv::for_production(ctx.data_dir));
+        let docker = detect_docker_backend_with(&probe_env, run_docker_version_probe)
+            .await
+            .into_backend_json();
         let payload = json!({
             "backends": [
                 {
@@ -162,16 +382,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     "reason": Value::Null,
                     "fix": Value::Null
                 },
-                {
-                    "id": "docker",
-                    "backend": "docker",
-                    "available": false,
-                    "code": "detect_failed",
-                    "version": Value::Null,
-                    "label": "Docker",
-                    "reason": "Docker backend check disabled in standalone read mode",
-                    "fix": Value::Null
-                }
+                docker
             ]
         });
         return Some(json_response_opts(
@@ -1666,12 +1877,156 @@ mod is_executable_tests {
         let docker = &backends[1];
         assert_eq!(docker["id"], "docker");
         assert_eq!(docker["backend"], "docker");
-        assert_eq!(docker["available"], false);
-        assert_eq!(docker["code"], "detect_failed");
-        assert!(docker["version"].is_null());
         assert_eq!(docker["label"], "Docker");
-        assert!(docker["reason"].as_str().is_some_and(|s| !s.is_empty()));
-        assert!(docker["fix"].is_null());
+        let available = docker["available"]
+            .as_bool()
+            .expect("docker available bool");
+        if available {
+            assert_eq!(docker["code"], "ok");
+            assert!(docker["version"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(docker["reason"].is_null());
+            assert!(docker["fix"].is_null());
+        } else {
+            assert!(
+                matches!(
+                    docker["code"].as_str(),
+                    Some("not_found" | "daemon_down" | "detect_failed")
+                ),
+                "unexpected docker code: {docker}"
+            );
+            assert!(docker["version"].is_null());
+            assert!(docker["reason"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn docker_backend_detection_distinguishes_missing_daemon_down_timeout_and_ready() {
+        let root = std::env::temp_dir().join(format!(
+            "af-docker-detect-test-{}-{}",
+            std::process::id(),
+            af_desk_db::write::new_uuid()
+        ));
+        let empty_bin = root.join("empty-bin");
+        let fake_bin = root.join("fake-bin");
+        let fake_home = root.join("home");
+        fs::create_dir_all(&empty_bin).expect("empty bin");
+        fs::create_dir_all(&fake_bin).expect("fake bin");
+        fs::create_dir_all(&fake_home).expect("fake home");
+
+        let missing_env =
+            SetupProbeEnv::for_isolated_path(empty_bin, fake_home.clone(), Duration::from_secs(2));
+        let missing = detect_docker_backend_with(&missing_env, |_, _, _, _| async {
+            panic!("probe must not run when binary is missing")
+        })
+        .await;
+        assert!(!missing.available);
+        assert_eq!(missing.code, "not_found");
+        assert!(missing.version.is_none());
+        assert!(missing.reason.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(missing.fix.as_deref().is_some_and(|s| !s.is_empty()));
+
+        let fake_docker = fake_bin.join("docker");
+        fs::write(&fake_docker, "#!/bin/sh\necho 29.6.1\n").expect("write fake docker");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755))
+                .expect("chmod fake docker");
+        }
+        let present_env = SetupProbeEnv::for_isolated_path(
+            fake_bin.clone(),
+            fake_home.clone(),
+            Duration::from_secs(10),
+        );
+
+        let mut observed_timeout = None;
+        let ready = detect_docker_backend_with(&present_env, |program, timeout, _, _| {
+            assert_eq!(program, fake_docker);
+            observed_timeout = Some(timeout);
+            async {
+                DockerProbeOutcome::Exited {
+                    code: Some(0),
+                    stdout: "29.6.1\n".to_string(),
+                    stderr: String::new(),
+                }
+            }
+        })
+        .await;
+        assert_eq!(observed_timeout, Some(DOCKER_DETECT_TIMEOUT));
+        assert!(ready.available);
+        assert_eq!(ready.code, "ok");
+        assert_eq!(ready.version.as_deref(), Some("29.6.1"));
+        assert!(ready.reason.is_none());
+        assert!(ready.fix.is_none());
+
+        let daemon_down = classify_docker_probe_outcome(DockerProbeOutcome::Exited {
+            code: Some(1),
+            stdout: String::new(),
+            stderr: "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?".to_string(),
+        });
+        assert!(!daemon_down.available);
+        assert_eq!(daemon_down.code, "daemon_down");
+        assert!(daemon_down.version.is_none());
+        assert!(daemon_down.fix.is_some());
+
+        let timed_out = classify_docker_probe_outcome(DockerProbeOutcome::TimedOut);
+        assert!(!timed_out.available);
+        assert_eq!(timed_out.code, "daemon_down");
+        assert!(timed_out.fix.is_some());
+
+        let empty_ver = classify_docker_probe_outcome(DockerProbeOutcome::Exited {
+            code: Some(0),
+            stdout: "  \n".to_string(),
+            stderr: String::new(),
+        });
+        assert!(!empty_ver.available);
+        assert_eq!(empty_ver.code, "detect_failed");
+        assert!(empty_ver.version.is_none());
+
+        let spawn_err = classify_docker_probe_outcome(DockerProbeOutcome::SpawnError(
+            "permission denied".to_string(),
+        ));
+        assert!(!spawn_err.available);
+        assert_eq!(spawn_err.code, "detect_failed");
+
+        #[cfg(unix)]
+        {
+            let real_ready =
+                detect_docker_backend_with(&present_env, run_docker_version_probe).await;
+            assert!(real_ready.available);
+            assert_eq!(real_ready.code, "ok");
+            assert_eq!(real_ready.version.as_deref(), Some("29.6.1"));
+
+            fs::write(
+                &fake_docker,
+                "#!/bin/sh\necho 'Cannot connect to the Docker daemon' >&2\nexit 1\n",
+            )
+            .expect("write down docker");
+            let real_down =
+                detect_docker_backend_with(&present_env, run_docker_version_probe).await;
+            assert!(!real_down.available);
+            assert_eq!(real_down.code, "daemon_down");
+
+            fs::write(
+                &fake_docker,
+                "#!/bin/sh\nif [ -x /bin/sleep ]; then exec /bin/sleep 2; else exec /usr/bin/sleep 2; fi\n",
+            )
+            .expect("write slow docker");
+            let short_env =
+                SetupProbeEnv::for_isolated_path(fake_bin, fake_home, Duration::from_millis(120));
+            let real_timeout =
+                detect_docker_backend_with(&short_env, run_docker_version_probe).await;
+            assert!(!real_timeout.available);
+            assert_eq!(real_timeout.code, "daemon_down", "{real_timeout:?}");
+            assert!(
+                real_timeout
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("시간 초과"))
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }
