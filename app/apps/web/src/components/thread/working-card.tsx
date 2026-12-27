@@ -662,7 +662,7 @@ export function WorkingCard({
             data-testid="working-subtasks"
             aria-haspopup="dialog"
             onClick={onOpenSubtasks}
-            className="sub nara-focus-inset min-h-[28px] max-md:min-h-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)]"
+            className="sub nara-focus-inset min-h-[var(--sz-control-sm)] max-md:min-h-[var(--sz-control-lg)] pointer-coarse:min-h-[var(--sz-control-lg)]"
           >
             {t("thread.subtasks", { count: subtaskCount })}
           </button>

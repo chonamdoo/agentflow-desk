@@ -161,7 +161,7 @@ export function InvestigationCard({ item }: { item: FactoryItem }) {
       <SectionLabel className="mb-2">
         {inv.kind === "reproduction" ? "Reproduction" : "Analysis"}
       </SectionLabel>
-      <div className="card p-4 text-[13px]">
+      <div className="card p-4 text-[length:var(--t-ui)]">
         <p className={cn("font-medium", ok ? "text-[var(--done)]" : "text-[var(--needs)]")}>
           {OUTCOME_LABEL[inv.outcome]}
         </p>

@@ -194,7 +194,7 @@ export function AutomationPage({
         }
       />
       <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
-        <div className="mx-auto grid w-full max-w-[1120px] gap-6 px-6 pt-6 pb-14 lg:grid-cols-[minmax(0,1fr)_320px]">
+        <div className="mx-auto grid w-full max-w-280 gap-6 px-6 pt-6 pb-[var(--s8u)] lg:grid-cols-[minmax(0,1fr)_320px]">
           <div className="min-w-0 space-y-3">
             {readOnly && (
               <p className="card rounded-[var(--r-lg)] px-3.5 py-2.5 t-2xs ink3">

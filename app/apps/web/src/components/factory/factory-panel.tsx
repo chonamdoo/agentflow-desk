@@ -176,7 +176,7 @@ export function FactoryPanel({ project }: { project: Project }) {
           <Factory className="size-4" />
         </span>
         <div>
-          <div className="flex items-center gap-2 text-[14px] font-medium">
+          <div className="flex items-center gap-2 text-[length:var(--t-body)] font-medium">
             {t(`project.mode.${f.mode}`)}
             {f.experimental && <ExperimentalBadge />}
           </div>

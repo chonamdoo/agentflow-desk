@@ -459,13 +459,15 @@ export function InboxEntry({
               : "shadow-[var(--lift-1)]",
           )}
         >
-          <h3 className="text-[14px] font-semibold tracking-tight text-foreground">{item.title}</h3>
+          <h3 className="text-[length:var(--t-body)] font-semibold tracking-tight text-foreground">
+            {item.title}
+          </h3>
           {verifiedRows.length > 0 && (
             <AuthoritySummary heading={t("inbox.verifiedMetadata")} items={verifiedRows} />
           )}
           {item.body &&
             (item.kind === "setup_change" ? (
-              <div className="rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-3 py-2 text-[13px]">
+              <div className="rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--surface))] px-3 py-2 text-[length:var(--t-ui)]">
                 <Markdown>{item.body}</Markdown>
               </div>
             ) : item.kind === "message" && !isBudgetAlert(item) && !isFactoryNotice(item) ? (
@@ -474,7 +476,7 @@ export function InboxEntry({
                 <p className="m-0 whitespace-pre-wrap break-words">{item.body}</p>
               </div>
             ) : (
-              <p className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-muted-foreground">
+              <p className="whitespace-pre-wrap break-words text-[length:var(--t-ui)] leading-relaxed text-muted-foreground">
                 {item.body}
               </p>
             ))}

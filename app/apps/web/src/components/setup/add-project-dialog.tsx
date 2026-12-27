@@ -589,7 +589,7 @@ export function ProjectSourcePicker({
             setRemediation(null);
           }}
           placeholder="https://github.com/owner/repo"
-          className="font-mono text-[13px]"
+          className="font-mono text-[length:var(--t-ui)]"
           autoFocus
         />
       )}

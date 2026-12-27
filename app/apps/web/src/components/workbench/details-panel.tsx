@@ -22,7 +22,7 @@ import type { TranslateFn } from "./loaded-hooks";
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="grid grid-cols-[110px_1fr] items-baseline gap-3 py-1.5 text-[13px]">
+    <div className="grid grid-cols-[110px_1fr] items-baseline gap-3 py-1.5 text-[length:var(--t-ui)]">
       <span className="text-2xs text-muted-foreground">{label}</span>
       <span className="min-w-0 break-words">{children}</span>
     </div>
@@ -104,7 +104,10 @@ function ChecksRow({ checks }: { checks: SessionChecks }) {
           seen.set(base, count);
           return (
             <li key={`${base}#${count}`} className="flex items-baseline gap-1.5">
-              <code className="min-w-0 truncate font-mono text-[12px]" title={c.command}>
+              <code
+                className="min-w-0 truncate font-mono text-[length:var(--t-2xs)]"
+                title={c.command}
+              >
                 {c.command}
               </code>
               {c.timeoutSec !== undefined && (
@@ -177,7 +180,7 @@ export function DetailsPanel({ session }: { session: Session }) {
           {
             key: "work-key",
             label: t("details.field.workKey"),
-            value: <code className="font-mono text-[12px]">{session.workKey}</code>,
+            value: <code className="font-mono text-[length:var(--t-2xs)]">{session.workKey}</code>,
           },
           {
             key: "autonomy",
@@ -223,7 +226,7 @@ export function DetailsPanel({ session }: { session: Session }) {
         </Row>
         <Row label={t("details.field.purpose")}>{session.purpose}</Row>
         <Row label={t("details.field.workKey")}>
-          <code className="font-mono text-[12px]">{session.workKey}</code>
+          <code className="font-mono text-[length:var(--t-2xs)]">{session.workKey}</code>
         </Row>
         {session.forkedFrom && <ForkedFromRow origin={session.forkedFrom} />}
         <Row label={t("details.field.provider")}>
@@ -242,7 +245,7 @@ export function DetailsPanel({ session }: { session: Session }) {
         )}
         {session.branch && (
           <Row label={t("details.field.branch")}>
-            <code className="font-mono text-[12px]">{session.branch}</code>{" "}
+            <code className="font-mono text-[length:var(--t-2xs)]">{session.branch}</code>{" "}
             {session.baseBranch && (
               <span className="text-2xs text-muted-foreground">
                 {t("details.branchFrom", { branch: session.baseBranch })}
@@ -252,18 +255,22 @@ export function DetailsPanel({ session }: { session: Session }) {
         )}
         {session.worktreePath ? (
           <Row label={t("details.field.worktree")}>
-            <code className="font-mono text-[11.5px] text-muted-foreground">
+            <code className="font-mono text-[length:var(--t-2xs)] text-muted-foreground">
               {session.worktreePath}
             </code>
           </Row>
         ) : (
           <Row label={t("details.field.folder")}>
-            <code className="font-mono text-[11.5px] text-muted-foreground">{session.cwd}</code>
+            <code className="font-mono text-[length:var(--t-2xs)] text-muted-foreground">
+              {session.cwd}
+            </code>
           </Row>
         )}
         {session.scope.paths && (
           <Row label={t("details.field.scope")}>
-            <code className="font-mono text-[12px]">{session.scope.paths.join(", ")}</code>
+            <code className="font-mono text-[length:var(--t-2xs)]">
+              {session.scope.paths.join(", ")}
+            </code>
           </Row>
         )}
       </section>
@@ -321,7 +328,7 @@ export function DetailsPanel({ session }: { session: Session }) {
             {t(STARTED_BY_KEYS[session.startedBy.kind])} · {ago(session.createdAt, lang)}
           </Row>
           <LoadedConfig session={session} />
-          <div className="flex items-center justify-between gap-3 text-[13px]">
+          <div className="flex items-center justify-between gap-3 text-[length:var(--t-ui)]">
             <span>
               {t("details.readAloud.title")}
               <span className="block text-2xs text-muted-foreground">

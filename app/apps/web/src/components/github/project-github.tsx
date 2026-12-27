@@ -335,7 +335,7 @@ function IssueRow({
         {menuOpen && (
           <div
             data-testid={`issue-assignee-menu-${issue.number}`}
-            className="mt-2 max-w-[240px] overflow-hidden rounded-[var(--r-lg)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2),var(--lift-2)]"
+            className="mt-2 max-w-60 overflow-hidden rounded-[var(--r-lg)] bg-[var(--s2)] shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2),var(--lift-2)]"
           >
             {issue.author && (
               <button
@@ -642,7 +642,7 @@ function IssueStartDialog({
     <Dialog open onOpenChange={onOpenChange}>
       <DialogContent
         data-testid="issue-start-dialog"
-        className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-[520px]"
+        className="border-[var(--line-2)] bg-[var(--s1)] shadow-[var(--lift-3)] sm:max-w-130"
       >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
@@ -1268,7 +1268,7 @@ function ProjectGithubWorkspace({
           ))}
         </fieldset>
 
-        <div className="flex min-w-[200px] flex-1 items-center gap-2 rounded-[var(--r-md)] bg-[var(--sunk)] px-3 [box-shadow:inset_0_0_0_1px_var(--line-2)] focus-within:ring-2 focus-within:ring-inset focus-within:ring-[var(--ring)] max-sm:min-w-full">
+        <div className="flex min-w-50 flex-1 items-center gap-2 rounded-[var(--r-md)] bg-[var(--sunk)] px-3 [box-shadow:inset_0_0_0_1px_var(--line-2)] focus-within:ring-2 focus-within:ring-inset focus-within:ring-[var(--ring)] max-sm:min-w-full">
           <Search className="size-3.5 shrink-0 text-[var(--fg4)]" aria-hidden />
           <input
             ref={searchInputRef}
@@ -1344,7 +1344,7 @@ function ProjectGithubWorkspace({
                 scrollTop: 0,
               });
             }}
-            className="in min-h-9 w-auto max-w-[180px] py-1 text-2xs max-sm:min-h-11"
+            className="in min-h-9 w-auto max-w-45 py-1 text-2xs max-sm:min-h-11"
           >
             <option value="">{isKo ? "모든 라벨" : "All labels"}</option>
             {availableLabels.map((label) => (
@@ -1368,7 +1368,7 @@ function ProjectGithubWorkspace({
                 scrollTop: 0,
               });
             }}
-            className="in min-h-9 w-auto max-w-[190px] py-1 text-2xs max-sm:min-h-11"
+            className="in min-h-9 w-auto max-w-47.5 py-1 text-2xs max-sm:min-h-11"
           >
             {reviewFilterOptions.map((opt) => (
               <option key={opt.value} value={opt.value}>

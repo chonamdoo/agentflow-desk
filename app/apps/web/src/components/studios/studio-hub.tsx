@@ -351,7 +351,7 @@ export function StudioHub({
         <div
           role="tablist"
           aria-label="스튜디오 상위 탐색"
-          className="inline-flex flex-wrap items-center gap-0.5 rounded-full bg-[var(--sunk,var(--muted))] p-[3px] shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
+          className="inline-flex flex-wrap items-center gap-0.5 rounded-full bg-[var(--sunk,var(--muted))] p-[var(--s0_5u)] shadow-[inset_0_0_0_1px_var(--line,var(--border))]"
         >
           {TOP_NAV_TABS.map((tab, index) => {
             const selected = activeTab === tab.id;
@@ -447,7 +447,7 @@ export function StudioHub({
                     <span>{pill.label}</span>
                     <span
                       className={cn(
-                        "rounded-full px-1.5 py-0.2 font-mono text-[11px] tabular-nums",
+                        "rounded-full px-1.5 py-[var(--s0_5u)] font-mono text-[length:var(--t-2xs)] tabular-nums",
                         active
                           ? "bg-[var(--action-ink,var(--background))]/18 text-[var(--action-ink,var(--background))]"
                           : "bg-[var(--s2,var(--muted))] text-muted-foreground",
@@ -510,7 +510,7 @@ export function StudioHub({
                               paletteClass,
                             )}
                           >
-                            <span className="inline-flex items-center gap-1 rounded-full bg-black/35 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-xs">
+                            <span className="inline-flex items-center gap-1 rounded-full bg-black/35 px-2 py-0.5 text-[length:var(--t-2xs)] font-medium text-white backdrop-blur-xs">
                               <Sparkles className="size-3" />
                               {CATEGORY_LABELS[studio.category]}
                             </span>
@@ -520,7 +520,7 @@ export function StudioHub({
                         {studio.activeCount > 0 && (
                           <span
                             data-testid={`studio-active-badge-${studio.id}`}
-                            className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-full bg-status-done px-2.5 py-0.5 text-[11px] font-semibold text-white shadow-xs"
+                            className="absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-full bg-status-done px-2.5 py-0.5 text-[length:var(--t-2xs)] font-semibold text-white shadow-xs"
                           >
                             진행 중 {studio.activeCount}
                           </span>
@@ -536,7 +536,7 @@ export function StudioHub({
                         <p className="line-clamp-2 text-xs text-muted-foreground">
                           {studio.description}
                         </p>
-                        <div className="mt-auto flex items-center justify-between gap-2 pt-2 text-[11px] text-muted-foreground">
+                        <div className="mt-auto flex items-center justify-between gap-2 pt-2 text-[length:var(--t-2xs)] text-muted-foreground">
                           <span className="inline-flex items-center gap-1">
                             <Layers className="size-3" />
                             채널 {studio.channelCount}개
@@ -659,12 +659,12 @@ export function StudioHub({
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <span className="inline-flex items-center rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-[11px] font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+                      <span className="inline-flex items-center rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-[length:var(--t-2xs)] font-medium text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
                         {CATEGORY_LABELS[recipe.category]}
                       </span>
                       <h3 className="mt-1 text-sm font-semibold">{recipe.name}</h3>
                     </div>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-[11px] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 text-[length:var(--t-2xs)] text-muted-foreground shadow-[inset_0_0_0_1px_var(--line,var(--border))]">
                       <Globe className="size-3" />
                       {recipe.locales.join(" · ")}
                     </span>
@@ -676,14 +676,14 @@ export function StudioHub({
                     {recipe.targetPlatforms.map((platform) => (
                       <span
                         key={platform}
-                        className="rounded-full bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--ember,var(--primary))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ember,var(--primary))_28%,transparent)]"
+                        className="rounded-full bg-[color-mix(in_oklch,var(--ember,var(--primary))_12%,transparent)] px-2.5 py-0.5 text-[length:var(--t-2xs)] font-medium text-[var(--ember,var(--primary))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--ember,var(--primary))_28%,transparent)]"
                       >
                         {PLATFORM_LABELS[platform] ?? platform}
                       </span>
                     ))}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+                  <div className="flex flex-wrap items-center gap-1 text-[length:var(--t-2xs)] text-muted-foreground">
                     {Array.from(new Set(recipe.pipelineStages)).map((stage, idx) => (
                       <span
                         key={`${recipe.id}-stage-${stage}`}
@@ -697,11 +697,11 @@ export function StudioHub({
                     ))}
                   </div>
 
-                  <div className="flex flex-wrap gap-1 text-[11px]">
+                  <div className="flex flex-wrap gap-1 text-[length:var(--t-2xs)]">
                     {Array.from(new Set(recipe.artifactFilenames)).map((file) => (
                       <span
                         key={`${recipe.id}-file-${file}`}
-                        className="rounded-full border border-border px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
+                        className="rounded-full border border-border px-2 py-0.5 font-mono text-[length:var(--t-2xs)] text-muted-foreground"
                       >
                         {file}
                       </span>
@@ -837,7 +837,7 @@ export function StudioHub({
             <p className="text-3xs font-medium tracking-[0.04em] text-muted-foreground">
               운영 스튜디오
             </p>
-            <p className="mt-1.5 text-[25px] leading-tight font-[680] tracking-[-0.02em] tabular-nums">
+            <p className="mt-1.5 text-[length:var(--t-display)] leading-tight font-[680] tracking-[-0.02em] tabular-nums">
               {counts.all}
             </p>
           </div>
@@ -845,7 +845,7 @@ export function StudioHub({
             <p className="text-3xs font-medium tracking-[0.04em] text-muted-foreground">
               진행 중 스튜디오
             </p>
-            <p className="mt-1.5 text-[25px] leading-tight font-[680] tracking-[-0.02em] text-status-done tabular-nums">
+            <p className="mt-1.5 text-[length:var(--t-display)] leading-tight font-[680] tracking-[-0.02em] text-status-done tabular-nums">
               {counts.active}
             </p>
           </div>
@@ -853,7 +853,7 @@ export function StudioHub({
             <p className="text-3xs font-medium tracking-[0.04em] text-muted-foreground">
               봇 레시피
             </p>
-            <p className="mt-1.5 text-[25px] leading-tight font-[680] tracking-[-0.02em] tabular-nums">
+            <p className="mt-1.5 text-[length:var(--t-display)] leading-tight font-[680] tracking-[-0.02em] tabular-nums">
               {recipes.length}
             </p>
           </div>
@@ -861,7 +861,7 @@ export function StudioHub({
             <p className="text-3xs font-medium tracking-[0.04em] text-muted-foreground">
               확인 대기 산출물
             </p>
-            <p className="mt-1.5 text-[25px] leading-tight font-[680] tracking-[-0.02em] text-status-waiting tabular-nums">
+            <p className="mt-1.5 text-[length:var(--t-display)] leading-tight font-[680] tracking-[-0.02em] text-status-waiting tabular-nums">
               {unverifiedTotal}
             </p>
           </div>

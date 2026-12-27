@@ -96,7 +96,10 @@ export function RateLimitMeters({ data }: { data: RateLimitsResponse | undefined
               className="space-y-4 rounded-[var(--r-lg)] bg-[var(--card)] p-5 shadow-[var(--lift-1)]"
             >
               <div className="flex items-center gap-2">
-                <ProviderMark provider={group.provider} className="size-5 text-[10px]" />
+                <ProviderMark
+                  provider={group.provider}
+                  className="size-5 text-[length:var(--t-2xs)]"
+                />
                 <span className="t-ui font-semibold text-fg">{heading}</span>
                 <span className="chip ml-auto px-2.5 py-0.5 text-3xs">
                   {t(

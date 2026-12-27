@@ -508,7 +508,7 @@ export function BotCreateModal({
               placeholder="누구이고 무엇을 하는지 한두 문장으로"
               className={AF_INPUT_CLASS}
             />
-            <span className="text-[10.5px] leading-[1.4] text-muted-foreground">
+            <span className="text-[length:var(--t-2xs)] leading-[1.4] text-muted-foreground">
               이 글이 봇의 지시문이 됩니다. 나중에 고칠 수 있습니다.
             </span>
           </label>
@@ -546,10 +546,10 @@ export function BotCreateModal({
                         : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] text-muted-foreground hover:text-foreground"
                     }`}
                   >
-                    <span className="text-[11.5px] font-semibold text-foreground">
+                    <span className="text-[length:var(--t-2xs)] font-semibold text-foreground">
                       {option.title}
                     </span>
-                    <span className="text-[10.5px] leading-[1.4] text-muted-foreground">
+                    <span className="text-[length:var(--t-2xs)] leading-[1.4] text-muted-foreground">
                       {option.description}
                     </span>
                   </button>
@@ -566,7 +566,7 @@ export function BotCreateModal({
               <span className="font-semibold text-muted-foreground">내장 브라우저</span>
               <span
                 data-testid="create-bot-browser-availability-pill"
-                className="rounded-[var(--r-pill,999px)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 text-[10px] font-medium text-muted-foreground"
+                className="rounded-[var(--r-pill,999px)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 text-[length:var(--t-2xs)] font-medium text-muted-foreground"
               >
                 로컬 · 클라우드 지원
               </span>
@@ -593,7 +593,9 @@ export function BotCreateModal({
                 }`}
               >
                 <span>내장 브라우저</span>
-                <span className="text-[10.5px]">{effectiveBrowserRead ? "켜짐" : "꺼짐"}</span>
+                <span className="text-[length:var(--t-2xs)]">
+                  {effectiveBrowserRead ? "켜짐" : "꺼짐"}
+                </span>
               </button>
               <button
                 type="button"
@@ -611,11 +613,13 @@ export function BotCreateModal({
                 }`}
               >
                 <span>페이지 조작 (매번 확인)</span>
-                <span className="text-[10.5px]">{effectiveBrowserInteract ? "켜짐" : "꺼짐"}</span>
+                <span className="text-[length:var(--t-2xs)]">
+                  {effectiveBrowserInteract ? "켜짐" : "꺼짐"}
+                </span>
               </button>
             </div>
             {originTemplateId ? (
-              <p className="text-[10.5px] text-muted-foreground">
+              <p className="text-[length:var(--t-2xs)] text-muted-foreground">
                 템플릿·가져오기 봇은 추가 권한 없이 생성되며 만든 뒤 설정에서 켤 수 있습니다.
               </p>
             ) : null}
@@ -624,9 +628,9 @@ export function BotCreateModal({
           <details
             open={advancedOpen || duplicateSlugError}
             onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
-            className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
+            className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
           >
-            <summary className="cursor-pointer text-[11px] font-semibold text-muted-foreground">
+            <summary className="cursor-pointer text-[length:var(--t-2xs)] font-semibold text-muted-foreground">
               고급 설정
             </summary>
             <div className="mt-3 flex flex-col gap-3">
@@ -709,7 +713,7 @@ export function BotCreateModal({
                   value={instructionsMd}
                   onChange={(e) => setInstructionsMd(e.target.value)}
                   placeholder="봇의 역할, 주의할 점, 출력 형식을 적어주세요."
-                  className={`${AF_INPUT_CLASS} block min-h-[84px] w-full resize-y leading-relaxed`}
+                  className={`${AF_INPUT_CLASS} block min-h-21 w-full resize-y leading-relaxed`}
                 />
               </label>
             </div>

@@ -69,7 +69,7 @@ export function McpServers({ projectId }: { projectId: string | null }) {
     <div data-testid="mcp-servers">
       <div className="mb-3 flex items-end justify-between gap-4">
         <div>
-          <h2 className="text-[15px] font-semibold tracking-tight">MCP servers</h2>
+          <h2 className="text-[length:var(--t-title)] font-semibold tracking-tight">MCP servers</h2>
           <p className="t-ui text-muted-foreground" data-testid="mcp-saved-only">
             {t("agents.mcp.savedOnly")}
           </p>
@@ -147,7 +147,7 @@ function McpServerRow({
       <div className="flex items-center gap-3">
         <Plug className="size-4 shrink-0 text-fg4" />
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2 text-[13.5px] font-medium">
+          <div className="flex flex-wrap items-center gap-2 text-[length:var(--t-ui)] font-medium">
             <span className={cn(s.spec.enabled === false ? "text-fg3 line-through" : "text-fg")}>
               {s.name}
             </span>

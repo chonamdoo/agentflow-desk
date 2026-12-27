@@ -37,7 +37,7 @@ export function SpotCheckField({
         value={value}
         placeholder={dark ? `${SPOT_CHECK_DARK_FACTORY_DEFAULT} (default)` : "Off (default)"}
         onChange={onChange}
-        className="text-[13px]"
+        className="text-[length:var(--t-ui)]"
       />
     </Field>
   );

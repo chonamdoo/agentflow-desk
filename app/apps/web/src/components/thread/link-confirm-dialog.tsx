@@ -22,7 +22,7 @@ export function LinkConfirmDialog({ isOpen, onClose, onConfirm, url }: LinkSafet
           <DialogTitle>Open this link?</DialogTitle>
           <DialogDescription>Check where it goes. It opens outside Nara.</DialogDescription>
         </DialogHeader>
-        <p className="break-all rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-[12.5px] text-foreground">
+        <p className="break-all rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-[length:var(--t-ui)] text-foreground">
           {url}
         </p>
         <DialogFooter>

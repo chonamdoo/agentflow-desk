@@ -90,7 +90,7 @@ export function ThinkPage() {
       <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/80 px-4">
         <MobileNavButton />
         <Lightbulb className="size-4 text-[var(--fg2,var(--foreground))]" />
-        <h1 className="text-[14px] font-semibold tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
+        <h1 className="text-[length:var(--t-body)] font-semibold tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
           {t("think.title")}
         </h1>
         <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] px-2 py-0.5 text-3xs text-[var(--fg3,var(--muted-foreground))]">
@@ -99,7 +99,7 @@ export function ThinkPage() {
       </header>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pt-8 pb-14 scroll-pb-14 scroll-thin">
-        <div className="mx-auto flex w-full max-w-[736px] flex-col gap-5">
+        <div className="mx-auto flex w-full max-w-184 flex-col gap-5">
           <div className="seg w-fit" role="tablist" aria-label={t("think.modeAria")}>
             {EVERYDAY_MODE_OPTIONS.map((option) => (
               <button
@@ -110,7 +110,7 @@ export function ThinkPage() {
                 data-testid={`everyday-mode-${option.id}`}
                 onClick={() => setSessionMode(option.id)}
                 className={cn(
-                  "h-[28px] rounded-full px-3 text-xs font-medium transition-colors",
+                  "h-[var(--sz-control-sm)] rounded-full px-3 text-xs font-medium transition-colors",
                   sessionMode === option.id
                     ? "bg-[var(--s2,var(--card))] text-[var(--fg,var(--foreground))] shadow-[var(--lift-1)]"
                     : "text-[var(--fg3,var(--muted-foreground))] hover:text-[var(--fg,var(--foreground))]",

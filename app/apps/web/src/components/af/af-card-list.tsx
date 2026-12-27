@@ -784,7 +784,7 @@ export function AfCardList({
                   </kbd>
                 )}
               </div>
-              <div className="relative shrink-0 max-md:max-w-[160px]">
+              <div className="relative shrink-0 max-md:max-w-40">
                 <select
                   aria-label="작업 상태"
                   data-testid="af-task-state-filter"

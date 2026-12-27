@@ -247,7 +247,7 @@ export function BotsUnifiedHeader({
                 type="button"
                 data-testid="ambient-connection-menu"
                 aria-label={t("ambient.connectionMenu")}
-                className="hidden h-[var(--sz-control-md)] shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] px-[var(--s2u)] text-[length:var(--t-ui)] font-medium text-fg3 tabular-nums transition-colors hover:bg-[var(--hov)] hover:text-fg focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px] md:inline-flex"
+                className="hidden h-[var(--sz-control-md)] shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] px-[var(--s2u)] text-[length:var(--t-ui)] font-medium text-fg3 tabular-nums transition-colors hover:bg-[var(--hov)] hover:text-fg focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] md:inline-flex"
               >
                 <span
                   aria-hidden="true"
@@ -285,14 +285,14 @@ export function BotsUnifiedHeader({
                       to="/settings/$section"
                       params={{ section: "network" }}
                       onClick={() => setConnectionOpen(false)}
-                      className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-fg transition-colors hover:bg-[var(--hov)] focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px]"
+                      className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-fg transition-colors hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
                     >
                       {t("ambient.deviceSettings")}
                     </Link>
                     <Link
                       to="/channels"
                       onClick={() => setConnectionOpen(false)}
-                      className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-fg transition-colors hover:bg-[var(--hov)] focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px]"
+                      className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-fg transition-colors hover:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))]"
                     >
                       {t("ambient.channelSettings")}
                     </Link>
@@ -359,7 +359,7 @@ export function BotsUnifiedHeader({
             data-testid="ambient-palette-trigger"
             aria-label={t("nav.search")}
             onClick={(event) => openPalette(true, event.currentTarget)}
-            className="ds-press hidden h-[var(--sz-control-md)] shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-line bg-transparent px-[var(--s2_5u)] text-[length:var(--t-2xs)] font-medium text-fg3 transition-colors hover:bg-[var(--hov)] hover:text-fg focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px] lg:inline-flex"
+            className="ds-press hidden h-[var(--sz-control-md)] shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-line bg-transparent px-[var(--s2_5u)] text-[length:var(--t-2xs)] font-medium text-fg3 transition-colors hover:bg-[var(--hov)] hover:text-fg focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] lg:inline-flex"
           >
             <Search aria-hidden="true" className="size-3.5 text-fg3" />
             <span>{t("nav.search")}</span>

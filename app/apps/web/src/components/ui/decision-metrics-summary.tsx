@@ -296,7 +296,7 @@ function DecisionMetricsDialog({
   const { t } = useI18n();
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[600px]" data-testid="decision-metrics-dialog">
+      <DialogContent className="sm:max-w-150" data-testid="decision-metrics-dialog">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <BarChart3 className="size-4" aria-hidden="true" />

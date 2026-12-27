@@ -265,7 +265,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
                   : undefined
               }
               className={cn(
-                "px-3.5 py-2.5 text-[12.5px] whitespace-nowrap transition-colors hover:text-fg",
+                "px-3.5 py-2.5 text-[length:var(--t-ui)] whitespace-nowrap transition-colors hover:text-fg",
                 active ? "font-semibold text-action" : "font-normal text-fg3",
               )}
             >

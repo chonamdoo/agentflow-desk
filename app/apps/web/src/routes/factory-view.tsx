@@ -311,7 +311,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
           )}
           {chatColumn && chatOpen && !scene && (
             <aside
-              className="flex w-[340px] shrink-0 flex-col border-l border-[var(--line,var(--border))] bg-[var(--s1,var(--surface))]/80 2xl:w-[400px]"
+              className="flex w-85 shrink-0 flex-col border-l border-[var(--line,var(--border))] bg-[var(--s1,var(--surface))]/80 2xl:w-100"
               aria-label="Project manager chat"
             >
               <QuickChat projectId={projectId} onCollapse={() => setChatOpen(false)} />

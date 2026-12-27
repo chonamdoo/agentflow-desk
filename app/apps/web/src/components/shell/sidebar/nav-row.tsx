@@ -15,7 +15,7 @@ export const childGroup = "ml-3.5 flex flex-col gap-px border-l border-sidebar-f
  * A row inside `childGroup`: its icon sits past the project tile, and the selected-row accent
  * bar lands on the guide line.
  */
-export const childRow = "pl-5 before:-left-[6px]";
+export const childRow = "pl-5 before:-left-1.5";
 /** A nested group inside a child row's group (automation items): its guide sits under the icon. */
 export const grandchildGroup =
   "ml-6.5 flex flex-col gap-px border-l border-sidebar-foreground/15 pl-1";

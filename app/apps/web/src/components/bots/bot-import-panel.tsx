@@ -284,8 +284,8 @@ export function BotImportPanel({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-col gap-0.5">
-          <h3 className="text-[13.5px] font-semibold text-foreground">봇 가져오기</h3>
-          <p className="text-[11px] text-muted-foreground">
+          <h3 className="text-[length:var(--t-ui)] font-semibold text-foreground">봇 가져오기</h3>
+          <p className="text-[length:var(--t-2xs)] text-muted-foreground">
             외부 링크, YAML·마크다운·ZIP 번들, 로컬 환경에서 봇을 안전 모드로 검토한 뒤 추가합니다.
           </p>
         </div>
@@ -317,7 +317,7 @@ export function BotImportPanel({
           <button
             type="button"
             onClick={onClose}
-            className="ml-1 text-[11px] text-muted-foreground hover:text-foreground"
+            className="ml-1 text-[length:var(--t-2xs)] text-muted-foreground hover:text-foreground"
           >
             닫기
           </button>
@@ -344,7 +344,7 @@ export function BotImportPanel({
             value={expectedSha256}
             onChange={(e) => setExpectedSha256(e.target.value)}
             placeholder="선택적 무결성 해시 (비워두어도 됩니다)"
-            className={`${AF_INPUT_CLASS} font-mono text-[11px]`}
+            className={`${AF_INPUT_CLASS} font-mono text-[length:var(--t-2xs)]`}
           />
           <div className="flex justify-end gap-2">
             <button type="submit" disabled={busy || !url.trim()} className={AF_BTN_ACTION}>
@@ -368,7 +368,7 @@ export function BotImportPanel({
               onChange={(e) => {
                 void handleFileUpload(e);
               }}
-              className="text-[11px] text-muted-foreground file:mr-2 file:rounded-[8px] file:border file:border-[var(--line,var(--border))] file:bg-[var(--s1,var(--card))] file:px-2.5 file:py-1 file:text-[11px] file:text-foreground"
+              className="text-[length:var(--t-2xs)] text-muted-foreground file:mr-2 file:rounded-[var(--r-md)] file:border file:border-[var(--line,var(--border))] file:bg-[var(--s1,var(--card))] file:px-2.5 file:py-1 file:text-[length:var(--t-2xs)] file:text-foreground"
             />
             <input
               type="text"
@@ -376,7 +376,7 @@ export function BotImportPanel({
               value={fileName}
               onChange={(e) => setFileName(e.target.value)}
               placeholder="BOT.md / agents.yaml / pack.json"
-              className={`${AF_INPUT_CLASS} max-w-[220px] font-mono text-[11px]`}
+              className={`${AF_INPUT_CLASS} max-w-55 font-mono text-[length:var(--t-2xs)]`}
             />
           </div>
           <textarea
@@ -388,10 +388,10 @@ export function BotImportPanel({
               setRawText(e.target.value);
             }}
             placeholder="JSON, YAML 또는 BOT.md 본문을 붙여 넣으세요..."
-            className={`${AF_INPUT_CLASS} min-h-[92px] font-mono text-[11px]`}
+            className={`${AF_INPUT_CLASS} min-h-23 font-mono text-[length:var(--t-2xs)]`}
           />
           {zipBase64 ? (
-            <p className="text-[11px] text-muted-foreground">
+            <p className="text-[length:var(--t-2xs)] text-muted-foreground">
               ZIP 아카이브가 준비되었습니다 ({fileName}).
             </p>
           ) : null}
@@ -424,7 +424,9 @@ export function BotImportPanel({
             </div>
           ) : null}
           {localCandidates.status === "ready" && detectedCandidates.length === 0 ? (
-            <p className="text-[11px] text-muted-foreground">감지된 로컬 봇 디렉터리가 없습니다.</p>
+            <p className="text-[length:var(--t-2xs)] text-muted-foreground">
+              감지된 로컬 봇 디렉터리가 없습니다.
+            </p>
           ) : null}
           {detectedCandidates.map((candidate) => (
             <button
@@ -445,9 +447,9 @@ export function BotImportPanel({
       {splitAgents.length > 0 ? (
         <div
           data-testid="openbot-split-agent-picker"
-          className="flex flex-col gap-1.5 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
+          className="flex flex-col gap-1.5 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
         >
-          <span className="text-[11px] font-semibold text-foreground">
+          <span className="text-[length:var(--t-2xs)] font-semibold text-foreground">
             여러 봇이 포함된 번들입니다 — 가져올 봇을 하나씩 선택해 검토하세요
           </span>
           <div className="flex flex-wrap gap-1.5">
@@ -478,7 +480,7 @@ export function BotImportPanel({
           role="alert"
           data-testid="from-a-link-error"
           style={toneSurfaceStyle()}
-          className="rounded-[9px] px-2.5 py-2 text-[11px] text-[var(--failed,var(--status-failed))]"
+          className="rounded-[var(--r-md)] px-2.5 py-2 text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
         >
           {errorMsg}
         </div>
@@ -489,7 +491,7 @@ export function BotImportPanel({
           role="alert"
           data-testid="import-blocker-alerts"
           style={toneSurfaceStyle()}
-          className="flex flex-col gap-1 rounded-[12px] px-3 py-2 font-mono text-[11px]"
+          className="flex flex-col gap-1 rounded-[var(--r-md)] px-3 py-2 font-mono text-[length:var(--t-2xs)]"
         >
           {activeBlockers.map((b) => (
             <li key={b} className="text-[var(--failed,var(--status-failed))]">
@@ -524,14 +526,14 @@ export function BotImportPanel({
                 </ToneBadge>
               </div>
             </div>
-            <div className="flex flex-wrap gap-3 text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap gap-3 text-[length:var(--t-2xs)] text-muted-foreground">
               <span>제거된 비밀 항목: {secretRemovedCount}건</span>
               <span>
                 보안 스캔: {hasBlockers ? "차단 항목 발견 (승인 불가)" : "위험 지시 없음"}
               </span>
             </div>
             {mcpMappings.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
+              <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[length:var(--t-2xs)]">
                 <span className="text-muted-foreground">필요한 도구 연결:</span>
                 {mcpMappings.map((m) => (
                   <ToneBadge key={m.slot} tone="needs" glyph="branch">
@@ -540,7 +542,7 @@ export function BotImportPanel({
                 ))}
                 <a
                   href="/settings#mcp"
-                  className="ml-1 text-[11px] font-medium text-foreground underline underline-offset-2"
+                  className="ml-1 text-[length:var(--t-2xs)] font-medium text-foreground underline underline-offset-2"
                 >
                   설정 / 도구 마켓플레이스에서 연결
                 </a>
@@ -551,12 +553,12 @@ export function BotImportPanel({
           {untrustedInstructions ? (
             <div
               data-testid="import-untrusted-prose"
-              className="flex flex-col gap-1 rounded-[12px] border border-dashed border-foreground/22 bg-foreground/[0.04] p-3"
+              className="flex flex-col gap-1 rounded-[var(--r-md)] border border-dashed border-foreground/22 bg-foreground/[0.04] p-3"
             >
-              <span className="text-[10.5px] font-semibold text-muted-foreground">
+              <span className="text-[length:var(--t-2xs)] font-semibold text-muted-foreground">
                 가져온 지침 미리보기 (외부 텍스트 — 승인 전 실행되지 않음)
               </span>
-              <pre className="max-h-[140px] overflow-y-auto whitespace-pre-wrap font-mono text-[11px] leading-[1.5] text-foreground">
+              <pre className="max-h-35 overflow-y-auto whitespace-pre-wrap font-mono text-[length:var(--t-2xs)] leading-[1.5] text-foreground">
                 {untrustedInstructions}
               </pre>
             </div>

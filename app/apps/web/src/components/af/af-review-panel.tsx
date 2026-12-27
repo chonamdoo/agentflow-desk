@@ -223,14 +223,17 @@ export function AfReviewPanel({
       </div>
 
       {status && (
-        <div data-testid="af-review-subscription-summary" className="text-[11px] text-[var(--fg3)]">
+        <div
+          data-testid="af-review-subscription-summary"
+          className="text-[length:var(--t-2xs)] text-[var(--fg3)]"
+        >
           쓸 수 있는 리뷰어 {status.usableCount} / 확인 시각{" "}
           <span className="font-mono">{status.checkedAt || "-"}</span>
         </div>
       )}
 
       {status && !status.supportsReviewConfig && (
-        <div className="rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--sunk)] px-2.5 py-2 text-[11px] text-[var(--needs)]">
+        <div className="rounded-[var(--r-sm)] border border-[var(--line)] bg-[var(--sunk)] px-2.5 py-2 text-[length:var(--t-2xs)] text-[var(--needs)]">
           af를 갱신해야 합니다. (kit `afdesk/6` 필요, 읽기 전용 요약만 표시됩니다)
         </div>
       )}
@@ -238,12 +241,12 @@ export function AfReviewPanel({
       {status?.supportsReviewConfig && (
         <>
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[11px] text-[var(--fg3)]">동시 실행 수</span>
+            <span className="text-[length:var(--t-2xs)] text-[var(--fg3)]">동시 실행 수</span>
             <button
               type="button"
               data-testid="af-review-parallel-1"
               onClick={() => setDraftParallel(1)}
-              className={`chip cursor-pointer text-[11px] ${
+              className={`chip cursor-pointer text-[length:var(--t-2xs)] ${
                 draftParallel === 1 ? "border-[var(--ember)] text-[var(--fg)]" : "text-[var(--fg3)]"
               }`}
             >
@@ -254,7 +257,7 @@ export function AfReviewPanel({
                 type="button"
                 data-testid="af-review-parallel-2"
                 onClick={() => setDraftParallel(2)}
-                className={`chip cursor-pointer text-[11px] ${
+                className={`chip cursor-pointer text-[length:var(--t-2xs)] ${
                   draftParallel === 2
                     ? "border-[var(--ember)] text-[var(--fg)]"
                     : "text-[var(--fg3)]"
@@ -290,7 +293,7 @@ export function AfReviewPanel({
                     <Badge tone={unit.usable ? "done" : "needs"}>{unitReasonLabel(unit)}</Badge>
                   </div>
                   {unit.accountCount > 1 && (
-                    <div className="text-[11px] text-[var(--fg3)]">
+                    <div className="text-[length:var(--t-2xs)] text-[var(--fg3)]">
                       등록 계정 {unit.accountCount}개 ({unit.accountLabels.join(", ")})
                     </div>
                   )}
@@ -347,7 +350,7 @@ export function AfReviewPanel({
           {status.usableCount === 1 && (
             <div
               data-testid="af-review-degraded-notice"
-              className="space-y-1.5 rounded-[var(--r-sm)] border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[var(--sunk)] p-2 text-[11px]"
+              className="space-y-1.5 rounded-[var(--r-sm)] border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[var(--sunk)] p-2 text-[length:var(--t-2xs)]"
             >
               <div className="font-medium text-[var(--needs)]">
                 교차 리뷰에는 구독 2개가 필요합니다
@@ -412,7 +415,9 @@ export function AfReviewPanel({
         </>
       )}
 
-      {errorMsg && <div className="text-[11px] text-[var(--failed)]">{errorMsg}</div>}
+      {errorMsg && (
+        <div className="text-[length:var(--t-2xs)] text-[var(--failed)]">{errorMsg}</div>
+      )}
     </div>
   );
 }
@@ -433,7 +438,7 @@ export function AfRunReviewersView({ review }: { review: AfBoardRunReview | null
       {review.slots.map((slot, idx) => (
         <span
           key={`${slot.reviewer}-${slot.seq ?? idx}`}
-          className="chip py-0.5 font-mono text-[11px] text-[var(--fg2)]"
+          className="chip py-0.5 font-mono text-[length:var(--t-2xs)] text-[var(--fg2)]"
         >
           {slot.reviewer}
           {slot.model_requested ? ` ${slot.model_requested}` : ""}

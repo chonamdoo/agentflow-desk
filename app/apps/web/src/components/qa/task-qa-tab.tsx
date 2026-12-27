@@ -198,7 +198,7 @@ function QaRequestCreateCard({
                 data-testid="qa-suite-select"
                 value={selectedSuiteId}
                 onChange={(event) => onSelectSuite(event.target.value)}
-                className="in min-h-[28px] py-1"
+                className="in min-h-[var(--sz-control-sm)] py-1"
               >
                 {QA_SUITE_OPTIONS.map((suite) => (
                   <option key={suite.id} value={suite.id}>

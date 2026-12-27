@@ -50,7 +50,7 @@ function CheckRow({ check }: { check: CheckResult }) {
       >
         <l.icon className={cn("size-3.5 shrink-0", l.tone)} />
         <code
-          className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-foreground"
+          className="min-w-0 flex-1 truncate font-mono text-[length:var(--t-2xs)] text-foreground"
           title={check.command}
         >
           {check.command}
@@ -70,7 +70,7 @@ function CheckRow({ check }: { check: CheckResult }) {
         )}
       </button>
       {open && output && (
-        <pre className="mx-1.5 mt-0.5 mb-1 max-h-72 overflow-auto rounded-md bg-muted/50 px-2.5 py-2 font-mono text-[11px] whitespace-pre-wrap text-muted-foreground scroll-thin">
+        <pre className="mx-1.5 mt-0.5 mb-1 max-h-72 overflow-auto rounded-md bg-muted/50 px-2.5 py-2 font-mono text-[length:var(--t-2xs)] whitespace-pre-wrap text-muted-foreground scroll-thin">
           {check.truncated ? `…\n${output}` : output}
         </pre>
       )}

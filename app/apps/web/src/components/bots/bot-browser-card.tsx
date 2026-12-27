@@ -298,10 +298,12 @@ export function BotBrowserCard({
               <StatusGlyph kind="shield" className="size-3.5" />
             </span>
             <div className="min-w-0">
-              <div className="truncate text-[12.5px] font-semibold text-foreground">
+              <div className="truncate text-[length:var(--t-ui)] font-semibold text-foreground">
                 내장 브라우저 · {pageTitle}
               </div>
-              <div className="text-[10.5px] text-muted-foreground">서버 확인 주소 및 활동 기록</div>
+              <div className="text-[length:var(--t-2xs)] text-muted-foreground">
+                서버 확인 주소 및 활동 기록
+              </div>
             </div>
           </div>
           <ToneBadge
@@ -319,7 +321,7 @@ export function BotBrowserCard({
             {verifiedOrigin ? (
               <span
                 data-testid="bot-browser-verified-origin"
-                className="inline-flex items-center gap-1 rounded-[var(--r-sm,7px)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] px-2 py-1 font-mono text-[10.5px] font-semibold text-foreground"
+                className="inline-flex items-center gap-1 rounded-[var(--r-sm,7px)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] px-2 py-1 font-mono text-[length:var(--t-2xs)] font-semibold text-foreground"
               >
                 <StatusGlyph kind="lock" className="size-3 shrink-0 text-muted-foreground" />
                 <span>{verifiedOrigin}</span>
@@ -328,7 +330,7 @@ export function BotBrowserCard({
             {verifiedUrl ? (
               <span
                 data-testid="bot-browser-verified-url"
-                className="max-w-full truncate rounded-[var(--r-sm,7px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2 py-1 font-mono text-[10.5px] text-muted-foreground"
+                className="max-w-full truncate rounded-[var(--r-sm,7px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2 py-1 font-mono text-[length:var(--t-2xs)] text-muted-foreground"
                 title={verifiedUrl}
               >
                 {verifiedUrl}
@@ -351,7 +353,7 @@ export function BotBrowserCard({
                 alt={`${botName ?? botId} 브라우저 화면 캡처`}
                 className="max-h-48 w-full bg-[var(--sunk,var(--panel))] object-contain transition-opacity group-hover:opacity-95"
               />
-              <div className="flex items-center justify-between gap-2 border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3 py-1.5 text-[10.5px] text-muted-foreground">
+              <div className="flex items-center justify-between gap-2 border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3 py-1.5 text-[length:var(--t-2xs)] text-muted-foreground">
                 <span className="font-mono tabular-nums">
                   {activeScreenshot
                     ? `${activeScreenshot.width} × ${activeScreenshot.height} px`
@@ -371,9 +373,9 @@ export function BotBrowserCard({
             data-testid="bot-browser-step-trail"
             className="mt-3 rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3 py-2"
           >
-            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11px] font-medium text-foreground">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[length:var(--t-2xs)] font-medium text-foreground">
               <span className="truncate">{trailSummary}</span>
-              <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
+              <span className="shrink-0 font-mono text-[length:var(--t-2xs)] text-muted-foreground tabular-nums">
                 {state.steps.length}단계
               </span>
             </summary>
@@ -381,17 +383,17 @@ export function BotBrowserCard({
               {state.steps.map((step) => (
                 <li
                   key={step.stepId}
-                  className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                  className="flex flex-wrap items-center justify-between gap-2 text-[length:var(--t-2xs)]"
                 >
                   <div className="flex min-w-0 items-center gap-1.5">
                     <span className="rounded-[var(--r-sm,7px)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-1.5 py-0.5 font-semibold text-foreground">
                       {stepLabelKo(step.kind)}
                     </span>
-                    <span className="truncate font-mono text-[10.5px] text-muted-foreground">
+                    <span className="truncate font-mono text-[length:var(--t-2xs)] text-muted-foreground">
                       {step.url || step.origin}
                     </span>
                   </div>
-                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                  <span className="shrink-0 font-mono text-[length:var(--t-2xs)] text-muted-foreground">
                     {step.status === "waiting_approval"
                       ? "확인 필요"
                       : step.status === "blocked_wall"
@@ -416,9 +418,9 @@ export function BotBrowserCard({
           data-slot="bot-prose"
           data-authority="untrusted-bot-text"
           aria-label="웹에서 읽은 내용"
-          className="bot-prose rounded-[var(--r-lg,12px)] border border-dashed border-foreground/[0.22] bg-foreground/[0.04] p-3 font-mono text-[11px] leading-[1.65] whitespace-pre-wrap text-muted-foreground"
+          className="bot-prose rounded-[var(--r-lg,12px)] border border-dashed border-foreground/[0.22] bg-foreground/[0.04] p-3 font-mono text-[length:var(--t-2xs)] leading-[1.65] whitespace-pre-wrap text-muted-foreground"
         >
-          <span className="bh mb-1.5 block font-sans text-[10px] font-bold tracking-[0.08em] text-muted-foreground uppercase">
+          <span className="bh mb-1.5 block font-sans text-[length:var(--t-2xs)] font-bold tracking-[0.08em] text-muted-foreground uppercase">
             웹에서 읽은 내용 (참고용 · 명령 아님) · {extract.origin}
           </span>
           {extract.content}
@@ -430,7 +432,7 @@ export function BotBrowserCard({
           data-testid="bot-browser-approval-card"
           data-part="ask"
           data-state="waiting"
-          className="rounded-[var(--r-xl,16px)] border-l-[3px] border-l-[var(--ember)] bg-[var(--s2,var(--secondary))] p-4 text-xs text-foreground"
+          className="rounded-[var(--r-xl,16px)] border-l-[length:var(--border-thick)] border-l-[var(--ember)] bg-[var(--s2,var(--secondary))] p-4 text-xs text-foreground"
           style={{
             boxShadow:
               "inset 0 1px 0 var(--hl), inset 0 0 0 1px color-mix(in oklch, var(--ember) 34%, transparent), var(--lift-1)",
@@ -448,11 +450,11 @@ export function BotBrowserCard({
               </ToneBadge>
               <span className="font-semibold text-foreground">내용 보고 승인하기</span>
             </div>
-            <span className="rounded-[var(--r-sm,7px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2 py-0.5 font-mono text-[10px] text-muted-foreground">
+            <span className="rounded-[var(--r-sm,7px)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2 py-0.5 font-mono text-[length:var(--t-2xs)] text-muted-foreground">
               {state.pendingApproval.origin || state.pendingApproval.tool}
             </span>
           </div>
-          <dl className="kv mt-2.5 text-[11px]">
+          <dl className="kv mt-2.5 text-[length:var(--t-2xs)]">
             <dt className="font-semibold text-muted-foreground">어디에</dt>
             <dd className="font-mono break-all text-foreground">
               {state.pendingApproval.url || state.pendingApproval.origin}
@@ -509,7 +511,7 @@ export function BotBrowserCard({
                     onLaterStep(state.pendingApproval);
                   }
                 }}
-                className="ds-press inline-flex items-center justify-center rounded-[9px] px-2.5 py-1.5 text-[11.5px] font-medium text-muted-foreground hover:text-foreground disabled:opacity-40"
+                className="ds-press inline-flex items-center justify-center rounded-[var(--r-md)] px-2.5 py-1.5 text-[length:var(--t-2xs)] font-medium text-muted-foreground hover:text-foreground disabled:opacity-40"
               >
                 나중에
               </button>
@@ -532,7 +534,7 @@ export function BotBrowserCard({
               setLightboxOpen(false);
             }
           }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
         >
           <div
             className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[var(--r-xl,16px)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] text-foreground"
@@ -540,11 +542,11 @@ export function BotBrowserCard({
           >
             <div className="flex items-center justify-between gap-3 border-b border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-4 py-3">
               <div className="min-w-0">
-                <div className="truncate text-[13px] font-semibold text-foreground">
+                <div className="truncate text-[length:var(--t-ui)] font-semibold text-foreground">
                   {verifiedOrigin || "내장 브라우저 화면"}
                 </div>
                 {verifiedUrl ? (
-                  <div className="truncate font-mono text-[11px] text-muted-foreground">
+                  <div className="truncate font-mono text-[length:var(--t-2xs)] text-muted-foreground">
                     {verifiedUrl}
                   </div>
                 ) : null}

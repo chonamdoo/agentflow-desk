@@ -87,7 +87,7 @@ export function PickerTrigger({
       {!field && <SlidersHorizontal className="model-compact-icon" aria-hidden />}
       {providerId ? (
         <span data-model-meta={ready ? "" : undefined} className="relative flex shrink-0 grayscale">
-          <ProviderMark provider={providerId} className="size-3.5 text-[8px]" />
+          <ProviderMark provider={providerId} className="size-3.5" />
           {!ready && (
             <span
               aria-hidden

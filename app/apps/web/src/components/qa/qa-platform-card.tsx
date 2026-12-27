@@ -281,7 +281,7 @@ export function QaPlatformCard({
                   ) : (
                     <FolderOpen className="size-3.5" />
                   )}
-                  <span className="max-w-[180px] truncate font-mono">{artifact.artifactId}</span>
+                  <span className="max-w-45 truncate font-mono">{artifact.artifactId}</span>
                   <span className="t-3xs ink4">{formatBytes(artifact.bytes)}</span>
                 </button>
               ))}

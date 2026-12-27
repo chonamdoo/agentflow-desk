@@ -157,9 +157,10 @@ type BucketBoardEntry =
       readonly items: readonly GroupedRowItem[];
     };
 
-function totalCountsFromBots(
-  projection: WorkBoardProjectionState,
-): { readonly workingCount: number; readonly needsYouCount: number } {
+function totalCountsFromBots(projection: WorkBoardProjectionState): {
+  readonly workingCount: number;
+  readonly needsYouCount: number;
+} {
   if (projection.bots.length === 0) {
     return {
       workingCount: projection.workingCount,
@@ -227,7 +228,8 @@ function buildBucketEntries(
   }
 
   const expandWithChildren = (row: WorkBoardRow): GroupedRowItem[] => {
-    const crossBucketParent = row.truth === "bot" ? (parentTitleByRunId.get(row.runId) ?? null) : null;
+    const crossBucketParent =
+      row.truth === "bot" ? (parentTitleByRunId.get(row.runId) ?? null) : null;
     const items: GroupedRowItem[] = [
       { row, parentTitle: crossBucketParent, indented: crossBucketParent !== null },
     ];
@@ -417,7 +419,10 @@ export function WorkBoardPanel({
     }
   }
   if (selectedBotId && !botOptionMap.has(selectedBotId)) {
-    botOptionMap.set(selectedBotId, botNames.get(selectedBotId) ?? t("bots.board.group.unnamedBot"));
+    botOptionMap.set(
+      selectedBotId,
+      botNames.get(selectedBotId) ?? t("bots.board.group.unnamedBot"),
+    );
   }
   const botOptions = Array.from(botOptionMap.entries()).map(([botId, displayName]) => ({
     botId,
@@ -432,9 +437,7 @@ export function WorkBoardPanel({
   );
   const reviewDraftCount = baseVisibleRows.filter(isReviewOrDraftRow).length;
   const visibleRows =
-    selectedFocus === "review_draft"
-      ? baseVisibleRows.filter(isReviewOrDraftRow)
-      : baseVisibleRows;
+    selectedFocus === "review_draft" ? baseVisibleRows.filter(isReviewOrDraftRow) : baseVisibleRows;
 
   const ready = isBoardReady(projection, loading, error);
   const clientFiltered =
@@ -497,7 +500,7 @@ export function WorkBoardPanel({
           value={filter.search}
           onChange={(e) => onFilterChange?.({ ...filter, search: e.target.value })}
           placeholder={t("bots.board.searchPlaceholder")}
-          className={`${AF_INPUT_CLASS} max-w-[200px] max-md:min-h-11`}
+          className={`${AF_INPUT_CLASS} max-w-50 max-md:min-h-11`}
         />
       </header>
 
@@ -591,8 +594,7 @@ export function WorkBoardPanel({
                 : t("bots.board.focus.reviewDraft")}
             </AchromaticFilterButton>
             {botOptions.length > 0 ? (
-              <div
-                role="group"
+              <fieldset
                 aria-label={t("bots.board.botFilter.label")}
                 data-testid="work-board-bot-filter"
                 className="flex min-w-0 flex-wrap items-center gap-1.5"
@@ -617,7 +619,7 @@ export function WorkBoardPanel({
                     <span className="truncate">{bot.displayName}</span>
                   </AchromaticFilterButton>
                 ))}
-              </div>
+              </fieldset>
             ) : null}
           </div>
 

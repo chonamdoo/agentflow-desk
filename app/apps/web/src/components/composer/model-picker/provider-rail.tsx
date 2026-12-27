@@ -122,7 +122,10 @@ export function ProviderRail({
                   ) : (
                     <ProviderMark
                       provider={tab.provider.id}
-                      className={cn("size-6 text-[11px]", !tab.availability.ready && "opacity-50")}
+                      className={cn(
+                        "size-6 text-[length:var(--t-2xs)]",
+                        !tab.availability.ready && "opacity-50",
+                      )}
                     />
                   )}
                   {tab.kind === "provider" && !tab.availability.ready && !tab.lockedReason && (
@@ -134,7 +137,7 @@ export function ProviderRail({
                   {selected && (
                     <span
                       aria-hidden
-                      className="absolute top-1/2 -right-1 h-4 w-[3px] -translate-y-1/2 rounded-full bg-[var(--fg)]"
+                      className="absolute top-1/2 -right-1 h-4 w-0.75 -translate-y-1/2 rounded-full bg-[var(--fg)]"
                     />
                   )}
                 </button>

@@ -70,7 +70,7 @@ export function MarkGlyph({ provider, className }: { provider: string; className
       <span
         aria-hidden
         className={cn(
-          "inline-flex items-center justify-center rounded-full text-[8px] font-bold uppercase",
+          "inline-flex items-center justify-center rounded-full text-[length:var(--t-2xs)] font-bold uppercase",
           className,
         )}
         style={{ background: `oklch(0.72 0.12 ${hue} / 0.2)`, color: `oklch(0.6 0.14 ${hue})` }}
@@ -228,10 +228,10 @@ function Tag({ agent }: { agent: SceneAgent }) {
       {/* The string it hangs from. */}
       <span className="absolute -top-2.5 left-2 h-3 w-px bg-foreground/40" />
       <span
-        className="flex items-center gap-0.5 rounded-[3px] border whitespace-nowrap border-[#d8cfbd] bg-[#fbf7ee] py-px pr-1 pl-1.5 font-mono text-[10px] leading-tight font-semibold text-[#2a2620] shadow-[0_1px_2px_rgba(0,0,0,0.25)]"
+        className="flex items-center gap-0.5 rounded-[var(--r-xs)] border whitespace-nowrap border-line-2 bg-s1 py-[var(--s0_5u)] pr-1 pl-1.5 font-mono text-[length:var(--t-2xs)] leading-tight font-semibold text-fg shadow-lift-1"
         data-testid="factory-view-floor-tag"
       >
-        <span className="mr-0.5 size-1 rounded-full bg-[#2a2620]/30" />
+        <span className="mr-0.5 size-1 rounded-full bg-fg/30" />
         {text}
         <Icon className="size-2.5" strokeWidth={2.5} />
       </span>
@@ -356,7 +356,7 @@ export function FigureLayer({
     },
   }).current;
 
-  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+  const onKeyDown = (e: KeyboardEvent<HTMLFieldSetElement>) => {
     const step =
       e.key === "ArrowRight" || e.key === "ArrowDown"
         ? 1
@@ -378,8 +378,7 @@ export function FigureLayer({
       className="pointer-events-none absolute inset-0 overflow-hidden"
       data-testid="factory-view-floor-overlay"
     >
-      {/* biome-ignore lint/a11y/useSemanticElements: a group of figures with roving focus. */}
-      <div role="group" aria-label="Crew on the floor" onKeyDown={onKeyDown}>
+      <fieldset aria-label="Crew on the floor" onKeyDown={onKeyDown}>
         {agents.map((agent) => {
           const label = agentLabel(agentCard(agent, now));
           const isOpen = hovered === agent.key;
@@ -443,7 +442,7 @@ export function FigureLayer({
             </div>
           );
         })}
-      </div>
+      </fieldset>
       {card && (
         <div ref={cardBox} className="pointer-events-auto absolute top-0 left-0 z-20">
           {card}

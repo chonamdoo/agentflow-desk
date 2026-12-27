@@ -161,7 +161,7 @@ function LevelCards({
           >
             <span className="flex w-full items-center gap-[var(--s2_5u)]">
               <Icon
-                className={cn("ic size-[18px] shrink-0", active ? "text-[var(--ember)]" : tone)}
+                className={cn("ic size-4.5 shrink-0", active ? "text-[var(--ember)]" : tone)}
                 aria-hidden="true"
               />
               <span className="t-ui flex-1 font-semibold text-foreground">

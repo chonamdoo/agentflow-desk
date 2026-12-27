@@ -856,7 +856,7 @@ export function RoleChat({
         <header className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/70 px-4">
           <MobileNavButton />
           <RoleBadge role={role} />
-          <h1 className="truncate text-[14px] font-medium tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
+          <h1 className="truncate text-[length:var(--t-body)] font-medium tracking-[-0.01em] text-[var(--fg,var(--foreground))]">
             {role === "orchestrator"
               ? t("role.orchestrator")
               : t("role.projectPmTitle", { project: project?.name ?? t("role.projectFallback") })}

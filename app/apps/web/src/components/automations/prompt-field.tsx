@@ -104,7 +104,7 @@ export function PromptField({
       </div>
       <div className="well h-[26rem] overflow-hidden" data-testid="prompt-editor">
         {disabled ? (
-          <pre className="h-full overflow-auto p-4 font-mono text-[12.5px] leading-relaxed whitespace-pre-wrap text-muted-foreground scroll-thin">
+          <pre className="h-full overflow-auto p-4 font-mono text-[length:var(--t-ui)] leading-relaxed whitespace-pre-wrap text-muted-foreground scroll-thin">
             {value}
           </pre>
         ) : (

@@ -203,7 +203,7 @@ export function TriageCard({ item }: { item: InboxItem }) {
       <div className="space-y-3 px-4 py-3.5">
         <div className="flex items-start gap-2">
           <CircleDot className="mt-0.5 size-4 shrink-0 text-[var(--done,var(--status-done))]" />
-          <h3 className="min-w-0 flex-1 text-[14px] font-semibold tracking-tight">
+          <h3 className="min-w-0 flex-1 text-[length:var(--t-body)] font-semibold tracking-tight">
             {questionOf(item)}
           </h3>
           {item.issue && (
@@ -265,7 +265,7 @@ export function TriageCard({ item }: { item: InboxItem }) {
                   onChange={(e) => setForceReason(e.target.value)}
                   placeholder="Why start a duplicate? (recorded)"
                   aria-label="Reason to start anyway"
-                  className="h-8 min-w-[200px] flex-1 text-[13px]"
+                  className="h-8 min-w-50 flex-1 text-[length:var(--t-ui)]"
                 />
                 <Button
                   size="sm"
@@ -340,7 +340,7 @@ export function TriageCard({ item }: { item: InboxItem }) {
               onChange={(e) => setReason(e.target.value)}
               placeholder="Why not? (optional, kept with the decision)"
               aria-label="Reason to decline"
-              className="h-8 text-[13px]"
+              className="h-8 text-[length:var(--t-ui)]"
             />
             <Button
               size="sm"

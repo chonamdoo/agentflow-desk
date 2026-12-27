@@ -80,7 +80,7 @@ function Verdict({ review, item }: { review: ReviewVerdict; item: FactoryItem })
     );
   return (
     <div className="card p-4" data-testid="review-verdict">
-      <div className="flex flex-wrap items-center gap-2 text-[13px]">
+      <div className="flex flex-wrap items-center gap-2 text-[length:var(--t-ui)]">
         <span className="badge capitalize" style={{ "--tone": toneVar } as CSSProperties}>
           <VerdictIcon className="size-3" aria-hidden />
           {review.verdict.replace("_", " ")}
@@ -90,7 +90,7 @@ function Verdict({ review, item }: { review: ReviewVerdict; item: FactoryItem })
           {item.reviewerNote && ` · ${item.reviewerNote}`}
         </span>
       </div>
-      <p className="mt-2.5 text-[13px] leading-relaxed text-fg2">{review.summary}</p>
+      <p className="mt-2.5 text-[length:var(--t-ui)] leading-relaxed text-fg2">{review.summary}</p>
       <div className="mt-3 grid gap-1.5 text-2xs sm:grid-cols-3">
         <span className="flex items-center gap-1.5">
           {yes(review.vision.aligned)} Fits the vision
@@ -270,7 +270,7 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
             })()}
             <section>
               <SectionLabel className="mb-2">The issue</SectionLabel>
-              <p className="text-[13px] leading-relaxed whitespace-pre-wrap text-fg2">
+              <p className="text-[length:var(--t-ui)] leading-relaxed whitespace-pre-wrap text-fg2">
                 {item.summary || item.title}
               </p>
             </section>
@@ -282,7 +282,7 @@ export function FactoryItemPage({ projectId, itemId }: { projectId: string; item
                   {item.acceptanceCriteria.map((c) => {
                     const r = met.get(c);
                     return (
-                      <li key={c} className="flex items-start gap-2 text-[13px]">
+                      <li key={c} className="flex items-start gap-2 text-[length:var(--t-ui)]">
                         {r ? (
                           r.met ? (
                             <Check

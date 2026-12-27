@@ -666,27 +666,29 @@ export function BotRoutingPanel({
       open={open}
       onToggle={(event) => setOpen(event.currentTarget.open)}
       data-testid="bot-routing-panel"
-      className="rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+      className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
     >
-      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[length:var(--t-2xs)] font-semibold text-foreground">
         <span>{t("bots.routing.title")}</span>
-        <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
+        <span className="font-mono text-[length:var(--t-2xs)] text-muted-foreground tabular-nums">
           {visibleSteps.length}
         </span>
       </summary>
 
       <div className="mt-2.5 flex flex-col gap-3">
         {loading ? (
-          <p className="text-[11px] text-muted-foreground">{t("bots.routing.loading")}</p>
+          <p className="text-[length:var(--t-2xs)] text-muted-foreground">
+            {t("bots.routing.loading")}
+          </p>
         ) : null}
         {loadError ? (
-          <p role="alert" className="text-[11px] text-destructive">
+          <p role="alert" className="text-[length:var(--t-2xs)] text-destructive">
             {t(loadError)}
           </p>
         ) : null}
 
         <div className={`${AF_SURFACE_WELL} flex flex-col gap-2 p-2.5`}>
-          <p className="text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+          <p className="text-[length:var(--t-2xs)] font-bold tracking-[0.1em] text-muted-foreground uppercase">
             {t("bots.routing.bindingsHeading")}
           </p>
 
@@ -726,7 +728,7 @@ export function BotRoutingPanel({
 
           <form onSubmit={handleSaveBinding} className="flex flex-col gap-1.5 pt-1">
             <div className="grid grid-cols-2 gap-1.5">
-              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+              <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                 <span>{t("bots.routing.bindingId")}</span>
                 <input
                   value={bindingId}
@@ -739,7 +741,7 @@ export function BotRoutingPanel({
                   className={AF_INPUT_CLASS}
                 />
               </label>
-              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+              <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                 <span>{t("bots.routing.harness")}</span>
                 <select
                   value={harness}
@@ -760,7 +762,7 @@ export function BotRoutingPanel({
             </div>
 
             <div className="grid grid-cols-2 gap-1.5">
-              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+              <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                 <span>{t("bots.routing.model")}</span>
                 <input
                   value={model}
@@ -773,7 +775,7 @@ export function BotRoutingPanel({
                   className={AF_INPUT_CLASS}
                 />
               </label>
-              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+              <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                 <span>{t("bots.routing.authMode")}</span>
                 <select
                   value={authMode}
@@ -794,7 +796,7 @@ export function BotRoutingPanel({
             </div>
 
             {harness === "http-media" ? (
-              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+              <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                 <span>{t("bots.routing.adapter")}</span>
                 <input
                   value={adapter}
@@ -810,7 +812,7 @@ export function BotRoutingPanel({
             ) : null}
 
             {supportsEndpointHarness(harness) ? (
-              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+              <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                 <span>{t("bots.routing.endpoint")}</span>
                 <input
                   value={endpoint}
@@ -830,7 +832,7 @@ export function BotRoutingPanel({
             ) : null}
 
             {authMode === "vault_ref" ? (
-              <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+              <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                 <span>{t("bots.routing.vaultRef")}</span>
                 <input
                   value={vaultRef}
@@ -850,7 +852,7 @@ export function BotRoutingPanel({
                 role="note"
                 data-testid="binding-shared-warning"
                 style={toneSurfaceStyle()}
-                className="flex items-start gap-2 rounded-[9px] px-2.5 py-2 text-[11px] leading-[1.45] text-foreground"
+                className="flex items-start gap-2 rounded-[var(--r-md)] px-2.5 py-2 text-[length:var(--t-2xs)] leading-[1.45] text-foreground"
               >
                 <StatusGlyph
                   kind="alert"
@@ -864,13 +866,16 @@ export function BotRoutingPanel({
               <p
                 role="alert"
                 data-testid="binding-form-error"
-                className="text-[11px] text-destructive"
+                className="text-[length:var(--t-2xs)] text-destructive"
               >
                 {t(bindingError.key, bindingError.params)}
               </p>
             ) : null}
             {bindingNotice ? (
-              <p data-testid="binding-form-notice" className="text-[11px] text-status-done">
+              <p
+                data-testid="binding-form-notice"
+                className="text-[length:var(--t-2xs)] text-status-done"
+              >
                 {bindingNotice.kind === "bot_copy"
                   ? copy.botCopySavedNotice(bindingNotice.bindingId)
                   : t(bindingNotice.key)}
@@ -903,7 +908,7 @@ export function BotRoutingPanel({
 
         <form onSubmit={handleSaveSteps} className={`${AF_SURFACE_WELL} flex flex-col gap-2 p-2.5`}>
           <div className="flex items-center justify-between gap-2">
-            <p className="text-[10px] font-bold tracking-[0.1em] text-muted-foreground uppercase">
+            <p className="text-[length:var(--t-2xs)] font-bold tracking-[0.1em] text-muted-foreground uppercase">
               {t("bots.routing.stepsHeading")}
             </p>
             <button
@@ -925,9 +930,9 @@ export function BotRoutingPanel({
 
           <div
             data-testid="route-role-presets"
-            className="flex flex-col gap-1 rounded-[9px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2 py-1.5"
+            className="flex flex-col gap-1 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2 py-1.5"
           >
-            <span className="text-[10px] font-semibold text-muted-foreground">
+            <span className="text-[length:var(--t-2xs)] font-semibold text-muted-foreground">
               {copy.presetsHeading}
             </span>
             <div className="flex flex-wrap gap-1.5">
@@ -938,7 +943,7 @@ export function BotRoutingPanel({
                   disabled={routeControlsDisabled}
                   onClick={() => handleApplyRolePreset(preset)}
                   data-testid={preset.testId}
-                  className="rounded-[7px] border border-[var(--line-2,var(--input))] bg-[var(--s2,var(--secondary))] px-2 py-1 text-[10.5px] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:cursor-not-allowed disabled:opacity-40"
+                  className="rounded-[var(--r-sm)] border border-[var(--line-2,var(--input))] bg-[var(--s2,var(--secondary))] px-2 py-1 text-[length:var(--t-2xs)] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   {copy.presetLabels[preset.id]}
                 </button>
@@ -947,17 +952,19 @@ export function BotRoutingPanel({
           </div>
 
           {visibleSteps.length === 0 ? (
-            <p className="text-[11px] text-muted-foreground">{t("bots.routing.noSteps")}</p>
+            <p className="text-[length:var(--t-2xs)] text-muted-foreground">
+              {t("bots.routing.noSteps")}
+            </p>
           ) : (
             <ol className="flex flex-col gap-2" data-testid="route-steps-list">
               {visibleSteps.map((step, index) => (
                 <li
                   key={step.id}
                   data-testid={`route-step-${index}`}
-                  className="flex flex-col gap-1.5 rounded-[9px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-2"
+                  className="flex flex-col gap-1.5 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-2"
                 >
                   <div className="flex items-center justify-between gap-1.5">
-                    <span className="font-mono text-[10.5px] font-semibold text-muted-foreground">
+                    <span className="font-mono text-[length:var(--t-2xs)] font-semibold text-muted-foreground">
                       #{index + 1}
                     </span>
                     <button
@@ -971,7 +978,7 @@ export function BotRoutingPanel({
                   </div>
 
                   <div className="grid grid-cols-2 gap-1.5">
-                    <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                    <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                       <span>{t("bots.routing.stepKey")}</span>
                       <input
                         value={step.stepKey}
@@ -981,7 +988,7 @@ export function BotRoutingPanel({
                         className={AF_INPUT_CLASS}
                       />
                     </label>
-                    <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                    <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                       <span>{t("bots.routing.slot")}</span>
                       <select
                         value={step.slot}
@@ -1001,7 +1008,7 @@ export function BotRoutingPanel({
                     </label>
                   </div>
 
-                  <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                  <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                     <span>{t("bots.routing.binding")}</span>
                     <select
                       value={step.bindingId}
@@ -1022,7 +1029,7 @@ export function BotRoutingPanel({
 
                   {step.slot === "bot_media" ? (
                     <div className="grid grid-cols-2 gap-1.5 pt-0.5">
-                      <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                      <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                         <span>{t("bots.routing.mediaKind")}</span>
                         <select
                           value={step.mediaKind}
@@ -1039,7 +1046,7 @@ export function BotRoutingPanel({
                           <option value="video">{t("bots.routing.mediaKindVideo")}</option>
                         </select>
                       </label>
-                      <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                      <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                         <span>{t("bots.routing.duration")}</span>
                         <input
                           value={step.duration}
@@ -1052,7 +1059,7 @@ export function BotRoutingPanel({
                           className={AF_INPUT_CLASS}
                         />
                       </label>
-                      <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                      <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                         <span>{t("bots.routing.resolution")}</span>
                         <input
                           value={step.resolution}
@@ -1065,7 +1072,7 @@ export function BotRoutingPanel({
                           className={AF_INPUT_CLASS}
                         />
                       </label>
-                      <label className="flex flex-col gap-0.5 text-[10.5px] text-muted-foreground">
+                      <label className="flex flex-col gap-0.5 text-[length:var(--t-2xs)] text-muted-foreground">
                         <span>{t("bots.routing.budgetCeiling")}</span>
                         <input
                           type="number"
@@ -1082,7 +1089,7 @@ export function BotRoutingPanel({
                         />
                       </label>
                       {step.mediaKind === "video" ? (
-                        <label className="col-span-2 flex items-center gap-2 pt-0.5 text-[11px] text-foreground">
+                        <label className="col-span-2 flex items-center gap-2 pt-0.5 text-[length:var(--t-2xs)] text-foreground">
                           <input
                             type="checkbox"
                             checked={step.audio}
@@ -1106,12 +1113,14 @@ export function BotRoutingPanel({
             <p
               role="alert"
               data-testid="route-steps-error"
-              className="text-[11px] text-destructive"
+              className="text-[length:var(--t-2xs)] text-destructive"
             >
               {t(stepsError.key, stepsError.params)}
             </p>
           ) : null}
-          {stepsNotice ? <p className="text-[11px] text-status-done">{t(stepsNotice)}</p> : null}
+          {stepsNotice ? (
+            <p className="text-[length:var(--t-2xs)] text-status-done">{t(stepsNotice)}</p>
+          ) : null}
 
           <div className="flex justify-end pt-0.5">
             <button

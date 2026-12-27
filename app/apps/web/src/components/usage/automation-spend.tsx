@@ -32,7 +32,10 @@ export function AutomationSpend({ report }: { report: UsageReport }) {
       <div className="mt-3.5 space-y-2">
         {parts.map((p) => (
           <div key={p.label} className="flex items-center gap-2 text-2xs">
-            <span className="size-2.5 shrink-0 rounded-[3px]" style={{ background: p.color }} />
+            <span
+              className="size-2.5 shrink-0 rounded-[var(--r-xs)]"
+              style={{ background: p.color }}
+            />
             <span className="flex-1 text-fg2">{p.label}</span>
             <span className="font-mono text-fg tabular-nums">{money(p.value)}</span>
             <span className="w-9 text-right font-mono text-fg4 tabular-nums">

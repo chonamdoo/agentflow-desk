@@ -65,7 +65,9 @@ function LessonRow({ projectId, lesson }: { projectId: string; lesson: FactoryLe
       data-testid="factory-lesson"
     >
       <span className="min-w-0 flex-1">
-        <span className="block text-[12.5px] leading-snug text-foreground/90">{lesson.text}</span>
+        <span className="block text-[length:var(--t-ui)] leading-snug text-foreground/90">
+          {lesson.text}
+        </span>
         <span className="block text-3xs text-muted-foreground/80">
           {lesson.prNumber !== null ? (
             <Link

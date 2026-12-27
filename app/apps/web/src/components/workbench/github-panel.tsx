@@ -50,7 +50,7 @@ function IssueSection({ projectId, number }: { projectId: string; number: number
               : "mt-0.5 size-4 shrink-0 text-chart-4"
           }
         />
-        <span className="flex-1 text-[14px] font-medium group-hover:underline">
+        <span className="flex-1 text-[length:var(--t-body)] font-medium group-hover:underline">
           {issue.title} <span className="font-normal text-muted-foreground">#{issue.number}</span>
         </span>
         <ExternalLink className="size-3.5 text-muted-foreground" />
@@ -60,7 +60,7 @@ function IssueSection({ projectId, number }: { projectId: string; number: number
           <LabelChip key={l} name={l} />
         ))}
       </div>
-      {issue.body && <Markdown className="text-[13px]">{issue.body}</Markdown>}
+      {issue.body && <Markdown className="text-[length:var(--t-ui)]">{issue.body}</Markdown>}
     </Section>
   );
 }

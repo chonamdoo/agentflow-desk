@@ -115,7 +115,9 @@ export function SharedArtifactCard({
     >
       <FileText className="size-5 shrink-0 text-[var(--fg3)]" />
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-[13px] font-medium">{artifact.name}</span>
+        <span className="block truncate text-[length:var(--t-ui)] font-medium">
+          {artifact.name}
+        </span>
         <span className="block truncate text-2xs text-muted-foreground">
           {caption ?? artifact.mediaType}
           {artifact.sizeBytes !== undefined ? ` · ${formatBytes(artifact.sizeBytes)}` : ""}

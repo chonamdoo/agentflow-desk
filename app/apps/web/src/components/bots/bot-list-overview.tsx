@@ -74,7 +74,7 @@ function buildWaitingCountByBot(
 const SECTION_HEADING_CLASS = "px-[var(--s2u)] text-[length:var(--t-2xs)] font-medium text-fg3";
 
 const ROW_BASE_CLASS =
-  "flex min-h-[var(--sz-control-lg)] w-full items-center gap-[var(--s3u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s2u)] text-left transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[1.5px] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[-1.5px] max-md:min-h-[calc(var(--sz-control-lg)+var(--s3u))]";
+  "flex min-h-[var(--sz-control-lg)] w-full items-center gap-[var(--s3u)] rounded-[var(--r-md)] px-[var(--s2u)] py-[var(--s2u)] text-left transition-colors hover:bg-[var(--hov)] focus-visible:bg-[var(--hov)] focus-visible:outline-[length:var(--border-focus)] focus-visible:outline-[var(--fg3)] focus-visible:outline-offset-[calc(-1*var(--border-focus))] max-md:min-h-[calc(var(--sz-control-lg)+var(--s3u))]";
 
 export function BotListOverview({
   isPhone,

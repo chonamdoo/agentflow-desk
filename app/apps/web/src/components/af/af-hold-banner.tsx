@@ -374,7 +374,9 @@ export function AfGlobalHoldButton({
                   <span className="size-2.5 rounded-full bg-fg4" />
                 </span>
                 <div>
-                  <div className="text-[12.5px] font-medium text-fg2">Nothing running to stop</div>
+                  <div className="text-[length:var(--t-ui)] font-medium text-fg2">
+                    Nothing running to stop
+                  </div>
                   <p className="mt-1 text-2xs leading-relaxed text-fg3">
                     No runs are active right now. Start a session or run to pause new work or cancel
                     active runs from here.
@@ -481,7 +483,7 @@ export function AfGlobalHoldButton({
               <div className="grid grid-cols-[20px_minmax(0,1fr)] gap-2.5 px-3.5 py-3 text-left">
                 <Pause className="mt-0.5 size-4 text-fg3" />
                 <div>
-                  <div className="text-[12.5px] font-medium text-fg2">
+                  <div className="text-[length:var(--t-ui)] font-medium text-fg2">
                     {activeRuns} active {activeRuns === 1 ? "session" : "sessions"}
                   </div>
                   <p className="mt-1 text-2xs leading-relaxed text-fg3">

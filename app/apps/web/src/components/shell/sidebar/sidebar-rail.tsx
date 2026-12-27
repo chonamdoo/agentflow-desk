@@ -75,7 +75,7 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
       className="flex h-full shrink-0 flex-col items-center bg-[var(--rail,var(--sidebar))]"
     >
       <div className="flex h-12 items-center">
-        <Logo className="size-[22px]" small />
+        <Logo className="size-5.5" small />
       </div>
       <div className="flex flex-col items-center gap-1">
         <RailItem
@@ -98,7 +98,7 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
           <Link to="/inbox" aria-label={t("nav.inbox")}>
             <ShieldCheck className="size-4" />
             {inboxCount > 0 && (
-              <span className="absolute top-1 right-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-status-waiting px-1 text-[9px] font-bold text-black/80">
+              <span className="absolute top-1 right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-status-waiting px-1 text-[length:var(--t-2xs)] leading-none font-bold text-[var(--bg)]">
                 {inboxCount}
               </span>
             )}

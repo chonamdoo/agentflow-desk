@@ -248,7 +248,9 @@ describe("WorkingCard", () => {
     const card = screen.getByTestId("working-card");
     expect(card.getAttribute("data-status")).toBe("running");
     expect(card.querySelector(".el")?.textContent).toBe("5초");
-    expect(screen.getByTestId("working-subtasks").className).toContain("min-h-[28px]");
+    expect(screen.getByTestId("working-subtasks").className).toContain(
+      "min-h-[var(--sz-control-sm)]",
+    );
     expect(view.container.querySelectorAll(".animate-spin").length).toBeGreaterThanOrEqual(3);
     expect(view.container.querySelectorAll(".text-shine").length).toBeGreaterThanOrEqual(2);
 

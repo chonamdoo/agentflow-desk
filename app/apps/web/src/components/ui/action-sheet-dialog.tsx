@@ -107,7 +107,7 @@ export function ActionSheetDialog({
           }
         }}
         className={cn(
-          "flex max-h-[calc(100dvh-var(--s9u))] w-[min(590px,calc(100%-var(--s7u)))] max-w-[590px] flex-col gap-0 overflow-y-auto rounded-[var(--r-xl)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-0 text-sm text-foreground shadow-[var(--lift-3)] ring-0 sm:max-w-[590px]",
+          "flex max-h-[calc(100dvh-var(--s9u))] w-[min(590px,calc(100%-var(--s7u)))] max-w-147.5 flex-col gap-0 overflow-y-auto rounded-[var(--r-xl)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-0 text-sm text-foreground shadow-[var(--lift-3)] ring-0 sm:max-w-147.5",
           contentClassName,
         )}
       >

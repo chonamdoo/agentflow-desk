@@ -77,13 +77,16 @@ export function BreakdownTable({
             >
               <TableCell className="max-w-56">
                 <span className="flex items-center gap-2">
-                  <span className="size-2.5 shrink-0 rounded-[3px]" style={{ background: color }} />
+                  <span
+                    className="size-2.5 shrink-0 rounded-[var(--r-xs)]"
+                    style={{ background: color }}
+                  />
                   <span className="truncate font-mono text-fg">{s.label}</span>
                 </span>
               </TableCell>
               <TableCell>
                 <span className="flex items-center gap-2.5">
-                  <span className="meter max-w-[120px] flex-1">
+                  <span className="meter max-w-30 flex-1">
                     <i
                       style={{
                         width: `${Math.max(share * 100, share > 0 ? 1.5 : 0)}%`,

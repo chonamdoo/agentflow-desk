@@ -101,7 +101,7 @@ export function ShortcutList() {
               {SHORTCUTS.filter((s) => s.group === g).map((s) => (
                 <div
                   key={s.id}
-                  className="flex items-center justify-between gap-2 px-3 py-2 text-[12.5px]"
+                  className="flex items-center justify-between gap-2 px-3 py-2 text-[length:var(--t-ui)]"
                 >
                   <span className="text-foreground/90">{t(`shortcuts.item.${s.id}`)}</span>
                   <Hotkey keys={formatCombo(s.combo)} />

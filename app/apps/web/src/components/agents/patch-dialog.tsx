@@ -18,7 +18,10 @@ export function PatchView({ patch }: { patch: string }) {
     .split("\n")
     .map((line, index) => ({ id: `${index + 1}:${line.length}:${line.slice(0, 16)}`, line }));
   return (
-    <pre className="min-w-max py-1 font-mono text-[11.5px] leading-5" data-testid="patch-view">
+    <pre
+      className="min-w-max py-1 font-mono text-[length:var(--t-2xs)] leading-5"
+      data-testid="patch-view"
+    >
       {entries.map(({ id, line }) => (
         <div
           key={id}

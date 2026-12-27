@@ -142,7 +142,7 @@ export function AutonomyDialog({
               onClick={() => setMode(id)}
               className="pick flex flex-col gap-1 p-3 transition-colors"
             >
-              <span className="flex items-center gap-2 text-[13px] font-medium">
+              <span className="flex items-center gap-2 text-[length:var(--t-ui)] font-medium">
                 {modeName(id)}
                 {isFactoryMode(id) && <ExperimentalBadge />}
                 {project.autonomyMode === id && (
@@ -161,7 +161,7 @@ export function AutonomyDialog({
         {factory && (
           <div className="space-y-4 rounded-xl border border-border bg-surface p-4">
             <div>
-              <p className="text-[13px] font-medium">
+              <p className="text-[length:var(--t-ui)] font-medium">
                 {t("project.modeBefore", { mode: modeName(mode) })}
               </p>
               <ul className="mt-2 space-y-1.5" data-testid="mode-requirements">

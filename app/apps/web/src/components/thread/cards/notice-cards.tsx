@@ -120,14 +120,14 @@ function NoticeRow({ notice }: { notice: Notice }) {
           <span className={cn("font-medium", tone)}>{t(`status.notice.${notice.type}`)}</span>
           {project && (
             <span className="inline-flex min-w-0 items-center gap-1">
-              · <ProjectTile project={project} className="size-3 text-[7px]" />
+              · <ProjectTile project={project} />
               <span className="truncate">{project.name}</span>
             </span>
           )}
           {workKey && <code className="truncate font-mono">· {workKey}</code>}
           <span className="ml-auto shrink-0">{ago(notice.createdAt, lang)}</span>
         </div>
-        <p className="truncate text-[13px]">{notice.title}</p>
+        <p className="truncate text-[length:var(--t-ui)]">{notice.title}</p>
         {text && <p className="line-clamp-2 text-2xs text-muted-foreground">{text}</p>}
       </div>
       <div className="flex shrink-0 flex-col items-end gap-0.5 pt-3">

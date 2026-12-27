@@ -147,7 +147,7 @@ function Row({
       title={model.description ? `${model.label}: ${model.description}` : model.label}
       data-checked={selected}
       data-hidden={hidden || undefined}
-      className="group flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[13px] outline-none select-none data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground"
+      className="group flex h-8 cursor-pointer items-center gap-2 rounded-md px-2 text-[length:var(--t-ui)] outline-none select-none data-[selected=true]:bg-accent data-[selected=true]:text-accent-foreground"
     >
       <ProviderMark provider={provider.id} className={cn(hidden && "opacity-50")} />
       <span className={cn("shrink-0 truncate", hidden && "text-muted-foreground")}>
@@ -297,7 +297,7 @@ export function ModelList({
           onKeyDown={onKeyDown}
           placeholder="Search models…"
           aria-label="Search models"
-          className="h-full w-full bg-transparent text-[13px] outline-none placeholder:text-muted-foreground/70"
+          className="h-full w-full bg-transparent text-[length:var(--t-ui)] outline-none placeholder:text-muted-foreground/70"
         />
       </div>
       <CommandPrimitive.List

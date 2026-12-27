@@ -89,7 +89,7 @@ function Chip({
       data-testid="pipeline-chip"
       data-step={w.step}
       className={cn(
-        "flex max-w-full items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] leading-4 transition-colors hover:border-primary/60 hover:bg-primary/[0.06]",
+        "flex max-w-full items-center gap-1 rounded-md border px-1.5 py-0.5 text-[length:var(--t-2xs)] leading-4 transition-colors hover:border-primary/60 hover:bg-primary/[0.06]",
         queued
           ? "border-dashed border-border text-muted-foreground"
           : "border-border bg-surface text-foreground",
@@ -141,7 +141,7 @@ function Node({
   return (
     <div
       className={cn(
-        "node flex min-h-[64px] min-w-0 flex-col items-center gap-1.5 text-center",
+        "node flex min-h-16 min-w-0 flex-col items-center gap-1.5 text-center",
         active &&
           "shadow-[inset_0_1px_0_var(--hl-2),inset_0_0_0_1px_color-mix(in_oklch,var(--running)_48%,transparent),var(--lift-1)]",
         className,
@@ -150,7 +150,7 @@ function Node({
       data-node={title}
     >
       <Badge kind={kind} />
-      <span className="text-[12px] leading-tight font-medium">
+      <span className="text-[length:var(--t-2xs)] leading-tight font-medium">
         <InfoHint label={title} term={title}>
           {hint}
         </InfoHint>
@@ -176,7 +176,9 @@ function Node({
               queued
             />
           ))}
-          {extra > 0 && <span className="text-[10px] text-muted-foreground">+{extra}</span>}
+          {extra > 0 && (
+            <span className="text-[length:var(--t-2xs)] text-muted-foreground">+{extra}</span>
+          )}
         </div>
       )}
       {footer}
@@ -243,7 +245,7 @@ function Lane({ type, children }: { type: LaneId; children: ReactNode }) {
       data-testid="pipeline-lane"
       data-lane={type}
     >
-      <span className="absolute top-1 left-2 flex items-center gap-1 font-mono text-[9.5px] tracking-widest text-muted-foreground uppercase">
+      <span className="absolute top-1 left-2 flex items-center gap-1 font-mono text-[length:var(--t-2xs)] tracking-widest text-muted-foreground uppercase">
         {label}
         <InfoHint label={`the ${label} lane`} side="right">
           {type === "other" ? t("factory.lane.otherHelp") : LANE_HELP[type]}
@@ -258,7 +260,7 @@ function Revise({ count }: { count: number }) {
   return (
     <span
       className={cn(
-        "absolute -bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-dashed bg-card px-1.5 text-[9.5px] leading-4",
+        "absolute -bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-dashed bg-card px-1.5 text-[length:var(--t-2xs)] leading-4",
         count > 0
           ? "border-status-waiting/60 text-status-waiting"
           : "border-border text-muted-foreground",
@@ -322,7 +324,7 @@ export function PipelineDiagram({ f }: { f: FactoryStatus }) {
 
   return (
     <div className="overflow-x-auto scroll-thin" data-testid="pipeline-diagram">
-      <div className="flex min-w-[880px] items-stretch gap-1 py-2">
+      <div className="flex min-w-220 items-stretch gap-1 py-2">
         {dark && f.scout && (
           <div className="flex items-center gap-1">
             <ScoutNode projectId={projectId} scout={f.scout} scheduled={f.tuning.minBacklog > 0} />
@@ -337,11 +339,11 @@ export function PipelineDiagram({ f }: { f: FactoryStatus }) {
             items={[]}
             projectId={projectId}
             toneOf={toneOf}
-            className="w-[96px] shrink-0"
+            className="w-24 shrink-0"
             footer={
               <span
                 className={cn(
-                  "text-[10px]",
+                  "text-[length:var(--t-2xs)]",
                   ignored > 0 ? "text-status-waiting" : "text-muted-foreground",
                 )}
                 title="Issues from authors who aren't trusted are ignored until you let them in"
@@ -358,7 +360,7 @@ export function PipelineDiagram({ f }: { f: FactoryStatus }) {
             items={at(null, "intake")}
             projectId={projectId}
             toneOf={toneOf}
-            className="w-[112px] shrink-0"
+            className="w-28 shrink-0"
           />
         </div>
         <Fan side="out" lanes={lanes} />
@@ -407,9 +409,9 @@ export function PipelineDiagram({ f }: { f: FactoryStatus }) {
             items={merge}
             projectId={projectId}
             toneOf={toneOf}
-            className="w-[120px] shrink-0"
+            className="w-30 shrink-0"
             footer={
-              <span className="text-[10px] text-muted-foreground">
+              <span className="text-[length:var(--t-2xs)] text-muted-foreground">
                 {f.limits.autoMerge ? "when every check passes" : "ready for you on GitHub"}
               </span>
             }

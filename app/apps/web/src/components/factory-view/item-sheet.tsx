@@ -33,7 +33,7 @@ function Trail({ item, card }: { item: FactoryItem; card: ViewCard }) {
         <li
           key={step}
           className={cn(
-            "flex items-center gap-2 rounded-md px-2 py-1 text-[12.5px]",
+            "flex items-center gap-2 rounded-md px-2 py-1 text-[length:var(--t-ui)]",
             mark === "current" && "bg-primary/10 font-medium text-foreground",
             mark === "next" && "text-muted-foreground",
           )}
@@ -45,7 +45,7 @@ function Trail({ item, card }: { item: FactoryItem; card: ViewCard }) {
             <span
               aria-hidden
               className={cn(
-                "mx-[3px] size-2 rounded-full",
+                "mx-[var(--s0_5u)] size-2 rounded-full",
                 mark === "current" ? "bg-primary" : "border border-muted-foreground/50",
               )}
             />
@@ -227,7 +227,7 @@ export function ItemSheet({
         {card && (
           <>
             <SheetHeader className="pb-3">
-              <SheetTitle className="flex items-start gap-2 pr-6 text-[15px] leading-snug">
+              <SheetTitle className="flex items-start gap-2 pr-6 text-[length:var(--t-title)] leading-snug">
                 <span className="shrink-0 font-mono whitespace-nowrap text-muted-foreground">
                   {cardNumber(card.item)}
                 </span>

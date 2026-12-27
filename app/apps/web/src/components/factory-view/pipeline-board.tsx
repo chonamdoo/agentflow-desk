@@ -99,7 +99,7 @@ function Stage({
       >
         {label}
       </span>
-      <span className="rounded-full bg-[var(--s2)] px-1.5 font-mono text-[10px] leading-4 text-fg3 tabular-nums shadow-[inset_0_0_0_1px_var(--line)]">
+      <span className="rounded-full bg-[var(--s2)] px-1.5 font-mono text-[length:var(--t-2xs)] leading-4 text-fg3 tabular-nums shadow-[inset_0_0_0_1px_var(--line)]">
         {count}
       </span>
     </span>
@@ -114,7 +114,7 @@ function Stage({
       >
         {!last && (
           <ChevronRight
-            className="absolute top-2.5 -right-[11px] z-10 size-3.5 rounded-full bg-[var(--bg)] text-fg4"
+            className="absolute top-2.5 -right-2.75 z-10 size-3.5 rounded-full bg-[var(--bg)] text-fg4"
             aria-hidden
           />
         )}
@@ -185,7 +185,10 @@ function NeedsYou({
       )}
       data-testid="factory-view-needs-you"
     >
-      <h2 id={headingId} className="mb-2.5 flex flex-wrap items-center gap-2 px-0.5 text-[12px]">
+      <h2
+        id={headingId}
+        className="mb-2.5 flex flex-wrap items-center gap-2 px-0.5 text-[length:var(--t-2xs)]"
+      >
         <span className="badge" style={NEEDS_TONE}>
           <UserRound className="size-3 shrink-0" aria-hidden />
           <span className="whitespace-nowrap">{NEEDS_YOU_LABEL}</span>
@@ -382,7 +385,7 @@ export function PipelineBoard({
                 />
                 {stage.id === "intake" && ignored > 0 && (
                   <p
-                    className="px-1 text-[10px] text-[var(--refusal)]"
+                    className="px-1 text-[length:var(--t-2xs)] text-[var(--refusal)]"
                     title="Issues from authors who aren't trusted. Let them in from the factory panel."
                   >
                     {ignored} ignored (untrusted authors)

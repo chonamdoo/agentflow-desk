@@ -107,7 +107,7 @@ function PreviewRow({
       />
       <span className="min-w-0 flex-1 space-y-1">
         <span className="flex flex-wrap items-center gap-2">
-          <span className="text-[13px] font-medium">{a?.name ?? item.fileName}</span>
+          <span className="text-[length:var(--t-ui)] font-medium">{a?.name ?? item.fileName}</span>
           <code className="font-mono text-3xs text-muted-foreground">{item.fileName}</code>
         </span>
         {a ? (
@@ -282,7 +282,7 @@ export function ImportDialog({ projectId }: { projectId: string }) {
                   spellCheck={false}
                   autoFocus
                   placeholder="https://gist.github.com/…"
-                  className="font-mono text-[12px]"
+                  className="font-mono text-[length:var(--t-2xs)]"
                   aria-label="Link to import"
                   data-testid="import-link-input"
                 />
@@ -290,8 +290,8 @@ export function ImportDialog({ projectId }: { projectId: string }) {
                   <Link2 className="mt-px size-3.5 shrink-0" />
                   <span>
                     A link to a <code>.md</code> or <code>.zip</code> file, a GitHub file or a
-                    public gist. Nara downloads it once, sends no credentials, and imports
-                    exactly what the preview shows.
+                    public gist. Nara downloads it once, sends no credentials, and imports exactly
+                    what the preview shows.
                   </span>
                 </p>
               </form>
@@ -306,7 +306,9 @@ export function ImportDialog({ projectId }: { projectId: string }) {
                 }}
               >
                 <FileUp className="size-6 text-muted-foreground" />
-                <span className="text-[13px] font-medium">Choose or drop .md files or a .zip</span>
+                <span className="text-[length:var(--t-ui)] font-medium">
+                  Choose or drop .md files or a .zip
+                </span>
                 <span className="text-2xs text-muted-foreground">
                   Up to {AUTOMATION_IMPORT_LIMITS.maxFiles} automations,{" "}
                   {AUTOMATION_IMPORT_LIMITS.maxFileChars / 1024} KB each
@@ -329,7 +331,7 @@ export function ImportDialog({ projectId }: { projectId: string }) {
                 placeholder={
                   '---\nname: Release notes draft\ntrigger:\n  type: cron\n  expression: "0 16 * * 5"\n---\nDraft the release notes for {{project.name}}.'
                 }
-                className="font-mono text-[12px]"
+                className="font-mono text-[length:var(--t-2xs)]"
                 aria-label="Automation Markdown"
               />
             )}

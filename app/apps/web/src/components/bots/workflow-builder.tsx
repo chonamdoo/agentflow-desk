@@ -1317,14 +1317,14 @@ function SingleBotWorkflowBuilder({
   return (
     <div data-testid="workflow-builder" className="flex flex-col gap-2.5 text-xs">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold text-muted-foreground">
+        <span className="text-[length:var(--t-2xs)] font-semibold text-muted-foreground">
           다단계 워크플로우 ({definitions.length})
         </span>
         <button
           type="button"
           data-testid="workflow-create-btn"
           onClick={openCreator}
-          className={`${AF_BTN_ACTION} px-2.5 py-1 text-[11px]`}
+          className={`${AF_BTN_ACTION} px-2.5 py-1 text-[length:var(--t-2xs)]`}
         >
           + 새 워크플로우
         </button>
@@ -1334,7 +1334,7 @@ function SingleBotWorkflowBuilder({
         <div
           data-testid="workflow-boothold-banner"
           style={toneSurfaceStyle()}
-          className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--needs,var(--status-waiting))]"
+          className="rounded-[var(--r-md)] px-3 py-2 text-[length:var(--t-2xs)] text-[var(--needs,var(--status-waiting))]"
         >
           재개 대기(boot-hold) 중이라 워크플로우 실행이 잠겨 있습니다.
         </div>
@@ -1342,7 +1342,7 @@ function SingleBotWorkflowBuilder({
         <div
           data-testid="workflow-estop-banner"
           style={toneSurfaceStyle()}
-          className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--refusal)]"
+          className="rounded-[var(--r-md)] px-3 py-2 text-[length:var(--t-2xs)] text-[var(--refusal)]"
         >
           전체 봇 멈춤이 켜져 있어 워크플로우를 실행할 수 없습니다.
         </div>
@@ -1352,7 +1352,7 @@ function SingleBotWorkflowBuilder({
         <div
           role="alert"
           style={toneSurfaceStyle()}
-          className="rounded-[10px] px-3 py-2 text-[11px] text-[var(--failed,var(--status-failed))]"
+          className="rounded-[var(--r-md)] px-3 py-2 text-[length:var(--t-2xs)] text-[var(--failed,var(--status-failed))]"
         >
           {shownError}
         </div>
@@ -1362,7 +1362,7 @@ function SingleBotWorkflowBuilder({
         <div
           data-testid="workflow-dry-run-banner"
           style={toneSurfaceStyle()}
-          className="rounded-[10px] px-3 py-2 text-[11px] text-foreground"
+          className="rounded-[var(--r-md)] px-3 py-2 text-[length:var(--t-2xs)] text-foreground"
         >
           {dryRunSummary}
         </div>
@@ -1371,7 +1371,7 @@ function SingleBotWorkflowBuilder({
       {creating || editing ? (
         <div
           data-testid="workflow-editor-panel"
-          className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3"
+          className="flex flex-col gap-2 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3"
         >
           <div className="font-semibold text-foreground">
             {editing ? "워크플로우 편집" : "새 워크플로우 만들기"}
@@ -1921,7 +1921,7 @@ function SingleBotWorkflowBuilder({
                 setCreating(false);
                 setEditing(null);
               }}
-              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[length:var(--t-2xs)]`}
             >
               취소
             </button>
@@ -1930,7 +1930,7 @@ function SingleBotWorkflowBuilder({
               data-testid="workflow-save-btn"
               disabled={busy}
               onClick={() => void handleSave()}
-              className={`${AF_BTN_ACTION} px-2.5 py-1 text-[11px]`}
+              className={`${AF_BTN_ACTION} px-2.5 py-1 text-[length:var(--t-2xs)]`}
             >
               저장
             </button>
@@ -1939,7 +1939,7 @@ function SingleBotWorkflowBuilder({
       ) : null}
 
       {definitions.length === 0 && !creating ? (
-        <div className="rounded-[12px] border border-dashed border-[var(--line,var(--border))] px-3 py-4 text-center text-xs text-muted-foreground">
+        <div className="rounded-[var(--r-md)] border border-dashed border-[var(--line,var(--border))] px-3 py-4 text-center text-xs text-muted-foreground">
           저장된 다단계 워크플로우가 없습니다.
         </div>
       ) : (
