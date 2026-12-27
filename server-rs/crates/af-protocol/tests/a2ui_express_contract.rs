@@ -2461,4 +2461,31 @@ fn r4_broken_json_key_nested_call_precedence_and_dedup_regressions() {
     let num_text = num_res.fallback.expect("unknown fallback").text;
     assert!(num_text.contains("42"), "got: {num_text}");
     assert!(num_text.contains("true"), "got: {num_text}");
+
+    let child_ids: String = (0..=257)
+        .map(|i| format!("\"n{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut nodes: String = (0..257)
+        .map(|i| format!("{{\"id\":\"n{i}\",\"component\":\"Text\",\"text\":\"ok\"}}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    nodes.push_str(",{\"id\":\"n257\",\"component\":\"Text\",\"text\":{\"@path\":\"/label\"}");
+    let broken_257_path_json = format!(
+        "<a2ui-json>\n{{\"dataModel\":{{\"label\":\"승인\"}},\"components\":[{{\"id\":\"b\",\"component\":\"Button\",\"children\":[{child_ids}]}},{nodes}]"
+    );
+    let path_overflow_res = resolve_a2ui_express_card(&broken_257_path_json, &opts);
+    assert_eq!(path_overflow_res.kind, A2UiFallbackKind::Refused);
+    assert_eq!(
+        path_overflow_res.fallback.and_then(|f| f.rejection_code),
+        Some(A2UiRejectionCode::AuthorityMimicry)
+    );
+
+    let mut nested = "{\"text\":\"계속\"".to_string();
+    for _ in 0..24 {
+        nested = format!("{{\"component\":{nested}}}");
+    }
+    let nested_input = format!("<a2ui-json>\n{nested}");
+    let nested_res = resolve_a2ui_express_card(&nested_input, &opts);
+    assert_ne!(nested_res.kind, A2UiFallbackKind::Rendered);
 }

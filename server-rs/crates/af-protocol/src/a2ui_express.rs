@@ -1782,9 +1782,12 @@ fn finalize_json_scan_obj(
             if obj.nested_secret_branches {
                 p.nested_secret_branches = true;
             }
-            if p.parent_key.as_deref() == Some("component") {
+            if p.parent_key.as_deref() == Some("component") && pk != "component" {
                 p.kvs.push(("component".to_string(), pk.to_string()));
                 for (k, v) in &obj.kvs {
+                    if p.kvs.len() >= A2UI_MAX_DATA_ENTRIES {
+                        break;
+                    }
                     if DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str())
                         || matches!(k.as_str(), "action" | "submitLabel" | "variant" | "type")
                         || matches!(k.as_str(), "label" | "placeholder" | "name" | "hint")
@@ -1796,9 +1799,11 @@ fn finalize_json_scan_obj(
                 p.child_ids.extend(obj.child_ids.iter().cloned());
                 p.nested_action_names
                     .extend(obj.nested_action_names.iter().cloned());
-            }
-            if pk == "component" {
+            } else if pk == "component" {
                 for (k, v) in &obj.kvs {
+                    if p.kvs.len() >= A2UI_MAX_DATA_ENTRIES {
+                        break;
+                    }
                     if k == "component"
                         || DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str())
                         || matches!(k.as_str(), "action" | "submitLabel" | "variant" | "type")
@@ -2159,6 +2164,16 @@ fn detect_broken_json_refusal(trimmed: &str) -> Option<A2UiRejectionCode> {
                 for other in &objects {
                     for (k, v) in &other.kvs {
                         if DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str()) {
+                            let clean = v.trim().to_string();
+                            if !clean.is_empty() && !texts.contains(&clean) {
+                                texts.push(clean);
+                            }
+                        }
+                    }
+                    for (k, ptr) in &other.path_refs {
+                        if DISPLAY_TEXT_PROP_KEYS.contains(&k.as_str())
+                            && let Some(v) = data_map.get(ptr)
+                        {
                             let clean = v.trim().to_string();
                             if !clean.is_empty() && !texts.contains(&clean) {
                                 texts.push(clean);
