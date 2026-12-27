@@ -25,6 +25,7 @@ pub(crate) mod cloud_targets;
 pub(crate) mod composer;
 pub(crate) mod composer_usage;
 pub(crate) mod connect_wizard_modal;
+mod connection_status;
 pub(crate) mod connections_pane;
 pub(crate) mod diff_pane;
 pub(crate) mod evidence_decision_card;
@@ -43,6 +44,7 @@ pub(crate) mod icons;
 pub(crate) mod ime;
 pub(crate) mod inbox_pane;
 pub(crate) mod inline_report_view;
+mod kept_folder_notice;
 pub(crate) mod limit_switch_modal;
 pub(crate) mod mcp_install_modal;
 pub(crate) mod mcp_marketplace_pane;
@@ -52,6 +54,7 @@ pub(crate) mod model_picker;
 pub(crate) mod new_session_modal;
 pub(crate) mod parity_panels;
 pub(crate) mod personal_connections_view;
+mod previous_problem;
 pub(crate) mod project_header_bar;
 #[cfg(feature = "test-support")]
 pub mod project_home_confirm;
@@ -168,6 +171,7 @@ use crate::cloud_targets::{
 };
 use crate::composer::ComposerBuffer;
 use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardPaste};
+use crate::connection_status::{HeaderStatus, clock_now};
 use crate::connections_pane::{ConnectionsPane, ConnectionsPaneCallbacks};
 use crate::diff_pane::{
     DiffFilterPaste, DiffPane, DiffPaneCallbacks, DiffScopeChoice, InspectorTab, format_badge_count,
@@ -2745,6 +2749,7 @@ pub struct DeskApp {
     pending_starter_focus_handle: FocusHandle,
     starter_action_focus: [FocusHandle; 3],
     starter_undo_snapshot: Option<project_home_starters::DraftUndoSnapshot>,
+    previous_problems: previous_problem::PreviousProblems,
     pending_target_suggestion: Option<project_home_confirm::TargetSuggestion>,
     pending_delete_confirm: Option<PendingDeleteConfirm>,
     pending_delete_confirm_focus: bool,
@@ -3479,6 +3484,7 @@ impl DeskApp {
                             false
                         }
                         RemoteAttachAttemptEvent::Failed(failure) => {
+                            app.previous_problems.reset_connection();
                             app.surface_state
                                 .on_transport_closed(failure.reason.clone());
                             app.factory_stop
@@ -5011,6 +5017,11 @@ impl DeskApp {
             pane
         });
 
+        let previous_problems = previous_problem::PreviousProblems::new(args.home.as_deref());
+        if let Some((path, epoch)) = previous_problems.pending_load() {
+            backend.load_hidden_problems(path, epoch);
+        }
+
         let mut surface_state = SurfaceState::default();
         if initial_server_error.is_some() || initial_remote_attach_progress.is_some() {
             surface_state.on_transport_closed(
@@ -5019,7 +5030,7 @@ impl DeskApp {
                     .unwrap_or_else(|| "원격 서버에 붙지 못했습니다".to_string()),
             );
         } else {
-            surface_state.on_heartbeat_ok(current_hms());
+            surface_state.on_heartbeat_ok(clock_now());
         }
         if let Some(mode) = initial_host_mode {
             surface_state.set_host_mode(mode, initial_connection_mode.is_remote(), None);
@@ -5850,6 +5861,7 @@ impl DeskApp {
             pending_starter_focus_handle: cx.focus_handle(),
             starter_action_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             starter_undo_snapshot: None,
+            previous_problems,
             pending_target_suggestion: None,
             pending_delete_confirm: None,
             pending_delete_confirm_focus: false,
@@ -6504,6 +6516,7 @@ impl DeskApp {
         self.task_pane.update(cx, |pane, _| {
             pane.sessions.retain(|s| s.id != session_id);
         });
+        self.previous_problems.forget(session_id);
         prune_pending_delete_confirm(&mut self.pending_delete_confirm, &self.projects);
         if self.active_session_id.as_deref() == Some(session_id) {
             let next_for_view = remaining_session.or_else(|| {
@@ -9374,6 +9387,7 @@ impl DeskApp {
                 .clear();
             self.pending_archiving_session_ids.clear();
             self.pending_archiving_session_snapshots.clear();
+            self.previous_problems.reset_connection();
             self.reset_home_draft_controls();
             self.project_target_epochs.clear();
             let next_scope = self
@@ -9551,7 +9565,7 @@ impl DeskApp {
                 self.connection_mode = connection_mode;
                 self.apply_verified_draft_scope(generation, false, cx);
                 self.host_came_back();
-                self.surface_state.on_heartbeat_ok(current_hms());
+                self.surface_state.on_heartbeat_ok(clock_now());
                 self.sync_factory_stop(cx);
                 if let Some(mode) = initial_host_mode {
                     self.surface_state.set_host_mode(mode, is_remote, None);
@@ -9679,6 +9693,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::ServerDiscoveryFailed(err) => {
+                self.previous_problems.reset_connection();
                 self.server_error = Some(err.clone());
                 self.surface_state.on_transport_closed(err);
                 self.factory_stop
@@ -9703,6 +9718,7 @@ impl DeskApp {
                 if self.backend.has_live_remote_tunnel() {
                     return;
                 }
+                self.previous_problems.reset_connection();
                 self.surface_state.on_transport_closed(reason.clone());
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
@@ -9740,6 +9756,7 @@ impl DeskApp {
                 destination,
                 reason,
             } => {
+                self.previous_problems.reset_connection();
                 self.surface_state.on_transport_closed(reason.clone());
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
@@ -9769,6 +9786,7 @@ impl DeskApp {
                 let was_disconnected = !self.surface_state.connection.connected;
                 if was_disconnected {
                     self.host_came_back();
+                    self.server_error = None;
                     self.sync_factory_stop(cx);
                     self.factory_stop
                         .update(cx, |control, cx| control.refresh(cx));
@@ -9776,7 +9794,7 @@ impl DeskApp {
                         .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                     self.backend.refresh_snapshot();
                 }
-                self.surface_state.on_heartbeat_ok(current_hms());
+                self.surface_state.on_heartbeat_ok(clock_now());
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = true;
                     cx.notify();
@@ -9838,8 +9856,9 @@ impl DeskApp {
                         let was_disconnected = !self.surface_state.connection.connected;
                         if was_disconnected {
                             self.host_came_back();
+                            self.server_error = None;
                         }
-                        self.surface_state.on_heartbeat_ok(current_hms());
+                        self.surface_state.on_heartbeat_ok(clock_now());
                         self.sync_factory_stop(cx);
                         self.factory_stop
                             .update(cx, |control, cx| control.refresh(cx));
@@ -10763,6 +10782,42 @@ impl DeskApp {
                 self.home_project_request_state.dismiss();
                 self.pending_target_suggestion = None;
                 self.sync_pre_send_readiness_slot(cx);
+                cx.notify();
+            }
+            BackendMsg::LastTurnRead { read, answer } => {
+                self.previous_problems.answered(read, answer);
+                cx.notify();
+            }
+            BackendMsg::HiddenProblemsLoaded { epoch, result } => {
+                if let Some(save) = self.previous_problems.apply_loaded(epoch, result) {
+                    self.backend.save_hidden_problems(save);
+                }
+                cx.notify();
+            }
+            BackendMsg::HiddenProblemsSaved {
+                epoch,
+                seq,
+                hiding_key,
+                request_connection,
+                request_project_id,
+                ok,
+            } => {
+                let (was_hide, follow_up) = self
+                    .previous_problems
+                    .finish_save(epoch, seq, hiding_key, ok);
+                let same_context = request_connection == Some(self.backend.connection_generation())
+                    && request_project_id == self.active_project_id;
+                if was_hide && same_context {
+                    if ok {
+                        self.pending_thread_focus = true;
+                    } else {
+                        self.action_notice =
+                            Some(("문제 숨김 상태를 저장하지 못했어요.".to_string(), true));
+                    }
+                }
+                if let Some(save) = follow_up {
+                    self.backend.save_hidden_problems(save);
+                }
                 cx.notify();
             }
             BackendMsg::SwarmBatchesLoaded {
@@ -15080,6 +15135,7 @@ impl DeskApp {
                     self.provider_accounts_state.host_kind = list.host_kind;
                     self.provider_accounts_state.account_list_loaded = Some(true);
                     self.provider_accounts_state.is_b_off = list.is_b_off;
+                    self.previous_problems.set_off(list.is_b_off);
                     self.provider_accounts_state.accounts = list.accounts.clone();
                     let signed_in_account =
                         self.pending_account_reauth_recheck
@@ -16060,7 +16116,7 @@ impl DeskApp {
                     result.is_ok(),
                 );
                 match result {
-                    Ok(()) => {
+                    Ok(worktree) => {
                         for project in &mut self.projects {
                             if project.id == project_id {
                                 project.tasks.retain(|t| {
@@ -16086,6 +16142,9 @@ impl DeskApp {
                             session_slot,
                             cx,
                         );
+                        if let Some(notice) = kept_folder_notice::kept_folder_notice(&worktree) {
+                            self.action_notice = Some(notice);
+                        }
                         cx.notify();
                     }
                     Err(err) => {
@@ -16909,6 +16968,7 @@ impl DeskApp {
                     });
                 }
             }
+            let mut conversations = Vec::new();
             for s in &snap.sessions {
                 if s.forked_from.as_ref().and_then(|f| f.kind.as_deref()) == Some("side_chat") {
                     side_chat_sessions.insert(s.id.clone());
@@ -16951,6 +17011,7 @@ impl DeskApp {
                 } else {
                     normalize_session_title(&raw_title)
                 };
+                conversations.push((s, title.clone()));
                 sessions.push(TaskSessionItem {
                     id: s.id.clone(),
                     title,
@@ -16958,6 +17019,9 @@ impl DeskApp {
                     project_id: s.project_id.clone(),
                     updated_at: s.updated_at.clone(),
                 });
+            }
+            if let Some(save) = self.previous_problems.remember(conversations.into_iter()) {
+                self.backend.save_hidden_problems(save);
             }
 
             for p in &snap.projects {
@@ -18919,6 +18983,25 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn reconnecting(&self) -> bool {
+        !self.surface_state.connection.connected
+    }
+
+    fn can_interrupt_open_session(&self, cx: &App) -> bool {
+        let pane = self.thread_pane.read(cx);
+        matches!(self.center_mode, CenterMode::Home | CenterMode::Project)
+            && pane.controls_ready()
+            && can_interrupt_session(&pane.session_status)
+    }
+
+    fn header_status(&self, cx: &App) -> HeaderStatus {
+        HeaderStatus::of(
+            self.bots_estop,
+            self.reconnecting(),
+            self.can_interrupt_open_session(cx) || self.total_working_count() > 0,
+        )
+    }
+
     fn render_top_header(
         &self,
         viewport_width: f32,
@@ -18945,21 +19028,7 @@ impl DeskApp {
         let show_diff_btn = in_workspace || self.center_mode == CenterMode::WorkspaceEmpty;
         let (action_bg, action_fg) = primary_action_style(palette, true);
 
-        let (thread_ready, thread_status) = {
-            let pane = self.thread_pane.read(cx);
-            (pane.controls_ready(), pane.session_status.clone())
-        };
-        let show_interrupt =
-            (in_home || in_project) && thread_ready && can_interrupt_session(&thread_status);
-        let (status_glyph, status_label, status_tone) = if self.bots_estop {
-            ("⊘", "전체 정지", StatusTone::Failed)
-        } else if self.server_error.is_some() {
-            ("●", "다시 연결 중…", StatusTone::Needs)
-        } else if show_interrupt || self.total_working_count() > 0 {
-            ("●", "실행 중", StatusTone::Running)
-        } else {
-            ("●", "준비됨", StatusTone::Done)
-        };
+        let (status_glyph, status_label, status_tone) = self.header_status(cx).spec();
 
         let rail_width = self.workspace_rail_width(viewport_width);
         let sidebar_open = rail_width > 0.;
@@ -20191,41 +20260,66 @@ impl DeskApp {
         Some(project_home_starters::ResumeSessionHint {
             session_id: picked.id.clone(),
             title,
-            subtitle: format!("{project_label} · {}", picked.status),
+            subtitle: format!(
+                "{project_label} · {}",
+                task_pane::session_status_label(&picked.status)
+            ),
         })
     }
 
-    fn project_problem_session_hint(
-        &self,
-        project_id: &str,
-        cx: &Context<Self>,
-    ) -> Option<project_home_starters::ResumeSessionHint> {
-        let sessions = &self.task_pane.read(cx).sessions;
-        let orch_id = self.orchestrator_session_id.as_deref();
-        let picked = sessions
-            .iter()
-            .find(|s| {
-                Some(s.id.as_str()) != orch_id
-                    && s.project_id.as_deref() == Some(project_id)
-                    && s.status == "failed"
-            })
-            .or_else(|| {
-                sessions.iter().find(|s| {
-                    Some(s.id.as_str()) != orch_id
-                        && s.project_id.as_deref() == Some(project_id)
-                        && s.status == "waiting"
-                })
-            })?;
-        let title = if picked.title.trim().is_empty() {
-            "이전 문제 대화로 이동".to_string()
-        } else {
-            picked.title.clone()
+    fn next_problem(&self, project_id: &str) -> previous_problem::Next {
+        self.previous_problems
+            .next(project_id, self.orchestrator_session_id.as_deref())
+    }
+
+    fn previous_problem(&self, project_id: &str) -> Option<previous_problem::Problem> {
+        match self.next_problem(project_id) {
+            previous_problem::Next::Show(problem) => Some(problem),
+            previous_problem::Next::Ask(_) | previous_problem::Next::Nothing => None,
+        }
+    }
+
+    fn read_previous_problem(&mut self, cx: &App) {
+        if self.center_mode != CenterMode::Project || !self.starter_surface_visible(cx) {
+            return;
+        }
+        if !self.surface_state.connection.connected {
+            return;
+        }
+        let Some(project) = self.active_project() else {
+            return;
         };
-        Some(project_home_starters::ResumeSessionHint {
-            session_id: picked.id.clone(),
-            title,
-            subtitle: format!("문제 상태 · {}", picked.status),
-        })
+        if let previous_problem::Next::Ask(read) = self.next_problem(&project.id)
+            && self.backend.read_last_turn(read.clone())
+        {
+            self.previous_problems.asked(&read);
+        }
+    }
+
+    fn hide_previous_problem(&mut self, key: String, cx: &mut Context<Self>) {
+        let connection = self.backend.connection_generation();
+        let project_id = self.active_project_id.clone();
+        match self
+            .previous_problems
+            .begin_hide(key, connection, project_id)
+        {
+            previous_problem::HideOutcome::Save(save) => {
+                self.backend.save_hidden_problems(save);
+                cx.notify();
+            }
+            previous_problem::HideOutcome::Applied => {
+                self.pending_thread_focus = true;
+                cx.notify();
+            }
+            previous_problem::HideOutcome::Ignored => {}
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn reload_previous_problems(&mut self, home: Option<&std::path::Path>) {
+        if let Some((path, epoch)) = self.previous_problems.begin_reload(home) {
+            self.backend.load_hidden_problems(path, epoch);
+        }
     }
 
     fn starter_modal_surface_shown(&self, cx: &App) -> bool {
@@ -20704,6 +20798,8 @@ impl DeskApp {
                             this.select_session(sid, cx);
                         });
                     })),
+                    on_hide_problem: None,
+                    hide_problem_busy: false,
                     on_undo_starter: Some(Arc::new(move |_, cx| {
                         app_undo.update(cx, |this, cx| {
                             this.undo_project_home_starter(cx);
@@ -21624,8 +21720,7 @@ impl DeskApp {
                     );
                     if show_project_starters {
                         let active_target = self.current_draft_target_key(cx);
-                        let problem_hint =
-                            self.project_problem_session_hint(&current_project.id, cx);
+                        let problem = self.previous_problem(&current_project.id);
                         let active_undo = {
                             let thread = self.thread_pane.read(cx);
                             self.starter_undo_snapshot.as_ref().filter(|snapshot| {
@@ -21638,6 +21733,12 @@ impl DeskApp {
                         };
                         let app_starter = cx.entity();
                         let app_resume = cx.entity();
+                        let app_hide = cx.entity();
+                        let problem_key = problem
+                            .as_ref()
+                            .filter(|_| self.previous_problems.can_hide())
+                            .map(|problem| problem.key.clone());
+                        let hide_problem_busy = self.previous_problems.is_hiding();
                         let app_undo = cx.entity();
                         chat_col = chat_col.child(
                             div()
@@ -21654,7 +21755,7 @@ impl DeskApp {
                                     &current_project.name,
                                     layout_probe.as_ref(),
                                     workspace_width,
-                                    problem_hint.as_ref(),
+                                    problem.as_ref().map(|problem| &problem.hint),
                                     active_undo,
                                     palette,
                                     project_home_starters::StarterSurfaceCallbacks {
@@ -21668,6 +21769,16 @@ impl DeskApp {
                                                 this.select_session(sid, cx);
                                             });
                                         })),
+                                        on_hide_problem: problem_key.map(
+                                            |key| -> project_home_starters::ResumeSessionAction {
+                                                Arc::new(move |_, _, cx| {
+                                                    app_hide.update(cx, |this, cx| {
+                                                        this.hide_previous_problem(key.clone(), cx);
+                                                    });
+                                                })
+                                            },
+                                        ),
+                                        hide_problem_busy,
                                         on_undo_starter: Some(Arc::new(move |_, cx| {
                                             app_undo.update(cx, |this, cx| {
                                                 this.undo_project_home_starter(cx);
@@ -24060,7 +24171,7 @@ impl DeskApp {
         meters: Vec<StatusBarQuotaMeter>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let has_error = self.server_error.is_some() || !self.surface_state.connection.connected;
+        let has_error = self.reconnecting();
         let dot_color = if self.bots_estop || self.surface_state.show_quarantine_banner() {
             rgb(palette.failed)
         } else if has_error || self.surface_state.show_boot_hold_banner() {
@@ -24147,8 +24258,7 @@ impl DeskApp {
             };
         let visible = subscription_rail::visible_services(rail_width, subscriptions.len());
         let footer_height = status_bar_height(
-            self.server_error.is_some()
-                || !self.surface_state.connection.connected
+            self.reconnecting()
                 || self.connection_mode.is_remote()
                 || self.bots_estop
                 || self.surface_state.show_quarantine_banner()
@@ -24587,7 +24697,7 @@ fn resolve_context_label(
 
 fn status_bar_connection_copy(has_error: bool) -> &'static str {
     if has_error {
-        "다시 연결 중…"
+        connection_status::RECONNECTING
     } else {
         ""
     }
@@ -25147,6 +25257,7 @@ fn should_show_diff_after_load(
 
 impl Render for DeskApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.read_previous_problem(cx);
         if self.pending_modal_focus {
             self.pending_modal_focus = false;
             self.new_session_modal.read(cx).focus_handle.focus(window);
@@ -26102,17 +26213,6 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn current_hms() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() % 86_400)
-        .unwrap_or(0);
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
 }
 
 pub fn run() -> Result<()> {
