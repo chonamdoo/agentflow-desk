@@ -164,6 +164,13 @@ where
     Ok(opt.unwrap_or_default())
 }
 
+fn deserialize_null_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
 /// Appearance preferences under `settings.appearance`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -643,7 +650,7 @@ impl Default for SessionBehaviorSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillsSettings {
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
     pub auto_load: bool,
 }
 
@@ -1019,7 +1026,7 @@ pub struct SettingsDocument {
     pub followups: FollowupsSettings,
     #[serde(default)]
     pub sessions: SessionBehaviorSettings,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub skills: SkillsSettings,
     #[serde(default)]
     pub compaction: CompactionSettings,
@@ -2420,6 +2427,31 @@ mod tests {
         .expect("SettingsDocument should accept explicit null factory/selfImprovement");
         assert_eq!(doc.factory, FactorySettings::default());
         assert_eq!(doc.self_improvement, SelfImprovementSettings::default());
+    }
+
+    #[test]
+    fn settings_document_treats_explicit_null_skills_and_auto_load_as_true() {
+        let null_skills: SettingsDocument = serde_json::from_value(json!({
+            "appearance": { "language": "en" },
+            "sessions": { "conversationQuote": true, "approvedRecall": true },
+            "skills": null
+        }))
+        .expect("SettingsDocument should accept explicit null skills");
+        assert!(null_skills.skills.auto_load);
+        assert_eq!(null_skills.appearance.language, "en");
+        assert!(null_skills.sessions.conversation_quote);
+        assert!(null_skills.sessions.approved_recall);
+
+        let null_auto_load: SettingsDocument = serde_json::from_value(json!({
+            "appearance": { "language": "en" },
+            "sessions": { "conversationQuote": true, "approvedRecall": false },
+            "skills": { "autoLoad": null }
+        }))
+        .expect("SettingsDocument should accept explicit null skills.autoLoad");
+        assert!(null_auto_load.skills.auto_load);
+        assert_eq!(null_auto_load.appearance.language, "en");
+        assert!(null_auto_load.sessions.conversation_quote);
+        assert!(!null_auto_load.sessions.approved_recall);
     }
 
     #[test]

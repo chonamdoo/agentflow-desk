@@ -3554,7 +3554,79 @@ async fn run_skill_script_only_inner(
     outcome
 }
 
-fn run_with_isolated_server(label: &str, only_skill_script: bool) {
+enum JourneySelection {
+    All,
+    #[cfg(feature = "gallery-observe")]
+    SkillScript,
+    ThinkRecent,
+}
+
+async fn run_think_recent_only_inner(
+    cx: &mut AsyncApp,
+    server: Arc<Mutex<Option<IsolatedRealServer>>>,
+    runtime: Arc<tokio::runtime::Runtime>,
+) -> Result<(), String> {
+    let (base_url, owner_token, client_home) = {
+        let mut guard = server.lock().expect("server lock");
+        let srv = guard.as_mut().ok_or_else(|| "missing server".to_owned())?;
+        let settings_path = srv.root_path().join("data/settings.json");
+        let raw = std::fs::read_to_string(&settings_path)
+            .map_err(|e| format!("read settings.json: {e}"))?;
+        let mut settings: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("parse settings.json: {e}"))?;
+        if let Some(providers) = settings["providers"].as_object_mut() {
+            providers.remove("allowlist");
+        }
+        settings["providers"]["roles"]["agent"] = json!({
+            "provider": "agy",
+            "model": "gemini-4-neon"
+        });
+        std::fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&settings)
+                .map_err(|e| format!("encode settings.json: {e}"))?,
+        )
+        .map_err(|e| format!("write settings.json: {e}"))?;
+        srv.restart()?;
+        (
+            srv.base_url.clone(),
+            srv.token.clone(),
+            srv.root_path().join("gpui-client-home"),
+        )
+    };
+    let readonly_token =
+        provision_mobile_token_named(&base_url, &owner_token, "mobile:readonly", "GPUI-2878-RO")?;
+    let cfg = DeskConfig::new(base_url, owner_token).map_err(|e| format!("DeskConfig: {e}"))?;
+    let owner_client = DeskClient::new(cfg).map_err(|e| format!("DeskClient: {e}"))?;
+    let _ = runtime.block_on(owner_client.refresh_provider_models("agy"));
+    let rt_init = Arc::clone(&runtime);
+    let primary_win = cx
+        .update(|cx| LiveGpuiWindow::open(cx, &rt_init, owner_client, &client_home, 1440.0, 900.0))
+        .map_err(|e| format!("open primary window: {e}"))??;
+    wait_for_condition(
+        cx,
+        Duration::from_secs(15),
+        "orchestrator session loaded",
+        |cx| {
+            primary_win
+                .app
+                .read_with(cx, |app, _| app.orchestrator_session_id.is_some())
+                .map_err(|e| e.to_string())
+        },
+    )
+    .await?;
+    let harness = RealJourneyHarness {
+        server,
+        runtime,
+        readonly_token,
+        primary_win,
+    };
+    let outcome = think_recent::run(cx, &harness).await;
+    harness.primary_win.shutdown(cx);
+    outcome
+}
+
+fn run_with_isolated_server(label: &str, selection: JourneySelection) {
     let root = create_private_temp_dir(label).expect("create private temp journey root");
     let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
     let server = match IsolatedRealServer::start(root) {
@@ -3589,16 +3661,17 @@ fn run_with_isolated_server(label: &str, only_skill_script: bool) {
         .run(move |cx: &mut App| {
             cx.bind_keys(build_app_keybindings());
             cx.spawn(async move |cx| {
-                #[cfg(feature = "gallery-observe")]
-                let result = if only_skill_script {
-                    run_skill_script_only_inner(cx, Arc::clone(&server_exit), runtime).await
-                } else {
-                    run_all_journeys(cx, Arc::clone(&server_exit), runtime).await
-                };
-                #[cfg(not(feature = "gallery-observe"))]
-                let result = {
-                    let _ = only_skill_script;
-                    run_all_journeys(cx, Arc::clone(&server_exit), runtime).await
+                let result = match selection {
+                    JourneySelection::All => {
+                        run_all_journeys(cx, Arc::clone(&server_exit), runtime).await
+                    }
+                    #[cfg(feature = "gallery-observe")]
+                    JourneySelection::SkillScript => {
+                        run_skill_script_only_inner(cx, Arc::clone(&server_exit), runtime).await
+                    }
+                    JourneySelection::ThinkRecent => {
+                        run_think_recent_only_inner(cx, Arc::clone(&server_exit), runtime).await
+                    }
                 };
                 if let Ok(mut g) = server_exit.lock() {
                     drop(g.take());
@@ -3620,11 +3693,15 @@ fn run_with_isolated_server(label: &str, only_skill_script: bool) {
 
 #[cfg(feature = "gallery-observe")]
 pub fn run_skill_script_only() {
-    run_with_isolated_server("af-gpui-2714-skill-script", true);
+    run_with_isolated_server("af-gpui-2714-skill-script", JourneySelection::SkillScript);
 }
 
 pub fn run() {
-    run_with_isolated_server("af-gpui-891-state-journey", false);
+    if std::env::args().any(|a| a == "think_recent_real_server_journey") {
+        run_with_isolated_server("af-gpui-2878-think-recent", JourneySelection::ThinkRecent);
+        return;
+    }
+    run_with_isolated_server("af-gpui-891-state-journey", JourneySelection::All);
 }
 
 #[cfg(test)]

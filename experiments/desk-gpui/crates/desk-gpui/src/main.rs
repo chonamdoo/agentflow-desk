@@ -9518,6 +9518,7 @@ impl DeskApp {
         self.pending_startup_restore_session_id = None;
         self.startup_restore_applied = true;
         self.preserved_session_id = None;
+        self.opened_home_session = None;
         self.center_mode = CenterMode::Home;
         self.last_workspace_mode = CenterMode::Home;
         self.activate_home_session(session_slot, cx);
@@ -15650,6 +15651,8 @@ impl DeskApp {
                 let estop_active = self.bots_pane.read(cx).estop_active();
                 self.show_routine_modal = true;
                 self.pending_routine_focus = true;
+                self.pending_thread_focus = false;
+                self.pending_bot_focus = false;
                 self.routine_modal.update(cx, |modal, cx| {
                     modal.state.reset_for_bot(
                         bot_id,
@@ -19676,6 +19679,18 @@ impl DeskApp {
                 self.ensured_orchestrator = true;
                 self.backend.ensure_orchestrator();
             }
+        } else if self.center_mode == CenterMode::Home
+            && !self.new_task_draft_mode
+            && self.holds_opened_session()
+            && should_auto_ensure_orchestrator(
+                state.snapshot.is_some(),
+                self.orchestrator_session_id.as_deref(),
+                self.surface_state.can_start_work(),
+                self.ensured_orchestrator,
+            )
+        {
+            self.ensured_orchestrator = true;
+            self.backend.ensure_orchestrator();
         } else if self.center_mode == CenterMode::Project
             && self.active_session_id.is_none()
             && !self.new_task_draft_mode

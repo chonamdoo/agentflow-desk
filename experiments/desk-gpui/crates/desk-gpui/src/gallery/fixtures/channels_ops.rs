@@ -26,7 +26,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ChannelsOps, SOURCES;
     "tickets", Dense, tickets, || sv(&["선택된 티켓 상세 · act-ticket-1", "티켓 폐기", "봇 티켓 전달"]), None;
     "tickets-unavailable", Blocked, tickets_unavailable, || sv(&["ActionTicket 대기열 (사용 불가)", "현재 서버에서 ActionTicket 기능을 사용할 수 없습니다.", "지원되지 않음"]), None;
     "tickets-failed", Blocked, tickets_failed, || sv(&["ActionTicket 대기열 (불러오기 실패)", "ActionTicket 목록을 불러오지 못했습니다.", "오류"]), None;
-    "webhook-ready", Typical, webhook_ready, || sv(&["웹훅 주소와 서명", "등록됨", "Desk 서버의 주소예요. 요청에 서명과 Desk 토큰이 모두 있어야 받아요.", "주소 · slack", "/api/webhooks/slack", "서명 방식", "x-agentflow-signature · hmac-sha256", "256KB · 300초"]), None;
+    "webhook-ready", Typical, webhook_ready, || sv(&["웹훅 주소와 서명", "등록됨", "Nara 서버의 주소예요. 요청에 서명과 Nara 토큰이 모두 있어야 받아요.", "주소 · slack", "/api/webhooks/slack", "서명 방식", "x-agentflow-signature · hmac-sha256", "256KB · 300초"]), None;
     "webhook-refused", Blocked, webhook_refused, || sv(&["웹훅 주소와 서명", "받을 수 없음", "주소 · slack", "서명 비밀 값이 없어 받지 못합니다.", "주소 · telegram", "멈춘 연결이라 받지 않습니다."]), None;
     "webhook-none", Empty, webhook_none, || sv(&["웹훅 주소와 서명", "등록 안 됨", "등록된 웹훅이 없습니다.", "연결 찾기"]), None;
     "webhook-unreadable", Blocked, webhook_unreadable, || sv(&["웹훅 주소와 서명", "웹훅 정보를 불러오지 못했습니다. 새로고침해 주세요."]), None;

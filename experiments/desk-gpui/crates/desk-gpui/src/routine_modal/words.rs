@@ -9,7 +9,7 @@ const READING: &str = "적은 말을 읽고 있어요.";
 const NOT_READ: &str = "언제 할지 읽지 못했어요. ‘평일 아침 9시’처럼 적어 주세요.";
 const ONLY_ONCE: &str =
     "한 번만 하는 예약은 채우지 못해요. ‘평일 아침 9시’처럼 되풀이할 때를 적어 주세요.";
-const NOT_CONNECTED: &str = "Desk 서버에 연결되지 않았습니다.";
+const NOT_CONNECTED: &str = "Nara 서버에 연결되지 않았습니다.";
 const RECONNECTED: &str = "읽는 동안 연결이 바뀌었어요. 다시 눌러 주세요.";
 const EDITED: &str = "읽는 동안 고친 내용이 있어서 채우지 않았어요. 다시 눌러 주세요.";
 const DEEP_DRILL: &str =

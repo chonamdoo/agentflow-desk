@@ -2,7 +2,8 @@ use super::*;
 use crate::ProjectPicker;
 use crate::ui_components::home_project_request::{HomeProjectRequestUiState, HomeProjectTarget};
 use desk_protocol::{
-    ResumableSessionEntry, StartSessionOutcome, StartThinkSessionRequest, TranscriptSearchQuery,
+    ResumableSessionEntry, ServerTranscriptSearchQuery, StartSessionOutcome,
+    StartThinkSessionRequest,
 };
 use gpui::EntityInputHandler;
 
@@ -147,6 +148,28 @@ async fn send_with_home_target(
     id: &str,
 ) -> Result<(), String> {
     let win = &h.primary_win;
+    let mut ready_state = String::new();
+    wait_for_condition(cx, LIMIT, "the opened session ready to send", |cx| {
+        win.app
+            .read_with(cx, |app, cx| {
+                let pane = app.thread_pane.read(cx);
+                let ready = app.active_session_id.as_deref() == Some(id)
+                    && pane.displayed_session_id.as_deref() == Some(id)
+                    && pane.can_send();
+                ready_state = format!(
+                    "active={:?} shown={:?} can_send={} status={} err={:?}",
+                    app.active_session_id,
+                    pane.displayed_session_id,
+                    pane.can_send(),
+                    pane.session_status,
+                    pane.error_message
+                );
+                ready
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("{e}: {ready_state}"))?;
     win.handle
         .update(cx, |_, window, cx| {
             *win.app
@@ -174,7 +197,7 @@ async fn send_with_home_target(
     wait_for_condition(cx, LIMIT, "the message in the opened session", |_| {
         let response = h
             .runtime
-            .block_on(client.search_transcripts(&TranscriptSearchQuery::new(SENT)))
+            .block_on(client.search_transcripts_server(&ServerTranscriptSearchQuery::new(SENT)))
             .map_err(|e| format!("search transcripts: {e}"))?;
         found = response
             .hits

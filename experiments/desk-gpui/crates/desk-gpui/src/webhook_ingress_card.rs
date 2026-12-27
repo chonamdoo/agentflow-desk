@@ -46,7 +46,7 @@ struct WebhookIngress {
     limits: String,
 }
 
-const NEEDS_BOTH: &str = "Desk 서버의 주소예요. 요청에 서명과 Desk 토큰이 모두 있어야 받아요.";
+const NEEDS_BOTH: &str = "Nara 서버의 주소예요. 요청에 서명과 Nara 토큰이 모두 있어야 받아요.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WebhookState {
