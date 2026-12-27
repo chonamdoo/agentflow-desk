@@ -7,10 +7,12 @@ use af_desk_db::{
 use serde_json::{Value, json};
 
 use crate::providers::live_progress::{NormalizedTodoStatus, parse_persisted_todo_entries};
+use crate::providers::{SkillTransport, SupportedProvider};
 
 pub const WORK_TASKS_SCHEMA: &str = "desk-work-tasks/1";
 
 const MAX_ACTIVITY_CHARS: usize = 200;
+const PROVIDER_MCP_UNSUPPORTED: &str = "provider_mcp_unsupported";
 const WORKFLOW_REFUSED: &str = "작업 흐름 파일이 바뀌어 시작하지 않았어요. 파일을 되돌리고 다시 시도해 주세요. 바꾼 흐름을 쓰려면, 다시 할 작업이 둘 이상이면 PM이 새 계획을 내고 다시 승인하고, 하나면 PM에게 다시 시켜 주세요.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,7 +291,18 @@ impl WorkSnapshot {
             return self.queued(task);
         }
         match task.turn.as_ref().map(|turn| turn.status.as_str()) {
-            Some("completed") => Standing::new(WorkStatus::NeedsReview, "no_result"),
+            Some("completed") => {
+                let lacks_mcp = SupportedProvider::from_id(&task.slice.pinned_provider)
+                    .is_ok_and(|provider| provider.skill_transport() == SkillTransport::Host);
+                Standing::new(
+                    WorkStatus::NeedsReview,
+                    if lacks_mcp {
+                        PROVIDER_MCP_UNSUPPORTED
+                    } else {
+                        "no_result"
+                    },
+                )
+            }
             Some("interrupted") => Standing::new(WorkStatus::Paused, PAUSED_BY_INTERRUPT),
             Some(_) => Standing::new(WorkStatus::Failed, "turn_failed"),
             None => self.queued(task),
@@ -389,6 +402,7 @@ impl WorkSnapshot {
         let can_pause = unfinished
             && !matches!(standing.status, WorkStatus::Paused | WorkStatus::Failed)
             && !standing.is(WorkStatus::NeedsReview, "no_result")
+            && !standing.is(WorkStatus::NeedsReview, PROVIDER_MCP_UNSUPPORTED)
             && !standing.is(WorkStatus::NeedsReview, "start_unknown")
             && !standing.is(WorkStatus::NeedsReview, "run_blocked");
         let can_resume = unfinished

@@ -2578,11 +2578,13 @@ pub async fn handle(
         });
         return Some(match outcome {
             Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
-            Err(err) => ctx.err(
-                match err.code.as_str() {
+            Err(err) => {
+                let status = match err.code.as_str() {
                     "plan_not_found" => StatusCode::NOT_FOUND,
                     "invalid_request"
                     | "invalid_params"
+                    | "provider_not_selected"
+                    | "unknown_provider"
                     | "unsupported_af_coding_provider"
                     | "composition_not_found"
                     | "composition_invalid"
@@ -2595,10 +2597,24 @@ pub async fn handle(
                     | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
-                },
-                &err.code,
-                &err.message,
-            ),
+                };
+                if let Some(missing) = err.missing.as_deref() {
+                    json_response_opts(
+                        status,
+                        &json!({
+                            "error": {
+                                "code": err.code,
+                                "message": err.message,
+                                "missing": missing,
+                            }
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                } else {
+                    ctx.err(status, &err.code, &err.message)
+                }
+            }
         });
     }
     if *method == Method::GET
@@ -2697,10 +2713,14 @@ pub async fn handle(
         });
         return Some(match outcome {
             Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
-            Err(err) => ctx.err(
-                match err.code.as_str() {
+            Err(err) => {
+                let status = match err.code.as_str() {
                     "plan_not_found" => StatusCode::NOT_FOUND,
-                    "invalid_request" | "invalid_slice_ref" => StatusCode::BAD_REQUEST,
+                    "invalid_request"
+                    | "invalid_slice_ref"
+                    | "provider_not_selected"
+                    | "unknown_provider"
+                    | "unsupported_af_coding_provider" => StatusCode::BAD_REQUEST,
                     "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
                     "af_board_unavailable"
                     | "boot_hold_active"
@@ -2709,10 +2729,24 @@ pub async fn handle(
                     | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
-                },
-                &err.code,
-                &err.message,
-            ),
+                };
+                if let Some(missing) = err.missing.as_deref() {
+                    json_response_opts(
+                        status,
+                        &json!({
+                            "error": {
+                                "code": err.code,
+                                "message": err.message,
+                                "missing": missing,
+                            }
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                } else {
+                    ctx.err(status, &err.code, &err.message)
+                }
+            }
         });
     }
     if *method == Method::POST
@@ -2780,9 +2814,12 @@ pub async fn handle(
         });
         return Some(match decision {
             Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
-            Err(err) => ctx.err(
-                match err.code.as_str() {
+            Err(err) => {
+                let status = match err.code.as_str() {
                     "plan_not_found" => StatusCode::NOT_FOUND,
+                    "provider_not_selected"
+                    | "unknown_provider"
+                    | "unsupported_af_coding_provider" => StatusCode::BAD_REQUEST,
                     "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
                     "af_board_unavailable"
                     | "boot_hold_active"
@@ -2791,10 +2828,24 @@ pub async fn handle(
                     | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
-                },
-                &err.code,
-                &err.message,
-            ),
+                };
+                if let Some(missing) = err.missing.as_deref() {
+                    json_response_opts(
+                        status,
+                        &json!({
+                            "error": {
+                                "code": err.code,
+                                "message": err.message,
+                                "missing": missing,
+                            }
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                } else {
+                    ctx.err(status, &err.code, &err.message)
+                }
+            }
         });
     }
     let resolution_id = path

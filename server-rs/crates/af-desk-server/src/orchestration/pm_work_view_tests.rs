@@ -499,3 +499,28 @@ fn a_past_attempt_keeps_its_own_ending_whatever_the_host_does_now() {
         assert_eq!(view["endedAt"], LATER, "{provider}");
     }
 }
+
+#[test]
+fn completed_work_session_without_mcp_transport_reports_explicit_reason() {
+    for provider in SupportedProvider::ALL {
+        let completed = with(session_task(Some("completed")), |task| {
+            task.slice.pinned_provider = provider.id().to_string();
+        });
+        let view = first(&snapshot(vec![completed]));
+        assert_eq!(view["status"], "needs_review", "{}", provider.id());
+        if provider.skill_transport() == SkillTransport::Host {
+            assert_eq!(
+                view["reason"],
+                "provider_mcp_unsupported",
+                "{}",
+                provider.id()
+            );
+            assert_eq!(view["canPause"], false, "{}", provider.id());
+            assert_eq!(view["canResume"], false, "{}", provider.id());
+        } else {
+            assert_eq!(view["reason"], "no_result", "{}", provider.id());
+            assert_eq!(view["canPause"], false, "{}", provider.id());
+            assert_eq!(view["canResume"], true, "{}", provider.id());
+        }
+    }
+}

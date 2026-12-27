@@ -51,7 +51,7 @@ use crate::features::af_cli::delegation::parse_af_start_output;
 use crate::features::af_cli::grade_d_model_preset::is_class_b_off;
 use crate::features::af_cli::worker_autonomy::capped_worker_preset;
 use crate::http_primitives::run_db;
-use crate::providers::{PmSwarmMcpAttachment, SupportedProvider};
+use crate::providers::PmSwarmMcpAttachment;
 use crate::readonly_brief_mcp::BoxBackendFuture;
 use crate::session_runner::PmTurnHandle;
 use crate::session_state::SessionRuntimeState;
@@ -1362,6 +1362,10 @@ impl DeskPmBackend {
         }
         let body: StoredPlanBody = serde_json::from_str(&plan.body_json)
             .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        let settings = self.settings_json();
+        for planned in &body.slices {
+            super::pm_mcp::require_supported_provider(&planned.provider, &settings)?;
+        }
         pm_workflow::require_shown(&body.slices, compositions_shown)?;
         for planned in &body.slices {
             self.confirm_workflow(planned).await?;
@@ -1652,6 +1656,7 @@ impl DeskPmBackend {
             }
             Self::keep_work_fields(&existing.body_json, &mut slices)?;
         }
+        let settings = self.settings_json();
         let mut seen_refs = BTreeSet::new();
         for slice in &mut slices {
             slice.slice_ref = slice.slice_ref.trim().to_string();
@@ -1720,19 +1725,7 @@ impl DeskPmBackend {
                     "Each slice requires a non-empty acceptanceCommand",
                 ));
             }
-            let official = match SupportedProvider::from_id(slice.provider.trim()) {
-                Ok(official) if official.descriptor().capabilities.af_coding_delegation => official,
-                _ => {
-                    return Err(PmToolError::new(
-                        "unsupported_af_coding_provider",
-                        format!(
-                            "af coding workers support only {}; the pinned provider is never substituted",
-                            super::pm_mcp::coding_providers_label()
-                        ),
-                    ));
-                }
-            };
-            slice.provider = official.id().to_string();
+            slice.provider = super::pm_mcp::require_supported_provider(&slice.provider, &settings)?;
             slice.model = slice.model.trim().to_string();
             if slice.model.is_empty() || slice.model.len() > 128 || slice.model.contains('\0') {
                 return Err(PmToolError::new(
@@ -2339,8 +2332,10 @@ impl DeskPmBackend {
         let (_, _, current_epoch) = run_db(&self.db, |db| db.get_estop_state())
             .await
             .map_err(db_error)?;
+        let settings = self.settings_json();
         for slice_ref in &selected_refs {
             let (planned, source, _) = class_by_ref[slice_ref.as_str()];
+            super::pm_mcp::require_supported_provider(&planned.provider, &settings)?;
             self.confirm_workflow(planned)
                 .await
                 .map_err(pm_workflow::after_approval)?;
@@ -2608,6 +2603,8 @@ impl DeskPmBackend {
         task: &str,
         done_checks: Option<Vec<String>>,
     ) -> Result<PmSwarmSlice, PmToolError> {
+        let settings = self.settings_json();
+        super::pm_mcp::require_supported_provider(&slice.pinned_provider, &settings)?;
         let (verdict, _permit) = self
             .admit_start(PmAdmission {
                 project_id: slice.project_id.clone(),
@@ -3096,6 +3093,10 @@ impl PmMcpBackend for DeskPmBackend {
     fn work_tasks_enabled(&self) -> bool {
         crate::capability::pm_work_tasks_enabled_for_data_dir(Some(&self.data_dir))
     }
+
+    fn settings_json(&self) -> serde_json::Value {
+        af_desk_db::read_settings_json(&self.data_dir)
+    }
 }
 
 fn build_batch_detail_view(
@@ -3373,6 +3374,7 @@ mod tests {
     use crate::features::af_cli::attach_plan::BoardProject;
     use crate::features::af_cli::cli::ScopeExecRole;
     use crate::limit_resume::{LimitResumeQueue, LimitResumeRuntime};
+    use crate::providers::SupportedProvider;
     use af_desk_db::limit_resume::{
         LimitFailure, LimitResumeRequest, LimitResumeTarget, USAGE_LIMIT_CODE,
     };

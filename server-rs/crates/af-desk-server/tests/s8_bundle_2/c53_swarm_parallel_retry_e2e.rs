@@ -3265,15 +3265,20 @@ async fn a_phone_gets_the_owners_answer_for_every_provider_in_a_plan() {
             slice_spec("b", "src/b.rs", provider, "sample-model", "Second"),
         ])
     };
-    let providers: Vec<(&str, bool)> = SupportedProvider::ALL
+    let providers: Vec<(&str, &str, bool, bool)> = SupportedProvider::ALL
         .iter()
         .map(|provider| {
-            let capabilities = &provider.descriptor().capabilities;
-            (provider.id(), capabilities.af_coding_delegation)
+            let descriptor = provider.descriptor();
+            (
+                provider.id(),
+                descriptor.display_name,
+                descriptor.capabilities.af_coding_delegation,
+                true,
+            )
         })
-        .chain([("first-seen-model", false)])
+        .chain([("first-seen-model", "first-seen-model", false, false)])
         .collect();
-    assert!(providers.iter().any(|(_, delegates)| *delegates));
+    assert!(providers.iter().any(|(_, _, delegates, _)| *delegates));
     let first = json!([
         slice_spec("a", "src/a.rs", "claude", "claude-sonnet-4-5", "First"),
         slice_spec("b", "src/b.rs", "codex", "gpt-5-codex", "Second"),
@@ -3285,7 +3290,7 @@ async fn a_phone_gets_the_owners_answer_for_every_provider_in_a_plan() {
         seeded.project_id
     );
     let mut sha = plan["plan_sha"].clone();
-    for (provider, delegates) in &providers {
+    for (provider, display_name, delegates, registered) in &providers {
         for token in [TEST_TOKEN, phone.as_str()] {
             let body = json!({ "planSha": sha, "slices": slices(provider) });
             let (st, reply) = fx
@@ -3296,15 +3301,70 @@ async fn a_phone_gets_the_owners_answer_for_every_provider_in_a_plan() {
                 assert_eq!(st, StatusCode::OK, "{provider}: {reply}");
                 assert_eq!(reply["slices"][0]["provider"], *provider, "{reply}");
                 sha = reply["planSha"].clone();
+            } else if *registered {
+                assert_eq!(st, StatusCode::BAD_REQUEST, "{provider}: {reply}");
+                assert_eq!(
+                    reply["error"]["code"], "unsupported_af_coding_provider",
+                    "{provider}"
+                );
+                assert_eq!(reply["error"]["missing"], "attached", "{provider}");
+                assert!(
+                    reply["error"]["message"]
+                        .as_str()
+                        .is_some_and(|msg| msg.contains(display_name)),
+                    "{provider}: {reply}"
+                );
             } else {
                 assert_eq!(st, StatusCode::BAD_REQUEST, "{provider}: {reply}");
-                let code = &reply["error"]["code"];
-                assert_eq!(code, "unsupported_af_coding_provider", "{provider}");
+                assert_eq!(reply["error"]["code"], "unknown_provider", "{provider}");
+                assert!(
+                    reply["error"]["message"]
+                        .as_str()
+                        .is_some_and(|msg| msg.contains(provider)),
+                    "{provider}: {reply}"
+                );
             }
             let stored = fx.db().get_pm_plan(plan_id).unwrap().unwrap();
             assert_eq!(json!(stored.plan_sha), sha, "{provider}");
         }
     }
+    let first_coding = SupportedProvider::ALL
+        .iter()
+        .find(|p| p.descriptor().capabilities.af_coding_delegation)
+        .expect("coding provider");
+    let (st, patched) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "disabled": [first_coding.id()] } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+    for token in [TEST_TOKEN, phone.as_str()] {
+        let body = json!({ "planSha": sha, "slices": slices(first_coding.id()) });
+        let (st, reply) = fx
+            .api_with_token(Method::PATCH, &path, Some(body), token)
+            .await
+            .unwrap();
+        assert_eq!(st, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply["error"]["code"], "provider_disabled", "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains(first_coding.descriptor().display_name)),
+            "{reply}"
+        );
+        let stored = fx.db().get_pm_plan(plan_id).unwrap().unwrap();
+        assert_eq!(json!(stored.plan_sha), sha);
+    }
+    let (st, restored) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "disabled": [] } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restored}");
     let (st, rejected) = fx
         .api_with_token(
             Method::POST,
@@ -3482,5 +3542,370 @@ async fn both_caps_narrow_the_workers_a_pm_starts() {
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn c53_universal_coding_provider_plan_journey_and_refusals_e2e() {
+    let fx = Fx::start("universal-providers").await;
+    let seeded = fx.seed().await;
+
+    let coding_providers: Vec<SupportedProvider> = SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| provider.descriptor().capabilities.af_coding_delegation)
+        .collect();
+    let non_coding_providers: Vec<SupportedProvider> = SupportedProvider::ALL
+        .into_iter()
+        .filter(|provider| !provider.descriptor().capabilities.af_coding_delegation)
+        .collect();
+    assert!(!coding_providers.is_empty());
+
+    let allowlist: Vec<Value> = coding_providers
+        .iter()
+        .flat_map(|provider| {
+            [
+                json!({ "provider": provider.id(), "model": "sample-model", "account": "default" }),
+                json!({ "provider": provider.id(), "model": "default", "account": "default" }),
+            ]
+        })
+        .collect();
+    let (st, allowed) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "allowlist": allowlist } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{allowed}");
+
+    let unregistered = fx
+        .run_plan_slices(
+            &seeded,
+            json!([
+                slice_spec(
+                    "u1",
+                    "src/a.rs",
+                    "synthetic-coder",
+                    "sample-model",
+                    "Unregistered worker"
+                ),
+                slice_spec("u2", "src/b.rs", "claude", "sample-model", "Control worker"),
+            ]),
+        )
+        .await;
+    assert_eq!(err_code(&unregistered).as_deref(), Some("unknown_provider"));
+    assert!(
+        unregistered["result"]["structuredContent"]["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("synthetic-coder")),
+        "{unregistered}"
+    );
+    assert!(fx.af_start_lines().is_empty());
+
+    for provider in &non_coding_providers {
+        let refused = fx
+            .run_plan_slices(
+                &seeded,
+                json!([
+                    slice_spec(
+                        "nc1",
+                        "src/a.rs",
+                        provider.id(),
+                        "sample-model",
+                        "No delegation"
+                    ),
+                    slice_spec("nc2", "src/b.rs", "claude", "sample-model", "Control"),
+                ]),
+            )
+            .await;
+        assert_eq!(
+            err_code(&refused).as_deref(),
+            Some("unsupported_af_coding_provider"),
+            "{}",
+            provider.id()
+        );
+        assert!(
+            refused["result"]["structuredContent"]["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains(provider.descriptor().display_name)),
+            "{refused}"
+        );
+    }
+    assert!(fx.af_start_lines().is_empty());
+
+    for idx in 0..coding_providers.len() {
+        for suffix in ["a", "b"] {
+            let rel = format!("src/p{idx}_{suffix}.rs");
+            fs::write(
+                seeded.repo_dir.join(&rel),
+                format!("pub fn f_p{idx}_{suffix}() {{}}\n"),
+            )
+            .unwrap();
+        }
+    }
+    git(&seeded.repo_dir, &["add", "-A"]);
+    git(&seeded.repo_dir, &["commit", "-q", "-m", "provider slices"]);
+    let base_oid = git(&seeded.repo_dir, &["rev-parse", "HEAD"]);
+
+    let mut total_starts = 0usize;
+    let mut completed_cards = Vec::new();
+    let mut completed_runs = Vec::new();
+
+    for (idx, provider) in coding_providers.iter().enumerate() {
+        let pid = provider.id();
+        let ref_a = format!("p{idx}a");
+        let ref_b = format!("p{idx}b");
+        let path_a = format!("src/p{idx}_a.rs");
+        let path_b = format!("src/p{idx}_b.rs");
+        let plan = ok_plan_data(
+            &fx.run_plan_slices_args(
+                &seeded,
+                json!({
+                    "baseOid": base_oid,
+                    "slices": [
+                        slice_spec(&ref_a, &path_a, pid, "sample-model", "First slice"),
+                        slice_spec(&ref_b, &path_b, pid, "sample-model", "Second slice"),
+                    ],
+                }),
+            )
+            .await,
+        );
+        assert_eq!(plan["rejected"], json!([]), "{pid}: {plan}");
+        let plan_id = plan["plan_id"].as_str().unwrap();
+        let plan_sha = plan["plan_sha"].as_str().unwrap();
+        let batch_path = format!(
+            "/api/projects/{}/swarm/batches/{plan_id}",
+            seeded.project_id
+        );
+        let approve_path = format!("{batch_path}/approve");
+
+        let (st, patched) = fx
+            .api(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "providers": { "disabled": [pid] } })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{patched}");
+
+        if pid != "claude" {
+            let refused_plan = fx
+                .run_plan_slices(
+                    &seeded,
+                    json!([
+                        slice_spec("d1", "src/c.rs", pid, "sample-model", "Disabled slice 1"),
+                        slice_spec("d2", "src/d.rs", pid, "sample-model", "Disabled slice 2"),
+                    ]),
+                )
+                .await;
+            assert_eq!(
+                err_code(&refused_plan).as_deref(),
+                Some("provider_disabled"),
+                "{pid}"
+            );
+            assert!(
+                refused_plan["result"]["structuredContent"]["error"]["message"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains(provider.descriptor().display_name)),
+                "{refused_plan}"
+            );
+        }
+
+        let (st, revised_blocked) = fx
+            .api(
+                Method::PATCH,
+                &batch_path,
+                Some(json!({
+                    "planSha": plan_sha,
+                    "slices": [
+                        slice_spec(&ref_a, &path_a, pid, "sample-model", "First slice"),
+                        slice_spec(&ref_b, &path_b, pid, "sample-model", "Second slice"),
+                    ]
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{pid}: {revised_blocked}");
+        assert_eq!(
+            revised_blocked["error"]["code"], "provider_disabled",
+            "{revised_blocked}"
+        );
+        assert!(
+            revised_blocked["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains(provider.descriptor().display_name)),
+            "{revised_blocked}"
+        );
+
+        let (st, blocked) = fx
+            .api(
+                Method::POST,
+                &approve_path,
+                Some(json!({ "planSha": plan_sha })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{pid}: {blocked}");
+        assert_eq!(blocked["error"]["code"], "provider_disabled", "{blocked}");
+        assert_eq!(fx.af_start_lines().len(), total_starts, "{pid}");
+
+        let (st, restored) = fx
+            .api(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "providers": { "disabled": [] } })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{restored}");
+
+        let (st, approved) = fx
+            .api(
+                Method::POST,
+                &approve_path,
+                Some(json!({ "planSha": plan_sha })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pid}: {approved}");
+        assert!(approved.get("dispatchError").is_none(), "{pid}: {approved}");
+        let starts = fx.af_start_lines();
+        assert_eq!(starts.len(), total_starts + 2, "{pid}: {starts:?}");
+        for line in &starts[total_starts..] {
+            assert!(
+                line.contains(&format!("--provider {pid} ")),
+                "{pid}: {line}"
+            );
+        }
+        total_starts += 2;
+
+        let stored = fx
+            .db()
+            .list_pm_plan_slices(&seeded.project_id, plan_id)
+            .unwrap();
+        assert_eq!(stored.len(), 2);
+        let mut active_cards = completed_cards.clone();
+        let mut active_runs = completed_runs.clone();
+        let mut worktrees = Vec::new();
+        for (slice_idx, slice) in stored.iter().enumerate() {
+            let wt = fx.add_worktree(
+                &seeded.repo_dir,
+                &format!("wt-u-{idx}-{slice_idx}"),
+                &base_oid,
+            );
+            let run_id = slice.af_run_id.clone().expect("run id");
+            let card_key = format!("card:{}", slice.slice_id);
+            active_cards.push(json!({
+                "key": card_key,
+                "origin": card_key,
+                "card_state": "RUNNING",
+                "run": run_id,
+                "provider": pid,
+            }));
+            active_runs.push(json!({
+                "run": run_id,
+                "origin": card_key,
+                "desired": "run",
+                "card_state": "RUNNING",
+                "provider": pid,
+                "model_observed": "sample-model",
+                "worktree": wt.display().to_string(),
+            }));
+            worktrees.push((slice.clone(), wt, run_id, card_key));
+        }
+
+        fx.write_board(json!({
+            "schema": "af-board/1",
+            "projects": [{
+                "id": seeded.project_id,
+                "path": seeded.repo_dir.display().to_string(),
+                "cards": active_cards,
+                "runs": active_runs,
+                "requests": []
+            }],
+            "global": {}
+        }));
+
+        let (st, status) = fx.api(Method::GET, &batch_path, None).await;
+        assert_eq!(st, StatusCode::OK, "{pid}: {status}");
+        assert_eq!(status["state"], "active", "{pid}: {status}");
+        assert_eq!(status["slices"].as_array().unwrap().len(), 2);
+        for slice in status["slices"].as_array().unwrap() {
+            assert_eq!(slice["provider"], pid, "{status}");
+            assert_eq!(slice["state"], "submitted", "{status}");
+            assert_eq!(slice["status"], "running", "{status}");
+        }
+
+        let (st, stop_on) = fx
+            .api(
+                Method::POST,
+                "/api/bots/estop",
+                Some(json!({ "active": true })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pid}: {stop_on}");
+        let (st, stop_off) = fx
+            .api(
+                Method::POST,
+                "/api/bots/estop",
+                Some(json!({ "active": false })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{pid}: {stop_off}");
+
+        for (slice_idx, (_slice, wt, run_id, card_key)) in worktrees.into_iter().enumerate() {
+            let file_name = if slice_idx == 0 {
+                path_a.as_str()
+            } else {
+                path_b.as_str()
+            };
+            fs::write(
+                wt.join(file_name),
+                format!(
+                    "pub fn f_p{idx}_{}() {{ let _ = {idx}; }}\n",
+                    if slice_idx == 0 { "a" } else { "b" }
+                ),
+            )
+            .unwrap();
+            git(&wt, &["add", "-A"]);
+            git(&wt, &["commit", "-q", "-m", "done"]);
+            completed_cards.push(json!({
+                "key": card_key,
+                "origin": card_key,
+                "card_state": "DONE",
+                "run": run_id,
+                "provider": pid,
+            }));
+            completed_runs.push(json!({
+                "run": run_id,
+                "origin": card_key,
+                "desired": "done",
+                "card_state": "DONE",
+                "provider": pid,
+                "model_observed": "sample-model",
+                "completed_at": "2026-12-27T10:00:00Z",
+                "worktree": wt.display().to_string(),
+            }));
+        }
+
+        fx.write_board(json!({
+            "schema": "af-board/1",
+            "projects": [{
+                "id": seeded.project_id,
+                "path": seeded.repo_dir.display().to_string(),
+                "cards": completed_cards,
+                "runs": completed_runs,
+                "requests": []
+            }],
+            "global": {}
+        }));
+
+        let (st, done) = fx.api(Method::GET, &batch_path, None).await;
+        assert_eq!(st, StatusCode::OK, "{pid}: {done}");
+        assert_eq!(done["state"], "completed", "{pid}: {done}");
+        assert!(
+            done["slices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["provider"] == pid),
+            "{done}"
+        );
     }
 }
