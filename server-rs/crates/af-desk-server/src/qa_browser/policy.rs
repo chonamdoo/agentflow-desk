@@ -93,12 +93,12 @@ const IPHONE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) 
 const ANDROID_UA: &str = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
 pub fn decode_base64(encoded: &str) -> Option<Vec<u8>> {
-    let groups = encoded.as_bytes().chunks_exact(4);
-    if !groups.remainder().is_empty() {
+    let (groups, rem) = encoded.as_bytes().as_chunks::<4>();
+    if !rem.is_empty() {
         return None;
     }
     let mut decoded = Vec::with_capacity(encoded.len() / 4 * 3);
-    let mut groups = groups.peekable();
+    let mut groups = groups.iter().peekable();
     while let Some(group) = groups.next() {
         let first = base64_digit(group[0])?;
         let second = base64_digit(group[1])?;

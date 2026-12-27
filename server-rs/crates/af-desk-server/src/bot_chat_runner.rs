@@ -3042,7 +3042,7 @@ impl BotCliTurn {
             on_progress,
         )
         .await
-        .map_err(|(err, _)| err)
+        .map_err(|boxed| boxed.0)
     }
 
     async fn run_pass_output_with_evidence(
@@ -3052,7 +3052,7 @@ impl BotCliTurn {
         tool_profile: ToolProfile,
         subagent_roster: Option<&[ResolvedSubagentSlot]>,
         on_progress: impl FnMut(CliProgressSignal),
-    ) -> Result<BotPassOutput, (CliTurnError, TurnExecutionEvidence)> {
+    ) -> Result<BotPassOutput, Box<(CliTurnError, TurnExecutionEvidence)>> {
         Box::pin(self.run_pass_output_with_evidence_and_overrides(
             cancel_ctx,
             pass,
@@ -3072,7 +3072,7 @@ impl BotCliTurn {
         subagent_roster: Option<&[ResolvedSubagentSlot]>,
         (model_override, context_override): (Option<Option<&str>>, Option<&str>),
         on_progress: impl FnMut(CliProgressSignal),
-    ) -> Result<BotPassOutput, (CliTurnError, TurnExecutionEvidence)> {
+    ) -> Result<BotPassOutput, Box<(CliTurnError, TurnExecutionEvidence)>> {
         let effective_model = model_override.unwrap_or(self.model.as_deref());
         let effective_context = context_override.or(self.context.as_deref());
         let mut cancel_rx = cancel_ctx.cancel;
@@ -3093,16 +3093,16 @@ impl BotCliTurn {
         )
         .await
         {
-            return Err((err, snapshot_evidence(&evidence_sink)));
+            return Err(Box::new((err, snapshot_evidence(&evidence_sink))));
         }
         if matches!(
             cancel_rx.as_deref_mut().map(oneshot::Receiver::try_recv),
             Some(Ok(()) | Err(oneshot::error::TryRecvError::Closed))
         ) {
-            return Err((
+            return Err(Box::new((
                 CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."),
                 snapshot_evidence(&evidence_sink),
-            ));
+            )));
         }
         let (thread_id, turn_id) = (pass.thread_id, pass.turn_id);
         let material_started_before = cancel_ctx.material.is_some_and(MaterialDelivery::started);
@@ -3123,7 +3123,7 @@ impl BotCliTurn {
             TurnRecipient::Bot(&self.bot_id),
         )
         .await
-        .map_err(|err| (err, snapshot_evidence(&evidence_sink)))?;
+        .map_err(|err| Box::new((err, snapshot_evidence(&evidence_sink))))?;
         let effective_prompt = format_bot_turn_prompt(&user_prompt, &self.provider, roster, memory);
         let prefix_sha256 = compute_static_prefix_sha256(pass.instructions.as_deref());
         let mut account_env = ProviderAccountRuntimeEnv::default();
@@ -3196,10 +3196,10 @@ impl BotCliTurn {
                 &turn,
             )
         {
-            return Err((
+            return Err(Box::new((
                 CliTurnError::new(err.code(), err.message()),
                 snapshot_evidence(&evidence_sink),
-            ));
+            )));
         }
         let staged_ro_attachments = if effective_permission.policy()
             == TurnPermissionPolicy::BotWorkspaceWrite
@@ -3216,22 +3216,22 @@ impl BotCliTurn {
             {
                 Ok(Ok(staged)) => staged,
                 Ok(Err(err)) => {
-                    return Err((
+                    return Err(Box::new((
                         CliTurnError::new(
                             "attachment_staging_failed",
                             format!("첨부 파일 읽기 전용 격리에 실패했습니다: {err}"),
                         ),
                         snapshot_evidence(&evidence_sink),
-                    ));
+                    )));
                 }
                 Err(err) => {
-                    return Err((
+                    return Err(Box::new((
                         CliTurnError::new(
                             "attachment_staging_failed",
                             format!("첨부 파일 읽기 전용 격리 작업이 실패했습니다: {err}"),
                         ),
                         snapshot_evidence(&evidence_sink),
-                    ));
+                    )));
                 }
             }
         } else {
@@ -3266,7 +3266,7 @@ impl BotCliTurn {
             db.conversation_holds_device_answer(&conversation_id)
         })
         .await
-        .map_err(|err| (bot_db_error(err), snapshot_evidence(&evidence_sink)))?;
+        .map_err(|err| Box::new((bot_db_error(err), snapshot_evidence(&evidence_sink))))?;
         let (exec_transport, readonly_mcp_session, _external_mcp_session) =
             if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
                 let (session, external_mcp_session) = if self.decision.is_some() {
@@ -3330,9 +3330,9 @@ impl BotCliTurn {
                 }) {
                     Ok(mut t) => {
                         if let Some(format) = &self.decision {
-                            format
-                                .configure(&mut t)
-                                .map_err(|err| (err, snapshot_evidence(&evidence_sink)))?;
+                            format.configure(&mut t).map_err(|err| {
+                                Box::new((err, snapshot_evidence(&evidence_sink)))
+                            })?;
                         }
                         t.with_trace(&self.trace)
                     }
@@ -3340,10 +3340,10 @@ impl BotCliTurn {
                         if let Some(mcp_session) = session {
                             mcp_session.server.close();
                         }
-                        return Err((
+                        return Err(Box::new((
                             CliTurnError::new(err.code(), err.message()),
                             snapshot_evidence(&evidence_sink),
-                        ));
+                        )));
                     }
                 };
                 (
@@ -3354,10 +3354,10 @@ impl BotCliTurn {
             } else if let Some(legacy) = LegacySubagentHarness::from_id(&self.provider) {
                 if holds_device_answer {
                     let err = crate::providers::cli_memory_not_off();
-                    return Err((
+                    return Err(Box::new((
                         CliTurnError::new(err.code(), err.message()),
                         snapshot_evidence(&evidence_sink),
-                    ));
+                    )));
                 }
                 let mut spawn = legacy_readonly_subagent_invocation(
                     legacy,
@@ -3389,10 +3389,10 @@ impl BotCliTurn {
                     None,
                 )
             } else {
-                return Err((
+                return Err(Box::new((
                     unsupported_or_retired_provider_error(&self.provider),
                     snapshot_evidence(&evidence_sink),
-                ));
+                )));
             };
         if let Err(err) = check_bots_active(
             cancel_ctx.runtime,
@@ -3401,7 +3401,7 @@ impl BotCliTurn {
         )
         .await
         {
-            return Err((err, snapshot_evidence(&evidence_sink)));
+            return Err(Box::new((err, snapshot_evidence(&evidence_sink))));
         }
         let cancel_timeout = crate::session_runner::cancel_timeout_duration();
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
@@ -3464,22 +3464,22 @@ impl BotCliTurn {
                     if let Some(session) = readonly_mcp_session {
                         session.server.close();
                     }
-                    return Err((
+                    return Err(Box::new((
                         CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."),
                         snapshot_evidence(&evidence_sink),
-                    ));
+                    )));
                 }
                 crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
                     if let Some(session) = readonly_mcp_session {
                         session.server.close();
                     }
-                    return Err((
+                    return Err(Box::new((
                         CliTurnError::new(
                             "workspace_lease_timeout",
                             "작업 폴더 사용 대기 시간이 초과되었습니다.",
                         ),
                         snapshot_evidence(&evidence_sink),
-                    ));
+                    )));
                 }
             }
         } else {
@@ -3526,10 +3526,10 @@ impl BotCliTurn {
                 if let Ok(mut guard) = self.pending_usage.lock() {
                     *guard = None;
                 }
-                return Err((
+                return Err(Box::new((
                     CliTurnError::new(stop_err.code("internal_error"), stop_err.message()),
                     snapshot_evidence(&evidence_sink),
-                ));
+                )));
             }
         }
         let mut launch_ready = check_bots_active(
@@ -3554,7 +3554,7 @@ impl BotCliTurn {
             if let Ok(mut guard) = self.pending_usage.lock() {
                 *guard = None;
             }
-            return Err((err, snapshot_evidence(&evidence_sink)));
+            return Err(Box::new((err, snapshot_evidence(&evidence_sink))));
         }
         let _provider_turn_guard = match cancel_ctx
             .runtime
@@ -3571,13 +3571,13 @@ impl BotCliTurn {
                 if let Ok(mut guard) = self.pending_usage.lock() {
                     *guard = None;
                 }
-                return Err((
+                return Err(Box::new((
                     CliTurnError::new(
                         crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_CODE,
                         crate::provider_update::PROVIDER_UPDATE_IN_PROGRESS_MESSAGE,
                     ),
                     snapshot_evidence(&evidence_sink),
-                ));
+                )));
             }
         };
         {
@@ -3744,7 +3744,7 @@ impl BotCliTurn {
                 } else {
                     CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다.")
                 };
-                Err((err, snapshot_evidence(&evidence_sink)))
+                Err(Box::new((err, snapshot_evidence(&evidence_sink))))
             }
             BotPassOutcome::Stopped(err) => {
                 let fallback = usage_sink.lock().ok().and_then(|g| g.clone());
@@ -3752,7 +3752,7 @@ impl BotCliTurn {
                     self.persist_pass_usage(target, fallback.as_ref()).await;
                     persisted.store(true, Ordering::Release);
                 }
-                Err((err, snapshot_evidence(&evidence_sink)))
+                Err(Box::new((err, snapshot_evidence(&evidence_sink))))
             }
             BotPassOutcome::Finished(result) => match *result {
                 Ok(mut output) => {
@@ -3763,13 +3763,13 @@ impl BotCliTurn {
                     let empty_reply =
                         output.machine_fallback || output.parsed.text.trim().is_empty();
                     if empty_reply && output.routing_call.is_none() {
-                        return Err((
+                        return Err(Box::new((
                             CliTurnError::new(
                                 "empty_cli_response",
                                 "모델이 답변을 반환하지 않았습니다.",
                             ),
                             snapshot_evidence(&evidence_sink),
-                        ));
+                        )));
                     }
                     crate::session_runner::merge_activity_events(
                         &mut output.parsed.tool_events,
@@ -3804,7 +3804,7 @@ impl BotCliTurn {
                         self.persist_pass_usage(target, fallback.as_ref()).await;
                         persisted.store(true, Ordering::Release);
                     }
-                    Err((err, snapshot_evidence(&evidence_sink)))
+                    Err(Box::new((err, snapshot_evidence(&evidence_sink))))
                 }
             },
         }
@@ -5492,7 +5492,7 @@ async fn run_pass_with_failover(
         req,
     ))
     .await
-    .map_err(|(err, _)| err)
+    .map_err(|boxed| boxed.0)
 }
 
 async fn run_pass_with_failover_and_evidence(
@@ -5502,7 +5502,7 @@ async fn run_pass_with_failover_and_evidence(
     pool: &SubagentPoolResolution,
     cancel: Option<&mut oneshot::Receiver<()>>,
     req: PassExecRequest<'_>,
-) -> Result<PassOutputWithFailover, (CliTurnError, TurnExecutionEvidence)> {
+) -> Result<PassOutputWithFailover, Box<(CliTurnError, TurnExecutionEvidence)>> {
     let heartbeat_interval = runtime.state.progress_heartbeat_interval();
     let first_attempt = primary_cli
         .run_pass_output_with_evidence(
@@ -5550,11 +5550,11 @@ async fn run_pass_with_failover_and_evidence(
                 failover_cli: None,
             });
         }
-        Err(pair) => pair,
+        Err(pair) => *pair,
     };
 
     if !pool.failover_on_limit || !is_rate_limit_turn_error(&first_err) {
-        return Err((first_err, first_evidence));
+        return Err(Box::new((first_err, first_evidence)));
     }
 
     let effective_failed_account = pool
@@ -5616,7 +5616,7 @@ async fn run_pass_with_failover_and_evidence(
         )
         .await;
     }
-    Err((first_err, first_evidence))
+    Err(Box::new((first_err, first_evidence)))
 }
 
 struct SubagentTaskOutcome {
@@ -6952,7 +6952,8 @@ async fn run_bot_passes(
         .await;
         let first_out = match first_attempt {
             Ok(out) => out,
-            Err((err, evidence)) => {
+            Err(boxed) => {
+                let (err, evidence) = *boxed;
                 let provider_err = (err.code == "session_not_found").then(|| {
                     let provider_id = SupportedProvider::from_id(&cli.provider)
                         .map(SupportedProvider::id)

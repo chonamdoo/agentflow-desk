@@ -3,7 +3,7 @@ const mcu=()=>S.lv in LV?S.lv:'and'
 const opn=()=>S.mdv||(DRV()?[mcu()]:[])
 const opl=()=>{const L=opn();return L.includes(mcu())?L:[mcu(),...L]}
 const mon=()=>S.at=='chat'&&!S.cd&&opn().length>0
-const mst=()=>S.cd=='off'?'off':S.mc
+const mst=()=>S.cd=='off'?'re':S.cd=='lost'?'off':S.mc
 const mro=()=>S.mp=='ro'
 const MTX=()=>{const n=opn().length,d=lvD()[1];return S.mc=='re'?`다시 연결하는 중 · ${d}`:S.mc=='off'?`실행 화면 끊김 · ${d}`:n>1?`실행 화면 ${n}개 열림`:`실행 화면 열림 · ${d}`}
 const WEBM=()=>`<svg viewBox="7 7 166 366" class="phs" role="img" aria-label="Chrome에서 도는 운동 기록 앱"><rect x="7" y="7" width="166" height="366" fill="#fff"/><rect x="7" y="7" width="166" height="34" fill="#ececf0"/><rect x="15" y="14" width="150" height="20" rx="10" fill="#fff"/><text x="90" y="28" font-size="10" text-anchor="middle" fill="#55555b">localhost:5173</text><text x="20" y="72" font-size="15" font-weight="600" fill="#151517">오늘의 운동</text>${[88,126,164].map((y,n)=>`<rect x="20" y="${y}" width="140" height="28" rx="8" fill="#ececf0"/><rect x="30" y="${y+10}" width="${[64,48,72][n]}" height="8" rx="4" fill="#c9c9d0"/>`).join('')}<rect x="20" y="322" width="140" height="34" rx="10" fill="#151517"/><text x="90" y="344" font-size="13" text-anchor="middle" fill="#fff">저장</text>${S.me||mro()||mst()?'':'<circle class="tap" cx="118" cy="340" r="11"/>'}</svg>`
@@ -28,5 +28,5 @@ mtp:()=>toast(mro()?'이 기기에서는 보기만 할 수 있어요':S.me?'화�
 mcp:()=>toast('화면을 찍어 대화에 붙였어요'),
 mtx:v=>{S.mt=+v;S.mm='';if(+v&&!S.me)mtk('글자를 넣을 수 있어요')},
 mtg:()=>{const t=val('mirt','').trim();Z.v.mirt='';toast(t?'글자를 넣었어요':'넣을 글을 먼저 적어 주세요')},
-mrc:()=>{S.mc='';if(S.cd=='off')S.cd='';toast('다시 연결했어요')},
+mrc:()=>{S.mc='';if(dis())S.cd='';toast('다시 연결했어요')},
 mdk:()=>{S.mdv=opl();S.px=0;S.pm=0;to('chat')}}

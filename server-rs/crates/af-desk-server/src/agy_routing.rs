@@ -942,10 +942,7 @@ pub(crate) fn validate_action_proposal_with_mode(
     let evidence_result = normalize_room_evidence_agent_input(args, &raw_pairs, &redact_clean_text)
         .and_then(|normalized| {
             let mut with_claims = options.clone();
-            for (opt, claims) in with_claims
-                .iter_mut()
-                .zip(normalized.option_claims.into_iter())
-            {
+            for (opt, claims) in with_claims.iter_mut().zip(normalized.option_claims) {
                 opt.impact = claims.impact;
                 opt.pros = claims.pros;
                 opt.cons = claims.cons;

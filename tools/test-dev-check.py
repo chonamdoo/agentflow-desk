@@ -2159,7 +2159,7 @@ class SccacheWrapper(unittest.TestCase):
             "if [ \"$1\" = '+nightly' ]; then\n"
             f"  cat {ver_file}\n"
             "else\n"
-            "  echo 'rustc 1.94.1 (stable)'\n"
+            "  echo 'rustc 1.101.0 (stable)'\n"
             "fi\n"
         )
         rustc.chmod(0o755)
@@ -2169,7 +2169,7 @@ class SccacheWrapper(unittest.TestCase):
             "if [ \"$1\" = '+nightly' ]; then\n"
             f"  echo \"cargo $(cat {ver_file})\"\n"
             "else\n"
-            "  echo 'cargo 1.94.1 (stable)'\n"
+            "  echo 'cargo 1.101.0 (stable)'\n"
             "fi\n"
         )
         cargo.chmod(0o755)

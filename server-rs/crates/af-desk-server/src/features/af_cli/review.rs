@@ -137,7 +137,7 @@ pub async fn collect_start_preflight_for_ctx(ctx: &AfHttpContext<'_>) -> Option<
 pub(super) async fn resolve_start_project(
     project: &str,
     ctx: &AfHttpContext<'_>,
-) -> Result<(String, PathBuf), Response<Full<Bytes>>> {
+) -> Result<(String, PathBuf), Box<Response<Full<Bytes>>>> {
     match resolve_project_root(project, ctx).await {
         Err(resp)
             if resp.status() == StatusCode::NOT_FOUND
@@ -240,7 +240,7 @@ async fn handle_status(ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     }
     let (project_id, project_root) = match resolve_project_root(raw_project_id, ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let disk_kit = read_kit_from_disk(&project_root);
     let status = build_review_status(&project_id, &project_root, disk_kit, refresh, ctx).await;
@@ -259,7 +259,7 @@ async fn handle_update_config(ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> 
         .unwrap_or("");
     let (project_id, project_root) = match resolve_project_root(raw_project_id, ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let disk_kit = read_kit_from_disk(&project_root);
@@ -388,7 +388,7 @@ async fn handle_update_config(ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> 
                 .await
             {
                 Ok(out) => out,
-                Err(resp) => return resp,
+                Err(resp) => return *resp,
             };
         if let Some(err_resp) = map_af_write_failure(&out, "invalid_review_config", ctx) {
             return err_resp;
@@ -498,7 +498,7 @@ async fn handle_update_config(ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> 
 
     let out = match invoke_af_write(&argv, &project_root, ctx).await {
         Ok(out) => out,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if let Some(err_resp) = map_af_write_failure(&out, "invalid_review_config", ctx) {
         return err_resp;
@@ -543,7 +543,7 @@ async fn handle_set_floor(ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
 
     let (project_id, project_root) = match resolve_project_root(raw_project_id, ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let disk_kit = read_kit_from_disk(&project_root);
     let capabilities = extract_kit_capabilities(disk_kit.as_ref());
@@ -568,7 +568,7 @@ async fn handle_set_floor(ctx: &AfHttpContext<'_>) -> Response<Full<Bytes>> {
     ];
     let out = match invoke_af_write(&argv, &project_root, ctx).await {
         Ok(out) => out,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if let Some(err_resp) = map_af_write_failure(&out, "review_floor_refused", ctx) {
         return err_resp;
@@ -590,7 +590,7 @@ async fn invoke_af_write(
     argv: &[String],
     project_root: &Path,
     ctx: &AfHttpContext<'_>,
-) -> Result<AfInvokeResult, Response<Full<Bytes>>> {
+) -> Result<AfInvokeResult, Box<Response<Full<Bytes>>>> {
     invoke_af_write_with_stdin(argv, None, project_root, ctx).await
 }
 
@@ -599,7 +599,7 @@ async fn invoke_af_write_with_stdin(
     stdin_bytes: Option<&[u8]>,
     project_root: &Path,
     ctx: &AfHttpContext<'_>,
-) -> Result<AfInvokeResult, Response<Full<Bytes>>> {
+) -> Result<AfInvokeResult, Box<Response<Full<Bytes>>>> {
     invoke_af_with_options_and_stdin(
         AfInvokeOptions {
             home_dir: ctx.data_dir,
@@ -615,7 +615,14 @@ async fn invoke_af_write_with_stdin(
         stdin_bytes,
     )
     .await
-    .map_err(|err| review_error(StatusCode::BAD_GATEWAY, err.code, &err.message, ctx))
+    .map_err(|err| {
+        Box::new(review_error(
+            StatusCode::BAD_GATEWAY,
+            err.code,
+            &err.message,
+            ctx,
+        ))
+    })
 }
 
 async fn build_review_status(

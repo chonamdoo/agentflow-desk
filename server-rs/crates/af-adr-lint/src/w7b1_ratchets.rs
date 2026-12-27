@@ -767,7 +767,7 @@ fn line_introduces_class_b(code_only: &str) -> bool {
         return true;
     }
     let trimmed = code_only.trim_start();
-    if (trimmed.starts_with("mod ")
+    (trimmed.starts_with("mod ")
         || trimmed.starts_with("pub mod ")
         || trimmed.starts_with("pub(crate) mod ")
         || trimmed.starts_with("pub(super) mod ")
@@ -776,10 +776,6 @@ fn line_introduces_class_b(code_only: &str) -> bool {
         || trimmed.starts_with("fn ")
         || trimmed.starts_with("pub fn "))
         && (contains_ident_substring(trimmed, "class_b") || trimmed.contains("ClassB"))
-    {
-        return true;
-    }
-    false
 }
 
 fn has_unship_trigger(src: &str, lexed: &LexedFile) -> bool {

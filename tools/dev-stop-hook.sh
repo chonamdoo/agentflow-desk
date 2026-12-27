@@ -522,6 +522,7 @@ EOF
 }
 
 run_fast_unstaged_diff() {
+  UNSTAGED_RECHECK_CMD='(d=$(mktemp "${TMPDIR:-/tmp}/af-unstaged.XXXXXX") && trap '\''rm -f "$d"'\'' EXIT && git -c core.quotepath=false diff --unified=3 --no-ext-diff --no-color >"$d" && sh tools/lint-diff.sh --no-vertical-slice-dod --diff-file "$d")'
   if command -v mktemp >/dev/null 2>&1; then
     DIFF_TMP=$(mktemp "${TMPDIR:-/tmp}/af-stop-diff.XXXXXX" 2>/dev/null || true)
   fi
@@ -537,8 +538,8 @@ run_fast_unstaged_diff() {
   fi
   if [ -s "$DIFF_TMP" ]; then
     if ! "$LINT_BIN" --repo-root "$REPO_ROOT" --no-vertical-slice-dod --diff-file "$DIFF_TMP" </dev/null >>"$DIAG_TMP" 2>&1; then
-      printf '%s\n' "dev-stop-hook: unstaged lint-diff reported violations; fix them and run 'sh tools/lint-diff.sh --staged'." >>"$DIAG_TMP"
-      add_reason "unstaged_lint" "unstaged lint-diff reported violations" "sh tools/lint-diff.sh --staged"
+      printf '%s\n' "dev-stop-hook: unstaged lint-diff reported violations; fix them and run: $UNSTAGED_RECHECK_CMD" >>"$DIAG_TMP"
+      add_reason "unstaged_lint" "unstaged lint-diff reported violations" "$UNSTAGED_RECHECK_CMD"
     fi
   fi
   rm -f "$DIFF_TMP" 2>/dev/null || true

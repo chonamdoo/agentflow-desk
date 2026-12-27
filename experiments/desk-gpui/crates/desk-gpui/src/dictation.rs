@@ -59,7 +59,7 @@ impl Phase {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Scope {
+pub(crate) struct Scope {
     mode: crate::CenterMode,
     project: Option<String>,
     session: Option<String>,
@@ -105,15 +105,15 @@ enum Outcome {
     Finished(Result<bool, &'static str>),
 }
 
-pub(super) struct Session {
-    scope: Scope,
+pub(crate) struct Session<P = Scope> {
+    scope: P,
     token: Arc<()>,
     child: Child,
     phase: Phase,
     levels: [f32; 128],
 }
 
-impl Drop for Session {
+impl<P> Drop for Session<P> {
     fn drop(&mut self) {
         self.child.stdin.take();
         let _ = self.child.kill();
@@ -121,10 +121,18 @@ impl Drop for Session {
     }
 }
 
-impl Session {
+impl<P: PartialEq> Session<P> {
+    pub(crate) fn place(&self) -> &P {
+        &self.scope
+    }
+
+    pub(crate) fn is_recording(&self) -> bool {
+        matches!(self.phase, Phase::Recording)
+    }
+
     fn launch(
         command: &mut Command,
-        scope: Scope,
+        scope: P,
     ) -> std::io::Result<(Self, async_channel::Receiver<Event>)> {
         let child = command
             .stdin(Stdio::piped())
@@ -164,7 +172,7 @@ impl Session {
         active: &mut Option<Self>,
         token: &Arc<()>,
         event: Event,
-        scope: Option<&Scope>,
+        scope: Option<&P>,
         composer: &mut ComposerBuffer,
         files: &[ComposerAttachment],
         send: bool,
@@ -233,7 +241,7 @@ impl Session {
 }
 
 #[derive(Clone, Copy)]
-enum Action {
+pub(crate) enum Action {
     Start,
     Cancel,
     Draft,
@@ -241,7 +249,7 @@ enum Action {
     Interrupt,
 }
 
-pub(super) fn thread_layout(bounds: Option<Bounds<Pixels>>) -> ComposerLayout {
+pub(crate) fn thread_layout(bounds: Option<Bounds<Pixels>>) -> ComposerLayout {
     ComposerLayout::from_input(bounds.map(|mut bounds| {
         if cfg!(target_os = "macos") {
             bounds.size.width -= px(crate::theme::composer_layout::SEND + space::S2U);
@@ -250,7 +258,7 @@ pub(super) fn thread_layout(bounds: Option<Bounds<Pixels>>) -> ComposerLayout {
     }))
 }
 
-pub(super) fn narrow_toolbar(bounds: Option<Bounds<Pixels>>) -> bool {
+pub(crate) fn narrow_toolbar(bounds: Option<Bounds<Pixels>>) -> bool {
     bounds.is_some_and(|bounds| {
         let insets = voice::FIELD_INSET + border::HAIRLINE;
         f32::from(bounds.size.width) + insets * 2.0 <= voice::NARROW
@@ -308,241 +316,328 @@ impl ThreadPane {
             && !self.send_held_by_modal
             && !self.is_session_archived()
     }
+}
 
-    fn start_dictation(&mut self, cx: &mut Context<Self>) -> std::io::Result<()> {
-        let exe = std::env::current_exe()?;
-        let contents = exe
-            .parent()
-            .filter(|dir| dir.ends_with("Contents/MacOS"))
-            .and_then(|dir| dir.parent())
-            .ok_or_else(|| std::io::Error::other("bundle"))?;
-        let Some(scope) = self.dictation_scope(cx) else {
-            return Ok(());
-        };
-        let (session, rx) = Session::launch(
-            &mut Command::new(contents.join("Resources/bin/af-dictation")),
-            scope,
-        )?;
-        self.close_model_picker(cx);
-        self.close_composer_tools();
-        let token = session.token.clone();
-        self.dictation = Some(session);
-        cx.spawn(async move |this, cx| {
-            loop {
-                let event = rx
-                    .recv()
-                    .await
-                    .unwrap_or_else(|_| Event::Error("interrupted".into()));
-                if !matches!(
-                    this.update(cx, |pane, cx| pane.handle_dictation(&token, event, cx)),
-                    Ok(true)
-                ) {
-                    break;
-                }
-            }
-        })
-        .detach();
-        Ok(())
+pub(crate) trait DictationHost: Sized + 'static {
+    type Place: PartialEq + 'static;
+
+    fn voice(&self) -> Option<&Session<Self::Place>>;
+    fn voice_draft(
+        &mut self,
+    ) -> (
+        &mut Option<Session<Self::Place>>,
+        &mut ComposerBuffer,
+        &[ComposerAttachment],
+    );
+    fn voice_place(&self, cx: &App) -> Option<Self::Place>;
+    fn voice_bounds(&self) -> Option<Bounds<Pixels>>;
+    fn voice_ready(&self) -> bool;
+    fn voice_kept(&self) -> bool {
+        self.voice_ready()
+    }
+    fn can_send_voice(&self) -> bool;
+    fn can_stop_work(&self) -> bool;
+    fn prepare_voice(&mut self, cx: &mut Context<Self>);
+    fn send_voice(&mut self, cx: &mut Context<Self>);
+    fn stop_work(&mut self, cx: &mut Context<Self>);
+    fn voice_added(&mut self, cx: &mut Context<Self>);
+    fn voice_failed(&mut self, message: &'static str);
+}
+
+impl DictationHost for ThreadPane {
+    type Place = Scope;
+
+    fn voice(&self) -> Option<&Session> {
+        self.dictation.as_ref()
     }
 
-    fn handle_dictation(&mut self, token: &Arc<()>, event: Event, cx: &mut Context<Self>) -> bool {
-        let scope = self.dictation_scope(cx).filter(|_| self.can_dictate());
-        let send = self.can_send() && !self.is_turn_active();
-        let outcome = Session::receive(
+    fn voice_draft(
+        &mut self,
+    ) -> (
+        &mut Option<Session>,
+        &mut ComposerBuffer,
+        &[ComposerAttachment],
+    ) {
+        (
             &mut self.dictation,
-            token,
-            event,
-            scope.as_ref(),
             &mut self.composer,
             &self.pending_attachments,
-            send,
-        );
-        cx.notify();
-        match outcome {
-            Outcome::Discarded => return false,
-            Outcome::Listening => return true,
-            Outcome::Finished(Ok(true)) => self.trigger_send(cx),
-            Outcome::Finished(Ok(false)) => CursorBlink::touch(self, |v| &mut v.cursor_blink, cx),
-            Outcome::Finished(Err(message)) => self.error_message = Some(message.into()),
-        }
-        false
+        )
     }
 
-    fn dictate(&mut self, action: Action, cx: &mut Context<Self>) {
-        match action {
-            Action::Cancel => self.dictation = None,
-            Action::Start if self.dictation.is_none() && self.can_dictate() => {
-                if self.start_dictation(cx).is_err() {
-                    self.error_message = Some("앱에서 받아쓰기를 시작할 수 없습니다.".into())
-                }
-            }
-            Action::Draft | Action::Send if self.can_dictate() => {
-                let send = matches!(action, Action::Send);
-                if send && (!self.can_send() || self.is_turn_active()) {
-                    return;
-                }
-                if let Some(session) = self.dictation.as_mut()
-                    && session
-                        .finish(send, &self.composer, &self.pending_attachments)
-                        .is_err()
-                {
-                    self.dictation = None;
-                    self.error_message = Some("녹음을 마치지 못했습니다.".into());
-                }
-            }
-            Action::Interrupt if self.can_stop_composer_turn() => self.stop_active_working_turn(cx),
-            _ => {}
-        }
-        cx.notify();
+    fn voice_place(&self, cx: &App) -> Option<Scope> {
+        self.dictation_scope(cx)
     }
 
-    fn voice_button(
-        &self,
-        action: Action,
-        layout: ComposerLayout,
-        palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let (id, hint) = match action {
-            Action::Start => ("voice-start", "이 Mac에서 받아쓰기 시작"),
-            Action::Cancel => ("voice-cancel", "받아쓰기 취소"),
-            Action::Draft => ("voice-draft", "녹음을 멈추고 초안에 추가"),
-            Action::Send => ("voice-send", "녹음을 멈추고 변환 후 전송"),
-            Action::Interrupt => ("voice-interrupt", "에이전트 작업 중지"),
-        };
-        let button = layout
-            .submit()
-            .id(id)
-            .rounded_full()
-            .focusable()
-            .tab_index(0)
-            .cursor_pointer()
-            .tooltip(crate::ui_components::build_room_hint_tooltip(hint, palette))
-            .on_click(cx.listener(move |this, _, _, cx| {
+    fn voice_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.composer_bounds
+    }
+
+    fn voice_ready(&self) -> bool {
+        self.can_dictate()
+    }
+
+    fn can_send_voice(&self) -> bool {
+        self.can_send() && !self.is_turn_active()
+    }
+
+    fn can_stop_work(&self) -> bool {
+        self.can_stop_composer_turn()
+    }
+
+    fn prepare_voice(&mut self, cx: &mut Context<Self>) {
+        self.close_model_picker(cx);
+        self.close_composer_tools();
+    }
+
+    fn send_voice(&mut self, cx: &mut Context<Self>) {
+        self.trigger_send(cx);
+    }
+
+    fn stop_work(&mut self, cx: &mut Context<Self>) {
+        self.stop_active_working_turn(cx);
+    }
+
+    fn voice_added(&mut self, cx: &mut Context<Self>) {
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+    }
+
+    fn voice_failed(&mut self, message: &'static str) {
+        self.error_message = Some(message.into());
+    }
+}
+
+fn start<H: DictationHost>(host: &mut H, cx: &mut Context<H>) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let contents = exe
+        .parent()
+        .filter(|dir| dir.ends_with("Contents/MacOS"))
+        .and_then(|dir| dir.parent())
+        .ok_or_else(|| std::io::Error::other("bundle"))?;
+    let mut command = Command::new(contents.join("Resources/bin/af-dictation"));
+    start_with(host, &mut command, cx)
+}
+
+pub(crate) fn start_with<H: DictationHost>(
+    host: &mut H,
+    helper: &mut Command,
+    cx: &mut Context<H>,
+) -> std::io::Result<()> {
+    let Some(place) = host.voice_place(cx) else {
+        return Ok(());
+    };
+    let (session, rx) = Session::launch(helper, place)?;
+    host.prepare_voice(cx);
+    let token = session.token.clone();
+    *host.voice_draft().0 = Some(session);
+    cx.spawn(async move |this, cx| {
+        loop {
+            let event = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Event::Error("interrupted".into()));
+            if !matches!(
+                this.update(cx, |host, cx| handle(host, &token, event, cx)),
+                Ok(true)
+            ) {
+                break;
+            }
+        }
+    })
+    .detach();
+    Ok(())
+}
+
+fn handle<H: DictationHost>(
+    host: &mut H,
+    token: &Arc<()>,
+    event: Event,
+    cx: &mut Context<H>,
+) -> bool {
+    let place = host.voice_place(cx).filter(|_| host.voice_kept());
+    let send = host.can_send_voice();
+    let (active, composer, files) = host.voice_draft();
+    let outcome = Session::receive(active, token, event, place.as_ref(), composer, files, send);
+    cx.notify();
+    match outcome {
+        Outcome::Discarded => return false,
+        Outcome::Listening => return true,
+        Outcome::Finished(Ok(true)) => host.send_voice(cx),
+        Outcome::Finished(Ok(false)) => host.voice_added(cx),
+        Outcome::Finished(Err(message)) => host.voice_failed(message),
+    }
+    false
+}
+
+pub(crate) fn dictate<H: DictationHost>(host: &mut H, action: Action, cx: &mut Context<H>) {
+    match action {
+        Action::Cancel => *host.voice_draft().0 = None,
+        Action::Start if host.voice().is_none() && host.voice_ready() => {
+            if start(host, cx).is_err() {
+                host.voice_failed("앱에서 받아쓰기를 시작할 수 없습니다.");
+            }
+        }
+        Action::Draft | Action::Send if host.voice_kept() => {
+            let send = matches!(action, Action::Send);
+            if send && !host.can_send_voice() {
+                return;
+            }
+            let (active, composer, files) = host.voice_draft();
+            if active
+                .as_mut()
+                .is_some_and(|session| session.finish(send, composer, files).is_err())
+            {
+                *active = None;
+                host.voice_failed("녹음을 마치지 못했습니다.");
+            }
+        }
+        Action::Interrupt if host.can_stop_work() => host.stop_work(cx),
+        _ => {}
+    }
+    cx.notify();
+}
+
+fn voice_button<H: DictationHost>(
+    action: Action,
+    narrow: bool,
+    layout: ComposerLayout,
+    palette: &'static ThemePalette,
+    cx: &mut Context<H>,
+) -> gpui::Stateful<Div> {
+    let (id, hint) = match action {
+        Action::Start => ("voice-start", "이 Mac에서 받아쓰기 시작"),
+        Action::Cancel => ("voice-cancel", "받아쓰기 취소"),
+        Action::Draft => ("voice-draft", "녹음을 멈추고 초안에 추가"),
+        Action::Send => ("voice-send", "녹음을 멈추고 변환 후 전송"),
+        Action::Interrupt => ("voice-interrupt", "에이전트 작업 중지"),
+    };
+    let button = layout
+        .submit()
+        .id(id)
+        .rounded_full()
+        .focusable()
+        .tab_index(0)
+        .cursor_pointer()
+        .tooltip(crate::ui_components::build_room_hint_tooltip(hint, palette))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            dictate(this, action, cx)
+        }))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                 cx.stop_propagation();
-                this.dictate(action, cx)
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    cx.stop_propagation();
-                    this.dictate(action, cx)
-                }
-            }));
-        let colors = voice::colors(palette.mode);
-        let fg = Hsla::from(rgb(colors.foreground));
-        let button = button.when(!matches!(action, Action::Start), |button| {
-            button
-                .size(px(voice::CONTROL))
-                .border_1()
-                .border_color(rgb(colors.line))
-                .focus(move |style| style.border_color(rgb(palette.ring)))
-        });
-        match action {
-            Action::Start => button
-                .border_1()
-                .border_color(Hsla::transparent_black())
-                .hover(move |style| style.bg(rgb(palette.s2)))
-                .focus(move |style| style.border_color(rgb(palette.ring)))
-                .child(icon_svg(
-                    IconName::Mic,
-                    component_size::ICON_LG,
-                    rgb(palette.fg).into(),
-                )),
-            Action::Cancel => button.child(icon_svg(IconName::Close, voice::ICON, fg)),
-            Action::Draft => button.child(
-                div()
-                    .size(px(voice::STOP))
-                    .rounded(px(radius::legacy::R2))
-                    .bg(fg),
-            ),
-            Action::Send => button.border_color(fg).bg(fg).child(icon_svg(
-                IconName::ArrowUp,
-                voice::ICON,
-                rgb(colors.panel).into(),
-            )),
-            Action::Interrupt => {
-                let narrow = narrow_toolbar(self.composer_bounds);
-                button
-                    .w(px(if narrow {
-                        voice::TASK_COMPACT
-                    } else {
-                        voice::TASK
-                    }))
-                    .ml(px(space::legacy::PX3))
-                    .text_size(px(if narrow {
-                        type_scale::legacy::T12
-                    } else {
-                        type_scale::legacy::T13
-                    }))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(fg)
-                    .whitespace_nowrap()
-                    .child("작업 중지")
+                dictate(this, action, cx)
             }
-        }
+        }));
+    let colors = voice::colors(palette.mode);
+    let fg = Hsla::from(rgb(colors.foreground));
+    let button = button.when(!matches!(action, Action::Start), |button| {
+        button
+            .size(px(voice::CONTROL))
+            .border_1()
+            .border_color(rgb(colors.line))
+            .focus(move |style| style.border_color(rgb(palette.ring)))
+    });
+    match action {
+        Action::Start => button
+            .border_1()
+            .border_color(Hsla::transparent_black())
+            .hover(move |style| style.bg(rgb(palette.s2)))
+            .focus(move |style| style.border_color(rgb(palette.ring)))
+            .child(icon_svg(
+                IconName::Mic,
+                component_size::ICON_LG,
+                rgb(palette.fg).into(),
+            )),
+        Action::Cancel => button.child(icon_svg(IconName::Close, voice::ICON, fg)),
+        Action::Draft => button.child(
+            div()
+                .size(px(voice::STOP))
+                .rounded(px(radius::legacy::R2))
+                .bg(fg),
+        ),
+        Action::Send => button.border_color(fg).bg(fg).child(icon_svg(
+            IconName::ArrowUp,
+            voice::ICON,
+            rgb(colors.panel).into(),
+        )),
+        Action::Interrupt => button
+            .w(px(if narrow {
+                voice::TASK_COMPACT
+            } else {
+                voice::TASK
+            }))
+            .ml(px(space::legacy::PX3))
+            .text_size(px(if narrow {
+                type_scale::legacy::T12
+            } else {
+                type_scale::legacy::T13
+            }))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .whitespace_nowrap()
+            .child("작업 중지"),
     }
+}
 
-    pub(super) fn microphone(
-        &self,
-        layout: ComposerLayout,
-        palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        self.voice_button(Action::Start, layout, palette, cx)
-    }
+pub(crate) fn microphone<H: DictationHost>(
+    layout: ComposerLayout,
+    palette: &'static ThemePalette,
+    cx: &mut Context<H>,
+) -> gpui::Stateful<Div> {
+    voice_button(Action::Start, false, layout, palette, cx)
+}
 
-    pub(super) fn dictation_toolbar(
-        &self,
-        session: &Session,
-        layout: ComposerLayout,
-        palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let recording = matches!(session.phase, Phase::Recording);
-        let narrow = narrow_toolbar(self.composer_bounds);
-        let inset = if narrow {
-            space::legacy::PX9
-        } else {
-            space::S2_5U
-        };
-        let secondary = Hsla::from(rgb(voice::colors(palette.mode).secondary));
-        let center = div()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(type_scale::BODY))
-            .line_height(px(type_scale::legacy::LH_21))
-            .text_color(secondary);
-        let center = match session.phase {
-            Phase::Starting => center.child("마이크 준비 중…"),
-            Phase::Finishing(_) => center.child("글자로 바꾸는 중…"),
-            Phase::Recording => center
-                .mx(px(space::S3U))
-                .h(px(voice::WAVE_HEIGHT))
-                .child(waveform(session.levels, secondary)),
-        };
-        layout
-            .toolbar()
-            .gap(px(if narrow { space::S1U } else { space::S1_5U }))
-            .px(px(inset))
-            .pt(px(border::HAIRLINE))
-            .pb(px(inset + border::HAIRLINE))
-            .child(self.voice_button(Action::Cancel, layout, palette, cx))
-            .child(center)
-            .when(recording, |bar| {
-                bar.child(self.voice_button(Action::Draft, layout, palette, cx))
-            })
-            .when(self.can_stop_composer_turn(), |bar| {
-                bar.child(self.voice_button(Action::Interrupt, layout, palette, cx))
-            })
-            .when(
-                recording && !self.is_turn_active() && self.can_send(),
-                |bar| bar.child(self.voice_button(Action::Send, layout, palette, cx)),
-            )
-    }
+pub(crate) fn toolbar<H: DictationHost>(
+    host: &H,
+    session: &Session<H::Place>,
+    layout: ComposerLayout,
+    palette: &'static ThemePalette,
+    cx: &mut Context<H>,
+) -> Div {
+    let recording = session.is_recording();
+    let narrow = narrow_toolbar(host.voice_bounds());
+    let inset = if narrow {
+        space::legacy::PX9
+    } else {
+        space::S2_5U
+    };
+    let secondary = Hsla::from(rgb(voice::colors(palette.mode).secondary));
+    let center = div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(type_scale::BODY))
+        .line_height(px(type_scale::legacy::LH_21))
+        .text_color(secondary);
+    let center = match session.phase {
+        Phase::Starting => center.child("마이크 준비 중…"),
+        Phase::Finishing(_) => center.child("글자로 바꾸는 중…"),
+        Phase::Recording => center
+            .mx(px(space::S3U))
+            .h(px(voice::WAVE_HEIGHT))
+            .child(waveform(session.levels, secondary)),
+    };
+    layout
+        .toolbar()
+        .gap(px(if narrow { space::S1U } else { space::S1_5U }))
+        .px(px(inset))
+        .pt(px(border::HAIRLINE))
+        .pb(px(inset + border::HAIRLINE))
+        .child(voice_button(Action::Cancel, narrow, layout, palette, cx))
+        .child(center)
+        .when(recording, |bar| {
+            bar.child(voice_button(Action::Draft, narrow, layout, palette, cx))
+        })
+        .when(host.can_stop_work(), |bar| {
+            bar.child(voice_button(Action::Interrupt, narrow, layout, palette, cx))
+        })
+        .when(recording && host.can_send_voice(), |bar| {
+            bar.child(voice_button(Action::Send, narrow, layout, palette, cx))
+        })
 }
 
 #[cfg(test)]

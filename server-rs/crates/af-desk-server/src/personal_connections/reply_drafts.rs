@@ -361,7 +361,7 @@ async fn handle_request_send(
     draft_id: String,
 ) -> Response<Full<Bytes>> {
     if let Err(resp) = rt::require_connector_gate_open(ctx).await {
-        return resp;
+        return *resp;
     }
     let Ok(body) = serde_json::from_slice::<RequestSendBody>(ctx.body) else {
         return ctx.err(
@@ -583,7 +583,7 @@ pub(crate) async fn handle_chat_message(
         }
         "request_send" => {
             if let Err(resp) = rt::require_connector_gate_open(ctx).await {
-                return with_no_store(resp);
+                return with_no_store(*resp);
             }
             let Some(draft_id) = op.draft_id.filter(|s| identifier(s)) else {
                 return with_no_store(ctx.err(

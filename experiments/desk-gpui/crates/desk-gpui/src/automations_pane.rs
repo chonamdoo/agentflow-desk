@@ -5,7 +5,8 @@ use crate::ui_components::{
     render_wrap_row_between_fit,
 };
 use std::ops::Range;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
     AutomationRecord, AutomationRunRecord, Capabilities, CapabilityId, CreateAutomationRequest,
@@ -21,6 +22,10 @@ use gpui::{
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
+use crate::automation_files::{
+    SavedAutomations, import_result, is_absolute_zip_path, save_automations_gated,
+    saved_file_payload,
+};
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
@@ -658,6 +663,17 @@ pub struct AutomationsPaneCallbacks {
     pub on_open_session: Arc<dyn Fn(String) + Send + Sync>,
 }
 
+fn same_client(a: Option<&DeskClient>, b: Option<&DeskClient>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.config().base_url() == b.config().base_url()
+                && a.config().token() == b.config().token()
+        }
+        _ => false,
+    }
+}
+
 /// Native GPUI Automations management pane with CRUD, run history, JSON export/import, and project settings.
 pub struct AutomationsPane {
     pub focus_handle: FocusHandle,
@@ -675,9 +691,12 @@ pub struct AutomationsPane {
     upcoming_error: Option<String>,
     capabilities: Option<Capabilities>,
     project_settings: Option<ProjectAutomationSettings>,
-    export_json: String,
+    exported: Option<SavedAutomations>,
+    export_folder: Option<PathBuf>,
+    context_gate: Arc<Mutex<u64>>,
     pub(crate) loading: bool,
     pub(crate) busy: bool,
+    transfer_busy: bool,
     pub(crate) edit_loading: bool,
     pub(crate) saving: bool,
     request_gen: u64,
@@ -730,9 +749,12 @@ impl AutomationsPane {
             upcoming_error: None,
             capabilities: None,
             project_settings: None,
-            export_json: String::new(),
+            exported: None,
+            export_folder: None,
+            context_gate: Arc::new(Mutex::new(0)),
             loading: false,
             busy: false,
+            transfer_busy: false,
             edit_loading: false,
             saving: false,
             request_gen: 0,
@@ -789,6 +811,26 @@ impl AutomationsPane {
         }
     }
 
+    fn current_context_gen(&self) -> u64 {
+        *self
+            .context_gate
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn invalidate_context(&mut self) {
+        let mut guard = self
+            .context_gate
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = guard.wrapping_add(1);
+        drop(guard);
+        self.exported = None;
+        self.status_message = None;
+        self.busy = false;
+        self.transfer_busy = false;
+    }
+
     pub fn set_context(
         &mut self,
         client: Option<DeskClient>,
@@ -796,10 +838,24 @@ impl AutomationsPane {
         project_name: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let connection_changed = !same_client(self.client.as_ref(), client.as_ref());
+        let project_changed = self.active_project_id != project_id;
+        let name_changed = self.active_project_name != project_name;
+        if connection_changed || project_changed {
+            self.invalidate_context();
+        }
+        if client.is_none() && connection_changed {
+            self.request_gen = self.request_gen.wrapping_add(1);
+            self.loading = false;
+        }
         self.client = client;
         self.active_project_id = project_id;
         self.active_project_name = project_name;
-        self.reload(cx);
+        if self.client.is_some() {
+            self.reload(cx);
+        } else if connection_changed || project_changed || name_changed {
+            cx.notify();
+        }
     }
 
     /// Seeds local fixture records for deterministic testing and layout measurement.
@@ -837,7 +893,12 @@ impl AutomationsPane {
             self.project_settings = None;
         }
         if project_changed {
-            self.reload(cx);
+            self.invalidate_context();
+            if self.client.is_some() {
+                self.reload(cx);
+            } else {
+                cx.notify();
+            }
         } else {
             cx.notify();
         }
@@ -1277,6 +1338,7 @@ impl AutomationsPane {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let ctx_gen = self.current_context_gen();
         self.busy = true;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
@@ -1289,6 +1351,9 @@ impl AutomationsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.current_context_gen() != ctx_gen {
+                        return;
+                    }
                     pane.busy = false;
                     match res {
                         Ok(_) => pane.reload(cx),
@@ -1305,6 +1370,7 @@ impl AutomationsPane {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let ctx_gen = self.current_context_gen();
         let pid = self.active_project_id.clone();
         self.busy = true;
         self.error_message = None;
@@ -1325,6 +1391,9 @@ impl AutomationsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.current_context_gen() != ctx_gen {
+                        return;
+                    }
                     pane.busy = false;
                     match res {
                         Ok(RunAutomationOutcome::Started { run, session_id }) => {
@@ -1372,6 +1441,7 @@ impl AutomationsPane {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let ctx_gen = self.current_context_gen();
         self.busy = true;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
@@ -1384,6 +1454,9 @@ impl AutomationsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.current_context_gen() != ctx_gen {
+                        return;
+                    }
                     pane.busy = false;
                     match res {
                         Ok(created) => {
@@ -1403,6 +1476,7 @@ impl AutomationsPane {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let ctx_gen = self.current_context_gen();
         self.busy = true;
         let deleted_id = id.clone();
         let (tx, rx) = async_channel::bounded(1);
@@ -1416,6 +1490,9 @@ impl AutomationsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.current_context_gen() != ctx_gen {
+                        return;
+                    }
                     pane.busy = false;
                     match res {
                         Ok(_) => {
@@ -1443,6 +1520,7 @@ impl AutomationsPane {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let ctx_gen = self.current_context_gen();
         self.busy = true;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
@@ -1455,6 +1533,9 @@ impl AutomationsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.current_context_gen() != ctx_gen {
+                        return;
+                    }
                     pane.busy = false;
                     match res {
                         Ok(_) => {
@@ -1477,6 +1558,7 @@ impl AutomationsPane {
         let Some(pid) = self.active_project_id.clone() else {
             return;
         };
+        let ctx_gen = self.current_context_gen();
         self.busy = true;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
@@ -1489,6 +1571,9 @@ impl AutomationsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.current_context_gen() != ctx_gen {
+                        return;
+                    }
                     pane.busy = false;
                     match res {
                         Ok(ps) => {
@@ -1508,91 +1593,241 @@ impl AutomationsPane {
         .detach();
     }
 
-    fn load_export_json(&mut self, cx: &mut Context<Self>) {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn exported(&self) -> Option<&SavedAutomations> {
+        self.exported.as_ref()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy || self.transfer_busy
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn notices(&self) -> (Option<&str>, Option<&str>) {
+        (
+            self.status_message.as_deref(),
+            self.error_message.as_deref(),
+        )
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_export_folder(&mut self, folder: PathBuf) {
+        self.export_folder = Some(folder);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_import_text(&mut self, text: &str) {
+        set_composer(&mut self.import_composer, text);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn save_export_observed(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Receiver<()> {
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        self.save_export_inner(cx, Some(done_tx));
+        done_rx
+    }
+
+    pub(crate) fn save_export(&mut self, cx: &mut Context<Self>) {
+        self.save_export_inner(cx, None);
+    }
+
+    fn save_export_inner(
+        &mut self,
+        cx: &mut Context<Self>,
+        done: Option<async_channel::Sender<()>>,
+    ) {
+        if self.transfer_busy {
+            return;
+        }
+        self.status_message = None;
+        self.error_message = None;
         let Some(client) = self.client.clone() else {
-            let fallback = serde_json::to_string_pretty(&json!({
-                "automations": self.automations
-            }))
-            .unwrap_or_default();
-            self.export_json = fallback;
+            self.exported = None;
+            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
             cx.notify();
             return;
         };
-        self.busy = true;
+        self.transfer_busy = true;
+        self.exported = None;
+        cx.notify();
+        let gate = Arc::clone(&self.context_gate);
+        let ctx_gen = self.current_context_gen();
+        let folder = self.export_folder.clone();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let res = client
-                .export_automations()
-                .await
-                .map(|bundle| serde_json::to_string_pretty(&bundle).unwrap_or_default())
-                .map_err(|e| e.to_string());
+            let res = match client.export_automations().await {
+                Ok(export) => {
+                    let saved = tokio::task::spawn_blocking(move || {
+                        save_automations_gated(folder.as_deref(), export, &gate, ctx_gen)
+                    })
+                    .await;
+                    match saved {
+                        Ok(Ok(Some(saved))) => Ok(saved),
+                        Ok(Ok(None)) => return,
+                        Ok(Err(err)) => Err(err),
+                        Err(err) => Err(format!("파일을 저장하지 못했어요. ({err})")),
+                    }
+                }
+                Err(err) => {
+                    if *gate.lock().unwrap_or_else(|e| e.into_inner()) != ctx_gen {
+                        return;
+                    }
+                    Err(err.to_string())
+                }
+            };
             let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.recv().await {
+            let _done = done;
+            match rx.recv().await {
+                Ok(res) => {
+                    let _ = this.update(cx, |pane, cx| {
+                        if pane.current_context_gen() != ctx_gen {
+                            return;
+                        }
+                        pane.transfer_busy = false;
+                        match res {
+                            Ok(saved) => {
+                                if saved.count == 0 && !saved.skipped.is_empty() {
+                                    pane.error_message = Some(saved.notice());
+                                } else {
+                                    pane.status_message = Some(saved.notice());
+                                }
+                                pane.exported = Some(saved);
+                            }
+                            Err(err) => pane.error_message = Some(err),
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(_) => {
+                    let _ = this.update(cx, |pane, cx| {
+                        if pane.current_context_gen() != ctx_gen {
+                            return;
+                        }
+                        pane.transfer_busy = false;
+                        cx.notify();
+                    });
+                }
+            }
+            drop(_done);
+        })
+        .detach();
+    }
+
+    fn copy_export_path(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.exported.as_ref().and_then(|saved| saved.path.as_ref()) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+        self.status_message = Some("파일 경로를 복사했어요.".to_string());
+        cx.notify();
+    }
+
+    pub(crate) fn execute_import_json(&mut self, cx: &mut Context<Self>) {
+        if self.transfer_busy {
+            return;
+        }
+        let typed = self.import_composer.text().trim().to_string();
+        let json_payload = if is_absolute_zip_path(&typed) {
+            None
+        } else {
+            match parse_import_automations_payload(&typed).and_then(|_| {
+                serde_json::from_str(&typed).map_err(|err| format!("JSON 구문 오류: {err}"))
+            }) {
+                Ok(payload) => Some(payload),
+                Err(err) => {
+                    self.error_message = Some(err);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        self.status_message = None;
+        let Some(client) = self.client.clone() else {
+            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
+            cx.notify();
+            return;
+        };
+        self.transfer_busy = true;
+        self.error_message = None;
+        cx.notify();
+        let gate = Arc::clone(&self.context_gate);
+        let ctx_gen = self.current_context_gen();
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let raw_payload = match json_payload {
+                Some(payload) => payload,
+                None => {
+                    let loaded =
+                        tokio::task::spawn_blocking(move || saved_file_payload(&typed)).await;
+                    match loaded {
+                        Ok(Some(Ok(payload))) => payload,
+                        Ok(Some(Err(err))) => {
+                            if *gate.lock().unwrap_or_else(|e| e.into_inner()) == ctx_gen {
+                                let _ = tx.send(Err(err)).await;
+                            }
+                            return;
+                        }
+                        Ok(None) => {
+                            if *gate.lock().unwrap_or_else(|e| e.into_inner()) == ctx_gen {
+                                let _ = tx
+                                    .send(Err("파일 경로가 올바르지 않습니다.".to_string()))
+                                    .await;
+                            }
+                            return;
+                        }
+                        Err(err) => {
+                            if *gate.lock().unwrap_or_else(|e| e.into_inner()) == ctx_gen {
+                                let _ =
+                                    tx.send(Err(format!("파일을 읽지 못했어요. ({err})"))).await;
+                            }
+                            return;
+                        }
+                    }
+                }
+            };
+            if *gate.lock().unwrap_or_else(|e| e.into_inner()) != ctx_gen {
+                return;
+            }
+            let res = client
+                .import_automations(&raw_payload)
+                .await
+                .map_err(|err| err.to_string())
+                .and_then(|answer| import_result(&answer));
+            if *gate.lock().unwrap_or_else(|e| e.into_inner()) == ctx_gen {
+                let _ = tx.send(res).await;
+            }
+        });
+        cx.spawn(async move |this, cx| match rx.recv().await {
+            Ok(res) => {
                 let _ = this.update(cx, |pane, cx| {
-                    pane.busy = false;
+                    if pane.current_context_gen() != ctx_gen {
+                        return;
+                    }
+                    pane.transfer_busy = false;
                     match res {
-                        Ok(pretty) => {
-                            pane.export_json = pretty;
-                            pane.status_message = Some("JSON 내보내기를 생성했습니다.".to_string());
+                        Ok(notice) => {
+                            set_composer(&mut pane.import_composer, "");
+                            pane.status_message = Some(notice);
+                            pane.active_tab = AutomationsTab::List;
+                            pane.reload(cx);
                         }
                         Err(err) => pane.error_message = Some(err),
                     }
                     cx.notify();
                 });
             }
-        })
-        .detach();
-    }
-
-    fn execute_import_json(&mut self, cx: &mut Context<Self>) {
-        let parsed = match parse_import_automations_payload(self.import_composer.text()) {
-            Ok(v) => v,
-            Err(err) => {
-                self.error_message = Some(err);
-                cx.notify();
-                return;
-            }
-        };
-        let Some(client) = self.client.clone() else {
-            self.error_message = Some("Nara 서버에 연결되지 않았습니다.".to_string());
-            cx.notify();
-            return;
-        };
-        let raw_payload: Value =
-            serde_json::from_str(self.import_composer.text().trim()).unwrap_or_else(|_| json!({}));
-        let expected_count = parsed.len();
-        self.busy = true;
-        self.error_message = None;
-        let (tx, rx) = async_channel::bounded(1);
-        self.runtime.spawn(async move {
-            let res = client
-                .import_automations(&raw_payload)
-                .await
-                .map(|val| {
-                    val.get("count")
-                        .and_then(Value::as_u64)
-                        .map(|n| n as usize)
-                        .or_else(|| val.get("imported").and_then(Value::as_array).map(Vec::len))
-                        .unwrap_or(expected_count)
-                })
-                .map_err(|e| e.to_string());
-            let _ = tx.send(res).await;
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.recv().await {
+            Err(_) => {
                 let _ = this.update(cx, |pane, cx| {
-                    pane.busy = false;
-                    match res {
-                        Ok(count) => {
-                            set_composer(&mut pane.import_composer, "");
-                            pane.status_message = Some(format!("자동화 {count}개를 가져왔습니다."));
-                            pane.active_tab = AutomationsTab::List;
-                            pane.reload(cx);
-                        }
-                        Err(err) => pane.error_message = Some(err),
+                    if pane.current_context_gen() != ctx_gen {
+                        return;
                     }
+                    pane.transfer_busy = false;
                     cx.notify();
                 });
             }
@@ -1762,11 +1997,7 @@ impl AutomationsPane {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_tab = tab;
-                        if tab == AutomationsTab::ImportExport && this.export_json.is_empty() {
-                            this.load_export_json(cx);
-                        } else {
-                            cx.notify();
-                        }
+                        cx.notify();
                     }))
                     .child(tab.label_ko()),
             );
@@ -2858,12 +3089,19 @@ impl AutomationsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
-        let export_text = if self.export_json.is_empty() {
-            "내보내기 버튼을 눌러 현재 자동화 JSON을 생성하세요.".to_string()
-        } else {
-            self.export_json.clone()
-        };
+        let (cta_bg, cta_fg) = primary_action_style(palette, !self.transfer_busy);
+        let lines = self
+            .exported
+            .as_ref()
+            .map(SavedAutomations::lines)
+            .filter(|lines| !lines.is_empty())
+            .unwrap_or_else(|| {
+                vec!["모든 자동화를 ZIP 파일 하나로 묶어 다운로드 폴더에 저장해요.".to_string()]
+            });
+        let has_file = self
+            .exported
+            .as_ref()
+            .is_some_and(|saved| saved.path.is_some());
 
         div()
             .w_full()
@@ -2879,7 +3117,7 @@ impl AutomationsPane {
                                     .text_size(px(type_scale::UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child("자동화 JSON 내보내기"),
+                                    .child("자동화 내보내기"),
                             )
                             .child(
                                 div()
@@ -2896,15 +3134,19 @@ impl AutomationsPane {
                                             .border_1()
                                             .border_color(rgba(palette.line))
                                             .text_size(px(type_scale::XS2))
-                                            .text_color(rgb(palette.fg))
-                                            .whitespace_nowrap()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.load_export_json(cx);
+                                            .text_color(rgb(if self.transfer_busy {
+                                                palette.fg3
+                                            } else {
+                                                palette.fg
                                             }))
-                                            .child("JSON 생성"),
+                                            .whitespace_nowrap()
+                                            .when(!self.transfer_busy, |d| d.cursor_pointer())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_export(cx);
+                                            }))
+                                            .child("파일로 저장"),
                                     )
-                                    .child(
+                                    .children(has_file.then(|| {
                                         div()
                                             .id("auto-export-copy")
                                             .px(px(space::S2_5U))
@@ -2918,36 +3160,34 @@ impl AutomationsPane {
                                             .whitespace_nowrap()
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                if !this.export_json.is_empty() {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            this.export_json.clone(),
-                                                        ),
-                                                    );
-                                                    this.status_message = Some(
-                                                        "클립보드에 복사했습니다.".to_string(),
-                                                    );
-                                                    cx.notify();
-                                                }
+                                                this.copy_export_path(cx);
                                             }))
-                                            .child("복사"),
-                                    ),
+                                            .child("경로 복사")
+                                    })),
                             ),
                     )
                     .child(
                         div()
                             .w_full()
+                            .min_h_0()
                             .max_h(px(dim::legacy::D160))
                             .p(px(space::S2_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.sunk))
                             .border_1()
                             .border_color(rgba(palette.line))
-                            .overflow_hidden()
-                            .font_family(MONO_FONT_FAMILY)
+                            .id("auto-export-result")
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::S1U))
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg2))
-                            .child(export_text),
+                            .children(
+                                lines
+                                    .into_iter()
+                                    .map(|line| div().w_full().min_w_0().child(line)),
+                            ),
                     ),
             )
             .child(
@@ -2957,12 +3197,12 @@ impl AutomationsPane {
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child("자동화 JSON 가져오기"),
+                            .child("자동화 가져오기"),
                     )
                     .child(self.render_input_box(
                         "auto-field-import",
                         AutoField::ImportJson,
-                        r#"{"automations":[{"name":"...","trigger":{"type":"manual"}}]}"#,
+                        "저장한 ZIP 파일의 전체 경로나 자동화 JSON을 붙여 넣어 주세요.",
                         window,
                         palette,
                         cx,

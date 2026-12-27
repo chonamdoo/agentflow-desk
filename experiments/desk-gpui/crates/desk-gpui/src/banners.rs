@@ -2,8 +2,8 @@ use desk_protocol::{
     AbortTarget, Capabilities, CapabilityId, CapabilityState, CapabilityUnavailableReason, HostMode,
 };
 use gpui::{
-    Div, FontWeight, Hsla, InteractiveElement, ParentElement, Styled, div, prelude::*, px, rgb,
-    rgba,
+    App, Div, FontWeight, Hsla, InteractiveElement, ParentElement, Styled, div, prelude::*, px,
+    rgb, rgba,
 };
 
 use crate::cli::DEFAULT_REMOTE_ATTACH_PORT;
@@ -12,10 +12,13 @@ use crate::remote_attach::{RemoteAttachProgress, RemoteAttachStepState};
 use crate::surface_state::{ConnectionHealth, HostModeState, PinnedAbortEntry, RequestBanner};
 use crate::theme::dim;
 use crate::theme::{
-    StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, space, status_pill,
-    transparent, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius,
+    space, status_pill, transparent, type_scale,
 };
-use crate::ui_components::{render_fill_column_compact, render_fill_column_sm};
+use crate::ui_components::{
+    render_fill_column_compact, render_fill_column_sm, render_primary_button,
+    render_secondary_button,
+};
 
 /// Badge copy shown whenever a Mac-local-only feature is disabled in remote VM mode.
 pub const REMOTE_LOCAL_ONLY_BADGE: &str = "원격 VM 모드에서 비활성 (로컬 전용)";
@@ -120,226 +123,232 @@ pub fn render_disconnect_banner(
     )
 }
 
+pub(crate) const ADOPT_RETIRED_HOST_COMMAND: &str =
+    "af-desk-host host adopt --original-retired <원래 컴퓨터 번호>";
+pub(crate) const CHECK_ADOPT_HOST_COMMAND: &str = "af-desk-host host adopt";
+pub(crate) const HOLD_EVERYTHING_COMMAND: &str = "af hold --global --pause";
+pub(crate) const FINISH_ADOPT_COMMAND: &str = "af-desk-host host adopt --commit";
+
+const CONFIRMED_CLONED_QUARANTINE_REASONS: &[&str] = &["binding mismatch"];
+
+fn is_confirmed_cloned_quarantine_reason(reason: Option<&str>) -> bool {
+    reason
+        .map(str::trim)
+        .is_some_and(|raw| CONFIRMED_CLONED_QUARANTINE_REASONS.contains(&raw))
+}
+
+struct HostNote {
+    title: &'static str,
+    detail: Option<String>,
+    commands: &'static [&'static str],
+    error: Option<String>,
+    pill: Option<(&'static str, &'static str)>,
+}
+
+fn host_note(host_mode: &HostModeState) -> Option<HostNote> {
+    match host_mode.mode {
+        HostMode::Normal => None,
+        HostMode::BootHold if host_mode.resume_in_flight => Some(HostNote {
+            title: "다시 시작을 요청했어요",
+            detail: Some(
+                "서버가 새로 켜지는 동안 연결이 잠깐 끊겨요. 멈춘 대화는 이어서 시키면 돼요."
+                    .into(),
+            ),
+            commands: &[],
+            error: None,
+            pill: None,
+        }),
+        HostMode::BootHold => Some(HostNote {
+            title: "컴퓨터를 다시 켠 뒤 멈춰 있어요",
+            detail: Some(
+                if host_mode.folded {
+                    "새 작업, 봇, 예약은 시작하지 않아요."
+                } else {
+                    "확인하고 다시 시작하세요. 그동안 새 작업, 봇, 예약은 시작하지 않아요. 내용 보기, 취소, 승인은 할 수 있어요."
+                }
+                .into(),
+            ),
+            commands: &[],
+            error: host_mode.resume_error.clone(),
+            pill: (!host_mode.folded).then_some(("⏸", "멈춤")),
+        }),
+        HostMode::Quarantine => {
+            let reason = host_mode
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty());
+            let (detail, commands) = if is_confirmed_cloned_quarantine_reason(reason) {
+                (
+                    "저장 공간이 다른 컴퓨터의 것이에요. 여기서는 풀 수 없어요. 원래 컴퓨터를 없애고, 그 컴퓨터의 GitHub 로그인과 Tailscale 연결도 끊으세요. 그다음 원격 컴퓨터에서 Nara 서버를 멈추고 터미널에서 실행하세요.",
+                    &[ADOPT_RETIRED_HOST_COMMAND][..],
+                )
+            } else {
+                (
+                    "저장 공간 결속을 확인하지 못했어요. 여기서는 풀 수 없어요. 읽기 실패나 빈 저장 공간 정보 때문일 수 있으니 원래 컴퓨터를 없애지 말고 먼저 저장 공간과 모드 파일을 점검하세요. 복구 사본임이 확인된 경우에만 원격 컴퓨터에서 Nara 서버를 멈추고 터미널에서 확인하세요.",
+                    &[CHECK_ADOPT_HOST_COMMAND][..],
+                )
+            };
+            Some(HostNote {
+                title: "읽기만 할 수 있어요",
+                detail: Some(detail.into()),
+                commands,
+                error: reason.map(|reason| format!("서버가 알린 이유: {reason}")),
+                pill: Some(("⊘", "읽기 전용")),
+            })
+        }
+        HostMode::Adopting => Some(HostNote {
+            title: "옮겨 온 데이터를 확인하고 있어요",
+            detail: Some(
+                "지금은 읽기만 할 수 있어요. 원격 컴퓨터에서 Nara 서버를 멈춘 채로 터미널에서 차례로 실행하면 끝나요."
+                    .into(),
+            ),
+            commands: &[HOLD_EVERYTHING_COMMAND, FINISH_ADOPT_COMMAND],
+            error: None,
+            pill: Some(("●", "확인 중")),
+        }),
+    }
+}
+
+fn render_host_command(command: &'static str, palette: &'static ThemePalette) -> Div {
+    div()
+        .max_w_full()
+        .px(px(space::S2U))
+        .py(px(space::S1U))
+        .rounded(px(radius::SM))
+        .bg(rgb(palette.sunk))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .font_family(MONO_FONT_FAMILY)
+        .text_size(px(type_scale::XS2))
+        .line_height(px(type_scale::LH_XS2))
+        .text_color(rgb(palette.fg))
+        .child(command)
+}
+
 /// Renders the global Host Mode banner (`boot-hold` / `quarantine` / `adopting`).
 pub fn render_host_mode_banner(
     host_mode: &HostModeState,
     connected: bool,
     palette: &'static ThemePalette,
-    on_resume: impl Fn() + 'static,
+    on_resume: impl Fn(&mut App) + 'static,
+    on_fold: impl Fn(bool, &mut App) + 'static,
 ) -> Option<Div> {
-    match host_mode.mode {
-        HostMode::Normal => None,
-        HostMode::BootHold => {
-            let (fg, bg, border) = palette.badge_colors(StatusTone::Needs);
-            let (action_bg, action_fg) =
-                primary_action_style(palette, connected && !host_mode.resume_in_flight);
-            let can_click = connected && host_mode.can_resume && !host_mode.resume_in_flight;
-            let resume_label = if host_mode.resume_in_flight {
-                "재개 요청 중…"
-            } else {
-                "▶ 재개"
-            };
-            let mut banner = div()
-                .relative()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(px(space::S3U))
-                .px(px(space::S4U))
-                .py(px(space::S2_5U))
-                .bg(bg)
-                .border_b_1()
-                .border_color(border)
-                .shadow(palette.lift_1())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2_5U))
-                        .min_w(px(dim::legacy::D200))
-                        .max_w_full()
-                        .flex_grow()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(type_scale::legacy::T13))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(fg)
-                                .child("⏸"),
-                        )
-                        .child(
-                            render_fill_column_compact()
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::UI))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.fg))
-                                        .child("재부팅 뒤 멈춰 있습니다 — 사람이 한 번 재개해야 합니다"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::XS2))
-                                        .text_color(rgb(palette.fg2))
-                                        .child("조회·취소·QA 승인은 됩니다. 새 작업 시작·봇 복구·루틴·미디어 되묻기는 재개 전까지 멈춰 있습니다."),
-                                )
-                                .when_some(host_mode.resume_error.clone(), |d, err| {
-                                    d.child(
-                                        div()
-                                            .text_size(px(type_scale::XS2))
-                                            .text_color(rgb(palette.failed))
-                                            .child(format!("재개 오류: {err}")),
-                                    )
-                                }),
-                        ),
-                );
-            if host_mode.can_resume {
-                banner = banner.child(
-                    div()
-                        .id("host-mode-resume-btn")
-                        .flex_shrink_0()
-                        .px(px(space::S3_5U))
-                        .py(px(space::S1_5U))
-                        .rounded(px(radius::MD))
-                        .bg(action_bg)
-                        .when(can_click, |d| {
-                            d.cursor_pointer()
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .active(|s| s.shadow(palette.lift_1()))
-                        })
-                        .shadow(palette.lift_1())
-                        .text_color(action_fg)
-                        .text_size(px(type_scale::legacy::T12))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .whitespace_nowrap()
-                        .on_click(move |_, _, _| {
-                            if can_click {
-                                on_resume();
-                            }
-                        })
-                        .child(resume_label),
-                );
-            }
-            Some(banner)
-        }
-        HostMode::Quarantine => {
-            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-            let reason = host_mode
-                .reason
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("데이터 볼륨 결속이 어긋났거나 모드 파일을 읽을 수 없습니다.");
-            Some(
+    let note = host_note(host_mode)?;
+    let tone = match host_mode.mode {
+        HostMode::Quarantine => StatusTone::Failed,
+        HostMode::Adopting => StatusTone::Refusal,
+        HostMode::Normal | HostMode::BootHold => StatusTone::Needs,
+    };
+    let (fg, bg, border) = palette.badge_colors(tone);
+    let icon = match host_mode.mode {
+        HostMode::Quarantine => IconName::Alert,
+        HostMode::Adopting => IconName::Shield,
+        HostMode::Normal | HostMode::BootHold => IconName::Pause,
+    };
+    let held = host_mode.mode == HostMode::BootHold && !host_mode.resume_in_flight;
+    let folded = host_mode.folded;
+    let can_resume = held && host_mode.can_resume && connected;
+    let text = render_fill_column_compact()
+        .child(
+            div()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(note.title),
+        )
+        .children(note.detail.map(|detail| {
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg2))
+                .child(detail)
+        }))
+        .children(note.error.map(|error| {
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.failed))
+                .child(error)
+        }))
+        .when(!note.commands.is_empty(), |column| {
+            column.child(
                 div()
-                    .relative()
-                    .w_full()
-                    .flex_shrink_0()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(space::S3U))
-                    .px(px(space::S4U))
-                    .py(px(space::S2_5U))
-                    .bg(danger_bg)
-                    .border_b_1()
-                    .border_color(danger_border)
-                    .shadow(palette.lift_1())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::S2_5U))
-                            .min_w(px(dim::legacy::D200))
-                            .max_w_full()
-                            .flex_grow()
-                            .child(div().flex_shrink_0().child(icon_svg(
-                                IconName::Alert,
-                                15.0,
-                                Hsla::from(danger_fg),
-                            )))
-                            .child(
-                                render_fill_column_compact()
-                                    .child(
-                                        div()
-                                            .text_size(px(type_scale::UI))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(danger_fg)
-                                            .child("격리 (읽기 전용) — 데이터 볼륨이 이 기계의 것이 아닙니다"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(type_scale::XS2))
-                                            .text_color(rgb(palette.fg2))
-                                            .child(format!(
-                                                "{reason} 재개로는 풀리지 않으며 VM 터미널에서 `agentflow host adopt`로만 풉니다."
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .child(div().flex_shrink_0().child(status_pill(
-                        palette,
-                        "⊘",
-                        "읽기 전용",
-                        StatusTone::Failed,
-                    ))),
+                    .flex_col()
+                    .items_start()
+                    .gap(px(space::S1U))
+                    .pt(px(space::S1U))
+                    .children(
+                        note.commands
+                            .iter()
+                            .map(|command| render_host_command(command, palette)),
+                    ),
             )
-        }
-        HostMode::Adopting => {
-            let (fg, bg, border) = palette.badge_colors(StatusTone::Refusal);
-            Some(
-                div()
-                    .relative()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(space::S3U))
-                    .px(px(space::S4U))
-                    .py(px(space::S2_5U))
-                    .bg(bg)
-                    .border_b_1()
-                    .border_color(border)
-                    .shadow(palette.lift_1())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::S2_5U))
-                            .min_w(px(dim::legacy::D200))
-                            .max_w_full()
-                            .flex_grow()
-                            .child(div().flex_shrink_0().child(icon_svg(IconName::Shield, 15.0, fg)))
-                            .child(
-                                render_fill_column_compact()
-                                    .child(
-                                        div()
-                                            .text_size(px(type_scale::UI))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(fg)
-                                            .child("받는 중 (adopting) — 복원 정화 완료 대기"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(type_scale::XS2))
-                                            .text_color(rgb(palette.fg2))
-                                            .child("VM 터미널에서 `agentflow host adopt --commit`을 완료하면 재개 대기로 올라옵니다."),
-                                    ),
-                            ),
-                    )
-                    .child(div().flex_shrink_0().child(status_pill(
-                        palette,
-                        "●",
-                        "받는 중",
-                        StatusTone::Refusal,
-                    ))),
-            )
-        }
+        });
+    let mut actions = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(space::S2U));
+    if can_resume {
+        actions = actions.child(
+            div().id("host-mode-resume-btn").flex_shrink_0().child(
+                render_primary_button("host-mode-resume-action", "다시 시작", palette, true)
+                    .on_click(move |_, _, cx| on_resume(cx)),
+            ),
+        );
     }
+    if held {
+        actions = actions.child(
+            render_secondary_button(
+                "host-mode-fold-btn",
+                if folded {
+                    "펼치기"
+                } else {
+                    "멈춘 채로 두기"
+                },
+                palette,
+            )
+            .on_click(move |_, _, cx| on_fold(!folded, cx)),
+        );
+    }
+    Some(
+        div()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(space::S3U))
+            .px(px(space::S4U))
+            .py(px(space::S2_5U))
+            .bg(bg)
+            .border_b_1()
+            .border_color(border)
+            .shadow(palette.lift_1())
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(space::S2_5U))
+                    .min_w(px(dim::legacy::D200))
+                    .max_w_full()
+                    .flex_grow()
+                    .flex_basis(px(0.0))
+                    .child(div().flex_shrink_0().child(icon_svg(icon, 15.0, fg)))
+                    .child(text),
+            )
+            .children(note.pill.map(|(glyph, label)| {
+                div()
+                    .flex_shrink_0()
+                    .child(status_pill(palette, glyph, label, tone))
+            }))
+            .when(held, |banner| banner.child(actions)),
+    )
 }
 
 /// Renders one Model 12 pinned abort request banner matching `ds-remote.html`.
@@ -843,15 +852,13 @@ pub fn render_vm_runtime_notice(
             )
         }
         HostMode::BootHold => {
-            format!("{surface_name} — 재개 대기 중이라 새 실행·자동 복구가 잠겨 있습니다.")
+            format!("{surface_name}: 컴퓨터를 다시 켠 뒤 멈춰 있어요. 새 작업은 시작하지 않아요.")
         }
         HostMode::Quarantine => {
-            format!(
-                "{surface_name} — 격리(읽기 전용) 모드입니다. VM에서 `agentflow host adopt`가 필요합니다."
-            )
+            format!("{surface_name}: 읽기만 할 수 있어요. 푸는 방법은 위쪽 알림에 있어요.")
         }
         HostMode::Adopting => {
-            format!("{surface_name} — 복원 정화(adopting) 중입니다.")
+            format!("{surface_name}: 옮겨 온 데이터를 확인하고 있어요. 지금은 읽기만 할 수 있어요.")
         }
     };
     div()
@@ -1217,11 +1224,126 @@ pub fn remote_attach_step_error_detail(msg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use desk_protocol::HostMode;
+
     use super::{
         disconnect_banner_detail, format_connection_error_ko, format_disconnect_reason_ko,
-        has_http_status_token, remote_attach_step_error_detail,
+        has_http_status_token, host_note, remote_attach_step_error_detail,
     };
-    use crate::surface_state::ConnectionHealth;
+    use crate::surface_state::{ConnectionHealth, HostModeState};
+
+    #[test]
+    fn the_host_note_names_commands_that_exist_and_when_to_run_them() {
+        let note = |mode| {
+            host_note(&HostModeState {
+                mode,
+                ..Default::default()
+            })
+        };
+        assert!(note(HostMode::Normal).is_none());
+        assert!(note(HostMode::BootHold).expect("held").commands.is_empty());
+
+        let moved = note(HostMode::Quarantine).expect("moved");
+        assert_eq!(moved.commands, ["af-desk-host host adopt"]);
+        let moved_detail = moved.detail.expect("detail");
+        assert!(!moved_detail.contains("원래 컴퓨터를 없애고"));
+        assert!(!moved_detail.contains("--original-retired"));
+        assert!(moved_detail.contains("저장 공간과 모드 파일을 점검"));
+
+        for uncertain_reason in [
+            "",
+            "data volume mount failed",
+            "binding file missing",
+            "empty machineId or empty lsblk SERIAL",
+            "invalid or unreadable binding file",
+            "host mode is unreadable (permission denied); treated as quarantine.",
+            "Host is in quarantine; retire the original instance and run af-desk-host host adopt.",
+            "volume mismatch check failed: permission denied",
+            "no mismatch detected",
+            "volume mismatch",
+            "cloned volume detected",
+            "저장 공간 불일치",
+            "읽기 실패",
+        ] {
+            let unconfirmed = host_note(&HostModeState {
+                mode: HostMode::Quarantine,
+                reason: Some(uncertain_reason.to_string()),
+                ..Default::default()
+            })
+            .expect("quarantine note");
+            assert_eq!(unconfirmed.commands, ["af-desk-host host adopt"]);
+            let detail = unconfirmed.detail.expect("detail");
+            assert!(
+                !detail.contains("원래 컴퓨터를 없애고"),
+                "{uncertain_reason}: {detail}"
+            );
+            assert!(
+                !detail.contains("--original-retired"),
+                "{uncertain_reason}: {detail}"
+            );
+        }
+
+        let confirmed = host_note(&HostModeState {
+            mode: HostMode::Quarantine,
+            reason: Some("binding mismatch".to_string()),
+            ..Default::default()
+        })
+        .expect("confirmed mismatch note");
+        assert_eq!(
+            confirmed.commands,
+            ["af-desk-host host adopt --original-retired <원래 컴퓨터 번호>"]
+        );
+        let detail = confirmed.detail.expect("detail");
+        for part in [
+            "원래 컴퓨터를 없애고",
+            "GitHub 로그인과 Tailscale 연결도 끊으세요",
+            "Nara 서버를 멈추고",
+        ] {
+            assert!(detail.contains(part), "{part}: {detail}");
+        }
+
+        let copied = note(HostMode::Adopting).expect("copied");
+        assert_eq!(
+            copied.commands,
+            [
+                "af hold --global --pause",
+                "af-desk-host host adopt --commit"
+            ]
+        );
+        assert!(
+            copied
+                .detail
+                .expect("detail")
+                .contains("Nara 서버를 멈춘 채로")
+        );
+    }
+
+    #[test]
+    fn a_folded_host_note_still_says_what_stays_stopped() {
+        let mut host = HostModeState {
+            mode: HostMode::BootHold,
+            can_resume: true,
+            folded: true,
+            resume_error: Some("다시 시작하는 명령이 실패했어요.".into()),
+            ..Default::default()
+        };
+        let folded = host_note(&host).expect("folded");
+        assert_eq!(folded.title, "컴퓨터를 다시 켠 뒤 멈춰 있어요");
+        assert_eq!(
+            folded.detail.as_deref(),
+            Some("새 작업, 봇, 예약은 시작하지 않아요.")
+        );
+        assert_eq!(
+            folded.error.as_deref(),
+            Some("다시 시작하는 명령이 실패했어요.")
+        );
+
+        host.resume_in_flight = true;
+        assert_eq!(
+            host_note(&host).expect("requested").title,
+            "다시 시작을 요청했어요"
+        );
+    }
 
     #[test]
     fn format_connection_error_ko_maps_raw_transport_and_disconnect_errors_to_korean() {

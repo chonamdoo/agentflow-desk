@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_protocol::bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};
 use desk_protocol::{
     BotPatchRequest, CreateBotRequest, DeskClient, DeskConfig, EffectiveWriteScopeView,
+    RealtimeClient, RealtimeNotice,
 };
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -519,4 +520,89 @@ async fn real_server_mac_approval_lets_the_bot_tool_run_once() {
         1,
         "{boots}"
     );
+}
+
+async fn recv_matching_notice<F>(
+    notices: &mut tokio::sync::broadcast::Receiver<RealtimeNotice>,
+    label: &str,
+    mut predicate: F,
+) -> RealtimeNotice
+where
+    F: FnMut(&RealtimeNotice) -> bool,
+{
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match notices.recv().await {
+                Ok(notice) if predicate(&notice) => return notice,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("realtime notices channel closed while waiting for {label}");
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for realtime notice: {label}"))
+}
+
+#[tokio::test]
+async fn real_server_emits_bot_memory_realtime_notices() {
+    let root_guard = temp_dir("realtime-memory-notices");
+    let root = &root_guard.0;
+    let dirs = [root.join("data"), root.join("lock"), root.join("user-home")];
+    for dir in &dirs {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    let srv = spawn_isolated_server(root, &dirs[0], &dirs[1], &dirs[2], None).await;
+    let client = DeskClient::new(DeskConfig::new(&srv.base_url, TEST_TOKEN).unwrap()).unwrap();
+    let handle = RealtimeClient::new(client.clone()).start().await.unwrap();
+    let mut notices = handle.subscribe_notices();
+
+    let bot = client
+        .create_bot(&create_request(
+            "rt-mem-bot",
+            "unknown-provider",
+            "read_only",
+        ))
+        .await
+        .unwrap();
+    let created_note = client
+        .create_bot_memory(
+            &bot.bot_id,
+            &serde_json::json!({
+                "title": "기억 제목",
+                "body": "기억 내용",
+                "pinned": false,
+                "priority": 0
+            }),
+        )
+        .await
+        .unwrap();
+    recv_matching_notice(&mut notices, "bot.memory.changed", |notice| {
+        matches!(
+            notice,
+            RealtimeNotice::BotMemoryUpdated { bot_id, event_type }
+                if bot_id == &bot.bot_id && event_type == "bot.memory.changed"
+        )
+    })
+    .await;
+
+    client
+        .forget_bot_memory(
+            &bot.bot_id,
+            &created_note.note.note_id,
+            created_note.note.rev,
+        )
+        .await
+        .unwrap();
+    recv_matching_notice(&mut notices, "bot.memory.forgotten", |notice| {
+        matches!(
+            notice,
+            RealtimeNotice::BotMemoryUpdated { bot_id, event_type }
+                if bot_id == &bot.bot_id && event_type == "bot.memory.forgotten"
+        )
+    })
+    .await;
+
+    handle.shutdown().await;
 }

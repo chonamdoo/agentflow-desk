@@ -36,7 +36,7 @@ pub(crate) fn matches(method: &Method, path: &str) -> bool {
 
 pub(super) async fn handle(ctx: &Batch3Context<'_>, path: &str) -> Response<Full<Bytes>> {
     if let Err(response) = rt::require_connector_gate_open(ctx).await {
-        return with_no_store(response);
+        return with_no_store(*response);
     }
     if !matches!(ctx.ingress_mode, IngressMode::Local)
         || !crate::personal_access::is_install_owner(&ctx.as_batch2())

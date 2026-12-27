@@ -41,19 +41,19 @@ use desk_protocol::{
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
     SendExecuteRequest, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
     SessionSnapshot, SessionStatus, SessionTranscriptExport, SessionWorkItem,
-    SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
-    SetupLoginCommandResponse, SetupStatusResponse, SlashCommand, StartSessionOutcome,
-    StartSessionRequest, StartSideChatRequest, TailscalePairRequest, TailscalePairResponse,
-    TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
-    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
-    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
-    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
-    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
-    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
-    VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
-    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
-    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
+    SessionWorkItemHistoryEntry, SetNetworkPasswordRequest, SetNetworkPasswordResponse,
+    SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse, SetupStatusResponse,
+    SlashCommand, StartSessionOutcome, StartSessionRequest, StartSideChatRequest,
+    TailscalePairRequest, TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe,
+    ToolCallItemFields, ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse,
+    UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
+    UpdateStatusResponse, UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest,
+    UsageBreakdownRequest, UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse,
+    UsageProjectSummary, UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
+    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
+    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse, WorktreeCleanupOutcome,
+    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
+    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -75,7 +75,9 @@ use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote
 use crate::server_host::{
     ManagedDeskServer, ServerLaunchOptions, UnknownDatabaseRefused, ensure_local_desk_running,
 };
-use crate::thread_pane::{ThreadExportFormat, ThreadItemView, ThreadRoleKind};
+use crate::thread_pane::{
+    ThreadExportFormat, ThreadItemView, ThreadRoleKind, WorkItemOpError, WorkItemsUpdateKind,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionMode {
@@ -401,6 +403,22 @@ pub enum BackendMsg {
     SelectHomeProjectTarget(Option<crate::ui_components::home_project_request::HomeProjectTarget>),
     ConfirmHomeProjectCandidate(String),
     DismissHomeProjectRequest,
+    LastTurnRead {
+        read: crate::previous_problem::LastTurnRead,
+        answer: crate::previous_problem::LastTurn,
+    },
+    HiddenProblemsLoaded {
+        epoch: u64,
+        result: Result<Vec<String>, ()>,
+    },
+    HiddenProblemsSaved {
+        epoch: u64,
+        seq: u64,
+        hiding_key: Option<String>,
+        request_connection: Option<u64>,
+        request_project_id: Option<String>,
+        ok: bool,
+    },
     SwarmBatchesLoaded {
         project_id: String,
         generation: u64,
@@ -471,8 +489,14 @@ pub enum BackendMsg {
     OpenConnectWizard(Option<ExternalConnectorKind>),
     CloseConnectWizard,
     ConnectorsLoaded(Result<UnifiedConnectorsResponse, String>),
-    ConnectorUpserted(Result<ExternalConnectorStatus, String>),
-    ConnectorOAuthStarted(Result<OAuthStartResponse, String>),
+    ConnectorUpserted {
+        request_gen: u64,
+        result: Result<ExternalConnectorStatus, String>,
+    },
+    ConnectorOAuthStarted {
+        request_gen: u64,
+        result: Result<OAuthStartResponse, String>,
+    },
     ConnectorActionDone(Result<String, String>),
     BotBindingsLoaded {
         bot_id: String,
@@ -503,7 +527,15 @@ pub enum BackendMsg {
     WorkItemsUpdated {
         session_id: String,
         request_seq: u64,
-        result: Result<(Vec<SessionWorkItem>, Option<u64>), String>,
+        kind: WorkItemsUpdateKind,
+        target_item_id: Option<String>,
+        idempotency_key: Option<String>,
+        result: Result<(Vec<SessionWorkItem>, Option<u64>), WorkItemOpError>,
+    },
+    WorkItemHistoryLoaded {
+        session_id: String,
+        request_seq: u64,
+        result: Result<Vec<SessionWorkItemHistoryEntry>, String>,
     },
     ChatSendFinished {
         request: u64,
@@ -580,7 +612,7 @@ pub enum BackendMsg {
     SessionArchived {
         project_id: String,
         session_id: String,
-        result: Result<(), String>,
+        result: Result<WorktreeCleanupOutcome, String>,
     },
     RequestRemoveProject(String),
     ProjectRemoved {
@@ -690,6 +722,11 @@ pub enum BackendMsg {
     },
     RoomCreated(Result<RoomSummary, String>),
     RoomActionResult(Result<RoomDetail, String>),
+    RoomMembersSaved {
+        room_id: String,
+        request_id: u64,
+        result: Result<RoomDetail, String>,
+    },
     RoomCardCommitted {
         card_id: String,
         fallback_bot_id: Option<String>,
@@ -831,6 +868,9 @@ pub enum BackendMsg {
         progress: Option<BotChatProgress>,
     },
     BotScopeChanged(String),
+    BotMemoryChanged {
+        bot_id: String,
+    },
     BotPageChanged {
         bot_id: String,
         page_id: String,
@@ -896,6 +936,8 @@ pub enum BackendMsg {
         tone_file: Option<BotToneFile>,
     },
     AutomationsChanged,
+    FactoryChanged(String),
+    FactoryStopChanged,
     ConnectorsChanged,
     WorkflowChanged {
         bot_id: Option<String>,
@@ -1071,6 +1113,10 @@ pub enum BackendMsg {
     },
     OpenSetupView,
     OpenProviderConnect(String),
+    OpenSessionLogin {
+        connection: u64,
+        session_id: String,
+    },
     SetupUiAction(crate::setup_view::SetupAction),
     CopyProviderLoginCommand(String),
     OpenProviderLoginCommandInTerminal(AccountLoginCommandResponse),
@@ -1276,11 +1322,70 @@ pub enum BackendMsg {
     },
 }
 
+const ROOM_MEMBERS_OFFLINE_MESSAGE: &str =
+    "서버와 연결이 끊겨 저장하지 못했어요. 다시 연결되면 저장해 주세요.";
+
+fn room_members_refusal(err: &DeskError) -> String {
+    let reason = match err.api_error_code().as_deref() {
+        Some("room_coordinator_not_member") => {
+            "그룹을 이끄는 봇이 그사이 바뀌었어요. 다시 저장해 주세요."
+        }
+        Some("room_turn_active") => {
+            "지금 답하고 있는 봇은 뺄 수 없어요. 답이 끝난 뒤 다시 저장해 주세요."
+        }
+        Some("room_member_not_found") => {
+            "고른 봇 가운데 없어진 봇이 있어요. 그 봇을 빼고 다시 저장해 주세요."
+        }
+        Some("room_member_not_eligible") => {
+            "그룹에 들어올 수 없는 봇이 있어요. 그 봇을 빼고 다시 저장해 주세요."
+        }
+        Some("scope_paused") => {
+            "그룹을 이끌 봇이 멈춰 있어요. 그 봇을 다시 켜거나 빼고 저장해 주세요."
+        }
+        _ => {
+            return match err.refusal_message() {
+                Some(detail) => format!("그룹을 저장하지 못했어요. {detail}"),
+                None => "그룹을 저장하지 못했어요. 잠시 후 다시 시도해 주세요.".to_string(),
+            };
+        }
+    };
+    reason.to_string()
+}
+
+fn safe_bot_memory_load_error(err: &DeskError) -> String {
+    match err {
+        DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked => {
+            "세션이 만료되었습니다. 다시 연결해 주세요.".to_string()
+        }
+        _ if err.is_forbidden() => "메모리 접근 권한이 없습니다.".to_string(),
+        _ => match err.refusal_message() {
+            Some(detail) => format!("메모리를 불러오지 못했어요. {detail}"),
+            None => "메모리를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.".to_string(),
+        },
+    }
+}
+
+fn safe_room_read_error(err: &DeskError) -> String {
+    match err {
+        DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked => {
+            "세션이 만료되었습니다. 다시 연결해 주세요.".to_string()
+        }
+        _ if err.is_forbidden() => "이 방에 접근할 권한이 없습니다.".to_string(),
+        _ => match err.refusal_message() {
+            Some(detail) => format!("그룹 정보를 불러오지 못했어요. {detail}"),
+            None => "그룹 정보를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.".to_string(),
+        },
+    }
+}
+
 impl BackendMsg {
     fn is_connection_scoped(&self) -> bool {
         matches!(
             self,
             Self::ThreadLoaded { .. }
+                | Self::WorkItemsUpdated { .. }
+                | Self::WorkItemHistoryLoaded { .. }
+                | Self::HostResumeResult(_)
                 | Self::SubagentStopFailed(_)
                 | Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
@@ -1299,12 +1404,16 @@ impl BackendMsg {
                 | Self::RoomRead { .. }
                 | Self::RoomHoldResult(..)
                 | Self::RoomActionResult(_)
+                | Self::RoomMembersSaved { .. }
                 | Self::RoomMessagesPageLoaded { .. }
                 | Self::RoomCardCommitted { .. }
                 | Self::RoomCreated(_)
                 | Self::RoomArchived { .. }
+                | Self::SessionArchived { .. }
+                | Self::LastTurnRead { .. }
                 | Self::BotModelPatchFailed { .. }
                 | Self::BotPagesLoaded { .. }
+                | Self::BotMemoryChanged { .. }
                 | Self::BotPageChanged { .. }
                 | Self::BotPageRevoked { .. }
                 | Self::BotDashboardLoaded { .. }
@@ -1324,13 +1433,20 @@ impl BackendMsg {
                 | Self::BotBrowserScreenshot { .. }
                 | Self::BotBrowserWall(_)
                 | Self::BotBrowserWallResolved { .. }
+                | Self::ConnectorsLoaded(_)
+                | Self::ConnectorUpserted { .. }
+                | Self::ConnectorOAuthStarted { .. }
+                | Self::ConnectorActionDone(_)
                 | Self::McpPreviewLoaded { .. }
+                | Self::McpMarketplaceInstalled(_)
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::BotsActionResult(_)
                 | Self::BotPromptResult(_)
                 | Self::BotSendReadOnly
                 | Self::BotsError(_)
                 | Self::BotsBusy(_)
+                | Self::FactoryChanged(_)
+                | Self::FactoryStopChanged
         )
     }
 
@@ -1478,6 +1594,10 @@ impl BackendMsg {
                 connection: generation,
                 ..
             }
+            | Self::OpenSessionLogin {
+                connection: generation,
+                ..
+            }
             | Self::DismissAccountLoginCommand(generation, _) => *generation != current,
             _ => false,
         }
@@ -1562,7 +1682,7 @@ impl ScopedTx {
     }
 
     async fn refresh_connectors(&self, client: &DeskClient) -> std::result::Result<(), String> {
-        fetch_and_emit_connectors(client, &self.tx).await
+        fetch_and_emit_connectors(client, self).await
     }
 }
 
@@ -2205,6 +2325,7 @@ pub struct BackendController {
     self_improvement_project_gen: AtomicU64,
     self_improvement_export_gen: AtomicU64,
     work_items_req_seq: AtomicU64,
+    work_items_history_req_seq: AtomicU64,
     resolved_inbox_seq: AtomicU64,
     settings_order: Mutex<SettingsOrder>,
     quota_requests: QuotaRequests,
@@ -2546,6 +2667,7 @@ impl BackendController {
             self_improvement_project_gen: AtomicU64::new(0),
             self_improvement_export_gen: AtomicU64::new(0),
             work_items_req_seq: AtomicU64::new(0),
+            work_items_history_req_seq: AtomicU64::new(0),
             resolved_inbox_seq: AtomicU64::new(0),
             settings_order: Default::default(),
             quota_requests: Default::default(),
@@ -3302,20 +3424,120 @@ impl BackendController {
         });
     }
 
+    pub fn advance_work_items_req_seq(&self) -> u64 {
+        self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     pub fn load_session_work_items(&self, session_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        self.load_session_work_items_with_kind(session_id, WorkItemsUpdateKind::Load);
+    }
+
+    pub fn load_session_work_items_after_conflict(&self, session_id: String) {
+        self.load_session_work_items_with_kind(session_id, WorkItemsUpdateKind::ConflictRefresh);
+    }
+
+    fn load_session_work_items_with_kind(&self, session_id: String, kind: WorkItemsUpdateKind) {
+        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::WorkItemsUpdated {
+                session_id,
+                request_seq,
+                kind,
+                target_item_id: None,
+                idempotency_key: None,
+                result: Err(work_item_disconnected_error()),
+            });
             return;
         };
-        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .get_session_work_items(&session_id)
                 .await
                 .map(|resp| (resp.work_items, resp.seq))
-                .map_err(|e| format_work_item_error_ko(&e));
+                .map_err(|e| build_work_item_op_error(&e));
             let _ = tx
                 .send(BackendMsg::WorkItemsUpdated {
+                    session_id,
+                    request_seq,
+                    kind,
+                    target_item_id: None,
+                    idempotency_key: None,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn create_work_item(
+        &self,
+        session_id: String,
+        title: String,
+        verbatim_constraint: Option<String>,
+        idempotency_key: String,
+    ) {
+        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::WorkItemsUpdated {
+                session_id,
+                request_seq,
+                kind: WorkItemsUpdateKind::Create,
+                target_item_id: None,
+                idempotency_key: Some(idempotency_key),
+                result: Err(work_item_disconnected_error()),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let res = client
+                .create_session_work_item(
+                    &session_id,
+                    &title,
+                    verbatim_constraint.as_deref(),
+                    Some(&idempotency_key),
+                )
+                .await
+                .map(|resp| (resp.work_items, resp.seq))
+                .map_err(|e| build_work_item_op_error(&e));
+            let _ = tx
+                .send(BackendMsg::WorkItemsUpdated {
+                    session_id,
+                    request_seq,
+                    kind: WorkItemsUpdateKind::Create,
+                    target_item_id: None,
+                    idempotency_key: Some(idempotency_key),
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn load_session_work_item_history(&self, session_id: String) {
+        let request_seq = self
+            .work_items_history_req_seq
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::WorkItemHistoryLoaded {
+                session_id,
+                request_seq,
+                result: Err(
+                    "서버와 연결되지 않았습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요."
+                        .to_string(),
+                ),
+            });
+            return;
+        };
+        self.runtime.spawn(async move {
+            let res = client
+                .get_session_work_item_history(&session_id)
+                .await
+                .map(|resp| resp.history)
+                .map_err(|e| format_work_item_error_ko(&e));
+            let _ = tx
+                .send(BackendMsg::WorkItemHistoryLoaded {
                     session_id,
                     request_seq,
                     result: res,
@@ -3330,12 +3552,22 @@ impl BackendController {
         item_id: String,
         status: String,
         evidence_ref: Option<String>,
+        expected_revision: i64,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::WorkItemsUpdated {
+                session_id,
+                request_seq,
+                kind: WorkItemsUpdateKind::Transition,
+                target_item_id: Some(item_id),
+                idempotency_key: None,
+                result: Err(work_item_disconnected_error()),
+            });
             return;
         };
-        let request_seq = self.work_items_req_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let tx = self.ui_tx.clone();
+        let target_item_id = Some(item_id.clone());
         self.runtime.spawn(async move {
             let res = client
                 .transition_session_work_item(
@@ -3343,14 +3575,18 @@ impl BackendController {
                     &item_id,
                     &status,
                     evidence_ref.as_deref(),
+                    expected_revision,
                 )
                 .await
                 .map(|resp| (resp.work_items, resp.seq))
-                .map_err(|e| format_work_item_error_ko(&e));
+                .map_err(|e| build_work_item_op_error(&e));
             let _ = tx
                 .send(BackendMsg::WorkItemsUpdated {
                     session_id,
                     request_seq,
+                    kind: WorkItemsUpdateKind::Transition,
+                    target_item_id,
+                    idempotency_key: None,
                     result: res,
                 })
                 .await;
@@ -4134,6 +4370,68 @@ impl BackendController {
         });
     }
 
+    pub(crate) fn read_last_turn(&self, read: crate::previous_problem::LastTurnRead) -> bool {
+        let Some((client, connection)) = self.tagged_client() else {
+            return false;
+        };
+        let tx = self.scoped_tx(connection);
+        self.runtime.spawn(async move {
+            let answer = client
+                .get_session_snapshot(read.session_id(), Some(1))
+                .await
+                .ok()
+                .as_ref()
+                .map_or(
+                    crate::previous_problem::LastTurn::Unreadable,
+                    crate::previous_problem::last_turn,
+                );
+            let _ = tx.send(BackendMsg::LastTurnRead { read, answer }).await;
+        });
+        true
+    }
+
+    pub(crate) fn load_hidden_problems(&self, path: std::path::PathBuf, epoch: u64) {
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::previous_problem::read_hidden_file(&path).map_err(|_| ())
+            })
+            .await
+            .unwrap_or(Err(()));
+            let _ = tx
+                .send(BackendMsg::HiddenProblemsLoaded { epoch, result })
+                .await;
+        });
+    }
+
+    pub(crate) fn save_hidden_problems(&self, save: crate::previous_problem::HiddenSave) {
+        let tx = self.ui_tx.clone();
+        let epoch = save.epoch;
+        let seq = save.seq;
+        let hiding_key = save.hiding_key;
+        let request_connection = save.request_connection;
+        let request_project_id = save.request_project_id;
+        let path = save.path;
+        let hidden = save.hidden;
+        self.runtime.spawn(async move {
+            let ok = tokio::task::spawn_blocking(move || {
+                crate::previous_problem::write_hidden_file_atomic(&path, &hidden).is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            let _ = tx
+                .send(BackendMsg::HiddenProblemsSaved {
+                    epoch,
+                    seq,
+                    hiding_key,
+                    request_connection,
+                    request_project_id,
+                    ok,
+                })
+                .await;
+        });
+    }
+
     pub fn load_swarm_batches(
         self: &Arc<Self>,
         project_id: String,
@@ -4497,7 +4795,7 @@ impl BackendController {
     }
 
     pub fn archive_session(&self, project_id: String, session_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionArchived {
                 project_id,
                 session_id,
@@ -4505,13 +4803,23 @@ impl BackendController {
             });
             return;
         };
-        let tx = self.ui_tx.clone();
+        let ui_tx = self.ui_tx.clone();
+        let tx = self.scoped_tx(connection);
         let rt_slot = self.realtime_slot.clone();
+        let rt_gen = self.realtime_gen.clone();
         self.runtime.spawn(async move {
             let result = match client.archive_session(&session_id, false).await {
-                Ok(_) => {
-                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
-                    Ok(())
+                Ok(response) => {
+                    if rt_gen.load(Ordering::Acquire) == connection {
+                        refresh_connection_snapshot(
+                            &client,
+                            &rt_slot,
+                            &ui_tx,
+                            Some((&rt_gen, connection)),
+                        )
+                        .await;
+                    }
+                    Ok(response.worktree)
                 }
                 Err(err) => Err(format_archive_session_error(&err)),
             };
@@ -5279,11 +5587,13 @@ impl BackendController {
         true
     }
 
-    pub fn fetch_account_login_command(&self, generation: u64, account_id: String) {
-        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.login)
-        else {
-            return;
-        };
+    #[cfg(feature = "test-support")]
+    pub fn login_command_request_count(&self) -> u64 {
+        self.quota_requests.login.load(Ordering::Acquire)
+    }
+
+    pub fn fetch_account_login_command(&self, generation: u64, account_id: String) -> Option<u64> {
+        let (request, client) = self.quota_request(generation, &self.quota_requests.login)?;
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
@@ -5296,6 +5606,7 @@ impl BackendController {
                 ))
                 .await;
         });
+        Some(request)
     }
 
     pub fn dismiss_account_login_command(&self, generation: u64) {
@@ -5307,10 +5618,12 @@ impl BackendController {
     }
 
     pub fn fetch_setup_status(&self, generation: u64, refresh: bool) -> bool {
-        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.setup)
-        else {
-            return false;
-        };
+        self.fetch_setup_status_request(generation, refresh)
+            .is_some()
+    }
+
+    pub fn fetch_setup_status_request(&self, generation: u64, refresh: bool) -> Option<u64> {
+        let (request, client) = self.quota_request(generation, &self.quota_requests.setup)?;
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
@@ -5321,7 +5634,7 @@ impl BackendController {
                 .send(BackendMsg::SetupStatusLoaded(generation, request, res))
                 .await;
         });
-        true
+        Some(request)
     }
 
     pub fn complete_setup(
@@ -7745,7 +8058,7 @@ impl BackendController {
                     Ok(list) => (Ok(list), false),
                     Err(err) => {
                         let forbidden = err.is_forbidden();
-                        (Err(err.to_string()), forbidden)
+                        (Err(safe_bot_memory_load_error(&err)), forbidden)
                     }
                 },
                 None => (Err("Nara 서버에 연결되지 않았습니다.".to_string()), false),
@@ -8357,35 +8670,42 @@ impl BackendController {
     }
 
     pub fn refresh_connectors(&self) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let _ = fetch_and_emit_connectors(&client, &tx).await;
         });
     }
 
-    pub fn upsert_and_test_connector(&self, req: UpsertConnectorRequest) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::ConnectorUpserted(Err(
-                "Not connected to Nara server".to_string(),
-            )));
+    pub fn upsert_and_test_connector(&self, request_gen: u64, req: UpsertConnectorRequest) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ConnectorUpserted {
+                request_gen,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             match client.upsert_unified_connector(&req).await {
                 Ok(connector) => {
                     let _ = client.test_unified_connector(&connector.id).await;
-                    let _ = fetch_and_emit_connectors(&client, &tx).await;
-                    let _ = tx.send(BackendMsg::ConnectorUpserted(Ok(connector))).await;
+                    let _ = tx.refresh_connectors(&client).await;
+                    let _ = tx
+                        .send(BackendMsg::ConnectorUpserted {
+                            request_gen,
+                            result: Ok(connector),
+                        })
+                        .await;
                 }
                 Err(err) => {
                     let _ = tx
-                        .send(BackendMsg::ConnectorUpserted(Err(
-                            format_bot_channel_binding_error_ko(&err),
-                        )))
+                        .send(BackendMsg::ConnectorUpserted {
+                            request_gen,
+                            result: Err(format_bot_channel_binding_error_ko(&err)),
+                        })
                         .await;
                 }
             }
@@ -8393,10 +8713,10 @@ impl BackendController {
     }
 
     pub fn test_connector(&self, id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let msg = match client.test_unified_connector(&id).await {
                 Ok(res) if res.ok => Ok(format!(
@@ -8409,7 +8729,10 @@ impl BackendController {
                 Ok(res) => Err(res
                     .error
                     .unwrap_or_else(|| "연결 확인에 실패했습니다.".to_string())),
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(format_refusal_or_fallback(
+                    &err,
+                    "연결을 확인하지 못했습니다",
+                )),
             };
             let _ = fetch_and_emit_connectors(&client, &tx).await;
             let _ = tx.send(BackendMsg::ConnectorActionDone(msg)).await;
@@ -8417,17 +8740,20 @@ impl BackendController {
     }
 
     pub fn sync_connector(&self, id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let msg = match client.sync_connector(&id).await {
                 Ok(v) => {
                     let count = v.get("fetchedCount").and_then(|c| c.as_u64()).unwrap_or(0);
                     Ok(format!("동기화 완료 · 새 항목 {count}건"))
                 }
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(format_refusal_or_fallback(
+                    &err,
+                    "연결을 동기화하지 못했습니다",
+                )),
             };
             let _ = fetch_and_emit_connectors(&client, &tx).await;
             let _ = tx.send(BackendMsg::ConnectorActionDone(msg)).await;
@@ -8435,46 +8761,72 @@ impl BackendController {
     }
 
     pub fn delete_connector(&self, id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let msg = match client.delete_unified_connector(&id).await {
                 Ok(()) => Ok("연결이 해제되었습니다.".to_string()),
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(format_refusal_or_fallback(
+                    &err,
+                    "연결을 해제하지 못했습니다",
+                )),
             };
             let _ = fetch_and_emit_connectors(&client, &tx).await;
             let _ = tx.send(BackendMsg::ConnectorActionDone(msg)).await;
         });
     }
 
-    pub fn start_connector_oauth(&self, id: String, req: OAuthStartRequest) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+    pub fn start_connector_oauth(&self, request_gen: u64, id: String, req: OAuthStartRequest) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ConnectorOAuthStarted {
+                request_gen,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let res = client
+            let result = client
                 .start_connector_oauth(&id, &req)
                 .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::ConnectorOAuthStarted(res)).await;
+                .map_err(|e| format_refusal_or_fallback(&e, "OAuth 인증을 시작하지 못했습니다"));
+            let _ = tx
+                .send(BackendMsg::ConnectorOAuthStarted {
+                    request_gen,
+                    result,
+                })
+                .await;
         });
     }
 
-    pub fn complete_connector_oauth(&self, id: String, req: OAuthCompleteRequest) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+    pub fn complete_connector_oauth(
+        &self,
+        request_gen: u64,
+        id: String,
+        req: OAuthCompleteRequest,
+    ) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ConnectorUpserted {
+                request_gen,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let res = client
+            let result = client
                 .complete_connector_oauth(&id, &req)
                 .await
-                .map_err(|e| e.to_string());
-            let _ = fetch_and_emit_connectors(&client, &tx).await;
-            let _ = tx.send(BackendMsg::ConnectorUpserted(res)).await;
+                .map_err(|e| format_refusal_or_fallback(&e, "OAuth 연결을 완료하지 못했습니다"));
+            let _ = tx.refresh_connectors(&client).await;
+            let _ = tx
+                .send(BackendMsg::ConnectorUpserted {
+                    request_gen,
+                    result,
+                })
+                .await;
         });
     }
 
@@ -9676,15 +10028,18 @@ impl BackendController {
     }
 
     pub fn resume_host(&self) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::HostResumeResult(Err(
-                "Nara 서버에 연결되지 않았습니다".to_string(),
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::HostResumeResult(Err(
+                HOST_RESUME_NO_ANSWER.to_string()
             )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let res = client.resume_host().await.map_err(|e| e.to_string());
+            let res = client
+                .resume_host()
+                .await
+                .map_err(|err| format_host_resume_error(&err));
             let _ = tx.send(BackendMsg::HostResumeResult(res)).await;
         });
     }
@@ -10280,19 +10635,19 @@ impl BackendController {
     }
 
     pub fn install_mcp_marketplace(&self, req: McpMarketplaceInstallRequest) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::McpMarketplaceInstalled(Err(
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::McpMarketplaceInstalled(Err(
                 "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .install_mcp_marketplace(&req)
                 .await
                 .map(|env| Box::new(env.install))
-                .map_err(|e| e.to_string());
+                .map_err(|e| format_refusal_or_fallback(&e, "MCP 도구를 설치하지 못했습니다"));
             let _ = tx.send(BackendMsg::McpMarketplaceInstalled(res)).await;
         });
     }
@@ -10700,12 +11055,7 @@ impl BackendController {
                     })
                     .await;
             }
-            let result = res.map_err(|e| match e {
-                DeskError::HttpStatus { status: 401, .. } | DeskError::SessionRevoked => {
-                    "세션이 만료되었습니다. 다시 연결해 주세요.".to_string()
-                }
-                error => error.to_string(),
-            });
+            let result = res.map_err(|e| safe_room_read_error(&e));
             let can_read_page = result.is_ok();
             let message = match revision {
                 Some(revision) => BackendMsg::RoomRead {
@@ -10999,17 +11349,30 @@ impl BackendController {
         });
     }
 
-    pub fn update_room(&self, room_id: String, req: UpdateRoomRequest) {
+    pub fn update_room_members(&self, room_id: String, req: UpdateRoomRequest, request_id: u64) {
         let (client, tx) = self.scoped_client();
-        let Some(client) = client else {
-            return;
-        };
         self.runtime.spawn(async move {
-            let res = client
+            let Some(client) = client else {
+                let _ = tx
+                    .send(BackendMsg::RoomMembersSaved {
+                        room_id,
+                        request_id,
+                        result: Err(ROOM_MEMBERS_OFFLINE_MESSAGE.to_string()),
+                    })
+                    .await;
+                return;
+            };
+            let result = client
                 .update_room(&room_id, &req)
                 .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::RoomActionResult(res)).await;
+                .map_err(|err| room_members_refusal(&err));
+            let _ = tx
+                .send(BackendMsg::RoomMembersSaved {
+                    room_id,
+                    request_id,
+                    result,
+                })
+                .await;
             if let Ok(rooms) = client.list_rooms(None).await {
                 let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
             }
@@ -11906,12 +12269,12 @@ async fn fetch_network_bundle(
 
 async fn fetch_and_emit_connectors(
     client: &DeskClient,
-    tx: &async_channel::Sender<BackendMsg>,
+    tx: &ScopedTx,
 ) -> std::result::Result<(), String> {
     let res = client
         .list_unified_connectors()
         .await
-        .map_err(|e| e.to_string());
+        .map_err(|e| format_refusal_or_fallback(&e, "연결 목록을 불러오지 못했습니다"));
     let _ = tx.send(BackendMsg::ConnectorsLoaded(res.clone())).await;
     res.map(|_| ())
 }
@@ -12223,6 +12586,34 @@ fn format_start_session_error(err: &DeskError) -> String {
     }
 }
 
+const HOST_RESUME_NO_ANSWER: &str =
+    "서버의 답을 받지 못했어요. 연결을 확인하고, 아직 멈춰 있으면 다시 눌러 주세요.";
+
+fn format_host_resume_error(err: &DeskError) -> String {
+    if matches!(err, DeskError::Transport(_) | DeskError::SessionRevoked) {
+        return HOST_RESUME_NO_ANSWER.into();
+    }
+    match err.api_error_code().as_deref() {
+        Some("host_resume_forbidden") => {
+            "이미 다시 시작하는 중이거나 멈춰 있지 않아요. 잠시 뒤 상태를 확인해 주세요.".into()
+        }
+        Some("host_resume_unavailable") => {
+            "이 서버는 앱에서 다시 시작할 수 없어요. 서버가 있는 컴퓨터에서 다시 시작해 주세요."
+                .into()
+        }
+        Some("host_resume_failed") => {
+            "다시 시작하는 명령이 실패했어요. 서버가 있는 컴퓨터를 확인하고 다시 눌러 주세요."
+                .into()
+        }
+        _ => match err {
+            DeskError::HttpStatus { status, .. } => {
+                format!("다시 시작하지 못했어요. 서버가 {status}번 오류로 답했어요.")
+            }
+            _ => HOST_RESUME_NO_ANSWER.into(),
+        },
+    }
+}
+
 fn format_archive_session_error(err: &DeskError) -> String {
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
@@ -12268,6 +12659,81 @@ pub fn format_automation_api_error_ko(err: &DeskError) -> String {
     }
 }
 
+pub(crate) fn format_refusal_or_fallback(err: &DeskError, fallback: &str) -> String {
+    match err {
+        DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
+        DeskError::Transport(_) => {
+            "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
+        }
+        DeskError::HttpStatus { status, .. } => {
+            if err.is_host_boot_hold() {
+                return "호스트 재개 대기 중에는 이 작업을 실행할 수 없습니다.".to_string();
+            }
+            if let Some(code) = err.api_error_code()
+                && let Some(label) = connector_error_code_ko(&code)
+            {
+                return label.to_string();
+            }
+            format!("{fallback} (HTTP {status}).")
+        }
+        _ => format!("{fallback}."),
+    }
+}
+
+fn connector_error_code_ko(code: &str) -> Option<&'static str> {
+    match code {
+        "vault_write_failed" => Some(
+            "비밀 값 파일을 바꾸지 못해 저장하지 않았어요. 열쇠 보관함 잠금과 파일 권한을 확인하고 다시 저장해 주세요.",
+        ),
+        "protected_storage_unavailable" => Some(
+            "열쇠 보관함에 저장하거나 읽지 못했어요. 보관함이 잠겼으면 풀고 다시 시도해 주세요.",
+        ),
+        "invalid_connector_id" => {
+            Some("연결 식별자가 올바르지 않아요. 입력 내용을 확인하고 다시 시도해 주세요.")
+        }
+        "invalid_body" => {
+            Some("요청 형식이 올바르지 않아요. 입력 내용을 확인하고 다시 시도해 주세요.")
+        }
+        "invalid_secrets" => Some("입력한 인증 정보를 확인하고 다시 시도해 주세요."),
+        "invalid_persistence_mode" => Some("인증 정보 저장 방식 설정을 확인해 주세요."),
+        "invalid_owner_only_chat" => Some("소유자 전용 대화 설정을 확인해 주세요."),
+        "invalid_allowlist" => Some("허용 발신자 목록 형식을 확인해 주세요."),
+        "invalid_input" => Some("입력 값을 확인하고 다시 시도해 주세요."),
+        "invalid_oauth_input" => Some("로그인 설정을 확인하고 다시 시도해 주세요."),
+        "oauth_state_expired" | "invalid_oauth_state" | "oauth_state_mismatch" => {
+            Some("인증 시간이 만료됐거나 상태가 일치하지 않으니 처음부터 다시 연결해 주세요.")
+        }
+        "oauth_client_not_configured" => {
+            Some("OAuth 클라이언트 설정이 없어 연결을 시작할 수 없습니다.")
+        }
+        "oauth_token_exchange_failed" => {
+            Some("OAuth 토큰 교환에 실패했습니다. 다시 시도해 주세요.")
+        }
+        "invalid_redirect_url" => Some("허용되지 않은 리디렉션 주소입니다."),
+        "connector_credentials_missing" => Some("연결 인증 정보가 없어 동기화할 수 없습니다."),
+        "intent_mismatch_or_expired" => {
+            Some("설치 확인 요청이 만료됐거나 일치하지 않습니다. 다시 시도해 주세요.")
+        }
+        "connector_not_found" => {
+            Some("연결 정보를 찾을 수 없어요. 목록을 새로고침한 뒤 다시 시도해 주세요.")
+        }
+        "binding_not_found" => {
+            Some("봇 채널 연결 정보를 찾을 수 없어요. 목록을 새로고침한 뒤 다시 시도해 주세요.")
+        }
+        "estop_active" => Some("전체 정지 상태에서는 이 작업을 실행할 수 없습니다."),
+        "host_boot_hold" => Some("호스트 재개 대기 중에는 이 작업을 실행할 수 없습니다."),
+        "direct_api_owner_only_chat_required" => {
+            Some("직접 API 봇은 소유자 전용 대화를 켜야 외부 채널에 연결할 수 있습니다.")
+        }
+        "subscription_owner_only_required" => {
+            Some("구독 로그인 봇은 소유자 전용 대화를 켜야 외부 채널에 연결할 수 있습니다.")
+        }
+        "forbidden" => Some("이 작업을 실행할 권한이 없어요."),
+        "unauthorized" => Some("인증 상태를 확인한 뒤 다시 연결해 주세요."),
+        _ => None,
+    }
+}
+
 pub(crate) fn format_bot_channel_binding_error_ko(err: &DeskError) -> String {
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
@@ -12289,6 +12755,11 @@ pub(crate) fn format_bot_channel_binding_error_ko(err: &DeskError) -> String {
             }
             if lower.contains("host_boot_hold") {
                 return "호스트 재개 대기 중에는 채널 연결을 변경할 수 없습니다.".to_string();
+            }
+            if let Some(code) = err.api_error_code()
+                && let Some(label) = connector_error_code_ko(&code)
+            {
+                return label.to_string();
             }
             format!("채널 연결을 저장하지 못했습니다 (HTTP {status}).")
         }
@@ -12317,6 +12788,25 @@ fn map_work_item_error_code_ko(code: &str) -> Option<&'static str> {
             Some("작업 항목을 찾을 수 없습니다. 목록을 새로 불러온 뒤 다시 시도해 주세요.")
         }
         "work_item_limit_exceeded" => Some("이 대화의 작업 항목 수 상한을 초과했습니다."),
+        "work_item_revision_conflict" => Some(
+            "다른 기기나 AI가 먼저 이 할 일을 바꿨어요. 최신 목록을 다시 불러왔으니 확인한 뒤 다시 눌러 주세요.",
+        ),
+        "work_item_human_protected" => {
+            Some("사람이 고정하거나 수정해서 보호된 할 일이에요. 직접 확인한 뒤 바꿔 주세요.")
+        }
+        "work_item_unmet_dependencies" => {
+            Some("먼저 끝내야 할 할 일이 남아 있어서 완료할 수 없어요.")
+        }
+        "work_item_terminal_revival_blocked" => {
+            Some("이미 끝났거나 제외된 할 일이에요. 다시 열 수 없어요.")
+        }
+        "work_item_idempotency_conflict" => {
+            Some("같은 요청 번호로 다른 내용을 보냈어요. 입력 내용을 확인하고 다시 시도해 주세요.")
+        }
+        "provider_checklist_not_completion_evidence" => {
+            Some("AI가 대화에 적은 목록은 완료 근거로 쓸 수 없어요.")
+        }
+        "invalid_work_item_title" => Some("할 일 제목을 입력해 주세요."),
         "evidence_required_for_completion" => Some("완료 확인에는 완료 근거가 필요합니다."),
         "invalid_work_item_evidence_too_long" => {
             Some("완료 근거가 허용 길이를 초과했습니다. 더 짧게 입력해 주세요.")
@@ -12333,7 +12823,32 @@ fn map_work_item_error_code_ko(code: &str) -> Option<&'static str> {
     }
 }
 
+fn work_item_disconnected_error() -> WorkItemOpError {
+    WorkItemOpError {
+        message: "서버와 연결되지 않았습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요."
+            .to_string(),
+        code: None,
+        is_revision_conflict: false,
+        is_read_only_device: false,
+    }
+}
+
+pub(crate) fn build_work_item_op_error(err: &DeskError) -> WorkItemOpError {
+    let code = err.api_error_code().map(|c| c.to_ascii_lowercase());
+    let is_revision_conflict = matches!(err, DeskError::HttpStatus { status: 409, .. })
+        && code.as_deref() == Some("work_item_revision_conflict");
+    WorkItemOpError {
+        message: format_work_item_error_ko(err),
+        code,
+        is_revision_conflict,
+        is_read_only_device: err.is_read_only_device(),
+    }
+}
+
 pub(crate) fn format_work_item_error_ko(err: &DeskError) -> String {
+    if err.is_read_only_device() {
+        return "이 기기는 읽기 전용이라 할 일을 넣거나 바꿀 수 없어요.".to_string();
+    }
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
         DeskError::Transport(_) => {
@@ -12350,6 +12865,13 @@ pub(crate) fn format_work_item_error_ko(err: &DeskError) -> String {
             } else {
                 let lower = message.to_ascii_lowercase();
                 for token in [
+                    "work_item_revision_conflict",
+                    "work_item_human_protected",
+                    "work_item_unmet_dependencies",
+                    "work_item_terminal_revival_blocked",
+                    "work_item_idempotency_conflict",
+                    "provider_checklist_not_completion_evidence",
+                    "invalid_work_item_title",
                     "evidence_required_for_completion",
                     "invalid_work_item_evidence_too_long",
                     "invalid_work_item_title_too_long",
@@ -12810,6 +13332,10 @@ pub fn map_realtime_notice_to_backend_msg(
                 revoked,
             }),
         }),
+        RealtimeNotice::BotMemoryUpdated { bot_id, .. } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::BotMemoryChanged { bot_id }),
+        }),
         RealtimeNotice::BotBrowserStep(ev) => Some(BackendMsg::Scoped {
             connection,
             msg: Box::new(BackendMsg::BotBrowserStep(ev)),
@@ -12922,6 +13448,14 @@ pub fn map_realtime_notice_to_backend_msg(
             Some(BackendMsg::BotApprovalsChanged { bot_id })
         }
         RealtimeNotice::AutomationsUpdated { .. } => Some(BackendMsg::AutomationsChanged),
+        RealtimeNotice::FactoryChanged { project_id } => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::FactoryChanged(project_id)),
+        }),
+        RealtimeNotice::FactoryStopChanged => Some(BackendMsg::Scoped {
+            connection,
+            msg: Box::new(BackendMsg::FactoryStopChanged),
+        }),
         RealtimeNotice::ConnectorsUpdated { .. } => Some(BackendMsg::ConnectorsChanged),
         RealtimeNotice::WorkflowUpdated { bot_id, run_id, .. } => {
             Some(BackendMsg::WorkflowChanged { bot_id, run_id })
@@ -16867,6 +17401,104 @@ Idle: 2
         assert!(format_bot_channel_binding_error_ko(&DeskError::SessionRevoked).contains("만료"));
     }
 
+    #[test]
+    fn formats_vault_and_sanitized_connector_refusals_without_raw_errors() {
+        let vault = DeskError::HttpStatus {
+            status: 500,
+            message: r#"{"error":{"code":"vault_write_failed","message":"secret-path /tmp/key"}}"#
+                .to_string(),
+        };
+        let vault_msg = format_bot_channel_binding_error_ko(&vault);
+        assert!(vault_msg.contains("열쇠 보관함"));
+        assert!(!vault_msg.contains("secret-path"));
+
+        let protected = DeskError::HttpStatus {
+            status: 503,
+            message: r#"{"error":{"code":"protected_storage_unavailable","message":"locked"}}"#
+                .to_string(),
+        };
+        let protected_msg =
+            format_refusal_or_fallback(&protected, "OAuth 인증을 시작하지 못했습니다");
+        assert!(protected_msg.contains("열쇠 보관함"));
+
+        let echoed_secret = DeskError::HttpStatus {
+            status: 422,
+            message: r#"{"error":{"code":"invalid_secrets","message":"bad signingSecret: synthetic-value"}}"#
+                .to_string(),
+        };
+        for shown in [
+            format_bot_channel_binding_error_ko(&echoed_secret),
+            format_refusal_or_fallback(&echoed_secret, "OAuth 연결을 완료하지 못했습니다"),
+        ] {
+            assert_eq!(shown, "입력한 인증 정보를 확인하고 다시 시도해 주세요.");
+            assert!(!shown.contains("synthetic-value"));
+            assert!(!shown.contains("signingSecret"));
+        }
+
+        let unknown_with_secret = DeskError::HttpStatus {
+            status: 400,
+            message: r#"{"error":{"code":"future_connector_code","message":"signingSecret: synthetic-value"}}"#
+                .to_string(),
+        };
+        assert_eq!(
+            format_bot_channel_binding_error_ko(&unknown_with_secret),
+            "채널 연결을 저장하지 못했습니다 (HTTP 400)."
+        );
+        assert_eq!(
+            format_refusal_or_fallback(&unknown_with_secret, "연결 목록을 불러오지 못했습니다"),
+            "연결 목록을 불러오지 못했습니다 (HTTP 400)."
+        );
+
+        for (code, expected) in [
+            (
+                "oauth_state_expired",
+                "인증 시간이 만료됐거나 상태가 일치하지 않으니 처음부터 다시 연결해 주세요.",
+            ),
+            (
+                "oauth_client_not_configured",
+                "OAuth 클라이언트 설정이 없어 연결을 시작할 수 없습니다.",
+            ),
+            (
+                "oauth_token_exchange_failed",
+                "OAuth 토큰 교환에 실패했습니다. 다시 시도해 주세요.",
+            ),
+            ("invalid_redirect_url", "허용되지 않은 리디렉션 주소입니다."),
+            (
+                "connector_credentials_missing",
+                "연결 인증 정보가 없어 동기화할 수 없습니다.",
+            ),
+            (
+                "intent_mismatch_or_expired",
+                "설치 확인 요청이 만료됐거나 일치하지 않습니다. 다시 시도해 주세요.",
+            ),
+        ] {
+            let err = DeskError::HttpStatus {
+                status: 400,
+                message: format!(
+                    r#"{{"error":{{"code":"{code}","message":"signingSecret: synthetic-value"}}}}"#
+                ),
+            };
+            let shown = format_refusal_or_fallback(&err, "작업을 처리하지 못했습니다");
+            assert_eq!(shown, expected);
+            assert!(!shown.contains("synthetic-value"));
+        }
+
+        for raw in ["not json secret-token", "<html><script>alert(1)</script>"] {
+            let err = DeskError::HttpStatus {
+                status: 500,
+                message: raw.to_string(),
+            };
+            assert_eq!(
+                format_refusal_or_fallback(&err, "MCP 도구를 설치하지 못했습니다"),
+                "MCP 도구를 설치하지 못했습니다 (HTTP 500)."
+            );
+            assert_eq!(
+                format_bot_channel_binding_error_ko(&err),
+                "채널 연결을 저장하지 못했습니다 (HTTP 500)."
+            );
+        }
+    }
+
     #[tokio::test]
     async fn execute_add_project_never_auto_creates_singleton_pm_session() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17455,6 +18087,107 @@ Idle: 2
     }
 
     #[test]
+    fn bot_memory_updated_notice_is_scoped_to_connection_epoch() {
+        let notice = || RealtimeNotice::BotMemoryUpdated {
+            bot_id: "bot-2".to_string(),
+            event_type: "bot.memory.changed".to_string(),
+        };
+        let mapped = map_realtime_notice_to_backend_msg(notice(), 7).expect("mapped notice");
+        assert!(matches!(
+            &mapped,
+            BackendMsg::Scoped { connection: 7, msg }
+                if matches!(
+                    msg.as_ref(),
+                    BackendMsg::BotMemoryChanged { bot_id } if bot_id == "bot-2"
+                )
+        ));
+        assert!(mapped.for_connection(8).is_none());
+        let same = map_realtime_notice_to_backend_msg(notice(), 7).expect("mapped notice");
+        assert!(matches!(
+            same.for_connection(7),
+            Some(BackendMsg::BotMemoryChanged { bot_id }) if bot_id == "bot-2"
+        ));
+    }
+
+    #[test]
+    fn room_members_refusal_maps_codes_and_masks_raw_http_errors() {
+        let http = |status, message: &str| DeskError::HttpStatus {
+            status,
+            message: message.to_string(),
+        };
+        assert_eq!(
+            room_members_refusal(&http(
+                400,
+                r#"{"error":{"code":"room_member_not_found","message":"missing"}}"#
+            )),
+            "고른 봇 가운데 없어진 봇이 있어요. 그 봇을 빼고 다시 저장해 주세요."
+        );
+        assert_eq!(
+            room_members_refusal(&http(
+                409,
+                r#"{"error":{"code":"room_turn_active","message":"active"}}"#
+            )),
+            "지금 답하고 있는 봇은 뺄 수 없어요. 답이 끝난 뒤 다시 저장해 주세요."
+        );
+        assert_eq!(
+            room_members_refusal(&http(500, "<html>secret stack trace</html>")),
+            "그룹을 저장하지 못했어요. 잠시 후 다시 시도해 주세요."
+        );
+        let sanitized = room_members_refusal(&http(
+            400,
+            r#"{"error":{"code":"invalid_request","message":"그룹 이름이 너무 길어요"}}"#,
+        ));
+        assert_eq!(
+            sanitized,
+            "그룹을 저장하지 못했어요. 그룹 이름이 너무 길어요"
+        );
+    }
+
+    #[test]
+    fn auto_refetch_errors_mask_malformed_json_html_and_secrets() {
+        let http = |status, message: &str| DeskError::HttpStatus {
+            status,
+            message: message.to_string(),
+        };
+        let secret = "sk-secret-token-value-12345";
+        for err in [
+            http(500, &format!("<html>trace {secret}</html>")),
+            http(502, &format!("{{bad-json {secret}")),
+            http(
+                400,
+                &format!(r#"{{"error":{{"code":"internal","message":"Bearer {secret}"}}}}"#),
+            ),
+            http(
+                403,
+                &format!(r#"{{"error":{{"code":"forbidden","message":"{secret}"}}}}"#),
+            ),
+        ] {
+            let room_msg = safe_room_read_error(&err);
+            let mem_msg = safe_bot_memory_load_error(&err);
+            assert!(!room_msg.contains(secret), "{room_msg}");
+            assert!(!mem_msg.contains(secret), "{mem_msg}");
+            assert!(!room_msg.contains("<html"), "{room_msg}");
+            assert!(!mem_msg.contains("<html"), "{mem_msg}");
+        }
+        assert_eq!(
+            safe_room_read_error(&http(500, "{broken")),
+            "그룹 정보를 불러오지 못했어요. 잠시 후 다시 시도해 주세요."
+        );
+        assert_eq!(
+            safe_bot_memory_load_error(&http(500, "{broken")),
+            "메모리를 불러오지 못했어요. 잠시 후 다시 시도해 주세요."
+        );
+        assert_eq!(
+            safe_room_read_error(&DeskError::SessionRevoked),
+            "세션이 만료되었습니다. 다시 연결해 주세요."
+        );
+        assert_eq!(
+            safe_bot_memory_load_error(&http(403, "forbidden raw")),
+            "메모리 접근 권한이 없습니다."
+        );
+    }
+
+    #[test]
     fn personal_capability_changed_notice_maps_and_respects_connection_epoch() {
         let mapped =
             map_realtime_notice_to_backend_msg(RealtimeNotice::PersonalCapabilityChanged, 7);
@@ -17465,6 +18198,32 @@ Idle: 2
         let msg = mapped.unwrap();
         assert!(!msg.is_from_previous_quota_connection(7));
         assert!(msg.is_from_previous_quota_connection(8));
+    }
+
+    #[test]
+    fn factory_notices_map_scoped_and_drop_on_replaced_connection() {
+        let changed = map_realtime_notice_to_backend_msg(
+            RealtimeNotice::FactoryChanged {
+                project_id: "alpha".to_string(),
+            },
+            7,
+        )
+        .expect("factory changed message");
+        assert!(matches!(
+            &changed,
+            BackendMsg::Scoped { connection: 7, msg }
+                if matches!(msg.as_ref(), BackendMsg::FactoryChanged(pid) if pid == "alpha")
+        ));
+        assert!(changed.for_connection(8).is_none());
+
+        let stop = map_realtime_notice_to_backend_msg(RealtimeNotice::FactoryStopChanged, 7)
+            .expect("factory stop changed message");
+        assert!(matches!(
+            &stop,
+            BackendMsg::Scoped { connection: 7, msg }
+                if matches!(msg.as_ref(), BackendMsg::FactoryStopChanged)
+        ));
+        assert!(stop.for_connection(8).is_none());
     }
 
     #[test]
@@ -18311,6 +19070,48 @@ Idle: 2
             ),
             (
                 DeskError::HttpStatus {
+                    status: 409,
+                    message: r#"{"code":"work_item_revision_conflict"}"#.to_string(),
+                },
+                "다른 기기나 AI가 먼저 이 할 일을 바꿨어요",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 403,
+                    message: r#"{"code":"work_item_human_protected"}"#.to_string(),
+                },
+                "보호된 할 일이에요",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 409,
+                    message: r#"{"code":"work_item_unmet_dependencies"}"#.to_string(),
+                },
+                "먼저 끝내야 할 할 일이 남아 있어서",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 409,
+                    message: r#"{"code":"work_item_terminal_revival_blocked"}"#.to_string(),
+                },
+                "이미 끝났거나 제외된 할 일이에요",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 409,
+                    message: r#"{"code":"work_item_idempotency_conflict"}"#.to_string(),
+                },
+                "같은 요청 번호로 다른 내용을 보냈어요",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 403,
+                    message: r#"{"error":{"code":"forbidden","message":"This endpoint is not permitted for this mobile session."}}"#.to_string(),
+                },
+                "이 기기는 읽기 전용이라 할 일을 넣거나 바꿀 수 없어요",
+            ),
+            (
+                DeskError::HttpStatus {
                     status: 404,
                     message: r#"{"code":"work_item_not_found"}"#.to_string(),
                 },
@@ -19136,6 +19937,11 @@ Idle: 2
             BackendMsg::RoomsLoaded(old_result()),
             BackendMsg::RoomDetailLoaded(old_result()),
             BackendMsg::RoomActionResult(old_result()),
+            BackendMsg::RoomMembersSaved {
+                room_id: "room-1".to_string(),
+                request_id: 1,
+                result: old_result(),
+            },
             BackendMsg::RoomMessagesPageLoaded {
                 room_id: "room-1".to_string(),
                 before_seq: None,
@@ -19154,6 +19960,9 @@ Idle: 2
             BackendMsg::BotModelPatchFailed {
                 bot_id: "bot-1".to_string(),
                 message: "old connection".to_string(),
+            },
+            BackendMsg::BotMemoryChanged {
+                bot_id: "bot-1".to_string(),
             },
             BackendMsg::BotPageChanged {
                 bot_id: "bot-1".to_string(),
@@ -19191,6 +20000,8 @@ Idle: 2
             BackendMsg::BotSendReadOnly,
             BackendMsg::BotsError(Some("old connection".to_string())),
             BackendMsg::BotsBusy(true),
+            BackendMsg::FactoryChanged("project-1".to_string()),
+            BackendMsg::FactoryStopChanged,
         ]
     }
 
@@ -19246,6 +20057,107 @@ Idle: 2
                 assert_eq!(text, BOT_SEND_OFFLINE_KO);
             }
         }
+    }
+
+    #[test]
+    fn connector_and_mcp_results_from_a_replaced_connection_never_reach_the_ui() {
+        let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let (ui_tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), ui_tx);
+        let old_connection = backend.connection_generation();
+        let (_, old_tx) = backend.scoped_client();
+        let samples = || {
+            vec![
+                BackendMsg::ConnectorsLoaded(Err("old".to_string())),
+                BackendMsg::ConnectorUpserted {
+                    request_gen: 1,
+                    result: Err("old".to_string()),
+                },
+                BackendMsg::ConnectorOAuthStarted {
+                    request_gen: 1,
+                    result: Err("old".to_string()),
+                },
+                BackendMsg::ConnectorActionDone(Err("old".to_string())),
+                BackendMsg::McpMarketplaceInstalled(Err("old".to_string())),
+            ]
+        };
+        for msg in samples() {
+            assert!(old_tx.try_send(msg).is_ok());
+        }
+        backend.upsert_and_test_connector(
+            2,
+            UpsertConnectorRequest {
+                id: "slack-primary".to_string(),
+                kind: ExternalConnectorKind::Slack,
+                label: "old".to_string(),
+                transport_mode: desk_protocol::ConnectorTransportMode::Socket,
+                account_label: None,
+                allowlist: None,
+                secrets: None,
+            },
+        );
+        backend.start_connector_oauth(
+            2,
+            "gmail-primary".to_string(),
+            OAuthStartRequest {
+                kind: ExternalConnectorKind::Gmail,
+                label: None,
+                client_id: None,
+                client_secret: None,
+                mode: "loopback".to_string(),
+                include_send_scope: None,
+            },
+        );
+        backend.complete_connector_oauth(
+            2,
+            "gmail-primary".to_string(),
+            OAuthCompleteRequest {
+                state: "s".to_string(),
+                code: Some("c".to_string()),
+                redirect_url: None,
+                account_label: None,
+            },
+        );
+        backend.install_mcp_marketplace(McpMarketplaceInstallRequest {
+            intent_id: "old-intent".to_string(),
+            expected_intent_hash: "old-hash".to_string(),
+            confirmed_by_owner: true,
+            secrets: std::collections::BTreeMap::new(),
+            sync_native_files: false,
+            target_providers: None,
+            target_bot_ids: None,
+            config_values: None,
+        });
+
+        let client =
+            DeskClient::new(DeskConfig::new("http://127.0.0.1:9", "test-token").unwrap()).unwrap();
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        let current = backend.connection_generation();
+        assert_ne!(old_connection, current);
+
+        let mut scoped_count = 0;
+        let mut delivered = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            let BackendMsg::Scoped { connection, .. } = &msg else {
+                panic!("unscoped connector/mcp result from replaced connection");
+            };
+            assert_eq!(*connection, old_connection);
+            scoped_count += 1;
+            delivered.extend(msg.for_connection(current));
+        }
+        assert_eq!(scoped_count, 9);
+        assert!(delivered.is_empty());
+
+        let (_, fresh_tx) = backend.scoped_client();
+        for msg in samples() {
+            assert!(fresh_tx.try_send(msg).is_ok());
+        }
+        let mut fresh = 0;
+        while let Ok(msg) = rx.try_recv() {
+            assert!(msg.for_connection(current).is_some());
+            fresh += 1;
+        }
+        assert_eq!(fresh, 5);
     }
 
     #[test]
@@ -19335,6 +20247,127 @@ Idle: 2
         for name in &producers[2..] {
             assert!(fresh.contains(name));
         }
+    }
+
+    #[test]
+    fn work_items_messages_from_replaced_connection_are_dropped_by_scoped_tx() {
+        let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let (ui_tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), ui_tx);
+        let old_connection = backend.connection_generation();
+        let (_, old_tx) = backend.scoped_client();
+        let stale_update = BackendMsg::WorkItemsUpdated {
+            session_id: "s-1".to_string(),
+            request_seq: 1,
+            kind: WorkItemsUpdateKind::Load,
+            target_item_id: None,
+            idempotency_key: None,
+            result: Ok((Vec::new(), Some(5))),
+        };
+        let stale_history = BackendMsg::WorkItemHistoryLoaded {
+            session_id: "s-1".to_string(),
+            request_seq: 1,
+            result: Ok(Vec::new()),
+        };
+        assert!(stale_update.is_connection_scoped());
+        assert!(stale_history.is_connection_scoped());
+        assert!(old_tx.try_send(stale_update).is_ok());
+        assert!(old_tx.try_send(stale_history).is_ok());
+
+        let client =
+            DeskClient::new(DeskConfig::new("http://127.0.0.1:9", "test-token").unwrap()).unwrap();
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        let current = backend.connection_generation();
+        assert_ne!(old_connection, current);
+
+        let mut scoped = 0;
+        while let Ok(msg) = rx.try_recv() {
+            let BackendMsg::Scoped { connection, .. } = &msg else {
+                panic!("unscoped work-item result from replaced connection");
+            };
+            assert_eq!(*connection, old_connection);
+            scoped += 1;
+            assert!(msg.for_connection(current).is_none());
+        }
+        assert_eq!(scoped, 2);
+
+        let (_, fresh_tx) = backend.scoped_client();
+        assert!(
+            fresh_tx
+                .try_send(BackendMsg::WorkItemHistoryLoaded {
+                    session_id: "s-1".to_string(),
+                    request_seq: 2,
+                    result: Ok(Vec::new()),
+                })
+                .is_ok()
+        );
+        let msg = rx.try_recv().expect("fresh history message");
+        assert!(msg.for_connection(current).is_some());
+    }
+
+    #[test]
+    fn a_refused_host_start_is_told_without_the_raw_server_answer() {
+        let refused = |status, code: &str| {
+            format_host_resume_error(&DeskError::HttpStatus {
+                status,
+                message: serde_json::json!({
+                    "error": {"code": code, "message": "Command failed: /bin/sh -c secret"}
+                })
+                .to_string(),
+            })
+        };
+        assert!(refused(502, "host_resume_failed").starts_with("다시 시작하는 명령이 실패했어요"));
+        assert!(refused(500, "host_resume_unavailable").starts_with("이 서버는 앱에서"));
+        assert!(refused(409, "host_resume_forbidden").starts_with("이미 다시 시작하는 중"));
+        assert_eq!(
+            refused(503, "something_new"),
+            "다시 시작하지 못했어요. 서버가 503번 오류로 답했어요."
+        );
+        assert_eq!(
+            format_host_resume_error(&DeskError::Transport("reset".into())),
+            HOST_RESUME_NO_ANSWER
+        );
+    }
+
+    #[test]
+    fn a_restart_answer_from_the_previous_server_never_reaches_the_next_one() {
+        let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let (ui_tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), ui_tx);
+        let accepted = || {
+            BackendMsg::HostResumeResult(Ok(HostResumeResponse {
+                ok: true,
+                mode: HostMode::Normal,
+                restarting: true,
+            }))
+        };
+        let (_, old_tx) = backend.scoped_client();
+        assert!(old_tx.try_send(accepted()).is_ok());
+        backend.resume_host();
+
+        let client =
+            DeskClient::new(DeskConfig::new("http://127.0.0.1:9", "test-token").unwrap()).unwrap();
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        let current = backend.connection_generation();
+        let waiting: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(waiting.len(), 2);
+        assert!(
+            waiting
+                .into_iter()
+                .all(|msg| msg.for_connection(current).is_none())
+        );
+        assert!(old_tx.try_send(accepted()).is_ok());
+        assert!(rx.try_recv().is_err());
+
+        backend.resume_host();
+        let answer = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_secs(5), rx.recv()).await })
+            .expect("an answer about the current server")
+            .expect("open channel");
+        assert!(matches!(
+            answer.for_connection(current),
+            Some(BackendMsg::HostResumeResult(Err(_)))
+        ));
     }
 
     #[test]

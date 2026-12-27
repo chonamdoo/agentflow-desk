@@ -37,16 +37,16 @@ fn owner_required(ctx: &Batch3Context<'_>) -> Reply {
     )
 }
 
-async fn may_see(ctx: &Batch3Context<'_>, session_id: &str) -> Result<bool, Reply> {
+async fn may_see(ctx: &Batch3Context<'_>, session_id: &str) -> Result<bool, Box<Reply>> {
     let scope = crate::routes_batch3::recall_scope_for_request(ctx)
-        .map_err(|err| err.into_response(ctx.csp_host, ctx.skip_csp))?;
+        .map_err(|err| Box::new(err.into_response(ctx.csp_host, ctx.skip_csp)))?;
     let id = session_id.to_string();
     run_db(ctx.db, move |db| {
         let session = db.get_session(&id)?;
         Ok(scope.allows(session.project_id.as_deref(), &Registry::aliases(db)?))
     })
     .await
-    .map_err(|err| db_error_response(err, &ctx.as_batch1()))
+    .map_err(|err| Box::new(db_error_response(err, &ctx.as_batch1())))
 }
 
 pub(crate) async fn load_snapshot(
@@ -96,7 +96,7 @@ pub(crate) async fn handle_work_tasks(
     match may_see(ctx, session_id).await {
         Ok(true) => {}
         Ok(false) => return Some(no_session(ctx, session_id)),
-        Err(reply) => return Some(reply),
+        Err(reply) => return Some(*reply),
     }
     let max_age = if *method == Method::GET {
         READ_BOARD_MAX_AGE
@@ -500,7 +500,7 @@ where
         match may_see(ctx, session_id).await {
             Ok(true) => {}
             Ok(false) => return Some(unseen),
-            Err(reply) => return Some(reply),
+            Err(reply) => return Some(*reply),
         }
         match load_snapshot(ctx, session_id, Duration::ZERO).await {
             Ok(Some(snapshot)) => snapshots.push(snapshot),

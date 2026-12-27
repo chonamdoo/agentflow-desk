@@ -117,10 +117,9 @@ pub fn parse_utc_offset_minutes(raw: &str) -> Option<i32> {
     }
     let (sign, rest) = if let Some(r) = stripped.strip_prefix('+') {
         (1, r)
-    } else if let Some(r) = stripped.strip_prefix('-') {
-        (-1, r)
     } else {
-        return None;
+        let r = stripped.strip_prefix('-')?;
+        (-1, r)
     };
     let (h_str, m_str) = match rest.split_once(':') {
         Some((h, m)) => (h, m),

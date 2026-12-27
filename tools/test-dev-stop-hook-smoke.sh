@@ -906,12 +906,12 @@ if [ "$staged" -eq 1 ]; then
     echo "FORBIDDEN_SKIP_VS_WITH_STAGED" >&2
     exit 2
   fi
-  if git -C "$repo_root" diff --cached | grep -q 'BAD_COMMENT_TOKEN'; then
+  if git -C "$repo_root" diff --cached | grep -E '^\+($|[^+])' | grep -q 'BAD_COMMENT_TOKEN'; then
     echo "[no-comments] sample.rs:2: forbidden comment" >&2
     exit 1
   fi
 fi
-if [ -n "$diff_file" ] && grep -q 'BAD_COMMENT_TOKEN' "$diff_file"; then
+if [ -n "$diff_file" ] && grep -E '^\+($|[^+])' "$diff_file" | grep -q 'BAD_COMMENT_TOKEN'; then
   echo "[no-comments] sample.rs:2: forbidden comment" >&2
   exit 1
 fi
@@ -926,9 +926,20 @@ chmod +x "$FAST_BIN"
 printf 'BAD_COMMENT_TOKEN\n' >> "$FAST_REPO/sample.rs"
 expect_hook "fast path blocks unstaged violation claude" 2 "$(make_event claude fast-u1 first)" PATH="$FAKE_CARGO_DIR:$PATH" AF_DESK_DEV_HOOKS=1 AF_ADR_LINT_BIN="$FAST_BIN" sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
 grep -q 'forbidden comment' "$TMP_DIR/stderr"
+if grep -q 'sh tools/lint-diff.sh --staged' "$TMP_DIR/stderr"; then
+  echo "FAIL: unstaged lint violation recommended --staged" >&2
+  cat "$TMP_DIR/stderr" >&2
+  exit 1
+fi
+grep -q -- '--no-vertical-slice-dod --diff-file' "$TMP_DIR/stderr"
 expect_hook "fast path blocks unstaged violation agy" 0 "$(make_event agy fast-u1 first)" PATH="$FAKE_CARGO_DIR:$PATH" AF_DESK_DEV_HOOKS=1 AF_ADR_LINT_BIN="$FAST_BIN" sh "$FAST_REPO/tools/dev-stop-hook.sh" agy
 check_agy_json "fast path blocks unstaged violation agy" "continue"
 grep -q 'forbidden comment' "$TMP_DIR/stderr"
+if grep -q 'sh tools/lint-diff.sh --staged' "$TMP_DIR/stderr"; then
+  echo "FAIL: unstaged lint violation recommended --staged (agy)" >&2
+  cat "$TMP_DIR/stderr" >&2
+  exit 1
+fi
 
 printf 'pub fn a() {}\n' > "$FAST_REPO/sample.rs"
 expect_hook "fast path passes after unstaged fix claude" 0 "$(make_event claude fast-u1 cont)" PATH="$FAKE_CARGO_DIR:$PATH" AF_DESK_DEV_HOOKS=1 AF_ADR_LINT_BIN="$FAST_BIN" sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
@@ -946,9 +957,15 @@ git -C "$FAST_REPO" add sample.rs
 printf 'pub fn a() {}\n' > "$FAST_REPO/sample.rs"
 expect_hook "MM staged violation with reverted worktree blocks claude" 2 "$(make_event claude fast-mm first)" PATH="$FAKE_CARGO_DIR:$PATH" AF_DESK_DEV_HOOKS=1 AF_ADR_LINT_BIN="$FAST_BIN" sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
 grep -q 'forbidden comment' "$TMP_DIR/stderr"
+grep -q 'Re-run: sh tools/lint-diff.sh --staged\.' "$TMP_DIR/stderr"
 expect_hook "MM staged violation with reverted worktree blocks agy" 0 "$(make_event agy fast-mm first)" PATH="$FAKE_CARGO_DIR:$PATH" AF_DESK_DEV_HOOKS=1 AF_ADR_LINT_BIN="$FAST_BIN" sh "$FAST_REPO/tools/dev-stop-hook.sh" agy
 check_agy_json "MM staged violation with reverted worktree blocks agy" "continue"
 grep -q 'forbidden comment' "$TMP_DIR/stderr"
+grep -q 'Re-run: sh tools/lint-diff.sh --staged\.' "$TMP_DIR/stderr"
+printf 'pub fn a() {}\nBAD_COMMENT_TOKEN\nBAD_COMMENT_TOKEN\n' > "$FAST_REPO/sample.rs"
+expect_hook "both staged and unstaged violations report distinct commands" 2 "$(make_event claude fast-both first)" PATH="$FAKE_CARGO_DIR:$PATH" AF_DESK_DEV_HOOKS=1 AF_ADR_LINT_BIN="$FAST_BIN" sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
+grep -q 'staged lint-diff reported violations; unstaged lint-diff reported violations' "$TMP_DIR/stderr"
+grep -q 'Re-run: sh tools/lint-diff.sh --staged; (.*--no-vertical-slice-dod --diff-file' "$TMP_DIR/stderr"
 git -C "$FAST_REPO" reset -q HEAD sample.rs
 git -C "$FAST_REPO" checkout -q -- sample.rs
 
@@ -1000,6 +1017,39 @@ sleep 0.05
 touch "$FAST_REPO/server-rs/crates/af-adr-lint/src/lib.rs"
 expect_hook "exact hash cache works when src mtime is newer with same content" 2 "$(make_event claude fast-hash-hit first)" PATH="$FAKE_CARGO_DIR:$PATH" RUSTUP_HOME="$ORIG_RUSTUP_HOME" XDG_CACHE_HOME="$FAKE_XDG" AF_DESK_DEV_HOOKS=1 sh "$FAST_REPO/tools/dev-stop-hook.sh" claude
 grep -q 'forbidden comment' "$TMP_DIR/stderr"
+RECHECK_CMD=$(sed -n 's/.*Re-run: \(.*\)\. Full log:.*/\1/p' "$TMP_DIR/stderr")
+if [ -z "$RECHECK_CMD" ]; then
+  echo "FAIL: could not extract Re-run command from stderr" >&2
+  cat "$TMP_DIR/stderr" >&2
+  exit 1
+fi
+case "$RECHECK_CMD" in
+  *"--staged"*)
+    echo "FAIL: unstaged Re-run command unexpectedly used --staged: $RECHECK_CMD" >&2
+    exit 1
+    ;;
+esac
+RECHECK_TMP="$TMP_DIR/recheck-tmp"
+mkdir -p "$RECHECK_TMP"
+RECHECK_RC=0
+(cd "$FAST_REPO" && TMPDIR="$RECHECK_TMP" PATH="$FAKE_CARGO_DIR:$PATH" RUSTUP_HOME="$ORIG_RUSTUP_HOME" XDG_CACHE_HOME="$FAKE_XDG" sh -c "$RECHECK_CMD") >"$TMP_DIR/recheck-out" 2>"$TMP_DIR/recheck-err" || RECHECK_RC=$?
+if [ "$RECHECK_RC" -eq 0 ]; then
+  echo "FAIL: recommended unstaged Re-run command did not catch unstaged violation: $RECHECK_CMD" >&2
+  exit 1
+fi
+if ! grep -q 'forbidden comment' "$TMP_DIR/recheck-err"; then
+  echo "FAIL: recommended unstaged Re-run command missed expected diagnostic" >&2
+  cat "$TMP_DIR/recheck-err" >&2
+  exit 1
+fi
+if [ -n "$(ls -A "$RECHECK_TMP")" ]; then
+  echo "FAIL: recommended unstaged Re-run command leaked temp files in $RECHECK_TMP" >&2
+  ls -la "$RECHECK_TMP" >&2
+  exit 1
+fi
+printf 'pub fn a() {}\n' > "$FAST_REPO/sample.rs"
+(cd "$FAST_REPO" && TMPDIR="$RECHECK_TMP" PATH="$FAKE_CARGO_DIR:$PATH" RUSTUP_HOME="$ORIG_RUSTUP_HOME" XDG_CACHE_HOME="$FAKE_XDG" sh -c "$RECHECK_CMD") >"$TMP_DIR/recheck-out" 2>"$TMP_DIR/recheck-err"
+printf 'pub fn a() {}\nBAD_COMMENT_TOKEN\n' > "$FAST_REPO/sample.rs"
 
 EMPTY_XDG="$TMP_DIR/empty-xdg"
 mkdir -p "$EMPTY_XDG"

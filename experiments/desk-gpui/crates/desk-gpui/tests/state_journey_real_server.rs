@@ -35,6 +35,9 @@ use crate::scenarios::state_journey_contract::{
 };
 use crate::{CenterMode, DeskApp, build_app_keybindings};
 
+#[cfg(target_os = "macos")]
+#[path = "scenarios/bot_voice.rs"]
+mod bot_voice;
 #[path = "scenarios/live_approval.rs"]
 pub(crate) mod live_approval;
 #[path = "scenarios/moved_chat.rs"]
@@ -2496,6 +2499,8 @@ async fn run_all_journeys(
         ));
     }
     real_pending_rooms.assert_unchanged("after read_only_send")?;
+    #[cfg(target_os = "macos")]
+    bot_voice::run(cx, &runtime, &base_url, &owner_token, &client_home).await?;
     moved_chat::run(cx, &runtime).await?;
     let initial_bots = count_server_bots(&base_url, &owner_token)?;
 

@@ -27,6 +27,11 @@ use crate::theme::{
 
 actions!(desk_connect_wizard, [WizardPaste]);
 
+#[path = "connect_wizard_save.rs"]
+mod save;
+#[path = "connect_wizard_signing.rs"]
+mod signing;
+
 const MAX_CREDENTIALS_JSON_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +125,7 @@ pub enum WizardField {
     Account,
     PrimarySecret,
     SecondarySecret,
+    SigningSecret,
     AllowlistSenders,
     OAuthCode,
 }
@@ -137,6 +143,7 @@ pub struct ConnectWizardState {
     pub account_composer: ComposerBuffer,
     pub primary_secret_composer: ComposerBuffer,
     pub secondary_secret_composer: ComposerBuffer,
+    pub signing_secret_composer: ComposerBuffer,
     pub allowlist_composer: ComposerBuffer,
     pub oauth_code_composer: ComposerBuffer,
     pub oauth_configured_providers: Vec<String>,
@@ -144,6 +151,7 @@ pub struct ConnectWizardState {
     pub picking_credentials: bool,
     pub pending_oauth_state: Option<String>,
     pub pending_authorize_url: Option<String>,
+    pub request_gen: u64,
     pub busy: bool,
     pub error_message: Option<String>,
     pub verify_message: Option<String>,
@@ -163,6 +171,7 @@ impl Default for ConnectWizardState {
             account_composer: ComposerBuffer::default(),
             primary_secret_composer: ComposerBuffer::default(),
             secondary_secret_composer: ComposerBuffer::default(),
+            signing_secret_composer: ComposerBuffer::default(),
             allowlist_composer: ComposerBuffer::default(),
             oauth_code_composer: ComposerBuffer::default(),
             oauth_configured_providers: Vec::new(),
@@ -170,6 +179,7 @@ impl Default for ConnectWizardState {
             picking_credentials: false,
             pending_oauth_state: None,
             pending_authorize_url: None,
+            request_gen: 0,
             busy: false,
             error_message: None,
             verify_message: None,
@@ -179,6 +189,7 @@ impl Default for ConnectWizardState {
 
 impl ConnectWizardState {
     pub fn reset_for_kind(&mut self, kind: ExternalConnectorKind, is_remote: bool) {
+        self.request_gen = self.request_gen.wrapping_add(1);
         self.clear_secrets();
         self.label_composer.clear();
         self.account_composer.clear();
@@ -205,6 +216,7 @@ impl ConnectWizardState {
     pub fn clear_secrets(&mut self) {
         self.primary_secret_composer.clear();
         self.secondary_secret_composer.clear();
+        self.signing_secret_composer.clear();
         self.oauth_code_composer.clear();
         self.loaded_credentials_filename = None;
         self.pending_oauth_state = None;
@@ -266,6 +278,7 @@ impl ConnectWizardState {
             WizardField::Account => &self.account_composer,
             WizardField::PrimarySecret => &self.primary_secret_composer,
             WizardField::SecondarySecret => &self.secondary_secret_composer,
+            WizardField::SigningSecret => &self.signing_secret_composer,
             WizardField::AllowlistSenders => &self.allowlist_composer,
             WizardField::OAuthCode => &self.oauth_code_composer,
         }
@@ -277,6 +290,7 @@ impl ConnectWizardState {
             WizardField::Account => &mut self.account_composer,
             WizardField::PrimarySecret => &mut self.primary_secret_composer,
             WizardField::SecondarySecret => &mut self.secondary_secret_composer,
+            WizardField::SigningSecret => &mut self.signing_secret_composer,
             WizardField::AllowlistSenders => &mut self.allowlist_composer,
             WizardField::OAuthCode => &mut self.oauth_code_composer,
         }
@@ -304,7 +318,7 @@ impl ConnectWizardState {
         let secondary = self.secondary_secret_composer.text().trim().to_string();
         let id = self.connector_id();
 
-        let secrets = match self.kind {
+        let mut secrets = match self.kind {
             ExternalConnectorKind::Slack => {
                 if primary.is_empty() || secondary.is_empty() {
                     return Err(
@@ -374,6 +388,8 @@ impl ConnectWizardState {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
+
+        signing::add_to(self.kind, self.signing_secret_composer.text(), &mut secrets);
 
         Ok(UpsertConnectorRequest {
             id,
@@ -484,9 +500,9 @@ pub fn mask_secret_display(raw: &str, is_secret: bool) -> String {
 
 #[derive(Clone)]
 pub struct ConnectWizardCallbacks {
-    pub on_submit_upsert: Arc<dyn Fn(UpsertConnectorRequest) + Send + Sync>,
-    pub on_start_oauth: Arc<dyn Fn(String, OAuthStartRequest) + Send + Sync>,
-    pub on_complete_oauth: Arc<dyn Fn(String, OAuthCompleteRequest) + Send + Sync>,
+    pub on_submit_upsert: Arc<dyn Fn(u64, UpsertConnectorRequest) + Send + Sync>,
+    pub on_start_oauth: Arc<dyn Fn(u64, String, OAuthStartRequest) + Send + Sync>,
+    pub on_complete_oauth: Arc<dyn Fn(u64, String, OAuthCompleteRequest) + Send + Sync>,
     pub on_open_url: Arc<dyn Fn(String) + Send + Sync>,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
 }
@@ -499,8 +515,8 @@ pub struct ConnectWizardModal {
     pub state: ConnectWizardState,
     server_oauth_providers_synced: bool,
     cursor_blink: CursorBlink,
-    field_bounds: [Option<Bounds<Pixels>>; 6],
-    field_caret_x: [Option<Pixels>; 6],
+    field_bounds: [Option<Bounds<Pixels>>; 7],
+    field_caret_x: [Option<Pixels>; 7],
     pub(crate) scroll: ScrollHandle,
     callbacks: ConnectWizardCallbacks,
 }
@@ -524,6 +540,7 @@ fn field_index(field: WizardField) -> usize {
         WizardField::SecondarySecret => 3,
         WizardField::AllowlistSenders => 4,
         WizardField::OAuthCode => 5,
+        WizardField::SigningSecret => 6,
     }
 }
 
@@ -537,8 +554,8 @@ impl ConnectWizardModal {
             state: ConnectWizardState::default(),
             server_oauth_providers_synced: false,
             cursor_blink: CursorBlink::default(),
-            field_bounds: [None; 6],
-            field_caret_x: [None; 6],
+            field_bounds: [None; 7],
+            field_caret_x: [None; 7],
             scroll: ScrollHandle::new(),
             callbacks,
         }
@@ -551,6 +568,13 @@ impl ConnectWizardModal {
     ) {
         self.server_oauth_providers_synced = true;
         self.state.oauth_configured_providers = providers;
+        cx.notify();
+    }
+
+    pub fn reset_for_reconnect(&mut self, is_remote: bool, cx: &mut Context<Self>) {
+        self.is_remote = is_remote;
+        self.server_oauth_providers_synced = false;
+        self.state.reset_for_reconnect(is_remote);
         cx.notify();
     }
 
@@ -576,6 +600,7 @@ impl ConnectWizardModal {
         }
         self.state.picking_credentials = true;
         self.state.error_message = None;
+        let pick_gen = self.state.request_gen;
         cx.notify();
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -614,20 +639,9 @@ impl ConnectWizardModal {
                 None
             };
             let _ = this.update(cx, |modal, cx| {
-                modal.state.picking_credentials = false;
-                if let Some((filename, read_res)) = loaded {
-                    match read_res {
-                        Ok(raw) => {
-                            if let Err(err) = modal.state.apply_credentials_json(filename, &raw) {
-                                modal.state.error_message = Some(err);
-                            }
-                        }
-                        Err(err) => {
-                            modal.state.error_message = Some(err);
-                        }
-                    }
+                if modal.state.apply_picked_credentials(pick_gen, loaded) {
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -642,8 +656,9 @@ impl ConnectWizardModal {
             Ok((id, req)) => {
                 self.state.busy = true;
                 self.state.error_message = None;
+                let request_gen = self.state.request_gen;
                 cx.notify();
-                (self.callbacks.on_start_oauth)(id, req);
+                (self.callbacks.on_start_oauth)(request_gen, id, req);
             }
             Err(msg) => {
                 self.state.error_message = Some(msg);
@@ -688,14 +703,7 @@ impl ConnectWizardModal {
             return;
         }
         if key == "tab" {
-            self.state.active_field = match self.state.active_field {
-                WizardField::Label => WizardField::Account,
-                WizardField::Account => WizardField::PrimarySecret,
-                WizardField::PrimarySecret => WizardField::SecondarySecret,
-                WizardField::SecondarySecret => WizardField::AllowlistSenders,
-                WizardField::AllowlistSenders => WizardField::OAuthCode,
-                WizardField::OAuthCode => WizardField::Label,
-            };
+            self.state.active_field = signing::next_field(&self.state, self.state.active_field);
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
             return;
@@ -745,6 +753,7 @@ impl ConnectWizardModal {
             WizardField::Account => &self.state.account_composer,
             WizardField::PrimarySecret => &self.state.primary_secret_composer,
             WizardField::SecondarySecret => &self.state.secondary_secret_composer,
+            WizardField::SigningSecret => &self.state.signing_secret_composer,
             WizardField::AllowlistSenders => &self.state.allowlist_composer,
             WizardField::OAuthCode => &self.state.oauth_code_composer,
         };
@@ -1112,19 +1121,12 @@ impl ConnectWizardModal {
                             .when(can_submit, |d| {
                                 d.cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        match this.state.build_oauth_complete_request() {
-                                            Ok((id, req)) => {
-                                                this.state.busy = true;
-                                                this.state.error_message = None;
-                                                this.state.clear_secrets();
-                                                cx.notify();
-                                                on_complete_oauth(id, req);
-                                            }
-                                            Err(msg) => {
-                                                this.state.error_message = Some(msg);
-                                                cx.notify();
-                                            }
+                                        if let Some((request_gen, id, req)) =
+                                            this.state.submit_code()
+                                        {
+                                            on_complete_oauth(request_gen, id, req);
                                         }
+                                        cx.notify();
                                     }))
                             })
                             .child("인증 완료"),
@@ -1143,7 +1145,7 @@ impl ConnectWizardModal {
                 .line_height(px(type_scale::legacy::LH_17))
                 .text_color(rgb(palette.fg2))
                 .child(
-                    "• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 메일 발송·게시글 작성은 항상 사용자 승인 후에만 실행합니다.\n• 인증 정보는 기기 내 암호화 시크릿에만 안전하게 보관됩니다.",
+                    "• 외부에서 들어온 메시지는 안전하게 격리해서 읽으며, 봇의 장기 기억을 임의로 바꾸지 않습니다.\n• 메일 발송·게시글 작성은 항상 사용자 승인 후에만 실행합니다.\n• 인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요.",
                 ),
         );
 
@@ -1331,19 +1333,10 @@ impl ConnectWizardModal {
                                 .when(can_submit, |d| {
                                     d.cursor_pointer().on_click(cx.listener(
                                         move |this, _, _, cx| {
-                                            match this.state.build_upsert_request() {
-                                                Ok(req) => {
-                                                    this.state.busy = true;
-                                                    this.state.error_message = None;
-                                                    this.state.clear_secrets();
-                                                    cx.notify();
-                                                    on_submit(req);
-                                                }
-                                                Err(msg) => {
-                                                    this.state.error_message = Some(msg);
-                                                    cx.notify();
-                                                }
+                                            if let Some((request_gen, req)) = this.state.submit() {
+                                                on_submit(request_gen, req);
                                             }
+                                            cx.notify();
                                         },
                                     ))
                                 })
@@ -1376,19 +1369,12 @@ impl ConnectWizardModal {
                             .when(can_submit, |d| {
                                 d.cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        match this.state.build_oauth_complete_request() {
-                                            Ok((id, req)) => {
-                                                this.state.busy = true;
-                                                this.state.error_message = None;
-                                                this.state.clear_secrets();
-                                                cx.notify();
-                                                on_complete_oauth(id, req);
-                                            }
-                                            Err(msg) => {
-                                                this.state.error_message = Some(msg);
-                                                cx.notify();
-                                            }
+                                        if let Some((request_gen, id, req)) =
+                                            this.state.submit_code()
+                                        {
+                                            on_complete_oauth(request_gen, id, req);
                                         }
+                                        cx.notify();
                                     }))
                             })
                             .child("코드로 연결 완료"),
@@ -1815,6 +1801,8 @@ impl Render for ConnectWizardModal {
                         ));
                     }
 
+                    content = content.children(self.render_signing_field(palette, cx));
+
                     let advanced_open = self.state.show_advanced;
                     content = content.child(
                         div()
@@ -2053,7 +2041,7 @@ impl Render for ConnectWizardModal {
                                 .line_height(px(type_scale::legacy::LH_17))
                                 .text_color(rgb(palette.fg2))
                                 .child(
-                                    "입력한 인증 정보는 기기 내 암호화 시크릿에만 저장되며, 외부 메시지를 보내지 않는 읽기 전용 테스트로 연결을 확인합니다.",
+                                    "인증 정보는 Desk 서버에만 보관해요. 서버를 껐다 켜면 다시 넣어야 할 수 있어요. 외부 메시지를 보내지 않는 읽기 전용 테스트로 연결을 확인해요.",
                                 ),
                         )
                         .child(
@@ -2092,19 +2080,12 @@ impl Render for ConnectWizardModal {
                                         .when(can_submit, |d| {
                                             d.cursor_pointer().on_click(cx.listener(
                                                 move |this, _, _, cx| {
-                                                    match this.state.build_upsert_request() {
-                                                        Ok(req) => {
-                                                            this.state.busy = true;
-                                                            this.state.error_message = None;
-                                                            this.state.clear_secrets();
-                                                            cx.notify();
-                                                            on_submit(req);
-                                                        }
-                                                        Err(msg) => {
-                                                            this.state.error_message = Some(msg);
-                                                            cx.notify();
-                                                        }
+                                                    if let Some((request_gen, req)) =
+                                                        this.state.submit()
+                                                    {
+                                                        on_submit(request_gen, req);
                                                     }
+                                                    cx.notify();
                                                 },
                                             ))
                                         })

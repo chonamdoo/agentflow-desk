@@ -5,7 +5,7 @@ use crate::room_outbox::Action;
 use desk_protocol::{CreateBotRequest, CreateRoomRequest, SendRoomMessageRequest};
 use gpui::EntityInputHandler;
 
-const LIMIT: Duration = Duration::from_secs(10);
+pub(super) const LIMIT: Duration = Duration::from_secs(10);
 const NOTICE: &str = "bots-read-only-send-notice";
 const DRAFT: &str = "보내지 못한 초안";
 const OWNER_TEXT: &str = "소유자가 보낸 요청";
@@ -251,7 +251,11 @@ pub(super) fn connect(win: &LiveGpuiWindow, base_url: &str, token: &str) -> Resu
         .map_err(|e| e.to_string())
 }
 
-async fn open(cx: &mut AsyncApp, win: &LiveGpuiWindow, target: BackendMsg) -> Result<(), String> {
+pub(super) async fn open(
+    cx: &mut AsyncApp,
+    win: &LiveGpuiWindow,
+    target: BackendMsg,
+) -> Result<(), String> {
     let (room, id) = match &target {
         BackendMsg::SelectRoom(id) => (true, id.clone()),
         BackendMsg::SelectBot(id) => (false, id.clone()),
@@ -347,7 +351,11 @@ fn press_enter(window: &mut gpui::Window, cx: &mut App) {
     window.dispatch_keystroke(Keystroke::parse("enter").expect("enter"), cx);
 }
 
-async fn sent(cx: &mut AsyncApp, win: &LiveGpuiWindow, before: u64) -> Result<(), String> {
+pub(super) async fn sent(
+    cx: &mut AsyncApp,
+    win: &LiveGpuiWindow,
+    before: u64,
+) -> Result<(), String> {
     let mut seen = String::new();
     wait_for_condition(cx, LIMIT, "owner send finished", |cx| {
         win.app
@@ -372,7 +380,10 @@ async fn sent(cx: &mut AsyncApp, win: &LiveGpuiWindow, before: u64) -> Result<()
     .map_err(|e| format!("{e}: {seen}"))
 }
 
-fn sends_started(cx: &mut AsyncApp, win: &LiveGpuiWindow) -> Result<(u64, bool), String> {
+pub(super) fn sends_started(
+    cx: &mut AsyncApp,
+    win: &LiveGpuiWindow,
+) -> Result<(u64, bool), String> {
     win.app
         .read_with(cx, |app, cx| app.bots_pane.read(cx).sends_started())
         .map_err(|e| e.to_string())

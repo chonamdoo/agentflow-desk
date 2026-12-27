@@ -1130,7 +1130,7 @@ async fn verify_wave3_2373_live_server(client: &DeskClient) {
 }
 
 #[path = "support/incident_values.rs"]
-mod incident_values;
+pub(crate) mod incident_values;
 
 async fn verify_factory_readouts(
     cx: &mut gpui::AsyncApp,
@@ -1211,6 +1211,30 @@ async fn verify_factory_readouts(
             labels.borrow()
         );
     }
+    let live_caps = server
+        .runtime
+        .block_on(server.client.get_snapshot())
+        .expect("fetch live capabilities snapshot")
+        .capabilities;
+    assert!(
+        live_caps.is_some(),
+        "real af-desk-server snapshot must include capabilities"
+    );
+    assert!(
+        !desk_protocol::is_capability_available(
+            live_caps.as_ref(),
+            desk_protocol::CapabilityId::AfIncidentPublish,
+        ),
+        "real af-desk-server must report af.incident_publish unavailable"
+    );
+    factory_win
+        .update(cx, |pane, _, cx| {
+            pane.set_capabilities(None, cx);
+            assert!(!pane.incident_publish_supported());
+            pane.set_capabilities(live_caps.clone(), cx);
+            assert!(!pane.incident_publish_supported());
+        })
+        .expect("apply live server capabilities to factory pane");
     incident_values::verify(cx, factory_win, &server).await;
 }
 

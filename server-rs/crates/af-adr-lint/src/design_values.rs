@@ -382,10 +382,8 @@ impl Scan<'_> {
                 b'(' => stack.push(classify_call(self.lexed, code, i)),
                 b'[' => stack.push(classify_bracket(code, i)),
                 b'{' => stack.push(Frame::Block),
-                b')' | b']' | b'}' => {
-                    if stack.len() > base_depth {
-                        stack.pop();
-                    }
+                b')' | b']' | b'}' if stack.len() > base_depth => {
+                    stack.pop();
                 }
                 _ => {}
             }

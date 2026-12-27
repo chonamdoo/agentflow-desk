@@ -1,7 +1,9 @@
 #[path = "chat_send.rs"]
 pub mod chat_send;
 #[path = "dictation.rs"]
-mod dictation;
+pub(crate) mod dictation;
+#[path = "login_again.rs"]
+pub(crate) mod login_again;
 #[path = "moved_chat.rs"]
 pub(crate) mod moved_chat;
 #[path = "send_recovery.rs"]
@@ -31,9 +33,9 @@ use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, FollowupSuggestion, GenUiField,
     GenUiKind, McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection,
     SessionContextUsageSummary, SessionFollowups, SessionTranscriptExport, SessionWorkItem,
-    SlashCommand, StartSessionRequest, SubagentControlCoordinator, SubagentParentProjection,
-    SubagentStopContext, SubagentStopDenial, UpdateSessionRequest, is_fence_close,
-    is_target_fence_info, parse_fence_open,
+    SessionWorkItemHistoryEntry, SlashCommand, StartSessionRequest, SubagentControlCoordinator,
+    SubagentParentProjection, SubagentStopContext, SubagentStopDenial, UpdateSessionRequest,
+    is_fence_close, is_target_fence_info, parse_fence_open,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
@@ -1670,9 +1672,373 @@ fn is_workflow_lookup(text: &str) -> bool {
     text.split_whitespace().next() == Some("/btw")
 }
 
+pub struct WorkItemOpError {
+    pub message: String,
+    pub code: Option<String>,
+    pub is_revision_conflict: bool,
+    pub is_read_only_device: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkItemsUpdateKind {
+    Load,
+    ConflictRefresh,
+    Create,
+    Transition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkItemDraftField {
+    Title,
+    Constraint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkItemDraftKey {
+    title: String,
+    constraint: String,
+    key: String,
+}
+
+#[derive(Debug, Clone)]
+struct WorkItemMenuTarget {
+    item_id: String,
+    title: String,
+    status: String,
+    revision: i64,
+    position: Point<Pixels>,
+}
+
+type WorkItemsApply = (WorkItemsOrderMarker, Option<Vec<SessionWorkItem>>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WorkItemsErrorUpdate {
+    Keep,
+    Set {
+        message: String,
+        item_id: Option<String>,
+    },
+    ClearForItem(Option<String>),
+    ClearAll,
+}
+
+fn apply_work_items_error_update(
+    current_error: &mut Option<String>,
+    current_item_id: &mut Option<String>,
+    update: WorkItemsErrorUpdate,
+) {
+    match update {
+        WorkItemsErrorUpdate::Keep => {}
+        WorkItemsErrorUpdate::Set { message, item_id } => {
+            *current_error = Some(message);
+            *current_item_id = item_id;
+        }
+        WorkItemsErrorUpdate::ClearForItem(item_id) => {
+            let matches = match (current_item_id.as_deref(), item_id.as_deref()) {
+                (None, _) => true,
+                (Some(err_id), Some(target_id)) => err_id == target_id,
+                (Some(_), None) => false,
+            };
+            if matches {
+                *current_error = None;
+                *current_item_id = None;
+            }
+        }
+        WorkItemsErrorUpdate::ClearAll => {
+            *current_error = None;
+            *current_item_id = None;
+        }
+    }
+}
+
+fn apply_work_item_transition_start(
+    pending_ids: &mut HashSet<String>,
+    current_error: &mut Option<String>,
+    current_item_id: &mut Option<String>,
+    item_id: String,
+) {
+    pending_ids.insert(item_id);
+    apply_work_items_error_update(current_error, current_item_id, WorkItemsErrorUpdate::Keep);
+}
+
+struct WorkItemsUpdateEffect {
+    needs_conflict_refresh: bool,
+    applied: bool,
+    clear_create_draft: bool,
+    clear_create_key: bool,
+    clear_create_in_flight: bool,
+    create_error: Option<String>,
+    work_items_error: WorkItemsErrorUpdate,
+    lock_device_read_only: bool,
+    close_menu: bool,
+    remove_pending_id: Option<String>,
+    record_item_req_seq: Option<(String, u64)>,
+}
+
+struct WorkItemsUpdateInput<'a> {
+    order: Option<WorkItemsOrderMarker>,
+    current_items: &'a [SessionWorkItem],
+    prev_item_req_seq: Option<u64>,
+    in_flight_create_key: Option<&'a str>,
+    kind: WorkItemsUpdateKind,
+    request_seq: u64,
+    target_item_id: Option<&'a str>,
+    idempotency_key: Option<&'a str>,
+    result: Result<(Vec<SessionWorkItem>, Option<u64>), WorkItemOpError>,
+}
+
+fn evaluate_work_items_update(
+    input: WorkItemsUpdateInput<'_>,
+) -> (WorkItemsUpdateEffect, Option<WorkItemsApply>) {
+    let WorkItemsUpdateInput {
+        order,
+        current_items,
+        prev_item_req_seq,
+        in_flight_create_key,
+        kind,
+        request_seq,
+        target_item_id,
+        idempotency_key,
+        result,
+    } = input;
+    let remove_pending_id = target_item_id.map(ToString::to_string);
+    let matches_in_flight_create = kind == WorkItemsUpdateKind::Create
+        && in_flight_create_key.is_some()
+        && in_flight_create_key == idempotency_key;
+    match result {
+        Ok((items, seq)) => {
+            let incoming = WorkItemsOrderMarker {
+                ledger_seq: seq,
+                request_seq: Some(request_seq),
+            };
+            let applied =
+                should_apply_work_items_update_with_items(order, incoming, current_items, &items);
+            let order_update =
+                applied.then(|| (merge_work_items_order(order, incoming), Some(items)));
+            let record_item_req_seq = if kind == WorkItemsUpdateKind::Transition {
+                target_item_id.map(|id| (id.to_string(), request_seq))
+            } else {
+                None
+            };
+            let work_items_error = if !applied || kind == WorkItemsUpdateKind::ConflictRefresh {
+                WorkItemsErrorUpdate::Keep
+            } else {
+                match kind {
+                    WorkItemsUpdateKind::Load => WorkItemsErrorUpdate::ClearAll,
+                    WorkItemsUpdateKind::Transition => {
+                        WorkItemsErrorUpdate::ClearForItem(target_item_id.map(ToString::to_string))
+                    }
+                    WorkItemsUpdateKind::Create => WorkItemsErrorUpdate::ClearForItem(None),
+                    WorkItemsUpdateKind::ConflictRefresh => WorkItemsErrorUpdate::Keep,
+                }
+            };
+            let effect = WorkItemsUpdateEffect {
+                needs_conflict_refresh: false,
+                applied,
+                clear_create_draft: matches_in_flight_create,
+                clear_create_key: matches_in_flight_create,
+                clear_create_in_flight: matches_in_flight_create,
+                create_error: None,
+                work_items_error,
+                lock_device_read_only: false,
+                close_menu: applied
+                    && matches!(
+                        kind,
+                        WorkItemsUpdateKind::Create | WorkItemsUpdateKind::Transition
+                    ),
+                remove_pending_id,
+                record_item_req_seq,
+            };
+            (effect, order_update)
+        }
+        Err(err) => {
+            if kind == WorkItemsUpdateKind::Create {
+                let clear_create_key = matches_in_flight_create
+                    && err.code.as_deref() == Some("work_item_idempotency_conflict");
+                let lock_ro = matches_in_flight_create && err.is_read_only_device;
+                let work_items_error = if lock_ro {
+                    WorkItemsErrorUpdate::Set {
+                        message: err.message.clone(),
+                        item_id: None,
+                    }
+                } else {
+                    WorkItemsErrorUpdate::Keep
+                };
+                let effect = WorkItemsUpdateEffect {
+                    needs_conflict_refresh: false,
+                    applied: false,
+                    clear_create_draft: false,
+                    clear_create_key,
+                    clear_create_in_flight: matches_in_flight_create,
+                    create_error: matches_in_flight_create.then_some(err.message),
+                    work_items_error,
+                    lock_device_read_only: lock_ro,
+                    close_menu: lock_ro,
+                    remove_pending_id: None,
+                    record_item_req_seq: None,
+                };
+                return (effect, None);
+            }
+            let accepts_error =
+                if kind == WorkItemsUpdateKind::Transition && target_item_id.is_some() {
+                    prev_item_req_seq.is_none_or(|prev| request_seq >= prev)
+                } else {
+                    order
+                        .and_then(|m| m.request_seq)
+                        .is_none_or(|prev| request_seq >= prev)
+                };
+            let record_item_req_seq = if accepts_error && kind == WorkItemsUpdateKind::Transition {
+                target_item_id.map(|id| (id.to_string(), request_seq))
+            } else {
+                None
+            };
+            let order_update = if accepts_error
+                && !(kind == WorkItemsUpdateKind::Transition && target_item_id.is_some())
+            {
+                Some((
+                    merge_work_items_order(
+                        order,
+                        WorkItemsOrderMarker {
+                            ledger_seq: None,
+                            request_seq: Some(request_seq),
+                        },
+                    ),
+                    None,
+                ))
+            } else {
+                None
+            };
+            let work_items_error = if accepts_error {
+                WorkItemsErrorUpdate::Set {
+                    message: err.message,
+                    item_id: target_item_id.map(ToString::to_string),
+                }
+            } else {
+                WorkItemsErrorUpdate::Keep
+            };
+            let effect = WorkItemsUpdateEffect {
+                needs_conflict_refresh: accepts_error && err.is_revision_conflict,
+                applied: false,
+                clear_create_draft: false,
+                clear_create_key: false,
+                clear_create_in_flight: false,
+                create_error: None,
+                work_items_error,
+                lock_device_read_only: err.is_read_only_device,
+                close_menu: err.is_read_only_device,
+                remove_pending_id,
+                record_item_req_seq,
+            };
+            (effect, order_update)
+        }
+    }
+}
+
+static WORK_ITEM_IDEMPOTENCY_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn generate_work_item_idempotency_key() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 16];
+    if SystemRandom::new().fill(&mut bytes).is_ok() {
+        let mut out = String::with_capacity(3 + bytes.len() * 2);
+        out.push_str("wi-");
+        for byte in bytes {
+            use std::fmt::Write;
+            let _ = write!(out, "{byte:02x}");
+        }
+        return out;
+    }
+    let seq = WORK_ITEM_IDEMPOTENCY_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("wi-{}-{seq}", thread_now_epoch_ms())
+}
+
+fn resolve_work_item_idempotency_key(
+    existing: &mut Option<WorkItemDraftKey>,
+    title: &str,
+    constraint: &str,
+    generate: impl FnOnce() -> String,
+) -> String {
+    if let Some(current) = existing.as_ref()
+        && current.title == title
+        && current.constraint == constraint
+    {
+        return current.key.clone();
+    }
+    let key = generate();
+    *existing = Some(WorkItemDraftKey {
+        title: title.to_string(),
+        constraint: constraint.to_string(),
+        key: key.clone(),
+    });
+    key
+}
+
+fn work_item_more_menu_transitions(status: &str) -> &'static [(&'static str, &'static str)] {
+    match status {
+        "open" => &[
+            ("in_progress", "진행 중으로 바꾸기"),
+            ("blocked", "막힘으로 바꾸기"),
+        ],
+        "in_progress" => &[("blocked", "막힘으로 바꾸기")],
+        "blocked" => &[("in_progress", "진행 중으로 바꾸기")],
+        "verified_done" | "dropped_by_user" => &[("open", "다시 열기")],
+        _ => &[],
+    }
+}
+
+fn format_work_item_history_entry_ko(
+    entry: &SessionWorkItemHistoryEntry,
+) -> (String, String, String) {
+    let time = crate::backend::format_iso_hhmm(&entry.created_at)
+        .unwrap_or_else(|| entry.created_at.clone());
+    let actor = match entry.actor.as_str() {
+        "user_host" => "나".to_string(),
+        "agent_mcp" => "AI".to_string(),
+        other => other.to_string(),
+    };
+    let to_label = work_item_status_badge_spec(&entry.to_status).label;
+    let summary = match entry.action.as_str() {
+        "created" => format!("{} 추가 ({to_label})", entry.title),
+        "transitioned" => match entry.from_status.as_deref() {
+            Some(from) => {
+                let from_label = work_item_status_badge_spec(from).label;
+                format!("{}: {from_label} → {to_label}", entry.title)
+            }
+            None => format!("{} ({to_label})", entry.title),
+        },
+        "updated" => match entry.from_status.as_deref() {
+            Some(from) if from != entry.to_status => {
+                let from_label = work_item_status_badge_spec(from).label;
+                format!("{} 수정 ({from_label} → {to_label})", entry.title)
+            }
+            _ => format!("{} 수정 ({to_label})", entry.title),
+        },
+        _ => format!("{} ({to_label})", entry.title),
+    };
+    (time, summary, actor)
+}
+
+fn format_work_item_done_report_ko(item: &SessionWorkItem) -> Option<String> {
+    let report = item.done_report.as_ref()?;
+    let evidence = report.evidence.trim();
+    if evidence.is_empty() {
+        return None;
+    }
+    let time = crate::backend::format_iso_hhmm(&report.reported_at);
+    match time {
+        Some(hhmm) => Some(format!("AI 완료 보고 ({hhmm}): {evidence}")),
+        None => Some(format!("AI 완료 보고: {evidence}")),
+    }
+}
+
+pub type WorkItemCreateHandler = Arc<dyn Fn(String, String, Option<String>, String) + Send + Sync>;
+
 /// Callback invoked when the user confirms or drops a session work item from the thread checklist bar.
 pub type WorkItemTransitionHandler =
-    Arc<dyn Fn(String, String, String, Option<String>) + Send + Sync>;
+    Arc<dyn Fn(String, String, String, Option<String>, i64) + Send + Sync>;
+
+pub type WorkItemHistoryHandler = Arc<dyn Fn(String) + Send + Sync>;
 
 /// Callback invoked when the user triggers `/btw` or `/side` to open a read-only side chat.
 pub type SideChatHandler = Arc<
@@ -1734,6 +2100,33 @@ pub const WORK_ITEMS_LIST_MAX_H_PX: f32 = dim::legacy::D152;
 struct WorkItemsOrderMarker {
     ledger_seq: Option<u64>,
     request_seq: Option<u64>,
+}
+
+fn incoming_work_items_regress(current: &[SessionWorkItem], incoming: &[SessionWorkItem]) -> bool {
+    let incoming_by_id: HashMap<&str, i64> = incoming
+        .iter()
+        .map(|item| (item.id.as_str(), item.revision))
+        .collect();
+    current.iter().any(|cur| {
+        incoming_by_id
+            .get(cur.id.as_str())
+            .is_none_or(|next_rev| *next_rev < cur.revision)
+    })
+}
+
+fn should_apply_work_items_update_with_items(
+    last: Option<WorkItemsOrderMarker>,
+    incoming: WorkItemsOrderMarker,
+    current_items: &[SessionWorkItem],
+    incoming_items: &[SessionWorkItem],
+) -> bool {
+    if !should_apply_work_items_update(last, incoming) {
+        return false;
+    }
+    if incoming.ledger_seq.is_none() && incoming_work_items_regress(current_items, incoming_items) {
+        return false;
+    }
+    true
 }
 
 fn should_apply_work_items_update(
@@ -2172,6 +2565,8 @@ pub struct ThreadPane {
     on_dismiss_recovery: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_connect_provider: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_sign_in_again: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    login_again: login_again::LoginAgain,
     pub on_open_image_preview: Option<OpenImagePreviewHandler>,
     pub on_open_loopback_url: Option<OpenLoopbackUrlHandler>,
     pub workspace_root: Option<PathBuf>,
@@ -2192,11 +2587,35 @@ pub struct ThreadPane {
     work_items_session_id: Option<String>,
     work_items_order: HashMap<String, WorkItemsOrderMarker>,
     work_items_order_sessions: std::collections::VecDeque<String>,
-    work_items_scroll_handle: ScrollHandle,
+    pub(crate) work_items_scroll_handle: ScrollHandle,
     pub work_items_expanded: bool,
     pub work_items_show_closed: bool,
+    pub(crate) work_items_connection_writable: bool,
+    pub(crate) work_items_device_read_only: bool,
+    pub work_items_error: Option<String>,
+    work_items_error_item_id: Option<String>,
+    pub work_item_add_open: bool,
+    work_item_title_composer: ComposerBuffer,
+    work_item_constraint_composer: ComposerBuffer,
+    work_item_active_field: Option<WorkItemDraftField>,
+    work_item_draft_key: Option<WorkItemDraftKey>,
+    work_item_create_in_flight: bool,
+    work_item_create_in_flight_key: Option<String>,
+    pub work_item_create_error: Option<String>,
+    work_item_pending_ids: HashSet<String>,
+    work_item_req_seq_by_item: HashMap<String, u64>,
+    work_item_menu: Option<WorkItemMenuTarget>,
+    pub work_items_history_open: bool,
+    pub work_items_history: Vec<SessionWorkItemHistoryEntry>,
+    work_items_history_session_id: Option<String>,
+    pub work_items_history_loading: bool,
+    pub work_items_history_error: Option<String>,
+    work_items_history_req_seq: u64,
+    work_items_history_scroll_handle: ScrollHandle,
+    on_create_work_item: Option<WorkItemCreateHandler>,
     on_transition_work_item: Option<WorkItemTransitionHandler>,
     on_refresh_work_items: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    on_load_work_item_history: Option<WorkItemHistoryHandler>,
     pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     followups_enabled: bool,
     has_pending_user_question: bool,
@@ -2386,6 +2805,8 @@ impl ThreadPane {
             on_dismiss_recovery: None,
             on_refresh_models: None,
             on_connect_provider: None,
+            on_sign_in_again: None,
+            login_again: Default::default(),
             on_open_image_preview: None,
             on_open_loopback_url: None,
             workspace_root: None,
@@ -2404,8 +2825,32 @@ impl ThreadPane {
             work_items_scroll_handle: ScrollHandle::new(),
             work_items_expanded: false,
             work_items_show_closed: false,
+            work_items_connection_writable: true,
+            work_items_device_read_only: false,
+            work_items_error: None,
+            work_items_error_item_id: None,
+            work_item_add_open: false,
+            work_item_title_composer: ComposerBuffer::new(),
+            work_item_constraint_composer: ComposerBuffer::new(),
+            work_item_active_field: None,
+            work_item_draft_key: None,
+            work_item_create_in_flight: false,
+            work_item_create_in_flight_key: None,
+            work_item_create_error: None,
+            work_item_pending_ids: HashSet::new(),
+            work_item_req_seq_by_item: HashMap::new(),
+            work_item_menu: None,
+            work_items_history_open: false,
+            work_items_history: Vec::new(),
+            work_items_history_session_id: None,
+            work_items_history_loading: false,
+            work_items_history_error: None,
+            work_items_history_req_seq: 0,
+            work_items_history_scroll_handle: ScrollHandle::new(),
+            on_create_work_item: None,
             on_transition_work_item: None,
             on_refresh_work_items: None,
+            on_load_work_item_history: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             followups_enabled: true,
             has_pending_user_question: false,
@@ -2515,12 +2960,95 @@ impl ThreadPane {
         true
     }
 
+    pub fn set_on_create_work_item(&mut self, handler: WorkItemCreateHandler) {
+        self.on_create_work_item = Some(handler);
+    }
+
     pub fn set_on_transition_work_item(&mut self, handler: WorkItemTransitionHandler) {
         self.on_transition_work_item = Some(handler);
     }
 
     pub fn set_on_refresh_work_items(&mut self, handler: Arc<dyn Fn(String) + Send + Sync>) {
         self.on_refresh_work_items = Some(handler);
+    }
+
+    pub fn set_on_load_work_item_history(&mut self, handler: WorkItemHistoryHandler) {
+        self.on_load_work_item_history = Some(handler);
+    }
+
+    pub(crate) fn can_mutate_work_items(&self) -> bool {
+        !self.is_session_archived()
+            && self.work_items_connection_writable
+            && !self.work_items_device_read_only
+    }
+
+    pub(crate) fn on_work_items_connection_reset(&mut self) {
+        self.work_item_create_in_flight = false;
+        self.work_item_create_in_flight_key = None;
+        self.work_item_active_field = None;
+        self.work_item_pending_ids.clear();
+        self.work_items_history_loading = false;
+        self.work_item_menu = None;
+    }
+
+    pub(crate) fn reset_work_items_for_server_change(&mut self) {
+        self.work_items.clear();
+        self.work_items_session_id = None;
+        self.work_items_order.clear();
+        self.work_items_order_sessions.clear();
+        self.work_items_device_read_only = false;
+        self.reset_work_items_session_ui_state();
+    }
+
+    fn reset_work_items_session_ui_state(&mut self) {
+        self.work_items_expanded = false;
+        self.work_items_show_closed = false;
+        self.work_items_error = None;
+        self.work_items_error_item_id = None;
+        self.work_item_add_open = false;
+        self.work_item_title_composer.clear();
+        self.work_item_constraint_composer.clear();
+        self.work_item_active_field = None;
+        self.work_item_draft_key = None;
+        self.work_item_create_in_flight = false;
+        self.work_item_create_in_flight_key = None;
+        self.work_item_create_error = None;
+        self.work_item_pending_ids.clear();
+        self.work_item_req_seq_by_item.clear();
+        self.work_item_menu = None;
+        self.work_items_history_open = false;
+        self.work_items_history.clear();
+        self.work_items_history_session_id = None;
+        self.work_items_history_loading = false;
+        self.work_items_history_error = None;
+        self.work_items_history_req_seq = 0;
+    }
+
+    fn in_work_item_form(&self) -> bool {
+        !self.new_task_draft
+            && self.session_id.is_some()
+            && self.can_mutate_work_items()
+            && self.work_item_add_open
+            && self.work_item_active_field.is_some()
+    }
+
+    fn in_secondary_input(&self) -> bool {
+        self.in_work_item_form() || (self.search_open && self.search_focused)
+    }
+
+    fn focus_work_item_field(
+        &mut self,
+        field: WorkItemDraftField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.work_item_menu = None;
+        self.model_picker.close();
+        self.search_focused = false;
+        self.work_item_active_field = Some(field);
+        self.focus_handle.focus(window);
+        cx.notify();
     }
 
     fn trigger_work_items_refresh(&self) {
@@ -2531,11 +3059,182 @@ impl ThreadPane {
         }
     }
 
+    fn trigger_work_items_history_refresh(&mut self) {
+        let Some(sid) = self.session_id.clone() else {
+            return;
+        };
+        if !self.work_items_history_open {
+            return;
+        }
+        self.work_items_history_loading = true;
+        self.work_items_history_error = None;
+        if let Some(cb) = self.on_load_work_item_history.as_ref() {
+            cb(sid);
+        } else {
+            self.work_items_history_loading = false;
+            self.work_items_history_error =
+                Some("기록을 불러올 수 없는 상태예요. 다시 시도해 주세요.".to_string());
+        }
+    }
+
+    pub fn submit_new_work_item(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.work_item_create_in_flight {
+            return false;
+        }
+        if !self.can_mutate_work_items() {
+            self.work_item_create_error = Some(
+                "지금은 읽기 전용이거나 연결이 끊겨서 할 일을 저장할 수 없어요. 작성한 내용은 그대로 남겨 뒀어요."
+                    .to_string(),
+            );
+            cx.notify();
+            return false;
+        }
+        let Some(sid) = self.session_id.clone() else {
+            return false;
+        };
+        let title = self.work_item_title_composer.text().trim().to_string();
+        if title.is_empty() {
+            self.work_item_create_error = Some("할 일 제목을 입력해 주세요.".to_string());
+            cx.notify();
+            return false;
+        }
+        let constraint_trimmed = self.work_item_constraint_composer.text().trim().to_string();
+        let key = resolve_work_item_idempotency_key(
+            &mut self.work_item_draft_key,
+            &title,
+            &constraint_trimmed,
+            generate_work_item_idempotency_key,
+        );
+        let constraint = (!constraint_trimmed.is_empty()).then_some(constraint_trimmed);
+        let Some(cb) = self.on_create_work_item.clone() else {
+            self.work_item_create_error =
+                Some("서버와 연결되지 않았어요. 작성한 내용은 그대로 남겨 뒀어요.".to_string());
+            cx.notify();
+            return false;
+        };
+        self.work_item_create_in_flight = true;
+        self.work_item_create_in_flight_key = Some(key.clone());
+        self.work_item_create_error = None;
+        cb(sid, title, constraint, key);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn handle_work_items_update_result(
+        &mut self,
+        session_id: String,
+        request_seq: u64,
+        kind: WorkItemsUpdateKind,
+        target_item_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        result: Result<(Vec<SessionWorkItem>, Option<u64>), WorkItemOpError>,
+    ) -> bool {
+        if self.session_id.as_deref() != Some(session_id.as_str()) {
+            return false;
+        }
+        let last_order = self.work_items_order.get(&session_id).copied();
+        let prev_item_req_seq =
+            target_item_id.and_then(|id| self.work_item_req_seq_by_item.get(id).copied());
+        let current_items = if self.work_items_session_id.as_deref() == Some(session_id.as_str()) {
+            self.work_items.as_slice()
+        } else {
+            &[]
+        };
+        let (effect, order_update) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: last_order,
+            current_items,
+            prev_item_req_seq,
+            in_flight_create_key: self.work_item_create_in_flight_key.as_deref(),
+            kind,
+            request_seq,
+            target_item_id,
+            idempotency_key,
+            result,
+        });
+        if effect.clear_create_in_flight {
+            self.work_item_create_in_flight = false;
+            self.work_item_create_in_flight_key = None;
+        }
+        if effect.clear_create_key {
+            self.work_item_draft_key = None;
+        }
+        if effect.clear_create_draft {
+            self.work_item_create_error = None;
+            self.work_item_title_composer.clear();
+            self.work_item_constraint_composer.clear();
+            self.work_item_active_field = None;
+            self.work_item_add_open = false;
+        } else if let Some(err) = effect.create_error {
+            self.work_item_create_error = Some(err);
+        }
+        if let Some((item_id, seq)) = effect.record_item_req_seq {
+            let entry = self.work_item_req_seq_by_item.entry(item_id).or_insert(0);
+            *entry = (*entry).max(seq);
+        }
+        if let Some(item_id) = effect.remove_pending_id {
+            self.work_item_pending_ids.remove(&item_id);
+        }
+        if effect.lock_device_read_only {
+            self.work_items_device_read_only = true;
+            self.work_item_active_field = None;
+        }
+        if effect.close_menu {
+            self.work_item_menu = None;
+        }
+        if let Some((merged, maybe_items)) = order_update {
+            let slot = touch_bounded_session_map_with_cap(
+                &mut self.work_items_order,
+                &mut self.work_items_order_sessions,
+                &session_id,
+                MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS,
+            );
+            *slot = merged;
+            if let Some(items) = maybe_items {
+                self.set_work_items(session_id, items);
+            }
+        }
+        apply_work_items_error_update(
+            &mut self.work_items_error,
+            &mut self.work_items_error_item_id,
+            effect.work_items_error,
+        );
+        let _ = effect.applied;
+        effect.needs_conflict_refresh
+    }
+
+    pub(crate) fn apply_work_item_history_result(
+        &mut self,
+        session_id: String,
+        request_seq: u64,
+        result: Result<Vec<SessionWorkItemHistoryEntry>, String>,
+    ) -> bool {
+        if self.session_id.as_deref() != Some(session_id.as_str()) {
+            return false;
+        }
+        if self.work_items_history_session_id.as_deref() == Some(session_id.as_str())
+            && request_seq < self.work_items_history_req_seq
+        {
+            return false;
+        }
+        self.work_items_history_session_id = Some(session_id);
+        self.work_items_history_req_seq = request_seq;
+        self.work_items_history_loading = false;
+        match result {
+            Ok(entries) => {
+                self.work_items_history = entries;
+                self.work_items_history_error = None;
+            }
+            Err(err) => {
+                self.work_items_history_error = Some(err);
+            }
+        }
+        true
+    }
+
     pub fn set_work_items(&mut self, session_id: String, items: Vec<SessionWorkItem>) {
         if self.work_items_session_id.as_deref() != Some(session_id.as_str()) {
             self.work_items_session_id = Some(session_id);
-            self.work_items_expanded = false;
-            self.work_items_show_closed = false;
+            self.reset_work_items_session_ui_state();
         }
         self.work_items = items;
     }
@@ -2553,7 +3252,12 @@ impl ThreadPane {
             request_seq,
         };
         let last = self.work_items_order.get(&session_id).copied();
-        if !should_apply_work_items_update(last, incoming) {
+        let current_items = if self.work_items_session_id.as_deref() == Some(session_id.as_str()) {
+            self.work_items.as_slice()
+        } else {
+            &[]
+        };
+        if !should_apply_work_items_update_with_items(last, incoming, current_items, &items) {
             return false;
         }
         let merged = merge_work_items_order(last, incoming);
@@ -2565,32 +3269,6 @@ impl ThreadPane {
         );
         *slot = merged;
         self.set_work_items(session_id, items);
-        true
-    }
-
-    /// Returns true if a failed work-item request is not superseded by a newer request for the same session.
-    pub fn accepts_work_items_error(&mut self, session_id: &str, request_seq: u64) -> bool {
-        let last = self.work_items_order.get(session_id).copied();
-        if last
-            .and_then(|m| m.request_seq)
-            .is_some_and(|prev| request_seq < prev)
-        {
-            return false;
-        }
-        let merged = merge_work_items_order(
-            last,
-            WorkItemsOrderMarker {
-                ledger_seq: None,
-                request_seq: Some(request_seq),
-            },
-        );
-        let slot = touch_bounded_session_map_with_cap(
-            &mut self.work_items_order,
-            &mut self.work_items_order_sessions,
-            session_id,
-            MAX_THREAD_WORK_ITEMS_ORDER_SESSIONS,
-        );
-        *slot = merged;
         true
     }
 
@@ -2613,6 +3291,7 @@ impl ThreadPane {
             return;
         };
         self.search_focused = false;
+        self.work_item_active_field = None;
         self.composer.clear();
         self.composer.replace_text_in_range(None, &prompt);
         self.focus_handle.focus(window);
@@ -2621,22 +3300,95 @@ impl ThreadPane {
     }
 
     fn trigger_work_item_transition(
-        &self,
+        &mut self,
         item_id: String,
         status: &str,
         evidence_ref: Option<&str>,
+        expected_revision: i64,
     ) {
+        if !self.can_mutate_work_items() {
+            self.work_items_error =
+                Some("보관한 대화나 읽기 전용 연결에서는 할 일을 바꿀 수 없어요.".to_string());
+            self.work_items_error_item_id = None;
+            return;
+        }
+        if self.work_item_pending_ids.contains(&item_id) {
+            return;
+        }
         let Some(sid) = self.session_id.clone() else {
             return;
         };
         if let Some(cb) = &self.on_transition_work_item {
+            apply_work_item_transition_start(
+                &mut self.work_item_pending_ids,
+                &mut self.work_items_error,
+                &mut self.work_items_error_item_id,
+                item_id.clone(),
+            );
             cb(
                 sid,
                 item_id,
                 status.to_string(),
                 evidence_ref.map(ToString::to_string),
+                expected_revision,
             );
         }
+    }
+
+    fn render_work_item_draft_field(
+        &self,
+        id: &'static str,
+        field: WorkItemDraftField,
+        placeholder: &'static str,
+        window: &Window,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let focused = self.focus_handle.is_focused(window)
+            && self.work_item_add_open
+            && self.work_item_active_field == Some(field);
+        let value = match field {
+            WorkItemDraftField::Title => self.work_item_title_composer.text(),
+            WorkItemDraftField::Constraint => self.work_item_constraint_composer.text(),
+        };
+        div()
+            .id(id)
+            .w_full()
+            .min_w_0()
+            .min_h(px(component_size::CONTROL_SM))
+            .px(px(space::S2_5U))
+            .py(px(space::S1_5U))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(palette.field_border(focused))
+            .flex()
+            .items_center()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.focus_work_item_field(field, window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(type_scale::UI))
+                    .text_color(if value.is_empty() {
+                        rgb(palette.fg4)
+                    } else {
+                        rgb(palette.fg)
+                    })
+                    .truncate()
+                    .child(if value.is_empty() {
+                        placeholder.to_string()
+                    } else {
+                        value.to_string()
+                    }),
+            )
     }
 
     /// Returns true when the active session (or its owning project) is archived and work items are read-only.
@@ -2648,11 +3400,15 @@ impl ThreadPane {
 
     fn render_work_items_checklist_bar(
         &self,
+        window: &Window,
         palette: &ThemePalette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        if self.new_task_draft || self.session_id.is_none() {
+            return None;
+        }
         let items = self.visible_work_items();
-        if items.is_empty() {
+        if items.is_empty() && (self.loading || self.suppress_empty_placeholder) {
             return None;
         }
         let total = items.len();
@@ -2663,14 +3419,27 @@ impl ThreadPane {
             .filter(|item| item.status == "verified_done")
             .count();
         let is_archived = self.is_session_archived();
-        let summary_badge_label = format_work_items_summary_badge_label(open_count, done_count);
-        let summary_badge_tone = if open_count > 0 {
-            StatusTone::Running
+        let can_mutate = self.can_mutate_work_items();
+        let (summary_badge_label, summary_badge_tone, summary_badge_glyph) = if total == 0 {
+            ("아직 없음".to_string(), StatusTone::Idle, "○")
+        } else if open_count > 0 {
+            (
+                format_work_items_summary_badge_label(open_count, done_count),
+                StatusTone::Running,
+                "●",
+            )
         } else {
-            StatusTone::Done
+            (
+                format_work_items_summary_badge_label(open_count, done_count),
+                StatusTone::Done,
+                "✓",
+            )
         };
-        let summary_badge_glyph = if open_count > 0 { "●" } else { "✓" };
-        let secondary_count = format_work_items_secondary_count(open_count, done_count, total);
+        let secondary_count = if total == 0 {
+            None
+        } else {
+            format_work_items_secondary_count(open_count, done_count, total)
+        };
         let (resume_bg, resume_fg) = primary_action_style(palette, true);
         let probe = self.layout_probe.clone();
         let child_probe = self.work_items_layout_probe.as_ref();
@@ -2705,6 +3474,9 @@ impl ThreadPane {
                 "보관된 대화 · 읽기 전용",
                 StatusTone::Idle,
             ));
+        } else if !can_mutate {
+            header_left_div =
+                header_left_div.child(status_pill(palette, "•", "읽기 전용", StatusTone::Idle));
         }
         let header_left =
             probe_div_children(child_probe, "work-items-header-left", header_left_div);
@@ -2741,16 +3513,16 @@ impl ThreadPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(space::S2U))
-            .flex_shrink_0();
-        if open_count > 0 && !is_archived {
+            .gap(px(space::S1U))
+            .max_w_full();
+        if open_count > 0 && can_mutate {
             actions_row = actions_row.child(
                 div()
                     .id("work-items-resume-unfinished")
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(space::S3U))
-                    .py(px(space::S1U))
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
                     .rounded(px(radius::SM))
                     .bg(resume_bg)
                     .text_size(px(type_scale::XS2))
@@ -2763,33 +3535,83 @@ impl ThreadPane {
                     .child("남은 작업 이어서 하기"),
             );
         }
+        if can_mutate {
+            actions_row = actions_row.child(
+                div()
+                    .id("work-items-add-toggle")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.work_item_add_open = !this.work_item_add_open;
+                        this.work_item_create_error = None;
+                        if this.work_item_add_open {
+                            this.work_items_history_open = false;
+                            this.work_items_expanded = false;
+                            this.focus_work_item_field(WorkItemDraftField::Title, window, cx);
+                        } else {
+                            this.work_item_active_field = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(if self.work_item_add_open {
+                        "넣기 닫기"
+                    } else {
+                        "할 일 넣기"
+                    }),
+            );
+        }
         actions_row = actions_row.child(
             div()
-                .id("work-items-refresh")
+                .id("work-items-history-toggle")
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .px(px(space::S2_5U))
-                .py(px(space::S1U))
+                .px(px(space::S2U))
+                .py(px(space::S0_5U))
                 .rounded(px(radius::SM))
-                .bg(rgb(palette.s2))
+                .bg(if self.work_items_history_open {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
                 .hover(|s| s.bg(rgb(palette.s3)))
                 .border_1()
                 .border_color(rgba(palette.line2))
                 .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg2))
                 .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, _| {
-                    this.trigger_work_items_refresh();
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.work_items_history_open = !this.work_items_history_open;
+                    if this.work_items_history_open {
+                        this.work_item_add_open = false;
+                        this.work_item_active_field = None;
+                        this.work_items_expanded = false;
+                        this.trigger_work_items_history_refresh();
+                    }
+                    cx.notify();
                 }))
-                .child("새로고침"),
+                .child(if self.work_items_history_open {
+                    "기록 닫기"
+                } else {
+                    "바뀐 기록"
+                }),
         );
         actions_row = actions_row.child(
             div()
-                .id("work-items-toggle")
+                .id("work-items-refresh")
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .px(px(space::S3U))
-                .py(px(space::S1U))
+                .px(px(space::S2U))
+                .py(px(space::S0_5U))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
@@ -2799,11 +3621,42 @@ impl ThreadPane {
                 .text_color(rgb(palette.fg2))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.work_items_expanded = !this.work_items_expanded;
+                    this.trigger_work_items_refresh();
+                    if this.work_items_history_open {
+                        this.trigger_work_items_history_refresh();
+                    }
                     cx.notify();
                 }))
-                .child(toggle_label),
+                .child("새로고침"),
         );
+        if total > 0 {
+            actions_row = actions_row.child(
+                div()
+                    .id("work-items-toggle")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S2U))
+                    .py(px(space::S0_5U))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(rgba(palette.line2))
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg2))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.work_items_expanded = !this.work_items_expanded;
+                        if this.work_items_expanded {
+                            this.work_item_add_open = false;
+                            this.work_item_active_field = None;
+                            this.work_items_history_open = false;
+                        }
+                        cx.notify();
+                    }))
+                    .child(toggle_label),
+            );
+        }
         header_row = header_row.child(probe_div_children(
             child_probe,
             "work-items-header-actions",
@@ -2814,14 +3667,14 @@ impl ThreadPane {
             .w_full()
             .mt(px(space::S2U))
             .px(px(space::S3U))
-            .py(px(space::S2U))
+            .py(px(space::S1_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(rgba(palette.line2))
             .flex()
             .flex_col()
-            .gap(px(space::S2U))
+            .gap(px(space::S1_5U))
             .when_some(child_probe.cloned(), |el, p| {
                 el.on_children_prepainted(move |children, _, _| {
                     let mut sink = p.borrow_mut();
@@ -2833,14 +3686,313 @@ impl ThreadPane {
             .id("thread-work-items-bar")
             .child(header_row);
 
-        if self.work_items_expanded {
+        let viewport_max_h = if self.work_items_error.is_some() {
+            dim::legacy::D96
+        } else {
+            WORK_ITEMS_LIST_MAX_H_PX
+        };
+        if let Some(err) = self.work_items_error.as_deref() {
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
             card = card.child(
                 div()
+                    .id("work-items-error-banner")
                     .w_full()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg3))
-                    .child("긴 대화나 요약 뒤에도 남은 작업이 빠지지 않도록 자동 유지합니다."),
+                    .px(px(space::S2U))
+                    .py(px(space::S1U))
+                    .rounded(px(radius::SM))
+                    .bg(danger_bg)
+                    .border_1()
+                    .border_color(danger_border)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S1U))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(danger_fg)
+                            .child(err.to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("work-items-error-dismiss")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s1))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(danger_border)
+                            .text_size(px(type_scale::XS2))
+                            .text_color(danger_fg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.work_items_error = None;
+                                this.work_items_error_item_id = None;
+                                cx.notify();
+                            }))
+                            .child("닫기"),
+                    ),
             );
+        }
+
+        if self.work_item_add_open && can_mutate {
+            let can_submit = !self.work_item_create_in_flight
+                && !self.work_item_title_composer.text().trim().is_empty();
+            let (submit_bg, submit_fg) = primary_action_style(palette, can_submit);
+            let (danger_fg, _, _) = danger_pill_colors(palette);
+            let mut form = div()
+                .id("work-items-add-form")
+                .w_full()
+                .p(px(space::S2_5U))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .child("할 일 제목 (필수)"),
+                )
+                .child(self.render_work_item_draft_field(
+                    "work-item-title-input",
+                    WorkItemDraftField::Title,
+                    "예: 오래된 기기에서도 저장되는지 보기",
+                    window,
+                    palette,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .child("지킬 것 (선택)"),
+                )
+                .child(self.render_work_item_draft_field(
+                    "work-item-constraint-input",
+                    WorkItemDraftField::Constraint,
+                    "예: 30번 저장해서 모두 남아 있음",
+                    window,
+                    palette,
+                    cx,
+                ));
+            if let Some(create_err) = self.work_item_create_error.as_deref() {
+                form = form.child(
+                    div()
+                        .id("work-item-create-error")
+                        .text_size(px(type_scale::XS2))
+                        .text_color(danger_fg)
+                        .child(create_err.to_string()),
+                );
+            }
+            form = form.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .id("work-item-create-submit")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S3U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::SM))
+                            .bg(submit_bg)
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(submit_fg)
+                            .when(can_submit, |el| el.cursor_pointer())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.submit_new_work_item(cx);
+                            }))
+                            .child(if self.work_item_create_in_flight {
+                                "저장하는 중…"
+                            } else {
+                                "넣기"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("work-item-create-cancel")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1U))
+                            .rounded(px(radius::SM))
+                            .bg(rgb(palette.s1))
+                            .hover(|s| s.bg(rgb(palette.s3)))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.work_item_add_open = false;
+                                this.work_item_active_field = None;
+                                this.work_item_create_error = None;
+                                cx.notify();
+                            }))
+                            .child("취소"),
+                    ),
+            );
+            card = card.child(form);
+        }
+
+        if self.work_items_history_open {
+            let mut history_panel = div()
+                .id("work-items-history-panel")
+                .w_full()
+                .p(px(space::S2_5U))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg2))
+                        .child("바뀐 기록"),
+                );
+            if self.work_items_history_loading {
+                history_panel = history_panel.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("기록을 불러오는 중…"),
+                );
+            } else if let Some(hist_err) = self.work_items_history_error.as_deref() {
+                let (danger_fg, _, _) = danger_pill_colors(palette);
+                history_panel = history_panel.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(danger_fg)
+                                .child(hist_err.to_string()),
+                        )
+                        .child(
+                            div()
+                                .id("work-items-history-retry")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(space::S2U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s1))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_work_items_history_refresh();
+                                    cx.notify();
+                                }))
+                                .child("다시 불러오기"),
+                        ),
+                );
+            } else if self.work_items_history.is_empty() {
+                history_panel = history_panel.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child("아직 바뀐 기록이 없어요."),
+                );
+            } else {
+                let mut rows = div().w_full().flex().flex_col().gap(px(space::S1U));
+                for entry in self.work_items_history.iter().rev() {
+                    let (time, summary, actor) = format_work_item_history_entry_ko(entry);
+                    let mut detail_col = div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S0_5U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg))
+                                .child(summary),
+                        );
+                    if let Some(ev) = entry
+                        .evidence_ref
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        detail_col = detail_col.child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(format!("근거: {ev}")),
+                        );
+                    }
+                    rows = rows.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(time),
+                            )
+                            .child(detail_col)
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.fg3))
+                                    .child(actor),
+                            ),
+                    );
+                }
+                history_panel = history_panel.child(
+                    render_block_scroll_viewport(
+                        "thread-work-items-history-scroll",
+                        &self.work_items_history_scroll_handle,
+                        rows,
+                    )
+                    .flex_none()
+                    .max_h(px(viewport_max_h)),
+                );
+            }
+            card = card.child(history_panel);
+        }
+
+        if self.work_items_expanded && total > 0 {
             let displayed_items = filter_displayed_work_items(items, self.work_items_show_closed);
             if let Some(closed_toggle_label) =
                 work_items_closed_toggle_label(closed_count, self.work_items_show_closed)
@@ -2862,7 +4014,7 @@ impl ThreadPane {
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .px(px(space::S2U))
-                        .py(px(space::S1U))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::PILL))
                         .bg(rgb(palette.s2))
                         .hover(|s| s.bg(rgb(palette.s3)))
@@ -2921,6 +4073,18 @@ impl ThreadPane {
                                 .child(format!("조건: {constraint}")),
                         );
                     }
+                    if let Some(report_line) = format_work_item_done_report_ko(item) {
+                        let (report_fg, _, _) = palette.badge_colors(StatusTone::Running);
+                        text_col = text_col.child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "work-item-done-report-{idx}"
+                                ))))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(report_fg)
+                                .child(report_line),
+                        );
+                    }
 
                     let row_left = div()
                         .flex()
@@ -2971,13 +4135,19 @@ impl ThreadPane {
                         ))))
                         .child(row_left);
 
-                    if is_open && !is_archived {
-                        let row_actions = div()
+                    let transitions = work_item_more_menu_transitions(&item.status);
+                    if can_mutate && (is_open || !transitions.is_empty()) {
+                        let is_pending = self.work_item_pending_ids.contains(&item.id);
+                        let item_revision = item.revision;
+                        let item_id_more = item.id.clone();
+                        let item_title_more = item.title.clone();
+                        let item_status_more = item.status.clone();
+                        let mut row_actions = div()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S1U))
-                            .flex_shrink_0()
+                            .max_w_full()
                             .when_some(child_probe.cloned(), |el, p| {
                                 el.on_children_prepainted(move |children, _, _| {
                                     let mut sink = p.borrow_mut();
@@ -2988,11 +4158,81 @@ impl ThreadPane {
                                         ));
                                     }
                                 })
-                            })
-                            .child(
+                            });
+                        if is_open {
+                            row_actions = row_actions
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(SharedString::from(format!(
+                                            "work-item-confirm-{idx}"
+                                        ))))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(space::S2U))
+                                        .py(px(space::S1U))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s1))
+                                        .when(!is_pending, |el| {
+                                            el.hover(|s| s.bg(rgb(palette.s3))).cursor_pointer()
+                                        })
+                                        .border_1()
+                                        .border_color(rgba(palette.line2))
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(if is_pending {
+                                            rgb(palette.fg4)
+                                        } else {
+                                            rgb(palette.fg)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.trigger_work_item_transition(
+                                                item_id_confirm.clone(),
+                                                "verified_done",
+                                                Some("user_confirmed"),
+                                                item_revision,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child("완료 처리"),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(SharedString::from(format!(
+                                            "work-item-drop-{idx}"
+                                        ))))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px(px(space::S2U))
+                                        .py(px(space::S1U))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s1))
+                                        .when(!is_pending, |el| {
+                                            el.hover(|s| s.bg(rgb(palette.s3))).cursor_pointer()
+                                        })
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(if is_pending {
+                                            rgb(palette.fg4)
+                                        } else {
+                                            rgb(palette.fg3)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.trigger_work_item_transition(
+                                                item_id_drop.clone(),
+                                                "dropped_by_user",
+                                                None,
+                                                item_revision,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child("제외"),
+                                );
+                        }
+                        if !transitions.is_empty() {
+                            row_actions = row_actions.child(
                                 div()
                                     .id(ElementId::Name(SharedString::from(format!(
-                                        "work-item-confirm-{idx}"
+                                        "work-item-more-{idx}"
                                     ))))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
@@ -3000,47 +4240,47 @@ impl ThreadPane {
                                     .py(px(space::S1U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s1))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.trigger_work_item_transition(
-                                            item_id_confirm.clone(),
-                                            "verified_done",
-                                            Some("user_confirmed"),
-                                        );
-                                    }))
-                                    .child("완료 처리"),
-                            )
-                            .child(
-                                div()
-                                    .id(ElementId::Name(SharedString::from(format!(
-                                        "work-item-drop-{idx}"
-                                    ))))
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .px(px(space::S2U))
-                                    .py(px(space::S1U))
-                                    .rounded(px(radius::SM))
-                                    .bg(rgb(palette.s1))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .when(!is_pending, |el| {
+                                        el.hover(|s| s.bg(rgb(palette.s3))).cursor_pointer()
+                                    })
                                     .border_1()
                                     .border_color(rgba(palette.line))
                                     .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.fg3))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.trigger_work_item_transition(
-                                            item_id_drop.clone(),
-                                            "dropped_by_user",
-                                            None,
-                                        );
-                                    }))
-                                    .child("제외"),
+                                    .text_color(if is_pending {
+                                        rgb(palette.fg4)
+                                    } else {
+                                        rgb(palette.fg2)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            if this.work_item_pending_ids.contains(&item_id_more) {
+                                                return;
+                                            }
+                                            this.context_menu = None;
+                                            this.model_picker.close();
+                                            let already_open = this
+                                                .work_item_menu
+                                                .as_ref()
+                                                .is_some_and(|m| m.item_id == item_id_more);
+                                            if already_open {
+                                                this.work_item_menu = None;
+                                            } else {
+                                                this.work_item_menu = Some(WorkItemMenuTarget {
+                                                    item_id: item_id_more.clone(),
+                                                    title: item_title_more.clone(),
+                                                    status: item_status_more.clone(),
+                                                    revision: item_revision,
+                                                    position: event.position,
+                                                });
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("더 보기"),
                             );
+                        }
                         row = row.child(row_actions);
                     }
                     list_col = list_col.child(row);
@@ -3048,10 +4288,28 @@ impl ThreadPane {
                 let list_viewport = render_block_scroll_viewport(
                     "thread-work-items-scroll",
                     &self.work_items_scroll_handle,
-                    probe_div_children(child_probe, "work-items-rows", list_col),
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S1U))
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg3))
+                                .child(
+                                    "긴 대화나 요약 뒤에도 남은 작업이 빠지지 않도록 자동 유지합니다.",
+                                ),
+                        )
+                        .child(probe_div_children(
+                            child_probe,
+                            "work-items-rows",
+                            list_col,
+                        )),
                 )
                 .flex_none()
-                .max_h(px(WORK_ITEMS_LIST_MAX_H_PX));
+                .max_h(px(viewport_max_h));
                 card = card.child(probe_div_children(
                     child_probe,
                     "work-items-viewport",
@@ -3450,6 +4708,7 @@ impl ThreadPane {
         self.followup_state.clear();
         self.collapsed_inline_reports.clear();
         self.list_state.reset(0);
+        self.login_again.clear_sessions();
         self.reset_working_tracking();
     }
 
@@ -3849,7 +5108,7 @@ impl ThreadPane {
     }
 
     pub(crate) fn active_slash_popup(&self) -> Option<(Range<usize>, Vec<SlashSuggestion>, usize)> {
-        if self.composer.is_composing() || (self.search_open && self.search_focused) {
+        if self.composer.is_composing() || self.in_secondary_input() {
             return None;
         }
         let cursor_byte = self.composer.selected_range().end;
@@ -3892,10 +5151,7 @@ impl ThreadPane {
     }
 
     fn active_mention_popup(&self) -> Option<(Range<usize>, Vec<BotMentionCandidate>, usize)> {
-        if self.sending()
-            || self.composer.is_composing()
-            || (self.search_open && self.search_focused)
-        {
+        if self.sending() || self.composer.is_composing() || self.in_secondary_input() {
             return None;
         }
         let cursor_byte = self.composer.selected_range().end;
@@ -4386,6 +5642,9 @@ impl ThreadPane {
         self.collapsed_inline_reports.clear();
         self.pending_approvals.clear();
         self.folded_approvals.clear();
+        self.work_items.clear();
+        self.work_items_session_id = None;
+        self.reset_work_items_session_ui_state();
         if let Ok(mut cache) = self.streaming_md_cache.lock() {
             cache.clear();
         }
@@ -4411,6 +5670,7 @@ impl ThreadPane {
             .retain(|s| s != DRAFT_A2UI_SCOPE);
         self.has_pending_user_question = false;
         self.followup_state.clear();
+        self.login_again.clear_sessions();
         self.reset_working_tracking();
     }
 
@@ -4424,6 +5684,7 @@ impl ThreadPane {
 
     fn write_composer_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.search_focused = false;
+        self.work_item_active_field = None;
         self.composer.clear();
         self.composer.replace_text_in_range(None, text);
         self.composer_scroll_y = px(0.0);
@@ -4851,8 +6112,10 @@ impl ThreadPane {
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.work_item_menu = None;
         self.model_picker.close();
         self.search_focused = false;
+        self.work_item_active_field = None;
         self.text_selection.borrow_mut().clear();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
@@ -4884,6 +6147,7 @@ impl ThreadPane {
             self.collapsed_inline_reports.clear();
             self.work_items.clear();
             self.work_items_session_id = None;
+            self.reset_work_items_session_ui_state();
             self.session_context_usage = None;
             self.context_panel_expanded = false;
             self.compaction_policy_pending = false;
@@ -4903,6 +6167,7 @@ impl ThreadPane {
             self.last_a2ui_submit = None;
             self.has_pending_user_question = false;
             self.followup_state.clear();
+            self.login_again.clear_sessions();
             self.reset_working_tracking();
         }
         self.loading = true;
@@ -5347,6 +6612,15 @@ impl ThreadPane {
     }
 
     fn active_composer(&self) -> &ComposerBuffer {
+        if self.in_work_item_form() {
+            match self.work_item_active_field {
+                Some(WorkItemDraftField::Title) => return &self.work_item_title_composer,
+                Some(WorkItemDraftField::Constraint) => {
+                    return &self.work_item_constraint_composer;
+                }
+                None => {}
+            }
+        }
         if self.search_open && self.search_focused {
             &self.search_composer
         } else {
@@ -5355,6 +6629,15 @@ impl ThreadPane {
     }
 
     fn active_composer_mut(&mut self) -> &mut ComposerBuffer {
+        if self.in_work_item_form() {
+            match self.work_item_active_field {
+                Some(WorkItemDraftField::Title) => return &mut self.work_item_title_composer,
+                Some(WorkItemDraftField::Constraint) => {
+                    return &mut self.work_item_constraint_composer;
+                }
+                None => {}
+            }
+        }
         if self.search_open && self.search_focused {
             &mut self.search_composer
         } else {
@@ -5470,7 +6753,9 @@ impl ThreadPane {
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dictation = None;
         self.context_menu = None;
+        self.work_item_menu = None;
         self.model_picker.close();
+        self.work_item_active_field = None;
         self.search_open = true;
         self.search_focused = true;
         self.focus_handle.focus(window);
@@ -5488,8 +6773,10 @@ impl ThreadPane {
             return;
         }
         self.context_menu = None;
+        self.work_item_menu = None;
         self.model_picker.close();
         self.search_focused = false;
+        self.work_item_active_field = None;
         self.composer.replace_text_in_range(None, &excerpt);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
@@ -5528,12 +6815,16 @@ impl ThreadPane {
         if self.text_selection.borrow().has_selection() {
             return;
         }
+        if self.in_work_item_form() && self.work_item_create_in_flight {
+            return;
+        }
+        let in_secondary = self.in_secondary_input();
         let in_search = self.search_open && self.search_focused;
         if let Some(cut) = self.active_composer_mut().cut_selected() {
             cx.write_to_clipboard(ClipboardItem::new_string(cut));
             if in_search {
                 self.sync_search_list();
-            } else {
+            } else if !in_secondary {
                 self.reset_mention_nav();
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             }
@@ -5769,6 +7060,9 @@ impl ThreadPane {
     }
 
     fn dispatch_send(&mut self, intent: Arc<SendIntent>, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.session_id.clone() {
+            self.login_again.expired(&session_id);
+        }
         let now = Instant::now();
         self.error_message = None;
         self.working_started_at = Some(now);
@@ -5864,7 +7158,10 @@ impl ThreadPane {
     }
 
     pub fn is_any_composer_composing(&self) -> bool {
-        self.composer.is_composing() || self.search_composer.is_composing()
+        self.composer.is_composing()
+            || self.search_composer.is_composing()
+            || self.work_item_title_composer.is_composing()
+            || self.work_item_constraint_composer.is_composing()
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -5900,15 +7197,15 @@ impl ThreadPane {
             return;
         }
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
-            let in_search = self.search_open && self.search_focused;
-            if !in_search
+            let in_secondary = self.in_secondary_input();
+            if !in_secondary
                 && !ks.modifiers.shift
                 && !ks.modifiers.alt
                 && ks.key.eq_ignore_ascii_case("u")
             {
                 self.open_attachment_picker(cx);
                 cx.stop_propagation();
-            } else if !in_search && !ks.modifiers.alt && !self.composer.is_composing() {
+            } else if !in_secondary && !ks.modifiers.alt && !self.composer.is_composing() {
                 match ks.key.as_str() {
                     "left" => {
                         self.composer
@@ -5939,6 +7236,103 @@ impl ThreadPane {
                 }
             }
             return;
+        }
+        if self.in_work_item_form() {
+            let active_field = self
+                .work_item_active_field
+                .unwrap_or(WorkItemDraftField::Title);
+            let composing = self.active_composer().is_composing();
+            let in_flight = self.work_item_create_in_flight;
+            match ks.key.as_str() {
+                "escape" => {
+                    if composing {
+                        return;
+                    }
+                    self.work_item_active_field = None;
+                    self.work_item_add_open = false;
+                    self.work_item_create_error = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "tab" => {
+                    if composing {
+                        return;
+                    }
+                    self.work_item_active_field = Some(match active_field {
+                        WorkItemDraftField::Title => WorkItemDraftField::Constraint,
+                        WorkItemDraftField::Constraint => WorkItemDraftField::Title,
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" => {
+                    if composing {
+                        return;
+                    }
+                    self.submit_new_work_item(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "backspace" => {
+                    if composing || in_flight {
+                        return;
+                    }
+                    if self.active_composer_mut().backspace() {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "delete" => {
+                    if composing || in_flight {
+                        return;
+                    }
+                    if self.active_composer_mut().delete() {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "left" => {
+                    if composing {
+                        return;
+                    }
+                    self.active_composer_mut().move_left();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "right" => {
+                    if composing {
+                        return;
+                    }
+                    self.active_composer_mut().move_right();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "home" => {
+                    if composing {
+                        return;
+                    }
+                    self.active_composer_mut().move_home();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "end" => {
+                    if composing {
+                        return;
+                    }
+                    self.active_composer_mut().move_end();
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                _ => return,
+            }
         }
         if self.search_open && self.search_focused {
             match ks.key.as_str() {
@@ -6163,7 +7557,7 @@ impl ThreadPane {
                     cx.stop_propagation();
                     return;
                 }
-                if self.context_menu.take().is_some() {
+                if self.work_item_menu.take().is_some() || self.context_menu.take().is_some() {
                     cx.stop_propagation();
                     cx.notify();
                 } else if self.search_open {
@@ -6283,6 +7677,16 @@ impl ThreadPane {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
+        if self.in_work_item_form() {
+            if !self.work_item_create_in_flight
+                && let Some(text) = item.text()
+            {
+                self.active_composer_mut()
+                    .replace_text_in_range(None, &text.replace('\n', " "));
+                cx.notify();
+            }
+            return;
+        }
         if self.search_open && self.search_focused {
             if let Some(text) = item.text() {
                 self.search_composer
@@ -6318,8 +7722,10 @@ impl ThreadPane {
 
     fn on_mouse_down(&mut self, _: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.work_item_menu = None;
         self.model_picker.close();
         self.search_focused = false;
+        self.work_item_active_field = None;
         self.text_selection.borrow_mut().clear();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
@@ -6368,7 +7774,7 @@ impl EntityInputHandler for ThreadPane {
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.active_composer_mut().unmark_text();
-        if !(self.search_open && self.search_focused) {
+        if !self.in_secondary_input() {
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         }
         cx.notify();
@@ -6381,7 +7787,12 @@ impl EntityInputHandler for ThreadPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.search_open && self.search_focused {
+        if self.in_work_item_form() {
+            if self.can_mutate_work_items() && !self.work_item_create_in_flight {
+                self.active_composer_mut()
+                    .replace_text_in_range(range_utf16, &text.replace('\n', " "));
+            }
+        } else if self.search_open && self.search_focused {
             self.search_composer
                 .replace_text_in_range(range_utf16, &text.replace('\n', " "));
             self.sync_search_list();
@@ -6402,7 +7813,15 @@ impl EntityInputHandler for ThreadPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.search_open && self.search_focused {
+        if self.in_work_item_form() {
+            if self.can_mutate_work_items() && !self.work_item_create_in_flight {
+                self.active_composer_mut().replace_and_mark_text_in_range(
+                    range_utf16,
+                    &new_text.replace('\n', " "),
+                    new_selected_range,
+                );
+            }
+        } else if self.search_open && self.search_focused {
             self.search_composer.replace_and_mark_text_in_range(
                 range_utf16,
                 &new_text.replace('\n', " "),
@@ -6445,7 +7864,7 @@ impl EntityInputHandler for ThreadPane {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        if self.search_open && self.search_focused {
+        if self.in_secondary_input() {
             return None;
         }
         let utf8 = self.composer_hit_test_utf8(point);
@@ -6683,8 +8102,10 @@ impl gpui::Element for ComposerInputHook {
             }
             pane_down.update(cx, |pane, cx| {
                 pane.context_menu = None;
+                pane.work_item_menu = None;
                 pane.model_picker.close();
                 pane.search_focused = false;
+                pane.work_item_active_field = None;
                 pane.text_selection.borrow_mut().clear();
                 let offset = pane.composer_hit_test_utf8(event.position);
                 pane.composer_drag.begin_click(
@@ -7745,7 +9166,7 @@ impl Render for ThreadPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.text_selection.borrow_mut().begin_frame();
         let is_focused = self.focus_handle.is_focused(window);
-        let composer_focused = is_focused && !self.search_focused;
+        let composer_focused = is_focused && !self.search_focused && !self.in_work_item_form();
         let palette = ThemePalette::for_mode(self.theme_mode);
         let item_count = self.visible_item_count();
         if !self.is_search_filtering() && self.is_following_latest() {
@@ -7930,6 +9351,8 @@ impl Render for ThreadPane {
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
+                                    this.work_item_active_field = None;
+                                    this.work_item_menu = None;
                                     this.search_focused = true;
                                     this.focus_handle.focus(window);
                                     cx.notify();
@@ -8031,7 +9454,7 @@ impl Render for ThreadPane {
             );
         }
 
-        if let Some(work_items_bar) = self.render_work_items_checklist_bar(palette, cx) {
+        if let Some(work_items_bar) = self.render_work_items_checklist_bar(window, palette, cx) {
             root = root.child(work_items_bar);
         }
 
@@ -8452,7 +9875,7 @@ impl Render for ThreadPane {
         } else {
             (None, root.child(body))
         };
-        if let Some(working_card) = self.build_working_card_data(Instant::now())
+        if let Some(mut working_card) = self.build_working_card_data(Instant::now())
             && working_card_dismiss_key(&working_card, &self.items)
                 .as_deref()
                 .is_none_or(|key| self.working_dismissed_note_key.as_deref() != Some(key))
@@ -8464,9 +9887,17 @@ impl Render for ThreadPane {
                 cx.entity().clone(),
                 captured_provider,
             );
-            if !has_relogin_target {
+            let login = self.login_again_view(&working_card);
+            if let Some(view) = &login {
+                working_card.note = None;
+                callbacks.on_relogin = None;
+                if view.signed_in {
+                    callbacks.on_retry = None;
+                }
+            } else if !has_relogin_target {
                 callbacks.on_relogin = None;
             }
+            let login = login.map(|view| self.render_login_again(view, palette, cx));
             root = root.child(
                 div()
                     .w_full()
@@ -8479,7 +9910,8 @@ impl Render for ThreadPane {
                         &callbacks,
                         palette,
                         false,
-                    ))),
+                    )))
+                    .children(login.map(centered_reading_row)),
             );
         }
         if let Some(detail) = selected_detail {
@@ -8867,7 +10299,7 @@ impl Render for ThreadPane {
             )
             .children(tray.filter(|_| self.dictation.is_none()))
             .child(if let Some(session) = &self.dictation {
-                self.dictation_toolbar(session, layout, palette, cx)
+                dictation::toolbar(self, session, layout, palette, cx)
             } else {
                 let extra = (crate::theme::voice_toolbar::CONTROL - layout.button()) / 2.0;
                 let pad = if narrow {
@@ -9013,7 +10445,7 @@ impl Render for ThreadPane {
                                 },
                             )
                             .when(!lookup && self.can_dictate(), |bar| {
-                                bar.child(self.microphone(layout, palette, cx))
+                                bar.child(dictation::microphone(layout, palette, cx))
                             })
                             .child(
                                 if should_render_thread_composer_stop(
@@ -9505,6 +10937,66 @@ impl Render for ThreadPane {
                 )
                 .with_priority(1),
             );
+        }
+
+        if let Some(menu) = self.work_item_menu.clone()
+            && self.can_mutate_work_items()
+        {
+            let transitions = work_item_more_menu_transitions(&menu.status);
+            if !transitions.is_empty() {
+                let pane_entity = cx.entity().clone();
+                let subtitle = match menu.status.as_str() {
+                    "verified_done" => "끝난 할 일",
+                    "dropped_by_user" => "제외한 할 일",
+                    _ => "상태 바꾸기",
+                };
+                let mut popover = context_menu_container("work-item-more-menu", palette)
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.work_item_menu = None;
+                        cx.notify();
+                    }))
+                    .child(context_menu_header(
+                        menu.title.clone(),
+                        Some(subtitle.to_string()),
+                        palette,
+                    ));
+                for (target_status, label) in transitions {
+                    let p = pane_entity.clone();
+                    let target_id = menu.item_id.clone();
+                    let target_rev = menu.revision;
+                    let next_status = *target_status;
+                    let item_el_id = ElementId::Name(SharedString::from(format!(
+                        "work-item-menu-{next_status}"
+                    )));
+                    popover = popover.child(context_menu_item(
+                        item_el_id,
+                        *label,
+                        None,
+                        palette,
+                        move |_, cx| {
+                            p.update(cx, |this, cx| {
+                                this.work_item_menu = None;
+                                this.trigger_work_item_transition(
+                                    target_id.clone(),
+                                    next_status,
+                                    None,
+                                    target_rev,
+                                );
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+                out = out.child(
+                    deferred(
+                        anchored()
+                            .position(menu.position)
+                            .snap_to_window_with_margin(px(space::S2U))
+                            .child(popover),
+                    )
+                    .with_priority(1),
+                );
+            }
         }
 
         if self.model_picker.model_picker_open
@@ -14271,6 +15763,8 @@ mod tests {
                     verbatim_constraint: constraint.map(ToString::to_string),
                     status: status.to_string(),
                     evidence_ref: None,
+                    done_report: None,
+                    revision: 1,
                     created_at: "2026-12-04T00:00:00Z".to_string(),
                     updated_at: "2026-12-04T00:00:00Z".to_string(),
                 }
@@ -14456,6 +15950,8 @@ mod tests {
             verbatim_constraint: None,
             status: status.to_string(),
             evidence_ref: (status == "verified_done").then(|| "ok".to_string()),
+            done_report: None,
+            revision: 1,
             created_at: "2026-12-04T00:00:00Z".to_string(),
             updated_at: "2026-12-04T00:00:00Z".to_string(),
         };
@@ -14506,6 +16002,552 @@ mod tests {
         let all_closed = vec![make("c1", "verified_done"), make("c2", "dropped_by_user")];
         assert!(filter_displayed_work_items(&all_closed, false).is_empty());
         assert_eq!(filter_displayed_work_items(&all_closed, true).len(), 2);
+    }
+
+    #[test]
+    fn work_items_revision_conflict_refreshes_without_overwriting_and_keeps_korean_reason() {
+        let initial_marker = WorkItemsOrderMarker {
+            ledger_seq: Some(10),
+            request_seq: None,
+        };
+        let (conflict_effect, conflict_order) =
+            evaluate_work_items_update(WorkItemsUpdateInput {
+                order: Some(initial_marker),
+                current_items: &[],
+                prev_item_req_seq: None,
+                in_flight_create_key: None,
+                kind: WorkItemsUpdateKind::Transition,
+                request_seq: 1,
+                target_item_id: Some("wi-1"),
+                idempotency_key: None,
+                result: Err(WorkItemOpError {
+                    message: "다른 기기나 AI가 먼저 이 할 일을 바꿨어요. 최신 목록을 다시 불러왔으니 확인한 뒤 다시 눌러 주세요."
+                        .to_string(),
+                    code: Some("work_item_revision_conflict".to_string()),
+                    is_revision_conflict: true,
+                    is_read_only_device: false,
+                }),
+            });
+        assert!(conflict_effect.needs_conflict_refresh);
+        assert!(!conflict_effect.applied);
+        assert_eq!(conflict_effect.remove_pending_id.as_deref(), Some("wi-1"));
+        assert!(matches!(
+            &conflict_effect.work_items_error,
+            WorkItemsErrorUpdate::Set { message, item_id }
+                if message.contains("다른 기기나 AI가 먼저")
+                    && item_id.as_deref() == Some("wi-1")
+        ));
+        assert!(conflict_order.is_none());
+        assert_eq!(
+            conflict_effect
+                .record_item_req_seq
+                .as_ref()
+                .map(|(id, seq)| (id.as_str(), *seq)),
+            Some(("wi-1", 1))
+        );
+
+        let fresh = vec![SessionWorkItem {
+            id: "wi-1".to_string(),
+            session_id: "sess-conflict".to_string(),
+            project_id: None,
+            origin_turn_seq: 1,
+            title: "충돌 확인".to_string(),
+            verbatim_constraint: None,
+            status: "blocked".to_string(),
+            evidence_ref: None,
+            done_report: None,
+            revision: 2,
+            created_at: "2026-12-25T00:00:00Z".to_string(),
+            updated_at: "2026-12-25T00:01:00Z".to_string(),
+        }];
+        let (refresh_effect, refresh_order) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(initial_marker),
+            current_items: &[],
+            prev_item_req_seq: None,
+            in_flight_create_key: None,
+            kind: WorkItemsUpdateKind::ConflictRefresh,
+            request_seq: 2,
+            target_item_id: None,
+            idempotency_key: None,
+            result: Ok((fresh, None)),
+        });
+        assert!(!refresh_effect.needs_conflict_refresh);
+        assert!(refresh_effect.applied);
+        assert_eq!(refresh_effect.work_items_error, WorkItemsErrorUpdate::Keep);
+        let (after_refresh_marker, maybe_items) = refresh_order.expect("fresh order applied");
+        let refreshed_items = maybe_items.expect("fresh items applied");
+        assert_eq!(refreshed_items[0].status, "blocked");
+        assert_eq!(refreshed_items[0].revision, 2);
+
+        let (create_ro_effect, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(after_refresh_marker),
+            current_items: &refreshed_items,
+            prev_item_req_seq: None,
+            in_flight_create_key: Some("k-ro"),
+            kind: WorkItemsUpdateKind::Create,
+            request_seq: 3,
+            target_item_id: None,
+            idempotency_key: Some("k-ro"),
+            result: Err(WorkItemOpError {
+                message: "이 기기는 읽기 전용이라 할 일을 넣거나 바꿀 수 없어요.".to_string(),
+                code: Some("forbidden".to_string()),
+                is_revision_conflict: false,
+                is_read_only_device: true,
+            }),
+        });
+        assert!(create_ro_effect.lock_device_read_only);
+        assert!(create_ro_effect.clear_create_in_flight);
+        assert!(!create_ro_effect.clear_create_draft);
+        assert!(matches!(
+            &create_ro_effect.work_items_error,
+            WorkItemsErrorUpdate::Set { message, item_id }
+                if message.contains("읽기 전용") && item_id.is_none()
+        ));
+    }
+
+    #[test]
+    fn work_items_idempotency_key_reuses_same_draft_and_rotates_on_change_or_success() {
+        let mut draft_key = None;
+        let first = resolve_work_item_idempotency_key(&mut draft_key, "제목", "조건", || {
+            "wi-first".to_string()
+        });
+        let retry = resolve_work_item_idempotency_key(&mut draft_key, "제목", "조건", || {
+            "wi-should-not-use".to_string()
+        });
+        assert_eq!(first, "wi-first");
+        assert_eq!(retry, "wi-first");
+
+        let changed =
+            resolve_work_item_idempotency_key(&mut draft_key, "다른 제목", "조건", || {
+                "wi-second".to_string()
+            });
+        assert_eq!(changed, "wi-second");
+
+        draft_key = None;
+        let after_success =
+            resolve_work_item_idempotency_key(&mut draft_key, "다른 제목", "조건", || {
+                "wi-third".to_string()
+            });
+        assert_eq!(after_success, "wi-third");
+    }
+
+    #[test]
+    fn work_items_more_menu_and_history_formatting_cover_reopen_and_unknown_actor() {
+        assert_eq!(
+            work_item_more_menu_transitions("open"),
+            &[
+                ("in_progress", "진행 중으로 바꾸기"),
+                ("blocked", "막힘으로 바꾸기"),
+            ]
+        );
+        assert_eq!(
+            work_item_more_menu_transitions("verified_done"),
+            &[("open", "다시 열기")]
+        );
+        assert_eq!(
+            work_item_more_menu_transitions("dropped_by_user"),
+            &[("open", "다시 열기")]
+        );
+
+        let entry = SessionWorkItemHistoryEntry {
+            id: 1,
+            session_id: "s-1".to_string(),
+            work_item_id: "wi-1".to_string(),
+            revision: 2,
+            action: "transitioned".to_string(),
+            actor: "custom_actor".to_string(),
+            from_status: Some("verified_done".to_string()),
+            to_status: "open".to_string(),
+            title: "다시 열 항목".to_string(),
+            assignee: None,
+            depends_on: Vec::new(),
+            verbatim_constraint: None,
+            evidence_ref: None,
+            idempotency_key: None,
+            created_at: "2026-12-25T05:00:00Z".to_string(),
+        };
+        let (_, summary, actor) = format_work_item_history_entry_ko(&entry);
+        assert_eq!(summary, "다시 열 항목: 완료 → 대기");
+        assert_eq!(actor, "custom_actor");
+    }
+
+    #[test]
+    fn work_items_done_report_formatting_handles_present_and_blank_evidence() {
+        let mut item = SessionWorkItem {
+            id: "wi-dr".to_string(),
+            session_id: "s-1".to_string(),
+            project_id: None,
+            origin_turn_seq: 1,
+            title: "보고 확인".to_string(),
+            verbatim_constraint: None,
+            status: "in_progress".to_string(),
+            evidence_ref: None,
+            done_report: None,
+            revision: 2,
+            created_at: "2026-12-27T04:00:00Z".to_string(),
+            updated_at: "2026-12-27T04:00:00Z".to_string(),
+        };
+        assert!(format_work_item_done_report_ko(&item).is_none());
+
+        item.done_report = Some(desk_protocol::SessionWorkItemDoneReport {
+            evidence: "   ".to_string(),
+            reported_at: "2026-12-27T04:05:00Z".to_string(),
+        });
+        assert!(format_work_item_done_report_ko(&item).is_none());
+
+        item.done_report = Some(desk_protocol::SessionWorkItemDoneReport {
+            evidence: "cargo test 통과".to_string(),
+            reported_at: "2026-12-27T04:05:00Z".to_string(),
+        });
+        let formatted = format_work_item_done_report_ko(&item).expect("done report line");
+        assert!(formatted.starts_with("AI 완료 보고"));
+        assert!(formatted.contains("cargo test 통과"));
+    }
+
+    #[test]
+    fn work_items_evaluate_update_guards_create_draft_per_item_conflicts_and_stale_get_revisions() {
+        let latest_marker = WorkItemsOrderMarker {
+            ledger_seq: Some(12),
+            request_seq: Some(5),
+        };
+        let current_items = vec![SessionWorkItem {
+            id: "wi-a".to_string(),
+            session_id: "s-1".to_string(),
+            project_id: None,
+            origin_turn_seq: 1,
+            title: "최신 항목".to_string(),
+            verbatim_constraint: None,
+            status: "blocked".to_string(),
+            evidence_ref: None,
+            done_report: None,
+            revision: 3,
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            updated_at: "2026-12-27T00:01:00Z".to_string(),
+        }];
+
+        let (cross_item_conflict, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(latest_marker),
+            current_items: &current_items,
+            prev_item_req_seq: None,
+            in_flight_create_key: None,
+            kind: WorkItemsUpdateKind::Transition,
+            request_seq: 4,
+            target_item_id: Some("wi-a"),
+            idempotency_key: None,
+            result: Err(WorkItemOpError {
+                message: "item A conflict".to_string(),
+                code: Some("work_item_revision_conflict".to_string()),
+                is_revision_conflict: true,
+                is_read_only_device: false,
+            }),
+        });
+        assert!(cross_item_conflict.needs_conflict_refresh);
+        assert_eq!(
+            cross_item_conflict.work_items_error,
+            WorkItemsErrorUpdate::Set {
+                message: "item A conflict".to_string(),
+                item_id: Some("wi-a".to_string()),
+            }
+        );
+        assert_eq!(
+            cross_item_conflict
+                .record_item_req_seq
+                .as_ref()
+                .map(|(id, seq)| (id.as_str(), *seq)),
+            Some(("wi-a", 4))
+        );
+
+        let (stale_same_item_err, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(latest_marker),
+            current_items: &current_items,
+            prev_item_req_seq: Some(6),
+            in_flight_create_key: None,
+            kind: WorkItemsUpdateKind::Transition,
+            request_seq: 4,
+            target_item_id: Some("wi-a"),
+            idempotency_key: None,
+            result: Err(WorkItemOpError {
+                message: "stale same-item conflict".to_string(),
+                code: Some("work_item_revision_conflict".to_string()),
+                is_revision_conflict: true,
+                is_read_only_device: false,
+            }),
+        });
+        assert!(!stale_same_item_err.needs_conflict_refresh);
+        assert_eq!(
+            stale_same_item_err.work_items_error,
+            WorkItemsErrorUpdate::Keep
+        );
+        assert_eq!(
+            stale_same_item_err.remove_pending_id.as_deref(),
+            Some("wi-a")
+        );
+
+        let (mismatched_create_ok, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(latest_marker),
+            current_items: &current_items,
+            prev_item_req_seq: None,
+            in_flight_create_key: Some("k-new-draft"),
+            kind: WorkItemsUpdateKind::Create,
+            request_seq: 6,
+            target_item_id: None,
+            idempotency_key: Some("k-old-a-b-a"),
+            result: Ok((current_items.clone(), Some(13))),
+        });
+        assert!(mismatched_create_ok.applied);
+        assert!(!mismatched_create_ok.clear_create_in_flight);
+        assert!(!mismatched_create_ok.clear_create_draft);
+        assert!(!mismatched_create_ok.clear_create_key);
+
+        let (mismatched_create_err, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(latest_marker),
+            current_items: &current_items,
+            prev_item_req_seq: None,
+            in_flight_create_key: Some("k-new-draft"),
+            kind: WorkItemsUpdateKind::Create,
+            request_seq: 7,
+            target_item_id: None,
+            idempotency_key: Some("k-old-a-b-a"),
+            result: Err(WorkItemOpError {
+                message: "old read only".to_string(),
+                code: Some("forbidden".to_string()),
+                is_revision_conflict: false,
+                is_read_only_device: true,
+            }),
+        });
+        assert!(!mismatched_create_err.clear_create_in_flight);
+        assert!(!mismatched_create_err.lock_device_read_only);
+        assert!(mismatched_create_err.create_error.is_none());
+
+        let (idemp_err_effect, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(latest_marker),
+            current_items: &current_items,
+            prev_item_req_seq: None,
+            in_flight_create_key: Some("k-current"),
+            kind: WorkItemsUpdateKind::Create,
+            request_seq: 8,
+            target_item_id: None,
+            idempotency_key: Some("k-current"),
+            result: Err(WorkItemOpError {
+                message: "idempotency mismatch".to_string(),
+                code: Some("work_item_idempotency_conflict".to_string()),
+                is_revision_conflict: false,
+                is_read_only_device: false,
+            }),
+        });
+        assert!(idemp_err_effect.clear_create_in_flight);
+        assert!(idemp_err_effect.clear_create_key);
+        assert!(!idemp_err_effect.clear_create_draft);
+        assert_eq!(
+            idemp_err_effect.create_error.as_deref(),
+            Some("idempotency mismatch")
+        );
+
+        let mut older_item = current_items[0].clone();
+        older_item.revision = 2;
+        assert!(!should_apply_work_items_update_with_items(
+            Some(latest_marker),
+            WorkItemsOrderMarker {
+                ledger_seq: None,
+                request_seq: Some(6),
+            },
+            &current_items,
+            &[older_item],
+        ));
+        assert!(should_apply_work_items_update_with_items(
+            Some(latest_marker),
+            WorkItemsOrderMarker {
+                ledger_seq: None,
+                request_seq: Some(6),
+            },
+            &current_items,
+            &current_items,
+        ));
+        let mut created_item = current_items[0].clone();
+        created_item.id = "wi-new".to_string();
+        created_item.revision = 1;
+        let with_created = vec![current_items[0].clone(), created_item];
+        let no_ledger_marker = WorkItemsOrderMarker {
+            ledger_seq: None,
+            request_seq: Some(4),
+        };
+        assert!(!should_apply_work_items_update_with_items(
+            Some(no_ledger_marker),
+            WorkItemsOrderMarker {
+                ledger_seq: None,
+                request_seq: Some(5),
+            },
+            &with_created,
+            &current_items,
+        ));
+        let mut regressed_no_ledger = current_items[0].clone();
+        regressed_no_ledger.revision = 2;
+        assert!(!should_apply_work_items_update_with_items(
+            Some(no_ledger_marker),
+            WorkItemsOrderMarker {
+                ledger_seq: None,
+                request_seq: Some(5),
+            },
+            &current_items,
+            &[regressed_no_ledger],
+        ));
+    }
+
+    #[test]
+    fn work_items_error_banner_scoped_to_item_and_cleared_only_on_matching_success_or_load() {
+        let wi_a = SessionWorkItem {
+            id: "wi-a".to_string(),
+            session_id: "s-err".to_string(),
+            project_id: None,
+            origin_turn_seq: 1,
+            title: "항목 A".to_string(),
+            verbatim_constraint: None,
+            status: "open".to_string(),
+            evidence_ref: None,
+            done_report: None,
+            revision: 1,
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            updated_at: "2026-12-27T00:00:00Z".to_string(),
+        };
+        let mut wi_b = wi_a.clone();
+        wi_b.id = "wi-b".to_string();
+        wi_b.title = "항목 B".to_string();
+        let initial = vec![wi_a.clone(), wi_b.clone()];
+        let mut wi_b_done = wi_b.clone();
+        wi_b_done.status = "verified_done".to_string();
+        wi_b_done.revision = 2;
+        let mut wi_a_retry_ok = wi_a.clone();
+        wi_a_retry_ok.status = "in_progress".to_string();
+        wi_a_retry_ok.revision = 2;
+
+        let mut cur_err = None;
+        let mut cur_item = None;
+        let (err_a, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(WorkItemsOrderMarker {
+                ledger_seq: Some(1),
+                request_seq: Some(1),
+            }),
+            current_items: &initial,
+            prev_item_req_seq: None,
+            in_flight_create_key: None,
+            kind: WorkItemsUpdateKind::Transition,
+            request_seq: 2,
+            target_item_id: Some("wi-a"),
+            idempotency_key: None,
+            result: Err(WorkItemOpError {
+                message: "항목 A 409 충돌".to_string(),
+                code: Some("work_item_revision_conflict".to_string()),
+                is_revision_conflict: true,
+                is_read_only_device: false,
+            }),
+        });
+        apply_work_items_error_update(&mut cur_err, &mut cur_item, err_a.work_items_error);
+        assert_eq!(cur_err.as_deref(), Some("항목 A 409 충돌"));
+        assert_eq!(cur_item.as_deref(), Some("wi-a"));
+
+        let (ok_b, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(WorkItemsOrderMarker {
+                ledger_seq: Some(1),
+                request_seq: Some(2),
+            }),
+            current_items: &initial,
+            prev_item_req_seq: None,
+            in_flight_create_key: None,
+            kind: WorkItemsUpdateKind::Transition,
+            request_seq: 3,
+            target_item_id: Some("wi-b"),
+            idempotency_key: None,
+            result: Ok((vec![wi_a.clone(), wi_b_done.clone()], Some(2))),
+        });
+        apply_work_items_error_update(&mut cur_err, &mut cur_item, ok_b.work_items_error);
+        assert_eq!(cur_err.as_deref(), Some("항목 A 409 충돌"));
+        assert_eq!(cur_item.as_deref(), Some("wi-a"));
+
+        let (ok_create, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(WorkItemsOrderMarker {
+                ledger_seq: Some(2),
+                request_seq: Some(3),
+            }),
+            current_items: &[wi_a.clone(), wi_b_done.clone()],
+            prev_item_req_seq: None,
+            in_flight_create_key: Some("k-c"),
+            kind: WorkItemsUpdateKind::Create,
+            request_seq: 4,
+            target_item_id: None,
+            idempotency_key: Some("k-c"),
+            result: Ok((vec![wi_a.clone(), wi_b_done.clone()], Some(3))),
+        });
+        apply_work_items_error_update(&mut cur_err, &mut cur_item, ok_create.work_items_error);
+        assert_eq!(cur_err.as_deref(), Some("항목 A 409 충돌"));
+
+        let mut pending_ids = HashSet::new();
+        apply_work_item_transition_start(
+            &mut pending_ids,
+            &mut cur_err,
+            &mut cur_item,
+            "wi-a".to_string(),
+        );
+        assert!(pending_ids.contains("wi-a"));
+        assert_eq!(cur_err.as_deref(), Some("항목 A 409 충돌"));
+        assert_eq!(cur_item.as_deref(), Some("wi-a"));
+
+        let (ok_a, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(WorkItemsOrderMarker {
+                ledger_seq: Some(3),
+                request_seq: Some(4),
+            }),
+            current_items: &[wi_a.clone(), wi_b_done.clone()],
+            prev_item_req_seq: Some(2),
+            in_flight_create_key: None,
+            kind: WorkItemsUpdateKind::Transition,
+            request_seq: 5,
+            target_item_id: Some("wi-a"),
+            idempotency_key: None,
+            result: Ok((vec![wi_a_retry_ok.clone(), wi_b_done.clone()], Some(4))),
+        });
+        apply_work_items_error_update(&mut cur_err, &mut cur_item, ok_a.work_items_error);
+        assert!(cur_err.is_none());
+        assert!(cur_item.is_none());
+
+        let (err_a2, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(WorkItemsOrderMarker {
+                ledger_seq: Some(4),
+                request_seq: Some(5),
+            }),
+            current_items: &[wi_a_retry_ok.clone(), wi_b_done.clone()],
+            prev_item_req_seq: Some(5),
+            in_flight_create_key: None,
+            kind: WorkItemsUpdateKind::Transition,
+            request_seq: 6,
+            target_item_id: Some("wi-a"),
+            idempotency_key: None,
+            result: Err(WorkItemOpError {
+                message: "항목 A 재충돌".to_string(),
+                code: Some("work_item_revision_conflict".to_string()),
+                is_revision_conflict: true,
+                is_read_only_device: false,
+            }),
+        });
+        apply_work_items_error_update(&mut cur_err, &mut cur_item, err_a2.work_items_error);
+        assert_eq!(cur_err.as_deref(), Some("항목 A 재충돌"));
+
+        let (ok_load, _) = evaluate_work_items_update(WorkItemsUpdateInput {
+            order: Some(WorkItemsOrderMarker {
+                ledger_seq: Some(4),
+                request_seq: Some(6),
+            }),
+            current_items: &[wi_a_retry_ok.clone(), wi_b_done.clone()],
+            prev_item_req_seq: None,
+            in_flight_create_key: None,
+            kind: WorkItemsUpdateKind::Load,
+            request_seq: 7,
+            target_item_id: None,
+            idempotency_key: None,
+            result: Ok((vec![wi_a_retry_ok, wi_b_done], Some(5))),
+        });
+        apply_work_items_error_update(&mut cur_err, &mut cur_item, ok_load.work_items_error);
+        assert!(cur_err.is_none());
+        assert!(cur_item.is_none());
     }
 
     fn draft_file(name: &str) -> ComposerAttachment {

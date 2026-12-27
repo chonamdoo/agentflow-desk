@@ -264,7 +264,7 @@ struct LinkRequest {
 
 pub(crate) async fn link_connector(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     if let Err(response) = rt::require_connector_gate_open(ctx).await {
-        return rt::with_no_store(response);
+        return rt::with_no_store(*response);
     }
     if !matches!(ctx.ingress_mode, IngressMode::Local)
         || !crate::personal_access::is_install_owner(&ctx.as_batch2())

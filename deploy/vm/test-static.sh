@@ -126,8 +126,8 @@ assert_not_grep "provision.sh does not reference legacy afdesk-runner.service" '
 assert_not_grep "check-scope.sh does not reference legacy afdesk-runner.service" 'afdesk-runner\.service' "$SCRIPT_DIR/check-scope.sh"
 assert_not_grep "check-state-root.sh does not reference legacy afdesk-runner.service" 'afdesk-runner\.service' "$SCRIPT_DIR/check-state-root.sh"
 
-if python3 - "$SERVER_UNIT" <<'PY'
-import shlex, sys
+if python3 - "$SERVER_UNIT" "$SCRIPT_DIR/sudoers/afdesk-hostctl" <<'PY'
+import re, shlex, sys
 allowed_value_flags = {
     "--host", "--port", "--attach-port", "--token-file", "--version",
     "--host-mode", "--host-mode-file", "--instance-id", "--legacy-upstream",
@@ -136,25 +136,49 @@ allowed_value_flags = {
 }
 allowed_bool_flags = {"--headless-host"}
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    exec_lines = [l.strip() for l in fh if l.strip().startswith("ExecStart=")]
+    unit_text = fh.read()
+exec_lines = [l.strip() for l in unit_text.splitlines() if l.strip().startswith("ExecStart=")]
 assert len(exec_lines) == 1, f"expected 1 ExecStart line, got {len(exec_lines)}"
 tokens = shlex.split(exec_lines[0].split("=", 1)[1])
 assert tokens[0] == "/opt/afdesk/current/af-desk-server", f"unexpected binary: {tokens[0]}"
+parsed = {}
 idx = 1
 while idx < len(tokens):
     flag = tokens[idx]
     if flag in allowed_bool_flags:
+        parsed.setdefault(flag, []).append(True)
         idx += 1
     elif flag in allowed_value_flags:
         assert idx + 1 < len(tokens), f"missing value for {flag}"
+        parsed.setdefault(flag, []).append(tokens[idx + 1])
         idx += 2
     else:
         raise AssertionError(f"unsupported af-desk-server flag: {flag}")
+resume_cmds = parsed.get("--resume-cmd", [])
+assert len(resume_cmds) == 1, f"expected exactly 1 --resume-cmd, got {len(resume_cmds)}"
+assert "--legacy-upstream" not in parsed, "--resume-cmd cannot be combined with --legacy-upstream"
+resume_cmd = resume_cmds[0]
+assert resume_cmd, "--resume-cmd must not be empty"
+assert not re.search(r"[;&|`$><()\r\n'\"]", resume_cmd), f"unexpected shell syntax in --resume-cmd: {resume_cmd}"
+resume_tokens = shlex.split(resume_cmd)
+assert resume_tokens == ["/usr/bin/sudo", "-n", "/usr/local/sbin/afdesk-hostctl", "resume"], (
+    f"unexpected --resume-cmd tokens: {resume_tokens}"
+)
+target_cmd = " ".join(resume_tokens[2:])
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    sudoers_lines = [l.strip() for l in fh if l.strip() and not l.strip().startswith("#")]
+rule_lines = [l for l in sudoers_lines if not l.startswith("Defaults")]
+assert len(rule_lines) == 1 and "NOPASSWD:" in rule_lines[0]
+allowed_sudo_cmds = [c.strip() for c in rule_lines[0].split("NOPASSWD:", 1)[1].split(",")]
+assert target_cmd in allowed_sudo_cmds, f"--resume-cmd target '{target_cmd}' not in sudoers: {allowed_sudo_cmds}"
+assert not re.search(r"^(NoNewPrivileges|RestrictSUIDSGID|PrivateUsers)\s*=\s*(yes|true|1)\s*$", unit_text, re.M | re.I), (
+    "sandbox directive blocks sudo in --resume-cmd"
+)
 PY
 then
-  pass "server unit ExecStart flags match af-desk-server config.rs allowlist"
+  pass "server unit ExecStart flags and --resume-cmd match config.rs and sudoers"
 else
-  fail "server unit ExecStart flags match af-desk-server config.rs allowlist"
+  fail "server unit ExecStart flags and --resume-cmd match config.rs and sudoers"
 fi
 
 assert_grep "reconcile timer AccuracySec=1s" '^AccuracySec=1s$' "$RECON_TMR"

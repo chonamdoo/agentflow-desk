@@ -566,9 +566,7 @@ impl PartialEq for ProvenanceSigningKey {
 
 impl Drop for ProvenanceSigningKey {
     fn drop(&mut self) {
-        for byte in &mut self.secret {
-            *byte = 0;
-        }
+        self.secret.fill(0);
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }

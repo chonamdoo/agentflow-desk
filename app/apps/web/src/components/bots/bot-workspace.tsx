@@ -124,6 +124,7 @@ import { useNewSessionStore } from "@/stores/new-session";
 import { useUiStore } from "@/stores/ui";
 import { type BotPinnedSkillsState, fetchBotPinnedSkills } from "../agents/skill-sync-api";
 import { BotConnectorBindings } from "../channels/bot-connector-bindings";
+import { fetchBotChannelBindings } from "../channels/channels-api";
 import { unifiedConnectorsQuery } from "../channels/unified-connectors";
 import {
   AttachmentStrip,
@@ -263,6 +264,37 @@ interface ChecklistToggle {
 interface ChecklistServerState {
   readonly checklist: BotResultChecklistResponse | null;
   readonly failure: ChecklistFailure | null;
+}
+
+const BOT_ONBOARDING_DISMISSED_STORAGE_KEY = "afdesk.bot-onboarding-dismissed";
+
+function readDismissedOnboardingBotIds(): Readonly<Record<string, true>> {
+  try {
+    const raw = globalThis.sessionStorage?.getItem(BOT_ONBOARDING_DISMISSED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return {};
+    const out: Record<string, true> = {};
+    for (const item of parsed) {
+      if (typeof item === "string" && item.length > 0) {
+        out[item] = true;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeDismissedOnboardingBotIds(map: Readonly<Record<string, true>>): void {
+  try {
+    globalThis.sessionStorage?.setItem(
+      BOT_ONBOARDING_DISMISSED_STORAGE_KEY,
+      JSON.stringify(Object.keys(map)),
+    );
+  } catch {
+    return;
+  }
 }
 
 const BOT_CAPABILITIES_CHANGED_MESSAGE =
@@ -1506,6 +1538,105 @@ export function BotWorkspace({
   };
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [workflowsDisclosureOpen, setWorkflowsDisclosureOpen] = useState(false);
+  const onboardingScrollCleanupRef = useRef<(() => void) | null>(null);
+  const scrollInspectorTarget = useCallback((selector: string) => {
+    onboardingScrollCleanupRef.current?.();
+    const inspectorEl = inspectorRef.current;
+    if (!inspectorEl) return;
+    let active = true;
+    let observer: ResizeObserver | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const win = typeof globalThis.window !== "undefined" ? globalThis.window : null;
+    const stop = () => {
+      if (!active) return;
+      active = false;
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      observer?.disconnect();
+      observer = null;
+      inspectorEl.removeEventListener("wheel", stop);
+      inspectorEl.removeEventListener("touchstart", stop);
+      inspectorEl.removeEventListener("pointerdown", stop);
+      inspectorEl.removeEventListener("keydown", stop);
+      win?.removeEventListener("wheel", stop);
+      win?.removeEventListener("touchstart", stop);
+      if (onboardingScrollCleanupRef.current === stop) {
+        onboardingScrollCleanupRef.current = null;
+      }
+    };
+    const scrollNow = () => {
+      if (!inspectorEl.isConnected) {
+        stop();
+        return;
+      }
+      inspectorRef.current?.querySelector<HTMLElement>(selector)?.scrollIntoView?.({
+        block: "nearest",
+      });
+    };
+    const keepInView = () => {
+      if (!inspectorEl.isConnected) {
+        stop();
+        return;
+      }
+      const target = inspectorRef.current?.querySelector<HTMLElement>(selector);
+      if (!target) return;
+      const rect = target.getBoundingClientRect();
+      const vh = globalThis.innerHeight || 0;
+      const parentRect = inspectorRef.current?.getBoundingClientRect() ?? null;
+      const clipTop = parentRect ? Math.max(0, parentRect.top) : 0;
+      const clipBottom = parentRect && vh > 0 ? Math.min(vh, parentRect.bottom) : vh;
+      const visibleHeight = Math.min(rect.bottom, clipBottom) - Math.max(rect.top, clipTop);
+      if (clipBottom > clipTop && visibleHeight < Math.min(rect.height, 64)) {
+        target.scrollIntoView?.({ block: "nearest" });
+      }
+    };
+    onboardingScrollCleanupRef.current = stop;
+    inspectorEl.addEventListener("wheel", stop, { passive: true });
+    inspectorEl.addEventListener("touchstart", stop, { passive: true });
+    inspectorEl.addEventListener("pointerdown", stop, { passive: true });
+    inspectorEl.addEventListener("keydown", stop);
+    win?.addEventListener("wheel", stop, { passive: true });
+    win?.addEventListener("touchstart", stop, { passive: true });
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      globalThis.requestAnimationFrame(() => {
+        if (!active) return;
+        scrollNow();
+        globalThis.requestAnimationFrame(() => {
+          if (!active) return;
+          scrollNow();
+        });
+      });
+    } else {
+      scrollNow();
+    }
+    if (typeof globalThis.ResizeObserver === "function") {
+      observer = new globalThis.ResizeObserver(() => {
+        if (!active) return;
+        keepInView();
+      });
+      observer.observe(inspectorEl);
+      const overviewEl = inspectorEl.querySelector<HTMLElement>(
+        '[data-testid="inspector-panel-overview"]',
+      );
+      if (overviewEl) {
+        observer.observe(overviewEl);
+      }
+    }
+    timeoutId = setTimeout(stop, 1500);
+  }, []);
+  const [dismissedOnboardingBotIds, setDismissedOnboardingBotIds] = useState<
+    Readonly<Record<string, true>>
+  >(() => readDismissedOnboardingBotIds());
+  const dismissOnboardingForBot = useCallback((botId: string) => {
+    setDismissedOnboardingBotIds((prev) => {
+      if (prev[botId]) return prev;
+      const next = { ...prev, [botId]: true as const };
+      writeDismissedOnboardingBotIds(next);
+      return next;
+    });
+  }, []);
   const [workflowOptionsByBotId, setWorkflowOptionsByBotId] = useState<
     Record<string, readonly WorkflowDefinitionRecordWeb[]>
   >({});
@@ -2416,6 +2547,18 @@ export function BotWorkspace({
   const ambientQueryClient = useContext(QueryClientContext);
   const checklistQueryClient = ambientQueryClient ?? fallbackChecklistQueryClient;
   const connectorsQuery = useQuery(unifiedConnectorsQuery, checklistQueryClient);
+  const botBindingsQuery = useQuery(
+    {
+      queryKey: ["bot-channel-bindings", activeBotId ?? ""],
+      queryFn: async ({ signal }) => {
+        const res = await fetchBotChannelBindings(activeBotId ?? "", signal);
+        return Array.isArray(res?.bindings) ? res.bindings : [];
+      },
+      enabled: Boolean(ambientQueryClient && activeBotId && !disconnected),
+      retry: false,
+    },
+    checklistQueryClient,
+  );
 
   type ChecklistBlockState = {
     readonly items: Record<string, boolean>;
@@ -4251,7 +4394,7 @@ export function BotWorkspace({
           return (
             <div
               data-testid="first-chat-onboarding-card"
-              className="flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-[var(--r-lg)] bg-s1 px-[var(--s3_5u)] py-[var(--s2_5u)] text-[length:var(--t-2xs)]"
+              className="flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-[var(--r-lg)] border border-border bg-[var(--card)] px-[var(--s3_5u)] py-[var(--s2_5u)] text-[length:var(--t-2xs)]"
             >
               <div className="min-w-0 flex-1">
                 <div className="font-semibold text-fg">첫 대화 제안: {proposal.title}</div>
@@ -4274,75 +4417,216 @@ export function BotWorkspace({
           );
         })()}
 
-        {activeBot.autonomyLevel === 0 ||
-        activeBot.status === "paused" ||
-        activeBot.routines.some((r) => r.paused) ? (
-          <div
-            data-testid="bot-setup-guidance"
-            className="flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-[var(--r-lg)] bg-s1 px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-2xs)]"
-          >
-            <div className="flex min-w-0 items-center gap-[var(--s2u)]">
-              <span style={{ color: TONE_VARS.needs }} className="shrink-0">
-                <StatusGlyph kind="needs" className="size-4" />
-              </span>
-              <span className="font-semibold text-fg">
-                {activeBot.autonomyLevel === 0
-                  ? "매번 확인 모드로 시작했습니다"
-                  : activeBot.status === "paused"
-                    ? "이 봇이 멈춤 상태입니다"
-                    : "멈춤 상태인 예약이 있습니다"}
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                data-testid="bot-guidance-permissions-btn"
-                onClick={() => {
-                  setInspectorOpen(true);
-                  setInspectorTab("permissions");
-                }}
-                className="max-md:min-h-[var(--sz-control-lg)]"
-              >
-                확인 기준
-              </Button>
-              {activeBot.routines.length > 0 ? (
+        {(() => {
+          const usableConnectors = (connectorsQuery.data?.connectors ?? []).filter(
+            (connector) => connector.state === "connected" && connector.hasCredentials !== false,
+          );
+          const usableConnectorCount = usableConnectors.length;
+          const hasUsableConnectors = usableConnectorCount > 0;
+          const usableConnectorIds = new Set(usableConnectors.map((connector) => connector.id));
+          const boundUsableConnectorCount = (botBindingsQuery.data ?? []).filter((binding) =>
+            usableConnectorIds.has(binding.connectorId),
+          ).length;
+          const hasBoundUsableConnector = boundUsableConnectorCount > 0;
+          const activeRoutineCount = activeBot.routines.filter((r) => !r.paused).length;
+          const hasPausedRoutine = activeBot.routines.some((r) => r.paused);
+          const hasActiveRoutine = activeRoutineCount > 0;
+          const hasSetupAlertState =
+            activeBot.autonomyLevel === 0 || activeBot.status === "paused" || hasPausedRoutine;
+          const needsInitialSetup =
+            hasSetupAlertState ||
+            (chronologicalMessages.length === 0 &&
+              (!hasBoundUsableConnector || activeBot.routines.length === 0));
+          if (!needsInitialSetup || dismissedOnboardingBotIds[activeBot.botId]) return null;
+          const headline =
+            activeBot.autonomyLevel === 0
+              ? "매번 확인 모드로 시작했습니다"
+              : activeBot.status === "paused"
+                ? "이 봇이 멈춤 상태입니다"
+                : hasPausedRoutine
+                  ? "멈춤 상태인 예약이 있습니다"
+                  : "다음 단계로 비서 설정을 마치세요";
+          const connectorDescription = hasBoundUsableConnector
+            ? `이 봇에 연결됨 ${boundUsableConnectorCount}개`
+            : hasUsableConnectors
+              ? `연결 가능한 채널 ${usableConnectorCount}개 · 이 봇에 연결`
+              : "Telegram · Slack · Gmail · 캘린더";
+          const routineDescription = hasActiveRoutine
+            ? `활성 예약 ${activeRoutineCount}개`
+            : activeBot.routines.length > 0
+              ? `멈춤 상태 예약 ${activeBot.routines.length}개`
+              : "아침 요약과 반복 작업 설정";
+          const openExternalConnections = () => {
+            if (!hasUsableConnectors && router) {
+              void router.navigate({ to: "/channels" });
+              return;
+            }
+            flushSync(() => {
+              setInspectorOpen(true);
+              setInspectorTab("overview");
+            });
+            scrollInspectorTarget('[data-testid="bot-connector-bindings"]');
+          };
+          const openRoutinesSetup = () => {
+            flushSync(() => {
+              setInspectorOpen(true);
+              setInspectorTab("overview");
+              setRoutinesDisclosureOpen(true);
+            });
+            scrollInspectorTarget('[data-testid="inspector-panel-routines"]');
+          };
+          const startChatNow = () => {
+            if (runPromptInputDisabled) return;
+            dismissOnboardingForBot(activeBot.botId);
+            const inputEl = runPromptRef.current;
+            if (inputEl) {
+              inputEl.scrollIntoView?.({ block: "nearest" });
+              inputEl.focus({ preventScroll: true });
+            }
+          };
+          const hasCompetingPrimaryButton =
+            runPrompt.trim().length > 0 ||
+            hasBotFiles ||
+            (inspectorOpen && inspectorTab === "overview") ||
+            Boolean(activeBotBrowserState.pendingApproval) ||
+            Boolean(activeBotBrowserState.activeWall);
+          return (
+            <div
+              data-testid="bot-setup-guidance"
+              className="flex shrink-0 min-w-0 flex-col gap-[var(--s2_5u)] rounded-[var(--r-lg)] border border-border bg-[var(--card)] px-[var(--s3_5u)] py-[var(--s3u)] text-[length:var(--t-2xs)]"
+            >
+              <div className="flex items-start justify-between gap-[var(--s2u)]">
+                <div className="flex min-w-0 items-center gap-[var(--s2u)]">
+                  <span className="shrink-0 text-fg2">
+                    <StatusGlyph
+                      kind={hasSetupAlertState ? "needs" : "shield"}
+                      className="size-4"
+                    />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="break-keep font-semibold text-fg">{headline}</div>
+                    <p className="mt-[var(--s0_5u)] break-keep text-fg3">
+                      외부 연결과 예약을 마치거나 바로 대화를 시작할 수 있습니다.
+                    </p>
+                  </div>
+                </div>
                 <Button
                   type="button"
-                  variant="outline"
-                  size="sm"
-                  data-testid="bot-guidance-routines-btn"
-                  onClick={() => {
-                    setInspectorOpen(true);
-                    setInspectorTab("overview");
-                    setRoutinesDisclosureOpen(true);
-                  }}
-                  className="max-md:min-h-[var(--sz-control-lg)]"
+                  variant="ghost"
+                  size="icon-xs"
+                  data-testid="bot-onboarding-dismiss-btn"
+                  aria-label="다음 단계 카드 닫기"
+                  onClick={() => dismissOnboardingForBot(activeBot.botId)}
+                  className="shrink-0 text-fg3 hover:text-fg max-md:size-[var(--sz-control-lg)]"
                 >
-                  예약 확인
+                  <X className="size-3.5" />
                 </Button>
-              ) : null}
-              {onToggleBotState ? (
+              </div>
+
+              <ul className="flex flex-col divide-y divide-border rounded-[var(--r-md)] border border-border bg-bg">
+                <li className="flex flex-col gap-[var(--s2u)] px-[var(--s2_5u)] py-[var(--s2u)] sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex min-w-0 flex-1 items-center gap-[var(--s2u)]">
+                    <span
+                      className={hasBoundUsableConnector ? "shrink-0 text-fg" : "shrink-0 text-fg3"}
+                    >
+                      <StatusGlyph
+                        kind={hasBoundUsableConnector ? "done" : "idle"}
+                        className="size-3.5"
+                      />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="font-medium text-fg">외부 연결</div>
+                      <div className="break-keep text-fg3">{connectorDescription}</div>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="bot-onboarding-connect-btn"
+                    onClick={openExternalConnections}
+                    className="w-full shrink-0 sm:w-auto max-md:min-h-[var(--sz-control-lg)]"
+                  >
+                    외부 연결 설정
+                  </Button>
+                </li>
+
+                <li className="flex flex-col gap-[var(--s2u)] px-[var(--s2_5u)] py-[var(--s2u)] sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex min-w-0 flex-1 items-center gap-[var(--s2u)]">
+                    <span className={hasActiveRoutine ? "shrink-0 text-fg" : "shrink-0 text-fg3"}>
+                      <StatusGlyph
+                        kind={hasActiveRoutine ? "done" : hasPausedRoutine ? "paused" : "idle"}
+                        className="size-3.5"
+                      />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="font-medium text-fg">예약 · 아침 브리핑</div>
+                      <div className="break-keep text-fg3">{routineDescription}</div>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="bot-guidance-routines-btn"
+                    onClick={openRoutinesSetup}
+                    className="w-full shrink-0 sm:w-auto max-md:min-h-[var(--sz-control-lg)]"
+                  >
+                    예약 · 아침 브리핑 설정
+                  </Button>
+                </li>
+              </ul>
+
+              <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
+                <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="bot-guidance-permissions-btn"
+                    onClick={() => {
+                      setInspectorOpen(true);
+                      setInspectorTab("permissions");
+                    }}
+                    className="max-md:min-h-[var(--sz-control-lg)]"
+                  >
+                    확인 기준
+                  </Button>
+                  {onToggleBotState ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid="bot-guidance-toggle-state-btn"
+                      disabled={viewOnly}
+                      onClick={() =>
+                        activeBot.status === "paused"
+                          ? onToggleBotState(activeBot.botId, "active")
+                          : requestPause(activeBot.botId)
+                      }
+                      className="max-md:min-h-[var(--sz-control-lg)]"
+                    >
+                      {activeBot.status === "paused" ? "다시 켜기" : "이 봇 멈추기"}
+                    </Button>
+                  ) : null}
+                </div>
                 <Button
                   type="button"
-                  variant="outline"
-                  size="sm"
-                  data-testid="bot-guidance-toggle-state-btn"
-                  disabled={viewOnly}
-                  onClick={() =>
-                    activeBot.status === "paused"
-                      ? onToggleBotState(activeBot.botId, "active")
-                      : requestPause(activeBot.botId)
+                  variant={
+                    hasCompetingPrimaryButton || runPromptInputDisabled ? "outline" : "default"
                   }
-                  className="max-md:min-h-[var(--sz-control-lg)]"
+                  size="sm"
+                  data-testid="bot-onboarding-start-chat-btn"
+                  disabled={runPromptInputDisabled}
+                  onClick={startChatNow}
+                  className="shrink-0 max-md:min-h-[var(--sz-control-lg)]"
                 >
-                  {activeBot.status === "paused" ? "다시 켜기" : "이 봇 멈추기"}
+                  바로 대화 시작
                 </Button>
-              ) : null}
+              </div>
             </div>
-          </div>
-        ) : null}
+          );
+        })()}
 
         {botHoldsScreen ? (
           <div

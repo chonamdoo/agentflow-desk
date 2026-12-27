@@ -349,6 +349,9 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
             json!({ "botId": "deep-bot", "messageId": "msg-1", "phase": "failed" }),
         ),
         ("bot.chat.message", json!({ "botId": "deep-bot" })),
+        ("bot.memory.changed", json!({ "botId": "bot-2" })),
+        ("bot.memory.forgotten", json!({ "botId": "bot-2" })),
+        ("bot.memory.expired", json!({ "botId": "bot-2" })),
     ];
 
     let mut mapped = Vec::new();
@@ -411,6 +414,13 @@ fn ws_events_map_to_live_gpui_refresh_backend_messages() {
         mapped.get(11),
         Some(BackendMsg::BotChatChanged { bot_id, progress: None, .. }) if bot_id == "deep-bot"
     ));
+    for index in 12..=14 {
+        assert!(matches!(
+            mapped.get(index),
+            Some(BackendMsg::Scoped { connection: 1, msg })
+                if matches!(msg.as_ref(), BackendMsg::BotMemoryChanged { bot_id } if bot_id == "bot-2")
+        ));
+    }
 }
 
 #[test]
