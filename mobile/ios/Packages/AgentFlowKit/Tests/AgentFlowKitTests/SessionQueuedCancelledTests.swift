@@ -716,6 +716,21 @@ final class SessionQueuedCancelledTests: XCTestCase {
         XCTAssertEqual(newTurnDeck.first?.detail, "40초")
         state.activeTurnId = nil
         XCTAssertTrue(ProjectSessionView.currentSubagents(state: state).isEmpty)
+
+        var mixedTurn = ProjectSessionState(sessionId: "s-time", session: detail.session)
+        mixedTurn.activeTurnId = "t-2"
+        mixedTurn.queuedMessages = [QueuedSessionMessage(id: "q-next", sessionId: "s-time", text: "바로 보냄")]
+        mixedTurn.observedSubagents = [
+            SessionObservedSubagent(id: "old-done", turnId: "t-2", childThreadId: "c-1", status: .completed),
+            SessionObservedSubagent(id: "old-run", turnId: "t-2", childThreadId: "c-2", status: .running)
+        ]
+        let afterSendNow = ProjectSessionReducer().reduce(
+            state: mixedTurn,
+            intent: .queuedMessageSentNow(sessionId: "s-time", messageId: "q-next", remaining: [])
+        ).state
+        XCTAssertNil(afterSendNow.activeTurnId)
+        XCTAssertTrue(afterSendNow.observedSubagents.isEmpty)
+        XCTAssertTrue(ProjectSessionView.currentSubagents(state: afterSendNow).isEmpty)
     }
 
     func testActiveStartIgnoresQueuedTurnInterruptedAfterRunningStarted() throws {

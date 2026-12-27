@@ -264,12 +264,48 @@ final class ConversationScrollAndStatusTests: XCTestCase {
         XCTAssertFalse(pendingTracker.isShown)
         XCTAssertFalse(pendingScreen.press(ScrollToEndPill.accessibilityId))
 
-        let pausedBotScreen = HostedScreen(
+        let runningMessage = BotChatMessage(
+            messageId: "msg-run",
+            conversationId: "conv-1",
+            botId: "bot-a",
+            role: .assistant,
+            content: "작업 중",
+            linkedRunId: "run-1",
+            statusCode: "running",
+            phase: .pass1,
+            isFinal: false
+        )
+        let onlineDraftBot = HostedScreen(
             BotLiveRunView(
                 botId: "bot-a",
                 botName: "기획자",
                 runId: "run-1",
+                storedDraft: ComposerDraftSnapshot(text: "전송 대기"),
+                activeConversationId: "conv-1",
+                chatMessages: [runningMessage],
                 hasPendingApproval: false,
+                onStopConversation: { _ in },
+                onSendPrompt: { _, _, _, _ in },
+                onSubmitForm: { _, _ in },
+                onOpenApproval: { _ in },
+                onOpenApprovals: {}
+            ),
+            width: 390,
+            height: 640
+        )
+        XCTAssertTrue(onlineDraftBot.isEnabled("bot-composer-send"))
+        onlineDraftBot.close()
+
+        let pausedDraftBot = HostedScreen(
+            BotLiveRunView(
+                botId: "bot-a",
+                botName: "기획자",
+                runId: "run-1",
+                storedDraft: ComposerDraftSnapshot(text: "전송 대기"),
+                activeConversationId: "conv-1",
+                chatMessages: [runningMessage],
+                hasPendingApproval: false,
+                onStopConversation: { _ in XCTFail("단절 중 멈춤 불가") },
                 onSendPrompt: { _, _, _, _ in XCTFail("단절 중 전송 불가") },
                 onSubmitForm: { _, _ in },
                 onOpenApproval: { _ in },
@@ -279,9 +315,50 @@ final class ConversationScrollAndStatusTests: XCTestCase {
             width: 390,
             height: 640
         )
-        defer { pausedBotScreen.close() }
-        XCTAssertNil(pausedBotScreen.element("composer-stop-button"))
-        XCTAssertFalse(pausedBotScreen.press("bot-composer-send"))
+        XCTAssertFalse(pausedDraftBot.isEnabled("bot-composer-send"))
+        XCTAssertFalse(pausedDraftBot.press("bot-composer-send"))
+        pausedDraftBot.close()
+
+        let onlineRunningBot = HostedScreen(
+            BotLiveRunView(
+                botId: "bot-a",
+                botName: "기획자",
+                runId: "run-1",
+                activeConversationId: "conv-1",
+                chatMessages: [runningMessage],
+                hasPendingApproval: false,
+                onStopConversation: { _ in },
+                onSendPrompt: { _, _, _, _ in },
+                onSubmitForm: { _, _ in },
+                onOpenApproval: { _ in },
+                onOpenApprovals: {}
+            ),
+            width: 390,
+            height: 640
+        )
+        XCTAssertNotNil(onlineRunningBot.element("composer-stop-button"))
+        onlineRunningBot.close()
+
+        let pausedRunningBot = HostedScreen(
+            BotLiveRunView(
+                botId: "bot-a",
+                botName: "기획자",
+                runId: "run-1",
+                activeConversationId: "conv-1",
+                chatMessages: [runningMessage],
+                hasPendingApproval: false,
+                onStopConversation: { _ in XCTFail("단절 중 멈춤 불가") },
+                onSendPrompt: { _, _, _, _ in XCTFail("단절 중 전송 불가") },
+                onSubmitForm: { _, _ in },
+                onOpenApproval: { _ in },
+                onOpenApprovals: {}
+            )
+            .environment(\.naraMotionPausedAt, Date()),
+            width: 390,
+            height: 640
+        )
+        XCTAssertNil(pausedRunningBot.element("composer-stop-button"))
+        pausedRunningBot.close()
     }
 
     func testTrackerResetClearsShownStateAndPreservesPillOverlapDetection() {

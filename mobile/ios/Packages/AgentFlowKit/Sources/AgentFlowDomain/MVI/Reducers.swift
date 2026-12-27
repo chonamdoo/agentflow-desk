@@ -3867,6 +3867,9 @@ public struct ProjectSessionReducer: MviReducer {
             next.awaitingReplyIdlePolls = 0
             next.turnStartedAt = Date()
             next.activeTurnId = nil
+            next.observedSubagents = []
+            next.subagentStopPhases = [:]
+            next.expiredSubagentControlIds = []
             next.liveProgressLabel = nil
             next.queueNotice = "하던 답을 멈추고 보냈어요"
             next.loadGeneration += 1

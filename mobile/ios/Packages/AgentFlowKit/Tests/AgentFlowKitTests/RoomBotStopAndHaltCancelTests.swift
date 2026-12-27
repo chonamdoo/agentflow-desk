@@ -131,24 +131,67 @@ final class RoomBotStopAndHaltCancelTests: XCTestCase {
     }
 
     func testDisconnectedLinkDisablesRoomComposerSendAndStop() {
-        var roomState = RoomDetailState(roomId: "r1", room: room)
-        roomState.composerText = "전송 대기"
-        roomState.awaitingReplySince = Date()
-        let roomStore = RoomDetailStore(initialState: roomState, reducer: RoomDetailReducer()) { _, _ in }
-        let roomScreen = HostedScreen(
+        var draftState = RoomDetailState(roomId: "r1", room: room)
+        draftState.delivery = RoomDeliveryContext(roomId: "r1", scope: "standard", slot: "s1")
+        draftState.composerText = "전송 대기"
+        let draftStore = RoomDetailStore(initialState: draftState, reducer: RoomDetailReducer()) { _, _ in }
+        let onlineDraft = HostedScreen(
             RoomDetailView(
                 roomId: "r1",
                 initialRoomName: "회의",
-                store: roomStore,
+                store: draftStore,
+                allBots: [],
+                realtimeClient: SilentRoomRealtimeClient(),
+                sessionScope: .standard
+            )
+        )
+        XCTAssertTrue(onlineDraft.isEnabled("room-composer-send"))
+        onlineDraft.close()
+
+        let pausedDraft = HostedScreen(
+            RoomDetailView(
+                roomId: "r1",
+                initialRoomName: "회의",
+                store: draftStore,
                 allBots: [],
                 realtimeClient: SilentRoomRealtimeClient(),
                 sessionScope: .standard
             )
             .environment(\.naraMotionPausedAt, Date())
         )
-        defer { roomScreen.close() }
-        XCTAssertNil(roomScreen.element("composer-stop-button"))
-        XCTAssertFalse(roomScreen.press("composer-send"))
+        XCTAssertFalse(pausedDraft.isEnabled("room-composer-send"))
+        XCTAssertFalse(pausedDraft.press("room-composer-send"))
+        pausedDraft.close()
+
+        var runningState = RoomDetailState(roomId: "r1", room: room)
+        runningState.awaitingReplySince = Date()
+        let runningStore = RoomDetailStore(initialState: runningState, reducer: RoomDetailReducer()) { _, _ in }
+        let onlineRunning = HostedScreen(
+            RoomDetailView(
+                roomId: "r1",
+                initialRoomName: "회의",
+                store: runningStore,
+                allBots: [],
+                realtimeClient: SilentRoomRealtimeClient(),
+                sessionScope: .standard
+            )
+        )
+        XCTAssertNotNil(onlineRunning.element("composer-stop-button"))
+        onlineRunning.close()
+
+        let pausedRunning = HostedScreen(
+            RoomDetailView(
+                roomId: "r1",
+                initialRoomName: "회의",
+                store: runningStore,
+                allBots: [],
+                realtimeClient: SilentRoomRealtimeClient(),
+                sessionScope: .standard
+            )
+            .environment(\.naraMotionPausedAt, Date())
+        )
+        XCTAssertNil(pausedRunning.element("composer-stop-button"))
+        pausedRunning.close()
     }
 }
 #endif
