@@ -9063,6 +9063,8 @@ impl DeskApp {
                 modal.state.submitting = false;
                 cx.notify();
             });
+            self.add_project_modal
+                .update(cx, |modal, cx| modal.invalidate_in_flight(cx));
             self.pending_bot_composer_prefill = None;
             self.quota_connection_generation
                 .store(generation, Ordering::Release);
