@@ -358,7 +358,8 @@ struct PreferenceControls: View {
                     AccountFailoverSettingsContainer(
                         store: failover,
                         hostName: connection.state.activeProfile?.label,
-                        canEditWorkspace: connection.state.canEditWorkspace
+                        canEditWorkspace: connection.state.canEditWorkspace,
+                        managementHost: connection.state.activeProfile
                     )
                 }
             }

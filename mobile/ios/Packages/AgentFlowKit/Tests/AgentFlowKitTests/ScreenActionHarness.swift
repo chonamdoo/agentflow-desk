@@ -109,10 +109,11 @@ final class ScreenActionURLProtocol: URLProtocol, @unchecked Sendable {
             httpVersion: "HTTP/1.1",
             headerFields: ["Content-Type": "application/json"]
         )!
-        server.finish(request) { [self] in
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: Data(reply.json.utf8))
-            client?.urlProtocolDidFinishLoading(self)
+        nonisolated(unsafe) let loading = self
+        server.finish(request) {
+            loading.client?.urlProtocol(loading, didReceive: response, cacheStoragePolicy: .notAllowed)
+            loading.client?.urlProtocol(loading, didLoad: Data(reply.json.utf8))
+            loading.client?.urlProtocolDidFinishLoading(loading)
         }
     }
 }

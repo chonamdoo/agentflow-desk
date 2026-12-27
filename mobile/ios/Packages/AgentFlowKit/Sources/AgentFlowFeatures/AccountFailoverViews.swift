@@ -1,5 +1,7 @@
+import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
+import Factory
 import SwiftUI
 
 struct AccountFailoverBodyObserver: Sendable, Equatable {
@@ -21,6 +23,8 @@ struct AccountFailoverSettingsContainer: View {
     let store: AccountFailoverStore
     var hostName: String? = nil
     var canEditWorkspace: Bool = false
+    var managementHost: RemoteHostProfile? = nil
+    @State private var management: AccountManagementModel?
     var body: some View {
         let allowSwitch = canEditWorkspace && store.state.settingsSlice.allowConversationAccountSwitch
         AccountFailoverSectionView(
@@ -32,8 +36,26 @@ struct AccountFailoverSettingsContainer: View {
                     store.send(.selectConversationAccount(provider: account.provider, accountId: account.id))
                 }
                 : nil,
-            onRetryLoad: { store.send(.load) }
-        ).task { store.send(.load) }
+            onRetryLoad: { store.send(.load) },
+            management: management,
+            canManageAccounts: canEditWorkspace
+                && management != nil
+                && store.state.settingsSlice.allowAccountManagement
+        )
+        .task { store.send(.load) }
+        .task(id: managementHost) {
+            management?.close()
+            management = managementHost.map { host in
+                AccountManagementModel(
+                    repository: LiveAccountManagementRepository(
+                        apiClient: Container.shared.apiClient(),
+                        profileStore: Container.shared.remoteProfileStore(),
+                        host: host
+                    ),
+                    onChanged: { store.send(.load) }
+                )
+            }
+        }
     }
 }
 
@@ -45,7 +67,11 @@ struct AccountFailoverSectionView: View {
     var canSwitchConversationAccount: Bool = false
     var onSelectConversationAccount: ((ProviderAccountItem) -> Void)? = nil
     let onRetryLoad: () -> Void
+    var management: AccountManagementModel? = nil
+    var canManageAccounts: Bool = false
 
+    @State private var route: AccountManagementRoute?
+    @State private var pendingRoute: AccountManagementRoute?
     @State private var selectedAccount: ProviderAccountItem?
     @State private var openedAccountSheetId: String?
     @State private var showTroubleshoot = false
@@ -57,8 +83,8 @@ struct AccountFailoverSectionView: View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             AccountFailoverHeaderView(
                 title: FailoverNoticeCopy.sectionTitle,
-                noticeTitle: "\(displayHost) · \(effectiveSwitchEnabled ? "새 대화 계정 선택 허용됨" : "조회 전용")",
-                noticeBody: FailoverNoticeCopy.hostManagedBody,
+                noticeTitle: "\(displayHost) · \(canManageAccounts ? "계정 관리 허용됨" : effectiveSwitchEnabled ? "새 대화 계정 선택 허용됨" : "조회 전용")",
+                noticeBody: canManageAccounts ? AccountLoginCopy.managementBody : FailoverNoticeCopy.hostManagedBody,
                 onTroubleshoot: {
                     if NaraSheetSlotHelper.acquire(id: "account-troubleshoot", coordinator: sheetCoordinator) {
                         showTroubleshoot = true
@@ -85,6 +111,10 @@ struct AccountFailoverSectionView: View {
                     onAction: onRetryLoad
                 )
             }
+            if let actionError = management?.actionError, route == nil {
+                NaraNote(message: actionError, tone: .failed)
+                    .accessibilityIdentifier("account-action-error")
+            }
             if state.slices.isEmpty && !state.isLoading && state.errorMessage == nil && !state.isProviderListMissing {
                 Text("연결된 컴퓨터에 등록된 계정이 없습니다.")
                     .font(AgentFlowFont.xxs)
@@ -97,6 +127,10 @@ struct AccountFailoverSectionView: View {
                     slice: slice,
                     multiAccountLoginAvailable: state.multiAccountLoginAvailable,
                     selectedAccountId: state.selectedNewChatAccounts[slice.provider],
+                    canManageAccounts: canManageAccounts,
+                    onAddAccount: {
+                        present(.add(provider: slice.provider, providerName: slice.providerName))
+                    },
                     onSelectAccount: { account in
                         let id = "account-detail-\(account.id)"
                         if NaraSheetSlotHelper.acquire(id: id, coordinator: sheetCoordinator) {
@@ -114,11 +148,16 @@ struct AccountFailoverSectionView: View {
                     NaraSheetSlotHelper.release(id: openedAccountSheetId, coordinator: sheetCoordinator)
                 }
                 openedAccountSheetId = nil
+                if let next = pendingRoute {
+                    pendingRoute = nil
+                    present(next)
+                }
             }
         ) { account in
             ConnectedAccountDetailSheet(
                 account: account,
                 hostName: displayHost,
+                management: canManageAccounts ? detailActions(for: account) : nil,
                 isSelectedForNewChat: state.selectedNewChatAccounts[account.provider] == account.id,
                 canSwitch: effectiveSwitchEnabled && account.isVerified,
                 onSelect: {
@@ -168,7 +207,20 @@ struct AccountFailoverSectionView: View {
                 }
             )
         }
+        .sheet(
+            item: $route,
+            onDismiss: {
+                management?.close()
+                NaraSheetSlotHelper.release(id: Self.manageSheetId, coordinator: sheetCoordinator)
+            }
+        ) { next in
+            if let management {
+                AccountManagementSheet(route: next, model: management, onClose: { route = nil })
+                    .presentationDetents([.large])
+            }
+        }
         .onDisappear {
+            NaraSheetSlotHelper.release(id: Self.manageSheetId, coordinator: sheetCoordinator)
             NaraSheetSlotHelper.release(id: "account-troubleshoot", coordinator: sheetCoordinator)
             if let openedAccountSheetId {
                 NaraSheetSlotHelper.release(id: openedAccountSheetId, coordinator: sheetCoordinator)
@@ -176,6 +228,62 @@ struct AccountFailoverSectionView: View {
             openedAccountSheetId = nil
         }
     }
+
+    private static let manageSheetId = "account-manage"
+
+    private func present(_ next: AccountManagementRoute) {
+        if NaraSheetSlotHelper.acquire(id: Self.manageSheetId, coordinator: sheetCoordinator) {
+            route = next
+        }
+    }
+
+    private func closeDetail() {
+        if let openedAccountSheetId {
+            NaraSheetSlotHelper.release(id: openedAccountSheetId, coordinator: sheetCoordinator)
+        }
+        openedAccountSheetId = nil
+        selectedAccount = nil
+    }
+
+    private func detailActions(for account: ProviderAccountItem) -> ConnectedAccountActions? {
+        guard let management, AccountManagementPolicy.canManage(account),
+              let slice = state.slices.first(where: { $0.provider == account.provider }) else { return nil }
+        let accounts = slice.allAccounts
+        let title = "\(account.providerName) · \(account.displayLabel)"
+        let open: (AccountManagementRoute) -> Void = { next in
+            pendingRoute = next
+            closeDetail()
+        }
+        let run: (@escaping () async -> Void) -> Void = { operation in
+            closeDetail()
+            Task { await operation() }
+        }
+        func mover(_ offset: Int) -> (() -> Void)? {
+            guard AccountManagementPolicy.reordered(accounts, moving: account.id, by: offset) != nil else { return nil }
+            return { run { await management.move(accounts, accountId: account.id, by: offset) } }
+        }
+        return ConnectedAccountActions(
+            onLogIn: AccountManagementPolicy.canLogIn(account, capabilities: slice.capabilities)
+                ? { open(.login(accountId: account.id, title: title)) }
+                : nil,
+            onMoveUp: mover(-1),
+            onMoveDown: mover(1),
+            onProbe: { run { await management.probe(accountId: account.id) } },
+            onLogOut: AccountManagementPolicy.canLogOut(account, capabilities: slice.capabilities)
+                ? { run { await management.logOut(accountId: account.id) } }
+                : nil,
+            onDelete: { open(.delete(accountId: account.id, title: title)) }
+        )
+    }
+}
+
+struct ConnectedAccountActions {
+    let onLogIn: (() -> Void)?
+    let onMoveUp: (() -> Void)?
+    let onMoveDown: (() -> Void)?
+    let onProbe: () -> Void
+    let onLogOut: (() -> Void)?
+    let onDelete: () -> Void
 }
 
 struct AccountFailoverHeaderView: View, Equatable {
@@ -208,11 +316,14 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
     let slice: ProviderFailoverSlice
     let multiAccountLoginAvailable: Bool
     let selectedAccountId: String?
+    let canManageAccounts: Bool
+    let onAddAccount: () -> Void
     let onSelectAccount: (ProviderAccountItem) -> Void
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.slice == rhs.slice
             && lhs.multiAccountLoginAvailable == rhs.multiAccountLoginAvailable
             && lhs.selectedAccountId == rhs.selectedAccountId
+            && lhs.canManageAccounts == rhs.canManageAccounts
     }
 
     private func quotaSummaryLine(for account: ProviderAccountItem) -> String {
@@ -238,7 +349,7 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("호스트 연결 안내 · 모바일에서 등록/로그아웃 불가")
+                    Text(canManageAccounts ? "이 휴대폰에서 로그인·계정 관리" : "호스트 연결 안내 · 모바일에서 등록/로그아웃 불가")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                         .fixedSize(horizontal: false, vertical: true)
@@ -296,6 +407,13 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
                     .accessibilityIdentifier("connected-account-\(account.provider.wire)-\(account.id)")
                 }
             }
+            if canManageAccounts,
+               AccountManagementPolicy.canAddAccount(slice, multiAccountLoginAvailable: multiAccountLoginAvailable) {
+                Button("계정 추가", action: onAddAccount)
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .frame(minHeight: AgentFlowComponentSize.composerButton)
+                    .accessibilityIdentifier("connected-account-add-\(slice.provider.wire)")
+            }
         }
         .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -309,6 +427,8 @@ private struct ConnectedAccountDetailSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let account: ProviderAccountItem
     let hostName: String
+    let management: ConnectedAccountActions?
+    @State private var confirmsLogOut = false
     let isSelectedForNewChat: Bool
     let canSwitch: Bool
     let onSelect, onRecheck, onDismiss: () -> Void
@@ -361,13 +481,47 @@ private struct ConnectedAccountDetailSheet: View {
                 if let recovery {
                     NaraNote(message: recovery.title, reason: recovery.detail, tone: .failed)
                 }
-                Text("\(hostName)의 설정 → 모델 · 계정에서 공식 로그인, 별칭 변경, 로그아웃 및 프로젝트 기본값을 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다.")
+                if let management {
+                    managementButtons(management)
+                }
+                Text(management == nil
+                    ? "\(hostName)의 설정 → 모델 · 계정에서 공식 로그인, 별칭 변경, 로그아웃 및 프로젝트 기본값을 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다."
+                    : "별칭과 프로젝트 기본값은 \(hostName)에서 바꿉니다. 로그인 정보는 휴대폰에 저장하지 않습니다.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            .padding(.top, AgentFlowSpace.u3)
         }
         .accessibilityIdentifier(canSwitch ? "mobile-pick-conversation-account" : "connected-account-detail-sheet")
+    }
+
+    private func managementButtons(_ actions: ConnectedAccountActions) -> some View {
+        HStack(spacing: AgentFlowSpace.u2) {
+            if let onLogIn = actions.onLogIn {
+                Button("이 휴대폰에서 로그인", action: onLogIn)
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .accessibilityIdentifier("account-manage-login")
+            }
+            Menu {
+                if let onMoveUp = actions.onMoveUp { Button("순서 위로", action: onMoveUp) }
+                if let onMoveDown = actions.onMoveDown { Button("순서 아래로", action: onMoveDown) }
+                Button("상태 확인", action: actions.onProbe)
+                if actions.onLogOut != nil { Button("로그아웃") { confirmsLogOut = true } }
+                Button("삭제", role: .destructive, action: actions.onDelete)
+            } label: {
+                Text("더 보기")
+                    .font(AgentFlowFont.ui)
+                    .frame(minHeight: AgentFlowComponentSize.composerButton)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("account-manage-more")
+        }
+        .confirmationDialog("이 계정에서 로그아웃할까요?", isPresented: $confirmsLogOut, titleVisibility: .visible) {
+            Button("로그아웃", role: .destructive) { actions.onLogOut?() }
+            Button("취소", role: .cancel) {}
+        }
     }
 
     @ViewBuilder

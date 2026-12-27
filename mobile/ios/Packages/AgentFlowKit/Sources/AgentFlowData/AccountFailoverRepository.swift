@@ -88,7 +88,8 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
                 allowConversationAccountSwitch: settingsDto.mobile?.allowConversationAccountSwitch ?? false,
                 multiAccountLoginAvailable: multiAccountAvailable,
                 providerCapabilities: providerCapabilities,
-                providers: providers
+                providers: providers,
+                allowAccountManagement: accountsDto.mobileAllowAccountManagement ?? false
             )
         }
     }
