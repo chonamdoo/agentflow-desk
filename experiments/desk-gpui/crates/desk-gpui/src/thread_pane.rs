@@ -2532,6 +2532,7 @@ pub struct ThreadPane {
     tool_approvals: ToolApprovals,
     on_decide_tool_approval: Option<ToolApprovalDecideHandler>,
     pub queued_messages: Vec<QueuedMessageRecord>,
+    preserved_queue_message_ids: HashSet<String>,
     pub busy_queue_message_id: Option<String>,
     pub queue_editing_message_id: Option<String>,
     queue_saved_composer_text: Option<String>,
@@ -2783,6 +2784,7 @@ impl ThreadPane {
             tool_approvals: ToolApprovals::default(),
             on_decide_tool_approval: None,
             queued_messages: Vec::new(),
+            preserved_queue_message_ids: HashSet::new(),
             busy_queue_message_id: None,
             queue_editing_message_id: None,
             queue_saved_composer_text: None,
@@ -4956,6 +4958,7 @@ impl ThreadPane {
 
     pub fn clear_queue_state(&mut self) {
         self.queued_messages.clear();
+        self.preserved_queue_message_ids.clear();
         self.busy_queue_message_id = None;
         self.queue_editing_message_id = None;
         self.queue_saved_composer_text = None;
@@ -6396,7 +6399,39 @@ impl ThreadPane {
         }
     }
 
-    fn stop_active_working_turn(&mut self, cx: &mut Context<Self>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn preserved_recovery_texts(&self) -> Vec<String> {
+        self.outbox
+            .visible()
+            .filter(|entry| entry.failure.is_some())
+            .map(|entry| entry.intent.content.text.to_string())
+            .collect()
+    }
+
+    fn preserve_queued_messages_on_stop(&mut self) {
+        let origin = self.outbox.active.clone().or_else(|| {
+            let server = self.send_server.clone()?;
+            let sid = self.session_id.clone()?;
+            Some(Origin {
+                server,
+                chat: Chat::Existing(Arc::from(sid.as_str())),
+            })
+        });
+        preserve_queued_messages(
+            &self.queued_messages,
+            &mut self.preserved_queue_message_ids,
+            origin.as_ref(),
+            &mut self.outbox,
+            (
+                self.draft_scope_locked,
+                self.queue_editing_message_id.is_some(),
+            ),
+            &mut self.composer,
+            &mut self.pending_attachments,
+        );
+    }
+
+    pub(crate) fn stop_active_working_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(started) = self.working_started_at
             && self.working_final_elapsed_ms.is_none()
         {
@@ -6407,6 +6442,13 @@ impl ThreadPane {
         }
         let was_sending = self.sending();
         let was_active = self.is_turn_active();
+        if self.controls_ready()
+            && (can_interrupt_session(&self.session_status)
+                || was_active
+                || can_stop_session(&self.session_status))
+        {
+            self.preserve_queued_messages_on_stop();
+        }
         self.working_stopped_by_user = true;
         self.working_was_active = false;
         self.awaiting_turn_confirmation = false;
@@ -6629,6 +6671,9 @@ impl ThreadPane {
         }
         let active = self.outbox.finish(id, result.err());
         let was_queued_send = self.queued_send_ids.remove(&id);
+        if failed && was_queued_send {
+            clear_pending_stop_on_queued_failure(&mut self.pending_stop_after_send);
+        }
         if !failed && !completed_files.is_empty() {
             for att in &completed_files {
                 let still_referenced = self
@@ -7517,6 +7562,7 @@ impl ThreadPane {
     fn dispatch_send(&mut self, intent: Arc<SendIntent>, cx: &mut Context<Self>) {
         self.error_message = None;
         if should_queue_send_during_active_turn(&intent.origin.chat, &self.session_status) {
+            self.pending_stop_after_send = false;
             self.queued_send_ids.insert(intent.id);
             self.sync_working_timer(cx);
             (self.on_send)(intent);
@@ -12957,6 +13003,57 @@ const QUEUE_HINT_READY_KO: &str = "Enter로 대기열에 추가할 수 있습니
 const QUEUE_HINT_SENDING_KO: &str = "메시지를 보내는 중입니다.";
 const QUEUE_HINT_WAIT_KO: &str = "응답이 끝나면 보낼 수 있습니다.";
 const QUEUE_SEND_TOOLTIP_KO: &str = "대기열에 추가";
+const QUEUE_PRESERVED_ON_STOP_REASON_KO: &str =
+    "중단되어 실행하지 않은 대기 메시지예요. 필요하면 다시 보내세요.";
+
+fn clear_pending_stop_on_queued_failure(pending_stop_after_send: &mut bool) {
+    *pending_stop_after_send = false;
+}
+
+fn preserve_queued_messages(
+    queued_messages: &[QueuedMessageRecord],
+    preserved_ids: &mut HashSet<String>,
+    origin: Option<&Origin>,
+    outbox: &mut SendOutbox,
+    draft_flags: (bool, bool),
+    composer: &mut ComposerBuffer,
+    pending_attachments: &mut Vec<ComposerAttachment>,
+) -> usize {
+    let (draft_scope_locked, queue_editing) = draft_flags;
+    let mut preserved_count = 0;
+    for qm in queued_messages {
+        let text = qm.text();
+        if text.trim().is_empty() || preserved_ids.contains(&qm.id) {
+            continue;
+        }
+        if restore_failed_queued_draft(
+            draft_scope_locked,
+            queue_editing,
+            false,
+            composer,
+            pending_attachments,
+            text,
+            &[],
+        ) {
+            preserved_ids.insert(qm.id.clone());
+            preserved_count += 1;
+            continue;
+        }
+        if let Some(origin) = origin
+            && outbox
+                .record_preserved(
+                    origin.clone(),
+                    text.to_string(),
+                    QUEUE_PRESERVED_ON_STOP_REASON_KO.to_string(),
+                )
+                .is_some()
+        {
+            preserved_ids.insert(qm.id.clone());
+            preserved_count += 1;
+        }
+    }
+    preserved_count
+}
 
 fn should_queue_send_during_active_turn(chat: &Chat, session_status: &str) -> bool {
     matches!(chat, Chat::Existing(_)) && can_interrupt_session(session_status)
@@ -15769,6 +15866,96 @@ mod tests {
         );
         assert_eq!(started_at, Some(later));
         assert_eq!(last_activity, Some(later));
+    }
+
+    #[test]
+    fn queued_failure_clears_pending_stop_after_send() {
+        let mut pending_stop = true;
+        clear_pending_stop_on_queued_failure(&mut pending_stop);
+        assert!(!pending_stop);
+    }
+
+    #[test]
+    fn stop_preserves_queued_messages_without_overwriting_existing_draft() {
+        let origin = Origin {
+            server: Arc::from("local"),
+            chat: Chat::Existing(Arc::from("sess-stop")),
+        };
+        let q1 = QueuedMessageRecord {
+            id: "q-1".to_string(),
+            session_id: "sess-stop".to_string(),
+            input: serde_json::json!({ "text": "첫 대기 메시지" }),
+            sender: Some("user".to_string()),
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            editable: Some(true),
+        };
+        let q2 = QueuedMessageRecord {
+            id: "q-2".to_string(),
+            session_id: "sess-stop".to_string(),
+            input: serde_json::json!({ "text": "둘째 대기 메시지" }),
+            sender: Some("user".to_string()),
+            created_at: "2026-12-27T00:00:01Z".to_string(),
+            editable: Some(true),
+        };
+
+        let mut outbox = SendOutbox::default();
+        outbox.active = Some(origin.clone());
+        let mut preserved_ids = HashSet::new();
+        let mut composer = ComposerBuffer::new();
+        let mut files = Vec::new();
+        let count = preserve_queued_messages(
+            &[q1.clone(), q2.clone()],
+            &mut preserved_ids,
+            Some(&origin),
+            &mut outbox,
+            (false, false),
+            &mut composer,
+            &mut files,
+        );
+        assert_eq!(count, 2);
+        assert_eq!(composer.text(), "첫 대기 메시지");
+        assert!(!outbox.sending());
+        let recovered: Vec<String> = outbox
+            .visible()
+            .filter(|entry| entry.failure.is_some())
+            .map(|entry| entry.intent.content.text.to_string())
+            .collect();
+        assert_eq!(recovered, vec!["둘째 대기 메시지".to_string()]);
+        assert_eq!(
+            preserve_queued_messages(
+                &[q1.clone(), q2],
+                &mut preserved_ids,
+                Some(&origin),
+                &mut outbox,
+                (false, false),
+                &mut composer,
+                &mut files,
+            ),
+            0
+        );
+
+        let mut outbox_busy = SendOutbox::default();
+        outbox_busy.active = Some(origin.clone());
+        let mut preserved_busy = HashSet::new();
+        let mut busy_composer = ComposerBuffer::new();
+        busy_composer.replace_text_in_range(None, "작성 중 초안");
+        let count_busy = preserve_queued_messages(
+            &[q1],
+            &mut preserved_busy,
+            Some(&origin),
+            &mut outbox_busy,
+            (false, false),
+            &mut busy_composer,
+            &mut files,
+        );
+        assert_eq!(count_busy, 1);
+        assert_eq!(busy_composer.text(), "작성 중 초안");
+        let recovered_busy: Vec<String> = outbox_busy
+            .visible()
+            .filter(|entry| entry.failure.is_some())
+            .map(|entry| entry.intent.content.text.to_string())
+            .collect();
+        assert_eq!(recovered_busy, vec!["첫 대기 메시지".to_string()]);
     }
 
     #[test]

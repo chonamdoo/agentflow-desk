@@ -941,8 +941,10 @@ $stdin_body"
         printf 'hold1\n' >> "$calls"
         printf '%s\n' '{"type":"system","subtype":"init","session_id":"cl-queue-1"}'
         printf 'started\n' > "$hold1_started"
-        while [ ! -f "$hold1_release" ]; do
+        count=0
+        while [ -d "${0%/*}" ] && [ ! -f "$hold1_release" ] && [ "$count" -lt 600 ]; do
           sleep 0.05
+          count=$((count + 1))
         done
         printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-queue-1","result":"hold1 done"}'
         ;;
@@ -955,8 +957,10 @@ $stdin_body"
         printf 'holdstop\n' >> "$calls"
         printf '%s\n' '{"type":"system","subtype":"init","session_id":"cl-queue-1"}'
         printf 'started\n' > "$stop_started"
-        while [ ! -f "$stop_release" ]; do
+        count=0
+        while [ -d "${0%/*}" ] && [ ! -f "$stop_release" ] && [ "$count" -lt 600 ]; do
           sleep 0.05
+          count=$((count + 1))
         done
         printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"cl-queue-1","result":"holdstop done"}'
         ;;
@@ -1450,7 +1454,23 @@ fn verify_thread_running_turn_queue(cx: &mut App, failures: &mut Vec<String>) {
             }
             p.error_message = None;
             p.queued_messages.clear();
-            p.set_send_connection(generation, Arc::clone(&server_tag));
+        });
+
+        let reconnected_client =
+            DeskClient::new(DeskConfig::new(&base_url, token).expect("reconnect DeskConfig"))
+                .expect("reconnect DeskClient");
+        backend.connect_client(reconnected_client);
+        let reconnected_gen = backend.connection_generation();
+        if reconnected_gen <= generation {
+            return Err(format!(
+                "running_queue: expected new connection generation > {generation}, got {reconnected_gen}"
+            ));
+        }
+        let reconnected_tag = backend
+            .draft_connection_scope(reconnected_gen)
+            .unwrap_or_else(|| Arc::from(base_url.as_str()));
+        pane.update(cx, |p, _| {
+            p.set_send_connection(reconnected_gen, reconnected_tag);
         });
 
         let next_seq = queue_seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1478,10 +1498,63 @@ fn verify_thread_running_turn_queue(cx: &mut App, failures: &mut Vec<String>) {
             ));
         }
 
-        backend.interrupt_session(sid.clone());
+        pane.update(cx, |p, cx| {
+            p.stop_active_working_turn(cx);
+        });
+        let started = Instant::now();
+        loop {
+            let queue = runtime
+                .block_on(client.list_session_queue(&sid))
+                .map_err(|e| format!("running_queue: queue poll after stop failed: {e}"))?;
+            let snap = runtime
+                .block_on(client.get_session_snapshot(&sid, None))
+                .map_err(|e| format!("running_queue: snap poll after stop failed: {e}"))?;
+            if queue.is_empty()
+                && !crate::thread_pane::can_interrupt_session(
+                    &format!("{:?}", snap.session.status).to_ascii_lowercase(),
+                )
+            {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(15) {
+                return Err(format!(
+                    "running_queue: stop did not clear server queue/running status; queue_len={} status={:?}",
+                    queue.len(),
+                    snap.session.status
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let next_seq = queue_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        backend.load_session_queue(sid.clone(), next_seq);
+        if !pump_until(
+            cx,
+            &pane,
+            Duration::from_secs(10),
+            Box::new(|cx| pane.read(cx).queued_messages.is_empty()),
+        ) {
+            return Err("running_queue: queue tray did not clear after stop".to_string());
+        }
+        let calls_after_stop = std::fs::read_to_string(&calls_log).unwrap_or_default();
+        let stop_lines: Vec<&str> = calls_after_stop.lines().collect();
+        if stop_lines != ["hold1", "queued2", "holdstop"] {
+            return Err(format!(
+                "running_queue: cancelled queued message executed after stop; calls={stop_lines:?}"
+            ));
+        }
+        let pane_after_stop = pane.read(cx);
+        let preserved_texts = pane_after_stop.preserved_recovery_texts();
+        if pane_after_stop.composer.text() != "재연결 초안"
+            || !preserved_texts.iter().any(|t| t == "[QUEUED:after-stop]")
+        {
+            return Err(format!(
+                "running_queue: stop lost draft or queued message; composer={:?} preserved={preserved_texts:?}",
+                pane_after_stop.composer.text()
+            ));
+        }
         let _ = std::fs::write(&stop_release, "release\n");
         println!(
-            "RUNNING_QUEUE_REAL_SERVER_JOURNEY|session={sid}|calls=hold1,queued2|reconnect_queue=1"
+            "RUNNING_QUEUE_REAL_SERVER_JOURNEY|session={sid}|calls=hold1,queued2,holdstop|reconnect_gen={generation}->{reconnected_gen}|preserved=1"
         );
         Ok(())
     };
