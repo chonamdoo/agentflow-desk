@@ -2827,7 +2827,15 @@ fn create_session_on_conn_with_git_refs(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map_or_else(|| Ok("codex".to_string()), new_session_provider_id)?;
+        .map_or_else(
+            || {
+                Ok(crate::settings::resolve_default_provider_for_kind(
+                    crate::settings::DefaultProviderKind::Bot,
+                    &crate::settings::default_settings_json(),
+                ))
+            },
+            new_session_provider_id,
+        )?;
     let model = input
         .get("model")
         .and_then(Value::as_str)

@@ -383,7 +383,7 @@ pub type CreateSessionFn =
 pub struct TriageDeps {
     pub create_session: CreateSessionFn,
     pub get_inbox: fn(&Connection, &str) -> Result<InboxItemRecord, DbError>,
-    pub default_provider: &'static str,
+    pub default_provider: String,
 }
 
 impl SessionsDb<'_> {
@@ -474,7 +474,7 @@ impl SessionsDb<'_> {
                         body,
                         started_by,
                         status,
-                        default_provider: deps.default_provider,
+                        default_provider: &deps.default_provider,
                     });
                     let (session, seq) = (deps.create_session)(tx, &session_input, initiator)?;
                     let session_val = serialize_session_record_value(&session)?;
@@ -790,7 +790,7 @@ impl SessionsDb<'_> {
                     body,
                     started_by: json!({ "kind": "user" }),
                     status: session_status,
-                    default_provider: deps.default_provider,
+                    default_provider: &deps.default_provider,
                 });
                 let (session, _) = (deps.create_session)(tx, &session_input, initiator)?;
                 let session_val = serialize_session_record_value(&session)?;
