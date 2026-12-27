@@ -585,9 +585,190 @@ fn validate_composition_entries(entries: Vec<(String, ScalarVal)>) -> TeamCompos
     }
 }
 
+const MAX_FLOW_DEPTH: usize = 64;
+
+fn needs_managed_run(id: &str, version: u64) -> bool {
+    matches!((id, version), ("parallel", 1) | ("orchestrate", 1))
+}
+
+fn is_seq_item_line(content: &str) -> bool {
+    content == "-" || content.starts_with("- ") || content.starts_with("-\t")
+}
+
+fn skip_flow_ws(s: &str, pos: &mut usize) {
+    let bytes = s.as_bytes();
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
+        *pos += 1;
+    }
+}
+
+fn parse_flow_key_at(s: &str, pos: &mut usize) -> Result<String, &'static str> {
+    let rest = &s[*pos..];
+    if rest.starts_with('&') || rest.starts_with('*') || rest.starts_with('!') {
+        return Err("anchors, aliases, and tags are unsupported in flow mapping");
+    }
+    let key = if rest.starts_with('"') {
+        let (k, after) = parse_double_quoted(rest)?;
+        *pos = s.len() - after.len();
+        k
+    } else if rest.starts_with('\'') {
+        let (k, after) = parse_single_quoted(rest)?;
+        *pos = s.len() - after.len();
+        k
+    } else {
+        let start = *pos;
+        let bytes = s.as_bytes();
+        while *pos < bytes.len() {
+            let b = bytes[*pos];
+            if b == b':'
+                && (*pos + 1 == bytes.len()
+                    || matches!(bytes[*pos + 1], b' ' | b'\t' | b',' | b'}' | b']'))
+            {
+                break;
+            }
+            if matches!(b, b',' | b'{' | b'}' | b'[' | b']') {
+                return Err("expected ':' after key in flow mapping");
+            }
+            *pos += 1;
+        }
+        s[start..*pos].trim().to_string()
+    };
+    if key.is_empty() {
+        return Err("empty key in flow mapping");
+    }
+    if key == "<<" {
+        return Err("YAML merge keys are unsupported");
+    }
+    skip_flow_ws(s, pos);
+    if !s[*pos..].starts_with(':') {
+        return Err("expected ':' after key in flow mapping");
+    }
+    *pos += 1;
+    Ok(key)
+}
+
+fn validate_flow_node(s: &str, pos: &mut usize, depth: usize) -> Result<(), &'static str> {
+    if depth > MAX_FLOW_DEPTH {
+        return Err("flow collection nesting exceeds maximum depth");
+    }
+    skip_flow_ws(s, pos);
+    let bytes = s.as_bytes();
+    if *pos >= bytes.len() {
+        return Err("unterminated flow collection in .agent-flow/team.yaml");
+    }
+    match bytes[*pos] {
+        b'{' => {
+            *pos += 1;
+            let mut keys = BTreeSet::new();
+            loop {
+                skip_flow_ws(s, pos);
+                if *pos >= bytes.len() {
+                    return Err("unterminated flow mapping in .agent-flow/team.yaml");
+                }
+                if bytes[*pos] == b'}' {
+                    *pos += 1;
+                    return Ok(());
+                }
+                if bytes[*pos] == b',' {
+                    return Err("empty entry or consecutive commas in flow mapping");
+                }
+                let key = parse_flow_key_at(s, pos)?;
+                if !keys.insert(key) {
+                    return Err("duplicate mapping key in flow mapping");
+                }
+                skip_flow_ws(s, pos);
+                if *pos < bytes.len() && !matches!(bytes[*pos], b',' | b'}') {
+                    validate_flow_node(s, pos, depth + 1)?;
+                }
+                skip_flow_ws(s, pos);
+                if *pos >= bytes.len() {
+                    return Err("unterminated flow mapping in .agent-flow/team.yaml");
+                }
+                match bytes[*pos] {
+                    b',' => {
+                        *pos += 1;
+                        skip_flow_ws(s, pos);
+                        if *pos < bytes.len() && bytes[*pos] == b',' {
+                            return Err("empty entry or consecutive commas in flow mapping");
+                        }
+                    }
+                    b'}' => {
+                        *pos += 1;
+                        return Ok(());
+                    }
+                    _ => return Err("expected ',' or '}' in flow mapping"),
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            loop {
+                skip_flow_ws(s, pos);
+                if *pos >= bytes.len() {
+                    return Err("unterminated flow sequence in .agent-flow/team.yaml");
+                }
+                if bytes[*pos] == b']' {
+                    *pos += 1;
+                    return Ok(());
+                }
+                if bytes[*pos] == b',' {
+                    return Err("empty entry or consecutive commas in flow sequence");
+                }
+                validate_flow_node(s, pos, depth + 1)?;
+                skip_flow_ws(s, pos);
+                if *pos >= bytes.len() {
+                    return Err("unterminated flow sequence in .agent-flow/team.yaml");
+                }
+                match bytes[*pos] {
+                    b',' => {
+                        *pos += 1;
+                        skip_flow_ws(s, pos);
+                        if *pos < bytes.len() && bytes[*pos] == b',' {
+                            return Err("empty entry or consecutive commas in flow sequence");
+                        }
+                    }
+                    b']' => {
+                        *pos += 1;
+                        return Ok(());
+                    }
+                    _ => return Err("expected ',' or ']' in flow sequence"),
+                }
+            }
+        }
+        b'"' => {
+            let (_, after) = parse_double_quoted(&s[*pos..])?;
+            *pos = s.len() - after.len();
+            Ok(())
+        }
+        b'\'' => {
+            let (_, after) = parse_single_quoted(&s[*pos..])?;
+            *pos = s.len() - after.len();
+            Ok(())
+        }
+        b'&' | b'*' | b'!' => Err("anchors, aliases, and tags are unsupported in flow collection"),
+        _ => {
+            while *pos < bytes.len() && !matches!(bytes[*pos], b',' | b'}' | b']') {
+                *pos += 1;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_flow_collection_text(flow: &str) -> Result<(), &'static str> {
+    let mut pos = 0usize;
+    validate_flow_node(flow, &mut pos, 0)?;
+    skip_flow_ws(flow, &mut pos);
+    if pos != flow.len() {
+        return Err("unexpected trailing characters after flow collection");
+    }
+    Ok(())
+}
+
 fn scan_flow_chunk(
     chunk: &str,
-    depth: &mut i32,
+    curly: &mut i32,
+    square: &mut i32,
     quote: &mut Option<u8>,
 ) -> Result<(), &'static str> {
     let bytes = chunk.as_bytes();
@@ -607,7 +788,7 @@ fn scan_flow_chunk(
             Some(b'"') => {
                 if b == b'\\' {
                     if i + 1 >= bytes.len() {
-                        return Err("unterminated escape sequence in flow mapping");
+                        return Err("unterminated escape sequence in flow collection");
                     }
                     i += 2;
                     continue;
@@ -618,11 +799,18 @@ fn scan_flow_chunk(
             }
             None => match b {
                 b'\'' | b'"' if is_token_start(bytes, i) => *quote = Some(b),
-                b'{' => *depth += 1,
+                b'{' => *curly += 1,
                 b'}' => {
-                    *depth -= 1;
-                    if *depth < 0 {
-                        return Err("unbalanced '}' in composition flow mapping");
+                    *curly -= 1;
+                    if *curly < 0 {
+                        return Err("unbalanced '}' in flow collection");
+                    }
+                }
+                b'[' => *square += 1,
+                b']' => {
+                    *square -= 1;
+                    if *square < 0 {
+                        return Err("unbalanced ']' in flow collection");
                     }
                 }
                 _ => {}
@@ -634,21 +822,22 @@ fn scan_flow_chunk(
     Ok(())
 }
 
-fn collect_flow_value<'a>(
+fn collect_flow_collection<'a>(
     first: &'a str,
     lines: &'a [&'a str],
     idx: &mut usize,
 ) -> Result<String, &'static str> {
     let mut buf = String::with_capacity(first.len());
-    let mut depth = 0i32;
+    let mut curly = 0i32;
+    let mut square = 0i32;
     let mut quote: Option<u8> = None;
 
-    scan_flow_chunk(first, &mut depth, &mut quote)?;
+    scan_flow_chunk(first, &mut curly, &mut square, &mut quote)?;
     buf.push_str(first);
 
-    while quote.is_some() || depth > 0 {
+    while quote.is_some() || curly > 0 || square > 0 {
         if *idx >= lines.len() {
-            return Err("unterminated flow mapping in composition");
+            return Err("unterminated flow collection in .agent-flow/team.yaml");
         }
         let next = strip_inline_comment(lines[*idx])?;
         *idx += 1;
@@ -656,7 +845,7 @@ fn collect_flow_value<'a>(
         let trimmed = next.trim();
         if !trimmed.is_empty() {
             buf.push(' ');
-            scan_flow_chunk(trimmed, &mut depth, &mut quote)?;
+            scan_flow_chunk(trimmed, &mut curly, &mut square, &mut quote)?;
             buf.push_str(trimmed);
         }
     }
@@ -793,13 +982,61 @@ pub(crate) fn parse_team_composition_yaml(raw: &str) -> TeamCompositionPin {
         let content = &stripped[indent..];
         if indent > expected_root {
             seen_content = true;
-            if let Ok(Some((_, rest))) = parse_key_and_rest(content)
-                && is_block_scalar_header(rest)
-            {
-                block_scalar_indent = Some(indent);
-            }
             if let Err(reason) = track_nested_duplicate_key(&mut nested_scopes, indent, content) {
                 return invalid(reason);
+            }
+            let effective = if is_seq_item_line(content) {
+                content[1..].trim_start()
+            } else {
+                content
+            };
+            let rest = match parse_key_and_rest(effective) {
+                Ok(Some((_, rest))) => Some(rest),
+                Ok(None) => is_seq_item_line(content).then_some(effective),
+                Err(reason) => return invalid(reason),
+            };
+            if let Some(rest) = rest {
+                if rest.starts_with('{') || rest.starts_with('[') {
+                    let flow = match collect_flow_collection(rest, &lines, &mut idx) {
+                        Ok(flow) => flow,
+                        Err(reason) => return invalid(reason),
+                    };
+                    if let Err(reason) = validate_flow_collection_text(&flow) {
+                        return invalid(reason);
+                    }
+                } else if is_block_scalar_header(rest) {
+                    block_scalar_indent = Some(indent);
+                }
+            }
+            continue;
+        }
+
+        if is_seq_item_line(content) {
+            if seen_root_keys.is_empty() {
+                return invalid("root of .agent-flow/team.yaml must be a mapping");
+            }
+            seen_content = true;
+            if let Err(reason) = track_nested_duplicate_key(&mut nested_scopes, indent, content) {
+                return invalid(reason);
+            }
+            let effective = content[1..].trim_start();
+            let rest = match parse_key_and_rest(effective) {
+                Ok(Some((_, rest))) => Some(rest),
+                Ok(None) => Some(effective),
+                Err(reason) => return invalid(reason),
+            };
+            if let Some(rest) = rest {
+                if rest.starts_with('{') || rest.starts_with('[') {
+                    let flow = match collect_flow_collection(rest, &lines, &mut idx) {
+                        Ok(flow) => flow,
+                        Err(reason) => return invalid(reason),
+                    };
+                    if let Err(reason) = validate_flow_collection_text(&flow) {
+                        return invalid(reason);
+                    }
+                } else if is_block_scalar_header(rest) {
+                    block_scalar_indent = Some(indent);
+                }
             }
             continue;
         }
@@ -830,7 +1067,15 @@ pub(crate) fn parse_team_composition_yaml(raw: &str) -> TeamCompositionPin {
         }
 
         if key != "composition" {
-            if is_block_scalar_header(rest) {
+            if rest.starts_with('{') || rest.starts_with('[') {
+                let flow = match collect_flow_collection(rest, &lines, &mut idx) {
+                    Ok(flow) => flow,
+                    Err(reason) => return invalid(reason),
+                };
+                if let Err(reason) = validate_flow_collection_text(&flow) {
+                    return invalid(reason);
+                }
+            } else if is_block_scalar_header(rest) {
                 block_scalar_indent = Some(indent);
             }
             continue;
@@ -862,7 +1107,7 @@ pub(crate) fn parse_team_composition_yaml(raw: &str) -> TeamCompositionPin {
             };
             found = Some(validate_composition_entries(entries));
         } else if rest.starts_with('{') {
-            let flow = match collect_flow_value(rest, &lines, &mut idx) {
+            let flow = match collect_flow_collection(rest, &lines, &mut idx) {
                 Ok(flow) => flow,
                 Err(reason) => return invalid(reason),
             };
@@ -878,6 +1123,10 @@ pub(crate) fn parse_team_composition_yaml(raw: &str) -> TeamCompositionPin {
         }
     }
 
+    if !seen_root_keys.contains("schema") {
+        return invalid("missing required top-level key 'schema' in .agent-flow/team.yaml");
+    }
+
     found.unwrap_or(TeamCompositionPin::None)
 }
 
@@ -888,10 +1137,15 @@ fn open_team_yaml(project_root: &Path) -> Result<Option<fs::File>, TeamCompositi
 
     let root_fd = match open(
         project_root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
+        Err(Errno::LOOP | Errno::NOTDIR) => {
+            return Err(invalid(
+                "project root must be a regular directory (symlinks are not allowed)",
+            ));
+        }
         Err(err) => return Err(invalid(format!("failed to open project root: {err}"))),
     };
     let af_fd = match openat(
@@ -1066,6 +1320,10 @@ impl TeamCompositionPin {
                     format!(
                         "the team pins {pinned_label} ({TEAM_YAML_REL_PATH} composition) and the team pin wins; requested {requested} (start without --composition, or with --composition {pin_id}; or change/remove `composition` in {TEAM_YAML_REL_PATH}) — nothing was written"
                     )
+                } else if is_builtin && needs_managed_run(pin_id, *pin_ver) {
+                    format!(
+                        "the team pins {pinned_label} ({TEAM_YAML_REL_PATH} composition) and the team pin wins; requested {requested} ({pinned_label} requires a managed run (`--managed`, Linux) and cannot be started by a PM start or by default: change or remove `composition` in {TEAM_YAML_REL_PATH}) — nothing was written"
+                    )
                 } else if is_builtin {
                     format!(
                         "the team pins {pinned_label} ({TEAM_YAML_REL_PATH} composition) and the team pin wins; requested {requested} ({pinned_label} is opt-in and is not started by default: pass --composition {pin_id} explicitly, or change/remove `composition` in {TEAM_YAML_REL_PATH}) — nothing was written"
@@ -1144,7 +1402,13 @@ impl TeamCompositionPin {
                 if !is_clean_text(&pinned_label) {
                     return Some(withheld_conflict());
                 }
-                let message = if (catalog.is_builtin)(id, *version) {
+                let message = if (catalog.is_builtin)(id, *version)
+                    && needs_managed_run(id, *version)
+                {
+                    format!(
+                        "the team pins {pinned_label} ({TEAM_YAML_REL_PATH} composition), which requires a managed run (`--managed`, Linux) and cannot be started by a PM start or by default; change or remove `composition` in {TEAM_YAML_REL_PATH} — nothing was written"
+                    )
+                } else if (catalog.is_builtin)(id, *version) {
                     format!(
                         "the team pins {pinned_label} ({TEAM_YAML_REL_PATH} composition), which is opt-in and cannot be started by default; pass --composition {id} explicitly, or change/remove `composition` in {TEAM_YAML_REL_PATH} — nothing was written"
                     )
@@ -1189,6 +1453,10 @@ impl TeamCompositionPin {
                 };
                 let reason = if routable {
                     Value::Null
+                } else if is_builtin && needs_managed_run(id, *version) {
+                    Value::String(format!(
+                        "the team pins {label} ({TEAM_YAML_REL_PATH} composition), which requires a managed run (`--managed`, Linux) and cannot be started by a PM start or by default; change or remove `composition` in {TEAM_YAML_REL_PATH}"
+                    ))
                 } else if is_builtin {
                     Value::String(format!(
                         "the team pins {label} ({TEAM_YAML_REL_PATH} composition), which is opt-in and cannot be started by default; pass --composition {id} explicitly, or change/remove `composition` in {TEAM_YAML_REL_PATH}"
@@ -1294,7 +1562,10 @@ mod tests {
     const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn is_builtin(id: &str, version: u64) -> bool {
-        matches!((id, version), ("core-stage1", 1) | ("doc-stage1", 1))
+        matches!(
+            (id, version),
+            ("core-stage1", 1) | ("doc-stage1", 1) | ("parallel", 1) | ("orchestrate", 1)
+        )
     }
 
     fn is_default_startable(id: &str, version: u64) -> bool {
@@ -1369,6 +1640,12 @@ mod tests {
             "schema: 1\npolicy_envelope:\n  anchor: &a foo\n  alias: *a\n".to_string(),
             "schema: 1\nprofile: !custom rust\n".to_string(),
             "schema: 1\nskills:\n  - name: a\n    name: b\n".to_string(),
+            "composition:\n  id: core-stage1\n  version: 1\n".to_string(),
+            "policy_envelope: { owner: a, owner: b }\nschema: 1\n".to_string(),
+            "schema: 1\npolicy_envelope: { <<: *a, owner: b }\n".to_string(),
+            "schema: 1\nstacks: [\n  { id: a, id: b }\n]\n".to_string(),
+            "schema: 1\nstacks:\n- id: a\n  id: b\n".to_string(),
+            "- id: api\n- id: web\n".to_string(),
         ];
 
         for case in invalid_cases {
@@ -1411,6 +1688,46 @@ mod tests {
     }
 
     #[test]
+    fn handles_unindented_sequences_and_multiline_flow_lists() {
+        let unindented_seq = concat!(
+            "schema: 1\n",
+            "stacks:\n",
+            "- id: api\n",
+            "  profile: rust\n",
+            "- id: web\n",
+            "  profile: ts\n",
+            "composition:\n",
+            "  id: core-stage1\n",
+            "  version: 1\n",
+        );
+        assert_eq!(
+            parse_team_composition_yaml(unindented_seq),
+            TeamCompositionPin::Id {
+                id: "core-stage1".to_string(),
+                version: 1,
+            }
+        );
+
+        let multiline_flow_list = concat!(
+            "schema: 1\n",
+            "stacks: [\n",
+            "  {id: a, profile: p, root: .},\n",
+            "  {id: b, profile: p, root: b}\n",
+            "]\n",
+            "composition:\n",
+            "  id: bugfix\n",
+            "  version: 1\n",
+        );
+        assert_eq!(
+            parse_team_composition_yaml(multiline_flow_list),
+            TeamCompositionPin::Id {
+                id: "bugfix".to_string(),
+                version: 1,
+            }
+        );
+    }
+
+    #[test]
     fn handles_multiline_flow_mapping_and_opt_in_pins() {
         let multiline = "schema: 1\ncomposition: {\n  id: core-stage1,\n  version: 1,\n}\n";
         assert_eq!(
@@ -1435,10 +1752,46 @@ mod tests {
         assert!(!default_conflict.routable);
         assert!(default_conflict.message.contains("opt-in"));
         assert!(
+            default_conflict
+                .message
+                .contains("pass --composition doc-stage1 explicitly")
+        );
+        assert!(
             opt_in_pin
                 .check_selector("builtin", "doc-stage1", Some(1), CATALOG)
                 .is_none()
         );
+
+        for managed_id in ["parallel", "orchestrate"] {
+            let managed_pin = TeamCompositionPin::Id {
+                id: managed_id.to_string(),
+                version: 1,
+            };
+            let json = managed_pin.to_json(CATALOG);
+            assert_eq!(json["routable"], false);
+            assert!(
+                json["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("requires a managed run")
+            );
+            assert!(
+                !json["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("pass --composition")
+            );
+            let default_err = managed_pin
+                .check_default_start(CATALOG)
+                .expect("managed pin blocks default start");
+            assert!(default_err.message.contains("requires a managed run"));
+            assert!(!default_err.message.contains("pass --composition"));
+            let conflict_err = managed_pin
+                .check_selector("builtin", "bugfix", Some(1), CATALOG)
+                .expect("managed pin blocks other flow");
+            assert!(conflict_err.message.contains("requires a managed run"));
+            assert!(!conflict_err.message.contains("pass --composition"));
+        }
     }
 
     #[test]
@@ -1502,6 +1855,13 @@ mod tests {
         std::os::unix::fs::symlink(&outside_dir, &af_dir).expect("dir symlink");
         assert!(matches!(
             read_team_composition_pin(&repo),
+            TeamCompositionPin::Invalid { .. }
+        ));
+
+        let repo_link = root.join("repo-link");
+        std::os::unix::fs::symlink(&repo, &repo_link).expect("repo symlink");
+        assert!(matches!(
+            read_team_composition_pin(&repo_link),
             TeamCompositionPin::Invalid { .. }
         ));
 
