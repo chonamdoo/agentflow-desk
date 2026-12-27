@@ -914,8 +914,13 @@ impl DeskDb {
                     .into(),
             });
         }
+        let persisted_for_gate = try_read_persisted_settings_json(data_dir).ok();
         if !is_owner
             && (opt_in_touch.touches_owner_approval()
+                || crate::settings::patch_touches_owner_account_failover_opt_in(
+                    patch,
+                    persisted_for_gate.as_ref(),
+                )
                 || patch
                     .get("providers")
                     .and_then(Value::as_object)
@@ -5078,6 +5083,7 @@ fn append_providers_updated_on_conn(
 fn validate_account_failover_accounts_on_conn(
     tx: &rusqlite::Connection,
     patch: &Value,
+    base: &Value,
 ) -> Result<(), DbError> {
     let Some(map) = patch
         .get("providers")
@@ -5087,18 +5093,33 @@ fn validate_account_failover_accounts_on_conn(
     else {
         return Ok(());
     };
+    let base_section = base
+        .get("providers")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("accountFailover"))
+        .and_then(Value::as_object);
     let bad = |message: String| DbError::InvalidInput {
         code: "invalid_settings_patch",
         message,
     };
     for (provider, entry_val) in map {
-        let Some(arr) = entry_val
-            .as_object()
-            .and_then(|o| o.get("backupAccountIds"))
-            .and_then(Value::as_array)
-        else {
+        let Some(entry_obj) = entry_val.as_object() else {
             continue;
         };
+        let Some(arr) = entry_obj.get("backupAccountIds").and_then(Value::as_array) else {
+            continue;
+        };
+        let base_owner_auto_rotate = base_section
+            .and_then(|bmap| bmap.get(provider))
+            .and_then(Value::as_object)
+            .and_then(|bobj| bobj.get("ownerAutoRotate"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let owner_opt_in_context = entry_obj
+            .get("ownerAutoRotate")
+            .and_then(Value::as_bool)
+            .is_some()
+            || base_owner_auto_rotate;
         let mut seen: Vec<&str> = Vec::with_capacity(arr.len());
         for account_id in arr
             .iter()
@@ -5117,19 +5138,22 @@ fn validate_account_failover_accounts_on_conn(
                 )
                 .optional()?;
             let Some((provider_kind, archived_at)) = row else {
+                if owner_opt_in_context {
+                    continue;
+                }
                 return Err(bad(format!(
                     "Unknown backup account '{account_id}' for '{provider}'"
                 )));
             };
-            if archived_at.is_some() {
-                return Err(bad(format!(
-                    "Archived backup account '{account_id}' for '{provider}'"
-                )));
-            }
             let lower = provider_kind.trim().to_ascii_lowercase();
             if crate::settings::normalize_provider_id(&lower) != provider.as_str() {
                 return Err(bad(format!(
                     "Backup account '{account_id}' belongs to '{provider_kind}', not '{provider}'"
+                )));
+            }
+            if archived_at.is_some() && !owner_opt_in_context {
+                return Err(bad(format!(
+                    "Archived backup account '{account_id}' for '{provider}'"
                 )));
             }
         }
@@ -5622,8 +5646,8 @@ fn apply_settings_patch_on_conn_with_reply_style(
 ) -> Result<Value, DbError> {
     crate::settings::validate_response_style_patch(patch)?;
     crate::settings::validate_account_failover_patch(patch)?;
-    validate_account_failover_accounts_on_conn(tx, patch)?;
     let mut base = try_read_persisted_settings_json(data_dir)?;
+    validate_account_failover_accounts_on_conn(tx, patch, &base)?;
     crate::settings_names::validate_changed_settings(
         patch,
         &base,

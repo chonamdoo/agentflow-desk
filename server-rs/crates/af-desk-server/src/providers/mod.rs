@@ -1282,6 +1282,7 @@ pub struct LoginStoreSpec {
 #[derive(Debug, Clone, Copy)]
 pub struct AccountEnvSpec {
     pub profile_dir: ProfileDirEnv,
+    pub isolated_extra_env: &'static [(&'static str, &'static str)],
     pub subscription_env_removals: &'static [&'static str],
     pub isolated_only_subscription_removals: &'static [&'static str],
     pub api_key: ApiKeyEnv,
@@ -1312,7 +1313,6 @@ pub enum ProfileDirEnv {
     ClaudeConfigDir,
     CodexHome,
     AgyHome,
-    #[cfg(any(test, feature = "test-support", feature = "synthetic-provider"))]
     Custom(&'static str),
 }
 
@@ -1323,7 +1323,6 @@ impl ProfileDirEnv {
             Self::ClaudeConfigDir => "CLAUDE_CONFIG_DIR",
             Self::CodexHome => "CODEX_HOME",
             Self::AgyHome => "AGY_HOME",
-            #[cfg(any(test, feature = "test-support", feature = "synthetic-provider"))]
             Self::Custom(name) => name,
         }
     }
@@ -3717,6 +3716,7 @@ pub(crate) mod tests {
                 },
                 account_env: AccountEnvSpec {
                     profile_dir: ProfileDirEnv::Custom("NEXT_HOME"),
+                    isolated_extra_env: &[],
                     subscription_env_removals: &[],
                     isolated_only_subscription_removals: &[],
                     subscription_guard: SubscriptionGuard::Off,
