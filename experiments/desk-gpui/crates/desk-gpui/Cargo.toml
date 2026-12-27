@@ -267,3 +267,8 @@ harness = false
 name = "inline_report_real_server_journey"
 path = "tests/entrypoints/run_inline_report_real_server_journey.rs"
 harness = false
+
+[[test]]
+name = "redacted_tool_output_real_server_journey"
+path = "tests/entrypoints/run_redacted_tool_output_real_server_journey.rs"
+harness = false

@@ -79,6 +79,9 @@ pub mod project_home_owner_transitions_real_server_journey;
 #[path = "../qa_commit_sha_and_artifact_journey.rs"]
 pub mod qa_commit_sha_and_artifact_journey;
 #[cfg(unix)]
+#[path = "../redacted_tool_output_real_server_journey.rs"]
+pub mod redacted_tool_output_real_server_journey;
+#[cfg(unix)]
 #[path = "../remote_attach_real_server.rs"]
 pub mod remote_attach_real_server;
 #[path = "../review_slots_layout.rs"]
