@@ -22,6 +22,7 @@ pub use af_desk_routes::boot_hold;
 pub use af_desk_routes::bot_account_gate;
 pub use af_desk_routes::bot_answer;
 pub use af_desk_routes::bot_chat_runner;
+pub use af_desk_routes::bot_knowledge_folder;
 pub use af_desk_routes::bot_write_scope;
 pub use af_desk_routes::budget_alerts;
 pub use af_desk_routes::budget_store;
