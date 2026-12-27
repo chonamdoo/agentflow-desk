@@ -146,6 +146,18 @@ describe("PM work tasks contracts and panel", () => {
       labelKo: "멈춤",
       tone: "idle",
     });
+    for (const reason of [
+      "provider_disabled",
+      "unknown_provider",
+      "unsupported_af_coding_provider",
+      "provider_not_selected",
+    ]) {
+      expect(workTaskStatusMeta("paused", reason)).toEqual({ labelKo: "멈춤", tone: "idle" });
+    }
+    expect(workTaskStatusMeta("needs_review", "provider_mcp_unsupported")).toEqual({
+      labelKo: "확인 필요",
+      tone: "needs",
+    });
     expect(workTaskStatusMeta("future_unknown_state")).toEqual({
       labelKo: "확인 필요",
       tone: "needs",

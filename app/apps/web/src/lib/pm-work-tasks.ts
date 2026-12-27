@@ -152,6 +152,11 @@ const KNOWN_WORK_TASK_REASONS = new Set([
   "run_failed",
   "cancelled",
   "withdrawn",
+  "provider_disabled",
+  "unknown_provider",
+  "unsupported_af_coding_provider",
+  "provider_not_selected",
+  "provider_mcp_unsupported",
 ]);
 
 const UNKNOWN_WORK_TASK_META: WorkTaskStatusMeta = { labelKo: "확인 필요", tone: "needs" };

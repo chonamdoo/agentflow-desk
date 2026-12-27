@@ -318,6 +318,13 @@ export function httpOrchestrationApi(http: Fetcher): OrchestrationApi {
       get(`/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}`, (v) =>
         SwarmBatchDetailSchema.parse(v),
       ),
+    reviseBatch: (projectId, batch, slices) =>
+      http.call(
+        "PATCH",
+        `/projects/${enc(projectId)}/swarm/batches/${enc(batch.batchId)}`,
+        { planSha: batch.planSha, baseOid: batch.baseOid, slices },
+        () => undefined,
+      ),
     decideBatch: (projectId, batchId, planSha, decision, shown) =>
       post(
         `/projects/${enc(projectId)}/swarm/batches/${enc(batchId)}/${decision}`,
@@ -373,8 +380,7 @@ export function httpGithubApi(http: Fetcher): GithubApi {
     sync: (id) => post(`${project(id)}/sync`, {}, (v) => GithubSyncStatus.parse(v)),
     pr: (prId) => get(`/prs/${enc(prId)}`, (v) => GithubPrDetails.parse(v)),
     prDiff: (prId) => get(`/prs/${enc(prId)}/diff`, (v) => GithubPrDiff.parse(v)),
-    merge: (prId, req) =>
-      post(`/prs/${enc(prId)}/merge`, req, (v) => MergePrResponse.parse(v)),
+    merge: (prId, req) => post(`/prs/${enc(prId)}/merge`, req, (v) => MergePrResponse.parse(v)),
     session: (id) => get(`/sessions/${enc(id)}/github`, (v) => SessionGithubResponse.parse(v)),
   };
 }

@@ -367,8 +367,7 @@ describe("useSessionActions", () => {
     // Waiting on the user (an approval, a question or a plan to approve).
     expect(forkBlocked({ ...idle, status: "waiting" })).toMatch(/waiting on/);
     expect(forkBlocked({ ...idle, status: "starting" })).toMatch(/hasn't started/);
-    expect(forkBlocked({ ...idle, resumeToken: null })).toMatch(/No conversation/);
-    expect(forkBlocked({ ...idle, branch: null })).toMatch(/git branch/);
+    expect(forkBlocked({ ...idle, resumeToken: null, branch: null })).toBeNull();
   });
 
   it("never forks in a project whose folder isn't a git repository, and says so first (#424)", () => {

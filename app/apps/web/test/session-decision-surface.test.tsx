@@ -227,7 +227,12 @@ describe("session inline decision surface from core genuiBlocks", () => {
           options: [{ id: "canary", label: "카나리" }],
           value: { "@path": "/selected" },
         },
-        { id: "btn0", component: "Button", child: "btn0_lbl", action: { event: { name: "next" } } },
+        {
+          id: "btn0",
+          component: "Button",
+          child: "btn0_lbl",
+          action: { event: { name: "choice.submit" } },
+        },
         { id: "btn0_lbl", component: "Text", text: "계속" },
       ],
       dataModel: { selected: "canary" },

@@ -15,7 +15,7 @@ export type BotConversationStopEntry =
   | (StopEntryBase & {
       readonly kind: "intent";
       readonly sendToken: number;
-      readonly send: () => Promise<boolean>;
+      readonly send: (conversationId: string) => Promise<boolean>;
     })
   | (StopEntryBase & { readonly kind: "sent"; readonly messageId: string });
 
@@ -51,7 +51,7 @@ interface BotConversationStopStoreState {
     botId: string,
     conversationId: string,
     messageId: string | null,
-    send: () => Promise<boolean>,
+    send: (conversationId: string) => Promise<boolean>,
   ) => boolean;
   beginSend: (botId: string) => number;
   endSend: (sendToken: number, answer: BotChatMessageRow | null) => void;
@@ -79,8 +79,13 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
     set((prev) => ({ entries: { ...prev.entries, [key]: entry } }));
   };
 
-  const dispatchStop = (key: string, token: number, send: () => Promise<boolean>) => {
-    void send().then(
+  const dispatchStop = (
+    key: string,
+    token: number,
+    send: (conversationId: string) => Promise<boolean>,
+    conversationId: string,
+  ) => {
+    void send(conversationId).then(
       (ok) => {
         if (!ok) removeEntry(key, token);
       },
@@ -97,9 +102,9 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
       if (useConnectionStore.getState().auth === "unauthorized") return false;
       const trimmedBotId = botId.trim();
       const trimmedConvId = conversationId.trim();
-      if (!trimmedBotId || !trimmedConvId) return false;
-      const key = scopeKeyOf(trimmedBotId, trimmedConvId);
       const trimmedMsgId = messageId?.trim() || null;
+      if (!trimmedBotId || (!trimmedConvId && trimmedMsgId)) return false;
+      const key = scopeKeyOf(trimmedBotId, trimmedConvId);
       if (isEntryLockedForTurn(get().entries[key], trimmedMsgId)) return false;
       const base = {
         token: nextStopToken++,
@@ -108,7 +113,7 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
       };
       if (trimmedMsgId) {
         putEntry(key, { ...base, kind: "sent", messageId: trimmedMsgId });
-        dispatchStop(key, base.token, send);
+        dispatchStop(key, base.token, send, trimmedConvId);
         return true;
       }
       const sendToken = openSendByBot.get(trimmedBotId);
@@ -127,23 +132,19 @@ export const useBotConversationStopStore = create<BotConversationStopStoreState>
       }
       for (const [key, entry] of Object.entries(get().entries)) {
         if (entry.kind !== "intent" || entry.sendToken !== sendToken) continue;
+        removeEntry(key, entry.token);
         if (
           answer &&
-          key === scopeKeyOf(answer.botId, answer.conversationId) &&
+          answer.botId === entry.botId &&
+          (!entry.conversationId || answer.conversationId === entry.conversationId) &&
           isStoppableAnswer(answer)
         ) {
-          const { botId, conversationId, send } = entry;
+          const { botId, send } = entry;
+          const { conversationId, messageId } = answer;
           const token = nextStopToken++;
-          putEntry(key, {
-            token,
-            botId,
-            conversationId,
-            kind: "sent",
-            messageId: answer.messageId,
-          });
-          dispatchStop(key, token, send);
-        } else {
-          removeEntry(key, entry.token);
+          const sentKey = scopeKeyOf(botId, conversationId);
+          putEntry(sentKey, { token, botId, conversationId, kind: "sent", messageId });
+          dispatchStop(sentKey, token, send, conversationId);
         }
       }
     },
@@ -193,7 +194,9 @@ export function useBotConversationStopLocked(
 ): boolean {
   const auth = useConnectionStore((s) => s.auth);
   return useBotConversationStopStore((state) => {
-    if (auth === "unauthorized" || !botId?.trim() || !conversationId?.trim()) return false;
+    if (auth === "unauthorized" || !botId?.trim()) return false;
+    if (state.entries[scopeKeyOf(botId, "")]) return true;
+    if (!conversationId?.trim()) return false;
     return isEntryLockedForTurn(state.entries[scopeKeyOf(botId, conversationId)], activeMessageId);
   });
 }

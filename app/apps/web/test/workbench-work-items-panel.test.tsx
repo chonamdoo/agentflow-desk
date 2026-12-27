@@ -423,6 +423,45 @@ describe("WorkItemsPanel (#856 C52)", () => {
     expect(screen.queryByTestId("work-items-error")).toBeNull();
   });
 
+  it("says a stream is missing only when the provider descriptor reports false", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      jsonResponse({
+        sessionId: AGENT_SESSION.id,
+        workItems: [],
+        completionAuthority: "af_run_done_only",
+        isRunDoneTruth: false,
+      }),
+    );
+    const base = await makeHttpTestClient([AGENT_SESSION]);
+    const snap = await base.getSnapshot();
+    const withFlags = (flags: { liveTodoStream?: boolean; liveSubagentStream?: boolean }) => ({
+      ...base,
+      getSnapshot: async () => ({
+        ...snap,
+        runner: {
+          ...snap.runner,
+          providers: snap.runner.providers.map((provider) => {
+            const { liveTodoStream, liveSubagentStream, ...capabilities } = provider.capabilities;
+            return { ...provider, capabilities: { ...capabilities, ...flags } };
+          }),
+        },
+      }),
+    });
+
+    const missing = renderWithClient(
+      <WorkItemsPanel sessionId={AGENT_SESSION.id} />,
+      withFlags({ liveTodoStream: false, liveSubagentStream: true }),
+    );
+    expect((await screen.findByTestId("work-items-live-unsupported")).textContent).toBe(
+      "이 AI는 할 일 목록을 실시간으로 알려 주지 않아요.",
+    );
+    missing.unmount();
+
+    renderWithClient(<WorkItemsPanel sessionId={AGENT_SESSION.id} />, withFlags({}));
+    await screen.findByTestId("work-items-empty");
+    expect(screen.queryByTestId("work-items-live-unsupported")).toBeNull();
+  });
+
   it("propagates 401 unauthorized response to connection store auth lock", async () => {
     useConnectionStore.getState().setAuth("ok");
     vi.spyOn(globalThis, "fetch").mockResolvedValue(

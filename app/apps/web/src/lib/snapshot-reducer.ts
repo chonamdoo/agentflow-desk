@@ -59,10 +59,15 @@ function applySession(
     (originalProjectId && Object.hasOwn(counts, originalProjectId)
       ? originalProjectId
       : session.projectId);
+  const known =
+    session.effectiveAutonomy === undefined && prev?.autonomy === session.autonomy
+      ? prev.effectiveAutonomy
+      : undefined;
+  const incoming = known === undefined ? session : { ...session, effectiveAutonomy: known };
   const nextSession =
-    originalProjectId && prev?.archivedAt && session.archivedAt
-      ? { ...session, projectId: prev.projectId }
-      : session;
+    originalProjectId && prev?.archivedAt && incoming.archivedAt
+      ? { ...incoming, projectId: prev.projectId }
+      : incoming;
   return {
     sessions: upsert(snap.sessions, nextSession),
     archivedSessionCounts:

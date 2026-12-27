@@ -124,6 +124,7 @@ function PlanUnavailableToggle(unavailable: PlanUnavailable) {
  */
 export function AutonomyPicker({
   value,
+  effective = value,
   onChange,
   readOnlySupported = true,
   heading,
@@ -131,6 +132,7 @@ export function AutonomyPicker({
   lockedReason,
 }: {
   value: AutonomyLevel;
+  effective?: AutonomyLevel;
   onChange: (v: AutonomyLevel) => void;
   /** False when the session's provider cannot enforce Read-only. */
   readOnlySupported?: boolean;
@@ -141,7 +143,7 @@ export function AutonomyPicker({
   const { t } = useI18n();
   const cap = useOwnerCap();
   const capNote = useCapNote(cap);
-  const a = AUTONOMY[value];
+  const a = AUTONOMY[effective];
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -154,7 +156,7 @@ export function AutonomyPicker({
           disabled={disabled}
         >
           <a.icon className={cn("size-3.5", a.tone)} />
-          {t(`composer.level.${value}`)}
+          {t(`composer.level.${effective}`)}
           <ChevronDown className="size-4" aria-hidden />
         </Button>
       </DropdownMenuTrigger>
@@ -164,6 +166,11 @@ export function AutonomyPicker({
         </DropdownMenuLabel>
         {lockedReason && (
           <p className="px-(--s2u) pb-(--s1u) text-2xs text-muted-foreground">{lockedReason}</p>
+        )}
+        {effective !== value && (
+          <p className="px-(--s2u) pb-(--s1u) text-2xs text-muted-foreground">
+            {t("composer.capLowers", { level: t(`composer.level.${effective}`) })}
+          </p>
         )}
         {AUTONOMY_LEVELS.map((level) => {
           const o = AUTONOMY[level];

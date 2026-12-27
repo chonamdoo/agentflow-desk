@@ -152,6 +152,9 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
       decideBatch: async () => {
         throw new Error("Batch not found");
       },
+      reviseBatch: async () => {
+        throw new Error("Batch not found");
+      },
       retryBatch: async () => {
         throw new Error("Batch not found");
       },
