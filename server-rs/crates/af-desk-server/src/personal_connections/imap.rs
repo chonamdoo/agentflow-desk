@@ -9,8 +9,9 @@ use crate::{
 };
 use af_desk_db::{
     DbError,
-    personal_connections::{ReadContext, ReadPermit, ReadPrincipal},
+    personal_connections::{ImapLinkCheck, ReadContext, ReadPermit, ReadPrincipal},
     personal_oauth::Link,
+    write::sha256_lower_hex,
 };
 use af_vault::{Zeroize, Zeroizing};
 use bytes::Bytes;
@@ -1479,7 +1480,14 @@ fn creds_from_connector(
     })
 }
 
-pub(crate) async fn link_connector(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+fn secrets_fingerprint(secrets: &serde_json::Map<String, Value>) -> String {
+    let canonical: std::collections::BTreeMap<&str, &Value> =
+        secrets.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let serialized = serde_json::to_vec(&canonical).unwrap_or_default();
+    sha256_lower_hex(&serialized)
+}
+
+pub async fn link_connector(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     if let Err(response) = rt::require_connector_gate_open(ctx).await {
         return rt::with_no_store(*response);
     }
@@ -1514,8 +1522,14 @@ pub(crate) async fn link_connector(ctx: &Batch3Context<'_>) -> Response<Full<Byt
         ));
     }
     let cid = req.connector_id.clone();
-    let rec = match run_db(ctx.db, move |db| db.get_connector_runtime_record(&cid)).await {
-        Ok(Some(r)) if r.kind == "imap_smtp" && r.state == "connected" => r,
+    let (rec, snapshot) = match run_db(ctx.db, move |db| {
+        let snap = db.imap_link_snapshot(&cid)?;
+        let rec = db.get_connector_runtime_record(&cid)?;
+        Ok((rec, snap))
+    })
+    .await
+    {
+        Ok((Some(r), Some(snap))) if r.kind == "imap_smtp" && r.state == "connected" => (r, snap),
         Ok(_) => {
             return rt::with_no_store(ctx.err(
                 StatusCode::NOT_FOUND,
@@ -1533,6 +1547,7 @@ pub(crate) async fn link_connector(ctx: &Batch3Context<'_>) -> Response<Full<Byt
             REMEDIATION_REAUTH,
         ));
     };
+    let pre_secrets_sha = secrets_fingerprint(&secrets);
     let mailbox = secrets
         .get("mailbox")
         .and_then(Value::as_str)
@@ -1555,12 +1570,31 @@ pub(crate) async fn link_connector(ctx: &Batch3Context<'_>) -> Response<Full<Byt
             _ if fail.status == StatusCode::FORBIDDEN => {
                 ctx.err(fail.status, fail.code, &fail.message)
             }
+            ImapStage::HostValidation | ImapStage::MailboxSelect => ctx.err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_imap_config",
+                "Invalid IMAP host, port, credentials, or mailbox",
+            ),
             _ => ctx.err(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "source_unavailable",
                 "Could not verify IMAP credentials",
             ),
         });
+    }
+    let Some(post_secrets) = rt::load_connector_secrets(&vault, &rec.id) else {
+        return rt::with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "permission_changed",
+            "Connector credentials changed during IMAP verification",
+        ));
+    };
+    if secrets_fingerprint(&post_secrets) != pre_secrets_sha {
+        return rt::with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "permission_changed",
+            "Connector credentials changed during IMAP verification",
+        ));
     }
     let account = creds.username.clone();
     let connector_id = rec.id.clone();
@@ -1569,7 +1603,17 @@ pub(crate) async fn link_connector(ctx: &Batch3Context<'_>) -> Response<Full<Byt
             code: "owner_required",
             message: "Local owner required".into(),
         })?;
-        db.link_verified_personal_account(&owner, &connector_id, &account)
+        db.link_verified_imap_account(
+            &owner,
+            &connector_id,
+            &account,
+            &ImapLinkCheck {
+                expected_estop_epoch: snapshot.estop_epoch,
+                expected_config_json: &snapshot.config_json,
+                expected_vault_ref: snapshot.vault_ref.as_deref(),
+                expected_updated_at: snapshot.updated_at,
+            },
+        )
     })
     .await;
     rt::with_no_store(match linked {

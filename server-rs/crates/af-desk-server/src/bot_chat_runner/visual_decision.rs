@@ -188,6 +188,7 @@ pub(super) async fn run(
     };
     Ok(BotPassesOutcome::Completed(BotTurnPassResult {
         text,
+        final_answer: String::new(),
         resume_rotation: None,
     }))
 }

@@ -1630,6 +1630,188 @@ async fn imap_link_verifies_credentials_enforces_gates_and_reports_management_st
     assert_eq!(found["authMode"], "app_password");
     assert_eq!(found["status"], "connected");
 
+    db.create_bot(&json!({
+        "botId": "bot-imap-mgmt",
+        "slug": "bot-imap-mgmt",
+        "displayName": "IMAP Mgmt Bot",
+        "agentHarness": "codex",
+        "subagentConfig": { "mode": "off" }
+    }))
+    .unwrap();
+    let owner = db.oauth_owner(true).unwrap();
+    let who = ReadPrincipal {
+        owner: owner.account.clone(),
+        device: af_desk_db::personal_connections::chat::DEVICE.into(),
+        bot: "bot-imap-mgmt".into(),
+        context: ReadContext::Direct("conv-imap-mgmt".into()),
+    };
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_conversations (bot_id, conversation_id, created_at, updated_at) VALUES ('bot-imap-mgmt', 'conv-imap-mgmt', 1, 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    db.set_personal_read_permission(conn_id, &who, "mail.list", true)
+        .unwrap();
+    let (st, mgmt_after_grant) = request(
+        s.port(),
+        Method::GET,
+        "/api/personal-connections/management",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mgmt_after_grant}");
+    let granted = mgmt_after_grant["connections"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["connectionId"] == conn_id))
+        .expect("granted imap connection in management");
+    assert_eq!(granted["status"], "readable", "{granted}");
+    assert_eq!(granted["grants"][0]["valid"], true, "{granted}");
+
+    let (st, relink) = request(
+        s.port(),
+        Method::POST,
+        "/api/personal-connections/imap-link",
+        Some(json!({ "connectorId": "imap-link-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{relink}");
+    assert_eq!(relink["error"]["code"], "already_linked");
+
+    let (st, _) = request(
+        s.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "imap-link-private",
+            "kind": "imap_smtp",
+            "label": "IMAP Private Host",
+            "configNonsecret": { "imapHost": "127.0.0.1", "imapPort": 993, "username": TEST_USER, "mailbox": "INBOX" },
+            "secrets": { "imapHost": "127.0.0.1", "imapPort": 993, "username": TEST_USER, "password": TEST_APP_PASSWORD, "mailbox": "INBOX" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    db.update_connector_runtime(
+        "imap-link-private",
+        &af_desk_db::ConnectorRuntimePatch {
+            state: Some("connected".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (st, ssrf_res) = request(
+        s.port(),
+        Method::POST,
+        "/api/personal-connections/imap-link",
+        Some(json!({ "connectorId": "imap-link-private" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ssrf_res}");
+    assert_eq!(ssrf_res["error"]["code"], "ssrf_blocked");
+
+    let (st, _) = request(
+        s.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "imap-link-badbox",
+            "kind": "imap_smtp",
+            "label": "IMAP Bad Box",
+            "configNonsecret": { "imapHost": TEST_HOST, "imapPort": 993, "username": TEST_USER, "mailbox": "Bad\r\nBox" },
+            "secrets": { "imapHost": TEST_HOST, "imapPort": 993, "username": TEST_USER, "password": TEST_APP_PASSWORD, "mailbox": "Bad\r\nBox" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    db.update_connector_runtime(
+        "imap-link-badbox",
+        &af_desk_db::ConnectorRuntimePatch {
+            state: Some("connected".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (st, badbox_res) = request(
+        s.port(),
+        Method::POST,
+        "/api/personal-connections/imap-link",
+        Some(json!({ "connectorId": "imap-link-badbox" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{badbox_res}");
+    assert_eq!(badbox_res["error"]["code"], "invalid_imap_config");
+
+    let snap = db
+        .imap_link_snapshot("imap-link-1")
+        .unwrap()
+        .expect("imap snapshot");
+    db.set_estop(true).unwrap();
+    db.set_estop(false).unwrap();
+    let epoch_err = db
+        .link_verified_imap_account(
+            &owner.account,
+            "imap-link-1",
+            "other@example.com",
+            &af_desk_db::personal_connections::ImapLinkCheck {
+                expected_estop_epoch: snap.estop_epoch,
+                expected_config_json: &snap.config_json,
+                expected_vault_ref: snap.vault_ref.as_deref(),
+                expected_updated_at: snap.updated_at,
+            },
+        )
+        .expect_err("estop epoch bump must reject imap link");
+    assert!(
+        matches!(
+            epoch_err,
+            af_desk_db::DbError::Conflict {
+                code: "permission_changed",
+                ..
+            }
+        ),
+        "{epoch_err:?}"
+    );
+
+    let state = s.state();
+    let link_body = serde_json::to_vec(&json!({ "connectorId": "imap-link-1" })).unwrap();
+    let remote_ctx = Batch3Context {
+        model_discovery: &state.model_discovery,
+        db: state.db.as_ref().unwrap(),
+        b2: &state.batch2_state,
+        state: &state.batch3_state,
+        realtime: &state.batch4_state,
+        data_dir: &dir,
+        host_state: &state.host_state,
+        ingress_mode: &af_desk_server::auth::IngressMode::TailscaleServe {
+            host: "example.ts.net".to_string(),
+        },
+        actor: "mobile:standard",
+        bearer_token: None,
+        install_token: TOKEN,
+        version: "0.1.0",
+        port: s.port(),
+        csp_host: None,
+        skip_csp: true,
+        raw_query: None,
+        body: &link_body,
+    };
+    let remote_resp = imap::link_connector(&remote_ctx).await;
+    assert_eq!(remote_resp.status(), StatusCode::FORBIDDEN);
+
+    let boot_hold_state = af_desk_server::routes_wave0::HostRuntimeState::new(
+        af_desk_server::config::HostMode::BootHold,
+    );
+    let hold_ctx = Batch3Context {
+        host_state: &boot_hold_state,
+        ingress_mode: &af_desk_server::auth::IngressMode::Local,
+        actor: "desktop_owner:local-human",
+        ..remote_ctx
+    };
+    let hold_resp = imap::link_connector(&hold_ctx).await;
+    assert_eq!(hold_resp.status(), StatusCode::CONFLICT);
+
     db.set_estop(true).unwrap();
     let (st, estop_blocked) = request(
         s.port(),

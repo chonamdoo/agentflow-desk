@@ -7,7 +7,8 @@ use crate::BotsDb;
 use crate::bot_policy::GENERAL_APPROVAL_TTL_SEC;
 use crate::read_bots::get_bot_on_conn;
 use crate::write_bots::{
-    append_bot_run_event_on_conn, ensure_bot_not_archived, inspect_text_clean,
+    append_bot_run_event_on_conn, ensure_bot_not_archived, ensure_estop_epoch_unchanged_on_conn,
+    inspect_text_clean,
 };
 use af_desk_db_core::DbError;
 use af_desk_db_core::{
@@ -207,6 +208,24 @@ fn load_block_row(
 
 impl BotsDb<'_> {
     pub fn create_bot_genui_block(&self, bot_id: &str, block: &Value) -> Result<Value, DbError> {
+        self.create_bot_genui_block_inner(bot_id, block, None)
+    }
+
+    pub fn create_bot_genui_block_with_estop_epoch(
+        &self,
+        bot_id: &str,
+        block: &Value,
+        expected_estop_epoch: i64,
+    ) -> Result<Value, DbError> {
+        self.create_bot_genui_block_inner(bot_id, block, Some(expected_estop_epoch))
+    }
+
+    fn create_bot_genui_block_inner(
+        &self,
+        bot_id: &str,
+        block: &Value,
+        expected_estop_epoch: Option<i64>,
+    ) -> Result<Value, DbError> {
         if !block.is_object() {
             return Err(invalid_input(
                 "invalid_genui_block",
@@ -236,6 +255,9 @@ impl BotsDb<'_> {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if let Some(expected) = expected_estop_epoch {
+                    ensure_estop_epoch_unchanged_on_conn(tx, expected)?;
+                }
                 let bot = get_bot_on_conn(tx, bot_id)?;
                 let canonical_bot_id =
                     non_empty_prop(&bot, "botId").unwrap_or_else(|| bot_id.to_string());

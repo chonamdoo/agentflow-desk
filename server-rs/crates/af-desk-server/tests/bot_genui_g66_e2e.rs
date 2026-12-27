@@ -916,4 +916,148 @@ printf '%s\n' '{escaped_reply}'
     assert_eq!(persisted["blockId"], block_id);
     assert_eq!(persisted["status"], "open");
     assert_eq!(persisted["kind"], "choice_list");
+
+    let db = af_desk_db::DeskDb::open(&fx.data_dir.join("agentflow.db"), None).expect("open db");
+    let (_, _, epoch) = db.get_estop_state().expect("estop state");
+    db.set_estop(true).expect("estop on");
+    db.set_estop(false).expect("estop off");
+    let stale_err = db
+        .create_bot_genui_block_with_estop_epoch(
+            "bot-g014",
+            &json!({
+                "blockId": "blk-stale-epoch",
+                "kind": "choice_list",
+                "title": "Stale",
+                "options": [{ "id": "a", "label": "A" }]
+            }),
+            epoch,
+        )
+        .expect_err("stale estop epoch must reject genui block");
+    assert!(
+        matches!(stale_err, af_desk_db::DbError::Forbidden { .. }),
+        "{stale_err:?}"
+    );
+    assert!(
+        db.get_bot_genui_block("bot-g014", "blk-stale-epoch")
+            .expect("get stale")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn deep_drill_bot_persists_genui_blocks_only_from_final_answer() {
+    let fx = ChildServerFixture::start("g014-deep-drill-final-only").await;
+    let pass1_reply = concat!(
+        "1단계 분석입니다.\n\n",
+        "```genui\n",
+        r#"{"kind":"choice_list","title":"PASS1_SHOULD_NOT_SAVE","options":[{"id":"p1","label":"P1"}]}"#,
+        "\n```\n\n",
+        "<rewritten_prompt>최종 실행 프롬프트</rewritten_prompt>"
+    );
+    let pass2_reply = concat!(
+        "최종 답변입니다.\n\n",
+        "```genui\n",
+        r#"{"kind":"choice_list","title":"PASS2_FINAL","options":[{"id":"p2","label":"P2"}]}"#,
+        "\n```\n"
+    );
+    let pass1_line = serde_json::to_string(&json!({
+        "type": "item.completed",
+        "item": { "id": "m-p1", "type": "agent_message", "text": pass1_reply }
+    }))
+    .unwrap();
+    let pass2_line = serde_json::to_string(&json!({
+        "type": "item.completed",
+        "item": { "id": "m-p2", "type": "agent_message", "text": pass2_reply }
+    }))
+    .unwrap();
+    let counter_file = fx.root.join("call-count.txt");
+    write_executable(
+        &fx.bin_dir.join("codex"),
+        &format!(
+            r#"#!/bin/sh
+afm=; case " $* " in *" exec "*" - ") afm=exec ;; " -p "*) afm=p; if [ "$#" -gt 1 ]; then case "$2" in --*) ;; *) afm= ;; esac; fi; for afa in "$@"; do case "$afa" in --|--input-format) afm= ;; esac; done ;; esac; if [ -n "$afm" ]; then afi=$(/bin/cat); if [ -z "$afi" ]; then echo 'fake cli: empty input' >&2; exit 97; fi; if [ "$afm" = p ]; then shift; set -- -p "$afi" "$@"; else afn=$#; for afa in "$@"; do shift; afn=$((afn - 1)); [ "$afn" -eq 0 ] || set -- "$@" "$afa"; done; set -- "$@" "$afi"; fi; fi
+set -eu
+cnt=0
+if [ -f "{counter}" ]; then cnt=$(/bin/cat "{counter}"); fi
+cnt=$((cnt + 1))
+printf '%s' "$cnt" > "{counter}"
+printf '%s\n' '{{"type":"thread.started","thread_id":"g014-dd-thread"}}'
+if [ "$cnt" -eq 1 ]; then
+  printf '%s\n' '{pass1_line}'
+else
+  printf '%s\n' '{pass2_line}'
+fi
+"#,
+            counter = counter_file.display()
+        ),
+    );
+
+    let (st, acc) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": "acc-bot-g014-dd",
+                "providerKind": "codex",
+                "label": "Codex G014 DD",
+                "authMode": "subscription_cli",
+                "defaultModel": "gpt-5.4"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{acc}");
+
+    let (st, bot) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-g014-dd",
+                "slug": "bot-g014-dd",
+                "displayName": "GenUI Deep Drill Bot",
+                "agentHarness": "codex",
+                "accountId": "acc-bot-g014-dd",
+                "executionMode": "rewrite_and_execute"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+
+    let (st, sent) = fx
+        .api(
+            Method::POST,
+            "/api/bots/bot-g014-dd/messages",
+            Some(json!({
+                "conversationId": "conv-g014-dd",
+                "content": "심화 실행으로 최종 카드만 저장되는지 확인"
+            })),
+        )
+        .await;
+    assert!(
+        st == StatusCode::ACCEPTED || st == StatusCode::CREATED || st == StatusCode::OK,
+        "{st}: {sent}"
+    );
+
+    let _chat = fx
+        .wait_bot_messages_terminal("bot-g014-dd", "최종 답변입니다")
+        .await;
+
+    let blocks = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (st, listed) = fx
+                .api(Method::GET, "/api/bots/bot-g014-dd/genui", None)
+                .await;
+            assert_eq!(st, StatusCode::OK, "{listed}");
+            if let Some(arr) = listed["blocks"].as_array()
+                && !arr.is_empty()
+            {
+                return arr.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for deep drill genui block");
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0]["title"], "PASS2_FINAL", "{blocks:?}");
 }

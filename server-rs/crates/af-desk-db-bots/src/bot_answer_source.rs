@@ -242,65 +242,6 @@ fn selection_from_binding(binding: &AttachedBinding) -> Result<BotAnswerSelectio
     })
 }
 
-fn route_step_binding_on_conn(
-    conn: &Connection,
-    bot_id: &str,
-    routine_key: &str,
-    slot: &str,
-) -> Result<Option<AttachedBinding>, DbError> {
-    if !table_exists_on_conn(conn, "bot_route_steps")? {
-        return Ok(None);
-    }
-    Ok(conn
-        .query_row(
-            "SELECT pb.binding_id, pb.harness, pb.model, pb.auth_mode, pb.account_id, pa.provider_kind \
-             FROM bot_route_steps brs \
-             INNER JOIN provider_bindings pb ON pb.binding_id = brs.binding_id \
-             LEFT JOIN provider_accounts pa ON pa.id = pb.account_id \
-             WHERE brs.bot_id = ?1 AND brs.routine_key = ?2 AND brs.slot = ?3 \
-             ORDER BY brs.seq ASC LIMIT 1",
-            rusqlite::params![bot_id, routine_key, slot],
-            |r| {
-                Ok(AttachedBinding {
-                    binding_id: r.get(0)?,
-                    harness: r.get(1)?,
-                    model: r.get(2)?,
-                    auth_mode: r.get(3)?,
-                    account_id: r.get(4)?,
-                    account_provider: r.get(5)?,
-                })
-            },
-        )
-        .optional()?)
-}
-
-pub fn bot_route_step_selection_on_conn(
-    conn: &Connection,
-    bot_id: &str,
-    routine_key: &str,
-    slot: &str,
-) -> Result<Option<BotAnswerSelection>, DbError> {
-    let stored_id: Option<String> = conn
-        .query_row(
-            "SELECT bot_id FROM bots WHERE bot_id = ?1 OR slug = ?1 \
-             ORDER BY bot_id = ?1 DESC LIMIT 1",
-            [bot_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let canonical_id = stored_id.as_deref().unwrap_or(bot_id);
-    let binding = match route_step_binding_on_conn(conn, canonical_id, routine_key, slot)? {
-        Some(binding) => Some(binding),
-        None if !routine_key.is_empty() => {
-            route_step_binding_on_conn(conn, canonical_id, "", slot)?
-        }
-        None => None,
-    };
-    binding
-        .map(|binding| selection_from_binding(&binding))
-        .transpose()
-}
-
 pub fn bot_answer_selection_on_conn(
     conn: &Connection,
     bot_id: &str,
@@ -424,15 +365,6 @@ impl AnswersBeforeWrite {
 }
 
 impl BotsDb<'_> {
-    pub fn bot_route_step_selection(
-        &self,
-        bot_id: &str,
-        routine_key: &str,
-        slot: &str,
-    ) -> Result<Option<BotAnswerSelection>, DbError> {
-        self.with_conn(|conn| bot_route_step_selection_on_conn(conn, bot_id, routine_key, slot))
-    }
-
     pub fn bot_answer_selection(&self, bot_id: &str) -> Result<BotAnswerSelection, DbError> {
         let f = self.deps.bot_runtime_selection;
         self.with_conn(|conn| bot_answer_selection_on_conn(conn, bot_id, f))

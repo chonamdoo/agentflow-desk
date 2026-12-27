@@ -60,6 +60,7 @@ fn assignments(tx: &Connection, link: &Link) -> Result<Vec<Value>, DbError> {
                 (link.kind.as_str(), kind.as_str(), op.as_str()),
                 ("gmail", "workflow" | "direct", "mail.list")
                     | ("gmail", "direct", "mail.read")
+                    | ("imap_smtp", "direct", "mail.list" | "mail.read")
                     | ("google_calendar", "direct", "calendar.availability")
                     | ("slack", "direct", "channel.history")
             )

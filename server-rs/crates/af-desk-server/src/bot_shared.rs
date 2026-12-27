@@ -566,15 +566,6 @@ pub fn resolve_bot_provider_target(
     db: &DeskDb,
     bot_id: &str,
 ) -> Result<(String, Option<String>, Option<String>), DbError> {
-    if let Some(step) = db.bot_route_step_selection(bot_id, "", "bot_turn")? {
-        if step.direct_api {
-            return Err(DbError::Forbidden {
-                code: "direct_api_owner_only_required",
-                message: "Direct API runtimes are restricted to interactive owner chat".to_string(),
-            });
-        }
-        return resolve_bot_provider_target_with(db, step.into_installed_preference());
-    }
     gated_bot_provider(db, bot_id, None, || {
         let pref = db.bot_answer_selection(bot_id)?.into_installed_preference();
         resolve_bot_provider_target_with(db, pref)

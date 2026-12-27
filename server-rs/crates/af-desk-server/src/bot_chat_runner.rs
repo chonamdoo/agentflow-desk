@@ -625,33 +625,18 @@ pub use crate::bot_shared::{
     ensure_direct_api_can_answer,
 };
 
-pub fn resolve_bot_provider_for_route_step(
+pub fn resolve_bot_provider(
     db: &DeskDb,
     bot_id: &str,
-    routine_key: &str,
-    slot: &str,
 ) -> Result<(String, Option<String>, Option<String>), DbError> {
     let disabled = db
         .data_dir()
         .map(read_disabled_providers)
         .unwrap_or_default();
-    if let Some(step) = db.bot_route_step_selection(bot_id, routine_key, slot)? {
-        if step.direct_api {
-            return Err(direct_api_owner_only_error());
-        }
-        return resolve_bot_provider_with(db, step.into_installed_preference(), &disabled);
-    }
     gated_bot_provider(db, bot_id, Some(disabled.as_slice()), || {
         let pref = db.bot_answer_selection(bot_id)?.into_installed_preference();
         resolve_bot_provider_with(db, pref, &disabled)
     })
-}
-
-pub fn resolve_bot_provider(
-    db: &DeskDb,
-    bot_id: &str,
-) -> Result<(String, Option<String>, Option<String>), DbError> {
-    resolve_bot_provider_for_route_step(db, bot_id, "", "bot_turn")
 }
 
 pub(crate) use crate::bot_shared::read_bot_settings_or_empty;
@@ -947,7 +932,6 @@ struct BotTurnModelOverride {
     pinned_skills: Vec<(String, String)>,
     elevation_grant: af_protocol::policy::ElevationGrant,
     initiator_kind: UsageInitiatorKind,
-    route_slot: Option<&'static str>,
 }
 
 impl Default for BotTurnModelOverride {
@@ -965,7 +949,6 @@ impl Default for BotTurnModelOverride {
             pinned_skills: Vec::new(),
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
             initiator_kind: UsageInitiatorKind::Unknown,
-            route_slot: None,
         }
     }
 }
@@ -1616,6 +1599,7 @@ impl fmt::Debug for PendingResumeRotation {
 
 struct BotTurnPassResult {
     text: String,
+    final_answer: String,
     resume_rotation: Option<PendingResumeRotation>,
 }
 
@@ -1623,12 +1607,12 @@ async fn publish_done_and_rotate_resume(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     content: String,
+    final_answer: String,
     tool_events: Vec<Value>,
     rotation: Option<PendingResumeRotation>,
 ) -> Result<(), CliTurnError> {
     let message_id = turn.message_id.clone();
     let estop_epoch = turn.estop_epoch;
-    let persisted_content = content.clone();
     run_db(&runtime.db, move |db| {
         let rot = rotation.as_ref().map(|r| BotResumeRotation {
             conversation_id: &r.conversation_id,
@@ -1638,7 +1622,7 @@ async fn publish_done_and_rotate_resume(
         });
         db.complete_bot_chat_message_and_rotate_resume(
             &message_id,
-            &persisted_content,
+            &content,
             &tool_events,
             rot,
             estop_epoch,
@@ -1649,9 +1633,9 @@ async fn publish_done_and_rotate_resume(
     .map_err(bot_db_error)?;
     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
     if matches!(turn.origin, BotChatOrigin::Direct)
-        && crate::session_genui::has_target_fence_open(&content)
+        && crate::session_genui::has_target_fence_open(&final_answer)
     {
-        persist_direct_bot_genui_blocks(runtime, turn, &content).await;
+        persist_direct_bot_genui_blocks(runtime, turn, &final_answer).await;
     }
     Ok(())
 }
@@ -1753,11 +1737,17 @@ async fn persist_direct_bot_genui_blocks(
             .flatten();
         let bid = bot_id.clone();
         let block_to_store = block.clone();
+        let expected_estop_epoch = turn.estop_epoch;
         let stored = run_db(&runtime.db, move |db| {
-            if db.is_estop_active()? {
-                return Ok(None);
-            }
-            let stored = db.create_bot_genui_block(&bid, &block_to_store)?;
+            let stored = match db.create_bot_genui_block_with_estop_epoch(
+                &bid,
+                &block_to_store,
+                expected_estop_epoch,
+            ) {
+                Ok(stored) => stored,
+                Err(DbError::Forbidden { .. }) => return Ok(None),
+                Err(err) => return Err(err),
+            };
             if let Some(metrics) = metrics
                 && let Some(stored_id) = stored.get("blockId").and_then(Value::as_str)
             {
@@ -2892,7 +2882,6 @@ impl BotCliTurn {
         let pinned_skill = model_override.pinned_skill;
         let pinned_skills = model_override.pinned_skills;
         let caller_grant = model_override.elevation_grant;
-        let route_slot = model_override.route_slot;
         let has_explicit_selection = selection.is_some();
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
         let policy_data_dir = runtime.data_dir.clone();
@@ -2910,12 +2899,8 @@ impl BotCliTurn {
                         selected.effort.or(effort_override),
                     ),
                     None => {
-                        let (provider, model, account_id) = match route_slot {
-                            Some(slot) => {
-                                resolve_bot_provider_for_route_step(db, &bot_id_for_db, "", slot)?
-                            }
-                            None => resolve_bot_provider(db, &bot_id_for_db)?,
-                        };
+                        let (provider, model, account_id) =
+                            resolve_bot_provider(db, &bot_id_for_db)?;
                         (provider, model, account_id, effort_override)
                     }
                 };
@@ -3087,7 +3072,6 @@ impl BotCliTurn {
                 pinned_skills: turn.pinned_skills.clone(),
                 elevation_grant: turn.elevation_grant,
                 initiator_kind: turn.initiator_kind,
-                route_slot: None,
             },
         )
         .await
@@ -3118,7 +3102,6 @@ impl BotCliTurn {
                 pinned_skills: turn.pinned_skills.clone(),
                 elevation_grant: turn.elevation_grant,
                 initiator_kind: turn.initiator_kind,
-                route_slot: None,
             },
         )
         .await
@@ -7051,6 +7034,7 @@ async fn run_direct_api_turn(
         if matches!(next_step, DirectApiNextStep::Answer) {
             let final_text = scrub_direct_api_text(&response.text, &extra_secrets);
             return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
+                final_answer: final_text.clone(),
                 text: final_text,
                 resume_rotation: None,
             }));
@@ -7667,6 +7651,7 @@ async fn run_bot_passes(
             ))
             .await?;
             return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
+                final_answer: text.clone(),
                 text,
                 resume_rotation: None,
             }));
@@ -7702,6 +7687,7 @@ async fn run_bot_passes(
             _ => None,
         };
         return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
+            final_answer: text.clone(),
             text,
             resume_rotation,
         }));
@@ -7730,22 +7716,12 @@ async fn run_bot_passes(
         ),
         cli.shared_instructions.clone(),
     );
-    let pass1_slot_cli = resolve_route_slot_cli(runtime, turn, "bot_draft").await?;
-    let (pass1_cli_ref, pass1_pool_opt) = match pass1_slot_cli.as_ref() {
-        Some(slot_cli) => {
-            let mut slot_pool = build_slot_subagent_pool(runtime, turn, slot_cli).await?;
-            slot_pool.failover_on_limit = false;
-            (slot_cli, Some(slot_pool))
-        }
-        None => (&cli, None),
-    };
-    let pass1_pool_ref = pass1_pool_opt.as_ref().unwrap_or(&pool);
     let pass1_turn_id = format!("{}:pass1", turn.base_turn_id());
     let pass1_out = run_pass_with_failover(
         runtime,
         turn,
-        pass1_cli_ref,
-        pass1_pool_ref,
+        &cli,
+        &pool,
         cancel.as_deref_mut(),
         PassExecRequest {
             thread_id: &turn.conversation_id,
@@ -7766,9 +7742,7 @@ async fn run_bot_passes(
     if let Some(failover_ev) = pass1_out.failover_event {
         tool_events.push(failover_ev);
     }
-    if pass1_slot_cli.is_none()
-        && let Some(next_cli) = pass1_out.failover_cli
-    {
+    if let Some(next_cli) = pass1_out.failover_cli {
         cli = next_cli;
     }
     let (rewritten, analysis) = prepare_rewrite(&pass1_out.text);
@@ -7794,22 +7768,12 @@ async fn run_bot_passes(
         build_deep_drill_pass2_role_prompt(&identity, cli.bot_tone_section.as_deref()),
         cli.shared_instructions.clone(),
     );
-    let pass2_slot_cli = resolve_route_slot_cli(runtime, turn, "bot_polish").await?;
-    let (pass2_cli_ref, pass2_pool_opt) = match pass2_slot_cli.as_ref() {
-        Some(slot_cli) => {
-            let mut slot_pool = build_slot_subagent_pool(runtime, turn, slot_cli).await?;
-            slot_pool.failover_on_limit = false;
-            (slot_cli, Some(slot_pool))
-        }
-        None => (&cli, None),
-    };
-    let pass2_pool_ref = pass2_pool_opt.as_ref().unwrap_or(&pool);
     let pass2_turn_id = format!("{}:pass2", turn.base_turn_id());
     let pass2_out = run_pass_with_failover(
         runtime,
         turn,
-        pass2_cli_ref,
-        pass2_pool_ref,
+        &cli,
+        &pool,
         cancel.as_deref_mut(),
         PassExecRequest {
             thread_id: &turn.conversation_id,
@@ -7817,7 +7781,7 @@ async fn run_bot_passes(
             prompt: &rewritten,
             resume_token: None,
             instructions: &base_pass2_instructions,
-            tool_profile: pass2_cli_ref.tool_profile,
+            tool_profile: cli.tool_profile,
             include_subagent_roster: true,
             phase: "pass2",
             label: &pass2_label,
@@ -7830,13 +7794,13 @@ async fn run_bot_passes(
     if let Some(failover_ev) = &pass2_out.failover_event {
         tool_events.push(failover_ev.clone());
     }
-    let active_cli = pass2_out.failover_cli.as_ref().unwrap_or(pass2_cli_ref);
-    if let Some(tasks) = planned_subagent_tasks(&pass2_out, &pass2_pool_ref.slots) {
+    let active_cli = pass2_out.failover_cli.as_ref().unwrap_or(&cli);
+    if let Some(tasks) = planned_subagent_tasks(&pass2_out, &pool.slots) {
         let synthesized = Box::pin(run_subagent_fanout_and_synthesis(
             runtime,
             turn,
             active_cli,
-            pass2_pool_ref,
+            &pool,
             SubagentFanoutRequest {
                 tasks,
                 original_prompt: &rewritten,
@@ -7848,17 +7812,14 @@ async fn run_bot_passes(
         .await?;
         return Ok(BotPassesOutcome::Completed(BotTurnPassResult {
             text: combine_passes(analysis, &synthesized),
+            final_answer: synthesized,
             resume_rotation: None,
         }));
     }
-    let answer = direct_pass_answer(
-        &pass2_out,
-        &pass2_pool_ref.slots,
-        tool_events,
-        &display_name,
-    )?;
+    let answer = direct_pass_answer(&pass2_out, &pool.slots, tool_events, &display_name)?;
     Ok(BotPassesOutcome::Completed(BotTurnPassResult {
         text: combine_passes(analysis, &answer),
+        final_answer: answer,
         resume_rotation: None,
     }))
 }
@@ -7868,75 +7829,6 @@ fn prepare_rewrite(raw_analysis: &str) -> (String, String) {
         redact_bot_response(&extract_rewritten_prompt(raw_analysis)),
         redact_bot_response(raw_analysis),
     )
-}
-
-async fn resolve_route_slot_cli(
-    runtime: &BotChatRuntime,
-    turn: &BotChatTurn,
-    slot: &'static str,
-) -> Result<Option<BotCliTurn>, CliTurnError> {
-    if turn.model_selection.is_some() {
-        return Ok(None);
-    }
-    let bot_id = turn.bot_id().to_owned();
-    let has_slot = run_db(&runtime.db, move |db| {
-        db.bot_route_step_selection(&bot_id, "", slot)
-            .map(|opt| opt.is_some())
-    })
-    .await
-    .map_err(bot_db_error)?;
-    if !has_slot {
-        return Ok(None);
-    }
-    let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
-    let extra_readable_dirs = turn_extra_readable_dirs(runtime, turn);
-    BotCliTurn::resolve_for_bot(
-        runtime,
-        &turn.bot,
-        (cwd.as_path(), is_bound_project),
-        None,
-        turn.trace.clone(),
-        &turn.origin,
-        BotTurnModelOverride {
-            selection: None,
-            subscription_only: turn.subscription_only,
-            effort: turn.effort_override.clone(),
-            readonly_mcp_budget: turn.readonly_mcp_budget.clone(),
-            attachments: turn.attachments.clone(),
-            extra_readable_dirs,
-            file_sink: Some(Arc::clone(&turn.file_sink)),
-            pinned_skill: turn.pinned_skill.clone(),
-            pinned_skills: turn.pinned_skills.clone(),
-            elevation_grant: turn.elevation_grant,
-            initiator_kind: turn.initiator_kind,
-            route_slot: Some(slot),
-        },
-    )
-    .await
-    .map(Some)
-}
-
-async fn build_slot_subagent_pool(
-    runtime: &BotChatRuntime,
-    turn: &BotChatTurn,
-    cli: &BotCliTurn,
-) -> Result<SubagentPoolResolution, CliTurnError> {
-    let bot_id_for_pool = turn.bot_id().to_owned();
-    let primary_provider_for_pool = cli.provider.clone();
-    let primary_account_for_pool = cli.account_id.clone();
-    let data_dir_for_pool = runtime.data_dir.clone();
-    run_db(&runtime.db, move |db| {
-        resolve_subagent_pool_on_db(
-            db,
-            &data_dir_for_pool,
-            &bot_id_for_pool,
-            &primary_provider_for_pool,
-            primary_account_for_pool.as_deref(),
-            0,
-        )
-    })
-    .await
-    .map_err(bot_db_error)
 }
 
 fn visible_bot_answer(text: &str) -> Result<String, CliTurnError> {
@@ -8185,6 +8077,7 @@ pub(crate) async fn execute_bot_turn_with_semaphore(
             runtime,
             turn,
             pass_result.text.clone(),
+            pass_result.final_answer,
             tool_events.clone(),
             pass_result.resume_rotation,
         )
