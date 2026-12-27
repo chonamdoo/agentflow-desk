@@ -209,9 +209,7 @@ use crate::global_search_modal::{
 use crate::health_studio::{HealthStudioCallbacks, HealthStudioPane};
 use crate::icons::{DeskAssets, IconName, icon_svg};
 use crate::inbox_pane::{InboxItemView, InboxPane};
-use crate::mcp_install_modal::{
-    McpInstallCallbacks, McpInstallModal, McpInstallPaste,
-};
+use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallPaste};
 use crate::mcp_marketplace_pane::{
     McpMarketplaceCallbacks, McpMarketplacePane, McpMarketplaceSearchPaste,
 };
@@ -1862,6 +1860,44 @@ fn resolve_account_id_for_provider(
         .map(|item| item.account.id.clone())
 }
 
+pub(crate) fn resolve_side_chat_parent_blocked_reason(
+    parent_id: &str,
+    sessions_meta: &HashMap<String, SessionModelMeta>,
+    archived_project_ids: &HashSet<String>,
+    snapshot_loaded: bool,
+    lang: ui_components::nara::NaraDisplayLang,
+) -> Option<&'static str> {
+    if !snapshot_loaded {
+        return Some(lang.text(
+            "본 대화를 확인하지 못해 넣을 수 없어요.",
+            "The main chat could not be checked, so nothing can be added.",
+        ));
+    }
+    let Some(parent) = sessions_meta.get(parent_id) else {
+        return Some(lang.text(
+            "본 대화를 지워서 넣을 수 없어요.",
+            "The main chat was deleted, so nothing can be added.",
+        ));
+    };
+    if parent.archived {
+        return Some(lang.text(
+            "본 대화를 보관해서 넣을 수 없어요.",
+            "The main chat is archived, so nothing can be added.",
+        ));
+    }
+    if parent
+        .project_id
+        .as_deref()
+        .is_some_and(|pid| archived_project_ids.contains(pid))
+    {
+        return Some(lang.text(
+            "프로젝트를 보관해서 넣을 수 없어요.",
+            "The project is archived, so nothing can be added.",
+        ));
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SessionModelMeta {
     pub(crate) role: String,
@@ -2921,6 +2957,8 @@ pub struct DeskApp {
     settings_providers: serde_json::Value,
     pub(crate) sessions_meta: HashMap<String, SessionModelMeta>,
     side_chat_sessions: HashSet<String>,
+    side_chat_parents: HashMap<String, String>,
+    session_snapshot_loaded: bool,
     slash_commands_scope_key: Option<String>,
     slash_commands_request_seq: u64,
     project_defaults: HashMap<String, ProjectDefaultModel>,
@@ -4478,6 +4516,7 @@ impl DeskApp {
             let backend_for_queue_send_now = backend_for_side_chat.clone();
             let backend_for_queue_edit = backend_for_side_chat.clone();
             let backend_for_queue_delete = backend_for_side_chat.clone();
+            let side_chat_add_tx = backend_for_side_chat.ui_tx.clone();
             pane.set_on_side_chat(Arc::new(
                 move |sid, question, attachments, existing_child_id| {
                     backend_for_side_chat.start_side_chat(
@@ -4488,6 +4527,12 @@ impl DeskApp {
                     );
                 },
             ));
+            pane.set_on_add_side_chat_to_parent(Arc::new(move |parent_session_id, answer| {
+                let _ = side_chat_add_tx.try_send(BackendMsg::AddSideChatToParent {
+                    parent_session_id,
+                    answer,
+                });
+            }));
             pane.set_shared_tool_approval_deciding(thread_in_flight_tool_approvals);
             pane.set_on_decide_tool_approval(Arc::new(move |approval, approve| {
                 backend_for_tool_decide.decide_session_tool_approval(approval, approve);
@@ -5770,12 +5815,10 @@ impl DeskApp {
                         mcp_confirm_backend.install_mcp_marketplace(request_id, req);
                     }),
                     on_test_custom: Arc::new(move |form_rev, req| {
-                        mcp_custom_test_backend
-                            .preview_test_custom_mcp_marketplace(form_rev, req);
+                        mcp_custom_test_backend.preview_test_custom_mcp_marketplace(form_rev, req);
                     }),
                     on_confirm_custom_install: Arc::new(move |request_id, req| {
-                        mcp_custom_confirm_backend
-                            .install_custom_mcp_marketplace(request_id, req);
+                        mcp_custom_confirm_backend.install_custom_mcp_marketplace(request_id, req);
                     }),
                     on_save_oauth_token: Arc::new(move |request_id, install_id, req| {
                         mcp_oauth_save_backend.save_mcp_oauth_token(request_id, install_id, req);
@@ -6392,6 +6435,8 @@ impl DeskApp {
             provider_registry_slot,
             sessions_meta: HashMap::new(),
             side_chat_sessions: HashSet::new(),
+            side_chat_parents: HashMap::new(),
+            session_snapshot_loaded: false,
             slash_commands_scope_key: None,
             slash_commands_request_seq: 0,
             project_defaults: HashMap::new(),
@@ -9503,14 +9548,85 @@ impl DeskApp {
     }
 
     fn sync_thread_side_chat_context(&self, cx: &mut Context<Self>) {
-        let is_side_chat = self
-            .active_session_id
-            .as_deref()
-            .is_some_and(|sid| self.side_chat_sessions.contains(sid));
+        let active_sid = self.active_session_id.as_deref();
+        let is_side_chat = active_sid.is_some_and(|sid| self.side_chat_sessions.contains(sid));
+        let parent_id = active_sid
+            .filter(|_| is_side_chat)
+            .and_then(|sid| self.side_chat_parents.get(sid))
+            .filter(|pid| active_sid != Some(pid.as_str()))
+            .cloned();
+        let blocked_reason = parent_id.as_deref().and_then(|pid| {
+            resolve_side_chat_parent_blocked_reason(
+                pid,
+                &self.sessions_meta,
+                &self.archived_project_ids,
+                self.session_snapshot_loaded,
+                self.display_lang,
+            )
+        });
         let workflow_btw_priority = self.selected_workflow().is_some();
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_side_chat_context(is_side_chat, workflow_btw_priority, cx);
+            pane.set_side_chat_parent_state(parent_id, blocked_reason, cx);
         });
+    }
+
+    pub(crate) fn add_side_chat_answer_to_parent(
+        &mut self,
+        parent_session_id: String,
+        answer: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_sid) = self.active_session_id.clone() else {
+            return;
+        };
+        if !self.side_chat_sessions.contains(&active_sid)
+            || self.side_chat_parents.get(&active_sid).map(String::as_str)
+                != Some(parent_session_id.as_str())
+            || active_sid == parent_session_id
+        {
+            return;
+        }
+        if let Some(reason) = resolve_side_chat_parent_blocked_reason(
+            &parent_session_id,
+            &self.sessions_meta,
+            &self.archived_project_ids,
+            self.session_snapshot_loaded,
+            self.display_lang,
+        ) {
+            self.action_notice = Some((reason.to_string(), true));
+            self.sync_thread_side_chat_context(cx);
+            cx.notify();
+            return;
+        }
+        if self.thread_pane.read(cx).composer.is_composing() {
+            return;
+        }
+        self.checkpoint_thread_draft(cx);
+        let parent_target =
+            if self.orchestrator_session_id.as_deref() == Some(parent_session_id.as_str()) {
+                project_home_starters::DraftTargetKey::Home
+            } else {
+                project_home_starters::DraftTargetKey::Session(parent_session_id.clone())
+            };
+        if self
+            .project_home_drafts
+            .append_text_to_target(parent_target, &answer)
+            .is_none()
+        {
+            return;
+        }
+        self.select_session(parent_session_id, cx);
+        self.action_notice = Some((
+            self.display_lang
+                .text(
+                    "본 대화 입력창에 넣었어요",
+                    "Added to the main chat's message box",
+                )
+                .to_string(),
+            false,
+        ));
+        cx.notify();
     }
 
     fn refresh_thread_slash_commands(&mut self, cx: &mut Context<Self>) {
@@ -11893,6 +12009,10 @@ impl DeskApp {
                             pane.finish_side_chat_success(clear_draft, cx);
                         });
                         self.side_chat_sessions.insert(side_session_id.clone());
+                        if side_session_id != parent_session_id {
+                            self.side_chat_parents
+                                .insert(side_session_id.clone(), parent_session_id.clone());
+                        }
                         let _ = self
                             .backend
                             .ui_tx
@@ -13291,6 +13411,17 @@ impl DeskApp {
                         let subagents = payload.subagents;
                         let user_questions = payload.user_questions;
                         let followups = payload.followups;
+                        let side_chat_deliveries = payload.side_chat_deliveries;
+                        if let Some(forked) = payload.forked_from.as_ref()
+                            && forked.kind.as_deref() == Some("side_chat")
+                        {
+                            self.side_chat_sessions.insert(session_id.clone());
+                            let pid = forked.session_id.trim();
+                            if !pid.is_empty() && pid != session_id.as_str() {
+                                self.side_chat_parents
+                                    .insert(session_id.clone(), pid.to_string());
+                            }
+                        }
                         let has_pending_user_question = self
                             .thread_pending_questions
                             .iter()
@@ -13341,6 +13472,7 @@ impl DeskApp {
                                     pane.archive_project_id = None;
                                 }
                                 pane.set_item_thread_ids(payload.item_thread_ids);
+                                pane.set_side_chat_deliveries(side_chat_deliveries);
                                 pane.set_items(session_id.clone(), payload.items);
                                 pane.set_has_pending_user_question(has_pending_user_question);
                                 pane.set_followups(&session_id, followups);
@@ -13390,6 +13522,7 @@ impl DeskApp {
                             self.refresh_active_workspace_inspector(&session_id, cx);
                         }
                         self.sync_diff_pane_guard_context(cx);
+                        self.sync_thread_side_chat_context(cx);
                         match self.active_session_usage_sync.on_thread_loaded(
                             &session_id,
                             generation,
@@ -16970,9 +17103,7 @@ impl DeskApp {
                             return;
                         }
                         self.mcp_install_modal.update(cx, |modal, cx| {
-                            let id = request_id
-                                .or(modal.state.in_flight_submit_id)
-                                .unwrap_or(0);
+                            let id = request_id.or(modal.state.in_flight_submit_id).unwrap_or(0);
                             if modal.state.on_submit_error(id, err) {
                                 cx.notify();
                             }
@@ -16993,10 +17124,8 @@ impl DeskApp {
                             self.close_mcp_install_modal_and_clear_secrets(cx);
                         }
                         self.mcp_marketplace_pane.update(cx, |pane, cx| {
-                            pane.status_message = Some(format!(
-                                "{} OAuth 토큰을 저장했습니다.",
-                                installed.title_ko
-                            ));
+                            pane.status_message =
+                                Some(format!("{} OAuth 토큰을 저장했습니다.", installed.title_ko));
                             pane.warning_message = warn_banner;
                             pane.error_message = None;
                             pane.loading = true;
@@ -18152,8 +18281,18 @@ impl DeskApp {
                     }
                 }
             }
-            BackendMsg::SessionUnarchived { session_id, result } => {
-                self.finish_archive_restore(&session_id, result, cx);
+            BackendMsg::SessionUnarchived {
+                session_id,
+                result,
+                queued,
+            } => {
+                self.finish_archive_restore(&session_id, result, queued, cx);
+            }
+            BackendMsg::AddSideChatToParent {
+                parent_session_id,
+                answer,
+            } => {
+                self.add_side_chat_answer_to_parent(parent_session_id, answer, cx);
             }
             BackendMsg::RequestRemoveProject(project_id) => {
                 self.open_project_delete_confirm(&project_id, cx);
@@ -18823,6 +18962,7 @@ impl DeskApp {
 
         let mut sessions_meta = HashMap::new();
         let mut side_chat_sessions: HashSet<String> = HashSet::new();
+        let mut side_chat_parents: HashMap<String, String> = HashMap::new();
         let mut session_roles = HashMap::new();
         let mut session_providers = HashMap::new();
         let mut project_defaults = HashMap::new();
@@ -18972,6 +19112,14 @@ impl DeskApp {
             for s in &snap.sessions {
                 if s.forked_from.as_ref().and_then(|f| f.kind.as_deref()) == Some("side_chat") {
                     side_chat_sessions.insert(s.id.clone());
+                    if let Some(pid) = s
+                        .forked_from
+                        .as_ref()
+                        .map(|f| f.session_id.trim())
+                        .filter(|p| !p.is_empty() && *p != s.id.as_str())
+                    {
+                        side_chat_parents.insert(s.id.clone(), pid.to_string());
+                    }
                 }
                 session_roles.insert(s.id.clone(), s.role.clone());
                 session_providers.insert(s.id.clone(), s.provider.clone());
@@ -20015,6 +20163,9 @@ impl DeskApp {
             self.sync_picker_auth_needed(cx);
         }
         self.side_chat_sessions = side_chat_sessions;
+        self.side_chat_parents = side_chat_parents;
+        self.session_snapshot_loaded = state.snapshot.is_some();
+        self.sync_thread_side_chat_context(cx);
         *self.session_roles_slot.lock().expect("session_roles") = session_roles;
         let pending_override_sids: HashSet<String> = {
             let pending_guard = self
@@ -36283,5 +36434,101 @@ mod tests {
         assert!(!is_pm_blocking_inbox_kind("run_failed"));
         assert!(!is_pm_blocking_inbox_kind("automation_result"));
         assert!(!is_pm_blocking_inbox_kind("pr_review"));
+    }
+
+    #[test]
+    fn side_chat_parent_blocked_reason_and_draft_append_preserve_existing_text() {
+        let ko = ui_components::nara::NaraDisplayLang::Ko;
+        let en = ui_components::nara::NaraDisplayLang::En;
+        let mut sessions_meta = HashMap::new();
+        let mut archived_projects = HashSet::new();
+        archived_projects.insert("p-arch".to_string());
+
+        assert_eq!(
+            resolve_side_chat_parent_blocked_reason(
+                "parent-1",
+                &sessions_meta,
+                &archived_projects,
+                false,
+                ko
+            ),
+            Some("본 대화를 확인하지 못해 넣을 수 없어요.")
+        );
+        assert_eq!(
+            resolve_side_chat_parent_blocked_reason(
+                "parent-1",
+                &sessions_meta,
+                &archived_projects,
+                true,
+                ko
+            ),
+            Some("본 대화를 지워서 넣을 수 없어요.")
+        );
+
+        let mut parent = pending_test_session_meta("later-provider");
+        parent.archived = false;
+        parent.project_id = Some("p-live".to_string());
+        sessions_meta.insert("parent-1".to_string(), parent.clone());
+        assert_eq!(
+            resolve_side_chat_parent_blocked_reason(
+                "parent-1",
+                &sessions_meta,
+                &archived_projects,
+                true,
+                ko
+            ),
+            None
+        );
+
+        parent.archived = true;
+        sessions_meta.insert("parent-1".to_string(), parent.clone());
+        assert_eq!(
+            resolve_side_chat_parent_blocked_reason(
+                "parent-1",
+                &sessions_meta,
+                &archived_projects,
+                true,
+                en
+            ),
+            Some("The main chat is archived, so nothing can be added.")
+        );
+
+        parent.archived = false;
+        parent.project_id = Some("p-arch".to_string());
+        sessions_meta.insert("parent-1".to_string(), parent);
+        assert_eq!(
+            resolve_side_chat_parent_blocked_reason(
+                "parent-1",
+                &sessions_meta,
+                &archived_projects,
+                true,
+                ko
+            ),
+            Some("프로젝트를 보관해서 넣을 수 없어요.")
+        );
+
+        assert_eq!(
+            project_home_starters::append_side_chat_draft("", "사이드 답변"),
+            "사이드 답변"
+        );
+        assert_eq!(
+            project_home_starters::append_side_chat_draft("작성 중 초안  ", "  사이드 답변  "),
+            "작성 중 초안\n\n사이드 답변"
+        );
+
+        let mut store = project_home_starters::IsolatedDraftStore::new();
+        let target = project_home_starters::DraftTargetKey::Session("parent-1".to_string());
+        assert_eq!(
+            store
+                .append_text_to_target(target.clone(), "첫 번째 답변")
+                .as_deref(),
+            Some("첫 번째 답변")
+        );
+        assert_eq!(
+            store
+                .append_text_to_target(target, "두 번째 답변")
+                .as_deref(),
+            Some("첫 번째 답변\n\n두 번째 답변")
+        );
     }
 }

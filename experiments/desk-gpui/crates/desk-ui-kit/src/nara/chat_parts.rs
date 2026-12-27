@@ -15,10 +15,15 @@ pub struct NaraMessage {
     pub body: String,
     pub is_user: bool,
     pub is_queued: bool,
+    pub is_running: bool,
     pub verification: Option<String>,
     pub state: PartState,
     pub lang: NaraDisplayLang,
     pub queued_actions_slot: Option<AnyElement>,
+}
+
+pub fn should_show_queued_after_turn(is_running: bool) -> bool {
+    is_running
 }
 
 pub fn nara_msg(msg: NaraMessage, palette: &ThemePalette) -> Div {
@@ -105,35 +110,39 @@ pub fn nara_msg(msg: NaraMessage, palette: &ThemePalette) -> Div {
     wrap = wrap.child(header).child(body);
     if msg.is_queued {
         let lang = msg.lang;
-        let actions = match msg.queued_actions_slot {
-            Some(slot) => div()
-                .flex()
-                .items_center()
-                .gap(px(space::S1_5U))
-                .child(slot),
-            None => div()
-                .flex()
-                .items_center()
-                .gap(px(space::S1_5U))
-                .child(render_action_button(
-                    lang.text("지금 보내기", "Send now"),
-                    false,
-                    msg.state == PartState::Offline,
-                    palette,
-                ))
-                .child(render_action_button(
-                    lang.text("끝난 뒤", "After turn"),
-                    false,
-                    msg.state == PartState::Offline,
-                    palette,
-                ))
-                .child(render_action_button(
-                    lang.text("취소", "Cancel"),
-                    false,
-                    msg.state == PartState::Offline,
-                    palette,
-                )),
-        };
+        let show_after_turn = should_show_queued_after_turn(msg.is_running);
+        let actions =
+            match msg.queued_actions_slot {
+                Some(slot) => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(slot),
+                None => {
+                    let mut row = div().flex().items_center().gap(px(space::S1_5U)).child(
+                        render_action_button(
+                            lang.text("지금 보내기", "Send now"),
+                            false,
+                            msg.state == PartState::Offline,
+                            palette,
+                        ),
+                    );
+                    if show_after_turn {
+                        row = row.child(render_action_button(
+                            lang.text("끝난 뒤", "After turn"),
+                            false,
+                            msg.state == PartState::Offline,
+                            palette,
+                        ));
+                    }
+                    row.child(render_action_button(
+                        lang.text("취소", "Cancel"),
+                        false,
+                        msg.state == PartState::Offline,
+                        palette,
+                    ))
+                }
+            };
         wrap = wrap.child(actions);
     }
     wrap
@@ -656,4 +665,15 @@ pub fn nara_note_with_detail_and_actions(
         card = card.child(detail);
     }
     card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_show_queued_after_turn;
+
+    #[test]
+    fn queued_after_turn_action_is_hidden_when_session_is_idle() {
+        assert!(should_show_queued_after_turn(true));
+        assert!(!should_show_queued_after_turn(false));
+    }
 }

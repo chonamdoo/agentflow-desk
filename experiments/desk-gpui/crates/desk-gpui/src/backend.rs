@@ -144,6 +144,12 @@ pub struct NetworkStateBundle {
     pub vpn_probe: Option<TailscaleVpnProbe>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnarchiveQueueSummary {
+    pub total: usize,
+    pub held: usize,
+}
+
 #[derive(Debug)]
 pub struct ThreadLoadedPayload {
     pub title: String,
@@ -157,6 +163,8 @@ pub struct ThreadLoadedPayload {
     pub item_error_resets_at: HashMap<String, String>,
     pub items: Vec<ThreadItemView>,
     pub item_thread_ids: HashMap<String, String>,
+    pub side_chat_deliveries: HashMap<String, desk_protocol::SideChatDelivery>,
+    pub forked_from: Option<desk_protocol::ForkOrigin>,
     pub raw_item_count: usize,
     pub work_items: Vec<SessionWorkItem>,
     pub seq: u64,
@@ -701,6 +709,11 @@ pub enum BackendMsg {
     SessionUnarchived {
         session_id: String,
         result: Result<(), &'static str>,
+        queued: Option<UnarchiveQueueSummary>,
+    },
+    AddSideChatToParent {
+        parent_session_id: String,
+        answer: String,
     },
     RequestRemoveProject(String),
     ProjectRemoved {
@@ -1138,11 +1151,23 @@ pub enum BackendMsg {
     },
     McpMarketplaceInstalled {
         request_id: Option<u64>,
-        result: Result<(Box<McpMarketplaceInstallView>, Vec<desk_protocol::McpVaultWarning>), String>,
+        result: Result<
+            (
+                Box<McpMarketplaceInstallView>,
+                Vec<desk_protocol::McpVaultWarning>,
+            ),
+            String,
+        >,
     },
     McpOAuthTokenSaved {
         request_id: u64,
-        result: Result<(Box<McpMarketplaceInstallView>, Vec<desk_protocol::McpVaultWarning>), String>,
+        result: Result<
+            (
+                Box<McpMarketplaceInstallView>,
+                Vec<desk_protocol::McpVaultWarning>,
+            ),
+            String,
+        >,
     },
     McpMarketplaceActionResult {
         message: Option<String>,
@@ -4066,6 +4091,7 @@ impl BackendController {
                         Some((id, sanitize_user_prompt(&u.input.text)))
                     });
                     let mut item_thread_ids = HashMap::new();
+                    let mut side_chat_deliveries = HashMap::new();
                     for rec in &snap.items {
                         if let Some(id) = rec.item.id()
                             && !rec.thread_id.is_empty()
@@ -4073,7 +4099,13 @@ impl BackendController {
                             item_thread_ids.insert(id.to_string(), rec.thread_id.clone());
                             item_thread_ids.insert(format!("hooks-{id}"), rec.thread_id.clone());
                         }
+                        if let Item::UserMessage(u) = &rec.item
+                            && let Some(delivery) = u.side_chat_delivery.clone()
+                        {
+                            side_chat_deliveries.insert(u.id.clone(), delivery);
+                        }
                     }
+                    let forked_from = snap.session.forked_from.clone();
                     let provider = snap.session.provider.clone();
                     let autonomy = snap.session.autonomy.clone();
                     let effective_autonomy = snap.session.effective_autonomy.clone();
@@ -4111,6 +4143,8 @@ impl BackendController {
                         item_error_resets_at,
                         items: views,
                         item_thread_ids,
+                        side_chat_deliveries,
+                        forked_from,
                         raw_item_count,
                         work_items,
                         seq,
@@ -14109,11 +14143,15 @@ fn connector_error_code_ko(code: &str) -> Option<&'static str> {
         "invalid_arg" => Some("실행 인자에 허용되지 않은 문자가 포함되어 있습니다."),
         "invalid_url" => Some("서버 URL이 안전 검사를 통과하지 못했습니다."),
         "invalid_transport" => Some("지원하지 않는 MCP 전송 방식입니다."),
-        "mcp_oauth_reauth_required" => Some("OAuth 재인증이 필요합니다. 토큰을 다시 등록해 주세요."),
+        "mcp_oauth_reauth_required" => {
+            Some("OAuth 재인증이 필요합니다. 토큰을 다시 등록해 주세요.")
+        }
         "mcp_oauth_key_changed" => {
             Some("갱신 중 OAuth 자격 증명이 변경되었습니다. 최신 상태로 다시 시도해 주세요.")
         }
-        "mcp_oauth_invalid_token_endpoint" => Some("유효하지 않은 OAuth 토큰 엔드포인트 주소입니다."),
+        "mcp_oauth_invalid_token_endpoint" => {
+            Some("유효하지 않은 OAuth 토큰 엔드포인트 주소입니다.")
+        }
         "mcp_oauth_invalid_payload" => Some("OAuth 토큰 입력 형식을 확인해 주세요."),
         "mcp_oauth_transport_mismatch" => {
             Some("OAuth는 원격 HTTP/SSE MCP 서버에서만 사용할 수 있습니다.")
@@ -15826,7 +15864,12 @@ fn item_to_view(
 
     match &rec.item {
         Item::UserMessage(u) => {
-            let text_body = sanitize_user_prompt(&u.input.text);
+            let raw_text = if u.side_chat_delivery.is_some() {
+                desk_protocol::strip_side_chat_header(&u.input.text)
+            } else {
+                u.input.text.as_str()
+            };
+            let text_body = sanitize_user_prompt(raw_text);
             let attach_labels: Vec<String> = u
                 .input
                 .attachments
@@ -18410,6 +18453,7 @@ Idle: 2
                         from: None,
                         origin: None,
                     },
+                    side_chat_delivery: None,
                 }),
             );
             record.created_at = at;
@@ -18543,6 +18587,7 @@ Idle: 2
                             from: None,
                             origin: None,
                         },
+                        side_chat_delivery: None,
                     }),
                 ),
                 make_record(

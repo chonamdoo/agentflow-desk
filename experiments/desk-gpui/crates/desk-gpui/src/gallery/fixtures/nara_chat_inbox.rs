@@ -176,6 +176,7 @@ fn build_chat_view(
                         },
                         is_user: false,
                         is_queued: false,
+                        is_running: state == PartState::Running,
                         verification: Some("확인함".into()),
                         state,
                         lang: NaraDisplayLang::Ko,
@@ -203,11 +204,8 @@ fn build_chat_view(
 
             if queued {
                 let flag = Arc::clone(&send_now_hit);
-                let queued_actions = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .child(
+                let mut queued_actions_row =
+                    div().flex().items_center().gap(px(space::S1_5U)).child(
                         nara_action_button(
                             "gallery-q-send-now",
                             "지금 보내기",
@@ -220,14 +218,17 @@ fn build_chat_view(
                             flag.store(true, Ordering::Relaxed);
                             window.refresh();
                         }),
-                    )
-                    .child(
+                    );
+                if state == PartState::Running {
+                    queued_actions_row = queued_actions_row.child(
                         nara_action_button("gallery-q-after", "끝난 뒤", false, false, palette)
                             .cursor_pointer()
                             .on_click(|_, window, _| {
                                 window.refresh();
                             }),
-                    )
+                    );
+                }
+                let queued_actions = queued_actions_row
                     .child(
                         nara_action_button("gallery-q-cancel", "취소", false, false, palette)
                             .cursor_pointer()
@@ -242,6 +243,7 @@ fn build_chat_view(
                         body: "린트 결과도 같이 확인해 줘".into(),
                         is_user: true,
                         is_queued: true,
+                        is_running: state == PartState::Running,
                         verification: None,
                         state: PartState::Waiting,
                         lang: NaraDisplayLang::Ko,

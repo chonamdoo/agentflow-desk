@@ -374,7 +374,6 @@ impl IsolatedDraftStore {
         self.active_owner.as_ref().map(|owner| &owner.target)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     fn scoped_key_for_current_scope(&self, target: DraftTargetKey) -> ScopedDraftOwnerKey {
         let project_id = match &target {
             DraftTargetKey::Project(project_id) => Some(project_id.clone()),
@@ -454,6 +453,34 @@ impl IsolatedDraftStore {
     pub fn purge_target_in_current_scope(&mut self, target: &DraftTargetKey) {
         self.drafts
             .retain(|key, _| !(key.scope == self.current_scope && &key.target == target));
+    }
+
+    pub fn append_text_to_target(&mut self, target: DraftTargetKey, added: &str) -> Option<String> {
+        let added = added.trim();
+        if added.is_empty() {
+            return None;
+        }
+        let key = self.scoped_key_for_current_scope(target);
+        let existing = self.drafts.get(&key).map(|d| d.text.as_str()).unwrap_or("");
+        let next_text = append_side_chat_draft(existing, added);
+        let cursor_utf8 = next_text.len();
+        match self.drafts.get_mut(&key) {
+            Some(draft) => {
+                draft.text = next_text.clone();
+                draft.cursor_utf8 = cursor_utf8;
+            }
+            None => {
+                self.drafts.insert(
+                    key,
+                    IsolatedComposerDraft {
+                        text: next_text.clone(),
+                        cursor_utf8,
+                        attachments: Vec::new(),
+                    },
+                );
+            }
+        }
+        Some(next_text)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -818,6 +845,19 @@ pub fn compose_appended_draft(existing: &str, starter_prompt: &str) -> String {
         starter_prompt.to_string()
     } else {
         format!("{existing}\n{starter_prompt}")
+    }
+}
+
+pub fn append_side_chat_draft(existing: &str, added: &str) -> String {
+    let kept = existing.trim_end();
+    let added = added.trim();
+    if added.is_empty() {
+        return existing.to_string();
+    }
+    if kept.is_empty() {
+        added.to_string()
+    } else {
+        format!("{kept}\n\n{added}")
     }
 }
 

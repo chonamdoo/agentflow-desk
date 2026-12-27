@@ -111,12 +111,55 @@ pub enum ToolKind {
     Unknown,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SideChatDelivery {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+}
+
+impl SideChatDelivery {
+    pub fn display_title(&self) -> String {
+        if let Some(title) = self.title.as_deref().map(str::trim)
+            && !title.is_empty()
+        {
+            return title.to_string();
+        }
+        self.session_id.chars().take(8).collect()
+    }
+}
+
+pub fn strip_side_chat_header(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("[From side chat ") else {
+        return text;
+    };
+    let Some(end) = rest.find(']') else {
+        return text;
+    };
+    if rest[..end].contains('\n') {
+        return text;
+    }
+    let after = &rest[end + 1..];
+    if let Some(stripped) = after.strip_prefix("\r\n\r\n") {
+        stripped
+    } else if let Some(stripped) = after.strip_prefix("\n\n") {
+        stripped
+    } else {
+        text
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserMessageFields {
     pub id: String,
     pub status: ItemStatus,
     pub input: TranscriptUserInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_chat_delivery: Option<SideChatDelivery>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1147,5 +1190,39 @@ mod tests {
         assert!(!normal.has_attachments());
         assert!(normal.attachment_names().is_empty());
         assert_eq!(normal.client_message_id(), None);
+    }
+
+    #[test]
+    fn side_chat_delivery_round_trips_and_strips_header_prefix() {
+        let parsed: super::UserMessageFields = serde_json::from_value(json!({
+            "id": "u-sc-1",
+            "status": "completed",
+            "input": { "text": "[From side chat 1a2b3c4d]\n\n핵심 결론만 전달합니다." },
+            "sideChatDelivery": {
+                "sessionId": "1a2b3c4d-side-9999",
+                "title": "Plan talk",
+                "turnId": "turn-42"
+            }
+        }))
+        .expect("parse side chat delivery user message");
+        let delivery = parsed.side_chat_delivery.as_ref().expect("delivery meta");
+        assert_eq!(delivery.session_id, "1a2b3c4d-side-9999");
+        assert_eq!(delivery.turn_id.as_deref(), Some("turn-42"));
+        assert_eq!(delivery.display_title(), "Plan talk");
+        assert_eq!(
+            super::strip_side_chat_header(&parsed.input.text),
+            "핵심 결론만 전달합니다."
+        );
+        assert_eq!(
+            super::strip_side_chat_header("[From side chat 12345678]\r\n\r\nCRLF body"),
+            "CRLF body"
+        );
+        assert_eq!(super::strip_side_chat_header("plain text"), "plain text");
+        let fallback = super::SideChatDelivery {
+            session_id: "abcdef1234567890".to_string(),
+            title: Some("   ".to_string()),
+            turn_id: None,
+        };
+        assert_eq!(fallback.display_title(), "abcdef12");
     }
 }

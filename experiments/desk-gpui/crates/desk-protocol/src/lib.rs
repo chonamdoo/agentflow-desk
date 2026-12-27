@@ -488,10 +488,10 @@ pub use transcript::{
     NoticeItemFields, QueuedMessageRecord, QueuedMessagesResponse, ReasoningItemFields,
     SendMessageResponse, SendMessageStatus, SendNowQueuedMessageResponse, SessionFollowups,
     SessionSnapshot, SessionWorkItem, SessionWorkItemDoneReport, SessionWorkItemHistoryEntry,
-    SessionWorkItemHistoryResponse, SessionWorkItemsResponse, SubagentItemFields, SubagentStats,
-    TextItemFields, Thread, ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn,
-    TurnStatus, UserMessageFields, UserQuestionItemFields, WhenBusy,
-    latest_followups_from_snapshot, new_review_client_message_id,
+    SessionWorkItemHistoryResponse, SessionWorkItemsResponse, SideChatDelivery, SubagentItemFields,
+    SubagentStats, TextItemFields, Thread, ToolCallItemFields, ToolKind, ToolOutput,
+    TranscriptUserInput, Turn, TurnStatus, UserMessageFields, UserQuestionItemFields, WhenBusy,
+    latest_followups_from_snapshot, new_review_client_message_id, strip_side_chat_header,
 };
 pub use transcript_repair::{
     INTERRUPTED_TOOL_CALL_MESSAGE, TranscriptBlock, TranscriptMessage, TranscriptRole,
