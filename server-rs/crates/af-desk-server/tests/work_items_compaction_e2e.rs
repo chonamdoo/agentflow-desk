@@ -5686,6 +5686,24 @@ print(json.dumps({"type": "result", "subtype": "success", "result": "s2c done"})
         .expect("create user work item");
         assert_eq!(st_wi, StatusCode::CREATED, "{wi_created}");
 
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let mut ws_req = format!("ws://127.0.0.1:{}/ws", srv.port)
+            .into_client_request()
+            .expect("ws req");
+        ws_req.headers_mut().insert(
+            "Authorization",
+            format!("Bearer {TEST_TOKEN}").parse().expect("ws auth"),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+            .await
+            .expect("connect ws");
+        let hello = ws.next().await.expect("ws hello").expect("ws hello ok");
+        let hello_json: Value =
+            serde_json::from_str(hello.to_text().expect("hello text")).expect("hello json");
+        assert_eq!(hello_json["type"], "hello");
+
         let (st_msg, msg_resp) = http_req(
             srv.port,
             Method::POST,
@@ -5696,6 +5714,41 @@ print(json.dumps({"type": "result", "subtype": "success", "result": "s2c done"})
         .expect("send turn message");
         assert_eq!(st_msg, StatusCode::OK, "{msg_resp}");
         wait_for_session_idle(srv.port, &sid, false).await;
+
+        let mut ws_todo_revs = Vec::new();
+        let ws_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+        while tokio::time::Instant::now() < ws_deadline {
+            let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_millis(120), ws.next()).await
+            else {
+                continue;
+            };
+            let Ok(text) = msg.to_text() else {
+                continue;
+            };
+            let Ok(frame) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            if let Some(events) = frame["events"].as_array() {
+                for ev in events {
+                    if ev["type"] == "session.todo_plan.changed"
+                        && ev["payload"]["sessionId"] == sid
+                    {
+                        ws_todo_revs.push(
+                            ev["payload"]["planRevision"]
+                                .as_u64()
+                                .expect("planRevision"),
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            ws_todo_revs,
+            vec![1, 2],
+            "class_b_off={class_b_off}: expected exactly 2 WS broadcasts without duplicates"
+        );
+        drop(ws);
 
         let (st_todos, todos_body) = http_req(
             srv.port,

@@ -55,7 +55,6 @@ impl NormalizedTodoStatus {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub const fn to_protocol_status(self) -> af_protocol::session_todos::TodoStepStatus {
         match self {
             Self::Pending => af_protocol::session_todos::TodoStepStatus::Pending,
