@@ -39,6 +39,8 @@ pub struct CachedSnapshotEtag {
     pub etag_opaque: String,
     pub locale: &'static str,
     pub expires_at_ms: Option<u64>,
+    pub cli_fp_digest: String,
+    pub provider_accounts: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -198,6 +200,10 @@ impl Batch4State {
         self.last_event_window.lock().ok().and_then(|guard| *guard)
     }
 
+    pub fn invalidate_event_window(&self) {
+        self.set_last_event_window(None);
+    }
+
     fn set_last_event_window(&self, window: Option<(i64, Option<i64>)>) {
         if let Ok(mut guard) = self.last_event_window.lock() {
             *guard = window;
@@ -278,6 +284,12 @@ impl Batch4State {
     }
 
     pub fn notify_db_changed(&self) {
+        self.invalidate_event_window();
+        self.bump_snapshot_revision();
+        let _ = self.db_notify_tx.send(());
+    }
+
+    fn notify_db_changed_preserving_window(&self) {
         self.bump_snapshot_revision();
         let _ = self.db_notify_tx.send(());
     }
@@ -308,6 +320,10 @@ pub async fn sync_db_events_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4St
     };
 
     let mut scan = realtime.last_broadcast_seq.load(Ordering::Acquire);
+    if target < scan {
+        scan = 0;
+        realtime.last_broadcast_seq.store(0, Ordering::Release);
+    }
     while scan < target {
         let page_from = scan;
         let Ok(events) = run_db(db, move |d| {
@@ -358,5 +374,57 @@ pub async fn sync_db_events_and_notify(db: &Arc<DeskDb>, realtime: &Arc<Batch4St
         .await;
     }
 
-    realtime.notify_db_changed();
+    realtime.notify_db_changed_preserving_window();
+}
+
+const DB_EVENT_WATCH_INTERVAL: Duration = Duration::from_millis(500);
+
+fn read_db_change_token(db: &DeskDb) -> Option<(u64, i64)> {
+    db.with_conn(|conn| {
+        let total = conn.total_changes();
+        let data_version: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        Ok((total, data_version))
+    })
+    .ok()
+}
+
+pub fn spawn_db_event_watcher(
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut last_token = run_db(&db, |d| Ok(read_db_change_token(d)))
+            .await
+            .ok()
+            .flatten();
+        let mut ticker = tokio::time::interval(DB_EVENT_WATCH_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let current = run_db(&db, |d| Ok(read_db_change_token(d)))
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(token) = current
+                        && last_token != Some(token)
+                    {
+                        sync_db_events_and_notify(&db, &realtime).await;
+                        last_token = run_db(&db, |d| Ok(read_db_change_token(d)))
+                            .await
+                            .ok()
+                            .flatten()
+                            .or(Some(token));
+                    }
+                }
+            }
+        }
+    });
 }

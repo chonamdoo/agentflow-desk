@@ -263,7 +263,6 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         Some("snapshot") => {
             let q = parse_query_map(ctx.raw_query);
-            let query_salt = serde_json::to_string(&q).unwrap_or_default();
             let data_dir = ctx.data_dir.to_path_buf();
             let subagent_control = ctx.subagent_control.clone();
             let actor = ctx.actor.to_string();
@@ -379,22 +378,16 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 if let Some(timing) = turn_timing {
                     detail["turnTiming"] = serde_json::to_value(timing)?;
                 }
-                Ok((detail, attached_control, allows_todo_reads))
+                Ok((detail, attached_control))
             })
             .await;
             Some(match res {
-                Ok((snap, attached_control, allows_todo_reads)) => {
+                Ok((snap, attached_control)) => {
                     let mut resp =
                         json_response_opts(StatusCode::OK, &snap, ctx.csp_host, ctx.skip_csp);
                     if attached_control {
                         resp.headers_mut()
                             .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                    } else {
-                        let scope_salt = format!(
-                            "q={query_salt}|todos={allows_todo_reads}|actor={}",
-                            ctx.actor
-                        );
-                        super::etag::mark_scoped(&mut resp, false, Vec::new(), scope_salt);
                     }
                     resp
                 }

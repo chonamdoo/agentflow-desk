@@ -530,7 +530,7 @@ async fn run_main_ws(
             }
             ev = db_rx.recv() => {
                 match ev {
-                    Ok(()) | Err(RecvError::Lagged(_)) => {
+                    Ok(()) => {
                         let hint = realtime
                             .last_event_window()
                             .filter(|(target, _)| *target > cursor_seq);
@@ -541,6 +541,21 @@ async fn run_main_ws(
                             &mut progress_gate,
                             false,
                             hint,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        if drain_ws_events_to_head(
+                            ws,
+                            &drain_ctx,
+                            &mut cursor_seq,
+                            &mut progress_gate,
+                            false,
+                            None,
                         )
                         .await
                         .is_err()
@@ -647,9 +662,10 @@ async fn run_main_ws(
                 }
             }
             _ = reconcile_ticker.tick() => {
-                let known_ahead = realtime.last_broadcast_seq.load(Ordering::Acquire) > cursor_seq;
-                if explicit_reconcile || known_ahead {
-                    let hint = if explicit_reconcile {
+                let last_seq = realtime.last_broadcast_seq.load(Ordering::Acquire);
+                let known_diff = last_seq != cursor_seq;
+                if explicit_reconcile || known_diff {
+                    let hint = if explicit_reconcile || last_seq < cursor_seq {
                         None
                     } else {
                         realtime

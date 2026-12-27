@@ -10,7 +10,6 @@ use crate::http1::{BoxBody, boxed_response, empty_body};
 struct ReadEtag {
     weak: bool,
     volatile: Vec<String>,
-    scope_salt: Option<String>,
     precomputed_opaque: Option<String>,
 }
 
@@ -18,21 +17,6 @@ pub(crate) fn mark<B>(response: &mut Response<B>, weak: bool, volatile: Vec<Stri
     response.extensions_mut().insert(ReadEtag {
         weak,
         volatile,
-        scope_salt: None,
-        precomputed_opaque: None,
-    });
-}
-
-pub(crate) fn mark_scoped<B>(
-    response: &mut Response<B>,
-    weak: bool,
-    volatile: Vec<String>,
-    scope_salt: String,
-) {
-    response.extensions_mut().insert(ReadEtag {
-        weak,
-        volatile,
-        scope_salt: Some(scope_salt),
         precomputed_opaque: None,
     });
 }
@@ -41,7 +25,6 @@ pub(crate) fn mark_precomputed<B>(response: &mut Response<B>, weak: bool, opaque
     response.extensions_mut().insert(ReadEtag {
         weak,
         volatile: Vec::new(),
-        scope_salt: None,
         precomputed_opaque: Some(opaque),
     });
 }
@@ -71,7 +54,7 @@ pub(crate) async fn revalidate(
         .to_bytes();
     let opaque = match marked.precomputed_opaque {
         Some(tag) => tag,
-        None => opaque_tag_with_salt(&bytes, &marked.volatile, marked.scope_salt.as_deref()),
+        None => opaque_tag(&bytes, &marked.volatile),
     };
     let weak = if marked.weak { "W/" } else { "" };
     let tag =
@@ -141,10 +124,6 @@ pub(crate) fn ensure_cache_headers(headers: &mut HeaderMap) {
 }
 
 pub(crate) fn opaque_tag(body: &[u8], volatile: &[String]) -> String {
-    opaque_tag_with_salt(body, volatile, None)
-}
-
-fn opaque_tag_with_salt(body: &[u8], volatile: &[String], scope_salt: Option<&str>) -> String {
     let mut skipped: Vec<std::ops::Range<usize>> = volatile
         .iter()
         .filter(|part| !part.is_empty())
@@ -157,11 +136,6 @@ fn opaque_tag_with_salt(body: &[u8], volatile: &[String], scope_salt: Option<&st
         .collect();
     skipped.sort_unstable_by_key(|range| range.start);
     let mut hash = Sha256::new();
-    if let Some(salt) = scope_salt {
-        hash.update((salt.len() as u64).to_le_bytes());
-        hash.update(salt.as_bytes());
-        hash.update([0xff]);
-    }
     let mut cursor = 0usize;
     for range in skipped {
         if range.start < cursor {

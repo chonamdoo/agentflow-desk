@@ -696,6 +696,35 @@ impl AfAttachReadView for AfAttachRead {
         }
         if let Some(supervisor) = self.supervisor.as_deref() {
             hasher.update([u8::from(supervisor.is_class_b_off())]);
+            let blocked = supervisor.attach_report().blocked;
+            hasher.update((blocked.len() as u64).to_le_bytes());
+            for card in &blocked {
+                if card.inbox_kind().is_some()
+                    && (card.since_ms.is_none() || card.updated_ms.is_none())
+                {
+                    return None;
+                }
+                hasher.update(card.project.as_bytes());
+                hasher.update([0]);
+                hasher.update(card.card.as_bytes());
+                hasher.update([0]);
+                hasher.update(card.run.as_bytes());
+                hasher.update([0]);
+                hasher.update(card.code.as_bytes());
+                hasher.update([0]);
+                hasher.update(card.until_ms.unwrap_or(0).to_le_bytes());
+                hasher.update(card.count.unwrap_or(0).to_le_bytes());
+                hasher.update(card.since_ms.unwrap_or(0).to_le_bytes());
+                hasher.update(card.updated_ms.unwrap_or(0).to_le_bytes());
+                hasher.update(card.exit_code.unwrap_or(0).to_le_bytes());
+                if let Some(tail) = card.stderr_tail.as_deref() {
+                    hasher.update([1]);
+                    hasher.update(tail.as_bytes());
+                } else {
+                    hasher.update([0]);
+                }
+                hasher.update([0xff]);
+            }
             let conflicts = supervisor.conflicts().items();
             if let Ok(encoded) = serde_json::to_vec(&conflicts) {
                 hasher.update((encoded.len() as u64).to_le_bytes());

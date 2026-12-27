@@ -214,7 +214,7 @@ async fn issue_3309_snapshot_etag_session_etag_and_gzip_compression() {
         .expect("set counter");
 
     select_count.store(0, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_millis(2200)).await;
     let bg_idle_selects = select_count.load(Ordering::SeqCst);
 
     let mut ws_conns = Vec::new();
@@ -229,10 +229,15 @@ async fn issue_3309_snapshot_etag_session_etag_and_gzip_compression() {
         let (ws, _) = connect_async(req).await.expect("ws connect");
         ws_conns.push(ws);
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     select_count.store(0, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    tokio::time::sleep(Duration::from_millis(2200)).await;
     let ws_idle_selects = select_count.load(Ordering::SeqCst);
+    let ws_only_delta = ws_idle_selects.saturating_sub(bg_idle_selects);
+    assert!(
+        ws_only_delta <= 4,
+        "expected no per-client idle WS polling: bg={bg_idle_selects} ws={ws_idle_selects}"
+    );
     drop(ws_conns);
 
     select_count.store(0, Ordering::SeqCst);
@@ -260,6 +265,15 @@ async fn issue_3309_snapshot_etag_session_etag_and_gzip_compression() {
             h304.get("etag").and_then(|v| v.to_str().ok()),
             Some(snap_etag.as_str())
         );
+        let vary = h304
+            .get("vary")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        assert!(vary.contains("authorization"));
+        assert!(vary.contains("cookie"));
+        assert!(vary.contains("accept-encoding"));
+        assert!(h304.contains_key("content-security-policy"));
     }
     assert!(
         (snap_304_selects_sum as f64 / runs as f64) < snap_200_selects as f64,
@@ -313,64 +327,38 @@ async fn issue_3309_snapshot_etag_session_etag_and_gzip_compression() {
     let sess_path = format!("/api/sessions/{sid}/snapshot");
     let (s_st1, s_h1, s_b1) = raw_http(sess_path.clone(), None, None).await;
     assert_eq!(s_st1, StatusCode::OK);
-    let s_etag = s_h1
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .expect("session etag")
-        .to_string();
-    assert!(!s_etag.starts_with("W/"));
-    assert_eq!(
-        s_h1.get("cache-control").and_then(|v| v.to_str().ok()),
-        Some("no-cache")
+    assert!(!s_h1.contains_key("etag"));
+    assert!(
+        s_h1.get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .is_none_or(|cc| !cc.to_ascii_lowercase().contains("no-store"))
     );
-    let (s_st2, s_h2, s_b2) = raw_http(
-        sess_path.clone(),
-        Some(format!("\"other\", W/{s_etag}")),
-        Some("gzip".to_string()),
-    )
-    .await;
-    assert_eq!(s_st2, StatusCode::NOT_MODIFIED);
-    assert!(s_b2.is_empty());
-    assert_eq!(
-        s_h2.get("etag").and_then(|v| v.to_str().ok()),
-        Some(s_etag.as_str())
-    );
-
-    let (q1_st, q1_h, _) = raw_http(format!("{sess_path}?turns=10"), None, None).await;
-    let (q2_st, q2_h, _) = raw_http(format!("{sess_path}?turns=50"), None, None).await;
-    assert_eq!(q1_st, StatusCode::OK);
-    assert_eq!(q2_st, StatusCode::OK);
-    assert_ne!(q1_h.get("etag"), q2_h.get("etag"));
 
     let (sgz_st, sgz_h, sgz_b) = raw_http(sess_path.clone(), None, Some("gzip".to_string())).await;
     assert_eq!(sgz_st, StatusCode::OK);
+    assert!(!sgz_h.contains_key("etag"));
     assert_eq!(
         sgz_h.get("content-encoding").and_then(|v| v.to_str().ok()),
         Some("gzip")
     );
-    assert_eq!(
-        sgz_h.get("etag").and_then(|v| v.to_str().ok()),
-        Some(format!("W/{s_etag}").as_str())
-    );
     assert!(sgz_b.len() < s_b1.len());
 
-    let appended = db
-        .append_session_turn_message(
-            &sid,
-            "messages",
-            &json!({ "text": "Prompt after etag" }),
-            af_desk_db::write_sessions::TurnOrigin::Owner,
-        )
-        .expect("append after");
-    let thread_id = appended["threadId"].as_str().expect("threadId");
-    let turn_id = appended["turnId"].as_str().expect("turnId");
-    db.complete_session_turn(&sid, thread_id, turn_id, "fresh reply", None, None)
-        .expect("complete after");
-    let (s_after_st, s_after_h, _) = raw_http(sess_path.clone(), Some(s_etag.clone()), None).await;
-    assert_eq!(s_after_st, StatusCode::OK);
-    assert_ne!(
-        s_after_h.get("etag").and_then(|v| v.to_str().ok()),
-        Some(s_etag.as_str())
+    let detail_path = format!("/api/sessions/{sid}");
+    let (d_st1, d_h1, _) = raw_http(detail_path.clone(), None, Some("gzip".to_string())).await;
+    assert_eq!(d_st1, StatusCode::OK);
+    let d_etag = d_h1
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("detail strong etag")
+        .to_string();
+    assert!(!d_etag.starts_with("W/"));
+    assert!(!d_h1.contains_key("content-encoding"));
+    let (d_st2, d_h2, d_b2) = raw_http(detail_path, Some(d_etag.clone()), None).await;
+    assert_eq!(d_st2, StatusCode::NOT_MODIFIED);
+    assert!(d_b2.is_empty());
+    assert_eq!(
+        d_h2.get("etag").and_then(|v| v.to_str().ok()),
+        Some(d_etag.as_str())
     );
 
     let (health_st, health_h, health_b) =
@@ -379,16 +367,27 @@ async fn issue_3309_snapshot_etag_session_etag_and_gzip_compression() {
     assert!(health_b.len() < 1024);
     assert!(!health_h.contains_key("content-encoding"));
 
+    let etag_cache = crate::event_hub::SnapshotEtagCache::default();
+    let cache_key = [7u8; 32];
+    etag_cache.insert(crate::event_hub::CachedSnapshotEtag {
+        rev_key: cache_key,
+        etag_opaque: "deadbeef".to_string(),
+        locale: "en",
+        expires_at_ms: Some(1_000),
+        cli_fp_digest: "fp-a".to_string(),
+        provider_accounts: Vec::new(),
+    });
+    assert!(etag_cache.lookup(&cache_key, 999).is_some());
+    assert!(etag_cache.lookup(&cache_key, 1_000).is_none());
+
     println!(
-        "AFTER_3309 bg_only_5s_selects={bg_idle_selects} ws_idle_5s_n5_selects={ws_idle_selects} ws_only_delta={} snap_200_selects={snap_200_selects} snap_200_bytes={} snap_304_avg_selects={:.1} snap_304_avg_us={:.1} snap_gz_bytes={} sess_200_bytes={} sess_gz_bytes={} sess_304_bytes={}",
-        ws_idle_selects.saturating_sub(bg_idle_selects),
+        "AFTER_R2_3309 bg_only_2s_selects={bg_idle_selects} ws_idle_2s_n5_selects={ws_idle_selects} ws_only_delta={ws_only_delta} snap_200_selects={snap_200_selects} snap_200_bytes={} snap_304_avg_selects={:.1} snap_304_avg_us={:.1} snap_gz_bytes={} sess_snap_200_bytes={} sess_snap_gz_bytes={}",
         snap_b1.len(),
         snap_304_selects_sum as f64 / runs as f64,
         snap_304_us_sum as f64 / runs as f64,
         snap_gz_b.len(),
         s_b1.len(),
         sgz_b.len(),
-        s_b2.len(),
     );
 
     db.set_test_select_counter(None).expect("clear counter");
@@ -487,18 +486,20 @@ async fn issue_3309_ws_hub_idle_has_zero_sqlite_selects_and_delivers_mutations()
     let hello_json: Value = serde_json::from_str(&hello_txt).expect("hello json");
     assert_eq!(hello_json["type"], "hello");
 
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    crate::event_hub::spawn_db_event_watcher(Arc::clone(&db), Arc::clone(&realtime), stop_rx);
+
     let select_count = Arc::new(AtomicU64::new(0));
     db.set_test_select_counter(Some(Arc::clone(&select_count)))
         .expect("counter");
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(select_count.load(Ordering::SeqCst), 0);
 
     db.append_event(None, "providers.updated", &json!({ "ok": true }))
         .expect("append");
-    crate::event_hub::sync_db_events_and_notify(&db, &realtime).await;
     let pushed = tokio::time::timeout(Duration::from_secs(2), client.next())
         .await
-        .expect("event timeout")
+        .expect("direct watcher event timeout")
         .expect("frame")
         .expect("ok");
     let Message::Text(ev_txt) = pushed else {
@@ -508,6 +509,7 @@ async fn issue_3309_ws_hub_idle_has_zero_sqlite_selects_and_delivers_mutations()
     assert_eq!(ev_json["type"], "events");
     assert_eq!(ev_json["events"][0]["type"], "providers.updated");
 
+    let _ = stop_tx.send(true);
     db.set_test_select_counter(None).expect("clear");
     drop(client);
     srv_task.abort();

@@ -79,10 +79,20 @@ struct SnapshotRevInputs {
     af_attach_digest: Option<String>,
 }
 
+const SNAPSHOT_ETAG_CACHE_TTL_MS: u64 = 60_000;
+
 fn compute_snapshot_rev_key(inputs: &SnapshotRevInputs) -> Option<[u8; 32]> {
-    let total_changes = inputs.db.with_conn(|conn| Ok(conn.total_changes())).ok()?;
+    let (total_changes, data_version) = inputs
+        .db
+        .with_conn(|conn| {
+            let total = conn.total_changes();
+            let dv: i64 = conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+            Ok((total, dv))
+        })
+        .ok()?;
     let mut hasher = Sha256::new();
     hasher.update(total_changes.to_le_bytes());
+    hasher.update(data_version.to_le_bytes());
     hasher.update(inputs.snapshot_revision.to_le_bytes());
     hasher.update(inputs.discovery_revision.to_le_bytes());
     let settings_fp = file_fingerprint(&inputs.data_dir.join("settings.json"));
@@ -158,11 +168,12 @@ fn snapshot_cache_expiry_ms(
     automations_enabled: bool,
     af_state_present: bool,
     has_af_attach: bool,
+    now_ms: u64,
 ) -> Option<u64> {
     if automations_enabled || (af_state_present && has_af_attach) {
-        Some(0)
-    } else {
         None
+    } else {
+        Some(now_ms.saturating_add(SNAPSHOT_ETAG_CACHE_TTL_MS))
     }
 }
 
@@ -230,13 +241,48 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 && super::etag::if_none_match_hits(&rc.presented, cached.etag_opaque.as_bytes())
                 && let Ok(tag) = HeaderValue::from_str(&format!("W/\"{}\"", cached.etag_opaque))
             {
-                let mut resp = Response::new(Full::new(Bytes::new()));
-                *resp.status_mut() = StatusCode::NOT_MODIFIED;
-                resp.headers_mut().insert(ETAG, tag);
-                resp.headers_mut()
-                    .insert(CONTENT_LANGUAGE, HeaderValue::from_static(cached.locale));
-                super::etag::ensure_cache_headers(resp.headers_mut());
-                return Some(resp);
+                let cli_matches = match discovery.as_ref() {
+                    Some(cache) => {
+                        let cache_bg = Arc::clone(cache);
+                        let cache_fp = Arc::clone(cache);
+                        let data_dir_fp = data_dir.clone();
+                        let accounts_fp = cached.provider_accounts.clone();
+                        let accounts_bg = cached.provider_accounts.clone();
+                        let data_dir_bg = data_dir.clone();
+                        let current_fp = tokio::task::spawn_blocking(move || {
+                            cache_fp.cli_fingerprint_digest(&data_dir_fp, &accounts_fp)
+                        })
+                        .await
+                        .ok();
+                        if current_fp.as_deref() == Some(cached.cli_fp_digest.as_str()) {
+                            if !cache_bg.is_live_discovery_disabled() {
+                                cache_bg.trigger_background_refresh_if_needed(
+                                    &data_dir_bg,
+                                    &accounts_bg,
+                                );
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => cached.cli_fp_digest.is_empty(),
+                };
+                if cli_matches {
+                    let mut resp = Response::new(Full::new(Bytes::new()));
+                    *resp.status_mut() = StatusCode::NOT_MODIFIED;
+                    resp.headers_mut().insert(ETAG, tag);
+                    resp.headers_mut()
+                        .insert(CONTENT_LANGUAGE, HeaderValue::from_static(cached.locale));
+                    super::etag::ensure_cache_headers(resp.headers_mut());
+                    super::http_compress::ensure_vary_accept_encoding(resp.headers_mut());
+                    let resp = if ctx.skip_csp {
+                        crate::auth::enforce_cors_credentials_guard(resp)
+                    } else {
+                        crate::auth::with_csp_header(resp, ctx.csp_host)
+                    };
+                    return Some(resp);
+                }
             }
             let has_af_attach = af_view.is_some();
             let res = run_db(ctx.db, move |db| {
@@ -290,17 +336,18 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     (Vec::new(), json!([]))
                 };
                 let (orchestrator, mut pms) = db.role_session_refs()?;
-                let providers = match discovery {
+                let (providers, cli_fp_digest) = match discovery {
                     Some(cache) => {
+                        let fp_digest = cache.cli_fingerprint_digest(&data_dir, &accounts);
                         let items = cache.snapshot_providers(&data_dir, &accounts);
                         if !cache.is_live_discovery_disabled()
                             && tokio::runtime::Handle::try_current().is_ok()
                         {
                             cache.trigger_background_refresh_if_needed(&data_dir, &accounts);
                         }
-                        items
+                        (items, fp_digest)
                     }
-                    None => Vec::new(),
+                    None => (Vec::new(), String::new()),
                 };
                 let mut runners = db.list_runners()?;
                 let home_runner = runners.iter().find(|r| r.is_home);
@@ -423,11 +470,25 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         obj.insert("afInboxVersion".to_string(), version);
                     }
                 }
-                Ok((body, locale, automations_enabled, af_state_present))
+                Ok((
+                    body,
+                    locale,
+                    automations_enabled,
+                    af_state_present,
+                    cli_fp_digest,
+                    accounts,
+                ))
             })
             .await;
             Some(match res {
-                Ok((payload, locale, automations_enabled, af_state_present)) => {
+                Ok((
+                    payload,
+                    locale,
+                    automations_enabled,
+                    af_state_present,
+                    cli_fp_digest,
+                    accounts,
+                )) => {
                     let encoded = serde_json::to_vec(&payload).unwrap_or_else(|_| {
                         b"{\"error\":{\"code\":\"internal\",\"message\":\"Serialization error\"}}"
                             .to_vec()
@@ -438,16 +499,20 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         automations_enabled,
                         af_state_present,
                         has_af_attach,
+                        now_epoch_ms(),
                     );
-                    if let (Some(key), Some(rc)) = (rev_key, reval_ctx.as_ref())
-                        && rc.allow_fast_304
-                        && expires_at_ms.is_none()
+                    let allow_fast_304 = reval_ctx.as_ref().is_some_and(|rc| rc.allow_fast_304);
+                    if let (Some(key), Some(rc), Some(exp)) =
+                        (rev_key, reval_ctx.as_ref(), expires_at_ms)
+                        && allow_fast_304
                     {
                         rc.cache.insert(CachedSnapshotEtag {
                             rev_key: key,
                             etag_opaque: opaque.clone(),
                             locale,
-                            expires_at_ms,
+                            expires_at_ms: Some(exp),
+                            cli_fp_digest,
+                            provider_accounts: accounts,
                         });
                     }
                     let resp = Response::builder()
@@ -461,7 +526,11 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     } else {
                         crate::auth::with_csp_header(resp, ctx.csp_host)
                     };
-                    super::etag::mark_precomputed(&mut resp, true, opaque);
+                    if allow_fast_304 {
+                        super::etag::mark_precomputed(&mut resp, true, opaque);
+                    } else {
+                        super::etag::mark(&mut resp, true, volatile);
+                    }
                     resp
                 }
                 Err(err) => db_error_response(err, ctx),

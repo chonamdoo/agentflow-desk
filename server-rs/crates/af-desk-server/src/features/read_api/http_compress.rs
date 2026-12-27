@@ -1,15 +1,17 @@
 use af_redact::crc32;
 use bytes::Bytes;
-use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, VARY};
+use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG, TRANSFER_ENCODING, VARY};
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 
 use crate::http1::{BoxBody, boxed_response};
 
 pub(crate) const GZIP_MIN_BYTES: usize = 1024;
+const GZIP_BLOCKING_THRESHOLD_BYTES: usize = 64 * 1024;
 const HASH_BITS: usize = 12;
 const HASH_SIZE: usize = 1 << HASH_BITS;
 const MAX_WINDOW: usize = 32_768;
+const WINDOW_MASK: usize = MAX_WINDOW - 1;
 const MIN_MATCH: usize = 3;
 const MAX_MATCH: usize = 258;
 
@@ -122,7 +124,7 @@ pub(crate) fn gzip_compress(input: &[u8]) -> Vec<u8> {
     writer.write_bits(0b011, 3);
 
     let mut head = vec![u32::MAX; HASH_SIZE];
-    let mut prev = vec![u32::MAX; input.len()];
+    let mut prev = vec![u32::MAX; MAX_WINDOW];
     let mut pos = 0usize;
 
     while pos < input.len() {
@@ -134,8 +136,11 @@ pub(crate) fn gzip_compress(input: &[u8]) -> Vec<u8> {
             let mut chain_steps = 0usize;
             while candidate != u32::MAX && chain_steps < 16 {
                 let cpos = candidate as usize;
+                if cpos >= pos {
+                    break;
+                }
                 let dist = pos - cpos;
-                if dist == 0 || dist > MAX_WINDOW {
+                if dist >= MAX_WINDOW {
                     break;
                 }
                 let max_l = (input.len() - pos).min(MAX_MATCH);
@@ -156,10 +161,10 @@ pub(crate) fn gzip_compress(input: &[u8]) -> Vec<u8> {
                         }
                     }
                 }
-                candidate = prev[cpos];
+                candidate = prev[cpos & WINDOW_MASK];
                 chain_steps += 1;
             }
-            prev[pos] = head[h];
+            prev[pos & WINDOW_MASK] = head[h];
             head[h] = pos as u32;
         }
         if best_len >= MIN_MATCH {
@@ -168,7 +173,7 @@ pub(crate) fn gzip_compress(input: &[u8]) -> Vec<u8> {
             let mut step = pos + 1;
             while step < end && step + MIN_MATCH <= input.len() {
                 let h = hash3(input, step);
-                prev[step] = head[h];
+                prev[step & WINDOW_MASK] = head[h];
                 head[h] = step as u32;
                 step += 1;
             }
@@ -216,7 +221,7 @@ pub(crate) fn accepts_gzip(accept_encoding: &[HeaderValue]) -> bool {
             if !valid {
                 q = 0.0;
             }
-            if coding.eq_ignore_ascii_case("gzip") {
+            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
                 explicit_gzip = Some(q);
             } else if coding == "*" {
                 wildcard = Some(q);
@@ -234,7 +239,7 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
     media.eq_ignore_ascii_case("application/json")
 }
 
-fn ensure_vary_accept_encoding(headers: &mut HeaderMap) {
+pub(crate) fn ensure_vary_accept_encoding(headers: &mut HeaderMap) {
     let mut existing = Vec::new();
     for value in headers.get_all(VARY) {
         let Ok(text) = value.to_str() else {
@@ -257,45 +262,56 @@ fn ensure_vary_accept_encoding(headers: &mut HeaderMap) {
     }
 }
 
-fn weaken_etag_for_encoding(headers: &mut HeaderMap) {
-    let Some(raw) = headers.get(ETAG).and_then(|v| v.to_str().ok()) else {
-        return;
-    };
-    let trimmed = raw.trim();
-    if trimmed.starts_with("W/") || !trimmed.starts_with('"') {
-        return;
-    }
-    if let Ok(weak) = HeaderValue::from_str(&format!("W/{trimmed}")) {
-        headers.insert(ETAG, weak);
-    }
+fn has_strong_etag(headers: &HeaderMap) -> bool {
+    headers
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|raw| raw.starts_with('"') && !raw.starts_with("W/"))
+}
+
+fn parsed_content_length(headers: &HeaderMap) -> Option<usize> {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
 }
 
 pub(crate) async fn maybe_gzip_response(
     accept_encoding: &[HeaderValue],
-    response: Response<BoxBody>,
+    mut response: Response<BoxBody>,
     is_head: bool,
 ) -> Result<Response<BoxBody>, std::io::Error> {
-    if is_head {
-        return Ok(response);
-    }
     let status = response.status();
     if status == StatusCode::SWITCHING_PROTOCOLS
         || status == StatusCode::NO_CONTENT
-        || status == StatusCode::NOT_MODIFIED
         || status.is_informational()
     {
         return Ok(response);
     }
-    let headers = response.headers();
-    if headers.contains_key(CONTENT_ENCODING) || !is_json_content_type(headers) {
+    if status == StatusCode::NOT_MODIFIED {
+        if !response.headers().contains_key(CONTENT_ENCODING)
+            && !has_strong_etag(response.headers())
+            && response.headers().contains_key(ETAG)
+        {
+            ensure_vary_accept_encoding(response.headers_mut());
+        }
         return Ok(response);
     }
-    if let Some(len) = headers
-        .get(CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
+    let headers = response.headers();
+    if headers.contains_key(CONTENT_ENCODING)
+        || !is_json_content_type(headers)
+        || has_strong_etag(headers)
+    {
+        return Ok(response);
+    }
+    if let Some(len) = parsed_content_length(headers)
         && len < GZIP_MIN_BYTES
     {
+        return Ok(response);
+    }
+    if is_head {
+        ensure_vary_accept_encoding(response.headers_mut());
         return Ok(response);
     }
     let (mut parts, body) = response.into_parts();
@@ -311,18 +327,25 @@ pub(crate) async fn maybe_gzip_response(
     if !accepts_gzip(accept_encoding) {
         return Ok(boxed_response(Response::from_parts(parts, Full::new(raw))));
     }
-    let compressed = gzip_compress(&raw);
+    let compressed = if raw.len() >= GZIP_BLOCKING_THRESHOLD_BYTES {
+        let raw_owned = raw.clone();
+        tokio::task::spawn_blocking(move || gzip_compress(&raw_owned))
+            .await
+            .map_err(std::io::Error::other)?
+    } else {
+        gzip_compress(&raw)
+    };
     if compressed.len() >= raw.len() {
         return Ok(boxed_response(Response::from_parts(parts, Full::new(raw))));
     }
     let compressed_len = compressed.len();
+    parts.headers.remove(TRANSFER_ENCODING);
     parts
         .headers
         .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     if let Ok(len_val) = HeaderValue::from_str(&compressed_len.to_string()) {
         parts.headers.insert(CONTENT_LENGTH, len_val);
     }
-    weaken_etag_for_encoding(&mut parts.headers);
     Ok(boxed_response(Response::from_parts(
         parts,
         Full::new(Bytes::from(compressed)),
@@ -350,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn gzip_compress_roundtrips_json_and_reduces_wire_size() {
+    fn gzip_compress_roundtrips_json_and_large_window_payload() {
         let sample = serde_json::json!({
             "items": (0..40)
                 .map(|i| serde_json::json!({
@@ -369,13 +392,22 @@ mod tests {
             raw.len(),
             gz.len()
         );
+
+        let large = format!(
+            "{{\"data\":\"{}\"}}",
+            "window-wrap-around-segment-0123456789-".repeat(2200)
+        );
+        assert!(large.len() > GZIP_BLOCKING_THRESHOLD_BYTES);
+        let large_gz = verify_gzip_roundtrip(large.as_bytes());
+        assert!(large_gz.len() * 2 < large.len());
     }
 
     #[test]
-    fn accepts_gzip_respects_q_values_and_wildcard() {
+    fn accepts_gzip_respects_q_values_x_gzip_and_wildcard() {
         let cases: &[(&[&str], bool)] = &[
             (&[], false),
             (&["gzip"], true),
+            (&["x-gzip"], true),
             (&["deflate, gzip;q=0.8"], true),
             (&["gzip;q=0"], false),
             (&["gzip;q=0.000, *;q=1"], false),
@@ -393,17 +425,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maybe_gzip_compresses_large_json_weakens_etag_and_skips_small_304_and_sse() {
-        let large_json = format!("{{\"data\":\"{}\"}}", "compressible-segment-".repeat(120));
-        let resp = Response::builder()
+    async fn maybe_gzip_respects_strong_etag_weak_etag_vary_transfer_encoding_and_exclusions() {
+        let large_json = format!("{{\"data\":\"{}\"}}", "compressible-segment-".repeat(3600));
+        assert!(large_json.len() >= GZIP_BLOCKING_THRESHOLD_BYTES);
+        let weak_resp = Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, "application/json")
-            .header(ETAG, "\"abc123\"")
+            .header(TRANSFER_ENCODING, "chunked")
+            .header(ETAG, "W/\"abc123\"")
             .body(Full::new(Bytes::from(large_json.clone())))
             .expect("resp");
         let gzipped = maybe_gzip_response(
-            &[HeaderValue::from_static("gzip")],
-            boxed_response(resp),
+            &[HeaderValue::from_static("x-gzip")],
+            boxed_response(weak_resp),
             false,
         )
         .await
@@ -411,6 +445,7 @@ mod tests {
         assert_eq!(gzipped.headers()[CONTENT_ENCODING], "gzip");
         assert_eq!(gzipped.headers()[VARY], "Accept-Encoding");
         assert_eq!(gzipped.headers()[ETAG], "W/\"abc123\"");
+        assert!(!gzipped.headers().contains_key(TRANSFER_ENCODING));
         let wire_bytes = gzipped
             .into_body()
             .collect()
@@ -421,6 +456,38 @@ mod tests {
         let inflated = inflate_raw_deflate(&wire_bytes[10..wire_bytes.len() - 8], large_json.len())
             .expect("inflate");
         assert_eq!(inflated, large_json.as_bytes());
+
+        let strong_resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ETAG, "\"strong123\"")
+            .body(Full::new(Bytes::from(large_json.clone())))
+            .expect("strong");
+        let strong_out = maybe_gzip_response(
+            &[HeaderValue::from_static("gzip")],
+            boxed_response(strong_resp),
+            false,
+        )
+        .await
+        .expect("ok");
+        assert!(!strong_out.headers().contains_key(CONTENT_ENCODING));
+        assert_eq!(strong_out.headers()[ETAG], "\"strong123\"");
+
+        let head_resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ETAG, "W/\"abc123\"")
+            .body(Full::new(Bytes::new()))
+            .expect("head");
+        let head_out = maybe_gzip_response(
+            &[HeaderValue::from_static("gzip")],
+            boxed_response(head_resp),
+            true,
+        )
+        .await
+        .expect("ok");
+        assert!(!head_out.headers().contains_key(CONTENT_ENCODING));
+        assert_eq!(head_out.headers()[VARY], "Accept-Encoding");
 
         let small_json = b"{\"ok\":true}";
         let small = Response::builder()
@@ -440,7 +507,7 @@ mod tests {
 
         let not_mod = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
-            .header(ETAG, "\"abc123\"")
+            .header(ETAG, "W/\"abc123\"")
             .body(Full::new(Bytes::new()))
             .expect("304");
         let not_mod_out = maybe_gzip_response(
@@ -452,7 +519,8 @@ mod tests {
         .expect("ok");
         assert_eq!(not_mod_out.status(), StatusCode::NOT_MODIFIED);
         assert!(!not_mod_out.headers().contains_key(CONTENT_ENCODING));
-        assert_eq!(not_mod_out.headers()[ETAG], "\"abc123\"");
+        assert_eq!(not_mod_out.headers()[VARY], "Accept-Encoding");
+        assert_eq!(not_mod_out.headers()[ETAG], "W/\"abc123\"");
 
         let sse_body = format!("data: {}\n\n", "event-payload-".repeat(120));
         let sse = Response::builder()
