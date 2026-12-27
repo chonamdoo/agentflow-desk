@@ -3784,6 +3784,7 @@ impl DeskApp {
         let backend_for_export = backend.clone();
         let backend_for_subagent_stop = backend.clone();
         let dictation_owner = cx.weak_entity();
+        let bot_dictation_owner = dictation_owner.clone();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -4741,6 +4742,7 @@ impl DeskApp {
             pane.on_remove_bot_tone = Some(Arc::new(move |bot_id| {
                 backend_for_tone_remove.remove_bot_tone_file(bot_id);
             }));
+            pane.dictation_owner = Some(bot_dictation_owner);
             pane
         });
 
@@ -5928,6 +5930,8 @@ impl DeskApp {
             cx.observe_self(|app, cx| {
                 app.thread_pane
                     .update(cx, |pane, _| pane.sync_dictation_scope(app));
+                app.bots_pane
+                    .update(cx, |pane, _| pane.sync_dictation_place(app));
                 app.settle_thread_draft_owner(None, cx);
             }),
         ];
@@ -9548,6 +9552,14 @@ impl DeskApp {
                 );
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
+                self.connect_wizard_modal.update(cx, |modal, cx| {
+                    modal.is_remote = is_remote;
+                    modal.state.reset_for_reconnect();
+                    cx.notify();
+                });
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.clear_dictation(cx);
+                });
                 self.apply_verified_draft_scope(generation, false, cx);
                 self.surface_state.on_heartbeat_ok(current_hms());
                 self.sync_factory_stop(cx);
@@ -9679,6 +9691,13 @@ impl DeskApp {
             BackendMsg::ServerDiscoveryFailed(err) => {
                 self.server_error = Some(err.clone());
                 self.surface_state.on_transport_closed(err);
+                self.connect_wizard_modal.update(cx, |modal, cx| {
+                    modal.state.reset_for_reconnect();
+                    cx.notify();
+                });
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.clear_dictation(cx);
+                });
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -9702,6 +9721,13 @@ impl DeskApp {
                     return;
                 }
                 self.surface_state.on_transport_closed(reason.clone());
+                self.connect_wizard_modal.update(cx, |modal, cx| {
+                    modal.state.reset_for_reconnect();
+                    cx.notify();
+                });
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.clear_dictation(cx);
+                });
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -9739,6 +9765,13 @@ impl DeskApp {
                 reason,
             } => {
                 self.surface_state.on_transport_closed(reason.clone());
+                self.connect_wizard_modal.update(cx, |modal, cx| {
+                    modal.state.reset_for_reconnect();
+                    cx.notify();
+                });
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.clear_dictation(cx);
+                });
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -11255,9 +11288,7 @@ impl DeskApp {
                 Ok(connector) => {
                     self.show_connect_wizard = false;
                     self.connect_wizard_modal.update(cx, |modal, cx| {
-                        modal.state.clear_secrets();
-                        modal.state.busy = false;
-                        modal.state.error_message = None;
+                        modal.state.saved();
                         cx.notify();
                     });
                     self.connections_pane.update(cx, |pane, cx| {
@@ -11270,8 +11301,7 @@ impl DeskApp {
                 }
                 Err(err) => {
                     self.connect_wizard_modal.update(cx, |modal, cx| {
-                        modal.state.busy = false;
-                        modal.state.error_message = Some(err);
+                        modal.state.refused(err);
                         cx.notify();
                     });
                 }
@@ -11317,6 +11347,7 @@ impl DeskApp {
                     });
                     if is_loopback {
                         let backend = self.backend.clone();
+                        let poll_gen = self.backend.connection_generation();
                         cx.spawn(async move |this, cx| {
                             for _ in 0..60 {
                                 cx.background_executor()
@@ -11324,7 +11355,9 @@ impl DeskApp {
                                     .await;
                                 let should_continue = this
                                     .update(cx, |app, cx| {
-                                        if !app.show_connect_wizard {
+                                        if app.backend.connection_generation() != poll_gen
+                                            || !app.show_connect_wizard
+                                        {
                                             return false;
                                         }
                                         let still_waiting = app
@@ -11353,9 +11386,7 @@ impl DeskApp {
                                             let label = conn.label.clone();
                                             app.show_connect_wizard = false;
                                             app.connect_wizard_modal.update(cx, |modal, cx| {
-                                                modal.state.clear_secrets();
-                                                modal.state.busy = false;
-                                                modal.state.error_message = None;
+                                                modal.state.saved();
                                                 cx.notify();
                                             });
                                             app.connections_pane.update(cx, |pane, cx| {

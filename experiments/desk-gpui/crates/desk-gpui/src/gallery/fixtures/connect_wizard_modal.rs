@@ -9,7 +9,7 @@ use crate::connect_wizard_modal::{
 };
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 
-const SOURCES: &[&str] = &["connect_wizard_modal.rs"];
+const SOURCES: &[&str] = &["connect_wizard_modal.rs", "connect_wizard_signing.rs"];
 
 const LONG_CRED_FILE: &str = "very-long-oauth-credentials-team-alpha-staging-config.json";
 const LONG_CRED_BANNER: &str =
@@ -17,7 +17,8 @@ const LONG_CRED_BANNER: &str =
 const LONG_VERIFY_MSG: &str = "https://oauth.internal.example.com/v2/workspaces/team-alpha/credentials/callback 검증 대기 중입니다.";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ConnectWizardModal, SOURCES;
-    "typical", Typical, typical, || sv(&["외부 채널 연결", "1. 채널 · 인증", "2. 안전 정책", "3. 연결 확인"]), None;
+    "typical", Typical, typical, || sv(&["외부 채널 연결", "1. 채널 · 인증", "2. 안전 정책", "3. 연결 확인", "Signing Secret (웹훅 모드 시 필수)", "저장한 값이 있으면 비워 둬도 그대로 써요"]), None;
+    "telegram-signing", Empty, telegram_signing, || sv(&["외부 채널 연결", "Webhook Secret Token (웹훅 모드 시 필수)", "저장한 값이 있으면 비워 둬도 그대로 써요"]), None;
     "oauth-browser", Busy, oauth_browser, || sv(&["외부 채널 연결", "Google로 연결", "인증 완료"]), None;
     "blocked", Blocked, blocked, || sv(&["외부 채널 연결", "긴급 정지(E-Stop) 중에는 새 연결을 저장할 수 없습니다."]), None;
     "long-text", LongText, long_text, || sv(&["외부 채널 연결", LONG_CRED_BANNER, LONG_VERIFY_MSG]), None;
@@ -35,6 +36,12 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         m.state
             .secondary_secret_composer
             .replace_text_in_range(None, "xapp-demo-app-token");
+    })
+}
+
+fn telegram_signing(fx: &mut FixtureCx) -> GalleryView {
+    modal_view(fx, |m, cx| {
+        m.open_for_kind(ExternalConnectorKind::Telegram, false, false, cx);
     })
 }
 

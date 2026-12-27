@@ -1,5 +1,6 @@
 use std::cell::RefCell;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -7,18 +8,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use desk_protocol::{ConfirmChannelPairingBody, DeskClient, DeskConfig, RequestChannelPairingBody};
+use desk_protocol::{
+    ConfirmChannelPairingBody, DeskClient, DeskConfig, ExternalConnectorKind,
+    RequestChannelPairingBody,
+};
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, AsyncApp, AvailableSpace, Bounds, Context,
     Entity, IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds,
     WindowOptions, canvas, div, point, px, size,
 };
+use ring::hmac;
 use serde_json::{Value, json};
 
 use crate::automations_pane::{AutomationsPane, AutomationsPaneCallbacks};
 use crate::channels_ops_view::{ChannelsOpsTab, ChannelsOpsView, TicketsLoadState};
 use crate::composer::decode_base64;
+use crate::connect_wizard_modal::ConnectWizardState;
 use crate::theme::{ThemeMode, ThemePalette, space};
+
+const WIZARD_SECRET: &str = "synthetic-wizard-signing-value";
 
 struct TempDirGuard(PathBuf);
 
@@ -140,6 +148,72 @@ fn start_isolated_desk_server(
     (url, ChildGuard(Some(child)))
 }
 
+fn send_signed_webhook(base_url: &str, token: &str, secret: &str, text: &str) -> u16 {
+    let body = serde_json::json!({ "text": text }).to_string();
+    let sent_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let signature: String = hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
+        format!("{sent_at}.{body}").as_bytes(),
+    )
+    .as_ref()
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect();
+    let address = base_url.trim_start_matches("http://").trim_end_matches('/');
+    let mut stream = TcpStream::connect(address).expect("connect to the isolated server");
+    write!(
+        stream,
+        "POST /api/webhooks/telegram HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nx-agentflow-timestamp: {sent_at}\r\nx-agentflow-signature: sha256={signature}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("send the webhook");
+    let mut answer = String::new();
+    stream
+        .read_to_string(&mut answer)
+        .expect("read the webhook answer");
+    answer
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .expect("webhook status")
+}
+
+async fn save_from_the_wizard(client: &DeskClient, bot_token: &str, signing: &str) {
+    let mut wizard = ConnectWizardState::default();
+    wizard.reset_for_kind(ExternalConnectorKind::Telegram, false);
+    wizard
+        .primary_secret_composer
+        .replace_text_in_range(None, bot_token);
+    wizard
+        .signing_secret_composer
+        .replace_text_in_range(None, signing);
+    let request = wizard.build_upsert_request().expect("wizard request");
+    client
+        .upsert_unified_connector(&request)
+        .await
+        .expect("save the connection from the wizard");
+}
+
+async fn check_wizard_signing_secret(client: &DeskClient, base_url: &str, token: &str) {
+    let send = |secret, text| send_signed_webhook(base_url, token, secret, text);
+    save_from_the_wizard(client, "synthetic-bot-value", WIZARD_SECRET).await;
+    assert_eq!(send(WIZARD_SECRET, "right"), 200);
+    assert_eq!(send("synthetic-wrong-value", "wrong"), 401);
+    save_from_the_wizard(client, "synthetic-next-bot-value", "").await;
+    assert_eq!(
+        send(WIZARD_SECRET, "after a blank save"),
+        200,
+        "saving with a blank signing secret lost the saved one"
+    );
+    client
+        .delete_unified_connector("telegram-primary")
+        .await
+        .expect("remove the wizard connection");
+}
+
 struct SeededServerState {
     client: DeskClient,
     confirmed_id: String,
@@ -241,6 +315,7 @@ fn seed_real_pairings_and_verify_501(
             .await
             .expect("real server should list channel action tickets");
         assert_eq!(tickets_list.tickets.len(), 1);
+        check_wizard_signing_secret(&client, base_url, token).await;
         let ingress = client
             .get_channel_ingress()
             .await

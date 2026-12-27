@@ -8578,18 +8578,18 @@ impl BackendController {
     }
 
     pub fn upsert_and_test_connector(&self, req: UpsertConnectorRequest) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::ConnectorUpserted(Err(
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ConnectorUpserted(Err(
                 "Not connected to Nara server".to_string(),
             )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             match client.upsert_unified_connector(&req).await {
                 Ok(connector) => {
                     let _ = client.test_unified_connector(&connector.id).await;
-                    let _ = fetch_and_emit_connectors(&client, &tx).await;
+                    let _ = tx.refresh_connectors(&client).await;
                     let _ = tx.send(BackendMsg::ConnectorUpserted(Ok(connector))).await;
                 }
                 Err(err) => {
@@ -8661,30 +8661,36 @@ impl BackendController {
     }
 
     pub fn start_connector_oauth(&self, id: String, req: OAuthStartRequest) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ConnectorOAuthStarted(Err(
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
+            )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .start_connector_oauth(&id, &req)
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(|e| format_refusal_or_fallback(&e, "OAuth 인증을 시작"));
             let _ = tx.send(BackendMsg::ConnectorOAuthStarted(res)).await;
         });
     }
 
     pub fn complete_connector_oauth(&self, id: String, req: OAuthCompleteRequest) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::ConnectorUpserted(Err(
+                "Nara 서버에 연결되지 않았습니다.".to_string(),
+            )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .complete_connector_oauth(&id, &req)
                 .await
-                .map_err(|e| e.to_string());
-            let _ = fetch_and_emit_connectors(&client, &tx).await;
+                .map_err(|e| format_refusal_or_fallback(&e, "OAuth 연결을 완료"));
+            let _ = tx.refresh_connectors(&client).await;
             let _ = tx.send(BackendMsg::ConnectorUpserted(res)).await;
         });
     }
@@ -10491,19 +10497,19 @@ impl BackendController {
     }
 
     pub fn install_mcp_marketplace(&self, req: McpMarketplaceInstallRequest) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self.ui_tx.try_send(BackendMsg::McpMarketplaceInstalled(Err(
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::McpMarketplaceInstalled(Err(
                 "Nara 서버에 연결되지 않았습니다.".to_string(),
             )));
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
                 .install_mcp_marketplace(&req)
                 .await
                 .map(|env| Box::new(env.install))
-                .map_err(|e| e.to_string());
+                .map_err(|e| format_refusal_or_fallback(&e, "MCP 도구를 설치"));
             let _ = tx.send(BackendMsg::McpMarketplaceInstalled(res)).await;
         });
     }
@@ -12487,6 +12493,42 @@ pub fn format_automation_api_error_ko(err: &DeskError) -> String {
     }
 }
 
+pub(crate) fn format_refusal_or_fallback(err: &DeskError, action: &str) -> String {
+    match err {
+        DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
+        DeskError::Transport(_) => {
+            "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
+        }
+        DeskError::HttpStatus { status, .. } => {
+            if err.is_host_boot_hold() {
+                return "호스트 재개 대기 중에는 이 작업을 실행할 수 없습니다.".to_string();
+            }
+            if let Some(code) = err.api_error_code() {
+                if let Some(label) = vault_storage_error_ko(&code) {
+                    return label.to_string();
+                }
+            }
+            if let Some(reason) = err.refusal_message() {
+                return reason;
+            }
+            format!("{action}하지 못했습니다 (HTTP {status}).")
+        }
+        _ => format!("{action}하지 못했습니다."),
+    }
+}
+
+fn vault_storage_error_ko(code: &str) -> Option<&'static str> {
+    match code {
+        "vault_write_failed" => Some(
+            "비밀 값 파일을 바꾸지 못해 저장하지 않았어요. 열쇠 보관함 잠금과 파일 권한을 확인하고 다시 저장해 주세요.",
+        ),
+        "protected_storage_unavailable" => Some(
+            "열쇠 보관함에 저장하거나 읽지 못했어요. 보관함이 잠겼으면 풀고 다시 시도해 주세요.",
+        ),
+        _ => None,
+    }
+}
+
 pub(crate) fn format_bot_channel_binding_error_ko(err: &DeskError) -> String {
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
@@ -12508,6 +12550,14 @@ pub(crate) fn format_bot_channel_binding_error_ko(err: &DeskError) -> String {
             }
             if lower.contains("host_boot_hold") {
                 return "호스트 재개 대기 중에는 채널 연결을 변경할 수 없습니다.".to_string();
+            }
+            if let Some(code) = err.api_error_code() {
+                if let Some(label) = vault_storage_error_ko(&code) {
+                    return label.to_string();
+                }
+            }
+            if let Some(reason) = err.refusal_message() {
+                return reason;
             }
             format!("채널 연결을 저장하지 못했습니다 (HTTP {status}).")
         }
@@ -17147,6 +17197,55 @@ Idle: 2
         );
 
         assert!(format_bot_channel_binding_error_ko(&DeskError::SessionRevoked).contains("만료"));
+    }
+
+    #[test]
+    fn formats_vault_and_sanitized_connector_refusals_without_raw_errors() {
+        let vault = DeskError::HttpStatus {
+            status: 500,
+            message: r#"{"error":{"code":"vault_write_failed","message":"secret-path /tmp/key"}}"#
+                .to_string(),
+        };
+        let vault_msg = format_bot_channel_binding_error_ko(&vault);
+        assert!(vault_msg.contains("열쇠 보관함"));
+        assert!(!vault_msg.contains("secret-path"));
+
+        let protected = DeskError::HttpStatus {
+            status: 503,
+            message: r#"{"error":{"code":"protected_storage_unavailable","message":"locked"}}"#
+                .to_string(),
+        };
+        let protected_msg = format_refusal_or_fallback(&protected, "OAuth 인증을 시작");
+        assert!(protected_msg.contains("열쇠 보관함"));
+
+        let refused = DeskError::HttpStatus {
+            status: 422,
+            message: r#"{"error":{"code":"invalid_input","message":"웹훅 서명 비밀 값을 확인해 주세요"}}"#
+                .to_string(),
+        };
+        assert_eq!(
+            format_bot_channel_binding_error_ko(&refused),
+            "웹훅 서명 비밀 값을 확인해 주세요"
+        );
+        assert_eq!(
+            format_refusal_or_fallback(&refused, "OAuth 연결을 완료"),
+            "웹훅 서명 비밀 값을 확인해 주세요"
+        );
+
+        for raw in ["not json secret-token", "<html><script>alert(1)</script>"] {
+            let err = DeskError::HttpStatus {
+                status: 500,
+                message: raw.to_string(),
+            };
+            assert_eq!(
+                format_refusal_or_fallback(&err, "MCP 도구를 설치"),
+                "MCP 도구를 설치하지 못했습니다 (HTTP 500)."
+            );
+            assert_eq!(
+                format_bot_channel_binding_error_ko(&err),
+                "채널 연결을 저장하지 못했습니다 (HTTP 500)."
+            );
+        }
     }
 
     #[tokio::test]
