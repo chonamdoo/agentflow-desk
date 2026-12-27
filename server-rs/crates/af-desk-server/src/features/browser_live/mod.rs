@@ -35,9 +35,8 @@ use crate::features::browser_core::public_read::SiteRateLimit;
 use crate::features::browser_core::wall::WallDetection;
 use crate::qa_browser::policy::PNG_MAGIC;
 
-use self::cdp::{
-    AppliedViewport, BrowserDialogDto, BrowserTabDto, CdpEvent, LiveCdpClient, ScreencastFrame,
-};
+pub(crate) use self::cdp::LiveCdpClient;
+use self::cdp::{AppliedViewport, BrowserDialogDto, BrowserTabDto, CdpEvent, ScreencastFrame};
 use self::egress::{
     EgressMode, LiveChromeProcess, create_private_dir, find_browser_binary, prepare_profiles_root,
     workbench_ip_allowed,
@@ -1207,7 +1206,23 @@ impl LiveBrowserManager {
         }
     }
 
-    async fn workbench_cdp(&self, session_id: &str) -> LiveBrowserResult<Arc<LiveCdpClient>> {
+    pub(crate) async fn active_workbench_cdp(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<LiveCdpClient>> {
+        let slot = self
+            .workbench_sessions
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()?;
+        slot.active_cdp().await
+    }
+
+    pub(crate) async fn workbench_cdp(
+        &self,
+        session_id: &str,
+    ) -> LiveBrowserResult<Arc<LiveCdpClient>> {
         let slot = self.workbench_slot(session_id).await;
         slot.active_cdp().await.ok_or_else(|| {
             LiveBrowserError::conflict("browser_not_open", "Session browser is not open")

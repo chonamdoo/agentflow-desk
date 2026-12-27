@@ -96,6 +96,7 @@ pub use af_desk_providers::proxy;
 pub use af_desk_providers::pty_registry;
 pub use af_desk_providers::publish_credential;
 pub mod qa_mcp;
+pub use af_desk_providers::qa_tooling;
 pub use af_desk_providers::quota_summary;
 pub mod readonly_brief_mcp;
 pub use af_desk_providers::recall_scope;

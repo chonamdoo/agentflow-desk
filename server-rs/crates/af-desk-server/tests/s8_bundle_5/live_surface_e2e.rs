@@ -3592,3 +3592,804 @@ async fn d21_s3_af_project_remove_cleans_live_surface_releases_device_and_closes
 
     h.shutdown().await;
 }
+
+fn minimal_png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(33);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&[8, 6, 0, 0, 0]);
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out
+}
+
+fn minimal_jpeg(width: u16, height: u16) -> Vec<u8> {
+    let mut out = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08];
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&[0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+    out.extend_from_slice(&[0xff, 0xd9]);
+    out
+}
+
+fn encode_base64_std(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn write_executable(path: &std::path::Path, script: &str) {
+    fs::write(path, script).expect("write executable");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod executable");
+    }
+}
+
+async fn recv_next_message_of_type(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    expected_type: &str,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(txt))) => {
+                    let val: Value = serde_json::from_str(&txt).expect("parse ws json");
+                    if val["type"].as_str() == Some(expected_type) {
+                        return val;
+                    }
+                }
+                Some(Ok(Message::Binary(_))) | Some(Ok(Message::Ping(_))) => continue,
+                other => panic!("unexpected ws item waiting for {expected_type}: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {expected_type}"))
+}
+
+async fn recv_next_binary_frame(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Binary(bytes))) => return bytes.to_vec(),
+                Some(Ok(Message::Text(_))) | Some(Ok(Message::Ping(_))) => continue,
+                other => panic!("unexpected ws item waiting for binary frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for binary frame")
+}
+
+#[tokio::test]
+async fn d21_s4_s5_android_bridge_streams_png_maps_input_blocks_injection_and_cleans_up() {
+    let h = TestHarness::start("bridge-android").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+    let tool_dir = temp_dir("bridge-android-bin");
+    let frame_file = tool_dir.join("frame.bin");
+    let log_file = tool_dir.join("adb.log");
+    let mut prefixed_png = b"[Warning] Multiple displays detected\n".to_vec();
+    prefixed_png.extend_from_slice(&minimal_png(1080, 2400));
+    fs::write(&frame_file, &prefixed_png).expect("write frame");
+
+    let fake_adb = tool_dir.join("adb");
+    let adb_script = format!(
+        "#!/bin/sh\nif [ \"$3\" = \"exec-out\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+        frame_file.display(),
+        log_file.display()
+    );
+    write_executable(&fake_adb, &adb_script);
+    h.server
+        .state()
+        .batch3_state
+        .live_surface_bridges
+        .set_test_tool_path("adb", Some(fake_adb));
+
+    let (status, created) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "emulator-5554",
+            "viewerMode": "docked",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let surface_id = created["surfaceId"]
+        .as_str()
+        .expect("surfaceId")
+        .to_string();
+
+    let (ts_port, ts_stop) = h.spawn_tailscale_ingress("phone.tailnet.ts.net").await;
+    let (ro_token, _) = h.issue_mobile_token(
+        "ro-android",
+        "mobile:readonly",
+        "phone.tailnet.ts.net",
+        vec![h.allowed_project_id.clone()],
+    );
+    let (ro_ticket_status, ro_ticket_body) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        Some(&format!("Bearer {ro_token}")),
+        Some("phone.tailnet.ts.net"),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(ro_ticket_status, StatusCode::OK, "{ro_ticket_body}");
+    assert_eq!(ro_ticket_body["canControl"].as_bool(), Some(false));
+    let ro_ticket = ro_ticket_body["ticket"].as_str().expect("ro ticket");
+    let mut ro_ws = ws_connect(
+        ts_port,
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={ro_ticket}"),
+        Some("phone.tailnet.ts.net"),
+        None,
+        None,
+    )
+    .await
+    .expect("ro ws");
+    let ro_ready = recv_next_message_of_type(&mut ro_ws, "ready").await;
+    assert_eq!(ro_ready["canControl"].as_bool(), Some(false));
+    ro_ws
+        .send(Message::Text(
+            json!({
+                "type": "control.claim",
+                "requestId": "ro-claim-1",
+                "expectedEpoch": ro_ready["controlEpoch"]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send ro claim");
+    let ro_err = recv_next_message_of_type(&mut ro_ws, "error").await;
+    assert_eq!(ro_err["code"].as_str(), Some(LIVE_SURFACE_ERROR_FORBIDDEN));
+    let _ = ro_ws.close(None).await;
+
+    let (std_token, _) = h.issue_mobile_token(
+        "std-android",
+        "mobile:standard",
+        "phone.tailnet.ts.net",
+        vec![h.allowed_project_id.clone()],
+    );
+    let (std_ticket_status, std_ticket_body) = http_json(
+        ts_port,
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        Some(&format!("Bearer {std_token}")),
+        Some("phone.tailnet.ts.net"),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(std_ticket_status, StatusCode::OK, "{std_ticket_body}");
+    let std_ticket = std_ticket_body["ticket"].as_str().expect("std ticket");
+    let mut ws = ws_connect(
+        ts_port,
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={std_ticket}"),
+        Some("phone.tailnet.ts.net"),
+        None,
+        None,
+    )
+    .await
+    .expect("std ws");
+    let ready = recv_next_message_of_type(&mut ws, "ready").await;
+    let frame_bytes = recv_next_binary_frame(&mut ws).await;
+    let (hdr, payload) = decode_live_surface_frame(&frame_bytes).expect("decode afls png");
+    assert_eq!(hdr.codec, LiveSurfaceFrameCodec::Png);
+    assert_eq!((hdr.width, hdr.height), (1080, 2400));
+    assert!(payload.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    ws.send(Message::Text(
+        json!({
+            "type": "control.claim",
+            "requestId": "claim-android",
+            "expectedEpoch": ready["controlEpoch"]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("claim");
+    let ctrl = recv_next_message_of_type(&mut ws, "control.changed").await;
+    let epoch = ctrl["controlEpoch"].as_u64().expect("epoch");
+
+    for (input_id, action, expected_accepted, expected_reason) in [
+        (
+            "tap-1",
+            json!({ "kind": "tap", "point": { "x": 0.5, "y": 0.5 } }),
+            true,
+            None,
+        ),
+        (
+            "swipe-1",
+            json!({
+                "kind": "swipe",
+                "start": { "x": 0.25, "y": 0.75 },
+                "end": { "x": 0.25, "y": 0.25 },
+                "durationMs": 300
+            }),
+            true,
+            None,
+        ),
+        (
+            "key-back",
+            json!({ "kind": "key", "key": "back" }),
+            true,
+            None,
+        ),
+        (
+            "key-home",
+            json!({ "kind": "key", "key": "home" }),
+            true,
+            None,
+        ),
+        (
+            "key-enter",
+            json!({ "kind": "key", "key": "enter" }),
+            true,
+            None,
+        ),
+        (
+            "text-ok",
+            json!({ "kind": "text", "text": "hello world" }),
+            true,
+            None,
+        ),
+        (
+            "text-inject",
+            json!({ "kind": "text", "text": "a;id" }),
+            false,
+            Some("invalid_input"),
+        ),
+    ] {
+        ws.send(Message::Text(
+            json!({
+                "type": "input",
+                "inputId": input_id,
+                "controlEpoch": epoch,
+                "isComposing": false,
+                "action": action
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send input");
+        let ack = recv_next_message_of_type(&mut ws, "input.ack").await;
+        assert_eq!(ack["accepted"].as_bool(), Some(expected_accepted), "{ack}");
+        assert_eq!(ack["reasonCode"].as_str(), expected_reason, "{ack}");
+    }
+
+    let log_text = fs::read_to_string(&log_file).expect("read adb log");
+    assert!(
+        log_text.contains("-s emulator-5554 shell input tap 540 1200"),
+        "{log_text}"
+    );
+    assert!(
+        log_text.contains("-s emulator-5554 shell input swipe 270 1799 270 600 300"),
+        "{log_text}"
+    );
+    assert!(log_text.contains("keyevent KEYCODE_BACK"), "{log_text}");
+    assert!(log_text.contains("keyevent KEYCODE_HOME"), "{log_text}");
+    assert!(log_text.contains("keyevent KEYCODE_ENTER"), "{log_text}");
+    assert!(log_text.contains("text hello%sworld"), "{log_text}");
+    assert!(!log_text.contains("a;id"), "{log_text}");
+
+    let (del_status, _) = http_json(
+        h.server.port(),
+        Method::DELETE,
+        &format!("/api/live-surfaces/{surface_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del_status, StatusCode::OK);
+    let ended = recv_next_message_of_type(&mut ws, "ended").await;
+    assert_eq!(ended["surfaceId"].as_str(), Some(surface_id.as_str()));
+
+    let _ = ts_stop.send(true);
+    let _ = fs::remove_dir_all(&tool_dir);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid() {
+    let h = TestHarness::start("bridge-ios").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+    let tool_dir = temp_dir("bridge-ios-bin");
+    let frame_file = tool_dir.join("ios.jpg");
+    let xcrun_log = tool_dir.join("xcrun.log");
+    let idb_log = tool_dir.join("idb.log");
+    fs::write(&frame_file, minimal_jpeg(1179, 2556)).expect("write jpeg");
+
+    let fake_xcrun = tool_dir.join("xcrun");
+    write_executable(
+        &fake_xcrun,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\ncat \"{}\"\nexit 0\n",
+            xcrun_log.display(),
+            frame_file.display()
+        ),
+    );
+    let fake_idb = tool_dir.join("idb");
+    write_executable(
+        &fake_idb,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            idb_log.display()
+        ),
+    );
+    h.server
+        .state()
+        .batch3_state
+        .live_surface_bridges
+        .set_test_tool_path("xcrun", Some(fake_xcrun));
+    h.server
+        .state()
+        .batch3_state
+        .live_surface_bridges
+        .set_test_tool_path("idb", Some(fake_idb));
+
+    let (_, unsafe_created) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "ios",
+            "targetId": "sim-not-a-uuid",
+            "viewerMode": "docked",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    let unsafe_id = unsafe_created["surfaceId"].as_str().expect("unsafe id");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!xcrun_log.exists());
+    let _ = http_json(
+        h.server.port(),
+        Method::DELETE,
+        &format!("/api/live-surfaces/{unsafe_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    let udid = "12345678-1234-4234-8234-1234567890ab";
+    let (status, created) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "ios",
+            "targetId": udid,
+            "viewerMode": "docked",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let surface_id = created["surfaceId"]
+        .as_str()
+        .expect("surfaceId")
+        .to_string();
+
+    let (_, ticket_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let ticket = ticket_body["ticket"].as_str().expect("ticket");
+    let mut ws = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={ticket}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("ios ws");
+    let ready = recv_next_message_of_type(&mut ws, "ready").await;
+    let frame_bytes = recv_next_binary_frame(&mut ws).await;
+    let (hdr, _) = decode_live_surface_frame(&frame_bytes).expect("decode afls jpeg");
+    assert_eq!(hdr.codec, LiveSurfaceFrameCodec::Jpeg);
+    assert_eq!((hdr.width, hdr.height), (1179, 2556));
+
+    ws.send(Message::Text(
+        json!({
+            "type": "control.claim",
+            "requestId": "claim-ios",
+            "expectedEpoch": ready["controlEpoch"]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("claim");
+    let ctrl = recv_next_message_of_type(&mut ws, "control.changed").await;
+    let epoch = ctrl["controlEpoch"].as_u64().expect("epoch");
+
+    ws.send(Message::Text(
+        json!({
+            "type": "input",
+            "inputId": "ios-back",
+            "controlEpoch": epoch,
+            "isComposing": false,
+            "action": { "kind": "key", "key": "back" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send back");
+    let back_ack = recv_next_message_of_type(&mut ws, "input.ack").await;
+    assert_eq!(back_ack["accepted"].as_bool(), Some(false));
+    assert_eq!(back_ack["reasonCode"].as_str(), Some("unsupported_action"));
+
+    ws.send(Message::Text(
+        json!({
+            "type": "input",
+            "inputId": "ios-tap",
+            "controlEpoch": epoch,
+            "isComposing": false,
+            "action": { "kind": "tap", "point": { "x": 0.5, "y": 0.5 } }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send tap");
+    let tap_ack = recv_next_message_of_type(&mut ws, "input.ack").await;
+    assert_eq!(tap_ack["accepted"].as_bool(), Some(true), "{tap_ack}");
+
+    ws.send(Message::Text(
+        json!({
+            "type": "input",
+            "inputId": "ios-home",
+            "controlEpoch": epoch,
+            "isComposing": false,
+            "action": { "kind": "key", "key": "home" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send home");
+    let home_ack = recv_next_message_of_type(&mut ws, "input.ack").await;
+    assert_eq!(home_ack["accepted"].as_bool(), Some(true), "{home_ack}");
+
+    let idb_text = fs::read_to_string(&idb_log).expect("read idb log");
+    assert!(
+        idb_text.contains(&format!("ui tap --udid {udid} 589 1278")),
+        "{idb_text}"
+    );
+    assert!(
+        idb_text.contains(&format!("ui button --udid {udid} HOME")),
+        "{idb_text}"
+    );
+
+    let (arch_status, _) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/archive", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert!(arch_status.is_success(), "{arch_status}");
+    let ended = recv_next_message_of_type(&mut ws, "ended").await;
+    assert_eq!(ended["surfaceId"].as_str(), Some(surface_id.as_str()));
+
+    let _ = fs::remove_dir_all(&tool_dir);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn d21_s4_s5_chrome_fake_cdp_streams_frames_emits_live_state_and_dispatches_input() {
+    let h = TestHarness::start("bridge-chrome").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+    let tool_dir = temp_dir("bridge-chrome-bin");
+    let cdp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind fake cdp");
+    let cdp_port = cdp_listener.local_addr().expect("cdp addr").port();
+    let cdp_methods = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let cdp_methods_bg = Arc::clone(&cdp_methods);
+    let png_b64 = encode_base64_std(&minimal_png(1280, 800));
+    let cdp_task = tokio::spawn(async move {
+        let Ok((stream, _)) = cdp_listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+        while let Some(Ok(Message::Text(txt))) = ws.next().await {
+            let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                continue;
+            };
+            let id = req["id"].clone();
+            let method = req["method"].as_str().unwrap_or("");
+            if method.starts_with("Input.") || method.starts_with("Page.navigate") {
+                cdp_methods_bg.lock().expect("lock").push(req.clone());
+            }
+            let result = match method {
+                "Target.getTargets" => json!({
+                    "targetInfos": [{
+                        "targetId": "page-1",
+                        "type": "page",
+                        "url": "about:blank",
+                        "title": "Fake"
+                    }]
+                }),
+                "Target.attachToTarget" => json!({ "sessionId": "cdp-sess-1" }),
+                "Page.captureScreenshot" => json!({ "data": png_b64 }),
+                "Page.getNavigationHistory" => json!({
+                    "currentIndex": 1,
+                    "entries": [
+                        { "id": 10, "url": "https://example.test/prev" },
+                        { "id": 11, "url": "https://example.test/home" }
+                    ]
+                }),
+                "Page.getFrameTree" => json!({
+                    "frameTree": { "frame": { "id": "frame-1" } }
+                }),
+                "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
+                "Runtime.evaluate" => {
+                    let expr = req["params"]["expression"].as_str().unwrap_or("");
+                    if expr.contains("location.href") {
+                        json!({ "result": { "value": { "url": "https://example.test/home", "title": "Fake" } } })
+                    } else {
+                        json!({ "result": { "value": "complete" } })
+                    }
+                }
+                _ => json!({}),
+            };
+            let resp = json!({ "id": id, "result": result });
+            if ws
+                .send(Message::Text(resp.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let fake_chrome = tool_dir.join("fake-chromium");
+    write_executable(
+        &fake_chrome,
+        &format!(
+            "#!/bin/sh\nPROFILE=\"\"\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    --user-data-dir=*) PROFILE=\"${{arg#--user-data-dir=}}\" ;;\n  esac\ndone\nprintf '{cdp_port}\\n/devtools/browser/fake-cdp-1\\n' > \"$PROFILE/DevToolsActivePort\"\nexec sleep 60\n"
+        ),
+    );
+    h.server.set_test_live_browser_bin(Some(fake_chrome)).await;
+
+    let (snap_status, snap_body) = http_json(
+        h.server.port(),
+        Method::GET,
+        "/api/snapshot",
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(snap_status, StatusCode::OK);
+    assert_eq!(
+        snap_body["capabilities"]["items"]["live.chrome"]["state"].as_str(),
+        Some("available")
+    );
+    assert_eq!(
+        snap_body["capabilities"]["items"]["live.surface"]["state"].as_str(),
+        Some("available")
+    );
+    assert_eq!(
+        snap_body["capabilities"]["items"]["live.remote_control"]["state"].as_str(),
+        Some("available")
+    );
+
+    let (status, created) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "chrome",
+            "viewerMode": "docked",
+            "maxFps": 10,
+            "url": "https://example.test/home"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let surface_id = created["surfaceId"]
+        .as_str()
+        .expect("surfaceId")
+        .to_string();
+
+    let (_, ticket_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/live-surfaces/{surface_id}/ticket"),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    let ticket = ticket_body["ticket"].as_str().expect("ticket");
+    let mut ws = ws_connect(
+        h.server.port(),
+        &format!("/ws/live-surface?surfaceId={surface_id}&ticket={ticket}"),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("chrome ws");
+    let ready = recv_next_message_of_type(&mut ws, "ready").await;
+    let frame_bytes = recv_next_binary_frame(&mut ws).await;
+    let (hdr, _) = decode_live_surface_frame(&frame_bytes).expect("decode afls chrome png");
+    assert_eq!(hdr.codec, LiveSurfaceFrameCodec::Png);
+    assert_eq!((hdr.width, hdr.height), (1280, 800));
+
+    let slot = h
+        .server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .get_slot(&surface_id)
+        .expect("chrome slot");
+    slot.transition_state(LiveSurfaceState::Reconnecting, None, None, None, false)
+        .expect("transition to reconnecting");
+    let live_ev = recv_next_message_of_type(&mut ws, "state").await;
+    assert_eq!(live_ev["state"].as_str(), Some("reconnecting"));
+    let back_live = recv_next_message_of_type(&mut ws, "state").await;
+    assert_eq!(back_live["state"].as_str(), Some("live"));
+
+    ws.send(Message::Text(
+        json!({
+            "type": "control.claim",
+            "requestId": "claim-chrome",
+            "expectedEpoch": ready["controlEpoch"]
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("claim");
+    let ctrl = recv_next_message_of_type(&mut ws, "control.changed").await;
+    let epoch = ctrl["controlEpoch"].as_u64().expect("epoch");
+
+    for (id, action) in [
+        (
+            "c-tap",
+            json!({ "kind": "tap", "point": { "x": 0.5, "y": 0.5 } }),
+        ),
+        (
+            "c-scroll",
+            json!({ "kind": "scroll", "point": { "x": 0.5, "y": 0.5 }, "deltaX": 0.0, "deltaY": 120.0 }),
+        ),
+        ("c-text", json!({ "kind": "text", "text": "hello chrome" })),
+        ("c-enter", json!({ "kind": "key", "key": "enter" })),
+        ("c-back", json!({ "kind": "key", "key": "back" })),
+        ("c-home", json!({ "kind": "key", "key": "home" })),
+    ] {
+        ws.send(Message::Text(
+            json!({
+                "type": "input",
+                "inputId": id,
+                "controlEpoch": epoch,
+                "isComposing": false,
+                "action": action
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .expect("send chrome input");
+        let ack = recv_next_message_of_type(&mut ws, "input.ack").await;
+        assert_eq!(ack["accepted"].as_bool(), Some(true), "{ack}");
+    }
+
+    let seen: Vec<String> = cdp_methods
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter_map(|v| v["method"].as_str().map(ToString::to_string))
+        .collect();
+    assert!(
+        seen.iter().any(|m| m == "Input.dispatchMouseEvent"),
+        "{seen:?}"
+    );
+    assert!(seen.iter().any(|m| m == "Input.insertText"), "{seen:?}");
+    assert!(
+        seen.iter().any(|m| m == "Input.dispatchKeyEvent"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|m| m == "Page.navigateToHistoryEntry"),
+        "{seen:?}"
+    );
+    assert!(seen.iter().any(|m| m == "Page.navigate"), "{seen:?}");
+
+    let (del_status, _) = http_json(
+        h.server.port(),
+        Method::DELETE,
+        &format!("/api/live-surfaces/{surface_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(del_status, StatusCode::OK);
+    let ended = recv_next_message_of_type(&mut ws, "ended").await;
+    assert_eq!(ended["surfaceId"].as_str(), Some(surface_id.as_str()));
+
+    cdp_task.abort();
+    let _ = fs::remove_dir_all(&tool_dir);
+    h.shutdown().await;
+}

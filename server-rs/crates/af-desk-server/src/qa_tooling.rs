@@ -4,16 +4,18 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "linux", test))]
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const TOOL_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 static MOBILE_QA_TOOLING_CACHED: OnceLock<bool> = OnceLock::new();
 static MOBILE_QA_PREWARM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static IOS_SIMCTL_CACHE: OnceLock<Mutex<Option<(PathBuf, Option<SystemTime>, u64, bool)>>> =
+    OnceLock::new();
 
 pub(crate) fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     let deadline = Instant::now() + timeout;
@@ -154,6 +156,48 @@ fn xcrun_finds_simctl_with_timeout(xcrun: &Path, timeout: Duration) -> bool {
 
 pub fn ios_input_tooling_present() -> bool {
     cfg!(target_os = "macos") && tool_path("axe").is_file()
+}
+
+pub fn android_adb_tooling_present() -> bool {
+    is_executable_file(&tool_path("adb"))
+}
+
+pub fn idb_companion_present() -> bool {
+    cfg!(target_os = "macos") && is_executable_file(&tool_path("idb"))
+}
+
+pub fn ios_simctl_tooling_present() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let xcrun = tool_path("xcrun");
+    if !is_executable_file(&xcrun) {
+        return false;
+    }
+    let meta = std::fs::metadata(&xcrun).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
+    let cache = IOS_SIMCTL_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_path, cached_mtime, cached_len, cached_ok)) = guard.as_ref()
+        && *cached_path == xcrun
+        && *cached_mtime == mtime
+        && *cached_len == len
+    {
+        return *cached_ok;
+    }
+    let ok = ios_simctl_tooling_present_with(true, &xcrun, TOOL_PROBE_TIMEOUT);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((xcrun, mtime, len, ok));
+    }
+    ok
+}
+
+pub fn ios_simctl_tooling_present_with(is_macos: bool, xcrun: &Path, timeout: Duration) -> bool {
+    if !is_macos || !is_executable_file(xcrun) {
+        return false;
+    }
+    xcrun_finds_simctl_with_timeout(xcrun, timeout)
 }
 
 pub fn tool_path(program: &str) -> PathBuf {

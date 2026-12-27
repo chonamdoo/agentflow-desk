@@ -101,6 +101,7 @@ pub use af_desk_factory::proxy;
 pub use af_desk_factory::pty_registry;
 pub use af_desk_factory::publish_credential;
 pub use af_desk_factory::qa_mcp;
+pub use af_desk_factory::qa_tooling;
 pub use af_desk_factory::quota_summary;
 pub use af_desk_factory::readonly_brief_mcp;
 pub use af_desk_factory::recall_scope;

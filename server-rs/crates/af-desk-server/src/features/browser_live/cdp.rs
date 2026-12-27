@@ -187,7 +187,7 @@ struct FireAndForgetAck {
     frame_session_id: i64,
 }
 
-pub(super) struct LiveCdpClient {
+pub(crate) struct LiveCdpClient {
     video_sampling: Arc<Mutex<()>>,
     commands: mpsc::Sender<CdpCommand>,
     shared: Arc<Mutex<SharedCdpState>>,
@@ -390,7 +390,7 @@ impl LiveCdpClient {
         self.shared.lock().await.dialogs.values().cloned().collect()
     }
 
-    pub(super) async fn current_viewport(&self) -> AppliedViewport {
+    pub(crate) async fn current_viewport(&self) -> AppliedViewport {
         self.shared.lock().await.viewport
     }
 
@@ -510,7 +510,7 @@ impl LiveCdpClient {
         Ok(())
     }
 
-    pub(super) async fn navigate(
+    pub(crate) async fn navigate(
         &self,
         tab_id: Option<&str>,
         url: &str,
@@ -580,7 +580,7 @@ impl LiveCdpClient {
         Ok(url)
     }
 
-    pub(super) async fn history(
+    pub(crate) async fn history(
         &self,
         tab_id: Option<&str>,
         action: &str,
@@ -814,7 +814,7 @@ impl LiveCdpClient {
         })
     }
 
-    pub(super) async fn capture_raw_png_bytes(&self) -> LiveBrowserResult<Vec<u8>> {
+    pub(crate) async fn capture_raw_png_bytes(&self) -> LiveBrowserResult<Vec<u8>> {
         let (_, session_id) = self.resolve_tab_session(None).await?;
         let res = self
             .send(
@@ -831,7 +831,24 @@ impl LiveCdpClient {
             .ok_or_else(|| LiveBrowserError::gateway("Browser returned invalid PNG"))
     }
 
-    pub(super) async fn dispatch_input(&self, input: &Value) -> LiveBrowserResult<()> {
+    pub(crate) async fn capture_frame_jpeg(&self, quality: u8) -> LiveBrowserResult<Vec<u8>> {
+        let (_, session_id) = self.resolve_tab_session(None).await?;
+        let res = self
+            .send(
+                "Page.captureScreenshot",
+                json!({ "format": "jpeg", "quality": quality.clamp(10, 100) }),
+                Some(session_id),
+            )
+            .await?;
+        let data = res["data"]
+            .as_str()
+            .ok_or_else(|| LiveBrowserError::gateway("Missing screenshot data"))?;
+        decode_base64(data)
+            .filter(|raw| raw.len() >= 2 && raw[0] == 0xff && raw[1] == 0xd8)
+            .ok_or_else(|| LiveBrowserError::gateway("Browser returned invalid JPEG"))
+    }
+
+    pub(crate) async fn dispatch_input(&self, input: &Value) -> LiveBrowserResult<()> {
         let (_, session_id) = self.resolve_tab_session(None).await?;
         let vp = self.current_viewport().await;
         let kind = input

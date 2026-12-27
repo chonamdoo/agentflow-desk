@@ -296,12 +296,21 @@ async fn handle_create(session_id: &str, ctx: &Batch3Context<'_>) -> Response<Fu
             );
         }
     };
+    let target_id = req.target_id.clone();
+    let initial_url = req.url.clone();
     match ctx
         .state
         .live_surfaces
         .create_surface(session_id, req, true)
     {
         Ok(summary) => {
+            ctx.state.live_surface_bridges.attach_surface(
+                &ctx.state.live_surfaces,
+                &summary.surface_id,
+                ctx.state.live_browser(),
+                target_id,
+                initial_url,
+            );
             json_response_opts(StatusCode::CREATED, &summary, ctx.csp_host, ctx.skip_csp)
         }
         Err(err) => live_surface_error_response(err, ctx),

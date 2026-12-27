@@ -116,6 +116,11 @@ const EXPECTED_IDS: &[&str] = &[
     "sessions.results",
     "host.managed_coding_worker",
     "host.mobile_qa",
+    "live.surface",
+    "live.android",
+    "live.ios",
+    "live.chrome",
+    "live.remote_control",
 ];
 
 const BUILD_FEATURE_IDS: &[&str] = &["skills.sync"];
@@ -142,6 +147,11 @@ const RUNTIME_PROBED_IDS: &[&str] = &[
     "providers.google_generate_content",
     "host.managed_coding_worker",
     "host.mobile_qa",
+    "live.surface",
+    "live.android",
+    "live.ios",
+    "live.chrome",
+    "live.remote_control",
 ];
 
 const BUILT_PROBES: &[(&str, &str, &str)] = &[
