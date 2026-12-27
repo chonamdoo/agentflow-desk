@@ -7,6 +7,7 @@ import {
   hasA2UiScriptInjection,
   hasForgedA2UiTrustField,
   isBlockedA2UiButtonLabel,
+  isBlockedA2UiButtonTexts,
   isForbiddenA2UiComponentName,
   isPrivilegedA2UiActionName,
   isRejectedA2UiCatalogComponent,
@@ -81,14 +82,9 @@ function isRefused(surface: A2UiSurfaceDocument): boolean {
     if (nodeAsksForSecret(node, model)) return true;
     if (node.component === "Button") {
       const { direct, nested } = extractA2UiButtonTexts(node, byId, model);
-      const joinedNested = nested.join(" ").trim();
-      const combined = [direct, joinedNested].filter(Boolean).join(" ").trim();
       const action = actionNameOf(node);
       return (
-        (direct !== "" && isBlockedButtonLabel(direct)) ||
-        nested.some((entry) => isBlockedButtonLabel(entry)) ||
-        (joinedNested !== "" && isBlockedButtonLabel(joinedNested)) ||
-        (combined !== "" && isBlockedButtonLabel(combined)) ||
+        isBlockedA2UiButtonTexts(direct, nested) ||
         (action !== "" && (!REPLY_ACTIONS.has(action) || isPrivilegedA2UiActionName(action)))
       );
     }

@@ -7485,7 +7485,10 @@ export function BotWorkspace({
                 </summary>
                 {knowledgeOpenBotId === activeBot.botId && (
                   <div className="mt-2.5">
-                    <BotKnowledgeFolders botId={activeBot.botId} disabled={changesLocked} />
+                    <BotKnowledgeFolders
+                      botId={activeBot.botId}
+                      disabled={changesLocked || bootHold}
+                    />
                   </div>
                 )}
               </details>

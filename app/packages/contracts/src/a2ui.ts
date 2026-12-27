@@ -126,6 +126,14 @@ const UNSAFE_POINTER_SEGMENTS = new Set(["__proto__", "constructor", "prototype"
 const JSON_POINTER_RE = /^(?:\/(?:[^~/]|~[01])*)*$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
+const FORBIDDEN_APPROVAL_FIELD_WORDS = [
+  "approve",
+  "allow",
+  "confirm",
+  "승인",
+  "허용",
+  "확인",
+] as const;
 const FORBIDDEN_APPROVAL_SUBSTRING_WORDS = [
   "approve",
   "allow",
@@ -920,12 +928,33 @@ export function isForbiddenA2UiComponentName(component: string): boolean {
   return A2UI_FORBIDDEN_COMPONENT_NAMES.has(component.trim().toLowerCase());
 }
 
+export function isBlockedA2UiButtonSubstring(label: string): boolean {
+  const normalized = normalizeA2UiPolicyText(label);
+  return FORBIDDEN_APPROVAL_SUBSTRING_WORDS.some((word) => normalized.includes(word));
+}
+
 export function isBlockedA2UiButtonLabel(label: string): boolean {
   const normalized = normalizeA2UiPolicyText(label);
   return (
     FORBIDDEN_APPROVAL_EXACT_WORDS.has(normalized.replace(EDGE_PUNCTUATION, "")) ||
     FORBIDDEN_APPROVAL_SUBSTRING_WORDS.some((word) => normalized.includes(word))
   );
+}
+
+export function isBlockedA2UiButtonTexts(direct: string, nested: readonly string[]): boolean {
+  if (direct && isBlockedA2UiButtonLabel(direct)) return true;
+  if (nested.some((entry) => isBlockedA2UiButtonSubstring(entry))) return true;
+  const joinedSpaced = nested.join(" ").trim();
+  const joinedCompact = nested.join("").trim();
+  if (joinedSpaced && isBlockedA2UiButtonLabel(joinedSpaced)) return true;
+  if (joinedCompact && isBlockedA2UiButtonLabel(joinedCompact)) return true;
+  if (direct && nested.length > 0) {
+    const combinedSpaced = [direct, joinedSpaced].filter(Boolean).join(" ").trim();
+    const combinedCompact = [direct, joinedCompact].filter(Boolean).join("").trim();
+    if (combinedSpaced && isBlockedA2UiButtonLabel(combinedSpaced)) return true;
+    if (combinedCompact && isBlockedA2UiButtonLabel(combinedCompact)) return true;
+  }
+  return false;
 }
 
 function splitActionWords(action: string): string[] {
@@ -1947,7 +1976,7 @@ function tryClassifyForm(
             "A2UI form TextField must not ask for a password, card number, code or other secret",
         };
       }
-      if (isBlockedA2UiButtonLabel(label)) {
+      if (FORBIDDEN_APPROVAL_FIELD_WORDS.some((word) => label.trim().toLowerCase() === word)) {
         return {
           ok: false,
           code: "authority_mimicry",
@@ -2122,14 +2151,7 @@ export function validateAndClassifyA2UiSurface(raw: unknown): A2UiValidationResu
     }
     if (node.component === "Button") {
       const { direct, nested } = extractA2UiButtonTexts(node, byId, surface.dataModel);
-      const joinedNested = nested.join(" ").trim();
-      const combined = [direct, joinedNested].filter(Boolean).join(" ").trim();
-      if (
-        (direct && isBlockedA2UiButtonLabel(direct)) ||
-        nested.some((entry) => isBlockedA2UiButtonLabel(entry)) ||
-        (joinedNested && isBlockedA2UiButtonLabel(joinedNested)) ||
-        (combined && isBlockedA2UiButtonLabel(combined))
-      ) {
+      if (isBlockedA2UiButtonTexts(direct, nested)) {
         return {
           ok: false,
           code: "authority_mimicry",

@@ -271,6 +271,72 @@ describe("composable A2UI cards", () => {
     }
   });
 
+  it("allows approval words in form TextField labels and checks nested Button fragments against both spaced and compact joins", () => {
+    for (const label of ["승인 사유", "승인자 이름", "Allowed domains"]) {
+      const formPayload = {
+        surfaceId: "allowed-field-label",
+        root: "root",
+        dataModel: { field: "" },
+        components: [
+          { id: "root", component: "Card", child: "col" },
+          { id: "col", component: "Column", children: ["title", "f", "b"] },
+          { id: "title", component: "Text", text: "요청 정보" },
+          { id: "f", component: "TextField", label, value: { "@path": "/field" } },
+          { id: "b", component: "Button", label: "보내기", action: { name: "form.submit" } },
+        ],
+      };
+      const result = validateAndClassifyA2UiSurface(formPayload);
+      expect(result.ok).toBe(true);
+      expect(resolveA2UiCardView(formPayload)).toBeNull();
+      const view = render(
+        <GenUiSurface agentName="봇" block={normalizeServerGenUiBlock(formPayload)} />,
+      );
+      expect(screen.getByLabelText(label)).toBeTruthy();
+      view.unmount();
+    }
+
+    const allowedSplit = {
+      surfaceId: "nested-allowed-split",
+      root: "root",
+      dataModel: { pick: "" },
+      components: [
+        { id: "root", component: "Card", child: "col" },
+        { id: "col", component: "Column", children: ["cp", "b"] },
+        {
+          id: "cp",
+          component: "ChoicePicker",
+          options: [{ id: "a", label: "안 A" }],
+          value: { "@path": "/pick" },
+        },
+        { id: "b", component: "Button", child: "r", action: { name: "choice.submit" } },
+        { id: "r", component: "Row", children: ["t1", "t2", "t3"] },
+        { id: "t1", component: "Text", text: "이메일 " },
+        { id: "t2", component: "Text", text: "확인" },
+        { id: "t3", component: "Text", text: " 후 진행" },
+      ],
+    };
+    expect(validateAndClassifyA2UiSurface(allowedSplit).ok).toBe(true);
+    expect(resolveA2UiCardView(allowedSplit)?.kind).not.toBe("refused_card");
+
+    const refusedCompact = {
+      surfaceId: "nested-refused-compact",
+      root: "root",
+      dataModel: {},
+      components: [
+        { id: "root", component: "Card", child: "b" },
+        { id: "b", component: "Button", child: "r", action: { name: "card.reply" } },
+        { id: "r", component: "Row", children: ["t1", "t2"] },
+        { id: "t1", component: "Text", text: "확" },
+        { id: "t2", component: "Text", text: "인" },
+      ],
+    };
+    expect(validateAndClassifyA2UiSurface(refusedCompact)).toMatchObject({
+      ok: false,
+      code: "authority_mimicry",
+    });
+    expect(resolveA2UiCardView(refusedCompact)).toEqual({ kind: "refused_card" });
+  });
+
   it("preserves input values when action has no context and includes clicked button label for multi-button cards", () => {
     const onCardReply = vi.fn();
     const multiButtonSurface = {
