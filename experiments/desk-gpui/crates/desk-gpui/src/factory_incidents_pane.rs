@@ -336,14 +336,8 @@ pub fn build_autonomy_mode_payload(
     current_limits: Option<&Value>,
 ) -> Value {
     let mut map = outgoing_limits_map(current_limits);
-    match mode {
-        FactoryAutonomyMode::DarkFactory => {
-            map.insert("specApproval".to_string(), Value::Bool(false));
-        }
-        FactoryAutonomyMode::SoftwareFactory => {
-            map.insert("specApproval".to_string(), Value::Bool(true));
-        }
-        FactoryAutonomyMode::Manual | FactoryAutonomyMode::Assisted => {}
+    if mode == FactoryAutonomyMode::DarkFactory {
+        map.insert("specApproval".to_string(), Value::Bool(false));
     }
     if map.is_empty() {
         json!({
@@ -371,7 +365,12 @@ pub fn build_autonomy_payload_with_spec_approval(
     enabled: bool,
 ) -> Value {
     let mut map = outgoing_limits_map(current_limits);
-    map.insert("specApproval".to_string(), Value::Bool(enabled));
+    let effective_enabled = if mode == FactoryAutonomyMode::DarkFactory {
+        false
+    } else {
+        enabled
+    };
+    map.insert("specApproval".to_string(), Value::Bool(effective_enabled));
     json!({
         "mode": mode.as_str(),
         "limits": Value::Object(map),
@@ -1764,6 +1763,7 @@ enum FiField {
     IncidentTarget,
     DailyBudgetUsd,
     SpotCheckNote,
+    SpecChangesFeedback,
 }
 
 fn tab_for_field(field: FiField) -> FactoryIncidentsTab {
@@ -1771,7 +1771,8 @@ fn tab_for_field(field: FiField) -> FactoryIncidentsTab {
         FiField::AdmitWorkKey
         | FiField::AdmitTitle
         | FiField::DailyBudgetUsd
-        | FiField::SpotCheckNote => FactoryIncidentsTab::Factory,
+        | FiField::SpotCheckNote
+        | FiField::SpecChangesFeedback => FactoryIncidentsTab::Factory,
         FiField::VisionText => FactoryIncidentsTab::Vision,
         FiField::IncidentSummary | FiField::IncidentTarget => FactoryIncidentsTab::Incidents,
     }
@@ -2046,12 +2047,15 @@ pub struct FactoryIncidentsPane {
     spot_check_target: Option<(String, String)>,
     spot_check_notice: Option<(String, Result<&'static str, String>)>,
     spot_check_note: ComposerBuffer,
+    spec_changes_target: Option<String>,
+    spec_changes_notice: Option<(String, String)>,
+    spec_changes_feedback: ComposerBuffer,
     active_field: Option<FiField>,
     cursor_blink: CursorBlink,
-    field_bounds: [Option<Bounds<Pixels>>; 7],
-    field_caret_pos: [Option<Point<Pixels>>; 7],
-    field_single_lines: [Option<ShapedLine>; 7],
-    field_scroll_x: [Pixels; 7],
+    field_bounds: [Option<Bounds<Pixels>>; 8],
+    field_caret_pos: [Option<Point<Pixels>>; 8],
+    field_single_lines: [Option<ShapedLine>; 8],
+    field_scroll_x: [Pixels; 8],
     vision_wrapped_lines: Vec<WrappedLine>,
     vision_text_origin: Option<Point<Pixels>>,
     main_scroll: ScrollHandle,
@@ -2070,6 +2074,19 @@ fn resolve_draft_detail_outcome(
         ),
         Err((_, err)) => (None, Some(err)),
     }
+}
+
+pub const SPEC_CHANGES_FEEDBACK_MAX_CHARS: usize = 4_000;
+
+pub fn validate_spec_changes_feedback(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("수정 요청 사유를 입력해 주세요.".to_string());
+    }
+    if raw.chars().count() > SPEC_CHANGES_FEEDBACK_MAX_CHARS {
+        return Err("수정 요청 사유는 4,000자 이하로 입력해 주세요.".to_string());
+    }
+    Ok(trimmed.to_string())
 }
 
 fn validate_spot_check_problem_note(raw: &str) -> Result<String, String> {
@@ -2147,12 +2164,15 @@ impl FactoryIncidentsPane {
             spot_check_target: None,
             spot_check_notice: None,
             spot_check_note: ComposerBuffer::new(),
+            spec_changes_target: None,
+            spec_changes_notice: None,
+            spec_changes_feedback: ComposerBuffer::new(),
             active_field: None,
             cursor_blink: CursorBlink::default(),
-            field_bounds: [None; 7],
-            field_caret_pos: [None; 7],
-            field_single_lines: [const { None }; 7],
-            field_scroll_x: [Pixels::ZERO; 7],
+            field_bounds: [None; 8],
+            field_caret_pos: [None; 8],
+            field_single_lines: [const { None }; 8],
+            field_scroll_x: [Pixels::ZERO; 8],
             vision_wrapped_lines: Vec::new(),
             vision_text_origin: None,
             main_scroll: ScrollHandle::new(),
@@ -2331,6 +2351,8 @@ impl FactoryIncidentsPane {
         self.daily_budget_dirty = false;
         self.clear_spot_check_note();
         self.spot_check_notice = None;
+        self.clear_spec_changes_feedback();
+        self.spec_changes_notice = None;
         self.active_field = None;
         self.error_message = None;
         self.status_message = None;
@@ -3008,6 +3030,18 @@ impl FactoryIncidentsPane {
                                 {
                                     pane.clear_spot_check_note();
                                 }
+                                if let Some(id) = &pane.spec_changes_target
+                                    && !st.items.iter().any(|row| {
+                                        row.id == *id
+                                            && row.stage == "building"
+                                            && row
+                                                .spec_approval()
+                                                .is_some_and(|s| s.state == "pending")
+                                    })
+                                {
+                                    pane.clear_spec_changes_feedback();
+                                    pane.spec_changes_notice = None;
+                                }
                                 pane.factory_state = Some(st);
                                 if !pane.has_snapshot_limits && !pane.daily_budget_dirty {
                                     let formatted =
@@ -3088,6 +3122,7 @@ impl FactoryIncidentsPane {
             FiField::IncidentTarget => 4,
             FiField::DailyBudgetUsd => 5,
             FiField::SpotCheckNote => 6,
+            FiField::SpecChangesFeedback => 7,
         }
     }
 
@@ -3100,6 +3135,7 @@ impl FactoryIncidentsPane {
             FiField::IncidentTarget => &self.incident_target,
             FiField::DailyBudgetUsd => &self.daily_budget_input,
             FiField::SpotCheckNote => &self.spot_check_note,
+            FiField::SpecChangesFeedback => &self.spec_changes_feedback,
         }
     }
 
@@ -3112,6 +3148,7 @@ impl FactoryIncidentsPane {
             FiField::IncidentTarget => &mut self.incident_target,
             FiField::DailyBudgetUsd => &mut self.daily_budget_input,
             FiField::SpotCheckNote => &mut self.spot_check_note,
+            FiField::SpecChangesFeedback => &mut self.spec_changes_feedback,
         }
     }
 
@@ -3255,6 +3292,9 @@ impl FactoryIncidentsPane {
         let Some(mode) = self.resolved_autonomy_mode() else {
             return;
         };
+        if mode == FactoryAutonomyMode::DarkFactory {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -3596,25 +3636,71 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
+    fn clear_spec_changes_feedback(&mut self) {
+        self.spec_changes_target = None;
+        self.spec_changes_feedback.clear();
+        if self.active_field == Some(FiField::SpecChangesFeedback) {
+            self.active_field = None;
+        }
+    }
+
+    pub fn open_spec_changes_editor(&mut self, item_id: String, cx: &mut Context<Self>) {
+        self.active_tab = FactoryIncidentsTab::Factory;
+        self.clear_spec_changes_feedback();
+        self.spec_changes_notice = None;
+        self.spec_changes_target = Some(item_id);
+        self.active_field = Some(FiField::SpecChangesFeedback);
+        self.status_message =
+            Some("수정 요청 사유를 입력한 뒤 '수정 요청 보내기'를 눌러 주세요.".to_string());
+        self.reload(cx);
+        cx.notify();
+    }
+
     fn item_spec(
         &mut self,
         item_id: String,
         decision: &'static str,
+        feedback: Option<String>,
         version: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
+        let validated_feedback = if decision == "changes_requested" {
+            let raw = feedback.as_deref().unwrap_or("");
+            match validate_spec_changes_feedback(raw) {
+                Ok(text) => Some(text),
+                Err(message) => {
+                    self.spec_changes_notice = Some((item_id, message));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let Some(client) = self.client.clone() else {
             return;
         };
         let Some(pid) = self.active_project_id.clone() else {
             return;
         };
+        let conn_epoch = self.connection_epoch;
         self.busy = true;
         self.error_message = None;
+        self.spec_changes_notice = None;
+        let submitted_item_id = item_id.clone();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
-                .decide_factory_item_spec(&pid, &item_id, decision, None, version.as_deref())
+                .decide_factory_item_spec(
+                    &pid,
+                    &item_id,
+                    decision,
+                    validated_feedback.as_deref(),
+                    version.as_deref(),
+                )
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send((pid, res)).await;
@@ -3622,10 +3708,21 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((pid, res)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.connection_epoch != conn_epoch
+                        || pane.active_project_id.as_deref() != Some(pid.as_str())
+                    {
+                        return;
+                    }
                     pane.busy = false;
                     match res {
                         Ok(_) => {
                             pane.error_message = None;
+                            if pane.spec_changes_target.as_deref()
+                                == Some(submitted_item_id.as_str())
+                            {
+                                pane.clear_spec_changes_feedback();
+                                pane.spec_changes_notice = None;
+                            }
                             pane.status_message = Some(
                                 if decision == "approve" {
                                     "작업 계획을 승인했습니다."
@@ -3646,6 +3743,10 @@ impl FactoryIncidentsPane {
                                 )
                             );
                             pane.record_error(&err, cx);
+                            if decision == "changes_requested" {
+                                pane.spec_changes_notice =
+                                    Some((submitted_item_id, parsed.message));
+                            }
                             if should_refresh {
                                 pane.reload_for_change(&pid, cx);
                             }
@@ -4221,11 +4322,13 @@ impl FactoryIncidentsPane {
                 .py(px(space::S2_5U));
         } else {
             box_el = box_el
-                .h(px(if field == FiField::SpotCheckNote {
-                    crate::theme::component_size::CONTROL_LG
-                } else {
-                    factory_incidents_layout::FIELD_SINGLELINE_HEIGHT_PX
-                }))
+                .h(px(
+                    if matches!(field, FiField::SpotCheckNote | FiField::SpecChangesFeedback) {
+                        crate::theme::component_size::CONTROL_LG
+                    } else {
+                        factory_incidents_layout::FIELD_SINGLELINE_HEIGHT_PX
+                    },
+                ))
                 .px(px(space::S2_5U))
                 .py(px(space::S1_5U));
         }
@@ -4890,7 +4993,10 @@ impl FactoryIncidentsPane {
         &self,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    ) -> Option<gpui::Div> {
+        if self.resolved_autonomy_mode() == Some(FactoryAutonomyMode::DarkFactory) {
+            return None;
+        }
         let enabled = saved_spec_approval_enabled(self.effective_factory_limits());
         let (badge_label, badge_tone) = if enabled {
             ("켜짐", StatusTone::Done)
@@ -4955,7 +5061,7 @@ impl FactoryIncidentsPane {
                     this.toggle_spec_approval(cx);
                 })),
             );
-        self.probe_children("fi-spec-approval-section", row)
+        Some(self.probe_children("fi-spec-approval-section", row))
     }
 
     pub(crate) fn render_post_merge_watch_settings_row(
@@ -5497,7 +5603,9 @@ impl FactoryIncidentsPane {
                         ),
                 )
                 .child(daily_budget_section)
-                .child(self.render_spec_approval_toggle_row(palette, cx))
+                .when_some(self.render_spec_approval_toggle_row(palette, cx), |d, row| {
+                    d.child(row)
+                })
                 .when_some(self.render_post_merge_watch_settings_row(palette), |d, row| {
                     d.child(row)
                 })
@@ -5734,6 +5842,59 @@ impl FactoryIncidentsPane {
                     .spot_check_target
                     .as_ref()
                     .is_some_and(|(id, at)| id == &item.id && sample == Some(at.as_str()));
+                let spec_editing =
+                    spec_pending && self.spec_changes_target.as_deref() == Some(item.id.as_str());
+
+                if let Some((id, message)) = &self.spec_changes_notice
+                    && id == &item.id
+                {
+                    col = col.child(
+                        div()
+                            .id("fi-spec-changes-notice")
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::S3U))
+                            .px(px(space::S3U))
+                            .py(px(space::S2U))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s1))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_UI))
+                                    .text_color(rgb(palette.failed))
+                                    .child(message.clone()),
+                            )
+                            .child(
+                                render_secondary_button(
+                                    "fi-spec-changes-notice-dismiss",
+                                    "닫기",
+                                    palette,
+                                )
+                                .min_h(px(crate::theme::component_size::CONTROL_LG))
+                                .min_w(px(crate::theme::component_size::CONTROL_LG))
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.spec_changes_notice = None;
+                                        if this.spec_changes_target.is_some() {
+                                            this.focus_field(
+                                                FiField::SpecChangesFeedback,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    );
+                }
 
                 if let Some((id, result)) = &self.spot_check_notice
                     && id == &item.id
@@ -5878,31 +6039,81 @@ impl FactoryIncidentsPane {
                                                     this.item_spec(
                                                         id_spec_ok.clone(),
                                                         "approve",
+                                                        None,
                                                         ver_spec_ok.clone(),
                                                         cx,
                                                     );
                                                 }))
                                                 .child("계획 승인"),
                                         )
-                                        .child(
-                                            render_secondary_button(
-                                                ("fi-spec-changes", ix),
-                                                "수정 요청",
-                                                palette,
+                                        .when(spec_editing, |d| {
+                                            d.child(
+                                                render_secondary_button(
+                                                    ("fi-spec-changes-cancel", ix),
+                                                    "취소",
+                                                    palette,
+                                                )
+                                                .px(px(space::S2U))
+                                                .py(px(space::legacy::PX4_5))
+                                                .rounded(px(radius::SM))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if this.busy {
+                                                        return;
+                                                    }
+                                                    this.clear_spec_changes_feedback();
+                                                    this.spec_changes_notice = None;
+                                                    cx.notify();
+                                                })),
                                             )
+                                        })
+                                        .child(
+                                            (if spec_editing {
+                                                render_primary_button(
+                                                    ("fi-spec-changes", ix),
+                                                    "수정 요청 보내기",
+                                                    palette,
+                                                    !self.busy,
+                                                )
+                                            } else {
+                                                render_secondary_button(
+                                                    ("fi-spec-changes", ix),
+                                                    "수정 요청",
+                                                    palette,
+                                                )
+                                            })
                                             .px(px(space::S2U))
                                             .py(px(space::legacy::PX4_5))
                                             .rounded(px(radius::SM))
-                                            .on_click(
-                                                cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if this.busy {
+                                                    return;
+                                                }
+                                                if this.spec_changes_target.as_deref()
+                                                    == Some(id_spec_req.as_str())
+                                                {
+                                                    let feedback = this
+                                                        .spec_changes_feedback
+                                                        .text()
+                                                        .to_string();
                                                     this.item_spec(
                                                         id_spec_req.clone(),
                                                         "changes_requested",
+                                                        Some(feedback),
                                                         ver_spec_req.clone(),
                                                         cx,
                                                     );
-                                                }),
-                                            ),
+                                                } else {
+                                                    this.clear_spec_changes_feedback();
+                                                    this.spec_changes_notice = None;
+                                                    this.spec_changes_target =
+                                                        Some(id_spec_req.clone());
+                                                    this.focus_field(
+                                                        FiField::SpecChangesFeedback,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
                                         )
                                     })
                                     .when(!is_sample, |actions| {
@@ -6044,6 +6255,16 @@ impl FactoryIncidentsPane {
                             )
                             .when_some(post_merge, |d, pm| {
                                 d.child(self.render_post_merge_watch_card(ix, &pm, palette))
+                            })
+                            .when(spec_editing, |d| {
+                                d.child(self.render_input_box(
+                                    "fi-spec-changes-feedback",
+                                    FiField::SpecChangesFeedback,
+                                    "무엇을 바꿔야 하는지 입력해 주세요 (필수, 4,000자 이하)",
+                                    window,
+                                    palette,
+                                    cx,
+                                ))
                             })
                             .when(editing, |d| {
                                 d.child(self.render_input_box(
@@ -9496,11 +9717,49 @@ mod tests {
             Some(&dark_payload["limits"]),
         );
         assert_eq!(supervised_from_dark["mode"], "software_factory");
-        assert_eq!(supervised_from_dark["limits"]["specApproval"], true);
+        assert_eq!(supervised_from_dark["limits"]["specApproval"], false);
         assert!(
             supervised_from_dark["limits"]
                 .get("postMergeWatch")
                 .is_none()
+        );
+
+        let supervised_preserving_true = super::build_autonomy_mode_payload(
+            super::FactoryAutonomyMode::SoftwareFactory,
+            Some(&with_spec_on),
+        );
+        assert_eq!(supervised_preserving_true["limits"]["specApproval"], true);
+        assert!(
+            supervised_preserving_true["limits"]
+                .get("postMergeWatch")
+                .is_none()
+        );
+
+        let dark_toggle_blocked = super::build_autonomy_payload_with_spec_approval(
+            super::FactoryAutonomyMode::DarkFactory,
+            Some(&with_spec_on),
+            true,
+        );
+        assert_eq!(dark_toggle_blocked["limits"]["specApproval"], false);
+        assert!(
+            dark_toggle_blocked["limits"]
+                .get("postMergeWatch")
+                .is_none()
+        );
+
+        assert!(super::validate_spec_changes_feedback("").is_err());
+        assert!(super::validate_spec_changes_feedback("   \n\t ").is_err());
+        let too_long = "가".repeat(super::SPEC_CHANGES_FEEDBACK_MAX_CHARS + 1);
+        assert!(super::validate_spec_changes_feedback(&too_long).is_err());
+        let padded_over_limit = format!(" {}", "a".repeat(super::SPEC_CHANGES_FEEDBACK_MAX_CHARS));
+        assert!(super::validate_spec_changes_feedback(&padded_over_limit).is_err());
+        assert_eq!(
+            super::validate_spec_changes_feedback("  예외 처리 보완  ").expect("valid feedback"),
+            "예외 처리 보완"
+        );
+        assert_eq!(
+            super::tab_for_field(super::FiField::SpecChangesFeedback),
+            super::FactoryIncidentsTab::Factory
         );
     }
 }

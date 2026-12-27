@@ -762,4 +762,102 @@ async fn real_server_enforces_spec_version_conflict_and_persists_dark_factory_sp
         }
         other => panic!("expected HttpStatus 409, got {other:?}"),
     }
+
+    let typed_item_json = json!({
+        "id": "item-2727-typed",
+        "issue": {
+            "repo": "acme/demo",
+            "number": 2728,
+            "title": "Typed ItemState spec version check",
+            "author": "owner",
+            "labels": [],
+            "created_at": 1_764_892_800
+        },
+        "work_type": "feature",
+        "trust": "trusted",
+        "last_request_id": "req-2728",
+        "protected_touched": false,
+        "retry_count": 0,
+        "specApproval": {
+            "state": "pending",
+            "requestedAt": "2026-12-27T11:00:00Z",
+            "sentAt": "2026-12-27T11:00:05Z",
+            "rounds": 0
+        },
+        "data": { "stage": "building", "run": null }
+    });
+    let typed_sql = format!(
+        "INSERT INTO factory_items (id, project_id, stage, work_key, item, created_at, updated_at) \
+         VALUES ('item-2727-typed', '{project_id}', 'building', 'issue:acme/demo#2728', '{}', \
+         '2026-12-27T10:50:00Z', '2026-12-27T10:55:00Z');",
+        typed_item_json.to_string().replace('\'', "''"),
+    );
+    let typed_sqlite_status = Command::new("sqlite3")
+        .arg("-cmd")
+        .arg(".timeout 5000")
+        .arg(data_dir.join("agentflow.db"))
+        .arg(&typed_sql)
+        .status()
+        .expect("seed typed sqlite row");
+    assert!(typed_sqlite_status.success());
+
+    let typed_stale_err = client
+        .decide_factory_item_spec(
+            &project_id,
+            "item-2727-typed",
+            "approve",
+            None,
+            Some("2026-12-27T10:00:00Z"),
+        )
+        .await
+        .expect_err("typed ItemState stale version must fail with 409 spec_changed");
+    match typed_stale_err {
+        DeskError::HttpStatus { status, message } => {
+            assert_eq!(status, 409, "unexpected status {status}: {message}");
+            assert!(
+                message.contains("spec_changed"),
+                "expected spec_changed in {message}"
+            );
+        }
+        other => panic!("expected HttpStatus 409, got {other:?}"),
+    }
+
+    let empty_fb_err = client
+        .decide_factory_item_spec(
+            &project_id,
+            "item-2727-typed",
+            "changes_requested",
+            Some("   "),
+            Some("2026-12-27T11:00:00Z"),
+        )
+        .await
+        .expect_err("blank changes_requested feedback must fail with 400 invalid_request");
+    match empty_fb_err {
+        DeskError::HttpStatus { status, message } => {
+            assert_eq!(status, 400, "unexpected status {status}: {message}");
+            assert!(
+                message.contains("invalid_request"),
+                "expected invalid_request in {message}"
+            );
+        }
+        other => panic!("expected HttpStatus 400, got {other:?}"),
+    }
+
+    let revised = client
+        .decide_factory_item_spec(
+            &project_id,
+            "item-2727-typed",
+            "changes_requested",
+            Some("에러 처리를 보완해 주세요"),
+            Some("2026-12-27T11:00:00Z"),
+        )
+        .await
+        .expect("changes_requested with feedback and matching version must succeed");
+    let revised_spec = revised.spec_approval().expect("revised specApproval");
+    assert_eq!(revised_spec.state, "changes_requested");
+    assert_eq!(revised_spec.rounds, 1);
+    assert_eq!(
+        revised_spec.feedback.as_deref(),
+        Some("에러 처리를 보완해 주세요")
+    );
 }

@@ -604,7 +604,7 @@ pub struct FactorySpecApproval {
     pub by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub rounds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at: Option<String>,
@@ -3416,6 +3416,29 @@ mod tests {
         assert_eq!(
             fallback_updated.spec_decision_version().as_deref(),
             Some("2026-12-27T11:30:00Z")
+        );
+
+        let null_rounds = FactoryItemRecord {
+            id: "fi-null-rounds".to_string(),
+            stage: "building".to_string(),
+            work_key: "issue:13".to_string(),
+            item: json!({
+                "specApproval": {
+                    "state": "pending",
+                    "requestedAt": "2026-12-27T12:00:00Z",
+                    "rounds": null,
+                    "sentAt": null
+                }
+            }),
+            created_at: String::new(),
+            updated_at: "2026-12-27T11:00:00Z".to_string(),
+        };
+        let decoded_null_rounds = null_rounds.spec_approval().expect("null rounds spec");
+        assert_eq!(decoded_null_rounds.rounds, 0);
+        assert_eq!(decoded_null_rounds.sent_at, None);
+        assert_eq!(
+            null_rounds.spec_decision_version().as_deref(),
+            Some("2026-12-27T12:00:00Z")
         );
 
         let empty_version = FactoryItemRecord {
