@@ -585,6 +585,10 @@ impl SurfaceState {
         self.host_mode.restarting = true;
     }
 
+    pub fn host_reconnected(&mut self) -> bool {
+        std::mem::replace(&mut self.host_mode.restarting, false)
+    }
+
     pub fn set_snapshot_host_mode(&mut self, mode: HostMode, headless_host: bool) {
         if self.host_mode.restarting && mode == HostMode::BootHold {
             return;
@@ -1080,6 +1084,28 @@ mod tests {
         s.forget_host_restart();
         s.set_snapshot_host_mode(HostMode::BootHold, true);
         assert_eq!(s.host_mode.mode, HostMode::BootHold);
+        assert!(!s.can_start_work());
+    }
+
+    #[test]
+    fn post_reconnect_boot_hold_snapshot_is_applied_even_without_status_reply() {
+        let mut s = SurfaceState::default();
+        s.on_heartbeat_ok("12:00:00");
+        s.set_host_mode(HostMode::BootHold, true, None);
+        s.host_restart_accepted(HostMode::Normal);
+        assert!(s.can_start_work());
+
+        s.set_snapshot_host_mode(HostMode::BootHold, true);
+        assert_eq!(s.host_mode.mode, HostMode::Normal);
+        assert!(s.can_start_work());
+
+        assert!(s.host_reconnected());
+        assert!(!s.host_reconnected());
+        assert!(!s.host_mode.restarting);
+
+        s.set_snapshot_host_mode(HostMode::BootHold, true);
+        assert_eq!(s.host_mode.mode, HostMode::BootHold);
+        assert!(s.host_mode.can_resume);
         assert!(!s.can_start_work());
     }
 

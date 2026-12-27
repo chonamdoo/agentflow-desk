@@ -2956,6 +2956,7 @@ impl DeskApp {
         self.args = candidate_args;
         self.cloud_hosts_registry.set_active_cloud(&profile.id);
         self.persist_cloud_hosts_registry();
+        self.surface_state.forget_host_restart();
         self.action_notice = None;
         let backend = self.backend.clone();
         self.backend.runtime.spawn_blocking(move || {
@@ -20994,7 +20995,7 @@ impl DeskApp {
     }
 
     fn host_came_back(&mut self) {
-        if self.surface_state.host_mode.restarting {
+        if self.surface_state.host_reconnected() {
             self.backend.fetch_host_status();
         }
         self.action_notice.take_if(|(text, _)| {

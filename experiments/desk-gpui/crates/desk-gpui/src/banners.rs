@@ -125,8 +125,44 @@ pub fn render_disconnect_banner(
 
 pub(crate) const ADOPT_RETIRED_HOST_COMMAND: &str =
     "af-desk-host host adopt --original-retired <원래 컴퓨터 번호>";
+pub(crate) const CHECK_ADOPT_HOST_COMMAND: &str = "af-desk-host host adopt";
 pub(crate) const HOLD_EVERYTHING_COMMAND: &str = "af hold --global --pause";
 pub(crate) const FINISH_ADOPT_COMMAND: &str = "af-desk-host host adopt --commit";
+
+fn is_confirmed_cloned_quarantine_reason(reason: Option<&str>) -> bool {
+    let Some(raw) = reason.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    let uncertain = [
+        "unreadable",
+        "read error",
+        "failed to read",
+        "read failed",
+        "missing",
+        "empty",
+        "cannot read",
+        "읽기 실패",
+        "읽을 수 없",
+        "비어 있",
+    ];
+    if uncertain.iter().any(|word| lower.contains(word)) {
+        return false;
+    }
+    let confirmed_mismatch = [
+        "mismatch",
+        "cloned",
+        "clone",
+        "another machine",
+        "different machine",
+        "different host",
+        "불일치",
+        "복제",
+        "다른 컴퓨터",
+        "다른 기계",
+    ];
+    confirmed_mismatch.iter().any(|word| lower.contains(word))
+}
 
 struct HostNote {
     title: &'static str,
@@ -163,21 +199,31 @@ fn host_note(host_mode: &HostModeState) -> Option<HostNote> {
             error: host_mode.resume_error.clone(),
             pill: (!host_mode.folded).then_some(("⏸", "멈춤")),
         }),
-        HostMode::Quarantine => Some(HostNote {
-            title: "읽기만 할 수 있어요",
-            detail: Some(
-                "저장 공간이 다른 컴퓨터의 것이에요. 여기서는 풀 수 없어요. 원래 컴퓨터를 없애고, 그 컴퓨터의 GitHub 로그인과 Tailscale 연결도 끊으세요. 그다음 원격 컴퓨터에서 Nara 서버를 멈추고 터미널에서 실행하세요."
-                    .into(),
-            ),
-            commands: &[ADOPT_RETIRED_HOST_COMMAND],
-            error: host_mode
+        HostMode::Quarantine => {
+            let reason = host_mode
                 .reason
                 .as_deref()
                 .map(str::trim)
-                .filter(|reason| !reason.is_empty())
-                .map(|reason| format!("서버가 알린 이유: {reason}")),
-            pill: Some(("⊘", "읽기 전용")),
-        }),
+                .filter(|reason| !reason.is_empty());
+            let (detail, commands) = if is_confirmed_cloned_quarantine_reason(reason) {
+                (
+                    "저장 공간이 다른 컴퓨터의 것이에요. 여기서는 풀 수 없어요. 원래 컴퓨터를 없애고, 그 컴퓨터의 GitHub 로그인과 Tailscale 연결도 끊으세요. 그다음 원격 컴퓨터에서 Nara 서버를 멈추고 터미널에서 실행하세요.",
+                    &[ADOPT_RETIRED_HOST_COMMAND][..],
+                )
+            } else {
+                (
+                    "저장 공간 결속을 확인하지 못했어요. 여기서는 풀 수 없어요. 읽기 실패나 빈 저장 공간 정보 때문일 수 있으니 원래 컴퓨터를 없애지 말고 먼저 저장 공간과 모드 파일을 점검하세요. 복구 사본임이 확인된 경우에만 원격 컴퓨터에서 Nara 서버를 멈추고 터미널에서 확인하세요.",
+                    &[CHECK_ADOPT_HOST_COMMAND][..],
+                )
+            };
+            Some(HostNote {
+                title: "읽기만 할 수 있어요",
+                detail: Some(detail.into()),
+                commands,
+                error: reason.map(|reason| format!("서버가 알린 이유: {reason}")),
+                pill: Some(("⊘", "읽기 전용")),
+            })
+        }
         HostMode::Adopting => Some(HostNote {
             title: "옮겨 온 데이터를 확인하고 있어요",
             detail: Some(
@@ -1225,17 +1271,57 @@ mod tests {
         assert!(note(HostMode::BootHold).expect("held").commands.is_empty());
 
         let moved = note(HostMode::Quarantine).expect("moved");
-        assert_eq!(
-            moved.commands,
-            ["af-desk-host host adopt --original-retired <원래 컴퓨터 번호>"]
-        );
-        let detail = moved.detail.expect("detail");
-        for part in [
-            "원래 컴퓨터를 없애고",
-            "GitHub 로그인과 Tailscale 연결도 끊으세요",
-            "Nara 서버를 멈추고",
+        assert_eq!(moved.commands, ["af-desk-host host adopt"]);
+        let moved_detail = moved.detail.expect("detail");
+        assert!(!moved_detail.contains("원래 컴퓨터를 없애고"));
+        assert!(!moved_detail.contains("--original-retired"));
+        assert!(moved_detail.contains("저장 공간과 모드 파일을 점검"));
+
+        for uncertain_reason in [
+            "",
+            "host mode is unreadable (permission denied); treated as quarantine.",
+            "empty dataVolumeSerial",
+            "volume mismatch file unreadable",
+            "읽기 실패",
         ] {
-            assert!(detail.contains(part), "{part}: {detail}");
+            let unconfirmed = host_note(&HostModeState {
+                mode: HostMode::Quarantine,
+                reason: Some(uncertain_reason.to_string()),
+                ..Default::default()
+            })
+            .expect("quarantine note");
+            assert_eq!(unconfirmed.commands, ["af-desk-host host adopt"]);
+            let detail = unconfirmed.detail.expect("detail");
+            assert!(
+                !detail.contains("원래 컴퓨터를 없애고"),
+                "{uncertain_reason}: {detail}"
+            );
+        }
+
+        for cloned_reason in [
+            "volume mismatch",
+            "binding mismatch",
+            "cloned volume detected",
+            "저장 공간 불일치",
+        ] {
+            let confirmed = host_note(&HostModeState {
+                mode: HostMode::Quarantine,
+                reason: Some(cloned_reason.to_string()),
+                ..Default::default()
+            })
+            .expect("confirmed mismatch note");
+            assert_eq!(
+                confirmed.commands,
+                ["af-desk-host host adopt --original-retired <원래 컴퓨터 번호>"]
+            );
+            let detail = confirmed.detail.expect("detail");
+            for part in [
+                "원래 컴퓨터를 없애고",
+                "GitHub 로그인과 Tailscale 연결도 끊으세요",
+                "Nara 서버를 멈추고",
+            ] {
+                assert!(detail.contains(part), "{cloned_reason}: {part}: {detail}");
+            }
         }
 
         let copied = note(HostMode::Adopting).expect("copied");

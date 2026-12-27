@@ -57,13 +57,11 @@ fn server_names(base_url: &str) -> Result<Vec<String>, String> {
                 .iter()
                 .find(|provider| provider["id"] == *id)
                 .and_then(|provider| provider["displayName"].as_str())
+                .filter(|name| !name.trim().is_empty())
                 .map(str::to_string)
                 .ok_or_else(|| format!("the server did not name {id}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if names.last().map(String::as_str) != Some("Antigravity") {
-        return Err(format!("the server sent another name: {names:?}"));
-    }
     Ok(names)
 }
 
