@@ -1504,13 +1504,6 @@ async fn handle_ticket_biometric_challenge(ctx: &Batch3Context<'_>) -> Response<
             "ticketId is required.",
         );
     };
-    if let Err(code) = lookup_device_p256_key(ctx.data_dir, ctx.port, &device_id) {
-        return ctx.err(
-            StatusCode::FORBIDDEN,
-            code,
-            "A valid P-256 biometric key must be registered on this device first.",
-        );
-    }
     let tid = ticket_id.to_string();
     let ticket = match run_db(ctx.db, move |db| db.load_bot_action_ticket(&tid)).await {
         Ok(Some(t)) => t,
@@ -1523,6 +1516,13 @@ async fn handle_ticket_biometric_challenge(ctx: &Batch3Context<'_>) -> Response<
         }
         Err(err) => return db_error_response(err, &b1),
     };
+    if let Err(code) = lookup_device_p256_key(ctx.data_dir, ctx.port, &device_id) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            code,
+            "A valid P-256 biometric key must be registered on this device first.",
+        );
+    }
     if ticket.consumed_at.is_some() {
         return ctx.err(
             StatusCode::CONFLICT,

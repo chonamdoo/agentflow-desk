@@ -710,7 +710,7 @@ pub fn snapshot_value(probe: &ProbeCtx<'_>) -> Value {
     serde_json::to_value(snapshot_capabilities(probe)).unwrap_or(Value::Null)
 }
 
-pub(crate) fn path_matches(pattern: &str, path: &str) -> bool {
+pub fn path_matches(pattern: &str, path: &str) -> bool {
     segments_match(segments(pattern), segments(path))
 }
 
