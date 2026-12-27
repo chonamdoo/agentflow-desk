@@ -1069,33 +1069,6 @@ impl ReviewRoundLedger {
         }
     }
 
-    pub fn invalidate_slot_attempt(
-        &mut self,
-        slot_id: &str,
-        attempt_id: &str,
-        reason: ReviewAttemptInvalidationReason,
-        now_ms: i64,
-    ) -> bool {
-        let Some(idx) = self.find_attempt_index(slot_id.trim(), attempt_id.trim()) else {
-            return false;
-        };
-        if matches!(
-            self.attempts[idx].status,
-            ReviewAttemptStatus::Invalidated { .. }
-                | ReviewAttemptStatus::Adopted {
-                    outcome: SlotReviewOutcome::RequestChanges,
-                    ..
-                }
-        ) {
-            return false;
-        }
-        self.attempts[idx].status = ReviewAttemptStatus::Invalidated {
-            reason,
-            invalidated_at_ms: now_ms,
-        };
-        true
-    }
-
     pub fn invalidate_subject_attempts(
         &mut self,
         provider: &str,

@@ -1444,7 +1444,7 @@ fn parse_pending_list(raw: &str, label: &str, errors: &mut Vec<String>) -> Vec<P
     entries
 }
 
-fn run_git_stdout(
+pub(crate) fn run_git_stdout(
     repo_root: &Path,
     args: &[&str],
     err_ctx: &str,

@@ -282,6 +282,7 @@ pub struct TailscaleServeManager {
     data_dir: Option<PathBuf>,
     transition_lock: AsyncMutex<()>,
     runtime: StdMutex<ServeRuntime>,
+    #[cfg(any(test, feature = "test-support"))]
     test_bin: StdMutex<Option<PathBuf>>,
     #[cfg(test)]
     test_serve_timeout: StdMutex<Option<Duration>>,
@@ -303,12 +304,14 @@ impl TailscaleServeManager {
             data_dir,
             transition_lock: AsyncMutex::new(()),
             runtime: StdMutex::new(ServeRuntime::default()),
+            #[cfg(any(test, feature = "test-support"))]
             test_bin: StdMutex::new(None),
             #[cfg(test)]
             test_serve_timeout: StdMutex::new(None),
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_binary(&self, bin: Option<PathBuf>) {
         if let Ok(mut guard) = self.test_bin.lock() {
             *guard = bin;
@@ -333,6 +336,7 @@ impl TailscaleServeManager {
     }
 
     fn resolve_bin(&self) -> Option<PathBuf> {
+        #[cfg(any(test, feature = "test-support"))]
         if let Ok(guard) = self.test_bin.lock()
             && let Some(ref path) = *guard
         {
@@ -1857,7 +1861,7 @@ fn is_error_resolved_by_probe(code: &str, probe: &TailscaleProbeResult) -> bool 
     }
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };

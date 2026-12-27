@@ -154,11 +154,6 @@ pub fn err_envelope_with_missing(
     })
 }
 
-/// Builds a unified domain-error envelope payload `{schema, ok: false, error: {code, message}, data: null}`.
-pub fn err_envelope(schema_id: &str, code: &str, message: &str) -> Value {
-    err_envelope_with_missing(schema_id, code, message, None)
-}
-
 /// Builds a dual-payload MCP `CallToolResult` carrying both `structuredContent` and identical JSON in `content[0].text`.
 pub fn dual_payload_tool_result(structured: Value, is_error: bool) -> Value {
     let text = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_string());

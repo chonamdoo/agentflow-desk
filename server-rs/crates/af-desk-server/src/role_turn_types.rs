@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 
 use crate::providers::drivers::ProviderCli;
 use crate::providers::{PmSwarmMcpAttachment, SupportedProvider, TurnTransport};
-use crate::readonly_brief_mcp::{MAX_READONLY_CALLS_PER_TURN, TurnReadOnlyCallBudget};
 use crate::turn_wake::{RoleScopeExec, TurnWake};
 
 /// Per-turn inputs for starting `afdesk_pm` on a PM role session.
@@ -105,13 +104,6 @@ pub struct RoleTurnExtras {
 }
 
 impl RoleTurnExtras {
-    /// Returns the `afdesk_ro` budget that consumes the same per-turn read budget as `afdesk_pm`.
-    pub fn read_only_budget(&self) -> Option<TurnReadOnlyCallBudget> {
-        self.read_budget.clone().map(|shared| {
-            TurnReadOnlyCallBudget::with_shared_reads(MAX_READONLY_CALLS_PER_TURN, shared)
-        })
-    }
-
     /// Returns the CLI and transport to spawn, wrapped by the role scope when available.
     pub fn exec_target<'a>(
         &self,

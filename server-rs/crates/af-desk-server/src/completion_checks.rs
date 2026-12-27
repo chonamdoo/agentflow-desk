@@ -409,16 +409,6 @@ pub fn project_check_commands_and_hash_for_actor(
     }
 }
 
-pub fn project_check_commands_and_hash(project: &ProjectRecord) -> (Option<String>, Vec<String>) {
-    let eval = evaluate_project_checks_config(project);
-    let commands = eval
-        .checks
-        .iter()
-        .map(|check| check_command_str(check).to_string())
-        .collect();
-    (eval.current_hash, commands)
-}
-
 fn evaluate_project_checks_config(project: &ProjectRecord) -> ConfigEvaluation {
     if is_remote_project(project) {
         return ConfigEvaluation {

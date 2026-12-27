@@ -11,6 +11,9 @@ path = "../af-desk-server/src/qa_browser/mod.rs"
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 af-desk-core = { path = "../af-desk-core" }
 af-journey-runner = { path = "../af-journey-runner" }

@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+use crate::token_common::{
+    is_valid_ascii_ident, is_valid_css_var, is_valid_rust_const, normalize_ws,
+    read_regular_utf8_no_follow, strip_css_block_comments, write_regular_no_follow,
+};
 
 pub const COLORS_SCHEMA: &str = "agentflow.design.colors.v1";
 pub const PRIMITIVES_SCHEMA: &str = "agentflow.design.primitives.v1";
@@ -1330,36 +1333,6 @@ fn format_ms_as_seconds(ms: u64) -> String {
     format!("{whole}.{trimmed}")
 }
 
-fn is_valid_ascii_ident(ident: &str) -> bool {
-    let mut bytes = ident.bytes();
-    match bytes.next() {
-        Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
-            bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        }
-        _ => false,
-    }
-}
-
-fn is_valid_rust_const(ident: &str) -> bool {
-    let mut bytes = ident.bytes();
-    match bytes.next() {
-        Some(b) if b.is_ascii_uppercase() => {
-            bytes.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
-        }
-        _ => false,
-    }
-}
-
-fn is_valid_css_var(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("--") else {
-        return false;
-    };
-    !rest.is_empty()
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
 pub fn owned_web_css_vars(bundle: &DesignTokensBundle) -> BTreeSet<String> {
     let mut vars = BTreeSet::new();
     for token in &bundle.colors.tokens {
@@ -1862,66 +1835,6 @@ pub fn render_all(bundle: &DesignTokensBundle) -> Result<BTreeMap<&'static str, 
         files.insert(target.rel_path(), render_target(bundle, target)?);
     }
     Ok(files)
-}
-
-fn ensure_non_symlink_parent(path: &Path) -> Result<(), String> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    fs::create_dir_all(parent)
-        .map_err(|err| format!("create parent dir {}: {err}", parent.display()))?;
-    let meta = fs::symlink_metadata(parent)
-        .map_err(|err| format!("stat parent dir {}: {err}", parent.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(format!(
-            "refusing non-directory parent {}",
-            parent.display()
-        ));
-    }
-    Ok(())
-}
-
-fn read_regular_utf8_no_follow(path: &Path) -> Result<Option<String>, String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
-    let mut file = match opts.open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("open {}: {err}", path.display())),
-    };
-    let meta = file
-        .metadata()
-        .map_err(|err| format!("stat {}: {err}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!("refusing non-regular file {}", path.display()));
-    }
-    let mut buf = String::new();
-    file.read_to_string(&mut buf)
-        .map_err(|err| format!("read {}: {err}", path.display()))?;
-    Ok(Some(buf))
-}
-
-fn write_regular_no_follow(path: &Path, content: &str) -> Result<(), String> {
-    ensure_non_symlink_parent(path)?;
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
-            return Err(format!("refusing non-regular target {}", path.display()));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("stat {}: {err}", path.display())),
-    }
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
-    let mut file = opts
-        .open(path)
-        .map_err(|err| format!("open {} for write: {err}", path.display()))?;
-    file.write_all(content.as_bytes())
-        .map_err(|err| format!("write {}: {err}", path.display()))
 }
 
 pub fn write_design_tokens(
@@ -3185,62 +3098,6 @@ fn is_ident_boundary_after(bytes: &[u8], pos: usize) -> bool {
     pos >= bytes.len() || !(bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_')
 }
 
-fn strip_css_block_comments(content: &str) -> String {
-    let mut out = String::with_capacity(content.len());
-    let bytes = content.as_bytes();
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push('\\');
-                i += 1;
-                if let Some(ch) = content[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            if let Some(ch) = content[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
-            }
-            continue;
-        }
-        if matches!(b, b'"' | b'\'') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i < bytes.len() {
-                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            out.push(' ');
-            continue;
-        }
-        if let Some(ch) = content[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
 fn extract_braced_block<'a>(source: &'a str, header: &str) -> Option<&'a str> {
     let start = source.find(header)?;
     let after = &source[start + header.len()..];
@@ -3291,10 +3148,6 @@ fn strip_nested_block(source: &str, header: &str) -> String {
         i += 1;
     }
     source.to_string()
-}
-
-fn normalize_ws(line: &str) -> String {
-    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn run_cli<W1: Write + ?Sized, W2: Write + ?Sized>(

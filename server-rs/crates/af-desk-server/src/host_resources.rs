@@ -20,7 +20,6 @@ use crate::features::read_api::registry::Registry;
 use crate::http_primitives::run_db;
 use crate::recall_scope::RecallProjectScope;
 
-pub const HOST_RESOURCES_EVENT: &str = "host.resources.changed";
 pub const CACHE_TTL: Duration = Duration::from_secs(4);
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -138,7 +137,9 @@ pub struct HostResourcesMonitor {
     last_good_servers: Mutex<Option<Vec<HostLocalServer>>>,
     last_emitted: Mutex<Option<MaterialFingerprint>>,
     refresh_lock: tokio::sync::Mutex<()>,
+    #[cfg(any(test, feature = "test-support"))]
     test_snapshot_override: Mutex<Option<HostResourcesSnapshot>>,
+    #[cfg(any(test, feature = "test-support"))]
     test_servers_override: Mutex<Option<Vec<HostLocalServer>>>,
     notify: Arc<Notify>,
 }
@@ -154,7 +155,9 @@ impl HostResourcesMonitor {
             last_good_servers: Mutex::new(None),
             last_emitted: Mutex::new(None),
             refresh_lock: tokio::sync::Mutex::new(()),
+            #[cfg(any(test, feature = "test-support"))]
             test_snapshot_override: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
             test_servers_override: Mutex::new(None),
             notify: Arc::new(Notify::new()),
         }
@@ -172,6 +175,7 @@ impl HostResourcesMonitor {
         self.invalidate_cache();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_snapshot_override(&self, snapshot: Option<HostResourcesSnapshot>) {
         if let Ok(mut guard) = self.test_snapshot_override.lock() {
             *guard = snapshot;
@@ -180,6 +184,7 @@ impl HostResourcesMonitor {
         self.notify.notify_waiters();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_servers_override(&self, servers: Option<Vec<HostLocalServer>>) {
         let is_clear = servers.is_none();
         let sorted = servers.map(|mut list| {
@@ -228,16 +233,22 @@ impl HostResourcesMonitor {
         }
 
         let generation = self.cache_generation.load(Ordering::Acquire);
+        #[cfg(any(test, feature = "test-support"))]
         let snap_override = self
             .test_snapshot_override
             .lock()
             .ok()
             .and_then(|g| g.clone());
+        #[cfg(not(any(test, feature = "test-support")))]
+        let snap_override: Option<HostResourcesSnapshot> = None;
+        #[cfg(any(test, feature = "test-support"))]
         let servers_override = self
             .test_servers_override
             .lock()
             .ok()
             .and_then(|g| g.clone());
+        #[cfg(not(any(test, feature = "test-support")))]
+        let servers_override: Option<Vec<HostLocalServer>> = None;
 
         let (waiting_tasks_count, projects) = match db {
             Some(db_ref) if snap_override.is_none() || servers_override.is_none() => {

@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::contract_parity_gate::run_git_stdout;
 use crate::feature_map::is_rust_test_file;
 use crate::test_binaries::{TestBinaries, remove_cargo_package_env};
 
@@ -1063,33 +1064,6 @@ pub(crate) fn parse_pending_list_with_prefix(
         entries.push((g_id.to_string(), key.to_string()));
     }
     entries
-}
-
-fn run_git_stdout(
-    repo_root: &Path,
-    args: &[&str],
-    err_ctx: &str,
-    errors: &mut Vec<String>,
-) -> Option<String> {
-    match Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(args)
-        .output()
-    {
-        Ok(out) if out.status.success() => Some(String::from_utf8_lossy(&out.stdout).into_owned()),
-        Ok(out) => {
-            errors.push(format!(
-                "{err_ctx}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-            None
-        }
-        Err(err) => {
-            errors.push(format!("{err_ctx}: {err}"));
-            None
-        }
-    }
 }
 
 pub(crate) fn check_shrink_only_for(

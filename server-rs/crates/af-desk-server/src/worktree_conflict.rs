@@ -1542,22 +1542,6 @@ fn is_forbidden_secret_rel_path(segs: &[String]) -> bool {
     false
 }
 
-pub fn is_forbidden_setup_secret_path(rel_path: &str) -> bool {
-    let mut segs = Vec::new();
-    for comp in Path::new(rel_path).components() {
-        if let Component::Normal(seg) = comp {
-            let Some(text) = seg.to_str() else {
-                return true;
-            };
-            if !text.is_ascii() || is_forbidden_secret_segment(text) {
-                return true;
-            }
-            segs.push(text.to_string());
-        }
-    }
-    is_forbidden_secret_rel_path(&segs)
-}
-
 fn parse_safe_setup_segments(raw: &str) -> Result<Vec<String>, &'static str> {
     if raw.is_empty() || raw != raw.trim() {
         return Err("invalid_path");
