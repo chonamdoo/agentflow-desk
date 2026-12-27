@@ -10914,7 +10914,6 @@ pub fn spawn_session_turn_with_provenance(
                 };
             }
         }
-        drop(_write_lease);
         if let Some(active_mcp) = session_work_items_mcp {
             active_mcp.close().await;
         }
@@ -10935,55 +10934,59 @@ pub fn spawn_session_turn_with_provenance(
             std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner())).finish(false);
         let Some(mut outcome) = maybe_outcome else {
             drop(slot_guard);
-            let lock = state.session_lock(&session.id);
-            let _guard = lock.lock().await;
-            persist_interrupted_files(&db, &realtime, &turn, files).await;
-            let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
-            persist_session_turn_usage(
-                &db,
-                &session,
-                SessionTurnUsageMeta {
-                    resolved_account_id: resolved_account_id.as_deref(),
-                    auth_generation: turn_auth_generation,
-                    thread_id: &thread_id,
-                    turn_id: &turn_id,
-                    parsed_resume_token: None,
-                    prefix_sha256: prefix_sha256.as_deref(),
-                    started_at: Some(turn_started_at_ms),
-                    executed_model: model_executed.as_deref(),
-                },
-                last_usage.as_ref(),
-            )
-            .await;
-            emit_session_usage_updated(
-                &db,
-                &realtime,
-                &session.id,
-                &thread_id,
-                &turn_id,
-                last_usage.as_ref(),
-            )
-            .await;
-            handle_non_success_compaction_boundary(
-                &db,
-                &data_dir,
-                &session.id,
-                last_usage.as_ref(),
-            )
-            .await;
-            if let Some(stop_err) = policy_stop_reason {
-                crate::held_queue::interrupt_preserving_held(
+            {
+                let lock = state.session_lock(&session.id);
+                let _guard = lock.lock().await;
+                persist_interrupted_files(&db, &realtime, &turn, files).await;
+                let last_usage = usage_sink.lock().ok().and_then(|g| g.clone());
+                persist_session_turn_usage(
                     &db,
-                    &state,
-                    &realtime,
-                    &session.id,
-                    json!({
-                        "reason": stop_err.code("internal_error"),
-                        "message": stop_err.message(),
-                    }),
+                    &session,
+                    SessionTurnUsageMeta {
+                        resolved_account_id: resolved_account_id.as_deref(),
+                        auth_generation: turn_auth_generation,
+                        thread_id: &thread_id,
+                        turn_id: &turn_id,
+                        parsed_resume_token: None,
+                        prefix_sha256: prefix_sha256.as_deref(),
+                        started_at: Some(turn_started_at_ms),
+                        executed_model: model_executed.as_deref(),
+                    },
+                    last_usage.as_ref(),
                 )
                 .await;
+                emit_session_usage_updated(
+                    &db,
+                    &realtime,
+                    &session.id,
+                    &thread_id,
+                    &turn_id,
+                    last_usage.as_ref(),
+                )
+                .await;
+                handle_non_success_compaction_boundary(
+                    &db,
+                    &data_dir,
+                    &session.id,
+                    last_usage.as_ref(),
+                )
+                .await;
+                if let Some(stop_err) = policy_stop_reason {
+                    crate::held_queue::interrupt_preserving_held(
+                        &db,
+                        &state,
+                        &realtime,
+                        &session.id,
+                        json!({
+                            "reason": stop_err.code("internal_error"),
+                            "message": stop_err.message(),
+                        }),
+                    )
+                    .await;
+                }
             }
+            turn_results.finish().await;
+            drop(_write_lease);
             return;
         };
         let mut failover_origin: Option<(
@@ -11170,6 +11173,9 @@ pub fn spawn_session_turn_with_provenance(
             .await;
             handle_non_success_compaction_boundary(&db, &data_dir, &session.id, fallback.as_ref())
                 .await;
+            drop(_session_guard);
+            turn_results.finish().await;
+            drop(_write_lease);
             return;
         }
         match outcome {
@@ -11783,7 +11789,9 @@ pub fn spawn_session_turn_with_provenance(
                 sync_db_events_and_notify(&db, &realtime).await;
             }
         }
+        drop(_session_guard);
         turn_results.finish().await;
+        drop(_write_lease);
         drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
     });
 }

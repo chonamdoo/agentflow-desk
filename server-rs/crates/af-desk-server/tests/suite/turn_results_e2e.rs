@@ -584,16 +584,22 @@ async fn turn_results_end_to_end() {
     assert_eq!(st_again, StatusCode::OK);
     assert_eq!(alpha_again, Value::Array(alpha_list.clone()));
 
-    let (st_bad_origin, bad_origin_body) = harness
-        .call_as(
-            TEST_TOKEN,
-            Method::GET,
-            &format!("/api/artifacts?sessionId={alpha_sid}&origin=bogus"),
-            None,
-        )
-        .await;
-    assert_eq!(st_bad_origin, StatusCode::BAD_REQUEST, "{bad_origin_body}");
-    assert_eq!(bad_origin_body["error"]["code"], "invalid_request");
+    for bad_query in ["origin=bogus", "origin=", "origin=%20"] {
+        let (st_bad_origin, bad_origin_body) = harness
+            .call_as(
+                TEST_TOKEN,
+                Method::GET,
+                &format!("/api/artifacts?sessionId={alpha_sid}&{bad_query}"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            st_bad_origin,
+            StatusCode::BAD_REQUEST,
+            "{bad_query}: {bad_origin_body}"
+        );
+        assert_eq!(bad_origin_body["error"]["code"], "invalid_request");
+    }
 
     let db = harness.db();
     let alpha_turn_id = db

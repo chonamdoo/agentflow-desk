@@ -212,10 +212,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let q = parse_query_map(ctx.raw_query);
         let session_id = q.get("sessionId").cloned();
         let project_id = q.get("projectId").cloned();
-        let origin = q
-            .get("origin")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let origin = q.get("origin").map(|s| s.trim().to_string());
         if let Some(ref value) = origin
             && value != "turn"
         {

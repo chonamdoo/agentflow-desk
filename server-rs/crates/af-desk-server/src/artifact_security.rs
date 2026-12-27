@@ -209,20 +209,553 @@ pub fn is_forbidden_secret_filename(name: &str) -> bool {
     af_adr_lint::rules::is_forbidden_secret_filename(name)
 }
 
-pub fn open_readonly_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
+pub fn is_single_safe_component(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, "." | "..")
+        && !name.contains(['/', '\\', '\0'])
+        && !name.chars().any(char::is_control)
+}
+
+pub fn is_nlink_single(meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() <= 1
     }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+pub fn file_dev_ino(meta: &std::fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        (0, 0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChildStat {
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub is_symlink: bool,
+    pub len: u64,
+    pub nlink: u64,
+    pub dev: u64,
+    pub ino: u64,
+    pub mtime: Option<std::time::SystemTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameNoReplaceOutcome {
+    Renamed,
+    AlreadyExists,
+}
+
+#[derive(Debug)]
+pub struct PinnedDir {
+    #[cfg(unix)]
+    fd: std::os::fd::OwnedFd,
+    path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl PinnedDir {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub fn matches_live_path(&self) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return false;
+        }
+        file_dev_ino(&meta) == (self.dev, self.ino)
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn stat_dev_u64(st: &rustix::fs::Stat) -> u64 {
+    i64::from(st.st_dev).cast_unsigned()
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn stat_dev_u64(st: &rustix::fs::Stat) -> u64 {
+    st.st_dev
+}
+
+#[cfg(unix)]
+fn stat_to_child_stat(st: rustix::fs::Stat) -> ChildStat {
+    let ft = rustix::fs::FileType::from_raw_mode(st.st_mode);
+    let mtime = if st.st_mtime >= 0 {
+        let secs = u64::try_from(st.st_mtime).ok();
+        let nsec = u32::try_from(st.st_mtime_nsec).ok();
+        secs.zip(nsec)
+            .and_then(|(s, ns)| std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(s, ns)))
+    } else {
+        None
+    };
+    ChildStat {
+        is_dir: ft == rustix::fs::FileType::Directory,
+        is_file: ft == rustix::fs::FileType::RegularFile,
+        is_symlink: ft == rustix::fs::FileType::Symlink,
+        len: u64::try_from(st.st_size).unwrap_or(u64::MAX),
+        nlink: u64::from(st.st_nlink),
+        dev: stat_dev_u64(&st),
+        ino: st.st_ino,
+        mtime,
+    }
+}
+
+#[cfg(unix)]
+fn errno_to_io(err: rustix::io::Errno) -> std::io::Error {
+    std::io::Error::from_raw_os_error(err.raw_os_error())
+}
+
+#[cfg(unix)]
+pub fn open_pinned_dir(path: &std::path::Path) -> std::io::Result<PinnedDir> {
+    use rustix::fs::{Mode, OFlags, fstat, open};
+    let canon = std::fs::canonicalize(path)?;
+    let lmeta = std::fs::symlink_metadata(&canon)?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is symlink or non-directory",
+        ));
+    }
+    let fd = open(
+        &canon,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(errno_to_io)?;
+    let st = fstat(&fd).map_err(errno_to_io)?;
+    let cstat = stat_to_child_stat(st);
+    if cstat.is_symlink || !cstat.is_dir {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened handle is not a directory",
+        ));
+    }
+    let (dev, ino) = file_dev_ino(&lmeta);
+    if (cstat.dev, cstat.ino) != (dev, ino) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory changed while opening",
+        ));
+    }
+    Ok(PinnedDir {
+        fd,
+        path: canon,
+        dev: cstat.dev,
+        ino: cstat.ino,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn open_pinned_dir(path: &std::path::Path) -> std::io::Result<PinnedDir> {
+    let canon = std::fs::canonicalize(path)?;
+    let meta = std::fs::symlink_metadata(&canon)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is symlink or non-directory",
+        ));
+    }
+    Ok(PinnedDir {
+        path: canon,
+        dev: 0,
+        ino: 0,
+    })
+}
+
+#[cfg(unix)]
+pub fn open_child_dir_nofollow(parent: &PinnedDir, name: &str) -> std::io::Result<PinnedDir> {
+    use rustix::fs::{Mode, OFlags, fstat, openat};
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid directory segment",
+        ));
+    }
+    let fd = openat(
+        &parent.fd,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(errno_to_io)?;
+    let st = fstat(&fd).map_err(errno_to_io)?;
+    let cstat = stat_to_child_stat(st);
+    if cstat.is_symlink || !cstat.is_dir {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "child is not a directory",
+        ));
+    }
+    Ok(PinnedDir {
+        fd,
+        path: parent.path.join(name),
+        dev: cstat.dev,
+        ino: cstat.ino,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn open_child_dir_nofollow(parent: &PinnedDir, name: &str) -> std::io::Result<PinnedDir> {
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid directory segment",
+        ));
+    }
+    let child = parent.path.join(name);
+    let meta = std::fs::symlink_metadata(&child)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "child is not a directory",
+        ));
+    }
+    Ok(PinnedDir {
+        path: child,
+        dev: 0,
+        ino: 0,
+    })
+}
+
+#[cfg(unix)]
+pub fn ensure_child_dir_0700(parent: &PinnedDir, name: &str) -> std::io::Result<PinnedDir> {
+    use rustix::fs::{Mode, fchmod, mkdirat};
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid directory segment",
+        ));
+    }
+    let mode = Mode::from_raw_mode(0o700);
+    let created = match mkdirat(&parent.fd, name, mode) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::EXIST) => false,
+        Err(err) => return Err(errno_to_io(err)),
+    };
+    let dir = open_child_dir_nofollow(parent, name)?;
+    if created {
+        fchmod(&dir.fd, mode).map_err(errno_to_io)?;
+    }
+    Ok(dir)
+}
+
+#[cfg(not(unix))]
+pub fn ensure_child_dir_0700(parent: &PinnedDir, name: &str) -> std::io::Result<PinnedDir> {
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid directory segment",
+        ));
+    }
+    let child = parent.path.join(name);
+    match std::fs::create_dir(&child) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    open_child_dir_nofollow(parent, name)
+}
+
+pub fn set_dir_mode_0700(dir: &PinnedDir) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, fchmod};
+        fchmod(&dir.fd, Mode::from_raw_mode(0o700)).map_err(errno_to_io)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+pub fn stat_child_nofollow(parent: &PinnedDir, name: &str) -> std::io::Result<ChildStat> {
+    use rustix::fs::{AtFlags, statat};
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid entry segment",
+        ));
+    }
+    let st = statat(&parent.fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno_to_io)?;
+    Ok(stat_to_child_stat(st))
+}
+
+#[cfg(not(unix))]
+pub fn stat_child_nofollow(parent: &PinnedDir, name: &str) -> std::io::Result<ChildStat> {
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid entry segment",
+        ));
+    }
+    let meta = std::fs::symlink_metadata(parent.path.join(name))?;
+    Ok(ChildStat {
+        is_dir: meta.file_type().is_dir(),
+        is_file: meta.file_type().is_file(),
+        is_symlink: meta.file_type().is_symlink(),
+        len: meta.len(),
+        nlink: 1,
+        dev: 0,
+        ino: 0,
+        mtime: meta.modified().ok(),
+    })
+}
+
+#[cfg(unix)]
+pub fn open_child_file_readonly_nofollow(
+    parent: &PinnedDir,
+    name: &str,
+) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid file segment",
+        ));
+    }
+    let fd = openat(
+        &parent.fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(errno_to_io)?;
+    Ok(std::fs::File::from(fd))
+}
+
+#[cfg(not(unix))]
+pub fn open_child_file_readonly_nofollow(
+    parent: &PinnedDir,
+    name: &str,
+) -> std::io::Result<std::fs::File> {
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid file segment",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(0x0020_0000);
     }
-    opts.open(path)
+    opts.open(parent.path.join(name))
+}
+
+#[cfg(unix)]
+pub fn create_new_child_file_0600(
+    parent: &PinnedDir,
+    name: &str,
+) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid file segment",
+        ));
+    }
+    let fd = openat(
+        &parent.fd,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(errno_to_io)?;
+    Ok(std::fs::File::from(fd))
+}
+
+#[cfg(not(unix))]
+pub fn create_new_child_file_0600(
+    parent: &PinnedDir,
+    name: &str,
+) -> std::io::Result<std::fs::File> {
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid file segment",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    opts.open(parent.path.join(name))
+}
+
+#[cfg(unix)]
+pub fn rename_child_noreplace(
+    parent: &PinnedDir,
+    from: &str,
+    to: &str,
+) -> std::io::Result<RenameNoReplaceOutcome> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    if !is_single_safe_component(from) || !is_single_safe_component(to) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid rename segment",
+        ));
+    }
+    match renameat_with(&parent.fd, from, &parent.fd, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(RenameNoReplaceOutcome::Renamed),
+        Err(rustix::io::Errno::EXIST) => Ok(RenameNoReplaceOutcome::AlreadyExists),
+        Err(err) => Err(errno_to_io(err)),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn rename_child_noreplace(
+    parent: &PinnedDir,
+    from: &str,
+    to: &str,
+) -> std::io::Result<RenameNoReplaceOutcome> {
+    if !is_single_safe_component(from) || !is_single_safe_component(to) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid rename segment",
+        ));
+    }
+    let target = parent.path.join(to);
+    if target.exists() {
+        return Ok(RenameNoReplaceOutcome::AlreadyExists);
+    }
+    std::fs::rename(parent.path.join(from), target)?;
+    Ok(RenameNoReplaceOutcome::Renamed)
+}
+
+#[cfg(unix)]
+pub fn unlink_child_temp(parent: &PinnedDir, name: &str) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, unlinkat};
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid unlink segment",
+        ));
+    }
+    match unlinkat(&parent.fd, name, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(err) => Err(errno_to_io(err)),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn unlink_child_temp(parent: &PinnedDir, name: &str) -> std::io::Result<()> {
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid unlink segment",
+        ));
+    }
+    match std::fs::remove_file(parent.path.join(name)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+pub fn unlink_child_verified(
+    parent: &PinnedDir,
+    name: &str,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> std::io::Result<bool> {
+    use rustix::fs::{AtFlags, unlinkat};
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid unlink segment",
+        ));
+    }
+    let st = match stat_child_nofollow(parent, name) {
+        Ok(st) => st,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if st.is_symlink || !st.is_file || st.dev != expected_dev || st.ino != expected_ino {
+        return Ok(false);
+    }
+    match unlinkat(&parent.fd, name, AtFlags::empty()) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(err) => Err(errno_to_io(err)),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn unlink_child_verified(
+    parent: &PinnedDir,
+    name: &str,
+    _expected_dev: u64,
+    _expected_ino: u64,
+) -> std::io::Result<bool> {
+    if !is_single_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid unlink segment",
+        ));
+    }
+    match std::fs::remove_file(parent.path.join(name)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(unix)]
+pub fn list_dir_names_pinned(dir: &PinnedDir) -> std::io::Result<Vec<String>> {
+    use rustix::fs::{Dir, Mode, OFlags, openat};
+    let iter_fd = openat(
+        &dir.fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(errno_to_io)?;
+    let reader = Dir::read_from(iter_fd).map_err(errno_to_io)?;
+    let mut names = Vec::new();
+    for entry_res in reader {
+        let entry = entry_res.map_err(errno_to_io)?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+#[cfg(not(unix))]
+pub fn list_dir_names_pinned(dir: &PinnedDir) -> std::io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&dir.path)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            names.push(name.to_string());
+        }
+    }
+    Ok(names)
 }
 
 pub fn is_eloop_error(err: &std::io::Error) -> bool {
@@ -235,18 +768,6 @@ pub fn is_eloop_error(err: &std::io::Error) -> bool {
         let _ = err;
         false
     }
-}
-
-pub fn create_new_private_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    opts.open(path)
 }
 
 #[cfg(test)]

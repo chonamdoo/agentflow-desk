@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -17,7 +18,9 @@ use af_protocol::policy::{
 use sha2::{Digest, Sha256};
 
 use crate::artifact_security::{
-    is_eloop_error, is_forbidden_secret_filename, open_readonly_nofollow,
+    PinnedDir, file_dev_ino, is_eloop_error, is_forbidden_secret_filename, is_nlink_single,
+    list_dir_names_pinned, open_child_dir_nofollow, open_child_file_readonly_nofollow,
+    open_pinned_dir, stat_child_nofollow,
 };
 use crate::git_env::git_std_command;
 use crate::policy_shadow::{
@@ -232,8 +235,49 @@ pub(crate) enum OpenSourceError {
     Io(String),
 }
 
+fn split_safe_segments(norm_name: &str) -> Option<Vec<&str>> {
+    let mut segs = Vec::new();
+    for comp in Path::new(norm_name).components() {
+        let Component::Normal(os_seg) = comp else {
+            return None;
+        };
+        let seg = os_seg.to_str()?;
+        if seg.is_empty() || matches!(seg, "." | "..") {
+            return None;
+        }
+        segs.push(seg);
+    }
+    (!segs.is_empty()).then_some(segs)
+}
+
+fn open_parent_dir_pinned(
+    root_dir: &PinnedDir,
+    segs: &[&str],
+) -> Result<(Option<PinnedDir>, String), OpenSourceError> {
+    let (file_name, parent_segs) = segs.split_last().ok_or(OpenSourceError::InvalidPath)?;
+    let mut current: Option<PinnedDir> = None;
+    for seg in parent_segs {
+        let parent_ref = current.as_ref().unwrap_or(root_dir);
+        let st = match stat_child_nofollow(parent_ref, seg) {
+            Ok(st) => st,
+            Err(err) if is_eloop_error(&err) => return Err(OpenSourceError::UnsafePath),
+            Err(err) => return Err(OpenSourceError::Io(err.to_string())),
+        };
+        if st.is_symlink || !st.is_dir {
+            return Err(OpenSourceError::UnsafePath);
+        }
+        let next = match open_child_dir_nofollow(parent_ref, seg) {
+            Ok(dir) => dir,
+            Err(err) if is_eloop_error(&err) => return Err(OpenSourceError::UnsafePath),
+            Err(err) => return Err(OpenSourceError::Io(err.to_string())),
+        };
+        current = Some(next);
+    }
+    Ok((current, (*file_name).to_string()))
+}
+
 pub(crate) fn open_source_nofollow(
-    canonical_root: &Path,
+    root_dir: &PinnedDir,
     norm_name: &str,
     guard: &ExclusionGuard,
     max_bytes: u64,
@@ -242,46 +286,25 @@ pub(crate) fn open_source_nofollow(
     if guard.is_excluded_relative_path(rel_path) {
         return Err(OpenSourceError::UnsafePath);
     }
-    let comps: Vec<Component<'_>> = rel_path.components().collect();
-    if comps.is_empty() {
-        return Err(OpenSourceError::InvalidPath);
-    }
-    let last_idx = comps.len() - 1;
-    let mut current_path = canonical_root.to_path_buf();
-    let mut lstat_meta = None;
-    for (idx, comp) in comps.iter().enumerate() {
-        let Component::Normal(seg) = comp else {
-            return Err(OpenSourceError::InvalidPath);
-        };
-        current_path.push(seg);
-        let meta =
-            fs::symlink_metadata(&current_path).map_err(|e| OpenSourceError::Io(e.to_string()))?;
-        if meta.file_type().is_symlink() {
-            return Err(OpenSourceError::UnsafePath);
-        }
-        if idx < last_idx {
-            if !meta.file_type().is_dir() {
-                return Err(OpenSourceError::UnsafePath);
-            }
-        } else {
-            if !meta.file_type().is_file() {
-                return Err(OpenSourceError::UnsafePath);
-            }
-            if meta.len() > max_bytes {
-                return Err(OpenSourceError::FileTooLarge);
-            }
-            lstat_meta = Some(meta);
-        }
-    }
-    let Some(lstat_meta) = lstat_meta else {
-        return Err(OpenSourceError::InvalidPath);
-    };
+    let segs = split_safe_segments(norm_name).ok_or(OpenSourceError::InvalidPath)?;
+    let (parent_owned, file_name) = open_parent_dir_pinned(root_dir, &segs)?;
+    let parent_ref = parent_owned.as_ref().unwrap_or(root_dir);
 
-    let file = match open_readonly_nofollow(&current_path) {
+    let lstat = match stat_child_nofollow(parent_ref, &file_name) {
+        Ok(st) => st,
+        Err(err) if is_eloop_error(&err) => return Err(OpenSourceError::UnsafePath),
+        Err(err) => return Err(OpenSourceError::Io(err.to_string())),
+    };
+    if lstat.is_symlink || !lstat.is_file || lstat.nlink > 1 {
+        return Err(OpenSourceError::UnsafePath);
+    }
+    if lstat.len > max_bytes {
+        return Err(OpenSourceError::FileTooLarge);
+    }
+
+    let file = match open_child_file_readonly_nofollow(parent_ref, &file_name) {
         Ok(file) => file,
-        Err(err) if is_eloop_error(&err) => {
-            return Err(OpenSourceError::UnsafePath);
-        }
+        Err(err) if is_eloop_error(&err) => return Err(OpenSourceError::UnsafePath),
         Err(err) => return Err(OpenSourceError::Io(err.to_string())),
     };
     let open_meta = file
@@ -289,38 +312,19 @@ pub(crate) fn open_source_nofollow(
         .map_err(|e| OpenSourceError::Io(e.to_string()))?;
     if open_meta.file_type().is_symlink()
         || !open_meta.file_type().is_file()
-        || !same_file_id(&lstat_meta, &open_meta)
+        || !is_nlink_single(&open_meta)
+        || file_dev_ino(&open_meta) != (lstat.dev, lstat.ino)
     {
         return Err(OpenSourceError::UnsafePath);
     }
     if open_meta.len() > max_bytes {
         return Err(OpenSourceError::FileTooLarge);
     }
-    let canon_target =
-        fs::canonicalize(&current_path).map_err(|e| OpenSourceError::Io(e.to_string()))?;
-    if !canon_target.starts_with(canonical_root) || guard.is_excluded_abs_path(&canon_target) {
-        return Err(OpenSourceError::UnsafePath);
-    }
-    let canon_meta =
-        fs::symlink_metadata(&canon_target).map_err(|e| OpenSourceError::Io(e.to_string()))?;
-    if canon_meta.file_type().is_symlink()
-        || !canon_meta.file_type().is_file()
-        || !same_file_id(&canon_meta, &open_meta)
+    if root_dir.matches_live_path() && guard.is_excluded_abs_path(&root_dir.path().join(norm_name))
     {
         return Err(OpenSourceError::UnsafePath);
     }
     Ok((file, open_meta.len()))
-}
-
-#[cfg(unix)]
-fn same_file_id(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-#[cfg(not(unix))]
-fn same_file_id(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
-    true
 }
 
 pub(crate) fn finish_sha256_hex(hasher: Sha256) -> String {
@@ -338,9 +342,9 @@ pub struct SnapshotEntry {
     pub sha256: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct WorkdirSnapshot {
-    pub canonical_root: PathBuf,
+    pub root_dir: Arc<PinnedDir>,
     pub entries: BTreeMap<String, SnapshotEntry>,
 }
 
@@ -401,6 +405,7 @@ pub fn capture_snapshot(workdir: &Path, data_dir: &Path) -> Result<WorkdirSnapsh
         home.as_deref(),
         Instant::now() + START_SNAPSHOT_TIMEOUT,
         true,
+        None,
     )
 }
 
@@ -415,22 +420,24 @@ pub fn diff_snapshots(before: &WorkdirSnapshot, after: &WorkdirSnapshot) -> Vec<
                 kind: ChangeKind::Added,
                 previous_sha256: None,
             }),
-            Some(prev)
-                if prev.size != after_entry.size
-                    || prev.mtime != after_entry.mtime
-                    || after_entry.mtime.is_none() =>
-            {
-                changed.push(ChangedFile {
-                    name: name.clone(),
-                    size: after_entry.size,
-                    mtime: after_entry.mtime,
-                    kind: ChangeKind::Modified,
-                    previous_sha256: (prev.size == after_entry.size)
-                        .then(|| prev.sha256.clone())
-                        .flatten(),
-                });
+            Some(prev) if prev.size != after_entry.size => changed.push(ChangedFile {
+                name: name.clone(),
+                size: after_entry.size,
+                mtime: after_entry.mtime,
+                kind: ChangeKind::Modified,
+                previous_sha256: None,
+            }),
+            Some(prev) => {
+                if let Some(prev_sha) = prev.sha256.as_ref() {
+                    changed.push(ChangedFile {
+                        name: name.clone(),
+                        size: after_entry.size,
+                        mtime: after_entry.mtime,
+                        kind: ChangeKind::Modified,
+                        previous_sha256: Some(prev_sha.clone()),
+                    });
+                }
             }
-            Some(_) => {}
         }
     }
     changed
@@ -443,11 +450,12 @@ pub async fn capture_changed_files_async(
     tokio::task::spawn_blocking(move || {
         let home = std::env::var("HOME").ok();
         let after = capture_snapshot_inner(
-            &before.canonical_root,
+            before.root_dir.path(),
             &data_dir,
             home.as_deref(),
             Instant::now() + END_SNAPSHOT_TIMEOUT,
             false,
+            Some(Arc::clone(&before.root_dir)),
         )?;
         let changed = diff_snapshots(&before, &after);
         Ok((after, changed))
@@ -462,77 +470,160 @@ fn capture_snapshot_inner(
     home: Option<&str>,
     deadline: Instant,
     prehash: bool,
+    existing_root: Option<Arc<PinnedDir>>,
 ) -> Result<WorkdirSnapshot, SnapshotError> {
-    if workdir.as_os_str().is_empty() || workdir.to_string_lossy().contains('\0') {
-        return Err(SnapshotError::InvalidWorkdir(
-            "workdir path is empty or contains NUL".to_string(),
-        ));
-    }
     let guard = ExclusionGuard::new(data_dir, home);
-    if guard.blocks_by_name(workdir) {
-        return Err(SnapshotError::ProtectedWorkdir);
-    }
-    let canonical_root =
-        fs::canonicalize(workdir).map_err(|err| SnapshotError::InvalidWorkdir(err.to_string()))?;
-    let root_meta = fs::symlink_metadata(&canonical_root)
-        .map_err(|err| SnapshotError::InvalidWorkdir(err.to_string()))?;
-    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
-        return Err(SnapshotError::InvalidWorkdir(
-            "workdir must be a directory".to_string(),
-        ));
-    }
-    if canonical_root.parent().is_none() || guard.is_excluded_abs_path(&canonical_root) {
-        return Err(SnapshotError::ProtectedWorkdir);
-    }
+    let root_dir = match existing_root {
+        Some(pinned) => {
+            if !pinned.matches_live_path() {
+                return Err(SnapshotError::InvalidWorkdir(
+                    "workdir replaced during turn".to_string(),
+                ));
+            }
+            if pinned.path().parent().is_none() || guard.is_excluded_abs_path(pinned.path()) {
+                return Err(SnapshotError::ProtectedWorkdir);
+            }
+            pinned
+        }
+        None => {
+            if workdir.as_os_str().is_empty() || workdir.to_string_lossy().contains('\0') {
+                return Err(SnapshotError::InvalidWorkdir(
+                    "workdir path is empty or contains NUL".to_string(),
+                ));
+            }
+            if guard.blocks_by_name(workdir) {
+                return Err(SnapshotError::ProtectedWorkdir);
+            }
+            let pinned = open_pinned_dir(workdir)
+                .map_err(|e| SnapshotError::InvalidWorkdir(e.to_string()))?;
+            if pinned.path().parent().is_none() || guard.is_excluded_abs_path(pinned.path()) {
+                return Err(SnapshotError::ProtectedWorkdir);
+            }
+            Arc::new(pinned)
+        }
+    };
 
-    let mut entries = match git_ls_files(&canonical_root, deadline)? {
-        Some(paths) => collect_from_git_paths(&canonical_root, &paths, &guard, deadline)?,
-        None => collect_by_walk(&canonical_root, &guard, deadline)?,
+    let mut entries = match git_ls_files(&root_dir, deadline, None)? {
+        Some(paths) => collect_from_git_paths(&root_dir, &paths, &guard, deadline)?,
+        None => collect_by_walk(&root_dir, &guard, deadline)?,
     };
     if prehash {
-        prehash_smallest_entries(&canonical_root, &mut entries, &guard, deadline);
+        prehash_smallest_entries(&root_dir, &mut entries, &guard, deadline);
     }
-    Ok(WorkdirSnapshot {
-        canonical_root,
-        entries,
-    })
+    Ok(WorkdirSnapshot { root_dir, entries })
+}
+
+fn has_git_marker_in_ancestors(start: &Path) -> bool {
+    start
+        .ancestors()
+        .any(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())
+}
+
+fn configure_git_cmd(cmd: &mut std::process::Command, root_path: &Path) {
+    scrub_std_command_env(cmd);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .arg("-C")
+        .arg(root_path);
+}
+
+fn git_is_inside_work_tree(
+    root_path: &Path,
+    deadline: Instant,
+    git_bin: Option<&OsStr>,
+) -> Result<bool, SnapshotError> {
+    let mut cmd = match git_bin {
+        Some(bin) => std::process::Command::new(bin),
+        None => git_std_command(),
+    };
+    configure_git_cmd(&mut cmd, root_path);
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "rev-parse",
+        "--is-inside-work-tree",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return if has_git_marker_in_ancestors(root_path) {
+                Err(SnapshotError::Git(
+                    "git unavailable in git repository".to_string(),
+                ))
+            } else {
+                Ok(false)
+            };
+        }
+        Err(err) => return Err(SnapshotError::Git(format!("failed to spawn git: {err}"))),
+    };
+    let (status, stdout, stderr) = wait_git_child(child, deadline)?;
+    if status.success() {
+        return Ok(String::from_utf8_lossy(&stdout).trim() == "true");
+    }
+    if status.code() == Some(128) && !has_git_marker_in_ancestors(root_path) {
+        return Ok(false);
+    }
+    let err_text = String::from_utf8_lossy(&stderr).trim().to_string();
+    Err(SnapshotError::Git(format!(
+        "git rev-parse exited with {}: {err_text}",
+        status.code().unwrap_or(-1)
+    )))
 }
 
 fn git_ls_files(
-    canonical_root: &Path,
+    root_dir: &PinnedDir,
     deadline: Instant,
+    git_bin: Option<&OsStr>,
 ) -> Result<Option<Vec<String>>, SnapshotError> {
-    let mut cmd = git_std_command();
-    scrub_std_command_env(&mut cmd);
-    cmd.env("GIT_OPTIONAL_LOCKS", "0")
-        .arg("-C")
-        .arg(canonical_root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.quotepath=false",
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    if !root_dir.matches_live_path() {
+        return Err(SnapshotError::InvalidWorkdir(
+            "workdir replaced during turn".to_string(),
+        ));
+    }
+    let mut cmd = match git_bin {
+        Some(bin) => std::process::Command::new(bin),
+        None => git_std_command(),
+    };
+    configure_git_cmd(&mut cmd, root_dir.path());
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.quotepath=false",
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
 
     let child = match cmd.spawn() {
         Ok(child) => child,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return if has_git_marker_in_ancestors(root_dir.path()) {
+                Err(SnapshotError::Git(
+                    "git unavailable in git repository".to_string(),
+                ))
+            } else {
+                Ok(None)
+            };
+        }
         Err(err) => return Err(SnapshotError::Git(format!("failed to spawn git: {err}"))),
     };
     let (status, stdout, stderr) = wait_git_child(child, deadline)?;
     if !status.success() {
-        let err_text = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
-        if err_text.contains("not a git repository") {
+        if !git_is_inside_work_tree(root_dir.path(), deadline, git_bin)? {
             return Ok(None);
         }
         return Err(SnapshotError::Git(format!(
@@ -637,7 +728,7 @@ fn wait_git_child(
 }
 
 fn collect_from_git_paths(
-    canonical_root: &Path,
+    root_dir: &PinnedDir,
     paths: &[String],
     guard: &ExclusionGuard,
     deadline: Instant,
@@ -653,18 +744,27 @@ fn collect_from_git_paths(
         if !is_target_extension(&rel) || guard.is_excluded_relative_path(Path::new(&rel)) {
             continue;
         }
-        let Some(meta) = safe_regular_meta(canonical_root, &rel) else {
+        let Some(segs) = split_safe_segments(&rel) else {
             continue;
         };
-        let abs = canonical_root.join(&rel);
-        if guard.is_excluded_abs_path(&abs) {
+        let Ok((parent_owned, file_name)) = open_parent_dir_pinned(root_dir, &segs) else {
+            continue;
+        };
+        let parent_ref = parent_owned.as_ref().unwrap_or(root_dir);
+        let Ok(st) = stat_child_nofollow(parent_ref, &file_name) else {
+            continue;
+        };
+        if st.is_symlink || !st.is_file || st.nlink > 1 {
+            continue;
+        }
+        if root_dir.matches_live_path() && guard.is_excluded_abs_path(&root_dir.path().join(&rel)) {
             continue;
         }
         entries.insert(
             rel,
             SnapshotEntry {
-                size: meta.len(),
-                mtime: meta.modified().ok(),
+                size: st.len,
+                mtime: st.mtime,
                 sha256: None,
             },
         );
@@ -672,47 +772,20 @@ fn collect_from_git_paths(
     Ok(entries)
 }
 
-fn safe_regular_meta(canonical_root: &Path, rel: &str) -> Option<fs::Metadata> {
-    let comps: Vec<Component<'_>> = Path::new(rel).components().collect();
-    if comps.is_empty() {
-        return None;
-    }
-    let last_idx = comps.len() - 1;
-    let mut current = canonical_root.to_path_buf();
-    for (idx, comp) in comps.iter().enumerate() {
-        let Component::Normal(seg) = comp else {
-            return None;
-        };
-        current.push(seg);
-        let meta = fs::symlink_metadata(&current).ok()?;
-        if meta.file_type().is_symlink() {
-            return None;
-        }
-        if idx < last_idx {
-            if !meta.file_type().is_dir() {
-                return None;
-            }
-        } else {
-            return meta.file_type().is_file().then_some(meta);
-        }
-    }
-    None
-}
-
 fn collect_by_walk(
-    canonical_root: &Path,
+    root_dir: &Arc<PinnedDir>,
     guard: &ExclusionGuard,
     deadline: Instant,
 ) -> Result<BTreeMap<String, SnapshotEntry>, SnapshotError> {
     let mut entries = BTreeMap::new();
     let mut visited: usize = 0;
-    let mut stack = vec![(String::new(), canonical_root.to_path_buf())];
-    while let Some((parent_rel, dir_path)) = stack.pop() {
+    let mut stack: Vec<(String, Arc<PinnedDir>)> = vec![(String::new(), Arc::clone(root_dir))];
+    while let Some((parent_rel, dir_handle)) = stack.pop() {
         if Instant::now() >= deadline {
             return Err(SnapshotError::TimedOut);
         }
-        let read_dir = match fs::read_dir(&dir_path) {
-            Ok(iter) => iter,
+        let names = match list_dir_names_pinned(&dir_handle) {
+            Ok(names) => names,
             Err(err)
                 if matches!(
                     err.kind(),
@@ -723,7 +796,7 @@ fn collect_by_walk(
             }
             Err(err) => return Err(SnapshotError::Io(err.to_string())),
         };
-        for item in read_dir {
+        for name in names {
             if Instant::now() >= deadline {
                 return Err(SnapshotError::TimedOut);
             }
@@ -733,64 +806,51 @@ fn collect_by_walk(
                     "workdir entry limit exceeded".to_string(),
                 ));
             }
-            let entry = match item {
-                Ok(entry) => entry,
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::NotFound | ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    continue;
-                }
-                Err(err) => return Err(SnapshotError::Io(err.to_string())),
-            };
-            let raw_name = entry.file_name();
-            let Some(name) = raw_name.to_str() else {
-                continue;
-            };
-            if ExclusionGuard::is_excluded_dir_segment(name) {
+            if ExclusionGuard::is_excluded_dir_segment(&name) {
                 continue;
             }
-            let child_path = entry.path();
-            let meta = match fs::symlink_metadata(&child_path) {
-                Ok(meta) => meta,
+            let st = match stat_child_nofollow(&dir_handle, &name) {
+                Ok(st) => st,
                 Err(err)
                     if matches!(
                         err.kind(),
                         ErrorKind::NotFound | ErrorKind::PermissionDenied
-                    ) =>
+                    ) || is_eloop_error(&err) =>
                 {
                     continue;
                 }
                 Err(err) => return Err(SnapshotError::Io(err.to_string())),
             };
-            let file_type = meta.file_type();
-            if file_type.is_symlink() {
+            if st.is_symlink {
                 continue;
             }
             let rel = if parent_rel.is_empty() {
-                name.to_string()
+                name.clone()
             } else {
                 format!("{parent_rel}/{name}")
             };
             let Some(rel) = normalize_relative_name(&rel) else {
                 continue;
             };
-            if file_type.is_dir() {
-                if !guard.blocks_by_name(&child_path) {
-                    stack.push((rel, child_path));
+            if st.is_dir {
+                let child_path = dir_handle.path().join(&name);
+                if !guard.blocks_by_name(&child_path)
+                    && let Ok(child_dir) = open_child_dir_nofollow(&dir_handle, &name)
+                {
+                    stack.push((rel, Arc::new(child_dir)));
                 }
-            } else if file_type.is_file()
+            } else if st.is_file
+                && st.nlink <= 1
                 && is_target_extension(&rel)
                 && !guard.is_excluded_relative_path(Path::new(&rel))
-                && !guard.is_excluded_abs_path(&child_path)
+                && (!root_dir.matches_live_path()
+                    || !guard.is_excluded_abs_path(&root_dir.path().join(&rel)))
             {
                 entries.insert(
                     rel,
                     SnapshotEntry {
-                        size: meta.len(),
-                        mtime: meta.modified().ok(),
+                        size: st.len,
+                        mtime: st.mtime,
                         sha256: None,
                     },
                 );
@@ -801,7 +861,7 @@ fn collect_by_walk(
 }
 
 fn prehash_smallest_entries(
-    canonical_root: &Path,
+    root_dir: &PinnedDir,
     entries: &mut BTreeMap<String, SnapshotEntry>,
     guard: &ExclusionGuard,
     deadline: Instant,
@@ -822,7 +882,7 @@ fn prehash_smallest_entries(
             break;
         }
         let Ok((mut file, open_len)) =
-            open_source_nofollow(canonical_root, &name, guard, MAX_PREHASH_FILE_BYTES)
+            open_source_nofollow(root_dir, &name, guard, MAX_PREHASH_FILE_BYTES)
         else {
             continue;
         };
@@ -857,5 +917,124 @@ fn prehash_smallest_entries(
                 entry.sha256 = Some(finish_sha256_hex(hasher));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "af-wscan-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn git_missing_in_git_repo_errors_instead_of_walking_ignored_files() {
+        let base = temp_dir("git-missing");
+        let repo = base.join("repo");
+        let data = base.join("data");
+        fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        fs::create_dir_all(&data).expect("mkdir data");
+        fs::write(repo.join("ignored.md"), b"secret").expect("write ignored");
+        let root = open_pinned_dir(&repo).expect("pin repo");
+        let missing_git = OsStr::new("/nonexistent/af-missing-git-bin");
+        let err = git_ls_files(
+            &root,
+            Instant::now() + Duration::from_secs(2),
+            Some(missing_git),
+        )
+        .expect_err("must fail closed when git is missing in git repo");
+        assert!(matches!(err, SnapshotError::Git(_)), "{err:?}");
+
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).expect("mkdir plain");
+        let plain_root = open_pinned_dir(&plain).expect("pin plain");
+        let res = git_ls_files(
+            &plain_root,
+            Instant::now() + Duration::from_secs(2),
+            Some(missing_git),
+        )
+        .expect("non-git dir may fall back to walk");
+        assert!(res.is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn diff_detects_same_size_same_mtime_rewrite_when_prehashed_and_skips_unhashed_touch() {
+        let base = temp_dir("diff-rules");
+        let root = Arc::new(open_pinned_dir(&base).expect("pin"));
+        let ts = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut before_entries = BTreeMap::new();
+        before_entries.insert(
+            "hashed.md".to_string(),
+            SnapshotEntry {
+                size: 4,
+                mtime: Some(ts),
+                sha256: Some("aaaa".to_string()),
+            },
+        );
+        before_entries.insert(
+            "unhashed.md".to_string(),
+            SnapshotEntry {
+                size: 100,
+                mtime: Some(ts),
+                sha256: None,
+            },
+        );
+        let mut after_entries = BTreeMap::new();
+        after_entries.insert(
+            "hashed.md".to_string(),
+            SnapshotEntry {
+                size: 4,
+                mtime: Some(ts),
+                sha256: None,
+            },
+        );
+        after_entries.insert(
+            "unhashed.md".to_string(),
+            SnapshotEntry {
+                size: 100,
+                mtime: Some(ts + Duration::from_secs(5)),
+                sha256: None,
+            },
+        );
+        let before = WorkdirSnapshot {
+            root_dir: Arc::clone(&root),
+            entries: before_entries,
+        };
+        let after = WorkdirSnapshot {
+            root_dir: root,
+            entries: after_entries,
+        };
+        let changes = diff_snapshots(&before, &after);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].name, "hashed.md");
+        assert_eq!(changes[0].previous_sha256.as_deref(), Some("aaaa"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_source_rejects_hard_link() {
+        let base = temp_dir("hardlink");
+        let workdir = base.join("wt");
+        let data = base.join("data");
+        fs::create_dir_all(&workdir).expect("mkdir wt");
+        fs::create_dir_all(&data).expect("mkdir data");
+        let outside = base.join("outside.md");
+        fs::write(&outside, b"top-secret").expect("write outside");
+        let link = workdir.join("leak.md");
+        fs::hard_link(&outside, &link).expect("hard link");
+        let root = open_pinned_dir(&workdir).expect("pin");
+        let guard = ExclusionGuard::new(&data, None);
+        let res = open_source_nofollow(&root, "leak.md", &guard, 1024);
+        assert!(matches!(res, Err(OpenSourceError::UnsafePath)));
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -9,7 +9,9 @@ use af_desk_db::turn_results::{TurnNoticeInput, TurnResultArtifactInput};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::copy::{CopiedFile, CopyBatchResult, copy_changed_files_async};
+use super::copy::{
+    CopiedFile, CopyBatchResult, cleanup_newly_created_files, copy_changed_files_async,
+};
 use super::workdir_scan::{WorkdirSnapshot, capture_changed_files_async, capture_snapshot_async};
 use crate::disk_guard::DiskGuard;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
@@ -301,7 +303,7 @@ async fn settle_turn(run: TurnResultsRun, release_guard: TrackerReleaseGuard) {
         return;
     }
     let batch = match copy_changed_files_async(
-        after.canonical_root,
+        after.root_dir,
         run.data_dir.clone(),
         run.session_id.clone(),
         run.turn_id.clone(),
@@ -320,6 +322,7 @@ async fn settle_turn(run: TurnResultsRun, release_guard: TrackerReleaseGuard) {
         }
     };
     if is_class_b_off() || OverlapTracker::global().is_tainted(&run.key, run.token) {
+        cleanup_newly_created_files(batch.results_dir.as_deref(), &batch.copied);
         return;
     }
     drop(release_guard);
@@ -343,10 +346,16 @@ async fn persist_batch(
     batch: CopyBatchResult,
 ) {
     let notice_message = batch.notice_message();
-    let CopyBatchResult { copied, skipped } = batch;
+    let CopyBatchResult {
+        results_dir,
+        copied,
+        skipped,
+    } = batch;
     let mut should_notify = false;
     if !copied.is_empty() {
-        should_notify |= register_copied_artifacts(db, session_id, turn_id, copied).await;
+        should_notify |=
+            register_copied_artifacts(db, session_id, turn_id, results_dir.as_deref(), copied)
+                .await;
     }
     if let Some(message) = notice_message {
         should_notify |=
@@ -361,13 +370,15 @@ async fn register_copied_artifacts(
     db: &Arc<DeskDb>,
     session_id: &str,
     turn_id: &str,
+    results_dir: Option<&crate::artifact_security::PinnedDir>,
     copied: Vec<CopiedFile>,
 ) -> bool {
     let sid = session_id.to_string();
     let tid = turn_id.to_string();
+    let copied_for_db = copied.clone();
     match run_db(db, move |d| {
-        let mut entries = Vec::with_capacity(copied.len());
-        for file in &copied {
+        let mut entries = Vec::with_capacity(copied_for_db.len());
+        for file in &copied_for_db {
             match i64::try_from(file.size_bytes) {
                 Ok(size_bytes) => entries.push(TurnResultArtifactInput {
                     kind: file.kind,
@@ -395,6 +406,7 @@ async fn register_copied_artifacts(
     {
         Ok(inserted_any) => inserted_any,
         Err(err) => {
+            cleanup_newly_created_files(results_dir, &copied);
             eprintln!("turn_results db registration failed for {session_id}:{turn_id}: {err}");
             false
         }
@@ -475,5 +487,87 @@ mod tests {
         assert!(tracker.prepare_settle(&key, tok_a, true).is_none());
         assert!(tracker.prepare_settle(&key, tok_b, true).is_none());
         assert!(tracker.prepare_settle(&key, tok_a, true).is_none());
+    }
+
+    #[tokio::test]
+    async fn serial_writable_turns_waiting_on_settling_do_not_taint_each_other() {
+        let tracker = Arc::new(OverlapTracker::default());
+        let key = unique_key("serial-settling");
+        let (tok_a, tainted_a) = tracker.acquire(&key, true).await;
+        assert!(!tainted_a);
+        let settling_guard = tracker
+            .prepare_settle(&key, tok_a, true)
+            .expect("enter settling");
+        let tracker_b = Arc::clone(&tracker);
+        let key_b = key.clone();
+        let handle_b = tokio::spawn(async move { tracker_b.acquire(&key_b, true).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!tracker.is_tainted(&key, tok_a));
+        tracker.release(&key, tok_a);
+        settling_guard.disarm();
+        let (tok_b, tainted_b) = handle_b.await.expect("join turn b");
+        assert!(!tainted_b);
+        assert!(!tracker.is_tainted(&key, tok_b));
+        tracker.release(&key, tok_b);
+    }
+
+    #[tokio::test]
+    async fn register_copied_artifacts_cleans_up_new_files_on_db_error_only() {
+        let base = std::env::temp_dir().join(format!(
+            "af-turn-results-rollback-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_dir = base.join("data");
+        let res_dir = data_dir.join("artifacts/s-missing/results");
+        std::fs::create_dir_all(&res_dir).expect("mkdir");
+        let db = Arc::new(
+            DeskDb::open(
+                &base.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+        let new_file = res_dir.join("new.md");
+        std::fs::write(&new_file, b"new").expect("write new");
+        let new_meta = std::fs::metadata(&new_file).expect("new meta");
+        let (new_dev, new_ino) = crate::artifact_security::file_dev_ino(&new_meta);
+        let keep_file = res_dir.join("keep.md");
+        std::fs::write(&keep_file, b"keep").expect("write keep");
+        let keep_meta = std::fs::metadata(&keep_file).expect("keep meta");
+        let (keep_dev, keep_ino) = crate::artifact_security::file_dev_ino(&keep_meta);
+        let pinned = crate::artifact_security::open_pinned_dir(&res_dir).expect("pin");
+        let copied = vec![
+            CopiedFile {
+                name: "new.md".to_string(),
+                kind: "file",
+                media_type: "text/markdown".to_string(),
+                rel_path: "artifacts/s-missing/results/new.md".to_string(),
+                size_bytes: 3,
+                sha256: "0".repeat(64),
+                stored_name: "new.md".to_string(),
+                newly_created: true,
+                stored_dev: new_dev,
+                stored_ino: new_ino,
+            },
+            CopiedFile {
+                name: "keep.md".to_string(),
+                kind: "file",
+                media_type: "text/markdown".to_string(),
+                rel_path: "artifacts/s-missing/results/keep.md".to_string(),
+                size_bytes: 4,
+                sha256: "1".repeat(64),
+                stored_name: "keep.md".to_string(),
+                newly_created: false,
+                stored_dev: keep_dev,
+                stored_ino: keep_ino,
+            },
+        ];
+        let inserted =
+            register_copied_artifacts(&db, "s-missing", "t-1", Some(&pinned), copied).await;
+        assert!(!inserted);
+        assert!(!new_file.exists());
+        assert!(keep_file.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -11,7 +11,12 @@ use super::workdir_scan::{
     is_target_extension, media_type_for_name, normalize_relative_name, normalized_extension,
     open_source_nofollow,
 };
-use crate::artifact_security::create_new_private_nofollow;
+use crate::artifact_security::{
+    PinnedDir, RenameNoReplaceOutcome, create_new_child_file_0600, ensure_child_dir_0700,
+    file_dev_ino, is_eloop_error, is_nlink_single, open_child_file_readonly_nofollow,
+    open_pinned_dir, rename_child_noreplace, set_dir_mode_0700, unlink_child_temp,
+    unlink_child_verified,
+};
 use crate::disk_guard::{DiskGuard, MIN_FREE_DISK_BYTES as DISK_MIN_FREE_BYTES};
 use crate::policy_shadow::is_forbidden_config_relative_path;
 
@@ -65,10 +70,15 @@ pub struct CopiedFile {
     pub rel_path: String,
     pub size_bytes: u64,
     pub sha256: String,
+    pub(crate) stored_name: String,
+    pub(crate) newly_created: bool,
+    pub(crate) stored_dev: u64,
+    pub(crate) stored_ino: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct CopyBatchResult {
+    pub(crate) results_dir: Option<Arc<PinnedDir>>,
     pub copied: Vec<CopiedFile>,
     pub skipped: Vec<SkippedFile>,
 }
@@ -92,19 +102,32 @@ impl CopyBatchResult {
     }
 }
 
+pub(crate) fn cleanup_newly_created_files(results_dir: Option<&PinnedDir>, copied: &[CopiedFile]) {
+    let Some(dir) = results_dir else {
+        return;
+    };
+    for file in copied {
+        if !file.newly_created {
+            continue;
+        }
+        let _ = unlink_child_verified(dir, &file.stored_name, file.stored_dev, file.stored_ino);
+    }
+}
+
 pub async fn copy_changed_files_async(
-    canonical_root: PathBuf,
-    data_dir: PathBuf,
+    root_dir: Arc<PinnedDir>,
+    data_dir: std::path::PathBuf,
     session_id: String,
     turn_key: String,
     changes: Vec<ChangedFile>,
     disk_guard: Arc<DiskGuard>,
 ) -> Result<CopyBatchResult, String> {
     tokio::task::spawn_blocking(move || {
-        let root = &canonical_root;
-        copy_changed_files(
-            root,
+        let home = std::env::var("HOME").ok();
+        copy_changed_files_with_root(
+            &root_dir,
             &data_dir,
+            home.as_deref(),
             &session_id,
             &turn_key,
             &changes,
@@ -115,28 +138,8 @@ pub async fn copy_changed_files_async(
     .map_err(|err| format!("copy task join failed: {err}"))
 }
 
-pub fn copy_changed_files(
-    canonical_root: &Path,
-    data_dir: &Path,
-    session_id: &str,
-    turn_key: &str,
-    changes: &[ChangedFile],
-    disk_guard: &DiskGuard,
-) -> CopyBatchResult {
-    let home = std::env::var("HOME").ok();
-    copy_changed_files_with_home(
-        canonical_root,
-        data_dir,
-        home.as_deref(),
-        session_id,
-        turn_key,
-        changes,
-        disk_guard,
-    )
-}
-
-pub(crate) fn copy_changed_files_with_home(
-    canonical_root: &Path,
+pub(crate) fn copy_changed_files_with_root(
+    root_dir: &PinnedDir,
     data_dir: &Path,
     home: Option<&str>,
     session_id: &str,
@@ -151,26 +154,17 @@ pub(crate) fn copy_changed_files_with_home(
         return skip_all(changes, SkipReason::InvalidPathOrSession, None);
     }
     let guard = ExclusionGuard::new(data_dir, home);
-    let Ok(canon_root) = fs::canonicalize(canonical_root) else {
-        return skip_all(changes, SkipReason::UnsafePath, None);
-    };
-    if !canonical_root.is_absolute()
-        || canon_root.parent().is_none()
-        || guard.is_excluded_abs_path(canonical_root)
-        || guard.is_excluded_abs_path(&canon_root)
+    if !root_dir.path().is_absolute()
+        || root_dir.path().parent().is_none()
+        || guard.is_excluded_abs_path(root_dir.path())
     {
         return skip_all(changes, SkipReason::UnsafePath, None);
     }
-    let hint = data_dir.join("artifacts").join(session_id).join("results");
-    let mut free = match disk_guard.available_bytes(nearest_existing_dir(&hint, data_dir)) {
-        Ok(avail) if avail >= MIN_FREE_DISK_BYTES => avail,
-        Ok(_) => return skip_all(changes, SkipReason::LowDiskSpace, None),
-        Err(err) => return skip_all(changes, SkipReason::DiskSpaceCheckFailed, Some(err)),
-    };
 
     let mut result = CopyBatchResult::default();
     let mut total_bytes: u64 = 0;
-    let mut dir_state: Option<Result<(PathBuf, PathBuf), (SkipReason, String)>> = None;
+    let mut free_state: Option<Result<u64, (SkipReason, Option<String>)>> = None;
+    let mut dir_state: Option<Result<Arc<PinnedDir>, (SkipReason, String)>> = None;
 
     for (seq, change) in changes.iter().enumerate() {
         let Some(name) = normalize_relative_name(&change.name) else {
@@ -186,28 +180,73 @@ pub(crate) fn copy_changed_files_with_home(
             skip(&mut result, &name, SkipReason::InvalidPathOrSession, None);
             continue;
         };
-        let quota = change.previous_sha256.is_none();
-        if let Some(r) = check_limits(result.copied.len(), total_bytes, free, change.size, quota) {
+        let (mut src, expected_len, expected_sha) = match change.previous_sha256.as_deref() {
+            Some(prev_sha) => {
+                let (mut file, _open_len) =
+                    match open_source_nofollow(root_dir, &name, &guard, MAX_RESULT_FILE_BYTES) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let (r, d) = map_open_err(err);
+                            skip(&mut result, &name, r, d);
+                            continue;
+                        }
+                    };
+                let (actual_len, actual_sha) =
+                    match hash_file_bounded(&mut file, MAX_RESULT_FILE_BYTES) {
+                        Ok(pair) => pair,
+                        Err((r, d)) => {
+                            skip(&mut result, &name, r, d);
+                            continue;
+                        }
+                    };
+                if actual_sha == prev_sha {
+                    continue;
+                }
+                if let Err(e) = file.seek(SeekFrom::Start(0)) {
+                    skip(
+                        &mut result,
+                        &name,
+                        SkipReason::CopyError,
+                        Some(e.to_string()),
+                    );
+                    continue;
+                }
+                (file, actual_len, Some(actual_sha))
+            }
+            None => {
+                if let Some(r) = check_turn_quota(result.copied.len(), total_bytes, change.size) {
+                    skip(&mut result, &name, r, None);
+                    continue;
+                }
+                let (file, open_len) =
+                    match open_source_nofollow(root_dir, &name, &guard, MAX_RESULT_FILE_BYTES) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let (r, d) = map_open_err(err);
+                            skip(&mut result, &name, r, d);
+                            continue;
+                        }
+                    };
+                (file, open_len, None)
+            }
+        };
+
+        if let Some(r) = check_turn_quota(result.copied.len(), total_bytes, expected_len) {
             skip(&mut result, &name, r, None);
             continue;
         }
-        let open = open_source_nofollow(&canon_root, &name, &guard, MAX_RESULT_FILE_BYTES);
-        let mut src = match open {
-            Ok((file, _)) => file,
-            Err(err) => {
-                let (r, d) = map_open_err(err);
+        let free = match ensure_free_space(&mut free_state, disk_guard, data_dir, session_id) {
+            Ok(avail) => avail,
+            Err((r, d)) => {
                 skip(&mut result, &name, r, d);
                 continue;
             }
         };
-        let (canon_data, results_dir) =
-            match dir_state.get_or_insert_with(|| ensure_results_dir(data_dir, session_id)) {
-                Ok(pair) => (pair.0.clone(), pair.1.clone()),
-                Err((r, d)) => {
-                    skip(&mut result, &name, *r, Some(d.clone()));
-                    continue;
-                }
-            };
+        if free < MIN_FREE_DISK_BYTES.saturating_add(expected_len) {
+            skip(&mut result, &name, SkipReason::LowDiskSpace, None);
+            continue;
+        }
+
         let mut key_hasher = Sha256::new();
         key_hasher.update(format!("{session_id}\0{turn_key}\0{name}").as_bytes());
         let stored = format!("{}.{ext}", finish_sha256_hex(key_hasher));
@@ -216,12 +255,26 @@ pub(crate) fn copy_changed_files_with_home(
             skip(&mut result, &name, SkipReason::UnsafePath, None);
             continue;
         }
-        let tmp_path = results_dir.join(format!(
+
+        let results_dir = match dir_state
+            .get_or_insert_with(|| ensure_results_dir_pinned(data_dir, session_id))
+        {
+            Ok(dir) => Arc::clone(dir),
+            Err((r, d)) => {
+                skip(&mut result, &name, *r, Some(d.clone()));
+                continue;
+            }
+        };
+        if result.results_dir.is_none() {
+            result.results_dir = Some(Arc::clone(&results_dir));
+        }
+
+        let tmp_name = format!(
             ".tmp-{}-{}-{seq}.part",
             std::process::id(),
             uuid::Uuid::new_v4().simple()
-        ));
-        let (mut tmp, tmp_guard) = match create_temp_file(&tmp_path) {
+        );
+        let (mut tmp, tmp_guard) = match create_temp_file(&results_dir, &tmp_name) {
             Ok(pair) => pair,
             Err(e) => {
                 skip(
@@ -233,56 +286,97 @@ pub(crate) fn copy_changed_files_with_home(
                 continue;
             }
         };
-        let prev = change.previous_sha256.as_deref();
-        let (bytes, sha256) = match copy_stream(&mut src, &mut tmp, total_bytes, free, prev) {
-            Ok(Some(pair)) => pair,
-            Ok(None) => {
-                drop(tmp);
-                continue;
-            }
+        let (bytes, sha256) = match copy_stream(&mut src, &mut tmp, total_bytes, free) {
+            Ok(pair) => pair,
             Err((r, d)) => {
                 drop(tmp);
                 skip(&mut result, &name, r, d);
                 continue;
             }
         };
-        if !quota && let Some(r) = check_limits(result.copied.len(), total_bytes, free, bytes, true)
+        if let Some(ref exp_sha) = expected_sha
+            && &sha256 != exp_sha
         {
             drop(tmp);
-            skip(&mut result, &name, r, None);
+            skip(
+                &mut result,
+                &name,
+                SkipReason::CopyError,
+                Some("source changed during copy".to_string()),
+            );
             continue;
         }
-        let commit = tmp
+        let commit_meta = tmp
             .flush()
             .and_then(|()| tmp.sync_all())
-            .map_err(|e| (SkipReason::CopyError, e.to_string()))
-            .and_then(|()| {
+            .and_then(|()| tmp.metadata())
+            .map_err(|e| (SkipReason::CopyError, e.to_string()));
+        let (stored_dev, stored_ino) = match commit_meta {
+            Ok(meta) => file_dev_ino(&meta),
+            Err((r, d)) => {
                 drop(tmp);
-                verify_dir_safe(&results_dir, &canon_data, session_id)?;
-                fs::rename(&tmp_path, results_dir.join(&stored))
-                    .map_err(|e| (SkipReason::CopyError, e.to_string()))
-            });
-        if let Err((r, d)) = commit {
-            skip(&mut result, &name, r, Some(d));
-            continue;
+                skip(&mut result, &name, r, Some(d));
+                continue;
+            }
+        };
+        drop(tmp);
+
+        match rename_child_noreplace(&results_dir, &tmp_name, &stored) {
+            Ok(RenameNoReplaceOutcome::Renamed) => {
+                tmp_guard.disarm();
+                total_bytes = total_bytes.saturating_add(bytes);
+                if let Some(Ok(avail)) = free_state.as_mut() {
+                    *avail = avail.saturating_sub(bytes);
+                }
+                result.copied.push(CopiedFile {
+                    kind: artifact_kind_for_name(&name),
+                    media_type: media_type_for_name(&name),
+                    name,
+                    rel_path,
+                    size_bytes: bytes,
+                    sha256,
+                    stored_name: stored,
+                    newly_created: true,
+                    stored_dev,
+                    stored_ino,
+                });
+            }
+            Ok(RenameNoReplaceOutcome::AlreadyExists) => {
+                drop(tmp_guard);
+                match inspect_existing_result(&results_dir, &stored, MAX_RESULT_FILE_BYTES) {
+                    Ok((existing_len, existing_sha, ex_dev, ex_ino)) => {
+                        result.copied.push(CopiedFile {
+                            kind: artifact_kind_for_name(&name),
+                            media_type: media_type_for_name(&name),
+                            name,
+                            rel_path,
+                            size_bytes: existing_len,
+                            sha256: existing_sha,
+                            stored_name: stored,
+                            newly_created: false,
+                            stored_dev: ex_dev,
+                            stored_ino: ex_ino,
+                        });
+                    }
+                    Err((r, d)) => skip(&mut result, &name, r, d),
+                }
+            }
+            Err(e) => {
+                skip(
+                    &mut result,
+                    &name,
+                    SkipReason::CopyError,
+                    Some(e.to_string()),
+                );
+            }
         }
-        tmp_guard.disarm();
-        total_bytes = total_bytes.saturating_add(bytes);
-        free = free.saturating_sub(bytes);
-        result.copied.push(CopiedFile {
-            kind: artifact_kind_for_name(&name),
-            media_type: media_type_for_name(&name),
-            name,
-            rel_path,
-            size_bytes: bytes,
-            sha256,
-        });
     }
     result
 }
 
 struct TempFileGuard {
-    path: PathBuf,
+    dir: Arc<PinnedDir>,
+    name: String,
     active: bool,
 }
 impl TempFileGuard {
@@ -293,9 +387,68 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = fs::remove_file(&self.path);
+            let _ = unlink_child_temp(&self.dir, &self.name);
         }
     }
+}
+
+fn ensure_free_space(
+    free_state: &mut Option<Result<u64, (SkipReason, Option<String>)>>,
+    disk_guard: &DiskGuard,
+    data_dir: &Path,
+    session_id: &str,
+) -> Result<u64, (SkipReason, Option<String>)> {
+    let entry = free_state.get_or_insert_with(|| {
+        let hint = data_dir.join("artifacts").join(session_id).join("results");
+        match disk_guard.available_bytes(nearest_existing_dir(&hint, data_dir)) {
+            Ok(avail) if avail >= MIN_FREE_DISK_BYTES => Ok(avail),
+            Ok(_) => Err((SkipReason::LowDiskSpace, None)),
+            Err(err) => Err((SkipReason::DiskSpaceCheckFailed, Some(err))),
+        }
+    });
+    entry.clone()
+}
+
+fn inspect_existing_result(
+    results_dir: &PinnedDir,
+    stored_name: &str,
+    max_bytes: u64,
+) -> Result<(u64, String, u64, u64), CopyFailure> {
+    let mut file = match open_child_file_readonly_nofollow(results_dir, stored_name) {
+        Ok(file) => file,
+        Err(err) if is_eloop_error(&err) => return Err((SkipReason::UnsafePath, None)),
+        Err(err) => return Err((SkipReason::CopyError, Some(err.to_string()))),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| (SkipReason::CopyError, Some(e.to_string())))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || !is_nlink_single(&meta) {
+        return Err((SkipReason::UnsafePath, None));
+    }
+    let (dev, ino) = file_dev_ino(&meta);
+    let (len, sha) = hash_file_bounded(&mut file, max_bytes)?;
+    Ok((len, sha, dev, ino))
+}
+
+fn hash_file_bounded(file: &mut File, max_bytes: u64) -> Result<(u64, String), CopyFailure> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; COPY_CHUNK_BYTES];
+    let mut read_total: u64 = 0;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err((SkipReason::CopyError, Some(e.to_string()))),
+        };
+        let next = read_total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if next > max_bytes {
+            return Err((SkipReason::FileTooLarge, None));
+        }
+        hasher.update(&buf[..n]);
+        read_total = next;
+    }
+    Ok((read_total, finish_sha256_hex(hasher)))
 }
 
 fn map_open_err(err: OpenSourceError) -> (SkipReason, Option<String>) {
@@ -307,19 +460,15 @@ fn map_open_err(err: OpenSourceError) -> (SkipReason, Option<String>) {
     }
 }
 
-fn check_limits(count: usize, total: u64, free: u64, size: u64, quota: bool) -> Option<SkipReason> {
+fn check_turn_quota(count: usize, total: u64, size: u64) -> Option<SkipReason> {
     if size > MAX_RESULT_FILE_BYTES {
-        return Some(SkipReason::FileTooLarge);
-    }
-    if !quota {
-        return None;
-    }
-    if count >= MAX_RESULT_FILES_PER_TURN {
+        Some(SkipReason::FileTooLarge)
+    } else if count >= MAX_RESULT_FILES_PER_TURN {
         Some(SkipReason::TurnFileCountLimit)
     } else if total.saturating_add(size) > MAX_RESULT_TOTAL_BYTES_PER_TURN {
         Some(SkipReason::TurnTotalSizeLimit)
     } else {
-        (free < MIN_FREE_DISK_BYTES.saturating_add(size)).then_some(SkipReason::LowDiskSpace)
+        None
     }
 }
 
@@ -358,68 +507,39 @@ fn nearest_existing_dir<'a>(candidate: &'a Path, fallback: &'a Path) -> &'a Path
         })
 }
 
-fn ensure_results_dir(
+fn ensure_results_dir_pinned(
     data_dir: &Path,
     session_id: &str,
-) -> Result<(PathBuf, PathBuf), (SkipReason, String)> {
+) -> Result<Arc<PinnedDir>, (SkipReason, String)> {
     if !data_dir.exists() {
-        fs::create_dir_all(data_dir)
+        std::fs::create_dir_all(data_dir)
             .map_err(|e| (SkipReason::CopyError, format!("create data dir: {e}")))?;
     }
-    let canon_data = fs::canonicalize(data_dir)
-        .map_err(|e| (SkipReason::CopyError, format!("canonicalize data dir: {e}")))?;
-    let mut cur = canon_data.clone();
+    let data_pin = open_pinned_dir(data_dir)
+        .map_err(|e| (SkipReason::UnsafePath, format!("pin data dir: {e}")))?;
+    let mut cur = data_pin;
     for seg in ["artifacts", session_id, "results"] {
-        cur.push(seg);
-        if matches!(fs::symlink_metadata(&cur), Err(e) if e.kind() == ErrorKind::NotFound) {
-            match fs::create_dir(&cur) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(e) => return Err((SkipReason::CopyError, format!("create results dir: {e}"))),
-            }
-        }
-        let meta = fs::symlink_metadata(&cur)
-            .map_err(|e| (SkipReason::CopyError, format!("inspect results dir: {e}")))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err((
-                SkipReason::UnsafePath,
-                "results dir is symlink or non-dir".to_string(),
-            ));
-        }
+        cur = ensure_child_dir_0700(&cur, seg).map_err(|e| {
+            let reason = if is_eloop_error(&e) || e.kind() == ErrorKind::InvalidInput {
+                SkipReason::UnsafePath
+            } else {
+                SkipReason::CopyError
+            };
+            (reason, format!("ensure results dir {seg}: {e}"))
+        })?;
     }
-    verify_dir_safe(&cur, &canon_data, session_id)?;
-    Ok((canon_data, cur))
+    set_dir_mode_0700(&cur)
+        .map_err(|e| (SkipReason::CopyError, format!("chmod results dir: {e}")))?;
+    Ok(Arc::new(cur))
 }
 
-fn verify_dir_safe(
-    results_dir: &Path,
-    canon_data: &Path,
-    session_id: &str,
-) -> Result<(), (SkipReason, String)> {
-    let meta = fs::symlink_metadata(results_dir)
-        .map_err(|e| (SkipReason::UnsafePath, format!("results dir changed: {e}")))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err((SkipReason::UnsafePath, "results dir replaced".to_string()));
-    }
-    let canon_results = fs::canonicalize(results_dir)
-        .map_err(|e| (SkipReason::UnsafePath, format!("resolve results dir: {e}")))?;
-    if canon_results
-        != canon_data
-            .join("artifacts")
-            .join(session_id)
-            .join("results")
-    {
-        return Err((SkipReason::UnsafePath, "results dir escaped".to_string()));
-    }
-    Ok(())
-}
-
-fn create_temp_file(temp_path: &Path) -> std::io::Result<(File, TempFileGuard)> {
-    let file = create_new_private_nofollow(temp_path)?;
+fn create_temp_file(dir: &Arc<PinnedDir>, name: &str) -> std::io::Result<(File, TempFileGuard)> {
+    let file = create_new_child_file_0600(dir, name)?;
     Ok((
         file,
         TempFileGuard {
-            path: temp_path.to_path_buf(),
+            dir: Arc::clone(dir),
+            name: name.to_string(),
             active: true,
         },
     ))
@@ -432,8 +552,7 @@ fn copy_stream(
     dst: &mut File,
     total_bytes: u64,
     free: u64,
-    prev_sha: Option<&str>,
-) -> Result<Option<(u64, String)>, CopyFailure> {
+) -> Result<(u64, String), CopyFailure> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; COPY_CHUNK_BYTES];
     let mut copied: u64 = 0;
@@ -445,20 +564,25 @@ fn copy_stream(
             Err(e) => return Err((SkipReason::CopyError, Some(e.to_string()))),
         };
         let next = copied.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        if let Some(r) = check_limits(0, total_bytes, free, next, prev_sha.is_none()) {
+        if let Some(r) = check_turn_quota(0, total_bytes, next) {
             return Err((r, None));
+        }
+        if free < MIN_FREE_DISK_BYTES.saturating_add(next) {
+            return Err((SkipReason::LowDiskSpace, None));
         }
         dst.write_all(&buf[..n])
             .map_err(|e| (SkipReason::CopyError, Some(e.to_string())))?;
         hasher.update(&buf[..n]);
         copied = next;
     }
-    let hex = finish_sha256_hex(hasher);
-    Ok((prev_sha != Some(hex.as_str())).then_some((copied, hex)))
+    Ok((copied, finish_sha256_hex(hasher)))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
     use super::*;
     use crate::turn_results::workdir_scan::ChangeKind;
 
@@ -503,17 +627,19 @@ mod tests {
             fs::write(workdir.join(&name), b"ok").expect("doc");
             changes.push(added(&name, 2));
         }
+        let root_pin = open_pinned_dir(&workdir).expect("pin workdir");
         let low = DiskGuard::new();
         low.set_override_free_bytes(Some(MIN_FREE_DISK_BYTES - 1));
         let home = home_dir.to_str();
         let low_res =
-            copy_changed_files_with_home(&workdir, &data_dir, home, "s-low", "t1", &changes, &low);
+            copy_changed_files_with_root(&root_pin, &data_dir, home, "s-low", "t1", &changes, &low);
         assert!(low_res.copied.is_empty() && low_res.skipped.len() == changes.len());
         assert!(low_res.notice_message().expect("low").contains("2GB"));
+        assert!(!data_dir.join("artifacts").exists());
         let ok = DiskGuard::new();
         ok.set_override_free_bytes(Some(MIN_FREE_DISK_BYTES + 10 * 1024 * 1024));
         let res =
-            copy_changed_files_with_home(&workdir, &data_dir, home, "s-ok", "t1", &changes, &ok);
+            copy_changed_files_with_root(&root_pin, &data_dir, home, "s-ok", "t1", &changes, &ok);
         assert_eq!(res.copied.len(), MAX_RESULT_FILES_PER_TURN);
         assert!(
             res.skipped
@@ -530,6 +656,16 @@ mod tests {
                 .iter()
                 .any(|s| s.reason == SkipReason::TurnFileCountLimit)
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(data_dir.join("artifacts/s-ok/results"))
+                .expect("results meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -546,15 +682,84 @@ mod tests {
         fs::write(&target, b"safe").expect("safe");
         fs::remove_file(&target).expect("remove");
         std::os::unix::fs::symlink(&outside, &target).expect("symlink");
+        let root_pin = open_pinned_dir(&workdir).expect("pin");
         let ok = DiskGuard::new();
         ok.set_override_free_bytes(Some(MIN_FREE_DISK_BYTES + 10 * 1024 * 1024));
         let list = [added("report.md", 4)];
         let home = home_dir.to_str();
         let res =
-            copy_changed_files_with_home(&workdir, &data_dir, home, "s-sym", "t1", &list, &ok);
+            copy_changed_files_with_root(&root_pin, &data_dir, home, "s-sym", "t1", &list, &ok);
         assert!(res.copied.is_empty() && res.skipped.len() == 1);
         assert_eq!(res.skipped[0].reason, SkipReason::UnsafePath);
         assert!(!data_dir.join("artifacts").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copy_never_overwrites_existing_result_and_skips_unchanged_before_dir_create() {
+        let base = temp_root("noreplace");
+        let (workdir, data_dir, home_dir) = (base.join("w"), base.join("d"), base.join("h"));
+        for d in [&workdir, &data_dir, &home_dir] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        let target = workdir.join("note.md");
+        fs::write(&target, b"first").expect("write first");
+        let mut h = Sha256::new();
+        h.update(b"first");
+        let first_sha = finish_sha256_hex(h);
+        let root_pin = open_pinned_dir(&workdir).expect("pin");
+        let home = home_dir.to_str();
+
+        let low = DiskGuard::new();
+        low.set_override_free_bytes(Some(MIN_FREE_DISK_BYTES - 1));
+        let unchanged = [ChangedFile {
+            name: "note.md".to_string(),
+            size: 5,
+            mtime: None,
+            kind: ChangeKind::Modified,
+            previous_sha256: Some(first_sha.clone()),
+        }];
+        let unch_res =
+            copy_changed_files_with_root(&root_pin, &data_dir, home, "s1", "t1", &unchanged, &low);
+        assert!(unch_res.copied.is_empty() && unch_res.skipped.is_empty());
+        assert!(!data_dir.join("artifacts").exists());
+
+        let ok = DiskGuard::new();
+        ok.set_override_free_bytes(Some(MIN_FREE_DISK_BYTES + 10 * 1024 * 1024));
+        let first_res = copy_changed_files_with_root(
+            &root_pin,
+            &data_dir,
+            home,
+            "s1",
+            "t1",
+            &[added("note.md", 5)],
+            &ok,
+        );
+        assert_eq!(first_res.copied.len(), 1);
+        assert!(first_res.copied[0].newly_created);
+
+        fs::write(&target, b"second-content").expect("overwrite src");
+        let second_res = copy_changed_files_with_root(
+            &root_pin,
+            &data_dir,
+            home,
+            "s1",
+            "t1",
+            &[added("note.md", 14)],
+            &ok,
+        );
+        assert_eq!(second_res.copied.len(), 1);
+        assert!(!second_res.copied[0].newly_created);
+        assert_eq!(second_res.copied[0].sha256, first_sha);
+        let on_disk = fs::read(data_dir.join(&first_res.copied[0].rel_path)).expect("read stored");
+        assert_eq!(on_disk, b"first");
+
+        cleanup_newly_created_files(second_res.results_dir.as_deref(), &second_res.copied);
+        assert!(data_dir.join(&first_res.copied[0].rel_path).exists());
+
+        cleanup_newly_created_files(first_res.results_dir.as_deref(), &first_res.copied);
+        assert!(!data_dir.join(&first_res.copied[0].rel_path).exists());
+
         let _ = fs::remove_dir_all(&base);
     }
 }
