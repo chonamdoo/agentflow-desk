@@ -2425,6 +2425,21 @@ mod cds_denied_path_tests {
                 scope
             ));
             assert!(is_cds_denied_path(
+                &Method::PUT,
+                "/api/mcp-marketplace/installs/inst-1/oauth/token",
+                scope
+            ));
+            assert!(is_cds_denied_path(
+                &Method::POST,
+                "/api/mcp-marketplace/installs/inst-1/oauth/token",
+                scope
+            ));
+            assert!(is_cds_denied_path(
+                &Method::POST,
+                "/api/mcp-marketplace/installs/inst-1/oauth/refresh",
+                scope
+            ));
+            assert!(is_cds_denied_path(
                 &Method::DELETE,
                 "/api/mcp-marketplace/installs/inst-1",
                 scope
