@@ -556,6 +556,248 @@ pub struct StartSideChatResponse {
     pub session_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionCheckCommand {
+    pub command: String,
+    #[serde(default)]
+    pub timeout_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionChecksConfig {
+    #[serde(default)]
+    pub commands: Vec<CompletionCheckCommand>,
+    #[serde(default)]
+    pub until_pass: Option<bool>,
+    #[serde(default)]
+    pub max_rounds: Option<u32>,
+}
+
+fn deserialize_optional_session_checks<'de, D>(
+    deserializer: D,
+) -> Result<Option<SessionChecksConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    let Some(Value::Object(obj)) = raw else {
+        return Ok(None);
+    };
+    let commands = obj
+        .get("commands")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    let item = entry.as_object()?;
+                    let command = item.get("command").and_then(Value::as_str)?.trim();
+                    (!command.is_empty()).then(|| CompletionCheckCommand {
+                        command: command.to_string(),
+                        timeout_sec: item.get("timeoutSec").and_then(Value::as_u64),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let until_pass = obj.get("untilPass").and_then(Value::as_bool);
+    let max_rounds = obj
+        .get("maxRounds")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    Ok(Some(SessionChecksConfig {
+        commands,
+        until_pass,
+        max_rounds,
+    }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionCheckTone {
+    Passed,
+    Failed,
+    Active,
+    NotRun,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionCheckFailure {
+    pub index: u64,
+    pub command: String,
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    #[serde(default)]
+    pub timed_out: bool,
+    #[serde(default)]
+    pub log_tail_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletionCheckItem {
+    pub chain_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub origin_turn_id: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub stopped_by: Option<String>,
+    #[serde(default)]
+    pub stop_detail: Option<String>,
+    #[serde(default)]
+    pub returned_count: u64,
+    #[serde(default)]
+    pub max_returns: u64,
+    #[serde(default)]
+    pub commands_hash: Option<String>,
+    #[serde(default)]
+    pub failures: Vec<CompletionCheckFailure>,
+    #[serde(default)]
+    pub auto_turn_ids: Vec<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+const KNOWN_COMPLETION_CHECK_REASONS: &[&str] = &[
+    "limit_reached",
+    "no_progress",
+    "retry_unavailable",
+    "stopped",
+    "interrupted",
+    "approval_required",
+    "remote_host",
+    "check_error",
+];
+
+const KNOWN_COMPLETION_CHECK_STOPPED_BY: &[&str] = &[
+    "user_message",
+    "cancel",
+    "estop",
+    "project_paused",
+    "provider_disabled",
+    "usage_limit",
+    "policy_denied",
+    "approval_changed",
+    "feature_disabled",
+];
+
+impl CompletionCheckItem {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let kind = obj.get("kind").and_then(Value::as_str)?;
+        if !kind.trim().eq_ignore_ascii_case("completion_check") {
+            return None;
+        }
+        let non_empty = |key: &str| {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let chain_id = non_empty("chainId").or_else(|| non_empty("id"))?;
+        let failures = obj
+            .get("failures")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .enumerate()
+                    .filter_map(|(pos, entry)| {
+                        let f = entry.as_object()?;
+                        let command = f
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        Some(CompletionCheckFailure {
+                            index: f.get("index").and_then(Value::as_u64).unwrap_or(pos as u64),
+                            command,
+                            exit_code: f.get("exitCode").and_then(Value::as_i64),
+                            timed_out: f.get("timedOut").and_then(Value::as_bool).unwrap_or(false),
+                            log_tail_bytes: f.get("logTailBytes").and_then(Value::as_u64),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let auto_turn_ids = obj
+            .get("autoTurnIds")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|entry| {
+                        entry
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self {
+            chain_id,
+            session_id: non_empty("sessionId"),
+            project_id: non_empty("projectId"),
+            origin_turn_id: non_empty("originTurnId"),
+            state: non_empty("state"),
+            status: non_empty("status"),
+            reason: non_empty("reason"),
+            stopped_by: non_empty("stoppedBy"),
+            stop_detail: non_empty("stopDetail"),
+            returned_count: obj
+                .get("returnedCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            max_returns: obj.get("maxReturns").and_then(Value::as_u64).unwrap_or(3),
+            commands_hash: non_empty("commandsHash"),
+            failures,
+            auto_turn_ids,
+            updated_at: non_empty("updatedAt"),
+        })
+    }
+
+    pub fn tone(&self) -> CompletionCheckTone {
+        if self
+            .reason
+            .as_deref()
+            .is_some_and(|r| !KNOWN_COMPLETION_CHECK_REASONS.contains(&r))
+        {
+            return CompletionCheckTone::NotRun;
+        }
+        if self
+            .stopped_by
+            .as_deref()
+            .is_some_and(|s| !KNOWN_COMPLETION_CHECK_STOPPED_BY.contains(&s))
+        {
+            return CompletionCheckTone::NotRun;
+        }
+        match self.state.as_deref() {
+            Some("reported") => match self.status.as_deref() {
+                Some("passed") => CompletionCheckTone::Passed,
+                Some("failed") => CompletionCheckTone::Failed,
+                _ => CompletionCheckTone::NotRun,
+            },
+            Some("check_pending" | "check_running" | "retry_queued" | "retry_running") => {
+                CompletionCheckTone::Active
+            }
+            _ => CompletionCheckTone::NotRun,
+        }
+    }
+}
+
 /// Agent session entry in `Snapshot.sessions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -606,6 +848,12 @@ pub struct Session {
     pub archived_at: Option<String>,
     #[serde(default)]
     pub af_run: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_session_checks",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub checks: Option<SessionChecksConfig>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -1722,6 +1970,125 @@ mod tests {
             let session: Session = serde_json::from_value(payload).expect("unrelated role");
             assert_eq!(session.role, role);
             assert_eq!(session.af_run, None);
+        }
+    }
+
+    #[test]
+    fn completion_check_item_decodes_passed_failed_not_run_and_tolerates_extra_fields() {
+        let passed = CompletionCheckItem::from_value(&json!({
+            "id": "cc-1",
+            "kind": "completion_check",
+            "chainId": "cc-1",
+            "sessionId": "s-1",
+            "projectId": "p-1",
+            "originTurnId": "t-1",
+            "state": "reported",
+            "status": "passed",
+            "reason": null,
+            "stoppedBy": null,
+            "stopDetail": null,
+            "returnedCount": 0,
+            "maxReturns": 3,
+            "failures": [],
+            "autoTurnIds": [],
+            "updatedAt": "2026-12-27T05:00:00Z",
+            "futureField": { "nested": true }
+        }))
+        .expect("passed item");
+        assert_eq!(passed.tone(), CompletionCheckTone::Passed);
+        assert_eq!(passed.chain_id, "cc-1");
+        assert!(passed.failures.is_empty());
+
+        let failed = CompletionCheckItem::from_value(&json!({
+            "kind": "completion_check",
+            "chainId": "cc-2",
+            "state": "reported",
+            "status": "failed",
+            "reason": "limit_reached",
+            "returnedCount": 3,
+            "maxReturns": 3,
+            "failures": [
+                { "index": 0, "command": "cargo test", "exitCode": 101, "timedOut": false, "logTailBytes": 420 },
+                {},
+                7
+            ],
+            "autoTurnIds": ["t-2", " ", "t-3"],
+            "extra": "ignored"
+        }))
+        .expect("failed item");
+        assert_eq!(failed.tone(), CompletionCheckTone::Failed);
+        assert_eq!(failed.failures.len(), 1);
+        assert_eq!(failed.failures[0].command, "cargo test");
+        assert_eq!(failed.failures[0].exit_code, Some(101));
+        assert_eq!(failed.auto_turn_ids, vec!["t-2", "t-3"]);
+
+        let not_run = CompletionCheckItem::from_value(&json!({
+            "kind": "completion_check",
+            "chainId": "cc-3",
+            "state": "reported",
+            "status": "not_run",
+            "reason": "approval_required",
+            "autoTurnIds": null
+        }))
+        .expect("not_run item");
+        assert_eq!(not_run.tone(), CompletionCheckTone::NotRun);
+        assert_eq!(not_run.reason.as_deref(), Some("approval_required"));
+        assert!(not_run.auto_turn_ids.is_empty());
+
+        for unknown in [
+            json!({ "kind": "completion_check", "chainId": "cc-u1", "state": "future_state" }),
+            json!({ "kind": "completion_check", "chainId": "cc-u2", "state": "reported", "status": "future_status" }),
+            json!({ "kind": "completion_check", "chainId": "cc-u3", "state": "reported", "status": "passed", "reason": "future_reason" }),
+            json!({ "kind": "completion_check", "chainId": "cc-u4", "state": "reported", "status": "failed", "reason": "stopped", "stoppedBy": "future_stop" }),
+        ] {
+            let item = CompletionCheckItem::from_value(&unknown).expect("unknown degrades");
+            assert_eq!(item.tone(), CompletionCheckTone::NotRun, "{unknown}");
+        }
+
+        assert_eq!(
+            CompletionCheckItem::from_value(&json!({ "kind": "todo_list", "id": "t-1" })),
+            None
+        );
+        assert_eq!(
+            CompletionCheckItem::from_value(&json!({ "kind": "completion_check" })),
+            None
+        );
+    }
+
+    #[test]
+    fn session_checks_decode_leniently_for_present_absent_null_and_unknown_shapes() {
+        let present: Session = serde_json::from_value(json!({
+            "id": "s-cc-1",
+            "projectId": "p-1",
+            "role": "agent",
+            "status": "idle",
+            "checks": {
+                "commands": [
+                    { "command": "cargo test", "timeoutSec": 120, "extra": 1 },
+                    { "command": "  " },
+                    42
+                ],
+                "untilPass": true,
+                "maxRounds": 2,
+                "futureKey": true
+            }
+        }))
+        .expect("session with checks");
+        let checks = present.checks.expect("checks config");
+        assert_eq!(checks.commands.len(), 1);
+        assert_eq!(checks.commands[0].command, "cargo test");
+        assert_eq!(checks.commands[0].timeout_sec, Some(120));
+        assert_eq!(checks.until_pass, Some(true));
+        assert_eq!(checks.max_rounds, Some(2));
+
+        for raw in [
+            json!({ "id": "s-a", "status": "idle" }),
+            json!({ "id": "s-b", "status": "idle", "checks": null }),
+            json!({ "id": "s-c", "status": "idle", "checks": [] }),
+            json!({ "id": "s-d", "status": "idle", "checks": "bad" }),
+        ] {
+            let session: Session = serde_json::from_value(raw).expect("lenient session checks");
+            assert_eq!(session.checks, None);
         }
     }
 }

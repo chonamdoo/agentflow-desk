@@ -54,6 +54,7 @@ use session_tool_approvals::{
     is_tool_approval_item,
 };
 
+use crate::completion_check;
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState,
     ComposerSendButton, ComposerToolHost, CursorBlink, add_composer_attachments,
@@ -201,6 +202,7 @@ pub enum ThreadRoleKind {
     HookSummary,
     Error,
     TodoList(Arc<TodoList>),
+    CompletionCheck(Arc<desk_protocol::CompletionCheckItem>),
     Other,
 }
 
@@ -2465,6 +2467,8 @@ pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub display_lang: crate::ui_components::nara::NaraDisplayLang,
+    pub completion_checks_available: bool,
+    pub session_completion_check_usage: Option<desk_protocol::SessionCheckUsageSummary>,
     pub show_header: bool,
     pub new_task_draft: bool,
     pub new_task_project_name: Option<String>,
@@ -2713,6 +2717,8 @@ impl ThreadPane {
             focus_handle: cx.focus_handle().tab_stop(true),
             theme_mode: ThemeMode::Dark,
             display_lang: crate::ui_components::nara::NaraDisplayLang::Ko,
+            completion_checks_available: false,
+            session_completion_check_usage: None,
             show_header: false,
             new_task_draft: false,
             new_task_project_name: None,
@@ -4396,6 +4402,28 @@ impl ThreadPane {
             changed = true;
         }
         if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn set_completion_checks_available(&mut self, available: bool, cx: &mut Context<Self>) {
+        if self.completion_checks_available == available {
+            return;
+        }
+        self.completion_checks_available = available;
+        let count = visible_thread_item_count_for(&self.items, available);
+        self.list_state.reset(count);
+        self.sync_search_list();
+        cx.notify();
+    }
+
+    pub fn set_session_completion_check_usage(
+        &mut self,
+        usage: Option<desk_protocol::SessionCheckUsageSummary>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_completion_check_usage != usage {
+            self.session_completion_check_usage = usage;
             cx.notify();
         }
     }
@@ -6582,10 +6610,11 @@ impl ThreadPane {
         let Some(id) = self.unread_message_id.take() else {
             return false;
         };
+        let show_cc = self.completion_checks_available;
         if let Some(ix) = self
             .items
             .iter()
-            .filter(|item| is_visible_thread_item(item))
+            .filter(|item| is_visible_thread_item_for(item, show_cc))
             .position(|item| item.id == id)
         {
             self.list_state.splice(ix..ix + 1, 1);
@@ -6628,7 +6657,11 @@ impl ThreadPane {
                 });
             }
             if items_changed && let Some(state) = &self.search_list_state {
-                let matches = search_matching_thread_indices(&items, self.search_composer.text());
+                let matches = search_matching_thread_indices_for(
+                    &items,
+                    self.search_composer.text(),
+                    self.completion_checks_available,
+                );
                 update_thread_list(
                     state,
                     self.search_match_indices.iter().map(|&ix| &self.items[ix]),
@@ -6661,12 +6694,15 @@ impl ThreadPane {
                     .map(|item| item.id.clone());
             }
             if items_changed {
+                let show_cc = self.completion_checks_available;
                 update_thread_list(
                     &self.list_state,
                     self.items
                         .iter()
-                        .filter(|item| is_visible_thread_item(item)),
-                    items.iter().filter(|item| is_visible_thread_item(item)),
+                        .filter(|item| is_visible_thread_item_for(item, show_cc)),
+                    items
+                        .iter()
+                        .filter(|item| is_visible_thread_item_for(item, show_cc)),
                 );
             }
         }
@@ -6786,8 +6822,10 @@ impl ThreadPane {
             self.expanded_file_records.insert(id.to_owned());
         }
         if self.is_search_filtering() {
-            // The full transcript shares expansion state, not the search viewport's indices.
-            let ix = visible_thread_item_count(&self.items[..orig_ix]);
+            let ix = visible_thread_item_count_for(
+                &self.items[..orig_ix],
+                self.completion_checks_available,
+            );
             let anchor = self.list_state.logical_scroll_top();
             self.list_state.splice(ix..ix + 1, 1);
             if anchor.item_ix == ix {
@@ -6824,7 +6862,10 @@ impl ThreadPane {
             self.collapsed_inline_reports.insert(id.to_owned());
         }
         if self.is_search_filtering() {
-            let ix = visible_thread_item_count(&self.items[..orig_ix]);
+            let ix = visible_thread_item_count_for(
+                &self.items[..orig_ix],
+                self.completion_checks_available,
+            );
             let anchor = self.list_state.logical_scroll_top();
             self.list_state.splice(ix..ix + 1, 1);
             if anchor.item_ix == ix {
@@ -6857,7 +6898,7 @@ impl ThreadPane {
         if self.is_search_filtering() {
             self.search_match_indices.len()
         } else {
-            visible_thread_item_count(&self.items)
+            visible_thread_item_count_for(&self.items, self.completion_checks_available)
         }
     }
 
@@ -6865,9 +6906,10 @@ impl ThreadPane {
         if self.is_search_filtering() {
             let orig_ix = *self.search_match_indices.get(visible_ix)?;
             let item = self.items.get(orig_ix)?;
-            is_visible_thread_item(item).then_some((orig_ix, item))
+            is_visible_thread_item_for(item, self.completion_checks_available)
+                .then_some((orig_ix, item))
         } else {
-            visible_thread_item_at(&self.items, visible_ix)
+            visible_thread_item_at_for(&self.items, visible_ix, self.completion_checks_available)
         }
     }
 
@@ -6878,7 +6920,11 @@ impl ThreadPane {
             self.search_list_state = None;
             return;
         }
-        self.search_match_indices = search_matching_thread_indices(&self.items, query);
+        self.search_match_indices = search_matching_thread_indices_for(
+            &self.items,
+            query,
+            self.completion_checks_available,
+        );
         let count = self.search_match_indices.len();
         if let Some(state) = &self.search_list_state {
             state.reset(count);
@@ -7014,6 +7060,11 @@ impl ThreadPane {
         let mut lines = Vec::new();
         for item in &self.items {
             if item.role_kind == ThreadRoleKind::HookSummary {
+                continue;
+            }
+            if matches!(item.role_kind, ThreadRoleKind::CompletionCheck(_))
+                && !self.completion_checks_available
+            {
                 continue;
             }
             let body = item.body.trim();
@@ -9600,7 +9651,8 @@ impl Render for ThreadPane {
         if self.search_open {
             let query = self.search_composer.text().to_string();
             let has_query = !query.trim().is_empty();
-            let visible_total = visible_thread_item_count(&self.items);
+            let visible_total =
+                visible_thread_item_count_for(&self.items, self.completion_checks_available);
             let match_label = if has_query {
                 format!("{}건 일치", self.search_match_indices.len())
             } else {
@@ -9923,6 +9975,8 @@ impl Render for ThreadPane {
                                 workspace_root,
                                 streaming_md_cache,
                                 layout_probe,
+                                display_lang,
+                                completion_check_usage,
                             ) = {
                                 let pane = pane_entity.read(cx);
                                 let pair = pane.visible_item_at(visible_ix);
@@ -9985,6 +10039,8 @@ impl Render for ThreadPane {
                                     pane.workspace_root.clone(),
                                     pane.streaming_md_cache.clone(),
                                     pane.layout_probe.clone(),
+                                    pane.display_lang,
+                                    pane.session_completion_check_usage.clone(),
                                 )
                             };
                             let Some(item) = item_opt else {
@@ -10074,6 +10130,8 @@ impl Render for ThreadPane {
                                 evidence_row,
                                 report_group,
                                 layout_probe.as_ref(),
+                                display_lang,
+                                completion_check_usage.as_ref(),
                             );
                             if show_unread {
                                 div()
@@ -11668,6 +11726,8 @@ fn render_thread_item(
     evidence_row: Option<Div>,
     report_group: Option<Div>,
     layout_probe: Option<&crate::bots_pane::LayoutProbe>,
+    display_lang: crate::ui_components::nara::NaraDisplayLang,
+    completion_check_usage: Option<&desk_protocol::SessionCheckUsageSummary>,
 ) -> AnyElement {
     match &item.role_kind {
         ThreadRoleKind::User => render_user_message(
@@ -11715,6 +11775,15 @@ fn render_thread_item(
         ThreadRoleKind::TodoList(list) => {
             render_todo_row(ix, item, list, palette, pane, layout_probe)
         }
+        ThreadRoleKind::CompletionCheck(check) => render_completion_check_row(
+            ix,
+            item,
+            check,
+            completion_check_usage,
+            display_lang,
+            palette,
+            pane,
+        ),
         ThreadRoleKind::Other => render_other_row(
             ix,
             item,
@@ -11741,6 +11810,39 @@ fn render_todo_row(
         div().w_full().py(px(space::S1U)).child(
             todo_list::render_card(list, palette, layout_probe)
                 .id(("thread-todo", ix))
+                .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    let target = ContextMenuTarget {
+                        position: event.position,
+                        message_text: message_text.clone(),
+                        item_id: item_id.clone(),
+                    };
+                    pane.update(cx, |this, cx| {
+                        this.focus_handle.focus(window);
+                        this.context_menu = Some(target);
+                        cx.notify();
+                    });
+                }),
+        ),
+    )
+    .into_any_element()
+}
+
+fn render_completion_check_row(
+    ix: usize,
+    item: &ThreadItemView,
+    check: &desk_protocol::CompletionCheckItem,
+    usage: Option<&desk_protocol::SessionCheckUsageSummary>,
+    lang: crate::ui_components::nara::NaraDisplayLang,
+    palette: &'static ThemePalette,
+    pane: Entity<ThreadPane>,
+) -> AnyElement {
+    let message_text = completion_check::plain_text(check, lang);
+    let item_id = item.id.clone();
+    centered_reading_row(
+        div().w_full().py(px(space::S1U)).child(
+            completion_check::render_card(check, usage, lang, palette)
+                .id(("thread-completion-check", ix))
                 .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                     cx.stop_propagation();
                     let target = ContextMenuTarget {
@@ -12569,31 +12671,59 @@ fn render_assistant_message(
 }
 
 fn is_visible_thread_item(item: &ThreadItemView) -> bool {
-    !matches!(
-        item.role_kind,
-        ThreadRoleKind::HookSummary | ThreadRoleKind::Tool
-    )
+    is_visible_thread_item_for(item, false)
 }
 
+fn is_visible_thread_item_for(item: &ThreadItemView, show_completion_checks: bool) -> bool {
+    match item.role_kind {
+        ThreadRoleKind::HookSummary | ThreadRoleKind::Tool => false,
+        ThreadRoleKind::CompletionCheck(_) => show_completion_checks,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
 fn visible_thread_item_count(items: &[ThreadItemView]) -> usize {
+    visible_thread_item_count_for(items, false)
+}
+
+fn visible_thread_item_count_for(items: &[ThreadItemView], show_completion_checks: bool) -> usize {
     items
         .iter()
-        .filter(|item| is_visible_thread_item(item))
+        .filter(|item| is_visible_thread_item_for(item, show_completion_checks))
         .count()
 }
 
+#[cfg(test)]
 fn visible_thread_item_at(
     items: &[ThreadItemView],
     visible_ix: usize,
 ) -> Option<(usize, &ThreadItemView)> {
+    visible_thread_item_at_for(items, visible_ix, false)
+}
+
+fn visible_thread_item_at_for(
+    items: &[ThreadItemView],
+    visible_ix: usize,
+    show_completion_checks: bool,
+) -> Option<(usize, &ThreadItemView)> {
     items
         .iter()
         .enumerate()
-        .filter(|(_, item)| is_visible_thread_item(item))
+        .filter(|(_, item)| is_visible_thread_item_for(item, show_completion_checks))
         .nth(visible_ix)
 }
 
+#[cfg(test)]
 fn search_matching_thread_indices(items: &[ThreadItemView], query: &str) -> Vec<usize> {
+    search_matching_thread_indices_for(items, query, false)
+}
+
+fn search_matching_thread_indices_for(
+    items: &[ThreadItemView],
+    query: &str,
+    show_completion_checks: bool,
+) -> Vec<usize> {
     if query.trim().is_empty() {
         return Vec::new();
     }
@@ -12601,7 +12731,7 @@ fn search_matching_thread_indices(items: &[ThreadItemView], query: &str) -> Vec<
         .iter()
         .enumerate()
         .filter(|(_, item)| {
-            is_visible_thread_item(item)
+            is_visible_thread_item_for(item, show_completion_checks)
                 && (matches_chat_search(query, &item.body)
                     || matches_chat_search(query, &item.badge))
         })
@@ -13581,6 +13711,7 @@ pub(crate) fn build_thread_working_card_data(
             ThreadRoleKind::User
             | ThreadRoleKind::HookSummary
             | ThreadRoleKind::TodoList(_)
+            | ThreadRoleKind::CompletionCheck(_)
             | ThreadRoleKind::Other => {}
         }
     }
@@ -18963,6 +19094,55 @@ mod tests {
         ));
         assert!(should_apply_queue_load(seq, seq, Some("s-1"), "s-1"));
         assert!(!should_apply_queue_load(seq, seq, Some("s-2"), "s-1"));
+    }
+
+    #[test]
+    fn completion_checks_stay_hidden_until_capability_is_available() {
+        let check = completion_check::from_item(&serde_json::json!({
+            "kind": "completion_check",
+            "chainId": "cc-gate",
+            "state": "reported",
+            "status": "passed",
+            "returnedCount": 0,
+            "maxReturns": 3
+        }))
+        .expect("check");
+        let items = vec![
+            ThreadItemView {
+                id: "u-1".to_string(),
+                badge: "나".to_string(),
+                role_kind: ThreadRoleKind::User,
+                body: "hello".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+            ThreadItemView {
+                id: "cc-gate".to_string(),
+                badge: "검사 통과".to_string(),
+                role_kind: ThreadRoleKind::CompletionCheck(Arc::new(check)),
+                body: "검사 통과 — 자동 반환 0/3회".to_string(),
+                meta: None,
+                error_summary: None,
+                file_evidence: None,
+                genui_blocks: None,
+            },
+        ];
+
+        assert_eq!(visible_thread_item_count(&items), 1);
+        assert_eq!(visible_thread_item_count_for(&items, false), 1);
+        assert_eq!(visible_thread_item_count_for(&items, true), 2);
+        assert!(visible_thread_item_at_for(&items, 1, false).is_none());
+        assert_eq!(
+            visible_thread_item_at_for(&items, 1, true).map(|(_, it)| it.id.as_str()),
+            Some("cc-gate")
+        );
+        assert!(search_matching_thread_indices_for(&items, "검사", false).is_empty());
+        assert_eq!(
+            search_matching_thread_indices_for(&items, "검사", true),
+            vec![1]
+        );
     }
 }
 

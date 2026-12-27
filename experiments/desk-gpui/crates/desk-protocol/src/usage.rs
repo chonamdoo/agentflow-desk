@@ -474,6 +474,58 @@ impl From<RawUsageReportResponse> for UsageReportResponse {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCheckUsageSummary {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub turns: i64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub unknown_turns: i64,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub usage_status: String,
+    #[serde(default)]
+    pub totals: Option<TokenCountsSummary>,
+}
+
+fn deserialize_optional_completion_check_usage<'de, D>(
+    deserializer: D,
+) -> Result<Option<SessionCheckUsageSummary>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Object(obj)) = raw else {
+        return Ok(None);
+    };
+    let Some(turns) = obj.get("turns").and_then(serde_json::Value::as_i64) else {
+        return Ok(None);
+    };
+    if turns < 0 {
+        return Ok(None);
+    }
+    let unknown_turns = obj
+        .get("unknownTurns")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let usage_status = obj
+        .get("usageStatus")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("unknown")
+        .to_string();
+    let totals = obj
+        .get("totals")
+        .filter(|v| v.is_object())
+        .and_then(|v| serde_json::from_value::<TokenCountsSummary>(v.clone()).ok());
+    Ok(Some(SessionCheckUsageSummary {
+        turns,
+        unknown_turns,
+        usage_status,
+        totals,
+    }))
+}
+
 /// Response payload from `GET /api/usage/sessions/{id}`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -488,6 +540,12 @@ pub struct UsageSessionSummary {
     pub latest_turn_context_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<SessionContextUsageSummary>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_completion_check_usage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub completion_checks: Option<SessionCheckUsageSummary>,
 }
 
 /// Response payload from `GET /api/usage/projects/{id}`.
@@ -1650,5 +1708,65 @@ mod tests {
         assert!(zero_totals.has_totals);
         assert_eq!(zero_totals.totals.turns, 0);
         assert_eq!(zero_totals.totals.total_tokens, 0);
+    }
+
+    #[test]
+    fn usage_session_summary_decodes_completion_checks_leniently() {
+        let observed: UsageSessionSummary = serde_json::from_value(serde_json::json!({
+            "sessionId": "s-1",
+            "completionChecks": {
+                "turns": 2,
+                "unknownTurns": 0,
+                "usageStatus": "observed",
+                "totals": { "turns": 2, "totalTokens": 1200, "costUsd": 0.05 },
+                "futureField": true
+            }
+        }))
+        .expect("observed");
+        let cc = observed.completion_checks.expect("completion checks");
+        assert_eq!(cc.turns, 2);
+        assert_eq!(cc.unknown_turns, 0);
+        assert_eq!(cc.usage_status, "observed");
+        assert_eq!(cc.totals.expect("totals").total_tokens, 1200);
+
+        let partial: UsageSessionSummary = serde_json::from_value(serde_json::json!({
+            "sessionId": "s-2",
+            "completionChecks": {
+                "turns": 2,
+                "unknownTurns": 1,
+                "usageStatus": "partial",
+                "totals": { "turns": 1, "totalTokens": 500 }
+            }
+        }))
+        .expect("partial");
+        assert_eq!(
+            partial.completion_checks.expect("partial").usage_status,
+            "partial"
+        );
+
+        let unknown: UsageSessionSummary = serde_json::from_value(serde_json::json!({
+            "sessionId": "s-3",
+            "completionChecks": {
+                "turns": 1,
+                "unknownTurns": 1,
+                "usageStatus": "unknown",
+                "totals": null
+            }
+        }))
+        .expect("unknown");
+        let cc = unknown.completion_checks.expect("unknown");
+        assert_eq!(cc.usage_status, "unknown");
+        assert_eq!(cc.totals, None);
+
+        for raw in [
+            serde_json::json!({ "sessionId": "s-a" }),
+            serde_json::json!({ "sessionId": "s-b", "completionChecks": null }),
+            serde_json::json!({ "sessionId": "s-c", "completionChecks": [] }),
+            serde_json::json!({ "sessionId": "s-d", "completionChecks": { "usageStatus": "observed" } }),
+        ] {
+            let parsed: UsageSessionSummary =
+                serde_json::from_value(raw).expect("lenient completion checks usage");
+            assert_eq!(parsed.completion_checks, None);
+        }
     }
 }

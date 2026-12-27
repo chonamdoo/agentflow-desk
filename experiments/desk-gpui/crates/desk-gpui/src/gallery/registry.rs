@@ -80,6 +80,12 @@ screens! {
         frame: Center,
         required: [Typical, Dense, Blocked, LongText],
     },
+    CompletionCheck => {
+        key: "thread.completion-check",
+        entries: fixtures::completion_check::ENTRIES,
+        frame: Center,
+        required: [Typical, Blocked, Empty, Busy],
+    },
     ProjectHeader => {
         key: "project.header",
         entries: fixtures::project_header::ENTRIES,
@@ -669,7 +675,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
 });
 
 navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {
-    Chat => [ThreadComposer, ThreadWorkingCard, ThreadApprovals, TodoList],
+    Chat => [ThreadComposer, ThreadWorkingCard, ThreadApprovals, TodoList, CompletionCheck],
     TasksPr => [],
     Qa => [QaPane, QaBrowserPanel],
 });
