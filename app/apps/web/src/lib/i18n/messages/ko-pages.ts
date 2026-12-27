@@ -2898,6 +2898,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "thread.failover.rechecked": "재확인",
   "thread.failover.continues": "{particle} 이어서 실행",
   "thread.failover.switched": "{particle} 계정 전환",
+  "thread.failover.sameAccount": "같은 계정으로 이어서 실행",
   "thread.failover.noTarget": "전환할 계정 없음",
   "thread.failover.resets": "{when} 초기화",
   "thread.queue.held": "휴대폰 연결이 바뀌어 멈춘 말이에요.",

@@ -67,7 +67,10 @@ describe("provider-accounts and quota failover contracts", () => {
     };
     expect(EventEnvelope.safeParse(event).success).toBe(true);
     const exhausted = { ...event.payload, reason: "all_exhausted", to: null };
-    expect(EventEnvelope.safeParse({ ...event, payload: exhausted }).success).toBe(true);
+    for (const resetsAt of [null, "2026-12-28T05:00:00Z", "5pm (UTC)", "Apr 1 at 3pm (UTC)"]) {
+      const payload = { ...exhausted, resetsAt };
+      expect(EventEnvelope.safeParse({ ...event, payload }).success).toBe(true);
+    }
   });
 
   it("validates CreateProviderAccountRequest apiKey rules", () => {

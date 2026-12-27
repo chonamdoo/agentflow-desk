@@ -54,7 +54,9 @@ import {
   remainingLimit,
 } from "@/components/usage/format";
 import {
+  type BillingInactiveState,
   billingInactiveState,
+  hasNoUsableAccount,
   isBillingInactive,
   supportsAutoRotate,
 } from "@/lib/account-rotation";
@@ -77,11 +79,12 @@ import {
   validateAccountAlias,
 } from "@/lib/api/provider-accounts-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { t as translateNow, useI18n } from "@/lib/i18n";
+import { type MessageKey, t as translateNow, useI18n } from "@/lib/i18n";
 import { snapshotKey, useOptionalSnapshotData } from "@/lib/queries";
 import { invalidateLimitResumeSessions } from "@/lib/realtime";
 import { isLoginSessionSupported, needsRemoteLoginTerms } from "@/lib/remote-login";
 import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/lib/request-error";
+import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { AddAccountDialog } from "./add-account-dialog";
 import { MobileAccountManagementRow } from "./mobile-account-management-row";
@@ -98,6 +101,12 @@ import {
 import { SettingRow, SettingsSection, useSettings } from "./settings-ui";
 
 export { formatIsolatedLoginCommand };
+
+const BILLING_COPY: Record<BillingInactiveState, MessageKey> = {
+  blocked: "settings.autoRotate.billingBlocked",
+  excluded: "settings.autoRotate.billingExcluded",
+  continues: "settings.autoRotate.billingContinues",
+};
 
 export type ProviderSettingsTab = "accounts" | "cli-updates";
 
@@ -521,9 +530,12 @@ export function ProviderAccountsSettings({
   const canStartLoginSession = loginSessionSupported && !viewOnly;
   const windows = usageLimits?.windows ?? [];
   const failoverSettings = useAccountFailoverSettings(accountsTabActive && data !== undefined);
+  const failoverPolicy = (providerId: string) =>
+    accountFailoverPolicy(failoverSettings.data?.accountFailover, providerId);
   const autoRotates = (providerId: string) =>
     !isBOff &&
-    accountFailoverPolicy(failoverSettings.data?.accountFailover, providerId).ownerAutoRotate;
+    supportsAutoRotate(data?.accountCapabilitiesByProvider, providerId) &&
+    failoverPolicy(providerId).ownerAutoRotate;
   const activeProjects = snapshotProjects.filter((p) => !p.archivedAt);
   const activeProject =
     activeProjects.find((p) => p.id === selectedProjectId) ?? activeProjects[0] ?? null;
@@ -1239,7 +1251,11 @@ export function ProviderAccountsSettings({
                               );
                               const isDefault = isProjectDefault(item);
                               const billing = isBillingInactive(item)
-                                ? billingInactiveState(autoRotates(providerId), group)
+                                ? billingInactiveState(
+                                    autoRotates(providerId),
+                                    group,
+                                    failoverPolicy(providerId).backupAccountIds,
+                                  )
                                 : null;
                               const measuredTime = formatClockTime(quota?.limitingUsedPercentAt);
                               const fetchedTime = formatClockTime(status.usage?.fetchedAt);
@@ -1276,7 +1292,12 @@ export function ProviderAccountsSettings({
                                         {billing ? (
                                           <span
                                             data-testid={`billing-inactive-badge-${account.id}`}
-                                            className="rounded-[var(--r-sm)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s0_5u)] text-2xs text-[var(--fg2)]"
+                                            className={cn(
+                                              "rounded-[var(--r-sm)] bg-[var(--hov)] px-[var(--s2u)] py-[var(--s0_5u)] text-2xs",
+                                              hasNoUsableAccount(group)
+                                                ? "text-[var(--failed)]"
+                                                : "text-[var(--fg2)]",
+                                            )}
                                           >
                                             {t("settings.autoRotate.billingBadge")}
                                           </span>
@@ -1294,13 +1315,7 @@ export function ProviderAccountsSettings({
                                       </div>
                                       <div className="flex flex-wrap items-center gap-[var(--s2_5u)] text-xs text-muted-foreground">
                                         {billing ? (
-                                          <span>
-                                            {t(
-                                              billing === "excluded"
-                                                ? "settings.autoRotate.billingExcluded"
-                                                : "settings.autoRotate.billingBlocked",
-                                            )}
-                                          </span>
+                                          <span>{t(BILLING_COPY[billing])}</span>
                                         ) : account.authMode === "api_key" ? (
                                           <span>API 키 방식 (구독 한도 별도)</span>
                                         ) : recovery ? (

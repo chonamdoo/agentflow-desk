@@ -1098,7 +1098,8 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.autoRotate.noUsableReset": "가장 먼저 풀리는 계정은 {when}에 초기화돼요.",
   "settings.autoRotate.billingBadge": "결제 중단",
   "settings.autoRotate.billingBlocked": "결제가 멈춰 쓸 수 없어요",
-  "settings.autoRotate.billingExcluded": "자동 전환에서 제외됨 · 남은 계정으로 이어서 진행돼요",
+  "settings.autoRotate.billingExcluded": "자동 전환에서 제외됨",
+  "settings.autoRotate.billingContinues": "자동 전환에서 제외됨 · 남은 계정으로 이어서 진행돼요",
   "settings.autoRotate.sectionOff":
     "다른 계정이나 유료 API로 저절로 바꾸지 않아요. 바꿀 계정은 직접 골라요.",
   "settings.autoRotate.sectionOn":

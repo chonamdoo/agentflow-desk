@@ -95,7 +95,7 @@ async function openPanel(
     getSnapshot,
     onQueryClient,
   }: {
-    extra?: readonly { id: string; authState?: string }[];
+    extra?: readonly { id: string; authState?: string; failureClass?: string }[];
     disabled?: string[];
     providers?: Snapshot["providers"];
     candidates?: () => Promise<{ provider: string; model: string; account: string }[]>;
@@ -135,7 +135,10 @@ async function openPanel(
       account("acct-1", "alpha", enabled[0] ?? false),
       account("acct-2", "beta", enabled[1] ?? false),
       account("acct-3", "gamma", true),
-      ...extra.map(({ authState = "ready", ...account }) => ({ account, status: { authState } })),
+      ...extra.map(({ authState = "ready", failureClass, ...account }) => ({
+        account,
+        status: { authState, failureClass },
+      })),
     ] as unknown as ProviderAccountWithStatus[],
   };
   const client = {
@@ -264,6 +267,26 @@ describe("bot helpers", () => {
     press("bot-helpers-mode", "Auto");
     const note = await screen.findByTestId("bot-helpers-auto-note");
     expect(note.textContent).toBe("Work goes to the 1 helpers listed under Choose.");
+  });
+
+  it("does not count an account whose payment stopped", async () => {
+    const unpaid = {
+      id: "acct-4",
+      providerKind: "alpha",
+      label: "Unpaid",
+      enabled: true,
+      archivedAt: null,
+      authMode: "subscription_cli",
+      failureClass: "billing_inactive",
+    };
+    serveBot({ ...SAVED, subAgents: [{ harness: "alpha", accountId: "acct-4" }] });
+    await openPanel([true, false], false, { extra: [unpaid] });
+    const list = await screen.findByTestId("bot-helpers-list");
+    expect(within(list).getByText(/Payment stopped/)).toBeTruthy();
+    expect(within(list).queryByText(/off or removed/)).toBeNull();
+    press("bot-helpers-mode", "Auto");
+    const note = await screen.findByTestId("bot-helpers-auto-note");
+    expect(note.textContent).toContain("You have 1.");
   });
 
   it("treats a provider it has never seen like any other", async () => {

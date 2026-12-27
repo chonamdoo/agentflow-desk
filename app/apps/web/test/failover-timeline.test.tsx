@@ -256,6 +256,29 @@ it("names the cause, and says so when no account is left", async () => {
   expect(line()).toBe("집 계정 → 학교로 계정 전환");
   failover({ reason: "all_exhausted", to: null });
   expect(line()).toBe("집 계정 한도 도달 · 전환할 계정 없음");
+  for (const hint of ["5pm (UTC)", "Apr 1 (UTC)"]) {
+    failover({ reason: "all_exhausted", to: null, resetsAt: hint });
+    expect(line()).toBe(`집 계정 한도 도달 · 전환할 계정 없음 · ${hint} 초기화`);
+  }
+  failover({ reason: "all_exhausted", to: null, resetsAt: "2099-01-02T00:00:00.000Z" });
+  expect(line()).toMatch(/전환할 계정 없음 · 1월 \d일 \d\d:\d\d 초기화$/);
+});
+
+it("names the models, not one account twice, when only the model changes", async () => {
+  const { failover } = await openConversation();
+  const home = { provider: "claude", accountId: "home", accountLabel: "집 계정" };
+  const change = (from: string | null, to: string | null) =>
+    failover({
+      reason: "model_usage_limit_reached",
+      from: { ...home, model: from },
+      to: { ...home, model: to },
+    });
+  change("model-a", "model-b");
+  expect(line()).toBe("model-a 한도 도달 → model-b로 이어서 실행");
+  change(null, "model-b");
+  expect(line()).toBe("집 계정 한도 도달 → model-b로 이어서 실행");
+  change(null, null);
+  expect(line()).toBe("집 계정 한도 도달 · 같은 계정으로 이어서 실행");
 });
 
 it("goes away with the conversation or the connection, not with ordinary updates", async () => {

@@ -7,6 +7,7 @@ import {
   directionParticle,
   earliestAccountReset,
   hasNoUsableAccount,
+  isAccountRotatable,
   isAccountUsable,
 } from "@/lib/account-rotation";
 import { ApiRequestError } from "@/lib/api";
@@ -85,7 +86,7 @@ const stopped = (id: string, provider: string) =>
   account(id, provider, { failureClass: "billing_inactive" });
 const unverified = (id: string, provider: string) =>
   account(id, provider, { authState: "unknown", verificationState: "unverified" });
-const limited = (id: string, provider: string, limitingResetsAt: string) =>
+const limited = (id: string, provider: string, limitingResetsAt: string | null) =>
   account(id, provider, {
     quotaSnapshot: {
       windows: [],
@@ -256,21 +257,65 @@ describe("owner auto-rotate settings", () => {
 
 describe("accounts whose payment stopped", () => {
   const BLOCKED = "결제가 멈춰 쓸 수 없어요";
-  const EXCLUDED = "자동 전환에서 제외됨 · 남은 계정으로 이어서 진행돼요";
+  const EXCLUDED = "자동 전환에서 제외됨";
+  const CONTINUES = "자동 전환에서 제외됨 · 남은 계정으로 이어서 진행돼요";
+  const withKey = (id: string): ProviderAccountWithStatus => {
+    const item = account(id, "agy");
+    return { ...item, account: { ...item.account, authMode: "api_key" } };
+  };
   const row = () => screen.findByTestId("provider-account-row-stopped");
   const danger = (provider: string) => screen.queryByTestId(`no-usable-account-${provider}`);
 
   it.each([
-    { on: false, sibling: "agy", copy: BLOCKED },
-    { on: true, sibling: "agy", copy: EXCLUDED },
-    { on: true, sibling: null, copy: BLOCKED },
-  ])("says what happens when on=$on and the sibling is $sibling", async ({ on, sibling, copy }) => {
-    setup([stopped("stopped", "agy"), ...(sibling ? [unverified("spare", sibling)] : [])], {
-      policy: { ownerAutoRotate: on },
+    { name: "off, verified sibling", on: false, spare: account("spare", "agy"), copy: BLOCKED },
+    { name: "on, verified sibling", on: true, spare: account("spare", "agy"), copy: CONTINUES },
+    { name: "on, unverified sibling", on: true, spare: unverified("spare", "agy"), copy: EXCLUDED },
+    { name: "on, API key sibling", on: true, spare: withKey("spare"), copy: EXCLUDED },
+    { name: "on, no sibling", on: true, spare: null, copy: BLOCKED },
+    {
+      name: "on, sibling outside the saved backups",
+      on: true,
+      spare: account("spare", "agy"),
+      backups: ["other"],
+      copy: EXCLUDED,
+    },
+    {
+      name: "on, but the service cannot switch",
+      on: true,
+      spare: account("spare", "agy"),
+      capabilities: {},
+      copy: BLOCKED,
+    },
+  ])("says what happens next: $name", async ({ on, spare, copy, backups, capabilities }) => {
+    setup([stopped("stopped", "agy"), ...(spare ? [spare] : [])], {
+      capabilities,
+      policy: { ownerAutoRotate: on, backupAccountIds: backups },
     });
-    await waitFor(async () => expect((await row()).textContent).toContain(copy));
-    expect((await row()).textContent).toContain("결제 중단");
-    expect(danger("agy") === null).toBe(sibling !== null);
+    const line = await within(await row()).findByText(/^(결제가 멈춰|자동 전환에서)/);
+    await waitFor(() => expect(line.textContent).toBe(copy));
+    const badge = within(await row()).getByText("결제 중단");
+    expect(danger("agy") === null).toBe(spare !== null);
+    expect(badge.className.includes("--failed")).toBe(spare === null);
+  });
+
+  it("only counts accounts the server would switch to", () => {
+    const ready = account("ok", FOURTH);
+    expect(isAccountRotatable(ready)).toBe(true);
+    const over = (part: Partial<ProviderAccountWithStatus["account"]>) => ({
+      ...ready,
+      account: { ...ready.account, ...part },
+    });
+    for (const item of [
+      unverified("u", FOURTH),
+      stopped("s", FOURTH),
+      limited("l", FOURTH, "2099-01-02T00:00:00.000Z"),
+      account("shared", FOURTH, { isolationStatus: "host_shared" }),
+      over({ profileIsolation: "host_default" }),
+      over({ authMode: "api_key" }),
+      over({ enabled: false }),
+      over({ archivedAt: NOW }),
+    ])
+      expect(isAccountRotatable(item)).toBe(false);
   });
 
   it("counts working unverified accounts and names the soonest limiting reset", () => {
@@ -287,6 +332,11 @@ describe("accounts whose payment stopped", () => {
     expect(hasNoUsableAccount([...exhausted, account("off", FOURTH, {}, false)])).toBe(true);
     expect(earliestAccountReset(exhausted)).toBe(soon);
     expect(earliestAccountReset([stopped("s", FOURTH)])).toBeNull();
+    const [first] = exhausted.slice(2);
+    if (!first) throw new Error("Missing limited account");
+    const archived = { ...first, account: { ...first.account, archivedAt: NOW } };
+    expect(earliestAccountReset([archived, limited("late", FOURTH, late)])).toBe(late);
+    expect(earliestAccountReset([limited("unknown", FOURTH, null)])).toBeNull();
   });
 
   it("leaves the account out of the new conversation picker", async () => {

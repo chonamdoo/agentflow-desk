@@ -877,7 +877,7 @@ export const ProviderFailoverPayload = z.object({
   reason: z.string().min(1),
   from: ProviderFailoverEndpoint,
   to: ProviderFailoverEndpoint.nullable(),
-  resetsAt: Timestamp.nullable(),
+  resetsAt: z.string().nullable(),
   targetId: z.string().min(1),
   projectId: Id.nullable(),
 });

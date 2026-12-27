@@ -1,4 +1,8 @@
-import type { ProviderFailoverEndpoint, ProviderFailoverPayload } from "@codeden/contracts";
+import {
+  type ProviderFailoverEndpoint,
+  type ProviderFailoverPayload,
+  Timestamp,
+} from "@codeden/contracts";
 import { RefreshCw } from "lucide-react";
 import { resolveProviderDisplayName } from "@/components/usage/format";
 import { directionParticle } from "@/lib/account-rotation";
@@ -27,6 +31,14 @@ function AccountName({ name }: { name: string }) {
   );
 }
 
+function isSameAccount(from: ProviderFailoverEndpoint, to: ProviderFailoverEndpoint): boolean {
+  if (from.provider !== to.provider) return false;
+  return from.accountId && to.accountId
+    ? from.accountId === to.accountId
+    : (from.accountId ?? null) === (to.accountId ?? null) &&
+        (from.accountLabel ?? null) === (to.accountLabel ?? null);
+}
+
 export function FailoverTimelineLine({ payload }: { payload: ProviderFailoverPayload }) {
   const { lang, t } = useI18n();
   const providers = useCachedProviders();
@@ -34,21 +46,32 @@ export function FailoverTimelineLine({ payload }: { payload: ProviderFailoverPay
     endpoint.accountLabel?.trim() || resolveProviderDisplayName(endpoint.provider, providers);
   const causeKey = CAUSES[payload.reason];
   const cause = causeKey ? ` ${t(causeKey)}` : "";
-  const from = nameOf(payload.from);
-  const to = payload.to ? nameOf(payload.to) : null;
+  const sameAccount = payload.to !== null && isSameAccount(payload.from, payload.to);
+  const fromModel = payload.from.model?.trim();
+  const toModel = payload.to?.model?.trim();
+  const nextModel = sameAccount && toModel && toModel !== fromModel ? toModel : null;
+  const from = (nextModel && fromModel) || nameOf(payload.from);
+  const to = payload.to && !sameAccount ? nameOf(payload.to) : nextModel;
+  const resetsAt = payload.resetsAt?.trim();
   const outcome =
-    to === null
-      ? [
-          t("thread.failover.noTarget"),
-          payload.resetsAt
-            ? t("thread.failover.resets", { when: limitResetLabel(payload.resetsAt, lang) })
-            : null,
-        ]
-          .filter(Boolean)
-          .join(" · ")
-      : t(causeKey ? "thread.failover.continues" : "thread.failover.switched", {
+    to !== null
+      ? t(causeKey ? "thread.failover.continues" : "thread.failover.switched", {
           particle: directionParticle(to),
-        });
+        })
+      : sameAccount
+        ? t("thread.failover.sameAccount")
+        : [
+            t("thread.failover.noTarget"),
+            resetsAt
+              ? t("thread.failover.resets", {
+                  when: Timestamp.safeParse(resetsAt).success
+                    ? limitResetLabel(resetsAt, lang)
+                    : resetsAt,
+                })
+              : null,
+          ]
+            .filter(Boolean)
+            .join(" · ");
   return (
     <div
       role="status"
@@ -56,7 +79,7 @@ export function FailoverTimelineLine({ payload }: { payload: ProviderFailoverPay
       data-reason={payload.reason}
       className={cn(
         "flex min-h-7 min-w-0 items-center gap-[var(--s3u)] pl-0.5 text-[length:var(--t-2xs)]",
-        to === null ? "text-[var(--failed)]" : "text-[var(--fg3)]",
+        payload.to === null ? "text-[var(--failed)]" : "text-[var(--fg3)]",
       )}
     >
       <RefreshCw className="size-[var(--sz-icon-md)] shrink-0" aria-hidden="true" />

@@ -1116,7 +1116,8 @@ export const enSettings = {
   "settings.autoRotate.noUsableReset": "The first account resets {when}.",
   "settings.autoRotate.billingBadge": "Payment stopped",
   "settings.autoRotate.billingBlocked": "Payment stopped, so it can't be used",
-  "settings.autoRotate.billingExcluded":
+  "settings.autoRotate.billingExcluded": "Left out of automatic switching",
+  "settings.autoRotate.billingContinues":
     "Left out of automatic switching · continues with the remaining accounts",
   "settings.autoRotate.sectionOff":
     "Nara never switches to another account or a paid API by itself. You choose the account.",

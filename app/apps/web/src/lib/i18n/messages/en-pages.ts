@@ -2918,6 +2918,7 @@ export const enPages = {
   "thread.failover.rechecked": "rechecked",
   "thread.failover.continues": " continues the work",
   "thread.failover.switched": " is now used",
+  "thread.failover.sameAccount": "continues with the same account",
   "thread.failover.noTarget": "no account to switch to",
   "thread.failover.resets": "resets {when}",
   "thread.queue.held": "Held: the phone's connection changed.",

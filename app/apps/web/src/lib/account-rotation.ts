@@ -22,7 +22,7 @@ export async function rereadAccountFailover(queryClient: QueryClient): Promise<v
   await queryClient.invalidateQueries({ queryKey: failoverSettingsKey });
 }
 
-export type BillingInactiveState = "blocked" | "excluded";
+export type BillingInactiveState = "blocked" | "excluded" | "continues";
 
 export function isBillingInactive(item: Pick<ProviderAccountWithStatus, "status">): boolean {
   return item.status.failureClass === "billing_inactive";
@@ -51,6 +51,17 @@ export function isAccountUsable(item: ProviderAccountWithStatus, nowMs = Date.no
   );
 }
 
+export function isAccountRotatable(item: ProviderAccountWithStatus, nowMs = Date.now()): boolean {
+  const { account, status } = item;
+  return (
+    isAccountUsable(item, nowMs) &&
+    account.authMode === "subscription_cli" &&
+    account.profileIsolation === "isolated_dir" &&
+    status.isolationStatus === "isolated_verified" &&
+    status.verificationState === "verified"
+  );
+}
+
 export function hasNoUsableAccount(
   items: readonly ProviderAccountWithStatus[],
   nowMs = Date.now(),
@@ -68,13 +79,13 @@ export function earliestAccountReset(
 ): string | null {
   let earliest: { at: number; raw: string } | null = null;
   for (const item of items) {
-    if (!item.account.enabled || isBillingInactive(item) || !isOutOfQuota(item, nowMs)) continue;
-    const { quotaSnapshot, usage } = item.status;
-    const raw =
-      quotaSnapshot.limitingResetsAt ??
-      usage?.limitingResetsAt ??
-      quotaSnapshot.resetsAt ??
-      usage?.resetsAt;
+    const { account, status } = item;
+    if (!account.enabled || account.archivedAt !== null) continue;
+    if (isBillingInactive(item) || !isOutOfQuota(item, nowMs)) continue;
+    const quota = accountQuotaSummary(item, nowMs);
+    const raw = quota.hasPairedLimitingSummary
+      ? quota.limitingResetsAt
+      : (status.quotaSnapshot.resetsAt ?? status.usage?.resetsAt);
     const at = raw ? Date.parse(raw) : Number.NaN;
     if (raw && at > nowMs && (!earliest || at < earliest.at)) earliest = { at, raw };
   }
@@ -84,11 +95,15 @@ export function earliestAccountReset(
 export function billingInactiveState(
   autoRotate: boolean,
   sameProviderItems: readonly ProviderAccountWithStatus[],
+  backupAccountIds: readonly string[] = [],
   nowMs = Date.now(),
 ): BillingInactiveState {
-  return autoRotate && sameProviderItems.some((item) => isAccountUsable(item, nowMs))
-    ? "excluded"
-    : "blocked";
+  if (!autoRotate) return "blocked";
+  const inPool = ({ account }: ProviderAccountWithStatus) =>
+    backupAccountIds.length === 0 || backupAccountIds.includes(account.id);
+  if (sameProviderItems.some((item) => inPool(item) && isAccountRotatable(item, nowMs)))
+    return "continues";
+  return sameProviderItems.some((item) => isAccountUsable(item, nowMs)) ? "excluded" : "blocked";
 }
 
 export function supportsAutoRotate(
