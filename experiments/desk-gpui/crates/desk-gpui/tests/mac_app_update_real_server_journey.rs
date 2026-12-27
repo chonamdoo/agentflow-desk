@@ -315,6 +315,40 @@ fn verify_mac_app_update_real_server_journey(
         }
     }
 
+    let settings_client = backend
+        .client_slot
+        .lock()
+        .expect("client_slot")
+        .clone()
+        .expect("connected client");
+    rt.block_on(
+        settings_client.patch_settings(&serde_json::json!({ "updates": { "mode": "off" } })),
+    )
+    .map_err(|e| format!("turn update checks off: {e}"))?;
+    app.update(cx, |a, cx| {
+        a.settings_pane.update(cx, |p, cx| {
+            assert!(p.trigger_app_update_check(true, cx));
+        });
+    });
+    pump_until(cx, Duration::from_secs(10), &|a, cx| {
+        !a.settings_pane.read(cx).app_update.checking
+    })?;
+    {
+        let a = app.read(cx);
+        let sp = a.settings_pane.read(cx);
+        let enabled = sp.updates.as_ref().and_then(|status| status.enabled);
+        if enabled != Some(false) || sp.app_update.phase() != MacAppUpdatePhase::Unconfigured {
+            return Err(format!(
+                "disabled checks without AFDESK_UPDATE_CHECK_URL must stay Unconfigured, got enabled={enabled:?} phase={:?}",
+                sp.app_update.phase()
+            ));
+        }
+    }
+    rt.block_on(
+        settings_client.patch_settings(&serde_json::json!({ "updates": { "mode": "notify" } })),
+    )
+    .map_err(|e| format!("restore update checks: {e}"))?;
+
     let seq_net_err = app.update(cx, |a, cx| {
         a.settings_pane.update(cx, |p, _| {
             p.app_update.begin_check(gen0).expect("seq_net_err")

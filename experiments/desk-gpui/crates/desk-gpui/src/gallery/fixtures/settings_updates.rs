@@ -18,6 +18,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SettingsUpdates, SOURCES;
     "install", Typical, install_guide, || sv(&["Mac 앱 설치", "id:mac-update-guide-modal", "id:mac-update-guide-confirm"]), None;
     "current", Empty, current_version, || sv(&["Nara · Mac", "최신 버전입니다", "업데이트 확인", "!id:mac-update-guide-btn"]), None;
     "updateerror", Blocked, update_error, || sv(&["Nara · Mac", "버전을 확인하지 못했어요", "다시 시도", "id:mac-update-retry-btn"]), None;
+    "unconfigured", Empty, update_unconfigured, || sv(&["Nara · Mac", "이 서버는 업데이트를 확인하지 않아요", "!text:버전을 확인하지 못했어요", "!text:다시 시도", "!id:mac-update-retry-btn"]), None;
 );
 
 fn fixture_installed(version: &str) -> InstalledMacAppBuild {
@@ -162,5 +163,23 @@ fn update_error(fx: &mut FixtureCx) -> GalleryView {
             Some(seq),
             Err("연결을 확인하고 다시 시도하세요.".to_string()),
         );
+    })
+}
+
+fn update_unconfigured(fx: &mut FixtureCx) -> GalleryView {
+    build_updates_view(fx, |pane| {
+        pane.app_update
+            .reverify_installed_build(fixture_installed("1.0.0"));
+        let status = UpdateStatusResponse {
+            current: Some("1.0.0".to_string()),
+            enabled: Some(true),
+            source: Some("source".to_string()),
+            check_configured: Some(false),
+            ..Default::default()
+        };
+        let seq = pane.app_update.begin_check(0).expect("begin");
+        pane.app_update
+            .apply_status_response(0, Some(seq), Ok(status.clone()));
+        pane.updates = Some(status);
     })
 }

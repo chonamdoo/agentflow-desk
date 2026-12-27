@@ -2191,4 +2191,17 @@ mod tests {
         }));
         assert!(!disabled.mobile.allow_account_management);
     }
+
+    #[test]
+    fn update_status_distinguishes_unconfigured_configured_and_older_servers() {
+        for (wire, expected) in [
+            (json!({ "checkConfigured": false }), Some(false)),
+            (json!({ "checkConfigured": true }), Some(true)),
+            (json!({ "current": "1.2.0", "error": null }), None),
+        ] {
+            let status: UpdateStatusResponse =
+                serde_json::from_value(wire).expect("decode update status");
+            assert_eq!(status.check_configured, expected);
+        }
+    }
 }
