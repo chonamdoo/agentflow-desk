@@ -1321,6 +1321,9 @@ impl BuildEnv {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -6361,6 +6364,45 @@ async fn max_fix_attempts_config_validation_and_item_api_fields() {
     assert_eq!(detail["item"]["work_type"], "bug");
     assert_eq!(detail["item"]["workType"], "bug");
     assert_eq!(detail["item"]["step"], "building");
+
+    env.db()
+        .set_project_factory_mode(
+            &env.pid,
+            "software_factory",
+            Some(&json!({
+                "dailyBudgetUsd": 20.0,
+                "maxFixAttempts": 9
+            })),
+        )
+        .expect("seed legacy maxFixAttempts > 2");
+    let (st, mode_only) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::PUT,
+        &format!("/api/projects/{}/autonomy", env.pid),
+        Some(json!({ "mode": "software_factory" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{mode_only}");
+
+    let (st, admitted) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::POST,
+        &format!("/api/projects/{}/factory/admit", env.pid),
+        Some(json!({
+            "workKey": "issue:acme/demo#952",
+            "title": "Admitted meta",
+            "workType": "docs"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{admitted}");
+    assert_eq!(admitted["item"]["fixAttempts"], 0);
+    assert_eq!(admitted["item"]["attempts"], 0);
+    assert_eq!(admitted["item"]["maxFixAttempts"], 2);
+    assert_eq!(admitted["item"]["workType"], "docs");
+    assert_eq!(admitted["item"]["step"], "queued");
 
     env.finish().await;
 }

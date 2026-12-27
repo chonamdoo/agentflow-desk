@@ -241,6 +241,45 @@ pub struct SpecApprovalRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviseFeedback {
+    pub round: u8,
+    pub pr_number: u64,
+    pub head_sha: String,
+    #[serde(default)]
+    pub findings: Vec<String>,
+}
+
+pub fn step_for_stage(stage: &str, substage: Option<&str>) -> &'static str {
+    match stage.trim().to_ascii_lowercase().as_str() {
+        "candidate" => "candidate",
+        "ignored" => "ignored",
+        "queued" => "queued",
+        "building" => "building",
+        "verifying" => match substage.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("publish" | "publishing") => "publishing",
+            Some("gates") => "gates",
+            Some("ci") => "ci",
+            _ => "ci",
+        },
+        "reviewing" | "ci" => "ci",
+        "publishing" | "publish" => "publishing",
+        "gates" => "gates",
+        "ready" => "ready",
+        "held" => "held",
+        "watching" => "watching",
+        "merged" => "merged",
+        "reverted" => "reverted",
+        "rejected" => "rejected",
+        _ => "failed",
+    }
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemState {
     pub id: String,
     pub issue: IssueRef,
@@ -251,8 +290,27 @@ pub struct ItemState {
     pub protected_touched: bool,
     #[serde(default)]
     pub retry_count: u32,
-    #[serde(default, rename = "fixAttempts", alias = "fix_attempts")]
+    #[serde(
+        default,
+        rename = "fixAttempts",
+        alias = "fix_attempts",
+        skip_serializing_if = "is_zero_u32"
+    )]
     pub fix_attempts: u32,
+    #[serde(
+        default,
+        rename = "reviseFeedback",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revise_feedback: Option<ReviseFeedback>,
+    #[serde(default, rename = "previousPrs", skip_serializing_if = "Vec::is_empty")]
+    pub previous_prs: Vec<PrRef>,
+    #[serde(
+        default,
+        rename = "previousRuns",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub previous_runs: Vec<String>,
     #[serde(
         default,
         rename = "specApproval",
@@ -277,6 +335,9 @@ impl ItemState {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -302,21 +363,42 @@ impl ItemState {
     }
 
     pub fn step(&self) -> &'static str {
-        match &self.data {
+        let substage = match &self.data {
             StageData::Verifying {
                 substage: VerifySubstage::Publish,
                 ..
-            } => "publishing",
+            } => Some("publish"),
             StageData::Verifying {
                 substage: VerifySubstage::Gates,
                 ..
-            } => "gates",
+            } => Some("gates"),
             StageData::Verifying {
                 substage: VerifySubstage::Ci,
                 ..
-            } => "ci",
-            _ => self.stage().as_str(),
+            } => Some("ci"),
+            _ => None,
+        };
+        step_for_stage(self.stage().as_str(), substage)
+    }
+
+    pub fn is_revise_queued(&self) -> bool {
+        self.fix_attempts > 0 && !self.previous_prs.is_empty()
+    }
+
+    pub fn all_run_ids(&self) -> Vec<String> {
+        let mut runs: Vec<String> = Vec::new();
+        for run in &self.previous_runs {
+            if !run.is_empty() && !runs.iter().any(|existing| existing == run) {
+                runs.push(run.clone());
+            }
         }
+        if let Some(active) = self.active_run()
+            && !active.is_empty()
+            && !runs.iter().any(|existing| existing == active)
+        {
+            runs.push(active.to_string());
+        }
+        runs
     }
 
     pub fn is_terminal(&self) -> bool {

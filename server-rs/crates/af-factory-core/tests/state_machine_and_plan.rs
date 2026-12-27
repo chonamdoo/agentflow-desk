@@ -2868,6 +2868,7 @@ fn auto_revise_tracks_fix_attempts_separately_and_enforces_hard_cap() {
             new_request_id: "req-fix-1".to_string(),
             max_fix_attempts: 99,
             reason: Some("changes_requested".to_string()),
+            feedback: None,
         },
     )
     .expect("first auto-revise allowed");
@@ -2932,6 +2933,7 @@ fn auto_revise_tracks_fix_attempts_separately_and_enforces_hard_cap() {
             new_request_id: "req-fix-2".to_string(),
             max_fix_attempts: 99,
             reason: Some("changes_requested".to_string()),
+            feedback: None,
         },
     )
     .expect("second auto-revise allowed");
@@ -2990,6 +2992,7 @@ fn auto_revise_tracks_fix_attempts_separately_and_enforces_hard_cap() {
             new_request_id: "req-fix-3".to_string(),
             max_fix_attempts: 99,
             reason: Some("changes_requested".to_string()),
+            feedback: None,
         },
     );
     assert_eq!(
@@ -3030,6 +3033,7 @@ fn auto_revise_tracks_fix_attempts_separately_and_enforces_hard_cap() {
                 new_request_id: "req-zero".to_string(),
                 max_fix_attempts: 0,
                 reason: None,
+                feedback: None,
             }
         ),
         Err(Rejected::FixAttemptsExhausted {

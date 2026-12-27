@@ -466,6 +466,7 @@ fn factory_item_api_exposes_fix_attempts_max_fix_attempts_work_type_and_step() {
                 new_request_id: "req-3254-1".into(),
                 max_fix_attempts: 1,
                 reason: Some("changes_requested".into()),
+                feedback: None,
             },
             "2026-12-27T00:06:00Z",
         )
@@ -493,4 +494,28 @@ fn factory_item_api_exposes_fix_attempts_max_fix_attempts_work_type_and_step() {
         .unwrap();
     let clamped = db.get_factory_item(&proj.id, "item-3254").unwrap();
     assert_eq!(clamped["item"]["maxFixAttempts"], 2);
+
+    let legacy = db
+        .upsert_factory_item(
+            &proj.id,
+            Some("legacy-item-3254"),
+            "reviewing",
+            "legacy:3254",
+            &json!({ "work_type": "chore" }),
+        )
+        .unwrap();
+    assert_eq!(legacy["id"], "legacy-item-3254");
+    let updated_legacy = db
+        .update_factory_item_stage(
+            &proj.id,
+            "legacy-item-3254",
+            "reviewing",
+            &json!({ "attempts": 1 }),
+        )
+        .unwrap();
+    assert_eq!(updated_legacy["item"]["fixAttempts"], 0);
+    assert_eq!(updated_legacy["item"]["attempts"], 1);
+    assert_eq!(updated_legacy["item"]["maxFixAttempts"], 2);
+    assert_eq!(updated_legacy["item"]["workType"], "chore");
+    assert_eq!(updated_legacy["item"]["step"], "ci");
 }

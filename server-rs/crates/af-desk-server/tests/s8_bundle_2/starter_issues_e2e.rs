@@ -654,6 +654,9 @@ async fn starter_issues_e2e_minimal_response_filtering_ranking_and_zero_side_eff
         protected_touched: false,
         retry_count: 0,
         fix_attempts: 0,
+        revise_feedback: None,
+        previous_prs: Vec::new(),
+        previous_runs: Vec::new(),
         provider: None,
         spec_approval: Some(SpecApprovalRecord {
             state: SpecApprovalState::Approved,

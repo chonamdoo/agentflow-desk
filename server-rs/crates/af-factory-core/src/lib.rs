@@ -49,8 +49,8 @@ pub use regression::{
 };
 pub use state::{
     GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, LocalDay, PrRef,
-    RejectedReason, SpecApprovalRecord, SpecApprovalState, StageData, Timestamp, TrustKind,
-    VerifySubstage, WorkType,
+    RejectedReason, ReviseFeedback, SpecApprovalRecord, SpecApprovalState, StageData, Timestamp,
+    TrustKind, VerifySubstage, WorkType, step_for_stage,
 };
 pub use vision::{
     MAX_PROTECTED_GLOB_LEN, MAX_PROTECTED_GLOB_SEGMENTS, MAX_PROTECTED_GLOB_WILDCARDS,

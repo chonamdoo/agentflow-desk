@@ -335,6 +335,14 @@ fn ensure_project_not_archived(
     })
 }
 
+fn project_max_fix_attempts(db: &af_desk_db::DeskDb, project_id: &str) -> u32 {
+    db.get_project(project_id)
+        .ok()
+        .map(|p| loop_task::parse_factory_limits(p.factory_limits.as_ref()))
+        .map(|l| l.effective_max_fix_attempts())
+        .unwrap_or(MAX_FACTORY_FIX_ATTEMPTS)
+}
+
 fn ensure_active_project_db(db: &af_desk_db::DeskDb, project_id: &str) -> Result<(), DbError> {
     let project = db.get_project(project_id)?;
     if project.archived_at.is_some() {
@@ -1230,7 +1238,8 @@ async fn handle_project_admit(
         let res = run_db(ctx.db, move |db| {
             let updated =
                 db.apply_item_event_for_active_project(&pid_apply, &row.id, row.rev, &event, &at)?;
-            updated.to_api_json()
+            let max_fix = project_max_fix_attempts(db, &pid_apply);
+            updated.to_api_json_with_max_fix_attempts(max_fix)
         })
         .await;
         return match res {
@@ -1302,7 +1311,8 @@ async fn handle_project_admit(
             &event,
             &at,
         )?;
-        inserted.to_api_json()
+        let max_fix = project_max_fix_attempts(db, &project_id);
+        inserted.to_api_json_with_max_fix_attempts(max_fix)
     })
     .await;
     match res {
@@ -1712,12 +1722,7 @@ async fn handle_factory_item_action(
                         &event,
                         &now_iso(),
                     )?;
-                    let max_fix = db
-                        .get_project(&project_id)
-                        .ok()
-                        .map(|p| loop_task::parse_factory_limits(p.factory_limits.as_ref()))
-                        .map(|l| l.effective_max_fix_attempts())
-                        .unwrap_or(MAX_FACTORY_FIX_ATTEMPTS);
+                    let max_fix = project_max_fix_attempts(db, &project_id);
                     return updated.to_api_json_with_max_fix_attempts(max_fix);
                 }
                 let existing = db.get_factory_item(&project_id, &item_id)?;
@@ -1799,12 +1804,7 @@ async fn handle_factory_item_action(
                         &ItemEvent::Dismiss,
                         &now_iso(),
                     )?;
-                    let max_fix = db
-                        .get_project(&project_id)
-                        .ok()
-                        .map(|p| loop_task::parse_factory_limits(p.factory_limits.as_ref()))
-                        .map(|l| l.effective_max_fix_attempts())
-                        .unwrap_or(MAX_FACTORY_FIX_ATTEMPTS);
+                    let max_fix = project_max_fix_attempts(db, &project_id);
                     return updated.to_api_json_with_max_fix_attempts(max_fix);
                 }
                 db.update_factory_item_stage(
@@ -1887,12 +1887,7 @@ async fn handle_factory_item_action(
                         &event,
                         &decided_at,
                     )?;
-                    let max_fix = db
-                        .get_project(&project_id)
-                        .ok()
-                        .map(|p| loop_task::parse_factory_limits(p.factory_limits.as_ref()))
-                        .map(|l| l.effective_max_fix_attempts())
-                        .unwrap_or(MAX_FACTORY_FIX_ATTEMPTS);
+                    let max_fix = project_max_fix_attempts(db, &project_id);
                     return updated.to_api_json_with_max_fix_attempts(max_fix);
                 }
                 let existing = db.get_factory_item(&project_id, &item_id)?;

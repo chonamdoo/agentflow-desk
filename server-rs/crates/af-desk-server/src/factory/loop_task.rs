@@ -18,11 +18,11 @@ use af_desk_db::{DbError, DeskDb};
 use af_factory_core::{
     AutonomyMode, CiStatus, DiffIntegrity, Effect, FactoryLimits, GateReport, HeldPreviousStage,
     HeldReason, InboxKind, InboxPriority, ItemEvent, ItemStage, ItemState, LocalDay, LoopPhase,
-    LoopState, Observations, PauseReason, PrRef, ReviewManifest, RunDesired, RunEndOutcome,
-    StageData, StopReason, Timestamp, VerifySubstage, WORKER_REFUSED_CODE, WaitingKind, WorkType,
-    admit_issue, classify_by_labels, counts_as_consecutive_failure, evaluate_ci,
-    is_issue_eligible_for_intake, is_transient_start_code, is_trusted_author,
-    plan as plan_factory_effects, sort_queued_items,
+    LoopState, MAX_FACTORY_FIX_ATTEMPTS, Observations, PauseReason, PrRef, ReviewManifest,
+    ReviseFeedback, RunDesired, RunEndOutcome, StageData, StopReason, Timestamp, VerifySubstage,
+    WORKER_REFUSED_CODE, WaitingKind, WorkType, admit_issue, classify_by_labels,
+    counts_as_consecutive_failure, evaluate_ci, is_issue_eligible_for_intake,
+    is_transient_start_code, is_trusted_author, plan as plan_factory_effects, sort_queued_items,
 };
 use af_protocol::{FactoryStartThrottle, FactoryThrottleReason, FactoryWorkerRefusal};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -1438,12 +1438,26 @@ impl FactorySupervisor {
 
         if let (Some(repo_ref), Some(_)) = (repo.as_ref(), viewer_login.as_ref()) {
             for row in &items {
+                if row.state.is_terminal() {
+                    continue;
+                }
+                let mut pr_numbers: Vec<u64> = Vec::new();
                 if matches!(
                     row.state.stage(),
                     ItemStage::Verifying | ItemStage::Ready | ItemStage::Held
                 ) && let Some(pr) = row.state.attached_pr()
-                    && !observed_prs.contains_key(&pr.number)
                 {
+                    pr_numbers.push(pr.number);
+                }
+                for prev in &row.state.previous_prs {
+                    if !pr_numbers.contains(&prev.number) {
+                        pr_numbers.push(prev.number);
+                    }
+                }
+                for pr_number in pr_numbers {
+                    if observed_prs.contains_key(&pr_number) {
+                        continue;
+                    }
                     if let Some(report) = self
                         .check_mid_pass_or_stop(MidPassStopArgs {
                             project_id,
@@ -1461,11 +1475,11 @@ impl FactorySupervisor {
                     }
                     progress.gh_calls_attempted = true;
                     match self
-                        .await_cancellable(&entry, self.ports.github.pr_status(repo_ref, pr.number))
+                        .await_cancellable(&entry, self.ports.github.pr_status(repo_ref, pr_number))
                         .await?
                     {
                         Ok(snap) => {
-                            observed_prs.insert(pr.number, snap);
+                            observed_prs.insert(pr_number, snap);
                         }
                         Err(err @ (PortError::GhUnauthenticated(..) | PortError::GhNotFound)) => {
                             return self
@@ -1976,58 +1990,69 @@ impl FactorySupervisor {
                     .iter_mut()
                     .filter(|row| !awaiting_merge_commit.contains(&row.id))
                 {
-                    let active_run_id = match &row.state.data {
-                        StageData::Building { run: Some(run), .. }
-                        | StageData::Verifying { run, .. } => Some(run.clone()),
-                        _ => None,
-                    };
-                    let Some(run_id) = active_run_id else {
+                    if !matches!(
+                        row.state.data,
+                        StageData::Building { run: Some(_), .. } | StageData::Verifying { .. }
+                    ) {
                         continue;
-                    };
-                    let today_spent = cost_snap
-                        .as_ref()
-                        .and_then(|snap| snap.run_known_spend_usd(&run_id));
-                    let mut spent_opt = today_spent;
-                    if let Some(report) = self
-                        .check_mid_pass_or_stop(MidPassStopArgs {
-                            project_id,
-                            entry: &entry,
-                            worker: &worker,
-                            limits: &limits,
-                            now_rfc3339: &now_rfc3339,
-                            progress,
-                            loop_state: &mut loop_state,
-                            resume: &mut resume,
-                        })
-                        .await?
-                    {
-                        return Ok(report);
                     }
-                    match self
-                        .await_cancellable(
-                            &entry,
-                            self.ports
-                                .af
-                                .cost_run(&project_ref, &RunId::new(run_id.clone())),
-                        )
-                        .await?
-                    {
-                        Ok(run_snap) => {
-                            let lifetime_spent = max_finite_opt(
-                                run_snap.run_known_spend_usd(&run_id),
-                                run_snap
-                                    .known_total_usd()
-                                    .or(run_snap.total_known_floor_usd),
-                            );
-                            spent_opt = max_finite_opt(today_spent, lifetime_spent);
-                        }
-                        Err(err) => {
-                            record_error(&mut last_gh_error, err.to_string());
-                        }
-                    }
-                    let Some(spent_usd) = spent_opt else {
+                    let all_runs = row.state.all_run_ids();
+                    if all_runs.is_empty() {
                         continue;
-                    };
+                    }
+                    let mut cumulative_spent = 0.0_f64;
+                    let mut saw_any_cost = false;
+                    for run_id in &all_runs {
+                        let today_spent = cost_snap
+                            .as_ref()
+                            .and_then(|snap| snap.run_known_spend_usd(run_id));
+                        let mut run_spent = today_spent;
+                        if let Some(report) = self
+                            .check_mid_pass_or_stop(MidPassStopArgs {
+                                project_id,
+                                entry: &entry,
+                                worker: &worker,
+                                limits: &limits,
+                                now_rfc3339: &now_rfc3339,
+                                progress,
+                                loop_state: &mut loop_state,
+                                resume: &mut resume,
+                            })
+                            .await?
+                        {
+                            return Ok(report);
+                        }
+                        match self
+                            .await_cancellable(
+                                &entry,
+                                self.ports
+                                    .af
+                                    .cost_run(&project_ref, &RunId::new(run_id.clone())),
+                            )
+                            .await?
+                        {
+                            Ok(run_snap) => {
+                                let lifetime_spent = max_finite_opt(
+                                    run_snap.run_known_spend_usd(run_id),
+                                    run_snap
+                                        .known_total_usd()
+                                        .or(run_snap.total_known_floor_usd),
+                                );
+                                run_spent = max_finite_opt(today_spent, lifetime_spent);
+                            }
+                            Err(err) => {
+                                record_error(&mut last_gh_error, err.to_string());
+                            }
+                        }
+                        if let Some(usd) = run_spent.filter(|v| v.is_finite() && *v >= 0.0) {
+                            cumulative_spent += usd;
+                            saw_any_cost = true;
+                        }
+                    }
+                    if !saw_any_cost {
+                        continue;
+                    }
+                    let spent_usd = cumulative_spent;
                     if !limits.is_item_budget_exceeded(spent_usd) {
                         continue;
                     }
@@ -2069,7 +2094,12 @@ impl FactorySupervisor {
                 .await?;
         }
 
-        recompute_loop_counts(&mut loop_state, &items, &awaiting_merge_commit);
+        recompute_loop_counts_with_prs(
+            &mut loop_state,
+            &items,
+            &awaiting_merge_commit,
+            Some(&observed_prs),
+        );
         let mut board_dirty = false;
         let mut start_throttled = cost_unverified_throttle.is_some();
 
@@ -2201,7 +2231,12 @@ impl FactorySupervisor {
                 .await
                 .map_err(|err| err.to_string())?;
         }
-        recompute_loop_counts(&mut loop_state, &items, &awaiting_merge_commit);
+        recompute_loop_counts_with_prs(
+            &mut loop_state,
+            &items,
+            &awaiting_merge_commit,
+            Some(&observed_prs),
+        );
 
         {
             let mut work_ctx = PassWorkCtx {
@@ -2271,7 +2306,12 @@ impl FactorySupervisor {
             should_check_cost && cost_unverified_throttle.is_none(),
         );
         let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
-        recompute_loop_counts(&mut loop_state, &items, &awaiting_merge_commit);
+        recompute_loop_counts_with_prs(
+            &mut loop_state,
+            &items,
+            &awaiting_merge_commit,
+            Some(&observed_prs),
+        );
         let (inbox_raised, inbox_resolved, inbox_err) = self
             .reconcile_inboxes(project_id, &items, &loop_state, &limits, now)
             .await;
@@ -2571,7 +2611,12 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
+                recompute_loop_counts_with_prs(
+                    ctx.loop_state,
+                    items,
+                    ctx.awaiting_merge_commit,
+                    Some(ctx.observed_prs),
+                );
             }
         }
         for idx in 0..items.len() {
@@ -2588,7 +2633,12 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
+                recompute_loop_counts_with_prs(
+                    ctx.loop_state,
+                    items,
+                    ctx.awaiting_merge_commit,
+                    Some(ctx.observed_prs),
+                );
             }
         }
         for idx in 0..items.len() {
@@ -2599,7 +2649,12 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
+                recompute_loop_counts_with_prs(
+                    ctx.loop_state,
+                    items,
+                    ctx.awaiting_merge_commit,
+                    Some(ctx.observed_prs),
+                );
             }
         }
         for idx in 0..items.len() {
@@ -2624,7 +2679,12 @@ impl FactorySupervisor {
                     return Ok(StartCallResult::Stopped(report));
                 }
                 stepped.insert(items[idx].id.clone());
-                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
+                recompute_loop_counts_with_prs(
+                    ctx.loop_state,
+                    items,
+                    ctx.awaiting_merge_commit,
+                    Some(ctx.observed_prs),
+                );
             }
         }
         for item in items.iter_mut() {
@@ -2665,7 +2725,12 @@ impl FactorySupervisor {
                 {
                     return Ok(StartCallResult::Stopped(report));
                 }
-                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
+                recompute_loop_counts_with_prs(
+                    ctx.loop_state,
+                    items,
+                    ctx.awaiting_merge_commit,
+                    Some(ctx.observed_prs),
+                );
             }
         }
         for idx in 0..items.len() {
@@ -2683,7 +2748,12 @@ impl FactorySupervisor {
                 {
                     return Ok(StartCallResult::Stopped(report));
                 }
-                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
+                recompute_loop_counts_with_prs(
+                    ctx.loop_state,
+                    items,
+                    ctx.awaiting_merge_commit,
+                    Some(ctx.observed_prs),
+                );
             }
         }
         let mut throttled = initial_start_throttled;
@@ -2701,7 +2771,12 @@ impl FactorySupervisor {
                     StartCallResult::Continued => {}
                     StartCallResult::StopStartingMore => throttled = true,
                 }
-                recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
+                recompute_loop_counts_with_prs(
+                    ctx.loop_state,
+                    items,
+                    ctx.awaiting_merge_commit,
+                    Some(ctx.observed_prs),
+                );
             }
         }
         Ok(if throttled {
@@ -2935,12 +3010,55 @@ impl FactorySupervisor {
         .map_err(|_| "readiness_worker_error")?
     }
 
+    async fn lookup_expected_manifest(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        run_id: &str,
+        head_sha: &str,
+    ) -> Option<String> {
+        let pid = project_id.to_string();
+        let iid = item_id.to_string();
+        let reports = run_db(&self.db, move |db| {
+            db.list_factory_review_gate_reports(&pid, &iid)
+        })
+        .await
+        .ok()?;
+        reports.into_iter().rev().find_map(|entry| {
+            let matches_run = entry.get("runId").and_then(Value::as_str) == Some(run_id);
+            let matches_head = entry.get("headSha").and_then(Value::as_str) == Some(head_sha);
+            if matches_run && matches_head {
+                entry
+                    .get("manifestSha256")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            } else {
+                None
+            }
+        })
+    }
+
+    async fn check_readiness_rejection(
+        root: PathBuf,
+        repo: PathBuf,
+        project: String,
+        head: String,
+        signed: super::signed_readiness::Observation,
+    ) -> Result<Option<super::signed_readiness::ReviewRejectionSummary>, &'static str> {
+        tokio::task::spawn_blocking(move || signed.check_rejection(&root, &repo, &project, &head))
+            .await
+            .map_err(|_| "readiness_worker_error")?
+    }
+
     async fn handle_readiness_review_rejection(
         &self,
         ctx: &mut PassWorkCtx<'_>,
         row: &mut FactoryItemStateRow,
         reason: &str,
         pr_number: u64,
+        summary: Option<&super::signed_readiness::ReviewRejectionSummary>,
     ) -> Result<(bool, Option<PassReport>), String> {
         match reason {
             "human_review_required" => {
@@ -2966,24 +3084,52 @@ impl FactorySupervisor {
                 if let Some(report) = self.mid_pass_stop(ctx).await? {
                     return Ok((true, Some(report)));
                 }
+                let effective_max = ctx.limits.effective_max_fix_attempts();
+                if row.state.fix_attempts >= effective_max {
+                    record_error(
+                        ctx.last_error,
+                        format!("factory_readiness: PR {pr_number} {reason}"),
+                    );
+                    let _ = self
+                        .apply_row_event(
+                            ctx,
+                            row,
+                            ItemEvent::ReviewEscalated {
+                                reason: HeldReason::NeedsHuman,
+                            },
+                        )
+                        .await?;
+                    return Ok((true, None));
+                }
                 if ctx.loop_state.effective_pause_reason(ctx.limits).is_some() {
                     record_error(
                         ctx.last_error,
                         format!("factory_readiness: PR {pr_number} {reason} (paused)"),
                     );
+                    if matches!(row.state.data, StageData::Ready { .. }) {
+                        let _ = self
+                            .apply_row_event(
+                                ctx,
+                                row,
+                                ItemEvent::Rereview {
+                                    board_check: af_factory_core::BoardRunCheck::Unchecked,
+                                },
+                            )
+                            .await?;
+                    }
                     return Ok((true, None));
                 }
-                let effective_max = ctx.limits.effective_max_fix_attempts();
-                let event = if row.state.fix_attempts < effective_max {
-                    ItemEvent::ReviseRequested {
-                        new_request_id: new_uuid(),
-                        max_fix_attempts: effective_max,
-                        reason: Some(reason.to_string()),
-                    }
-                } else {
-                    ItemEvent::ReviewEscalated {
-                        reason: HeldReason::NeedsHuman,
-                    }
+                let feedback = summary.map(|s| ReviseFeedback {
+                    round: s.round,
+                    pr_number,
+                    head_sha: s.head_sha.clone(),
+                    findings: s.findings.clone(),
+                });
+                let event = ItemEvent::ReviseRequested {
+                    new_request_id: new_uuid(),
+                    max_fix_attempts: effective_max,
+                    reason: Some(reason.to_string()),
+                    feedback,
                 };
                 record_error(
                     ctx.last_error,
@@ -3011,6 +3157,7 @@ impl FactorySupervisor {
         else {
             return Ok(None);
         };
+        let run_id = run.clone();
         let pr_number = pr.number;
         let head_sha = pr.head_sha.clone();
         let wait_since = ci_wait_since.unwrap_or(ctx.now);
@@ -3035,9 +3182,6 @@ impl FactorySupervisor {
         }
 
         let status = evaluate_ci(&pr_snap.checks, wait_since, ctx.now, ctx.limits);
-        if status == CiStatus::Pending {
-            return Ok(None);
-        }
         let scoped = self
             .data_dir
             .join("verified-projects")
@@ -3046,6 +3190,50 @@ impl FactorySupervisor {
             scoped.symlink_metadata(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
         );
+        if enabled && pr_snap.head_sha == head_sha {
+            let expected_manifest = self
+                .lookup_expected_manifest(ctx.project_id, &row.id, &run_id, &head_sha)
+                .await;
+            let obs = super::signed_readiness::Observation {
+                repo: match ctx.gh_repo {
+                    GhRepoState::Ready(repo) => repo.to_string(),
+                    _ => String::new(),
+                },
+                pr: pr_number,
+                base: pr_snap.base.clone(),
+                now: ctx.now,
+                history_dir: super::signed_readiness::resolve_project_history_dir(
+                    ctx.project_id,
+                    self.history_root.as_deref(),
+                ),
+                expected_manifest,
+            };
+            if let Ok(Some(summary)) = Self::check_readiness_rejection(
+                scoped.clone(),
+                ctx.project_ref.repo_path.clone(),
+                ctx.project_id.to_string(),
+                head_sha.clone(),
+                obs,
+            )
+            .await
+            {
+                let (handled, stop_report) = self
+                    .handle_readiness_review_rejection(
+                        ctx,
+                        row,
+                        summary.outcome,
+                        pr_number,
+                        Some(&summary),
+                    )
+                    .await?;
+                if handled {
+                    return Ok(stop_report);
+                }
+            }
+        }
+        if status == CiStatus::Pending {
+            return Ok(None);
+        }
         if matches!(status, CiStatus::Green | CiStatus::NoneAfterGrace)
             && let Some(root) = if enabled {
                 Some(&scoped)
@@ -3053,34 +3241,41 @@ impl FactorySupervisor {
                 self.evidence_root.as_ref()
             }
         {
-            let check = match af_review_gate::readiness::Target::new(ctx.project_id, run, &head_sha)
-            {
-                Ok(target) if pr_snap.head_sha == head_sha => {
-                    Self::check_readiness(
-                        root.clone(),
-                        ctx.project_ref.repo_path.clone(),
-                        target,
-                        enabled.then(|| super::signed_readiness::Observation {
-                            repo: match ctx.gh_repo {
-                                GhRepoState::Ready(repo) => repo.to_string(),
-                                _ => String::new(),
-                            },
-                            pr: pr_number,
-                            base: pr_snap.base.clone(),
-                            now: ctx.now,
-                            history_dir: super::signed_readiness::resolve_project_history_dir(
-                                ctx.project_id,
-                                self.history_root.as_deref(),
-                            ),
-                        }),
-                    )
+            let expected_manifest = if enabled {
+                self.lookup_expected_manifest(ctx.project_id, &row.id, &run_id, &head_sha)
                     .await
-                }
-                _ => Err("invalid_target"),
+            } else {
+                None
             };
+            let check =
+                match af_review_gate::readiness::Target::new(ctx.project_id, &run_id, &head_sha) {
+                    Ok(target) if pr_snap.head_sha == head_sha => {
+                        Self::check_readiness(
+                            root.clone(),
+                            ctx.project_ref.repo_path.clone(),
+                            target,
+                            enabled.then(|| super::signed_readiness::Observation {
+                                repo: match ctx.gh_repo {
+                                    GhRepoState::Ready(repo) => repo.to_string(),
+                                    _ => String::new(),
+                                },
+                                pr: pr_number,
+                                base: pr_snap.base.clone(),
+                                now: ctx.now,
+                                history_dir: super::signed_readiness::resolve_project_history_dir(
+                                    ctx.project_id,
+                                    self.history_root.as_deref(),
+                                ),
+                                expected_manifest,
+                            }),
+                        )
+                        .await
+                    }
+                    _ => Err("invalid_target"),
+                };
             if let Err(reason) = check {
                 let (handled, stop_report) = self
-                    .handle_readiness_review_rejection(ctx, row, reason, pr_number)
+                    .handle_readiness_review_rejection(ctx, row, reason, pr_number, None)
                     .await?;
                 if handled {
                     return Ok(stop_report);
@@ -3167,6 +3362,47 @@ impl FactorySupervisor {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound
         );
         if enabled {
+            let expected_manifest = self
+                .lookup_expected_manifest(ctx.project_id, &row.id, &run_id, &current_head)
+                .await;
+            if pr_snap.head_sha == current_head {
+                let obs = super::signed_readiness::Observation {
+                    repo: match ctx.gh_repo {
+                        GhRepoState::Ready(repo) => repo.to_string(),
+                        _ => String::new(),
+                    },
+                    pr: pr_number,
+                    base: pr_snap.base.clone(),
+                    now: ctx.now,
+                    history_dir: super::signed_readiness::resolve_project_history_dir(
+                        ctx.project_id,
+                        self.history_root.as_deref(),
+                    ),
+                    expected_manifest: expected_manifest.clone(),
+                };
+                if let Ok(Some(summary)) = Self::check_readiness_rejection(
+                    scoped.clone(),
+                    ctx.project_ref.repo_path.clone(),
+                    ctx.project_id.to_string(),
+                    current_head.clone(),
+                    obs,
+                )
+                .await
+                {
+                    let (handled, stop_report) = self
+                        .handle_readiness_review_rejection(
+                            ctx,
+                            row,
+                            summary.outcome,
+                            pr_number,
+                            Some(&summary),
+                        )
+                        .await?;
+                    if handled {
+                        return Ok(stop_report);
+                    }
+                }
+            }
             let check = match af_review_gate::readiness::Target::new(
                 ctx.project_id,
                 &run_id,
@@ -3189,6 +3425,7 @@ impl FactorySupervisor {
                                 ctx.project_id,
                                 self.history_root.as_deref(),
                             ),
+                            expected_manifest,
                         }),
                     )
                     .await
@@ -3201,7 +3438,7 @@ impl FactorySupervisor {
             }
             if let Err(reason) = check {
                 let (handled, stop_report) = self
-                    .handle_readiness_review_rejection(ctx, row, reason, pr_number)
+                    .handle_readiness_review_rejection(ctx, row, reason, pr_number, None)
                     .await?;
                 if handled {
                     return Ok(stop_report);
@@ -3958,6 +4195,7 @@ impl FactorySupervisor {
             provider: provider.id().to_string(),
             composition: None,
             protected_paths,
+            revise_feedback: row.state.revise_feedback.clone(),
         };
         self.invoke_af_start_for_initiated_row(ctx, row, req).await
     }
@@ -4202,7 +4440,12 @@ impl FactorySupervisor {
                         .await?
                     {
                         ctx.progress.spec_requests = ctx.progress.spec_requests.saturating_add(1);
-                        recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
+                        recompute_loop_counts_with_prs(
+                            ctx.loop_state,
+                            items,
+                            ctx.awaiting_merge_commit,
+                            Some(ctx.observed_prs),
+                        );
                     }
                     continue;
                 }
@@ -4216,7 +4459,12 @@ impl FactorySupervisor {
                 StartCallResult::Continued => {}
                 StartCallResult::StopStartingMore => start_throttled = true,
             }
-            recompute_loop_counts(ctx.loop_state, items, ctx.awaiting_merge_commit);
+            recompute_loop_counts_with_prs(
+                ctx.loop_state,
+                items,
+                ctx.awaiting_merge_commit,
+                Some(ctx.observed_prs),
+            );
         }
         Ok(None)
     }
@@ -4722,12 +4970,7 @@ fn build_inbox_notice(
                 HeldReason::CiRed => Some("PR CI 체크가 실패했습니다".to_string()),
                 HeldReason::ItemBudget => Some("이슈 단위 예산 상한에 도달했습니다".to_string()),
                 HeldReason::NeedsHuman => {
-                    if item.fix_attempts > 0 {
-                        Some(format!(
-                            "자동 수정 {}회 후에도 리뷰가 수렴하지 않아 사람 확인이 필요합니다",
-                            item.fix_attempts
-                        ))
-                    } else if matches!(
+                    let from_review = matches!(
                         &item.data,
                         StageData::Held { previous, .. }
                             if matches!(
@@ -4735,7 +4978,13 @@ fn build_inbox_notice(
                                 HeldPreviousStage::Verifying { .. }
                                     | HeldPreviousStage::Ready { .. }
                             )
-                    ) {
+                    );
+                    if from_review && item.fix_attempts > 0 {
+                        Some(format!(
+                            "자동 수정 {}회 후에도 리뷰가 수렴하지 않아 사람 확인이 필요합니다",
+                            item.fix_attempts
+                        ))
+                    } else if from_review {
                         Some("리뷰에서 사람 확인이 필요합니다".to_string())
                     } else {
                         Some("작업 에이전트가 사람 응답을 기다립니다".to_string())
@@ -4892,8 +5141,11 @@ pub(crate) fn parse_autonomy_mode(raw: &str) -> AutonomyMode {
 }
 
 pub(crate) fn parse_factory_limits(raw: Option<&Value>) -> FactoryLimits {
-    raw.and_then(|val| serde_json::from_value::<FactoryLimits>(val.clone()).ok())
-        .unwrap_or_default()
+    let mut parsed = raw
+        .and_then(|val| serde_json::from_value::<FactoryLimits>(val.clone()).ok())
+        .unwrap_or_default();
+    parsed.max_fix_attempts = parsed.max_fix_attempts.min(MAX_FACTORY_FIX_ATTEMPTS);
+    parsed
 }
 
 fn is_active_tracked_item(state: &ItemState) -> bool {
@@ -5115,10 +5367,19 @@ fn recompute_loop_counts(
     items: &[FactoryItemStateRow],
     awaiting_merge_commit: &HashSet<String>,
 ) {
+    recompute_loop_counts_with_prs(loop_state, items, awaiting_merge_commit, None);
+}
+
+fn recompute_loop_counts_with_prs(
+    loop_state: &mut LoopState,
+    items: &[FactoryItemStateRow],
+    awaiting_merge_commit: &HashSet<String>,
+    observed_prs: Option<&BTreeMap<u64, PrSnapshot>>,
+) {
     let mut core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
     loop_state.active_builds = count_active_builds(&core_items);
     core_items.retain(|item| !awaiting_merge_commit.contains(&item.id));
-    loop_state.open_prs = count_open_prs(&core_items);
+    loop_state.open_prs = count_open_prs(&core_items, observed_prs);
 }
 
 fn count_active_builds(items: &[ItemState]) -> u32 {
@@ -5129,12 +5390,30 @@ fn count_active_builds(items: &[ItemState]) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-fn count_open_prs(items: &[ItemState]) -> u32 {
-    let count = items
-        .iter()
-        .filter(|item| matches!(item.stage(), ItemStage::Verifying | ItemStage::Ready))
-        .count();
-    u32::try_from(count).unwrap_or(u32::MAX)
+fn count_open_prs(items: &[ItemState], observed_prs: Option<&BTreeMap<u64, PrSnapshot>>) -> u32 {
+    let mut seen_prs = HashSet::new();
+    let mut unnumbered = 0usize;
+    for item in items {
+        if item.is_terminal() {
+            continue;
+        }
+        if matches!(item.stage(), ItemStage::Verifying | ItemStage::Ready) {
+            if let Some(pr) = item.attached_pr() {
+                seen_prs.insert(pr.number);
+            } else {
+                unnumbered = unnumbered.saturating_add(1);
+            }
+        }
+        for prev in &item.previous_prs {
+            let closed_or_merged = observed_prs
+                .and_then(|map| map.get(&prev.number))
+                .is_some_and(|snap| matches!(snap.state, PrState::Closed | PrState::Merged));
+            if !closed_or_merged {
+                seen_prs.insert(prev.number);
+            }
+        }
+    }
+    u32::try_from(seen_prs.len().saturating_add(unnumbered)).unwrap_or(u32::MAX)
 }
 
 struct LoopStateBuildInput {
@@ -5180,7 +5459,7 @@ fn build_loop_state(
         spend_today_usd,
         consecutive_failures,
         active_builds: count_active_builds(&core_items),
-        open_prs: count_open_prs(&core_items),
+        open_prs: count_open_prs(&core_items, None),
     }
 }
 
@@ -5690,6 +5969,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -5732,6 +6014,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -6102,6 +6387,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -7341,6 +7629,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -7862,6 +8153,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -8102,6 +8396,7 @@ mod tests {
                 base: Some(("main".to_string(), sha_base.clone())),
                 now: h.clock.now(),
                 history_dir: Some(history_dir.clone()),
+                expected_manifest: None,
             };
             assert_eq!(
                 obs.check(&signed_dir, &repo_dir, &target),
@@ -8304,6 +8599,9 @@ mod tests {
                 protected_touched: false,
                 retry_count: 0,
                 fix_attempts: 0,
+                revise_feedback: None,
+                previous_prs: Vec::new(),
+                previous_runs: Vec::new(),
                 spec_approval: None,
                 provider: None,
                 post_merge: None,
@@ -8631,6 +8929,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -8804,6 +9105,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -8976,6 +9280,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -9102,6 +9409,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -9293,6 +9603,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -9501,6 +9814,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -9524,6 +9840,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -9913,6 +10232,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -9931,6 +10253,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -10193,6 +10518,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -10329,6 +10657,9 @@ mod tests {
             protected_touched: false,
             retry_count: 0,
             fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
             spec_approval: None,
             provider: None,
             post_merge: None,
@@ -10559,6 +10890,9 @@ mod tests {
                 protected_touched: false,
                 retry_count: 0,
                 fix_attempts: 0,
+                revise_feedback: None,
+                previous_prs: Vec::new(),
+                previous_runs: Vec::new(),
                 spec_approval: None,
                 provider: provider_id.map(str::to_string),
                 post_merge: None,
@@ -11323,5 +11657,667 @@ mod tests {
             assert_eq!(rp.state.provider.as_deref(), Some(second_provider.id()));
             let _ = fs::remove_dir_all(&hp.root);
         }
+    }
+
+    #[tokio::test]
+    async fn auto_revise_r1_real_verify_layout_stale_feedback_budget_pause_and_notice() {
+        use super::super::signed_readiness::test_support::{
+            TestSigner, make_private_dir, make_v2_round, ok_attempt,
+            write_v2_history_and_checkpoint,
+        };
+        use af_factory_core::{CiCheckConclusion, CiCheckRun, CiSnapshot, TrustKind};
+
+        let coding_providers: Vec<_> = SupportedProvider::ALL
+            .into_iter()
+            .filter(|p| p.descriptor().capabilities.af_coding_delegation)
+            .collect();
+        let provider_id = coding_providers[0].id();
+        let base_ts = 1_764_892_800;
+
+        let setup_env = |label: &str, limits: Value| {
+            let h = setup_harness(
+                label,
+                HostMode::Normal,
+                FakeGithub::new("maintainer"),
+                base_ts,
+            );
+            fs::write(
+                PathBuf::from(h.db.get_project(&h.project_id).unwrap().path).join("VISION.md"),
+                "# Vision\n\nReliable auto-revise.\n",
+            )
+            .unwrap();
+            let (tx, rx) = watch::channel(false);
+            let mut sup = FactorySupervisor::new(
+                Arc::clone(&h.db),
+                h.data_dir.clone(),
+                h.host_state.mode_handle(),
+                Arc::clone(&h.realtime),
+                FactoryPorts {
+                    github: h.gh.clone(),
+                    af: h.af.clone(),
+                    clock: h.clock.clone(),
+                    inbox: Arc::new(DbInboxPort::new(Arc::clone(&h.db))),
+                },
+                FactoryLoopConfig {
+                    pass_interval: Duration::from_millis(50),
+                    intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                    viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                    spawn_background_tasks: false,
+                },
+                rx,
+            );
+            let history_root = h.root.join("history-root");
+            make_private_dir(&history_root);
+            let project_hash = af_review_gate::sha256_hex(h.project_id.as_bytes());
+            let signed_dir = h.data_dir.join("verified-projects").join(&project_hash);
+            let history_dir = history_root.join(&project_hash);
+            make_private_dir(&signed_dir);
+            make_private_dir(&history_dir);
+            Arc::get_mut(&mut sup).unwrap().history_root = Some(history_root);
+            let signer = TestSigner::generate();
+            let policy = json!({
+                "repo": format!("{}/{}", h.repo_ref.owner, h.repo_ref.name),
+                "branch": "main",
+                "key": signer.public_key_b64,
+            });
+            fs::write(signed_dir.join("policy.json"), policy.to_string()).unwrap();
+            h.db.set_project_factory_mode_at(
+                &h.project_id,
+                "software_factory",
+                Some(&limits),
+                base_ts,
+            )
+            .unwrap();
+            h.db.update_project(&h.project_id, &json!({ "defaultProvider": provider_id }))
+                .unwrap();
+            (h, sup, tx, signer, signed_dir, history_dir)
+        };
+
+        let (h, sup, _tx, signer, signed_dir, history_dir) = setup_env(
+            "r1-no-proof-ci-red",
+            json!({
+                "dailyBudgetUsd": 25.0,
+                "trustedAuthors": ["teammate"],
+                "maxFixAttempts": 2,
+                "maxOpenPrs": 1
+            }),
+        );
+        let sha_a = "a".repeat(40);
+        let sha_base = "f".repeat(40);
+        let manifest_sha = "b".repeat(64);
+        let repo_slug = format!("{}/{}", h.repo_ref.owner, h.repo_ref.name);
+        let issue_snap = sample_issue(811, "maintainer", "Fix auth", base_ts);
+        let item = ItemState {
+            id: "r1-811".to_string(),
+            issue: issue_snap.to_issue_ref(&h.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-811-0".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
+            spec_approval: None,
+            provider: Some(provider_id.to_string()),
+            post_merge: None,
+            data: StageData::Verifying {
+                substage: VerifySubstage::Ci,
+                run: "run-811-0".to_string(),
+                done_sha: sha_a.clone(),
+                pr: Some(PrRef {
+                    number: 811,
+                    url: "https://github.com/acme/demo/pull/811".to_string(),
+                    head_sha: sha_a.clone(),
+                }),
+                gates: Some(GateReport {
+                    passed: true,
+                    head_sha: sha_a.clone(),
+                    reviewable_lines: 4,
+                    reviewable_files: 1,
+                    protected_paths: vec![],
+                    diff_integrity: DiffIntegrity::Complete,
+                    failure_reason: None,
+                    comment_policy_violations: 0,
+                    comment_policy_summary: Vec::new(),
+                }),
+                ci_wait_since: Some(base_ts),
+            },
+        };
+        h.db.insert_factory_item_from_issue(
+            &h.project_id,
+            &item,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-811-0".to_string()),
+            },
+            "2025-12-05T00:00:00Z",
+        )
+        .unwrap();
+        h.gh.upsert_pr(
+            &h.repo_ref,
+            PrSnapshot {
+                base: Some(("main".to_string(), sha_base.clone())),
+                number: 811,
+                url: "https://github.com/acme/demo/pull/811".to_string(),
+                state: PrState::Open,
+                head_sha: sha_a.clone(),
+                merge_sha: None,
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: CiSnapshot {
+                    checks: vec![CiCheckRun {
+                        name: "local-verify".into(),
+                        conclusion: CiCheckConclusion::Failure,
+                    }],
+                },
+            },
+        );
+        h.af.set_board(
+            &h.project_id,
+            Ok(BoardSnapshot {
+                runs: vec![],
+                requests: vec![],
+                prs: vec![],
+                on_hold: false,
+                capacity: None,
+            }),
+        );
+        let mut att0 = ok_attempt(1, "s1", &sha_a, &sha_base, &manifest_sha, "request_changes");
+        att0["findings"] = json!([{
+            "severity": "blocking",
+            "path": "src/auth.rs",
+            "line": 12,
+            "message": "remove hardcoded token sk-1234567890abcdef1234567890"
+        }]);
+        let r1 = make_v2_round(
+            1,
+            &sha_a,
+            &sha_base,
+            &manifest_sha,
+            "changes_requested",
+            (None, None),
+            [
+                vec![att0],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &sha_a,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+            ],
+        );
+        write_v2_history_and_checkpoint(
+            &signer,
+            (&signed_dir, &history_dir),
+            &h.project_id,
+            &repo_slug,
+            811,
+            1,
+            vec![r1],
+        );
+        h.af.enqueue_start(Ok(StartOutcome::Accepted {
+            run: RunId::new("run-811-1"),
+        }));
+        let pass1 = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        assert_eq!(pass1.builds_started, 1);
+        let row =
+            h.db.get_factory_item_state(&h.project_id, "r1-811")
+                .unwrap()
+                .unwrap();
+        assert_eq!(row.state.fix_attempts, 1);
+        assert_eq!(row.state.previous_runs, vec!["run-811-0".to_string()]);
+        assert_eq!(row.state.previous_prs.len(), 1);
+        assert_eq!(row.state.previous_prs[0].number, 811);
+        let fb = row.state.revise_feedback.as_ref().expect("feedback stored");
+        assert_eq!(fb.pr_number, 811);
+        assert_eq!(fb.findings.len(), 1);
+        assert!(fb.findings[0].contains("src/auth.rs:12"));
+        assert!(!fb.findings[0].contains("sk-1234567890abcdef1234567890"));
+        let start_req =
+            h.af.calls()
+                .into_iter()
+                .find_map(|c| match c {
+                    AfCallRecord::Start { request, .. } => Some(request),
+                    _ => None,
+                })
+                .expect("start called");
+        assert_eq!(start_req.revise_feedback.as_ref(), Some(fb));
+        assert_eq!(
+            count_open_prs(std::slice::from_ref(&row.state), None),
+            1,
+            "previous open PR remains counted against maxOpenPrs"
+        );
+        let mut closed_map = BTreeMap::new();
+        closed_map.insert(
+            811,
+            PrSnapshot {
+                base: Some(("main".to_string(), sha_base.clone())),
+                number: 811,
+                url: "https://github.com/acme/demo/pull/811".to_string(),
+                state: PrState::Closed,
+                head_sha: sha_a.clone(),
+                merge_sha: None,
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+        assert_eq!(
+            count_open_prs(std::slice::from_ref(&row.state), Some(&closed_map)),
+            0
+        );
+        let mut question_state = row.state.clone();
+        question_state.data = StageData::Held {
+            reason: HeldReason::NeedsHuman,
+            previous: Box::new(HeldPreviousStage::Building {
+                request_id: "req-811-1".to_string(),
+                run: Some("run-811-1".to_string()),
+                run_confirmed_absent: false,
+            }),
+        };
+        let notice = build_inbox_notice(
+            &h.project_id,
+            &question_state,
+            "r1-811",
+            InboxKind::Held {
+                reason: HeldReason::NeedsHuman,
+            },
+            InboxPriority::Normal,
+        );
+        assert!(
+            notice
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("작업 에이전트가 사람 응답을 기다립니다")),
+            "{:?}",
+            notice.detail
+        );
+        let _ = fs::remove_dir_all(&h.root);
+
+        let (hs, sups, _txs, s_signer, s_dir, s_hist) = setup_env(
+            "r1-stale-rejection",
+            json!({
+                "dailyBudgetUsd": 25.0,
+                "trustedAuthors": ["teammate"],
+                "maxFixAttempts": 2
+            }),
+        );
+        let sha_c = "c".repeat(40);
+        let s_slug = format!("{}/{}", hs.repo_ref.owner, hs.repo_ref.name);
+        let stale_item = ItemState {
+            id: "r1-812".to_string(),
+            issue: sample_issue(812, "maintainer", "Stale", base_ts).to_issue_ref(&hs.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-812-0".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
+            spec_approval: None,
+            provider: Some(provider_id.to_string()),
+            post_merge: None,
+            data: StageData::Verifying {
+                substage: VerifySubstage::Ci,
+                run: "run-812-0".to_string(),
+                done_sha: sha_c.clone(),
+                pr: Some(PrRef {
+                    number: 812,
+                    url: "https://github.com/acme/demo/pull/812".to_string(),
+                    head_sha: sha_c.clone(),
+                }),
+                gates: Some(GateReport {
+                    passed: true,
+                    head_sha: sha_c.clone(),
+                    reviewable_lines: 2,
+                    reviewable_files: 1,
+                    protected_paths: vec![],
+                    diff_integrity: DiffIntegrity::Complete,
+                    failure_reason: None,
+                    comment_policy_violations: 0,
+                    comment_policy_summary: Vec::new(),
+                }),
+                ci_wait_since: Some(base_ts),
+            },
+        };
+        hs.db
+            .insert_factory_item_from_issue(
+                &hs.project_id,
+                &stale_item,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-812-0".to_string()),
+                },
+                "2025-12-05T00:00:00Z",
+            )
+            .unwrap();
+        hs.gh.upsert_pr(
+            &hs.repo_ref,
+            PrSnapshot {
+                base: Some(("main".to_string(), sha_base.clone())),
+                number: 812,
+                url: "https://github.com/acme/demo/pull/812".to_string(),
+                state: PrState::Open,
+                head_sha: sha_c.clone(),
+                merge_sha: None,
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+        let stale_r1 = make_v2_round(
+            1,
+            &sha_a,
+            &sha_base,
+            &manifest_sha,
+            "changes_requested",
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_a,
+                    &sha_base,
+                    &manifest_sha,
+                    "request_changes",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &sha_a,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+            ],
+        );
+        write_v2_history_and_checkpoint(
+            &s_signer,
+            (&s_dir, &s_hist),
+            &hs.project_id,
+            &s_slug,
+            812,
+            1,
+            vec![stale_r1],
+        );
+        let sp = sups
+            .run_pass(&hs.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        assert_eq!(sp.builds_started, 0);
+        let srow = hs
+            .db
+            .get_factory_item_state(&hs.project_id, "r1-812")
+            .unwrap()
+            .unwrap();
+        assert_eq!(srow.state.fix_attempts, 0);
+        assert_eq!(srow.state.stage(), ItemStage::Verifying);
+        let _ = fs::remove_dir_all(&hs.root);
+
+        let (hb, supb, _txb, b_signer, b_dir, b_hist) = setup_env(
+            "r1-cumulative-budget",
+            json!({
+                "dailyBudgetUsd": 25.0,
+                "itemBudgetUsd": 1.0,
+                "trustedAuthors": ["teammate"],
+                "maxFixAttempts": 2
+            }),
+        );
+        let b_slug = format!("{}/{}", hb.repo_ref.owner, hb.repo_ref.name);
+        let b_item = ItemState {
+            id: "r1-813".to_string(),
+            issue: sample_issue(813, "maintainer", "Budget", base_ts).to_issue_ref(&hb.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-813-1".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            fix_attempts: 1,
+            revise_feedback: None,
+            previous_prs: vec![PrRef {
+                number: 813,
+                url: "https://github.com/acme/demo/pull/813".to_string(),
+                head_sha: sha_a.clone(),
+            }],
+            previous_runs: vec!["run-813-0".to_string()],
+            spec_approval: None,
+            provider: Some(provider_id.to_string()),
+            post_merge: None,
+            data: StageData::Verifying {
+                substage: VerifySubstage::Ci,
+                run: "run-813-1".to_string(),
+                done_sha: sha_c.clone(),
+                pr: Some(PrRef {
+                    number: 813,
+                    url: "https://github.com/acme/demo/pull/813".to_string(),
+                    head_sha: sha_c.clone(),
+                }),
+                gates: Some(GateReport {
+                    passed: true,
+                    head_sha: sha_c.clone(),
+                    reviewable_lines: 2,
+                    reviewable_files: 1,
+                    protected_paths: vec![],
+                    diff_integrity: DiffIntegrity::Complete,
+                    failure_reason: None,
+                    comment_policy_violations: 0,
+                    comment_policy_summary: Vec::new(),
+                }),
+                ci_wait_since: Some(base_ts),
+            },
+        };
+        hb.db
+            .insert_factory_item_from_issue(
+                &hb.project_id,
+                &b_item,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-813-0".to_string()),
+                },
+                "2025-12-05T00:00:00Z",
+            )
+            .unwrap();
+        hb.gh.upsert_pr(
+            &hb.repo_ref,
+            PrSnapshot {
+                base: Some(("main".to_string(), sha_base.clone())),
+                number: 813,
+                url: "https://github.com/acme/demo/pull/813".to_string(),
+                state: PrState::Open,
+                head_sha: sha_c.clone(),
+                merge_sha: None,
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+        let mut by_run = std::collections::BTreeMap::new();
+        by_run.insert("run-813-0".to_string(), 0.6);
+        by_run.insert("run-813-1".to_string(), 0.5);
+        hb.af.set_cost(
+            &hb.project_id,
+            Ok(crate::factory::ports::CostSnapshot::known(
+                base_ts, 1.1, by_run,
+            )),
+        );
+        let b_r1 = make_v2_round(
+            1,
+            &sha_c,
+            &sha_base,
+            &manifest_sha,
+            "changes_requested",
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_c,
+                    &sha_base,
+                    &manifest_sha,
+                    "request_changes",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &sha_c,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+            ],
+        );
+        write_v2_history_and_checkpoint(
+            &b_signer,
+            (&b_dir, &b_hist),
+            &hb.project_id,
+            &b_slug,
+            813,
+            1,
+            vec![b_r1],
+        );
+        let bp = supb
+            .run_pass(&hb.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        assert_eq!(bp.builds_started, 0);
+        let brow = hb
+            .db
+            .get_factory_item_state(&hb.project_id, "r1-813")
+            .unwrap()
+            .unwrap();
+        assert_eq!(brow.state.fix_attempts, 1);
+        assert!(matches!(
+            brow.state.data,
+            StageData::Held {
+                reason: HeldReason::ItemBudget,
+                ..
+            }
+        ));
+        let _ = fs::remove_dir_all(&hb.root);
+
+        let (hp, supp, _txp, p_signer, p_dir, p_hist) = setup_env(
+            "r1-paused-ready-demote",
+            json!({
+                "dailyBudgetUsd": 25.0,
+                "trustedAuthors": ["teammate"],
+                "maxFixAttempts": 2
+            }),
+        );
+        hp.db
+            .merge_factory_loop_state(
+                &hp.project_id,
+                "paused",
+                &json!({ "pausedReason": "failures", "consecutiveFailures": 3 }),
+            )
+            .unwrap();
+        let p_slug = format!("{}/{}", hp.repo_ref.owner, hp.repo_ref.name);
+        let ready_item = ItemState {
+            id: "r1-814".to_string(),
+            issue: sample_issue(814, "maintainer", "Ready demote", base_ts)
+                .to_issue_ref(&hp.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-814-0".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            fix_attempts: 0,
+            revise_feedback: None,
+            previous_prs: Vec::new(),
+            previous_runs: Vec::new(),
+            spec_approval: None,
+            provider: Some(provider_id.to_string()),
+            post_merge: None,
+            data: StageData::Ready {
+                run: "run-814-0".to_string(),
+                done_sha: sha_a.clone(),
+                pr: PrRef {
+                    number: 814,
+                    url: "https://github.com/acme/demo/pull/814".to_string(),
+                    head_sha: sha_a.clone(),
+                },
+                head_sha: sha_a.clone(),
+            },
+        };
+        hp.db
+            .insert_factory_item_from_issue(
+                &hp.project_id,
+                &ready_item,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-814-0".to_string()),
+                },
+                "2025-12-05T00:00:00Z",
+            )
+            .unwrap();
+        hp.gh.upsert_pr(
+            &hp.repo_ref,
+            PrSnapshot {
+                base: Some(("main".to_string(), sha_base.clone())),
+                number: 814,
+                url: "https://github.com/acme/demo/pull/814".to_string(),
+                state: PrState::Open,
+                head_sha: sha_a.clone(),
+                merge_sha: None,
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+        let p_r1 = make_v2_round(
+            1,
+            &sha_a,
+            &sha_base,
+            &manifest_sha,
+            "changes_requested",
+            (None, None),
+            [
+                vec![ok_attempt(
+                    1,
+                    "s1",
+                    &sha_a,
+                    &sha_base,
+                    &manifest_sha,
+                    "request_changes",
+                )],
+                vec![ok_attempt(
+                    1,
+                    "s2",
+                    &sha_a,
+                    &sha_base,
+                    &manifest_sha,
+                    "approve",
+                )],
+            ],
+        );
+        write_v2_history_and_checkpoint(
+            &p_signer,
+            (&p_dir, &p_hist),
+            &hp.project_id,
+            &p_slug,
+            814,
+            1,
+            vec![p_r1],
+        );
+        let pp = supp
+            .run_pass(&hp.project_id, PassTrigger::Tick)
+            .await
+            .unwrap();
+        assert_eq!(pp.builds_started, 0);
+        let prow = hp
+            .db
+            .get_factory_item_state(&hp.project_id, "r1-814")
+            .unwrap()
+            .unwrap();
+        assert_eq!(prow.state.stage(), ItemStage::Verifying);
+        assert_eq!(prow.state.fix_attempts, 0);
+        let _ = fs::remove_dir_all(&hp.root);
     }
 }

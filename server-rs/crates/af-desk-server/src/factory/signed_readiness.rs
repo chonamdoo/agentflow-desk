@@ -245,12 +245,27 @@ struct LegacySummary {
     last_entry: Option<Value>,
 }
 
+const MAX_FINDINGS_IN_FEEDBACK: usize = 20;
+const MAX_FINDING_LINE_CHARS: usize = 400;
+const MAX_FINDINGS_TOTAL_CHARS: usize = 4_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReviewRejectionSummary {
+    pub round: u8,
+    pub outcome: &'static str,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub manifest_sha256: String,
+    pub findings: Vec<String>,
+}
+
 pub(super) struct Observation {
     pub repo: String,
     pub pr: u64,
     pub base: Option<(String, String)>,
     pub now: i64,
     pub history_dir: Option<PathBuf>,
+    pub expected_manifest: Option<String>,
 }
 
 pub(super) fn resolve_project_history_dir(
@@ -820,9 +835,266 @@ fn outcome_str(outcome: HistoryOutcome) -> &'static str {
     }
 }
 
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+fn extract_redacted_findings(round: &HistoryRound) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut total_chars = 0usize;
+    for slot in 0..round.reviewers.len() {
+        let Ok(Some(attempt)) = current_response_for_slot(round, slot) else {
+            continue;
+        };
+        let Some(findings) = attempt.findings.as_ref() else {
+            continue;
+        };
+        for finding in findings {
+            if out.len() >= MAX_FINDINGS_IN_FEEDBACK || total_chars >= MAX_FINDINGS_TOTAL_CHARS {
+                return out;
+            }
+            let redacted_msg = af_redact::redact_sensitive_text_untruncated(&finding.message);
+            let raw = format!(
+                "[{}] {}:{} - {}",
+                finding.severity, finding.path, finding.line, redacted_msg
+            );
+            let bounded = truncate_chars(&raw, MAX_FINDING_LINE_CHARS);
+            total_chars = total_chars.saturating_add(bounded.chars().count());
+            out.push(bounded);
+        }
+    }
+    out
+}
+
+struct V2VerifyArgs<'a> {
+    policy: &'a Policy,
+    project: &'a str,
+    branch: &'a str,
+    history_value: Value,
+    history_digest: &'a str,
+    checkpoint_opt: &'a Option<(PathBuf, Vec<u8>)>,
+    floor_opt: &'a Option<(PathBuf, Vec<u8>)>,
+}
+
 impl Observation {
     pub fn check(&self, dir: &Path, repo: &Path, target: &Target) -> Result<(), &'static str> {
         self.check_with_hook(dir, repo, target, || {})
+    }
+
+    pub fn check_rejection(
+        &self,
+        dir: &Path,
+        repo: &Path,
+        project: &str,
+        head: &str,
+    ) -> Result<Option<ReviewRejectionSummary>, &'static str> {
+        let dir = private_directory(dir, repo)?;
+        let policy_path = dir.join("policy.json");
+        let policy_raw = read_bounded(
+            &policy_path,
+            MAX_POLICY_BYTES,
+            "missing_policy",
+            "invalid_policy",
+            "invalid_policy",
+            "invalid_policy",
+        )?;
+        let policy: Policy = serde_json::from_slice(&policy_raw).map_err(|_| "invalid_policy")?;
+        if policy.repo != self.repo {
+            return Err("invalid_policy");
+        }
+        let history_dir_input = self
+            .history_dir
+            .as_deref()
+            .ok_or("missing_history_directory")?;
+        let history_dir = private_directory(history_dir_input, repo)?;
+        let pr_file = format!("pr-{}.json", self.pr);
+        let history_path = history_dir.join(&pr_file);
+        let history_raw = read_bounded(
+            &history_path,
+            MAX_HISTORY_BYTES,
+            "missing_history",
+            "invalid_history",
+            "unreadable_history",
+            "oversized_history",
+        )?;
+        let history_envelope: Envelope =
+            serde_json::from_slice(&history_raw).map_err(|_| "invalid_history")?;
+        verify_envelope(&policy.key, &history_envelope)?;
+        let history_digest = envelope_digest(&history_envelope)?;
+        let history_value: Value =
+            serde_json::from_str(&history_envelope.payload).map_err(|_| "invalid_history")?;
+        if history_value.get("schema").and_then(Value::as_str) != Some(HISTORY_SCHEMA) {
+            return Ok(None);
+        }
+        let (branch, base) = self.base.as_ref().ok_or("missing_pr_base")?;
+        if policy.branch != *branch {
+            return Err("invalid_policy");
+        }
+        let checkpoints_dir = dir.join("checkpoints");
+        let checkpoint_opt = read_optional_in_private_dir(
+            &checkpoints_dir,
+            repo,
+            &pr_file,
+            MAX_CHECKPOINT_BYTES,
+            "invalid_checkpoint",
+        )?;
+        let floors_dir = history_dir.join("floors");
+        let floor_opt = read_optional_in_private_dir(
+            &floors_dir,
+            repo,
+            &pr_file,
+            MAX_FLOOR_BYTES,
+            "invalid_floor",
+        )?;
+        let (history, _) = self.verify_v2_envelope(V2VerifyArgs {
+            policy: &policy,
+            project,
+            branch,
+            history_value,
+            history_digest: &history_digest,
+            checkpoint_opt: &checkpoint_opt,
+            floor_opt: &floor_opt,
+        })?;
+        let Some(last) = history.rounds.last() else {
+            return Ok(None);
+        };
+        let reason = match last.outcome {
+            HistoryOutcome::ChangesRequested => "changes_requested",
+            HistoryOutcome::NeedsHuman => "human_review_required",
+            _ => return Ok(None),
+        };
+        if last.head != head || last.merge_base != *base {
+            return Err("stale_review_rejection");
+        }
+        if let Some(expected_manifest) = self.expected_manifest.as_deref()
+            && !expected_manifest.trim().is_empty()
+            && last.manifest != expected_manifest
+        {
+            return Err("stale_review_rejection");
+        }
+        let findings = extract_redacted_findings(last);
+        if read_bounded(
+            &policy_path,
+            MAX_POLICY_BYTES,
+            "missing_policy",
+            "invalid_policy",
+            "invalid_policy",
+            "invalid_policy",
+        )? != policy_raw
+            || read_bounded(
+                &history_path,
+                MAX_HISTORY_BYTES,
+                "missing_history",
+                "invalid_history",
+                "unreadable_history",
+                "oversized_history",
+            )? != history_raw
+        {
+            return Err("proof_changed");
+        }
+        let cp_after = read_optional_in_private_dir(
+            &checkpoints_dir,
+            repo,
+            &pr_file,
+            MAX_CHECKPOINT_BYTES,
+            "invalid_checkpoint",
+        )?;
+        if cp_after != checkpoint_opt {
+            return Err("proof_changed");
+        }
+        let fl_after = read_optional_in_private_dir(
+            &floors_dir,
+            repo,
+            &pr_file,
+            MAX_FLOOR_BYTES,
+            "invalid_floor",
+        )?;
+        if fl_after != floor_opt {
+            return Err("proof_changed");
+        }
+        Ok(Some(ReviewRejectionSummary {
+            round: last.round,
+            outcome: reason,
+            head_sha: last.head.clone(),
+            base_sha: last.merge_base.clone(),
+            manifest_sha256: last.manifest.clone(),
+            findings,
+        }))
+    }
+
+    fn verify_v2_envelope(
+        &self,
+        args: V2VerifyArgs<'_>,
+    ) -> Result<(ReviewHistory, Option<LegacySummary>), &'static str> {
+        let Some((_, ref cp_raw)) = *args.checkpoint_opt else {
+            return Err("missing_checkpoint");
+        };
+        let cp_envelope: Envelope =
+            serde_json::from_slice(cp_raw).map_err(|_| "invalid_checkpoint")?;
+        verify_envelope(&args.policy.key, &cp_envelope)?;
+        let checkpoint: HistoryCheckpoint =
+            serde_json::from_str(&cp_envelope.payload).map_err(|_| "invalid_checkpoint")?;
+        if checkpoint.schema != CHECKPOINT_SCHEMA
+            || checkpoint.project != args.project
+            || checkpoint.repo != self.repo
+            || checkpoint.branch != args.branch
+            || checkpoint.number != self.pr
+            || checkpoint.revision == 0
+            || !is_lower_hex(&checkpoint.history_sha256, 64)
+        {
+            return Err("invalid_checkpoint");
+        }
+        let floor = if let Some((_, ref fl_raw)) = *args.floor_opt {
+            let fl_envelope: Envelope =
+                serde_json::from_slice(fl_raw).map_err(|_| "invalid_floor")?;
+            verify_envelope(&args.policy.key, &fl_envelope)?;
+            let parsed: HistoryFloor =
+                serde_json::from_str(&fl_envelope.payload).map_err(|_| "invalid_floor")?;
+            if parsed.schema != FLOOR_SCHEMA
+                || parsed.number != self.pr
+                || parsed.revision == 0
+                || !is_lower_hex(&parsed.history_sha256, 64)
+            {
+                return Err("invalid_floor");
+            }
+            Some(parsed)
+        } else {
+            None
+        };
+        let history: ReviewHistory =
+            serde_json::from_value(args.history_value).map_err(|_| "invalid_history")?;
+        let legacy_summary = validate_history(
+            &history,
+            self.pr,
+            args.project,
+            &self.repo,
+            args.branch,
+            &args.policy.key,
+        )?;
+        if let Some(ref fl) = floor {
+            if checkpoint.revision < fl.revision
+                || (checkpoint.revision == fl.revision
+                    && checkpoint.history_sha256 != fl.history_sha256)
+            {
+                return Err("history_rollback");
+            }
+            if history.revision < fl.revision
+                || (history.revision == fl.revision && args.history_digest != fl.history_sha256)
+            {
+                return Err("history_rollback");
+            }
+        }
+        if history.revision != checkpoint.revision
+            || args.history_digest != checkpoint.history_sha256
+        {
+            return Err("history_rollback");
+        }
+        Ok((history, legacy_summary))
     }
 
     fn check_with_hook(
@@ -891,72 +1163,15 @@ impl Observation {
         let (branch, base) = self.base.as_ref().ok_or("missing_pr_base")?;
 
         if history_value.get("schema").and_then(Value::as_str) == Some(HISTORY_SCHEMA) {
-            let Some((_, ref cp_raw)) = checkpoint_opt else {
-                return Err("missing_checkpoint");
-            };
-            let cp_envelope: Envelope =
-                serde_json::from_slice(cp_raw).map_err(|_| "invalid_checkpoint")?;
-            verify_envelope(&policy.key, &cp_envelope)?;
-            let checkpoint: HistoryCheckpoint =
-                serde_json::from_str(&cp_envelope.payload).map_err(|_| "invalid_checkpoint")?;
-            if checkpoint.schema != CHECKPOINT_SCHEMA
-                || checkpoint.project != binding.target.project
-                || checkpoint.repo != self.repo
-                || checkpoint.branch != *branch
-                || checkpoint.number != self.pr
-                || checkpoint.revision == 0
-                || !is_lower_hex(&checkpoint.history_sha256, 64)
-            {
-                return Err("invalid_checkpoint");
-            }
-
-            let floor = if let Some((_, ref fl_raw)) = floor_opt {
-                let fl_envelope: Envelope =
-                    serde_json::from_slice(fl_raw).map_err(|_| "invalid_floor")?;
-                verify_envelope(&policy.key, &fl_envelope)?;
-                let parsed: HistoryFloor =
-                    serde_json::from_str(&fl_envelope.payload).map_err(|_| "invalid_floor")?;
-                if parsed.schema != FLOOR_SCHEMA
-                    || parsed.number != self.pr
-                    || parsed.revision == 0
-                    || !is_lower_hex(&parsed.history_sha256, 64)
-                {
-                    return Err("invalid_floor");
-                }
-                Some(parsed)
-            } else {
-                None
-            };
-
-            let history: ReviewHistory =
-                serde_json::from_value(history_value).map_err(|_| "invalid_history")?;
-            let legacy_summary = validate_history(
-                &history,
-                self.pr,
-                &binding.target.project,
-                &self.repo,
+            let (history, legacy_summary) = self.verify_v2_envelope(V2VerifyArgs {
+                policy: &policy,
+                project: &binding.target.project,
                 branch,
-                &policy.key,
-            )?;
-
-            if let Some(ref fl) = floor {
-                if checkpoint.revision < fl.revision
-                    || (checkpoint.revision == fl.revision
-                        && checkpoint.history_sha256 != fl.history_sha256)
-                {
-                    return Err("history_rollback");
-                }
-                if history.revision < fl.revision
-                    || (history.revision == fl.revision && history_digest != fl.history_sha256)
-                {
-                    return Err("history_rollback");
-                }
-            }
-            if history.revision != checkpoint.revision
-                || history_digest != checkpoint.history_sha256
-            {
-                return Err("history_rollback");
-            }
+                history_value,
+                history_digest: &history_digest,
+                checkpoint_opt: &checkpoint_opt,
+                floor_opt: &floor_opt,
+            })?;
 
             if let Some(last) = history.rounds.last() {
                 match last.outcome {
@@ -1508,6 +1723,7 @@ mod tests {
             base: Some(("main".into(), base.into())),
             now,
             history_dir: Some(env.history.clone()),
+            expected_manifest: None,
         }
     }
 
@@ -1530,6 +1746,7 @@ mod tests {
             base: Some(("main".into(), "f".repeat(40))),
             now: 1235,
             history_dir: None,
+            expected_manifest: None,
         };
         obs.validate(&policy, &target, &envelope).unwrap();
         assert!(

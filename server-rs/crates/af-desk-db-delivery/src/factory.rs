@@ -391,20 +391,8 @@ fn filter_closed_unmerged_merge_checks(value: &mut Value) {
 }
 
 fn derive_item_step(stage: &str, item: &Value) -> String {
-    let stage_lc = stage.trim().to_ascii_lowercase();
-    if stage_lc == "verifying" {
-        let substage = item
-            .pointer("/data/substage")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase());
-        return match substage.as_deref() {
-            Some("publish") => "publishing".to_string(),
-            Some("gates") => "gates".to_string(),
-            Some("ci") => "ci".to_string(),
-            _ => "verifying".to_string(),
-        };
-    }
-    stage_lc
+    let substage = item.pointer("/data/substage").and_then(Value::as_str);
+    af_factory_core::step_for_stage(stage, substage).to_string()
 }
 
 fn effective_max_fix_attempts_from_limits(raw: Option<&str>) -> u32 {
@@ -2429,7 +2417,8 @@ impl crate::DeliveryDb<'_> {
                     "factory.item.updated",
                     &json!({ "projectId": project_id, "itemId": item_id, "stage": stage }),
                 )?;
-                prepare_item_for_api(&mut item);
+                let max_fix_attempts = project_max_fix_attempts_on_conn(tx, project_id)?;
+                prepare_item_for_api_with_meta(&mut item, &stage, max_fix_attempts);
                 Ok(item)
             })
         })
@@ -2924,7 +2913,8 @@ impl crate::DeliveryDb<'_> {
                     "factory.item.updated",
                     &json!({ "projectId": pid, "itemId": iid, "stage": st }),
                 )?;
-                prepare_item_for_api(&mut item_obj);
+                let max_fix_attempts = project_max_fix_attempts_on_conn(tx, &pid)?;
+                prepare_item_for_api_with_meta(&mut item_obj, &st, max_fix_attempts);
                 Ok(json!({
                     "id": iid,
                     "projectId": pid,

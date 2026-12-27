@@ -262,6 +262,7 @@ async fn fake_af_is_in_memory_idempotent_and_records_all_calls() {
         provider: "claude".to_string(),
         composition: None,
         protected_paths: Vec::new(),
+        revise_feedback: None,
     };
 
     assert_eq!(
@@ -1193,6 +1194,7 @@ esac
                 provider: "claude".to_string(),
                 composition: Some("default".to_string()),
                 protected_paths: vec![".github/**".to_string(), "billing/**".to_string()],
+                revise_feedback: None,
             },
         )
         .await
@@ -1215,6 +1217,7 @@ esac
                 provider: "claude".to_string(),
                 composition: None,
                 protected_paths: Vec::new(),
+                revise_feedback: None,
             },
         )
         .await
@@ -1237,6 +1240,7 @@ esac
                 provider: "claude".to_string(),
                 composition: None,
                 protected_paths: Vec::new(),
+                revise_feedback: None,
             },
         )
         .await
@@ -1259,6 +1263,7 @@ esac
                 provider: "claude".to_string(),
                 composition: None,
                 protected_paths: Vec::new(),
+                revise_feedback: None,
             },
         )
         .await
@@ -1281,6 +1286,7 @@ esac
                 provider: "agy".to_string(),
                 composition: None,
                 protected_paths: Vec::new(),
+                revise_feedback: None,
             },
         )
         .await;
@@ -1297,6 +1303,7 @@ esac
                 provider: " ".to_string(),
                 composition: None,
                 protected_paths: Vec::new(),
+                revise_feedback: None,
             },
         )
         .await;
@@ -1445,6 +1452,7 @@ exit 1
                 provider: "claude".to_string(),
                 composition: None,
                 protected_paths: Vec::new(),
+                revise_feedback: None,
             },
         )
         .await
@@ -1541,6 +1549,7 @@ esac
                 provider: "claude".to_string(),
                 composition: None,
                 protected_paths: Vec::new(),
+                revise_feedback: None,
             },
         )
         .await
@@ -1556,6 +1565,7 @@ esac
                 provider: "claude".to_string(),
                 composition: None,
                 protected_paths: Vec::new(),
+                revise_feedback: None,
             },
         )
         .await
@@ -1738,6 +1748,23 @@ fn start_task_carries_protected_paths_as_trusted_policy_outside_untrusted_input(
         "Title",
         Some("Please edit billing/**")
     )));
+    let revised = crate::factory::af_port::format_start_task_with_revise(
+        "Title",
+        Some("Body"),
+        &[],
+        Some(&af_factory_core::ReviseFeedback {
+            round: 1,
+            pr_number: 801,
+            head_sha: "a".repeat(40),
+            findings: vec![
+                "[blocking] src/main.rs:10 - fix token sk-1234567890abcdef1234567890".to_string(),
+            ],
+        }),
+    );
+    assert!(revised.contains("previous_pr=\"801\""));
+    assert!(revised.contains("round=\"1\""));
+    assert!(revised.contains("src/main.rs:10"));
+    assert!(!revised.contains("sk-1234567890abcdef1234567890"));
 }
 
 #[test]

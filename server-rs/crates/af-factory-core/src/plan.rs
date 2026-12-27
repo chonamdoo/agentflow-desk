@@ -297,7 +297,7 @@ pub fn plan(
             resume_required,
         } => {
             if !*resume_required
-                && can_start_new_build(loop_state, limits)
+                && can_start_queued_item(item, loop_state, limits)
                 && obs.board_run.is_none()
             {
                 if limits.spec_approval && !item.is_spec_approved() {
@@ -320,7 +320,7 @@ pub fn plan(
         } => {
             if !item.is_spec_blocking_build()
                 && obs.board_run.is_none()
-                && can_recover_initiated_build(loop_state, limits)
+                && can_recover_initiated_build(item, loop_state, limits)
             {
                 effects.push(Effect::AfStart {
                     item_id: item.id.clone(),
@@ -422,20 +422,24 @@ fn plan_under_kill_switch(item: &ItemState, obs: &Observations) -> Vec<Effect> {
     }]
 }
 
-fn can_start_new_build(loop_state: &LoopState, limits: &FactoryLimits) -> bool {
+fn can_start_queued_item(item: &ItemState, loop_state: &LoopState, limits: &FactoryLimits) -> bool {
     if loop_state.effective_pause_reason(limits).is_some() {
         return false;
     }
     if loop_state.active_builds >= limits.max_concurrent_builds {
         return false;
     }
-    if loop_state.open_prs >= limits.max_open_prs {
+    if !item.is_revise_queued() && loop_state.open_prs >= limits.max_open_prs {
         return false;
     }
     true
 }
 
-fn can_recover_initiated_build(loop_state: &LoopState, limits: &FactoryLimits) -> bool {
+fn can_recover_initiated_build(
+    item: &ItemState,
+    loop_state: &LoopState,
+    limits: &FactoryLimits,
+) -> bool {
     if loop_state.effective_pause_reason(limits).is_some() {
         return false;
     }
@@ -443,7 +447,7 @@ fn can_recover_initiated_build(loop_state: &LoopState, limits: &FactoryLimits) -
     if other_active_builds >= limits.max_concurrent_builds {
         return false;
     }
-    if loop_state.open_prs >= limits.max_open_prs {
+    if !item.is_revise_queued() && loop_state.open_prs >= limits.max_open_prs {
         return false;
     }
     true

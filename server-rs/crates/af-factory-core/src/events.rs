@@ -10,8 +10,8 @@ use crate::regression::{
 };
 use crate::state::{
     GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, PrRef,
-    RejectedReason, SpecApprovalRecord, SpecApprovalState, StageData, Timestamp, TrustKind,
-    VerifySubstage, WorkType,
+    RejectedReason, ReviseFeedback, SpecApprovalRecord, SpecApprovalState, StageData, Timestamp,
+    TrustKind, VerifySubstage, WorkType,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -226,6 +226,8 @@ pub enum ItemEvent {
         max_fix_attempts: u32,
         #[serde(default)]
         reason: Option<String>,
+        #[serde(default)]
+        feedback: Option<ReviseFeedback>,
     },
     ReviewEscalated {
         reason: HeldReason,
@@ -530,7 +532,8 @@ pub fn next(state: &ItemState, event: ItemEvent) -> Result<ItemState, Rejected> 
             new_request_id,
             max_fix_attempts,
             reason: _,
-        } => handle_revise_requested(state, &new_request_id, max_fix_attempts),
+            feedback,
+        } => handle_revise_requested(state, &new_request_id, max_fix_attempts, feedback),
         ItemEvent::ReviewEscalated { reason } => handle_review_escalated(state, reason),
         ItemEvent::Dismiss => {
             let mut next_state = state.clone();
@@ -1685,21 +1688,23 @@ fn handle_revise_requested(
     state: &ItemState,
     new_request_id: &str,
     max_fix_attempts: u32,
+    feedback: Option<ReviseFeedback>,
 ) -> Result<ItemState, Rejected> {
-    let allowed = matches!(
-        &state.data,
+    let (prev_run, prev_pr) = match &state.data {
         StageData::Verifying {
             substage: VerifySubstage::Gates | VerifySubstage::Ci,
-            pr: Some(_),
+            run,
+            pr: Some(pr),
             ..
-        } | StageData::Ready { .. }
-    );
-    if !allowed {
-        return Err(Rejected::InvalidTransition {
-            stage: state.stage(),
-            event: "revise_requested",
-        });
-    }
+        }
+        | StageData::Ready { run, pr, .. } => (run.clone(), pr.clone()),
+        _ => {
+            return Err(Rejected::InvalidTransition {
+                stage: state.stage(),
+                event: "revise_requested",
+            });
+        }
+    };
     let effective_cap = max_fix_attempts.min(MAX_FACTORY_FIX_ATTEMPTS);
     if state.fix_attempts >= effective_cap {
         return Err(Rejected::FixAttemptsExhausted {
@@ -1712,6 +1717,23 @@ fn handle_revise_requested(
         return Err(Rejected::DuplicateRequestId);
     }
     let mut next_state = state.clone();
+    if !next_state
+        .previous_runs
+        .iter()
+        .any(|existing| existing == &prev_run)
+    {
+        next_state.previous_runs.push(prev_run);
+    }
+    if let Some(existing) = next_state
+        .previous_prs
+        .iter_mut()
+        .find(|p| p.number == prev_pr.number)
+    {
+        *existing = prev_pr;
+    } else {
+        next_state.previous_prs.push(prev_pr);
+    }
+    next_state.revise_feedback = feedback;
     next_state.last_request_id = Some(req.clone());
     next_state.fix_attempts = next_state.fix_attempts.saturating_add(1);
     next_state.data = StageData::Queued {
