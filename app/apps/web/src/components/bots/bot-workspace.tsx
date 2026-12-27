@@ -2751,6 +2751,14 @@ export function BotWorkspace({
       return bot && bot.status !== "paused" ? [{ botId: id, name: bot.name }] : [];
     });
   }, [activeRoom?.members, botsById]);
+  const roomDelegateMembers = useMemo(() => {
+    return (activeRoom?.members ?? []).flatMap((id) => {
+      const bot = botsById.get(id);
+      return bot && bot.autonomyLevel === 3 && bot.status !== "paused"
+        ? [{ botId: id, name: bot.name }]
+        : [];
+    });
+  }, [activeRoom?.members, botsById]);
   const roomAudience = useMemo(
     () => activeRoom?.members?.map((id) => botsById.get(id)?.name ?? id).join(", "),
     [activeRoom?.members, botsById],
@@ -6142,10 +6150,13 @@ export function BotWorkspace({
                     <RoomDelegateAf
                       key={`room-delegate-af-${activeRoom.roomId}`}
                       roomId={activeRoom.roomId}
-                      members={activeRoomMembers}
+                      members={roomDelegateMembers}
+                      tainted={Boolean(activeRoom.taint)}
                       disabled={
                         changesLocked ||
                         bootHold ||
+                        roomDelegateMembers.length === 0 ||
+                        activeRoom.activeChainStatus === "archived" ||
                         activeRoom.state?.trim().toUpperCase() === "ARCHIVED"
                       }
                     />

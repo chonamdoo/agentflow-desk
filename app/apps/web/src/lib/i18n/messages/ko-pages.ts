@@ -2631,8 +2631,10 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "bots.delegate.roomTainted":
     "외부 입력이 감지된 그룹에서는 소유자 확인 없이 맡길 수 없어요. 프로젝트에서 새 대화를 직접 시작해 주세요.",
   "bots.delegate.roomArchived": "보관된 그룹에서는 코드 작업을 맡길 수 없어요.",
-  "bots.delegate.ownerConfirmationForbidden":
-    "그룹 소유자만 외부 입력이 감지된 그룹의 작업을 맡길 수 있어요.",
+  "bots.delegate.botNotRoomMember": "고른 봇은 이 그룹의 참여 멤버가 아니에요.",
+  "bots.delegate.botIdRequired": "작업을 맡길 봇을 먼저 골라 주세요.",
+  "bots.delegate.botNotActive": "고른 봇이 멈춰 있거나 비활성 상태라 작업을 맡길 수 없어요.",
+  "bots.delegate.afDelegateDenied": "현재 정책으로는 이 봇에게 코드 작업을 맡길 수 없어요.",
   "bots.delegate.failed": "맡기지 못했어요: {reason}",
   "bots.delegate.openProject": "프로젝트 열기",
   "schedules.status.upcoming": "예정",

@@ -42,6 +42,7 @@ export type DelegateTarget =
       readonly kind: "room";
       readonly roomId: string;
       readonly members?: readonly DelegateMemberOption[] | undefined;
+      readonly tainted?: boolean | undefined;
     };
 
 interface DelegationRequest {
@@ -59,7 +60,7 @@ async function submitAfDelegation(
   const endpoint =
     target.kind === "bot"
       ? `${serverOrigin}/api/bots/${encodeURIComponent(target.botId)}/delegate-af`
-      : `${serverOrigin}/api/rooms/${encodeURIComponent(target.roomId)}/delegate-af`;
+      : `${serverOrigin}/api/bots/rooms/${encodeURIComponent(target.roomId)}/delegate-af`;
   try {
     const res = await botFetch(endpoint, {
       method: "POST",
@@ -101,14 +102,23 @@ function refusalMessage(
     return t("bots.delegate.approvalRequired");
   }
   if (targetKind === "room") {
-    if (result.code === "tainted_room_confirmation_required" || result.code === "room_tainted") {
+    if (result.code === "tainted_room_confirmation_required") {
       return t("bots.delegate.roomTainted");
     }
     if (result.code === "room_archived") {
       return t("bots.delegate.roomArchived");
     }
-    if (result.code === "owner_confirmation_forbidden") {
-      return t("bots.delegate.ownerConfirmationForbidden");
+    if (result.code === "bot_not_room_member") {
+      return t("bots.delegate.botNotRoomMember");
+    }
+    if (result.code === "bot_id_required") {
+      return t("bots.delegate.botIdRequired");
+    }
+    if (result.code === "bot_not_active") {
+      return t("bots.delegate.botNotActive");
+    }
+    if (result.code === "af_delegate_denied") {
+      return t("bots.delegate.afDelegateDenied");
     }
   }
   return t("bots.delegate.failed", { reason: result.message });
@@ -118,7 +128,7 @@ const EMPTY_PROJECTS: readonly Project[] = [];
 const EMPTY_MEMBERS: readonly DelegateMemberOption[] = [];
 
 const FIELD_CLASS =
-  "min-h-9 w-full min-w-0 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 text-xs text-foreground";
+  "min-h-9 pointer-coarse:min-h-11 w-full min-w-0 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2.5 text-xs text-foreground";
 
 interface DelegateDialogProps {
   readonly target: DelegateTarget;
@@ -130,19 +140,17 @@ function DelegateAfDialog({ target, onClose }: DelegateDialogProps) {
   const client = useClient();
   const projects = useOptionalSnapshotData((s) => s.projects, EMPTY_PROJECTS);
   const taskId = useId();
+  const isRoom = target.kind === "room";
+  const roomTainted = isRoom && Boolean(target.tainted);
+  const members = isRoom ? (target.members ?? EMPTY_MEMBERS) : EMPTY_MEMBERS;
   const [task, setTask] = useState("");
   const [chosenProjectId, setChosenProjectId] = useState("");
-  const [chosenBotId, setChosenBotId] = useState("");
+  const [chosenBotId, setChosenBotId] = useState(() => (isRoom ? (members[0]?.botId ?? "") : ""));
   const [composition, setComposition] = useState("");
   const [pending, setPending] = useState(false);
   const [result, setResult] = useState<DelegationResult | null>(null);
-  const isRoom = target.kind === "room";
-  const testPrefix = isRoom ? "room-delegate-af" : "bot-delegate-af";
-  const members = isRoom ? (target.members ?? EMPTY_MEMBERS) : EMPTY_MEMBERS;
   const selectedBotId =
-    chosenBotId && members.some((member) => member.botId === chosenBotId)
-      ? chosenBotId
-      : (members[0]?.botId ?? "");
+    chosenBotId && members.some((member) => member.botId === chosenBotId) ? chosenBotId : "";
   const projectId = chosenProjectId || (projects[0]?.id ?? "");
   const compositions = useQuery({
     queryKey: ["af-compositions", projectId],
@@ -154,9 +162,23 @@ function DelegateAfDialog({ target, onClose }: DelegateDialogProps) {
     ? [...compositions.data.builtins, ...compositions.data.customs].filter((item) => item.valid)
     : [];
   const delegated = result?.kind === "delegated";
+  const canSubmit =
+    !pending &&
+    !delegated &&
+    !roomTainted &&
+    Boolean(task.trim()) &&
+    Boolean(projectId) &&
+    (!isRoom || Boolean(selectedBotId));
+  const showProjectLink =
+    Boolean(projectId) &&
+    (roomTainted ||
+      (result !== null &&
+        (result.kind !== "refused" ||
+          result.code === "approval_required" ||
+          result.code === "tainted_room_confirmation_required")));
 
   const submit = async () => {
-    if (pending || !task.trim() || !projectId) return;
+    if (!canSubmit) return;
     setPending(true);
     setResult(null);
     const body: DelegationRequest =
@@ -171,7 +193,7 @@ function DelegateAfDialog({ target, onClose }: DelegateDialogProps) {
             task: task.trim(),
             projectId,
             composition: composition || undefined,
-            botId: selectedBotId || undefined,
+            botId: selectedBotId,
           };
     setResult(await submitAfDelegation(target, body));
     setPending(false);
@@ -185,17 +207,23 @@ function DelegateAfDialog({ target, onClose }: DelegateDialogProps) {
       }}
       title={t("bots.delegate.title")}
       description={t(isRoom ? "bots.delegate.roomDescription" : "bots.delegate.description")}
-      testId={`${testPrefix}-dialog`}
+      testId={isRoom ? "room-delegate-af-dialog" : "bot-delegate-af-dialog"}
       footer={
         <>
-          <Button type="button" variant="ghost" onClick={onClose}>
+          <Button
+            type="button"
+            variant="ghost"
+            className="pointer-coarse:min-h-11"
+            onClick={onClose}
+          >
             {t(delegated ? "bots.delegate.close" : "bots.delegate.cancel")}
           </Button>
           {!delegated && (
             <Button
               type="button"
-              data-testid={`${testPrefix}-submit`}
-              disabled={pending || !task.trim() || !projectId}
+              className="pointer-coarse:min-h-11"
+              data-testid="bot-delegate-af-submit"
+              disabled={!canSubmit}
               onClick={() => void submit()}
             >
               {t("bots.delegate.submit")}
@@ -212,9 +240,14 @@ function DelegateAfDialog({ target, onClose }: DelegateDialogProps) {
               data-testid="room-delegate-af-bot"
               className={FIELD_CLASS}
               value={selectedBotId}
-              disabled={pending || delegated}
+              disabled={pending || delegated || roomTainted}
               onChange={(event) => setChosenBotId(event.target.value)}
             >
+              {!selectedBotId && (
+                <option value="" disabled>
+                  {t("bots.delegate.botIdRequired")}
+                </option>
+              )}
               {members.map((member) => (
                 <option key={member.botId} value={member.botId}>
                   {member.name}
@@ -227,17 +260,17 @@ function DelegateAfDialog({ target, onClose }: DelegateDialogProps) {
           <span className="font-semibold">{t("bots.delegate.task")}</span>
           <Textarea
             id={taskId}
-            data-testid={`${testPrefix}-task`}
+            data-testid="bot-delegate-af-task"
             value={task}
             maxLength={8000}
-            disabled={pending || delegated}
+            disabled={pending || delegated || roomTainted}
             onChange={(event) => setTask(event.target.value)}
           />
         </label>
         <label className="flex flex-col gap-1">
           <span className="font-semibold">{t("bots.delegate.project")}</span>
           <select
-            data-testid={`${testPrefix}-project`}
+            data-testid="bot-delegate-af-project"
             className={FIELD_CLASS}
             value={projectId}
             disabled={pending || delegated}
@@ -256,10 +289,10 @@ function DelegateAfDialog({ target, onClose }: DelegateDialogProps) {
         <label className="flex flex-col gap-1">
           <span className="font-semibold">{t("bots.delegate.composition")}</span>
           <select
-            data-testid={`${testPrefix}-composition`}
+            data-testid="bot-delegate-af-composition"
             className={FIELD_CLASS}
             value={composition}
-            disabled={pending || delegated}
+            disabled={pending || delegated || roomTainted}
             onChange={(event) => setComposition(event.target.value)}
           >
             <option value="">{t("bots.delegate.compositionDefault")}</option>
@@ -274,16 +307,20 @@ function DelegateAfDialog({ target, onClose }: DelegateDialogProps) {
             ))}
           </select>
         </label>
-        {result && (
-          <p role="status" data-testid={`${testPrefix}-result`} className="break-words">
-            {result.kind === "delegated"
-              ? t("bots.delegate.done", { branch: result.branch })
-              : result.kind === "not-delegated"
-                ? t("bots.delegate.notDelegated", { reason: result.reason })
-                : refusalMessage(result, target.kind, t)}
+        {(roomTainted || result) && (
+          <p role="status" data-testid="bot-delegate-af-result" className="break-words">
+            {roomTainted
+              ? t("bots.delegate.roomTainted")
+              : result?.kind === "delegated"
+                ? t("bots.delegate.done", { branch: result.branch })
+                : result?.kind === "not-delegated"
+                  ? t("bots.delegate.notDelegated", { reason: result.reason })
+                  : result
+                    ? refusalMessage(result, target.kind, t)
+                    : ""}
           </p>
         )}
-        {result && result.kind !== "refused" && (
+        {showProjectLink && (
           <Link
             to="/projects/$projectId"
             params={{ projectId }}
@@ -334,10 +371,12 @@ export function BotDelegateAf({
 export function RoomDelegateAf({
   roomId,
   members,
+  tainted,
   disabled,
 }: {
   readonly roomId: string;
   readonly members?: readonly DelegateMemberOption[] | undefined;
+  readonly tainted?: boolean | undefined;
   readonly disabled: boolean;
 }) {
   const { t } = useI18n();
@@ -357,7 +396,7 @@ export function RoomDelegateAf({
       </Button>
       {open && (
         <DelegateAfDialog
-          target={{ kind: "room", roomId, members }}
+          target={{ kind: "room", roomId, members, tainted }}
           onClose={() => setOpen(false)}
         />
       )}
