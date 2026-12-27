@@ -199,12 +199,14 @@ fn with_app<R: Default>(cx: &mut App, read: impl FnOnce(&DeskApp) -> R) -> R {
 
 struct World {
     root: PathBuf,
+    bin_dir: PathBuf,
     created_id: (u64, u64),
     apps_started: usize,
     app: Option<Child>,
     remote: Option<Child>,
-    owned_servers: RefCell<Vec<(u32, String)>>,
-    owned_workers: RefCell<Vec<(u32, String)>>,
+    server_bin: RefCell<Option<PathBuf>>,
+    owned_servers: RefCell<Vec<(u32, String, PathBuf, u32)>>,
+    owned_workers: RefCell<Vec<(u32, String, PathBuf, u32)>>,
 }
 
 struct Server {
@@ -249,12 +251,15 @@ impl World {
         for dir in ["desk", "bin", "user", "work", "state", "apps"] {
             fs::create_dir(root.join(dir)).expect("create world subdir");
         }
+        let bin_dir = fs::canonicalize(root.join("bin")).expect("canonical bin dir");
         let world = Self {
             root,
+            bin_dir,
             created_id: (meta.dev(), meta.ino()),
             apps_started: 0,
             app: None,
             remote: None,
+            server_bin: RefCell::new(None),
             owned_servers: RefCell::new(Vec::new()),
             owned_workers: RefCell::new(Vec::new()),
         };
@@ -427,6 +432,9 @@ impl World {
             std::os::unix::fs::symlink(crate::test_server_bin::af_desk_server_bin(), &server_link)
                 .expect("link the server");
         }
+        if let Ok(resolved) = fs::canonicalize(&server_link) {
+            *self.server_bin.borrow_mut() = Some(resolved);
+        }
         let mut command = self.isolated(&std::env::current_exe().expect("test executable"));
         command
             .args(["--home", &self.home().display().to_string(), "--port", "0"])
@@ -460,50 +468,102 @@ impl World {
         self.record_owned_server(pid);
     }
 
+    fn expected_server_bins(&self) -> Vec<PathBuf> {
+        let mut bins = Vec::new();
+        if let Some(bin) = self.server_bin.borrow().clone() {
+            bins.push(bin);
+        }
+        if let Ok(bin) = fs::canonicalize(self.path("server-link"))
+            && !bins.contains(&bin)
+        {
+            bins.push(bin);
+        }
+        if let Ok(bin) = fs::canonicalize(crate::test_server_bin::af_desk_server_bin())
+            && !bins.contains(&bin)
+        {
+            bins.push(bin);
+        }
+        bins
+    }
+
+    fn expected_homes(&self) -> Vec<PathBuf> {
+        let mut homes = Vec::new();
+        for candidate in [
+            self.home(),
+            self.path("desk"),
+            self.path("real-parent").join("desk"),
+        ] {
+            if !homes.contains(&candidate) {
+                homes.push(candidate.clone());
+            }
+            if let Ok(canon) = fs::canonicalize(&candidate)
+                && !homes.contains(&canon)
+            {
+                homes.push(canon);
+            }
+        }
+        homes
+    }
+
     fn record_owned_server(&self, pid: u32) {
-        let home = self.home().display().to_string();
-        let root = self.root.display().to_string();
+        let expected_bins = self.expected_server_bins();
+        let expected_homes = self.expected_homes();
         let self_pid = std::process::id();
         let parent_pid = own_parent_pid();
-        if let Some(proc_info) = processes().into_iter().find(|p| {
-            p.pid == pid
-                && p.pid > 1
-                && p.pid != self_pid
-                && parent_pid.is_some_and(|parent| p.pid != parent)
-                && !p.zombie
-                && (p.command.contains(&home) || p.command.contains(&root))
-                && p.command.contains("af-desk-server")
+        let app_pid = self.app.as_ref().map(Child::id);
+        if let Some((proc_info, exe)) = processes().into_iter().find_map(|p| {
+            let owned_parent = app_pid.is_some_and(|app| p.ppid == app)
+                || p.ppid == self_pid
+                || (app_pid.is_none() && p.ppid == 1);
+            if p.pid != pid
+                || p.pid <= 1
+                || p.pid == self_pid
+                || !parent_pid.is_some_and(|parent| p.pid != parent)
+                || p.zombie
+                || !owned_parent
+                || !has_exact_home_flag(&p.command, &expected_homes)
+            {
+                return None;
+            }
+            let exe = matches_exact_server_exe(&p, &expected_bins)?;
+            Some((p, exe))
         }) {
             let mut list = self.owned_servers.borrow_mut();
-            if !list.iter().any(|(existing, _)| *existing == pid) {
-                list.push((pid, proc_info.start_time));
+            if !list.iter().any(|(existing, _, _, _)| *existing == pid) {
+                list.push((pid, proc_info.start_time, exe, proc_info.ppid));
             }
         }
     }
 
     fn record_owned_worker(&self, pid: u32) {
-        let bin_dir = self.path("bin").display().to_string();
         let server_pids: Vec<u32> = self
             .owned_servers
             .borrow()
             .iter()
-            .map(|(p, _)| *p)
+            .map(|(p, _, _, _)| *p)
             .collect();
         let self_pid = std::process::id();
         let parent_pid = own_parent_pid();
-        if let Some(proc_info) = processes().into_iter().find(|p| {
-            let owned_parent = p.ppid == self_pid || server_pids.contains(&p.ppid);
-            p.pid == pid
-                && p.pid > 1
-                && p.pid != self_pid
-                && parent_pid.is_some_and(|parent| p.pid != parent)
-                && !p.zombie
-                && owned_parent
-                && p.command.contains(&bin_dir)
+        let app_pid = self.app.as_ref().map(Child::id);
+        if let Some((proc_info, script)) = processes().into_iter().find_map(|p| {
+            let owned_parent = p.ppid == self_pid
+                || app_pid.is_some_and(|app| p.ppid == app)
+                || server_pids.contains(&p.ppid);
+            if p.pid != pid
+                || p.pid <= 1
+                || p.pid == self_pid
+                || !parent_pid.is_some_and(|parent| p.pid != parent)
+                || p.zombie
+                || !owned_parent
+            {
+                return None;
+            }
+            let script = matches_exact_worker_exe(&p, &self.bin_dir)?;
+            Some((p, script))
         }) {
             let mut list = self.owned_workers.borrow_mut();
-            if !list.iter().any(|(existing, _)| *existing == pid) {
-                list.push((pid, proc_info.start_time));
+            if !list.iter().any(|(existing, _, _, _)| *existing == pid) {
+                list.push((pid, proc_info.start_time, script, proc_info.ppid));
             }
         }
     }
@@ -608,11 +668,12 @@ impl World {
     }
 
     fn assert_single_server(&self, pid: u32) {
-        let home = format!("--home {}", self.home().display());
+        let expected_bins = self.expected_server_bins();
+        let expected_homes = self.expected_homes();
         let servers: Vec<_> = processes()
             .into_iter()
-            .filter(|process| process.command.contains("af-desk-server"))
-            .filter(|process| process.command.contains(&home))
+            .filter(|process| matches_exact_server_exe(process, &expected_bins).is_some())
+            .filter(|process| has_exact_home_flag(&process.command, &expected_homes))
             .map(|process| process.pid)
             .collect();
         assert_eq!(servers, [pid], "exactly one server serves this home");
@@ -730,30 +791,47 @@ impl Drop for World {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let tracked_workers: Vec<(u32, String)> = self.owned_workers.borrow().clone();
-        let tracked_servers: Vec<(u32, String)> = self.owned_servers.borrow().clone();
-        let bin_dir = self.path("bin").display().to_string();
-        let root = self.root.display().to_string();
+        let tracked_workers: Vec<(u32, String, PathBuf, u32)> = self.owned_workers.borrow().clone();
+        let tracked_servers: Vec<(u32, String, PathBuf, u32)> = self.owned_servers.borrow().clone();
+        let server_pids: Vec<u32> = tracked_servers.iter().map(|(pid, _, _, _)| *pid).collect();
+        let expected_homes = self.expected_homes();
+        let self_pid = std::process::id();
+        let parent_pid = own_parent_pid();
         for _ in 0..20 {
             let live = processes();
             let mut mine = Vec::new();
-            for (pid, start_time) in &tracked_workers {
+            for (pid, start_time, script, recorded_ppid) in &tracked_workers {
                 if live.iter().any(|process| {
+                    let owned_parent = process.ppid == *recorded_ppid
+                        || process.ppid == self_pid
+                        || server_pids.contains(&process.ppid)
+                        || process.ppid == 1;
                     process.pid == *pid
+                        && process.pid > 1
+                        && process.pid != self_pid
+                        && parent_pid.is_some_and(|parent| process.pid != parent)
                         && !process.zombie
+                        && owned_parent
                         && process.start_time == *start_time
-                        && process.command.contains(&bin_dir)
+                        && matches_exact_worker_exe(process, &self.bin_dir).as_ref() == Some(script)
                 }) {
                     mine.push(*pid);
                 }
             }
-            for (pid, start_time) in &tracked_servers {
+            for (pid, start_time, exe, recorded_ppid) in &tracked_servers {
                 if live.iter().any(|process| {
+                    let owned_parent = process.ppid == *recorded_ppid
+                        || process.ppid == self_pid
+                        || process.ppid == 1;
                     process.pid == *pid
+                        && process.pid > 1
+                        && process.pid != self_pid
+                        && parent_pid.is_some_and(|parent| process.pid != parent)
                         && !process.zombie
+                        && owned_parent
                         && process.start_time == *start_time
-                        && process.command.contains(&root)
-                        && process.command.contains("af-desk-server")
+                        && matches_exact_server_exe(process, std::slice::from_ref(exe)).is_some()
+                        && has_exact_home_flag(&process.command, &expected_homes)
                 }) {
                     mine.push(*pid);
                 }
@@ -1335,6 +1413,114 @@ fn is_alive(pid: u32) -> bool {
     processes()
         .iter()
         .any(|process| process.pid == pid && !process.zombie)
+}
+
+fn canonical_existing(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    fs::canonicalize(path).ok()
+}
+
+fn process_comm(pid: u32) -> Option<String> {
+    let out = Command::new("ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "comm="])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let comm = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!comm.is_empty()).then_some(comm)
+}
+
+fn matches_exact_server_exe(proc_info: &Process, expected_bins: &[PathBuf]) -> Option<PathBuf> {
+    let argv0 = proc_info.command.split_whitespace().next()?;
+    let exe = canonical_existing(Path::new(argv0))?;
+    if !expected_bins.iter().any(|expected| expected == &exe) {
+        return None;
+    }
+    let comm = process_comm(proc_info.pid)?;
+    let comm_path = Path::new(&comm);
+    if comm_path.is_absolute() {
+        let comm_canon = canonical_existing(comm_path)?;
+        if !expected_bins.iter().any(|expected| expected == &comm_canon) {
+            return None;
+        }
+    } else if exe.file_name().and_then(|name| name.to_str()) != Some(comm.as_str()) {
+        return None;
+    }
+    Some(exe)
+}
+
+fn matches_exact_worker_exe(proc_info: &Process, bin_dir: &Path) -> Option<PathBuf> {
+    let mut tokens = proc_info.command.split_whitespace();
+    let argv0 = tokens.next()?;
+    if let Some(exe) = canonical_existing(Path::new(argv0))
+        && exe.parent() == Some(bin_dir)
+        && fs::symlink_metadata(&exe).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        let comm = process_comm(proc_info.pid)?;
+        let comm_path = Path::new(&comm);
+        if comm_path.is_absolute() {
+            if canonical_existing(comm_path)? != exe {
+                return None;
+            }
+        } else if exe.file_name().and_then(|name| name.to_str()) != Some(comm.as_str()) {
+            return None;
+        }
+        return Some(exe);
+    }
+    let argv1 = tokens.next()?;
+    let script = canonical_existing(Path::new(argv1))?;
+    if script.parent() == Some(bin_dir)
+        && fs::symlink_metadata(&script).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        && is_script_interpreter(&process_comm(proc_info.pid)?)
+    {
+        return Some(script);
+    }
+    None
+}
+
+fn is_script_interpreter(comm: &str) -> bool {
+    let name = Path::new(comm)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(comm)
+        .to_ascii_lowercase();
+    matches!(name.as_str(), "sh" | "bash" | "dash" | "zsh") || name.starts_with("python")
+}
+
+fn has_exact_home_flag(command: &str, expected_homes: &[PathBuf]) -> bool {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    let matches_expected = |raw: &str| {
+        let candidate = Path::new(raw);
+        let canon = canonical_existing(candidate);
+        expected_homes
+            .iter()
+            .any(|expected| expected == candidate || canon.as_ref() == Some(expected))
+    };
+    let flags = ["--home", "--data-dir", "--lock-home"];
+    for (index, token) in tokens.iter().enumerate() {
+        for flag in flags {
+            if *token == flag {
+                if let Some(value) = tokens.get(index + 1)
+                    && matches_expected(value)
+                {
+                    return true;
+                }
+            } else if let Some(value) = token
+                .strip_prefix(flag)
+                .and_then(|rest| rest.strip_prefix('='))
+                && matches_expected(value)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn own_parent_pid() -> Option<u32> {
