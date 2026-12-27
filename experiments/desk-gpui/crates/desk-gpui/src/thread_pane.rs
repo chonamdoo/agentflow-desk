@@ -2642,6 +2642,8 @@ pub struct ThreadPane {
     pub compaction_threshold_draft_percent: Option<u8>,
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
     subagents: Option<SubagentControlCoordinator>,
+    live_todo_support: desk_protocol::LiveStreamSupport,
+    live_subagent_support: desk_protocol::LiveStreamSupport,
     pub(crate) subagent_scroll_handle: ScrollHandle,
     pub(crate) subtasks_sheet_open: bool,
     on_stop_subagent: Option<StopSubagentHandler>,
@@ -2794,6 +2796,8 @@ impl ThreadPane {
             list_state: ListState::new(0, ListAlignment::Bottom, px(dim::legacy::D400)),
             approvals_scroll_handle: ScrollHandle::new(),
             subagents: None,
+            live_todo_support: desk_protocol::LiveStreamSupport::Unknown,
+            live_subagent_support: desk_protocol::LiveStreamSupport::Unknown,
             subagent_scroll_handle: ScrollHandle::new(),
             subtasks_sheet_open: false,
             on_stop_subagent: None,
@@ -3569,6 +3573,12 @@ impl ThreadPane {
         } else if !can_mutate {
             header_left_div =
                 header_left_div.child(status_pill(palette, "•", "읽기 전용", StatusTone::Idle));
+        }
+        if let Some(label) =
+            live_stream_unsupported_label_ko(self.live_todo_support, self.live_subagent_support)
+        {
+            header_left_div =
+                header_left_div.child(status_pill(palette, "•", label, StatusTone::Idle));
         }
         let header_left =
             probe_div_children(child_probe, "work-items-header-left", header_left_div);
@@ -5296,6 +5306,15 @@ impl ThreadPane {
         self.subtasks_sheet_open = false;
     }
 
+    pub fn set_live_stream_support(
+        &mut self,
+        todo_support: desk_protocol::LiveStreamSupport,
+        subagent_support: desk_protocol::LiveStreamSupport,
+    ) {
+        self.live_todo_support = todo_support;
+        self.live_subagent_support = subagent_support;
+    }
+
     pub fn refresh_subagent_support(
         &mut self,
         session_id: &str,
@@ -6002,6 +6021,8 @@ impl ThreadPane {
         self.new_task_project_name = project_name;
         self.session_id = None;
         self.session_provider = None;
+        self.live_todo_support = desk_protocol::LiveStreamSupport::Unknown;
+        self.live_subagent_support = desk_protocol::LiveStreamSupport::Unknown;
         self.session_autonomy = None;
         self.session_context_usage = None;
         self.session_completion_check_usage = None;
@@ -6522,6 +6543,8 @@ impl ThreadPane {
         self.session_id = Some(sid.to_string());
         if changed {
             self.session_provider = None;
+            self.live_todo_support = desk_protocol::LiveStreamSupport::Unknown;
+            self.live_subagent_support = desk_protocol::LiveStreamSupport::Unknown;
             self.session_autonomy = None;
             self.displayed_session_id = None;
             self.session_archived = false;
@@ -12055,6 +12078,19 @@ fn render_completion_check_row(
         ),
     )
     .into_any_element()
+}
+
+pub(crate) fn live_stream_unsupported_label_ko(
+    todo_support: desk_protocol::LiveStreamSupport,
+    subagent_support: desk_protocol::LiveStreamSupport,
+) -> Option<&'static str> {
+    use desk_protocol::LiveStreamSupport::Unsupported;
+    match (todo_support, subagent_support) {
+        (Unsupported, Unsupported) => Some("실시간 할 일·하위 작업 미지원"),
+        (Unsupported, _) => Some("할 일 실시간 미지원"),
+        (_, Unsupported) => Some("하위 작업 실시간 미지원"),
+        _ => None,
+    }
 }
 
 fn render_unread_divider(palette: &'static ThemePalette) -> Div {
@@ -19700,6 +19736,28 @@ mod tests {
                 false
             ),
             Some(("s-1".to_string(), "m-1".to_string()))
+        );
+    }
+
+    #[test]
+    fn live_stream_unsupported_label_tracks_server_flags_without_provider_names() {
+        use desk_protocol::LiveStreamSupport::{Supported, Unknown, Unsupported};
+
+        assert_eq!(live_stream_unsupported_label_ko(Supported, Supported), None);
+        assert_eq!(live_stream_unsupported_label_ko(Unknown, Unknown), None);
+        assert_eq!(live_stream_unsupported_label_ko(Supported, Unknown), None);
+        assert_eq!(live_stream_unsupported_label_ko(Unknown, Supported), None);
+        assert_eq!(
+            live_stream_unsupported_label_ko(Supported, Unsupported),
+            Some("하위 작업 실시간 미지원")
+        );
+        assert_eq!(
+            live_stream_unsupported_label_ko(Unsupported, Supported),
+            Some("할 일 실시간 미지원")
+        );
+        assert_eq!(
+            live_stream_unsupported_label_ko(Unsupported, Unsupported),
+            Some("실시간 할 일·하위 작업 미지원")
         );
     }
 }

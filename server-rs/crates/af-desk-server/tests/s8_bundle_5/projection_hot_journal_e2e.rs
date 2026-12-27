@@ -68,6 +68,7 @@ impl Fixture {
         ));
         command
             .env_clear()
+            .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
             .env("HOME", self.path("home"))
             .env("TMPDIR", std::env::temp_dir())
             .env("PATH", "/usr/bin:/bin")
