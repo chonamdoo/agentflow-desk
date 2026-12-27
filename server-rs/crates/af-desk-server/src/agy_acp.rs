@@ -4247,7 +4247,7 @@ where
     R: AsyncRead + Unpin,
     F: FnMut(CliProgressSignal),
 {
-    drive_turn_with_identity_guard(conn, state, plan, cwd, None, false).await
+    drive_turn_with_identity_guard(conn, state, plan, cwd, None, false, None).await
 }
 
 async fn drive_turn_with_identity_guard<W, R, F>(
@@ -4257,6 +4257,7 @@ async fn drive_turn_with_identity_guard<W, R, F>(
     cwd: &str,
     identity_guard: Option<&AgyAcpIdentityGuard>,
     history_needed: bool,
+    pending_resume_identity: Option<&AgyAccountIdentity>,
 ) -> Result<String, AcpFailure>
 where
     W: AsyncWrite + Unpin,
@@ -4267,10 +4268,38 @@ where
         .request("initialize", acp_initialize_params(), state)
         .await?;
     verify_protocol_version(&init)?;
+    let mut resolved_plan;
+    let pending_guard;
+    let (effective_plan, effective_history_needed, effective_identity_guard) =
+        if let Some(expected) = pending_resume_identity {
+            let init_matches = extract_acp_non_secret_identity(&init).is_some_and(|actual| {
+                actual.subject == expected.subject && actual.organization == expected.organization
+            });
+            if init_matches {
+                pending_guard = Some(AgyAcpIdentityGuard {
+                    expected_identity: Some(expected.clone()),
+                    require_verified_on_reconnect: true,
+                });
+                (
+                    plan,
+                    history_needed,
+                    identity_guard.or(pending_guard.as_ref()),
+                )
+            } else {
+                resolved_plan = plan.clone();
+                resolved_plan.resume_session_id = None;
+                if let Some(fallback) = resolved_plan.fallback_prompt.take() {
+                    resolved_plan.prompt = fallback;
+                }
+                (&resolved_plan, true, identity_guard)
+            }
+        } else {
+            (plan, history_needed, identity_guard)
+        };
     let caps = AgentCapabilities::from_init(&init);
     state.capabilities = caps;
     let session_fields = state.build_session_mcp_fields(&init)?;
-    let opened = open_session(conn, state, plan, cwd, caps, &session_fields).await?;
+    let opened = open_session(conn, state, effective_plan, cwd, caps, &session_fields).await?;
     state.session_id = Some(opened.session_id.clone());
     state.resumed_session = opened.is_resumed();
     state.sync_setup(&opened.setup);
@@ -4280,7 +4309,7 @@ where
     } else {
         conn.drain_buffered_notifications(state).await?;
     }
-    apply_model_selection(conn, state, &opened, plan).await?;
+    apply_model_selection(conn, state, &opened, effective_plan).await?;
     conn.drain_buffered_notifications(state).await?;
     ensure_active_model_not_placeholder(state)?;
     apply_read_only_mode(conn, state, &opened).await?;
@@ -4290,13 +4319,13 @@ where
     ensure_active_model_not_placeholder(state)?;
     state.observed_identity = extract_acp_non_secret_identity(&opened.setup)
         .or_else(|| extract_acp_non_secret_identity(&init));
-    verify_reconnect_identity(&init, &opened.setup, identity_guard)?;
-    if history_needed && plan.surface_session_not_found {
+    verify_reconnect_identity(&init, &opened.setup, effective_identity_guard)?;
+    if effective_history_needed && effective_plan.surface_session_not_found {
         return Err(AcpFailure::SessionNotFound {
             detail: "session resume withheld after login failure".to_string(),
         });
     }
-    state.usage.model = effective_model_for_state(plan, state, &opened.setup);
+    state.usage.model = effective_model_for_state(effective_plan, state, &opened.setup);
     state.capture_updates = true;
     let guarded_prompt = guard_non_user_slash_commands(&opened.prompt);
     let prompt_blocks =
@@ -4506,13 +4535,14 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
+pub async fn run_agy_pm_turn_with_auth_records(
     command: Command,
     plan: &AcpTurnPlan,
     cwd: &Path,
     host: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
     clear_inherited_env: bool,
     support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
+    auth_records: &AgyProvenanceUsageCache,
 ) -> Result<AgyPmSandboxTurnOutput, AgyPmSandboxTurnError> {
     let output = run_agy_acp_turn_with_sandbox(
         command,
@@ -4529,7 +4559,7 @@ pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
             live_progress: None,
             sandbox_host: host,
             clear_inherited_env,
-            auth_records: crate::providers::agy::process_agy_auth_records(),
+            auth_records,
             chat_id: None,
             cli_process_tracker: None,
         },
@@ -4542,6 +4572,27 @@ pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
     Ok(AgyPmSandboxTurnOutput {
         text: output.parsed.text,
     })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
+    command: Command,
+    plan: &AcpTurnPlan,
+    cwd: &Path,
+    host: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
+    clear_inherited_env: bool,
+    support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
+) -> Result<AgyPmSandboxTurnOutput, AgyPmSandboxTurnError> {
+    run_agy_pm_turn_with_auth_records(
+        command,
+        plan,
+        cwd,
+        host,
+        clear_inherited_env,
+        support,
+        crate::providers::agy::process_agy_auth_records(),
+    )
+    .await
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -4931,59 +4982,72 @@ where
     let auth_records = request.auth_records;
     let tracker = auth_records.acp_sessions();
     let mut effective_plan = request.plan.clone();
+    let chat_id = request.chat_id.take();
     let mut derived_identity_guard: Option<AgyAcpIdentityGuard> = None;
+    let mut pending_resume_identity: Option<AgyAccountIdentity> = None;
     let mut resume_withheld = false;
     let source_key = effective_plan
         .resume_session_id
         .as_deref()
         .map(|resume_id| format!("{cwd}:{resume_id}"));
-    if let Some(track_key) = source_key.as_deref() {
-        let prior_binding = tracker.tracked_binding(track_key);
-        let invalidated = tracker.is_session_invalidated(track_key, &connection_binding.account_id);
-        if prior_binding.is_some() || invalidated {
-            let known_identity = prior_binding
-                .as_ref()
-                .and_then(|binding| binding.identity.clone());
-            let identity_known = known_identity.is_some();
-            if let Some(prior_id) = known_identity
-                && tracker.awaits_identity_check(track_key, &connection_binding)
-            {
-                derived_identity_guard = Some(AgyAcpIdentityGuard {
-                    expected_identity: Some(prior_id),
-                    require_verified_on_reconnect: true,
-                });
-            }
-            match tracker.resolve_turn_resume(track_key, &connection_binding, false) {
-                Ok(Some(_)) => {}
-                Ok(None) => resume_withheld = true,
-                Err(reason) => {
-                    if matches!(
-                        reason,
-                        AgyIdentityBlockReason::IdentityUnverifiedAfterDisconnect
-                    ) && derived_identity_guard.is_some()
-                    {
-                        resume_withheld = true;
-                    } else {
-                        tracker.invalidate_session(track_key);
-                        return Err(CliTurnError::new(
-                            reason.error_code(),
-                            reason.user_message(),
-                        ));
-                    }
-                }
-            }
-            if resume_withheld && identity_known && derived_identity_guard.is_none() {
-                tracker.block_history(track_key);
-            }
-        }
-    }
-    let chat_id = request.chat_id.take();
-    let history_blocked = source_key
+    let pre_history_blocked = source_key
         .as_deref()
         .is_some_and(|key| tracker.is_history_blocked(key))
         || chat_id
             .as_deref()
             .is_some_and(|id| tracker.is_chat_history_blocked(id));
+    if let Some(track_key) = source_key.as_deref() {
+        let prior_binding = tracker.tracked_binding(track_key);
+        let invalidated = tracker.is_session_invalidated(track_key, &connection_binding.account_id);
+        if prior_binding.is_some() || invalidated {
+            if prior_binding.is_none() && invalidated && !pre_history_blocked {
+                pending_resume_identity = tracker.expected_invalidated_identity(
+                    &connection_binding.account_id,
+                    connection_binding.auth_generation,
+                );
+            }
+            if pending_resume_identity.is_none() {
+                let known_identity = prior_binding
+                    .as_ref()
+                    .and_then(|binding| binding.identity.clone());
+                let identity_known = known_identity.is_some();
+                if let Some(prior_id) = known_identity
+                    && tracker.awaits_identity_check(track_key, &connection_binding)
+                {
+                    derived_identity_guard = Some(AgyAcpIdentityGuard {
+                        expected_identity: Some(prior_id),
+                        require_verified_on_reconnect: true,
+                    });
+                }
+                match tracker.resolve_turn_resume(track_key, &connection_binding, false) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => resume_withheld = true,
+                    Err(reason) => {
+                        if matches!(
+                            reason,
+                            AgyIdentityBlockReason::IdentityUnverifiedAfterDisconnect
+                        ) && derived_identity_guard.is_some()
+                        {
+                            resume_withheld = true;
+                        } else {
+                            tracker.invalidate_session(track_key);
+                            return Err(CliTurnError::new(
+                                reason.error_code(),
+                                reason.user_message(),
+                            ));
+                        }
+                    }
+                }
+                if resume_withheld && identity_known && derived_identity_guard.is_none() {
+                    tracker.block_history(track_key);
+                }
+            }
+        }
+    }
+    let history_blocked = pre_history_blocked
+        || source_key
+            .as_deref()
+            .is_some_and(|key| tracker.is_history_blocked(key));
     if history_blocked && let Some(id) = chat_id.as_deref() {
         tracker.block_chat_history(id);
     }
@@ -5258,7 +5322,7 @@ where
         biased;
         _ = wait_cancel(cancel_rx) => Err(TurnInterrupt::Cancelled),
         _ = tokio::time::sleep(timeout) => Err(TurnInterrupt::TimedOut),
-        driven = drive_turn_with_identity_guard(&mut conn, &mut state, &effective_plan, &cwd, effective_identity_guard, history_needed) => match driven {
+        driven = drive_turn_with_identity_guard(&mut conn, &mut state, &effective_plan, &cwd, effective_identity_guard, history_needed, pending_resume_identity.as_ref()) => match driven {
             Ok(stop_reason) => Ok(stop_reason),
             Err(failure) => Err(TurnInterrupt::Failure(failure)),
         },

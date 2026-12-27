@@ -192,12 +192,22 @@ struct AgyAcpTrackedSession {
     touched_seq: u64,
 }
 
+#[derive(Debug, Clone)]
+struct AgyInvalidatedAccount {
+    expected_identity: Option<AgyAccountIdentity>,
+    min_generation: u64,
+}
+
 #[derive(Default)]
 struct AgyAcpTrackerState {
     sessions: HashMap<String, AgyAcpTrackedSession>,
-    invalidated_accounts: std::collections::HashSet<String>,
+    invalidated_accounts: HashMap<String, AgyInvalidatedAccount>,
     history_blocked_chats: std::collections::HashSet<String>,
     next_seq: u64,
+}
+
+fn same_identity(a: &AgyAccountIdentity, b: &AgyAccountIdentity) -> bool {
+    a.subject == b.subject && a.organization == b.organization
 }
 
 #[derive(Default)]
@@ -272,6 +282,9 @@ impl AgyAcpSessionTracker {
             .sessions
             .get(desk_session_id)
             .is_some_and(|entry| entry.history_blocked);
+        let cleared_identity = binding.identity.clone();
+        let cleared_account_id = binding.account_id.clone();
+        let cleared_generation = binding.auth_generation;
         state.sessions.insert(
             desk_session_id.to_string(),
             AgyAcpTrackedSession {
@@ -282,7 +295,55 @@ impl AgyAcpSessionTracker {
                 touched_seq: seq,
             },
         );
+        Self::clear_invalidation_if_matching(
+            &mut state,
+            &cleared_account_id,
+            cleared_generation,
+            cleared_identity.as_ref(),
+        );
         true
+    }
+
+    fn clear_invalidation_if_matching(
+        state: &mut AgyAcpTrackerState,
+        account_id: &str,
+        auth_generation: u64,
+        observed_identity: Option<&AgyAccountIdentity>,
+    ) {
+        let Some(actual) = observed_identity else {
+            return;
+        };
+        let should_clear = state
+            .invalidated_accounts
+            .get(account_id)
+            .is_some_and(|inv| {
+                auth_generation >= inv.min_generation
+                    && inv
+                        .expected_identity
+                        .as_ref()
+                        .is_some_and(|expected| same_identity(expected, actual))
+            });
+        if should_clear {
+            state.invalidated_accounts.remove(account_id);
+        }
+    }
+
+    pub fn expected_invalidated_identity(
+        &self,
+        account_id: &str,
+        auth_generation: u64,
+    ) -> Option<AgyAccountIdentity> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.invalidated_accounts.get(account_id).and_then(|inv| {
+            if auth_generation >= inv.min_generation {
+                inv.expected_identity.clone()
+            } else {
+                None
+            }
+        })
     }
 
     pub fn resolve_turn_resume(
@@ -298,7 +359,7 @@ impl AgyAcpSessionTracker {
         let prior_entry = state.sessions.get(desk_session_id).cloned();
         let account_was_invalidated = state
             .invalidated_accounts
-            .contains(&current_binding.account_id);
+            .contains_key(&current_binding.account_id);
         let effective_disconnected = disconnected_or_login_changed
             || prior_entry.as_ref().is_some_and(|entry| entry.invalidated);
         if prior_entry.is_none() && account_was_invalidated {
@@ -335,15 +396,68 @@ impl AgyAcpSessionTracker {
     }
 
     pub fn invalidate_account(&self, account_id: &str) {
+        self.invalidate_account_inner(account_id, None);
+    }
+
+    pub fn invalidate_account_at_generation(&self, account_id: &str, generation: u64) {
+        self.invalidate_account_inner(account_id, Some(generation));
+    }
+
+    fn invalidate_account_inner(&self, account_id: &str, min_generation: Option<u64>) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.invalidated_accounts.insert(account_id.to_string());
+        let mut saw_session = false;
+        let mut uniform_identity: Option<AgyAccountIdentity> = None;
+        let mut identity_ambiguous = false;
+        let mut max_seen_generation = 0u64;
         for entry in state.sessions.values_mut() {
             if entry.binding.account_id == account_id {
+                saw_session = true;
+                max_seen_generation = max_seen_generation.max(entry.binding.auth_generation);
+                match &entry.binding.identity {
+                    Some(id) if !identity_ambiguous => match &uniform_identity {
+                        None => uniform_identity = Some(id.clone()),
+                        Some(existing) if same_identity(existing, id) => {}
+                        Some(_) => {
+                            uniform_identity = None;
+                            identity_ambiguous = true;
+                        }
+                    },
+                    None => {
+                        uniform_identity = None;
+                        identity_ambiguous = true;
+                    }
+                    Some(_) => {}
+                }
                 entry.invalidated = true;
                 entry.acp_resume_session_id = None;
+            }
+        }
+        let session_expected = if saw_session && !identity_ambiguous {
+            uniform_identity
+        } else {
+            None
+        };
+        let next_min_generation = min_generation.unwrap_or(max_seen_generation);
+        match state.invalidated_accounts.get_mut(account_id) {
+            Some(existing) => {
+                existing.min_generation = existing.min_generation.max(next_min_generation);
+                let merged = match (&existing.expected_identity, &session_expected) {
+                    (Some(prev), Some(next)) if same_identity(prev, next) => Some(prev.clone()),
+                    _ => None,
+                };
+                existing.expected_identity = merged;
+            }
+            None => {
+                state.invalidated_accounts.insert(
+                    account_id.to_string(),
+                    AgyInvalidatedAccount {
+                        expected_identity: session_expected,
+                        min_generation: next_min_generation,
+                    },
+                );
             }
         }
     }
@@ -447,7 +561,7 @@ impl AgyAcpSessionTracker {
             .get(desk_session_id)
             .is_some_and(|entry| entry.invalidated)
             || (!state.sessions.contains_key(desk_session_id)
-                && state.invalidated_accounts.contains(account_id))
+                && state.invalidated_accounts.contains_key(account_id))
     }
 }
 
@@ -1074,5 +1188,170 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn test_identity(subject: &str, organization: Option<&str>) -> AgyAccountIdentity {
+        AgyAccountIdentity {
+            subject: subject.to_string(),
+            organization: organization.map(ToString::to_string),
+            source: AgyIdentitySource::AcpSession,
+        }
+    }
+
+    fn test_binding(
+        account_id: &str,
+        auth_generation: u64,
+        identity: Option<AgyAccountIdentity>,
+    ) -> AgyAcpConnectionBinding {
+        AgyAcpConnectionBinding {
+            account_id: account_id.to_string(),
+            auth_generation,
+            profile_fingerprint: "fp-host".to_string(),
+            identity,
+        }
+    }
+
+    #[test]
+    fn same_identity_relogin_clears_account_invalidation_for_unvisited_sessions() {
+        let tracker = AgyAcpSessionTracker::default();
+        let alpha = test_identity("acct-alpha", Some("org-one"));
+        let beta = test_identity("acct-beta", Some("org-one"));
+        let alpha_other_org = test_identity("acct-alpha", Some("org-two"));
+
+        assert!(tracker.record_connected(
+            "visited-1",
+            test_binding("host:agy", 1, Some(alpha.clone())),
+            Some("conv-1".to_string()),
+        ));
+
+        tracker.invalidate_account_at_generation("host:agy", 2);
+        assert!(tracker.is_session_invalidated("unvisited", "host:agy"));
+        assert_eq!(
+            tracker.resolve_turn_resume("unvisited", &test_binding("host:agy", 2, None), false),
+            Ok(None)
+        );
+
+        assert!(tracker.record_connected(
+            "stale-inflight",
+            test_binding("host:agy", 1, Some(alpha.clone())),
+            Some("conv-stale".to_string()),
+        ));
+        assert!(tracker.is_session_invalidated("unvisited", "host:agy"));
+
+        assert!(tracker.record_connected(
+            "wrong-account",
+            test_binding("host:agy", 2, Some(beta)),
+            Some("conv-beta".to_string()),
+        ));
+        assert!(tracker.is_session_invalidated("unvisited", "host:agy"));
+
+        assert!(tracker.record_connected(
+            "wrong-org",
+            test_binding("host:agy", 2, Some(alpha_other_org)),
+            Some("conv-org2".to_string()),
+        ));
+        assert!(tracker.is_session_invalidated("unvisited", "host:agy"));
+
+        assert!(tracker.record_connected(
+            "unverified",
+            test_binding("host:agy", 2, None),
+            Some("conv-none".to_string()),
+        ));
+        assert!(tracker.is_session_invalidated("unvisited", "host:agy"));
+
+        assert_eq!(tracker.expected_invalidated_identity("host:agy", 1), None);
+        assert_eq!(
+            tracker.expected_invalidated_identity("host:agy", 2),
+            Some(alpha.clone())
+        );
+
+        assert!(tracker.record_connected(
+            "visited-1",
+            test_binding("host:agy", 2, Some(alpha)),
+            Some("conv-2".to_string()),
+        ));
+        assert!(!tracker.is_session_invalidated("unvisited", "host:agy"));
+        assert_eq!(tracker.expected_invalidated_identity("host:agy", 2), None);
+    }
+
+    #[test]
+    fn repeated_auth_failure_preserves_expected_identity_until_verified_relogin() {
+        let tracker = AgyAcpSessionTracker::default();
+        let alpha = test_identity("acct-alpha", Some("org-one"));
+
+        assert!(tracker.record_connected(
+            "visited-1",
+            test_binding("host:agy", 1, Some(alpha.clone())),
+            Some("conv-1".to_string()),
+        ));
+        tracker.invalidate_account_at_generation("host:agy", 2);
+        tracker.invalidate_account_at_generation("host:agy", 3);
+
+        assert_eq!(tracker.expected_invalidated_identity("host:agy", 2), None);
+        assert_eq!(
+            tracker.expected_invalidated_identity("host:agy", 3),
+            Some(alpha.clone())
+        );
+        assert!(tracker.is_session_invalidated("unvisited", "host:agy"));
+
+        assert!(tracker.record_connected(
+            "visited-1",
+            test_binding("host:agy", 3, Some(alpha)),
+            Some("conv-3".to_string()),
+        ));
+        assert!(!tracker.is_session_invalidated("unvisited", "host:agy"));
+    }
+
+    #[test]
+    fn missing_or_mixed_identities_stay_fail_closed_after_relogin() {
+        let alpha = test_identity("acct-alpha", Some("org-one"));
+        let beta = test_identity("acct-beta", Some("org-one"));
+
+        let empty_tracker = AgyAcpSessionTracker::default();
+        empty_tracker.invalidate_account_at_generation("host:agy", 1);
+        assert!(empty_tracker.record_connected(
+            "new-1",
+            test_binding("host:agy", 1, Some(alpha.clone())),
+            Some("conv-1".to_string()),
+        ));
+        assert!(empty_tracker.is_session_invalidated("unvisited", "host:agy"));
+
+        let mixed_tracker = AgyAcpSessionTracker::default();
+        assert!(mixed_tracker.record_connected(
+            "s-alpha",
+            test_binding("host:agy", 1, Some(alpha.clone())),
+            Some("conv-a".to_string()),
+        ));
+        assert!(mixed_tracker.record_connected(
+            "s-beta",
+            test_binding("host:agy", 1, Some(beta)),
+            Some("conv-b".to_string()),
+        ));
+        mixed_tracker.invalidate_account_at_generation("host:agy", 2);
+        assert!(mixed_tracker.record_connected(
+            "s-alpha",
+            test_binding("host:agy", 2, Some(alpha.clone())),
+            Some("conv-a2".to_string()),
+        ));
+        assert!(mixed_tracker.is_session_invalidated("unvisited", "host:agy"));
+
+        let partial_tracker = AgyAcpSessionTracker::default();
+        assert!(partial_tracker.record_connected(
+            "s-alpha",
+            test_binding("host:agy", 1, Some(alpha.clone())),
+            Some("conv-a".to_string()),
+        ));
+        assert!(partial_tracker.record_connected(
+            "s-unknown",
+            test_binding("host:agy", 1, None),
+            Some("conv-u".to_string()),
+        ));
+        partial_tracker.invalidate_account_at_generation("host:agy", 2);
+        assert!(partial_tracker.record_connected(
+            "s-alpha",
+            test_binding("host:agy", 2, Some(alpha)),
+            Some("conv-a2".to_string()),
+        ));
+        assert!(partial_tracker.is_session_invalidated("unvisited", "host:agy"));
     }
 }
