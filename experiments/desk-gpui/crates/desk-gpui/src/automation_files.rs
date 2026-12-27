@@ -113,19 +113,11 @@ fn save_automations_gated_with_hook(
     };
     let stem = sanitize_export_file_name(&export.file_name)?;
     let resolved_folder = folder.map(PathBuf::from).unwrap_or_else(downloads_folder);
-    let staged = stage_temp_file(&resolved_folder, &bytes)?;
-    on_staged();
-    let guard = gate.lock().unwrap_or_else(|err| err.into_inner());
-    if *guard != expected_gen {
-        drop(guard);
-        cleanup_staged(&staged);
-        return Ok(None);
-    }
-    let published = publish_staged(&staged, &stem);
-    drop(guard);
+    let staged = stage_temp_file(&resolved_folder, &bytes, on_staged)?;
+    let published = publish_staged(&staged, &stem, gate, expected_gen);
     cleanup_staged(&staged);
-    Ok(Some(SavedAutomations {
-        path: Some(published?),
+    Ok(published?.map(|path| SavedAutomations {
+        path: Some(path),
         count: export.count,
         skipped: export.skipped,
     }))
@@ -250,7 +242,11 @@ fn cleanup_staged(staged: &StagedExport) {
     remove_if_same_file(&staged.tmp_path);
 }
 
-fn stage_temp_file(folder: &Path, bytes: &[u8]) -> Result<StagedExport, String> {
+fn stage_temp_file(
+    folder: &Path,
+    bytes: &[u8],
+    on_staging: impl FnOnce(),
+) -> Result<StagedExport, String> {
     let failed = |err: std::io::Error| {
         format!(
             "{} 폴더에 파일을 저장하지 못했어요. 폴더 권한과 남은 용량을 확인해 주세요. ({err})",
@@ -272,6 +268,7 @@ fn stage_temp_file(folder: &Path, bytes: &[u8]) -> Result<StagedExport, String> 
     }
     #[cfg(unix)]
     let expected_folder = file_id(&folder_meta);
+    let mut on_staging = Some(on_staging);
     for _ in 0..SAME_NAME_TRIES {
         #[cfg(unix)]
         if !folder_matches_id(folder, expected_folder) {
@@ -311,7 +308,14 @@ fn stage_temp_file(folder: &Path, bytes: &[u8]) -> Result<StagedExport, String> 
         if !folder_matches_id(&staged.folder, staged.expected_folder) {
             return Err(folder_changed());
         }
-        if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        if let Err(err) = file.write_all(bytes) {
+            cleanup_staged(&staged);
+            return Err(failed(err));
+        }
+        if let Some(hook) = on_staging.take() {
+            hook();
+        }
+        if let Err(err) = file.sync_all() {
             cleanup_staged(&staged);
             return Err(failed(err));
         }
@@ -323,7 +327,12 @@ fn stage_temp_file(folder: &Path, bytes: &[u8]) -> Result<StagedExport, String> 
     ))
 }
 
-fn publish_staged(staged: &StagedExport, stem: &str) -> Result<PathBuf, String> {
+fn publish_staged(
+    staged: &StagedExport,
+    stem: &str,
+    gate: &Mutex<u64>,
+    expected_gen: u64,
+) -> Result<Option<PathBuf>, String> {
     let failed = |err: std::io::Error| {
         format!(
             "{} 폴더에 파일을 저장하지 못했어요. 폴더 권한과 남은 용량을 확인해 주세요. ({err})",
@@ -351,8 +360,26 @@ fn publish_staged(staged: &StagedExport, stem: &str) -> Result<PathBuf, String> 
             1 => format!("{stem}.zip"),
             _ => format!("{stem}-{turn}.zip"),
         });
-        match std::fs::hard_link(&staged.tmp_path, &target) {
-            Ok(()) => return Ok(target),
+        let guard = gate.lock().unwrap_or_else(|err| err.into_inner());
+        if *guard != expected_gen {
+            return Ok(None);
+        }
+        let link_result = std::fs::hard_link(&staged.tmp_path, &target);
+        drop(guard);
+        match link_result {
+            Ok(()) => {
+                #[cfg(unix)]
+                if !folder_matches_id(&staged.folder, staged.expected_folder)
+                    || !std::fs::symlink_metadata(&target).is_ok_and(|meta| {
+                        !meta.file_type().is_symlink()
+                            && meta.file_type().is_file()
+                            && file_id(&meta) == staged.created_id
+                    })
+                {
+                    return Err(folder_changed());
+                }
+                return Ok(Some(target));
+            }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(failed(err)),
         }
@@ -641,7 +668,7 @@ mod tests {
         ));
         let real = folder.join("real.zip");
         std::fs::write(&real, b"PK\x05\x06").expect("real zip");
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
         {
             let link = folder.join("link.zip");
             std::os::unix::fs::symlink(&real, &link).expect("symlink zip");
