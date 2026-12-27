@@ -426,12 +426,12 @@ async fn confirm_composition(
     composition: Option<&PlanComposition>,
     worker_provider: &str,
 ) -> Result<(), PmToolError> {
-    let Some(composition) = composition else {
-        return Ok(());
-    };
     let project = find_project(db, data_dir, project_id)
         .await
         .map_err(db_error)?;
+    let Some(composition) = composition else {
+        return pm_workflow::check_team_pin(&project.1);
+    };
     pm_workflow::confirm_unchanged(data_dir, &project, composition, worker_provider).await
 }
 
@@ -1104,7 +1104,17 @@ impl DeskPmBackend {
         pm_workflow::check(&self.data_dir, &project, selector, worker_provider).await
     }
 
+    async fn check_team_pin(&self) -> Result<(), PmToolError> {
+        let project = find_project(&self.db, &self.data_dir, &self.project_id)
+            .await
+            .map_err(db_error)?;
+        pm_workflow::check_team_pin(&project.1)
+    }
+
     async fn confirm_workflow(&self, planned: &PmPlanSlice) -> Result<(), PmToolError> {
+        if planned.composition.is_none() && !planned.work.uses_checks() {
+            return Ok(());
+        }
         confirm_composition(
             &self.db,
             &self.data_dir,
@@ -1783,12 +1793,23 @@ impl DeskPmBackend {
         for slice in &mut slices {
             slice.composition = match chosen_workflows.get(&slice.slice_ref) {
                 Some(Some(selector)) => Some(self.check_workflow(selector, &slice.provider).await?),
-                Some(None) => None,
-                None => existing_body
-                    .slices
-                    .iter()
-                    .find(|stored| stored.slice_ref == slice.slice_ref)
-                    .and_then(|stored| stored.composition.clone()),
+                Some(None) => {
+                    if slice.work.uses_checks() {
+                        self.check_team_pin().await?;
+                    }
+                    None
+                }
+                None => {
+                    let existing = existing_body
+                        .slices
+                        .iter()
+                        .find(|stored| stored.slice_ref == slice.slice_ref)
+                        .and_then(|stored| stored.composition.clone());
+                    if existing.is_none() && slice.work.uses_checks() {
+                        self.check_team_pin().await?;
+                    }
+                    existing
+                }
             };
             if effort_not_sent.contains(&slice.slice_ref) {
                 slice.effort = existing_body
@@ -3047,6 +3068,10 @@ impl PmMcpBackend for DeskPmBackend {
         worker_provider: String,
     ) -> BoxBackendFuture<'_, Result<PlanComposition, PmToolError>> {
         Box::pin(async move { self.check_workflow(&composition, &worker_provider).await })
+    }
+
+    fn check_team_composition_pin(&self) -> BoxBackendFuture<'_, Result<(), PmToolError>> {
+        Box::pin(async move { self.check_team_pin().await })
     }
 
     fn admit(&self, request: PmAdmission) -> BoxBackendFuture<'_, PmAdmissionVerdict> {
