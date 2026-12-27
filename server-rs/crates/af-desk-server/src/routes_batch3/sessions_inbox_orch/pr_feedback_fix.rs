@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use af_desk_db::write_sessions::TurnOrigin;
+use af_desk_db::write_sessions::{TurnEffortPatch, TurnOrigin};
 use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
 use http::StatusCode;
@@ -12,6 +13,7 @@ use serde_json::{Value, json};
 use crate::auth::try_decode_uri_component;
 use crate::batch1_context::db_error_response;
 use crate::capability::{Capability, Reason, unavailable_response_with_message};
+use crate::chat_attachments::PendingUploads;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::attach_inbox::is_af_inbox_id;
 use crate::features::read_api::registry::Registry;
@@ -19,10 +21,14 @@ use crate::http_primitives::{SCOPE_MOBILE_STANDARD, run_db};
 use crate::routes_batch3::{Batch3Context, recall_scope_for_request};
 use crate::routes_wave0::json_response_opts;
 use crate::session_pr_feedback::fix_turn::{
-    self, FixTurnPromptInput, derive_client_message_id, validate_request_id, validate_when_busy,
+    self, FixTurnPromptInput, client_message_id_prefix, derive_client_message_id,
+    validate_request_id, validate_when_busy,
 };
 
-use super::{dispatch_session_turn_action, session_turn_error_response};
+use super::{
+    SessionTurnDispatchError, TurnDispatchEnv, dispatch_session_turn_action_locked,
+    session_turn_error_response, session_violates_agy_read_only,
+};
 
 type Reply = Response<Full<Bytes>>;
 
@@ -40,23 +46,37 @@ struct DeliveryRow {
     summary_json: Value,
 }
 
+struct ExistingFixTurn {
+    item_id: String,
+    thread_id: String,
+    turn_id: String,
+    status: String,
+    client_message_id: String,
+}
+
+struct DispatchTarget {
+    session_id: String,
+    repository: String,
+    pr_number: i64,
+    head_sha: String,
+    category: String,
+    pr_url: String,
+    title: String,
+    summary_json: Value,
+    client_message_id: String,
+}
+
 enum FixPlan {
     Duplicate {
         item: Box<af_desk_db::InboxItemRecord>,
         client_message_id: String,
         fix_turn: Value,
     },
-    Dispatch {
-        session_id: String,
-        repository: String,
-        pr_number: i64,
-        head_sha: String,
-        category: String,
-        pr_url: String,
-        title: String,
-        summary_json: Value,
-        client_message_id: String,
+    Recover {
+        target: Box<DispatchTarget>,
+        existing_turn: ExistingFixTurn,
     },
+    Dispatch(Box<DispatchTarget>),
 }
 
 fn inbox_fix_lock(inbox_item_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -211,91 +231,174 @@ fn load_latest_delivery(db: &DeskDb, inbox_id: &str) -> Result<Option<DeliveryRo
     })
 }
 
-fn ensure_active_session_and_unverified_clear(
+fn find_existing_fix_turn_by_prefix(
     db: &DeskDb,
     session_id: &str,
+    inbox_id: &str,
+) -> Result<Option<ExistingFixTurn>, DbError> {
+    let prefix_pattern = format!("{}%", client_message_id_prefix(inbox_id));
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.thread_id, i.turn_id, COALESCE(t.status, 'completed'),
+                    json_extract(i.data, '$.clientMessageId')
+             FROM items i
+             LEFT JOIN turns t ON t.session_id = i.session_id AND t.id = i.turn_id
+             WHERE i.session_id = ?1
+               AND i.kind = 'user_message'
+               AND json_extract(i.data, '$.clientMessageId') LIKE ?2
+             ORDER BY i.position ASC, i.rowid ASC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query(af_desk_db::rusqlite::params![session_id, prefix_pattern])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(ExistingFixTurn {
+            item_id: row.get(0)?,
+            thread_id: row.get(1)?,
+            turn_id: row.get(2)?,
+            status: row.get(3)?,
+            client_message_id: row.get(4)?,
+        }))
+    })
+}
+
+fn ensure_pr_link_active(
+    db: &DeskDb,
+    session_id: &str,
+    repository: &str,
+    pr_number: i64,
 ) -> Result<(), DbError> {
-    db.ensure_session_writable(session_id)?;
-    let session = db.get_session(session_id)?;
+    let repo_lower = repository.to_ascii_lowercase();
+    let active: Option<i64> = db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT 1
+             FROM session_pr_links
+             WHERE session_id = ?1
+               AND repository = ?2
+               AND pr_number = ?3
+               AND closed_at IS NULL
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query(af_desk_db::rusqlite::params![
+            session_id, repo_lower, pr_number
+        ])?;
+        rows.next()?
+            .map(|r| r.get(0))
+            .transpose()
+            .map_err(Into::into)
+    })?;
+    if active.is_none() {
+        return Err(DbError::Conflict {
+            code: "pr_link_closed",
+            message: "연결된 PR이 닫혔거나 더 이상 활성 상태가 아니에요".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_dispatch_preconditions(
+    db: &DeskDb,
+    data_dir: &Path,
+    delivery: &DeliveryRow,
+    check_unverified: bool,
+) -> Result<(), SessionTurnDispatchError> {
+    db.ensure_session_writable(&delivery.session_id)?;
+    let session = db.get_session(&delivery.session_id)?;
+    session.validate_wire_role()?;
     if session.ended_at.is_some()
         || matches!(
             session.status.as_str(),
             "archived" | "stopped" | "completed" | "failed" | "cancelled"
         )
     {
-        return Err(DbError::Conflict {
+        return Err(SessionTurnDispatchError::Db(DbError::Conflict {
             code: "session_not_active",
-            message: format!("Session {session_id} is not active"),
-        });
+            message: format!("Session {} is not active", delivery.session_id),
+        }));
     }
-    db.reject_if_prior_pm_work_attempt_session(session_id)?;
-    db.with_conn(|conn| {
-        af_desk_db::session_cli_processes::ensure_no_unverified_cli_process_on_conn(
-            conn, session_id,
-        )
-    })?;
+    ensure_pr_link_active(
+        db,
+        &delivery.session_id,
+        &delivery.repository,
+        delivery.pr_number,
+    )?;
+    db.reject_if_prior_pm_work_attempt_session(&delivery.session_id)?;
+    if check_unverified {
+        db.with_conn(|conn| {
+            af_desk_db::session_cli_processes::ensure_no_unverified_cli_process_on_conn(
+                conn,
+                &delivery.session_id,
+            )
+        })?;
+    }
     if db.is_estop_active()? {
-        return Err(DbError::Forbidden {
+        return Err(SessionTurnDispatchError::Db(DbError::Forbidden {
             code: "estop_active",
             message: "긴급 정지 중이라 지금은 PR 피드백 수정 턴을 시작할 수 없어요".to_string(),
-        });
+        }));
+    }
+    if session_violates_agy_read_only(db, data_dir, &session, None) {
+        return Err(SessionTurnDispatchError::CapabilityUnavailable);
     }
     Ok(())
 }
 
 fn load_fix_plan(
     db: &DeskDb,
+    data_dir: &Path,
     scope: &crate::approved_recall::RecallProjectScope,
     inbox_id: &str,
     request_id: Option<&str>,
-) -> Result<FixPlan, DbError> {
+    check_unverified: bool,
+) -> Result<FixPlan, SessionTurnDispatchError> {
     let aliases = Registry::aliases(db)?;
     let item = match db.get_inbox_item(inbox_id) {
         Ok(item) => item,
-        Err(DbError::NotFound { .. }) => return Err(missing_inbox_item(inbox_id)),
-        Err(err) => return Err(err),
+        Err(DbError::NotFound { .. }) => return Err(missing_inbox_item(inbox_id).into()),
+        Err(err) => return Err(err.into()),
     };
     if !scope.allows(item.project_id.as_deref(), &aliases) {
-        return Err(missing_inbox_item(inbox_id));
+        return Err(missing_inbox_item(inbox_id).into());
     }
     if let Some(sid) = item.session_id.as_deref() {
         let session = match db.get_session(sid) {
             Ok(session) => session,
-            Err(DbError::NotFound { .. }) => return Err(missing_inbox_item(inbox_id)),
-            Err(err) => return Err(err),
+            Err(DbError::NotFound { .. }) => return Err(missing_inbox_item(inbox_id).into()),
+            Err(err) => return Err(err.into()),
         };
         if !scope.allows(session.project_id.as_deref(), &aliases) {
-            return Err(missing_inbox_item(inbox_id));
+            return Err(missing_inbox_item(inbox_id).into());
         }
     }
     if is_af_inbox_id(inbox_id)
         || af_desk_db::held_queue::is_held_inbox_id(inbox_id)
         || item.kind != "pr_review"
     {
-        return Err(DbError::Conflict {
+        return Err(SessionTurnDispatchError::Db(DbError::Conflict {
             code: "not_pr_feedback_item",
             message: "PR 피드백 확인함 항목만 수정 턴으로 보낼 수 있어요".to_string(),
-        });
+        }));
     }
     let Some(delivery) = load_latest_delivery(db, inbox_id)? else {
-        return Err(DbError::Conflict {
+        return Err(SessionTurnDispatchError::Db(DbError::Conflict {
             code: "not_pr_feedback_item",
             message: "PR 피드백 확인함 항목만 수정 턴으로 보낼 수 있어요".to_string(),
-        });
+        }));
     };
     let delivery_session = match db.get_session(&delivery.session_id) {
         Ok(session) => session,
-        Err(DbError::NotFound { .. }) => return Err(missing_inbox_item(inbox_id)),
-        Err(err) => return Err(err),
+        Err(DbError::NotFound { .. }) => return Err(missing_inbox_item(inbox_id).into()),
+        Err(err) => return Err(err.into()),
     };
     if !scope.allows(delivery_session.project_id.as_deref(), &aliases) {
-        return Err(missing_inbox_item(inbox_id));
+        return Err(missing_inbox_item(inbox_id).into());
     }
     if item.session_id.as_deref() != Some(delivery.session_id.as_str()) {
-        return Err(DbError::Conflict {
+        return Err(SessionTurnDispatchError::Db(DbError::Conflict {
             code: "not_pr_feedback_item",
             message: "PR 피드백 항목과 연결된 대화가 일치하지 않아요".to_string(),
-        });
+        }));
     }
 
     let client_message_id = derive_client_message_id(
@@ -321,30 +424,10 @@ fn load_fix_plan(
     }
 
     if item.status != "open" || item.resolved_at.is_some() {
-        return Err(DbError::Conflict {
+        return Err(SessionTurnDispatchError::Db(DbError::Conflict {
             code: "inbox_item_not_open",
             message: "이미 처리되었거나 닫힌 PR 피드백 항목이에요".to_string(),
-        });
-    }
-
-    db.ensure_session_writable(&delivery.session_id)?;
-    if delivery_session.ended_at.is_some()
-        || matches!(
-            delivery_session.status.as_str(),
-            "archived" | "stopped" | "completed" | "failed" | "cancelled"
-        )
-    {
-        return Err(DbError::Conflict {
-            code: "session_not_active",
-            message: format!("Session {} is not active", delivery.session_id),
-        });
-    }
-    db.reject_if_prior_pm_work_attempt_session(&delivery.session_id)?;
-    if db.is_estop_active()? {
-        return Err(DbError::Forbidden {
-            code: "estop_active",
-            message: "긴급 정지 중이라 지금은 PR 피드백 수정 턴을 시작할 수 없어요".to_string(),
-        });
+        }));
     }
 
     let pr_url = item
@@ -363,17 +446,29 @@ fn load_fix_plan(
         .unwrap_or(&item.title)
         .to_string();
 
-    Ok(FixPlan::Dispatch {
-        session_id: delivery.session_id,
-        repository: delivery.repository,
+    let target = Box::new(DispatchTarget {
+        session_id: delivery.session_id.clone(),
+        repository: delivery.repository.clone(),
         pr_number: delivery.pr_number,
-        head_sha: delivery.head_sha,
-        category: delivery.category,
+        head_sha: delivery.head_sha.clone(),
+        category: delivery.category.clone(),
         pr_url,
         title,
-        summary_json: delivery.summary_json,
+        summary_json: delivery.summary_json.clone(),
         client_message_id,
-    })
+    });
+
+    if let Some(existing_turn) =
+        find_existing_fix_turn_by_prefix(db, &delivery.session_id, inbox_id)?
+    {
+        return Ok(FixPlan::Recover {
+            target,
+            existing_turn,
+        });
+    }
+
+    ensure_dispatch_preconditions(db, data_dir, &delivery, check_unverified)?;
+    Ok(FixPlan::Dispatch(target))
 }
 
 struct ResolveFixInput {
@@ -412,7 +507,7 @@ fn resolve_after_dispatch(
     });
     let resolution_str = serde_json::to_string(&resolution_json)?;
     let fix_turn_str = serde_json::to_string(&fix_turn_json)?;
-    let resolved_now = db.with_write_tx(|tx| {
+    db.with_write_tx(|tx| {
         let updated = tx.execute(
             "UPDATE inbox_items
              SET status = 'resolved',
@@ -422,31 +517,30 @@ fn resolve_after_dispatch(
              WHERE id = ?3 AND status = 'open' AND resolved_at IS NULL",
             af_desk_db::rusqlite::params![resolution_str, now, input.inbox_id],
         )?;
-        tx.execute(
-            "UPDATE session_pr_feedback_deliveries
-             SET summary_json = json_set(summary_json, '$.fixTurn', json(?1), '$.dispatchState', 'fix_requested'),
-                 updated_at = ?2
-             WHERE session_id = ?3
-               AND repository = ?4
-               AND pr_number = ?5
-               AND head_sha = ?6
-               AND inbox_item_id = ?7",
-            af_desk_db::rusqlite::params![
-                fix_turn_str,
-                now,
-                input.session_id,
-                input.repository,
-                input.pr_number,
-                input.head_sha,
-                input.inbox_id,
-            ],
-        )?;
-        Ok(updated > 0)
-    })?;
-    let item = db.get_inbox_item(&input.inbox_id)?;
-    if resolved_now {
-        let item_val = serde_json::to_value(&item)?;
-        db.with_write_tx(|tx| {
+        if updated > 0 {
+            tx.execute(
+                "UPDATE session_pr_feedback_deliveries
+                 SET summary_json = json_set(summary_json, '$.fixTurn', json(?1), '$.dispatchState', 'fix_requested'),
+                     updated_at = ?2
+                 WHERE session_id = ?3
+                   AND repository = ?4
+                   AND pr_number = ?5
+                   AND head_sha = ?6
+                   AND inbox_item_id = ?7",
+                af_desk_db::rusqlite::params![
+                    fix_turn_str,
+                    now,
+                    input.session_id,
+                    input.repository,
+                    input.pr_number,
+                    input.head_sha,
+                    input.inbox_id,
+                ],
+            )?;
+        }
+        let item = af_desk_db::read::get_inbox_item_on_conn(tx, &input.inbox_id)?;
+        if updated > 0 {
+            let item_val = serde_json::to_value(&item)?;
             af_desk_db::write::append_event_on_conn(
                 tx,
                 Some(&input.session_id),
@@ -456,10 +550,31 @@ fn resolve_after_dispatch(
                     "headSha": input.head_sha,
                     "action": "pr_feedback_fix_turn",
                 }),
-            )
-        })?;
-    }
-    Ok(item)
+            )?;
+        }
+        Ok(item)
+    })
+}
+
+fn duplicate_reply(
+    ctx: &Batch3Context<'_>,
+    item: &af_desk_db::InboxItemRecord,
+    client_message_id: &str,
+    turn: &Value,
+) -> Reply {
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "duplicate": true,
+            "inboxItem": item,
+            "clientMessageId": client_message_id,
+            "turn": turn,
+            "isRunDoneTruth": false,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
 }
 
 pub(super) async fn handle(raw_iid: &str, ctx: &Batch3Context<'_>) -> Option<Reply> {
@@ -513,108 +628,165 @@ pub(super) async fn handle(raw_iid: &str, ctx: &Batch3Context<'_>) -> Option<Rep
     let item_lock = inbox_fix_lock(&inbox_id);
     let _item_guard = item_lock.lock().await;
 
-    let (scope_db, iid_db, rid_db) = (recall_scope.clone(), inbox_id.clone(), request_id.clone());
-    let plan = match run_db(ctx.db, move |db| {
-        load_fix_plan(db, &scope_db, &iid_db, rid_db.as_deref())
+    let (scope_pre, iid_pre, rid_pre, dir_pre) = (
+        recall_scope.clone(),
+        inbox_id.clone(),
+        request_id.clone(),
+        ctx.data_dir.to_path_buf(),
+    );
+    let pre_plan = match run_db(ctx.db, move |db| {
+        load_fix_plan(
+            db,
+            &dir_pre,
+            &scope_pre,
+            &iid_pre,
+            rid_pre.as_deref(),
+            false,
+        )
+        .map_err(|err| match err {
+            SessionTurnDispatchError::Db(db_err) => db_err,
+            SessionTurnDispatchError::CapabilityUnavailable => DbError::Conflict {
+                code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                message: crate::providers::agy_read_only_unavailable_message(),
+            },
+            other => DbError::Io(std::io::Error::other(format!("{other:?}"))),
+        })
     })
     .await
     {
         Ok(plan) => plan,
+        Err(DbError::Conflict { code, .. })
+            if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+        {
+            return Some(session_turn_error_response(
+                ctx,
+                SessionTurnDispatchError::CapabilityUnavailable,
+                &b1,
+            ));
+        }
         Err(err) => return Some(db_error_response(err, &b1)),
     };
 
-    let (
-        session_id,
-        repository,
-        pr_number,
-        head_sha,
-        category,
-        pr_url,
-        title,
-        summary_json,
-        client_message_id,
-    ) = match plan {
+    let session_id = match pre_plan {
         FixPlan::Duplicate {
             item,
             client_message_id,
             fix_turn,
         } => {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({
-                    "ok": true,
-                    "duplicate": true,
-                    "inboxItem": item,
-                    "clientMessageId": client_message_id,
-                    "turn": fix_turn,
-                    "isRunDoneTruth": false,
-                }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+            return Some(duplicate_reply(ctx, &item, &client_message_id, &fix_turn));
         }
-        FixPlan::Dispatch {
-            session_id,
-            repository,
-            pr_number,
-            head_sha,
-            category,
-            pr_url,
-            title,
-            summary_json,
-            client_message_id,
-        } => (
-            session_id,
-            repository,
-            pr_number,
-            head_sha,
-            category,
-            pr_url,
-            title,
-            summary_json,
-            client_message_id,
-        ),
+        FixPlan::Recover { target, .. } | FixPlan::Dispatch(target) => target.session_id,
     };
 
-    crate::session_cli_process::refresh_unverified_for_session(ctx.db, &session_id).await;
-    let sid_check = session_id.clone();
-    if let Err(err) = run_db(ctx.db, move |db| {
-        ensure_active_session_and_unverified_clear(db, &sid_check)
-    })
-    .await
-    {
-        return Some(db_error_response(err, &b1));
-    }
+    let session_lock = ctx.state.session.session_lock(&session_id);
+    let (target, is_duplicate, turn_val) = {
+        let _session_guard = session_lock.lock().await;
+        crate::session_cli_process::refresh_unverified_for_session(ctx.db, &session_id).await;
 
-    let prompt = fix_turn::build_fix_prompt(&FixTurnPromptInput {
-        repository: &repository,
-        pr_number,
-        head_sha: &head_sha,
-        category: &category,
-        pr_url: &pr_url,
-        title: &title,
-        summary_json: &summary_json,
-    });
-    let mut send_body = json!({
-        "input": { "text": prompt },
-        "clientMessageId": client_message_id,
-    });
-    if let Some(wb) = when_busy.as_deref() {
-        send_body["whenBusy"] = Value::String(wb.to_string());
-    }
+        let (scope_db, iid_db, rid_db, dir_db) = (
+            recall_scope.clone(),
+            inbox_id.clone(),
+            request_id.clone(),
+            ctx.data_dir.to_path_buf(),
+        );
+        let locked_plan = match run_db(ctx.db, move |db| {
+            load_fix_plan(db, &dir_db, &scope_db, &iid_db, rid_db.as_deref(), true).map_err(|err| {
+                match err {
+                    SessionTurnDispatchError::Db(db_err) => db_err,
+                    SessionTurnDispatchError::CapabilityUnavailable => DbError::Conflict {
+                        code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                        message: crate::providers::agy_read_only_unavailable_message(),
+                    },
+                    other => DbError::Io(std::io::Error::other(format!("{other:?}"))),
+                }
+            })
+        })
+        .await
+        {
+            Ok(plan) => plan,
+            Err(DbError::Conflict { code, .. })
+                if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+            {
+                return Some(session_turn_error_response(
+                    ctx,
+                    SessionTurnDispatchError::CapabilityUnavailable,
+                    &b1,
+                ));
+            }
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
 
-    let turn_val = match dispatch_session_turn_action(
-        ctx,
-        recall_scope,
-        session_id.clone(),
-        "messages".to_string(),
-        send_body,
-        TurnOrigin::Owner,
-    )
-    .await
-    {
-        Ok(val) => val,
-        Err(err) => return Some(session_turn_error_response(ctx, err, &b1)),
+        match locked_plan {
+            FixPlan::Duplicate {
+                item,
+                client_message_id,
+                fix_turn,
+            } => {
+                return Some(duplicate_reply(ctx, &item, &client_message_id, &fix_turn));
+            }
+            FixPlan::Recover {
+                mut target,
+                existing_turn,
+            } => {
+                let recovered_cmid = existing_turn.client_message_id.clone();
+                let turn_val = json!({
+                    "ok": true,
+                    "duplicate": true,
+                    "sessionId": target.session_id,
+                    "threadId": existing_turn.thread_id,
+                    "turnId": existing_turn.turn_id,
+                    "itemId": existing_turn.item_id,
+                    "status": existing_turn.status,
+                    "clientMessageId": recovered_cmid,
+                });
+                target.client_message_id = recovered_cmid;
+                (target, true, turn_val)
+            }
+            FixPlan::Dispatch(target) => {
+                let prompt = fix_turn::build_fix_prompt(&FixTurnPromptInput {
+                    repository: &target.repository,
+                    pr_number: target.pr_number,
+                    head_sha: &target.head_sha,
+                    category: &target.category,
+                    pr_url: &target.pr_url,
+                    title: &target.title,
+                    summary_json: &target.summary_json,
+                });
+                let mut send_body = json!({
+                    "input": { "text": prompt },
+                    "clientMessageId": target.client_message_id,
+                });
+                if let Some(wb) = when_busy.as_deref() {
+                    send_body["whenBusy"] = Value::String(wb.to_string());
+                }
+                let env = match TurnDispatchEnv::with_scope(ctx, recall_scope) {
+                    Ok(env) => env,
+                    Err(err) => {
+                        return Some(session_turn_error_response(
+                            ctx,
+                            SessionTurnDispatchError::MobileDevice(err),
+                            &b1,
+                        ));
+                    }
+                };
+                let turn_val = match dispatch_session_turn_action_locked(
+                    &env,
+                    target.session_id.clone(),
+                    "messages".to_string(),
+                    send_body,
+                    (None, TurnEffortPatch::Unchanged),
+                    PendingUploads::default(),
+                    (None, true, TurnOrigin::Owner),
+                )
+                .await
+                {
+                    Ok(val) => val,
+                    Err(err) => return Some(session_turn_error_response(ctx, err, &b1)),
+                };
+                let is_dup = turn_val.get("duplicate").and_then(Value::as_bool) == Some(true);
+                (target, is_dup, turn_val)
+            }
+        }
     };
 
     let turn_id = turn_val
@@ -622,13 +794,13 @@ pub(super) async fn handle(raw_iid: &str, ctx: &Batch3Context<'_>) -> Option<Rep
         .or_else(|| turn_val.get("id"))
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let is_duplicate = turn_val.get("duplicate").and_then(Value::as_bool) == Some(true);
+    let client_message_id = target.client_message_id.clone();
     let resolve_input = ResolveFixInput {
         inbox_id: inbox_id.clone(),
-        session_id,
-        repository,
-        pr_number,
-        head_sha,
+        session_id: target.session_id,
+        repository: target.repository,
+        pr_number: target.pr_number,
+        head_sha: target.head_sha,
         client_message_id: client_message_id.clone(),
         request_id,
         turn_id,
@@ -642,22 +814,26 @@ pub(super) async fn handle(raw_iid: &str, ctx: &Batch3Context<'_>) -> Option<Rep
         };
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
 
-    let status = if is_duplicate {
-        StatusCode::OK
+    if is_duplicate {
+        Some(duplicate_reply(
+            ctx,
+            &updated_item,
+            &client_message_id,
+            &turn_val,
+        ))
     } else {
-        StatusCode::ACCEPTED
-    };
-    Some(json_response_opts(
-        status,
-        &json!({
-            "ok": true,
-            "duplicate": is_duplicate,
-            "inboxItem": updated_item,
-            "clientMessageId": client_message_id,
-            "turn": turn_val,
-            "isRunDoneTruth": false,
-        }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    ))
+        Some(json_response_opts(
+            StatusCode::ACCEPTED,
+            &json!({
+                "ok": true,
+                "duplicate": false,
+                "inboxItem": updated_item,
+                "clientMessageId": client_message_id,
+                "turn": turn_val,
+                "isRunDoneTruth": false,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ))
+    }
 }
