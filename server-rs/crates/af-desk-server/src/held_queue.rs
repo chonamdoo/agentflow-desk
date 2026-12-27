@@ -91,7 +91,7 @@ pub fn clear_owner_send_now(session_id: &str, turn_id: &str) {
     guard.remove(&(session_id.to_string(), turn_id.to_string()));
 }
 
-fn connected_standard_mobile_device_ids(state: &SessionRuntimeState) -> HashSet<String> {
+pub(crate) fn connected_standard_mobile_device_ids(state: &SessionRuntimeState) -> HashSet<String> {
     state
         .bot
         .room_devices

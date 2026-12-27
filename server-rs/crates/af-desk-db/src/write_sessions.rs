@@ -1446,6 +1446,268 @@ fn store_queued_msg_artifact_ids_on_tx(
     Ok(())
 }
 
+fn prompt_and_attachments_from_input(item: &Value) -> Option<(String, Vec<Value>)> {
+    if let Some(text) = item.as_str().filter(|s| !s.trim().is_empty()) {
+        return Some((text.to_string(), Vec::new()));
+    }
+    let attachments = item
+        .get("input")
+        .and_then(|v| v.get("attachments"))
+        .or_else(|| item.get("attachments"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(text) = item
+        .get("input")
+        .and_then(|v| v.get("text"))
+        .or_else(|| item.get("text"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some((text.to_string(), attachments));
+    }
+    if attachments.is_empty() {
+        return None;
+    }
+    let labels: Vec<String> = attachments
+        .iter()
+        .filter_map(|att| {
+            att.get("name")
+                .or_else(|| att.get("filename"))
+                .or_else(|| att.get("path"))
+                .or_else(|| att.get("url"))
+                .or_else(|| att.get("kind"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .collect();
+    let prompt = if labels.is_empty() {
+        format!("User sent {} attachment(s).", attachments.len())
+    } else {
+        format!(
+            "User sent {} attachment(s): {}",
+            attachments.len(),
+            labels.join(", ")
+        )
+    };
+    Some((prompt, attachments))
+}
+
+fn has_earlier_or_tied_unheld_queued_turn_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    created_at: &str,
+) -> Result<bool, DbError> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM turns
+            WHERE session_id = ?1
+              AND status = 'queued'
+              AND held_state IS NULL
+              AND COALESCE(kind, '') <> ?2
+              AND started_at <= ?3
+        )",
+        params![
+            session_id,
+            crate::completion_checks::COMPLETION_CHECK_TURN_KIND,
+            created_at
+        ],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+pub struct QueuedMessageDrainSnapshot {
+    pub record: QueuedMessageRecord,
+    pub raw_input: String,
+    pub sender_device_id: Option<String>,
+    pub sender_device_name: Option<String>,
+}
+
+pub enum PeekQueuedMessageOutcome {
+    Empty,
+    Blocked,
+    Ready(Box<QueuedMessageDrainSnapshot>),
+}
+
+pub enum PromoteQueuedOutcome {
+    Empty,
+    Stale,
+    Blocked,
+    Held,
+    SkippedAdvance,
+    Promoted(QueuedSessionTurnWithAttachments),
+}
+
+pub struct PromoteQueuedMessageParams<'a> {
+    pub session_id: &'a str,
+    pub snapshot: &'a QueuedMessageDrainSnapshot,
+    pub connected_standard_device_ids: &'a std::collections::HashSet<String>,
+    pub queued_prov_key_prefix: &'a str,
+    pub queued_prov_value: &'a str,
+    pub mark_owner_origin: bool,
+    pub effort_patch: &'a TurnEffortPatch,
+}
+
+type RawQueuedMessageRow = (
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+
+fn load_drainable_queued_message_row_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<PeekQueuedMessageOutcome, DbError> {
+    let session = get_session_on_conn(conn, session_id)?;
+    if crate::session_todos::is_session_or_project_archived_on_conn(conn, &session)?
+        || session.status == "stopped"
+    {
+        return Ok(PeekQueuedMessageOutcome::Blocked);
+    }
+    let has_running: bool = conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM turns
+            WHERE session_id = ?1 AND status IN ('running', 'starting')
+        )",
+        [session_id],
+        |r| r.get(0),
+    )?;
+    if has_running {
+        return Ok(PeekQueuedMessageOutcome::Blocked);
+    }
+    let row: Option<RawQueuedMessageRow> = conn
+        .query_row(
+            "SELECT id, input, sender, created_at, held_state,
+                    sender_device_id, sender_device_name, rowid
+             FROM queued_messages
+             WHERE session_id = ?1
+             ORDER BY created_at ASC, rowid ASC
+             LIMIT 1",
+            [session_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        id,
+        raw_input,
+        sender,
+        created_at,
+        held_state,
+        sender_device_id,
+        sender_device_name,
+        rowid,
+    )) = row
+    else {
+        return Ok(PeekQueuedMessageOutcome::Empty);
+    };
+    if has_earlier_or_tied_unheld_queued_turn_on_conn(conn, session_id, &created_at)? {
+        return Ok(PeekQueuedMessageOutcome::Empty);
+    }
+    if held_state.as_deref() == Some(crate::held_queue::HELD_STATE_HELD) {
+        return Ok(PeekQueuedMessageOutcome::Blocked);
+    }
+    if crate::held_queue::has_earlier_held_item_for_queued_message_on_conn(
+        conn,
+        session_id,
+        &created_at,
+        rowid,
+    )? {
+        return Ok(PeekQueuedMessageOutcome::Blocked);
+    }
+    let input =
+        serde_json::from_str(&raw_input).unwrap_or_else(|_| Value::String(raw_input.clone()));
+    Ok(PeekQueuedMessageOutcome::Ready(Box::new(
+        QueuedMessageDrainSnapshot {
+            record: QueuedMessageRecord {
+                id,
+                session_id: session_id.to_string(),
+                input,
+                sender,
+                created_at,
+                editable: Some(true),
+                state: None,
+                held_reason: None,
+                device_name: sender_device_name.clone(),
+            },
+            raw_input,
+            sender_device_id,
+            sender_device_name,
+        },
+    )))
+}
+
+fn rebind_queued_msg_artifacts_to_item_on_tx(
+    tx: &Connection,
+    sid: &str,
+    tracked_ids: Vec<String>,
+    thread_id: &str,
+    item_id: &str,
+) -> Result<(), DbError> {
+    if tracked_ids.is_empty() {
+        return Ok(());
+    }
+    let item_raw: Option<String> = tx
+        .query_row(
+            "SELECT data FROM items
+             WHERE session_id = ?1
+               AND thread_id = ?2
+               AND id = ?3
+               AND kind = 'user_message'
+             LIMIT 1",
+            params![sid, thread_id, item_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = item_raw
+        && let Ok(item_val) = serde_json::from_str::<Value>(&raw)
+    {
+        let item_artifact_ids = collect_input_artifact_ids(&item_val);
+        let project_id: Option<String> = tx
+            .query_row(
+                "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
+                [sid],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        for artifact_id in tracked_ids {
+            if !item_artifact_ids.contains(&artifact_id) {
+                continue;
+            }
+            tx.execute(
+                "UPDATE artifacts
+                 SET thread_id = ?1, item_id = ?2
+                 WHERE id = ?3
+                   AND session_id = ?4
+                   AND project_id IS ?5
+                   AND thread_id IS NULL
+                   AND item_id IS NULL",
+                params![thread_id, item_id, artifact_id, sid, project_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn finish_send_now_queued_message_on_tx(
     tx: &Connection,
     sid: &str,
@@ -1460,49 +1722,8 @@ fn finish_send_now_queued_message_on_tx(
     });
     let tracked_ids = load_queued_msg_artifact_ids_on_conn(tx, sid, mid)?;
     let result = delete_or_send_queued_message_on_tx(tx, sid, mid, true, is_owner)?;
-    if let Some((thread_id, item_id)) = &target
-        && !tracked_ids.is_empty()
-    {
-        let item_raw: Option<String> = tx
-            .query_row(
-                "SELECT data FROM items
-                 WHERE session_id = ?1
-                   AND thread_id = ?2
-                   AND id = ?3
-                   AND kind = 'user_message'
-                 LIMIT 1",
-                params![sid, thread_id, item_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(raw) = item_raw
-            && let Ok(item_val) = serde_json::from_str::<Value>(&raw)
-        {
-            let item_artifact_ids = collect_input_artifact_ids(&item_val);
-            let project_id: Option<String> = tx
-                .query_row(
-                    "SELECT project_id FROM sessions WHERE id = ?1 LIMIT 1",
-                    [sid],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            for artifact_id in tracked_ids {
-                if !item_artifact_ids.contains(&artifact_id) {
-                    continue;
-                }
-                tx.execute(
-                    "UPDATE artifacts
-                     SET thread_id = ?1, item_id = ?2
-                     WHERE id = ?3
-                       AND session_id = ?4
-                       AND project_id IS ?5
-                       AND thread_id IS NULL
-                       AND item_id IS NULL",
-                    params![thread_id, item_id, artifact_id, sid, project_id],
-                )?;
-            }
-        }
+    if let Some((thread_id, item_id)) = &target {
+        rebind_queued_msg_artifacts_to_item_on_tx(tx, sid, tracked_ids, thread_id, item_id)?;
     }
     Ok(result)
 }
@@ -4910,52 +5131,16 @@ impl DeskDb {
     ) -> Result<Option<QueuedSessionTurnWithAttachments>, DbError> {
         fn prompt_and_attachments_from_item_json(raw: &str) -> Option<(String, Vec<Value>)> {
             let item: Value = serde_json::from_str(raw).ok()?;
-            let attachments = item
-                .get("input")
-                .and_then(|v| v.get("attachments"))
-                .or_else(|| item.get("attachments"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            if let Some(text) = item
-                .get("input")
-                .and_then(|v| v.get("text"))
-                .or_else(|| item.get("text"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                return Some((text.to_string(), attachments));
-            }
-            if attachments.is_empty() {
-                return None;
-            }
-            let labels: Vec<String> = attachments
-                .iter()
-                .filter_map(|att| {
-                    att.get("name")
-                        .or_else(|| att.get("filename"))
-                        .or_else(|| att.get("path"))
-                        .or_else(|| att.get("url"))
-                        .or_else(|| att.get("kind"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                })
-                .collect();
-            let prompt = if labels.is_empty() {
-                format!("User sent {} attachment(s).", attachments.len())
-            } else {
-                format!(
-                    "User sent {} attachment(s): {}",
-                    attachments.len(),
-                    labels.join(", ")
-                )
-            };
-            Some((prompt, attachments))
+            prompt_and_attachments_from_input(&item)
         }
 
         self.with_conn(|conn| {
+            if only.is_none() {
+                let session = get_session_on_conn(conn, session_id)?;
+                if crate::session_todos::is_session_or_project_archived_on_conn(conn, &session)? {
+                    return Ok(None);
+                }
+            }
             let queued: Option<(String, String, Option<String>, Option<String>)> = conn
                 .query_row(
                     "SELECT t.thread_id, t.id, \
@@ -5088,6 +5273,10 @@ impl DeskDb {
         now: &str,
     ) -> Result<bool, DbError> {
         crate::session_cli_processes::ensure_no_unverified_cli_process_on_conn(tx, sid)?;
+        let session = get_session_on_conn(tx, sid)?;
+        if crate::session_todos::is_session_or_project_archived_on_conn(tx, &session)? {
+            return Ok(false);
+        }
         let changed = tx.execute(
             "UPDATE turns SET status = 'running' \
              WHERE session_id = ?1 AND id = ?2 AND status = 'queued' \
@@ -6587,6 +6776,18 @@ impl DeskDb {
         let sid = session_id.to_string();
         reject_reserved_client_message_id(input)?;
         let client_message_id = extract_client_message_id(input)?;
+        if let Some(raw_quotes) = input
+            .get("quoteRefs")
+            .or_else(|| input.get("input").and_then(|v| v.get("quoteRefs")))
+            .filter(|v| !v.is_null())
+        {
+            crate::conversation_recall::parse_and_validate_quote_refs(raw_quotes)?;
+        }
+        crate::approved_recall::parse_exclude_memory_ids(
+            input
+                .get("excludeMemoryIds")
+                .or_else(|| input.get("input").and_then(|v| v.get("excludeMemoryIds"))),
+        )?;
         let input_json = serde_json::to_string(input)?;
         let sender_owned = sender.map(ToString::to_string);
         let sender_dev_id = sender_device
@@ -6756,6 +6957,364 @@ impl DeskDb {
                     publish()?;
                 }
                 Ok(updated)
+            })
+        })
+    }
+
+    pub fn is_session_or_project_archived(&self, session_id: &str) -> Result<bool, DbError> {
+        let sid = session_id.to_string();
+        self.with_conn(|conn| {
+            let session = get_session_on_conn(conn, &sid)?;
+            crate::session_todos::is_session_or_project_archived_on_conn(conn, &session)
+        })
+    }
+
+    pub fn peek_next_queued_message_for_drain(
+        &self,
+        session_id: &str,
+    ) -> Result<PeekQueuedMessageOutcome, DbError> {
+        let sid = session_id.to_string();
+        self.with_conn(|conn| load_drainable_queued_message_row_on_conn(conn, &sid))
+    }
+
+    pub fn promote_queued_message_to_turn_for_drain(
+        &self,
+        params: PromoteQueuedMessageParams<'_>,
+    ) -> Result<PromoteQueuedOutcome, DbError> {
+        let sid = params.session_id.to_string();
+        let expected = params.snapshot;
+        let mid = expected.record.id.clone();
+        let prov_prefix = params.queued_prov_key_prefix.to_string();
+        let prov_val = params.queued_prov_value.to_string();
+        let mark_owner_origin = params.mark_owner_origin;
+        let effort_patch = params.effort_patch.clone();
+        let now = now_iso();
+        let now_ms = crate::write::now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                if af_desk_db_core::is_estop_on_conn(tx)? {
+                    return Ok(PromoteQueuedOutcome::Blocked);
+                }
+                let current = match load_drainable_queued_message_row_on_conn(tx, &sid)? {
+                    PeekQueuedMessageOutcome::Ready(row) => row,
+                    PeekQueuedMessageOutcome::Empty => return Ok(PromoteQueuedOutcome::Empty),
+                    PeekQueuedMessageOutcome::Blocked => return Ok(PromoteQueuedOutcome::Blocked),
+                };
+                if current.record.id != expected.record.id
+                    || current.record.created_at != expected.record.created_at
+                    || current.raw_input != expected.raw_input
+                    || current.record.sender != expected.record.sender
+                    || current.sender_device_id != expected.sender_device_id
+                    || current.sender_device_name != expected.sender_device_name
+                {
+                    return Ok(PromoteQueuedOutcome::Stale);
+                }
+                if let Some(ref device_id) = current.sender_device_id {
+                    let revoked: bool = tx
+                        .query_row(
+                            "SELECT state, revoked_at FROM mobile_device_state WHERE device_id = ?1 LIMIT 1",
+                            [device_id],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                        )
+                        .optional()?
+                        .is_some_and(|(st, revoked_at)| st != "active" || revoked_at.is_some());
+                    if revoked || !params.connected_standard_device_ids.contains(device_id) {
+                        let _ = crate::held_queue::hold_turns_and_messages_on_tx(
+                            tx,
+                            Vec::new(),
+                            vec![(sid.clone(), mid.clone())],
+                            &now,
+                        )?;
+                        return Ok(PromoteQueuedOutcome::Held);
+                    }
+                }
+                let Some((prompt, attachments)) =
+                    prompt_and_attachments_from_input(&current.record.input)
+                else {
+                    tx.execute(
+                        "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
+                        params![mid, sid],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                        params![
+                            queued_msg_artifacts_flag_key(&sid, &mid),
+                            format!("turn_sender:{sid}:{mid}")
+                        ],
+                    )?;
+                    append_event_on_conn(
+                        tx,
+                        Some(&sid),
+                        "session.queue.deleted",
+                        &json!({ "sessionId": sid, "messageId": mid, "reason": "empty_message" }),
+                    )?;
+                    return Ok(PromoteQueuedOutcome::SkippedAdvance);
+                };
+                let client_message_id = match extract_client_message_id(&current.record.input) {
+                    Ok(cmid) => cmid,
+                    Err(_) => {
+                        tx.execute(
+                            "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
+                            params![mid, sid],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                            params![
+                                queued_msg_artifacts_flag_key(&sid, &mid),
+                                format!("turn_sender:{sid}:{mid}")
+                            ],
+                        )?;
+                        append_event_on_conn(
+                            tx,
+                            Some(&sid),
+                            "session.queue.deleted",
+                            &json!({
+                                "sessionId": sid,
+                                "messageId": mid,
+                                "reason": "invalid_client_message_id"
+                            }),
+                        )?;
+                        return Ok(PromoteQueuedOutcome::SkippedAdvance);
+                    }
+                };
+                let mut idempotency_payload = current.record.input.clone();
+                if let Value::Object(ref mut map) = idempotency_payload {
+                    for key in [
+                        "quoteRefs",
+                        "excludeMemoryIds",
+                        crate::material_refs::MATERIAL_REF_KEY,
+                    ] {
+                        if !map.contains_key(key)
+                            && let Some(nested) = map
+                                .get("input")
+                                .and_then(|v| v.get(key))
+                                .cloned()
+                        {
+                            map.insert(key.to_string(), nested);
+                        }
+                    }
+                }
+                let validated_quote_refs = match idempotency_payload
+                    .get("quoteRefs")
+                    .filter(|v| !v.is_null())
+                {
+                    Some(raw_quotes) => {
+                        match crate::conversation_recall::parse_and_validate_quote_refs(raw_quotes)
+                        {
+                            Ok(parsed) => {
+                                crate::conversation_recall::canonicalize_quote_refs(parsed)
+                            }
+                            Err(_) => {
+                                tx.execute(
+                                    "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
+                                    params![mid, sid],
+                                )?;
+                                tx.execute(
+                                    "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                                    params![
+                                        queued_msg_artifacts_flag_key(&sid, &mid),
+                                        format!("turn_sender:{sid}:{mid}")
+                                    ],
+                                )?;
+                                append_event_on_conn(
+                                    tx,
+                                    Some(&sid),
+                                    "session.queue.deleted",
+                                    &json!({
+                                        "sessionId": sid,
+                                        "messageId": mid,
+                                        "reason": "invalid_quote_or_recall_metadata"
+                                    }),
+                                )?;
+                                return Ok(PromoteQueuedOutcome::SkippedAdvance);
+                            }
+                        }
+                    }
+                    None => Vec::new(),
+                };
+                let validated_exclude_memory_ids =
+                    match crate::approved_recall::parse_exclude_memory_ids(
+                        idempotency_payload.get("excludeMemoryIds"),
+                    ) {
+                        Ok(ids) => ids,
+                        Err(_) => {
+                            tx.execute(
+                                "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
+                                params![mid, sid],
+                            )?;
+                            tx.execute(
+                                "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                                params![
+                                    queued_msg_artifacts_flag_key(&sid, &mid),
+                                    format!("turn_sender:{sid}:{mid}")
+                                ],
+                            )?;
+                            append_event_on_conn(
+                                tx,
+                                Some(&sid),
+                                "session.queue.deleted",
+                                &json!({
+                                    "sessionId": sid,
+                                    "messageId": mid,
+                                    "reason": "invalid_quote_or_recall_metadata"
+                                }),
+                            )?;
+                            return Ok(PromoteQueuedOutcome::SkippedAdvance);
+                        }
+                    };
+                if let Some(cmid) = client_message_id.as_deref()
+                    && let Some(existing) = find_turn_by_client_message_id_on_conn(tx, &sid, cmid)?
+                {
+                    let reason = if crate::conversation_recall::check_client_message_idempotency(
+                        &existing.data_raw,
+                        &prompt,
+                        &idempotency_payload,
+                    )
+                    .is_ok()
+                    {
+                        "duplicate_client_message_id"
+                    } else {
+                        "idempotency_key_conflict"
+                    };
+                    tx.execute(
+                        "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
+                        params![mid, sid],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                        params![
+                            queued_msg_artifacts_flag_key(&sid, &mid),
+                            format!("turn_sender:{sid}:{mid}")
+                        ],
+                    )?;
+                    append_event_on_conn(
+                        tx,
+                        Some(&sid),
+                        "session.queue.deleted",
+                        &json!({
+                            "sessionId": sid,
+                            "messageId": mid,
+                            "reason": reason
+                        }),
+                    )?;
+                    return Ok(PromoteQueuedOutcome::SkippedAdvance);
+                }
+                let session = get_session_on_conn(tx, &sid)?;
+                let thread_id = session.root_thread_id.unwrap_or_else(|| sid.clone());
+                let turn_id = new_uuid();
+                let item_id = new_uuid();
+                let tracked_ids = load_queued_msg_artifact_ids_on_conn(tx, &sid, &mid)?;
+                tx.execute(
+                    "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
+                    params![mid, sid],
+                )?;
+                tx.execute(
+                    "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                    params![
+                        queued_msg_artifacts_flag_key(&sid, &mid),
+                        format!("turn_sender:{sid}:{mid}")
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind, sender_device_id, sender_device_name) \
+                     VALUES (?1, ?2, ?3, 'queued', ?4, 'messages', ?5, ?6)",
+                    params![
+                        sid,
+                        turn_id,
+                        thread_id,
+                        current.record.created_at,
+                        current.sender_device_id,
+                        current.sender_device_name
+                    ],
+                )?;
+                let next_pos: i64 = tx.query_row(NEXT_ITEM_POSITION_SQL, [&sid], |r| r.get(0))?;
+                let mut item_json = json!({
+                    "id": item_id,
+                    "kind": "user_message",
+                    "status": "completed",
+                    "input": {
+                        "text": prompt,
+                        "attachments": attachments
+                    }
+                });
+                if mark_owner_origin {
+                    item_json["input"]["origin"] = Value::String("owner".to_string());
+                }
+                if let Some(cmid) = client_message_id.as_deref() {
+                    item_json["clientMessageId"] = Value::String(cmid.to_string());
+                }
+                if effort_patch != TurnEffortPatch::Unchanged {
+                    item_json["turnEffortPatch"] = serde_json::to_value(&effort_patch)?;
+                }
+                if !validated_quote_refs.is_empty() {
+                    let applied_quotes: Vec<crate::conversation_recall::AppliedQuoteRecord> =
+                        validated_quote_refs
+                            .iter()
+                            .map(|r| crate::conversation_recall::AppliedQuoteRecord {
+                                session_id: r.session_id.clone(),
+                                item_id: r.item_id.clone(),
+                                content_revision: r.content_revision,
+                                promoted_to_memory: false,
+                            })
+                            .collect();
+                    item_json["quoteRefs"] = serde_json::to_value(&validated_quote_refs)?;
+                    item_json["appliedQuotes"] = serde_json::to_value(&applied_quotes)?;
+                }
+                if !validated_exclude_memory_ids.is_empty() {
+                    item_json["excludeMemoryIds"] =
+                        serde_json::to_value(&validated_exclude_memory_ids)?;
+                }
+                if let Some(material) = idempotency_payload
+                    .get(crate::material_refs::MATERIAL_REF_KEY)
+                    .filter(|v| !v.is_null())
+                {
+                    item_json[crate::material_refs::MATERIAL_REF_KEY] = material.clone();
+                    let bound_val = material
+                        .get("sha256")
+                        .and_then(Value::as_str)
+                        .unwrap_or("material_ref");
+                    crate::write::set_policy_flag_on_tx(
+                        tx,
+                        &home_bound_turn_flag_key(&sid, &turn_id),
+                        bound_val,
+                        now_ms,
+                    )?;
+                }
+                let data_json = serde_json::to_string(&item_json)?;
+                tx.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'user_message', 'completed', ?6, ?7, ?7)",
+                    params![sid, item_id, thread_id, turn_id, next_pos, data_json, now],
+                )?;
+                upsert_item_search_on_conn(tx, &sid, &item_id, "user_message", &item_json)?;
+                if !mark_owner_origin {
+                    record_delivered_input(tx, &sid, &thread_id, &turn_id, &item_json)?;
+                }
+                rebind_queued_msg_artifacts_to_item_on_tx(
+                    tx,
+                    &sid,
+                    tracked_ids,
+                    &thread_id,
+                    &item_id,
+                )?;
+                crate::write::set_policy_flag_on_tx(
+                    tx,
+                    &format!("{prov_prefix}{turn_id}"),
+                    &prov_val,
+                    now_ms,
+                )?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "session.queue.sent_now",
+                    &json!({ "sessionId": sid, "messageId": mid, "turnId": turn_id }),
+                )?;
+                Ok(PromoteQueuedOutcome::Promoted((
+                    thread_id,
+                    turn_id,
+                    prompt,
+                    attachments,
+                )))
             })
         })
     }

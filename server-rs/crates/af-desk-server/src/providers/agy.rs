@@ -191,6 +191,7 @@ impl ProviderAdapter for AgyAdapter {
         models: ModelPolicy {
             refresh: ModelRefreshPolicy::ManualOnly,
             reasoning_effort: AGY_ACP_MODEL_DISCOVERY_ENABLED,
+            strict_live_effort_validation: true,
             visual_decision: VisualDecisionSupport::ListedModels,
         },
         quota_refresh: QuotaRefreshPolicy::ManualOnly,

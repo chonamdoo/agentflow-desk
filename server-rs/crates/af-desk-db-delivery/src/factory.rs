@@ -1999,15 +1999,11 @@ impl crate::DeliveryDb<'_> {
                         "UPDATE projects SET vision_path = ?1, updated_at = ?2 WHERE id = ?3",
                         params![vp, now, pid],
                     )?;
-                    let updated = get_project_on_conn(tx, &pid)?;
-                    append_event_on_conn(
-                        tx,
-                        None,
-                        "project.updated",
-                        &json!({ "project": updated }),
-                    )?;
                 }
-                commit_file()
+                let result = commit_file()?;
+                let updated = get_project_on_conn(tx, &pid)?;
+                append_event_on_conn(tx, None, "project.updated", &json!({ "project": updated }))?;
+                Ok(result)
             })
         })
     }
