@@ -143,13 +143,12 @@ pub fn strip_side_chat_header(text: &str) -> &str {
         return text;
     }
     let after = &rest[end + 1..];
-    if let Some(stripped) = after.strip_prefix("\r\n\r\n") {
-        stripped
-    } else if let Some(stripped) = after.strip_prefix("\n\n") {
-        stripped
-    } else {
-        text
+    for sep in ["\r\n\r\n", "\r\n\n", "\n\r\n", "\n\n"] {
+        if let Some(stripped) = after.strip_prefix(sep) {
+            return stripped;
+        }
     }
+    text
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1216,6 +1215,14 @@ mod tests {
         assert_eq!(
             super::strip_side_chat_header("[From side chat 12345678]\r\n\r\nCRLF body"),
             "CRLF body"
+        );
+        assert_eq!(
+            super::strip_side_chat_header("[From side chat 12345678]\r\n\nMixed A"),
+            "Mixed A"
+        );
+        assert_eq!(
+            super::strip_side_chat_header("[From side chat 12345678]\n\r\nMixed B"),
+            "Mixed B"
         );
         assert_eq!(super::strip_side_chat_header("plain text"), "plain text");
         let fallback = super::SideChatDelivery {

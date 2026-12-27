@@ -2651,6 +2651,7 @@ pub struct ThreadPane {
     side_chat_parent_id: Option<String>,
     side_chat_parent_blocked_reason: Option<&'static str>,
     side_chat_deliveries: HashMap<String, desk_protocol::SideChatDelivery>,
+    pub(crate) side_chat_completed_answer: Option<String>,
     on_add_side_chat_to_parent: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     workflow_btw_priority: bool,
     on_side_chat: Option<SideChatHandler>,
@@ -2942,6 +2943,7 @@ impl ThreadPane {
             side_chat_parent_id: None,
             side_chat_parent_blocked_reason: None,
             side_chat_deliveries: HashMap::new(),
+            side_chat_completed_answer: None,
             on_add_side_chat_to_parent: None,
             workflow_btw_priority: false,
             on_side_chat: None,
@@ -5504,6 +5506,36 @@ impl ThreadPane {
         self.side_chat_deliveries = deliveries;
     }
 
+    pub fn set_side_chat_completed_answer(&mut self, answer: Option<String>) {
+        self.side_chat_completed_answer = answer;
+    }
+
+    pub fn trigger_side_chat_add_to_parent(&self) -> bool {
+        if !self.is_side_chat_session || self.is_turn_active() {
+            return false;
+        }
+        if self.side_chat_parent_blocked_reason.is_some() {
+            return false;
+        }
+        let (Some(parent_id), Some(answer), Some(cb)) = (
+            self.side_chat_parent_id.clone(),
+            self.side_chat_completed_answer.clone(),
+            self.on_add_side_chat_to_parent.clone(),
+        ) else {
+            return false;
+        };
+        cb(parent_id, answer);
+        true
+    }
+
+    fn clear_side_chat_state(&mut self) {
+        self.is_side_chat_session = false;
+        self.side_chat_parent_id = None;
+        self.side_chat_parent_blocked_reason = None;
+        self.side_chat_deliveries.clear();
+        self.side_chat_completed_answer = None;
+    }
+
     pub fn set_on_add_side_chat_to_parent(
         &mut self,
         handler: Arc<dyn Fn(String, String) + Send + Sync>,
@@ -6372,6 +6404,7 @@ impl ThreadPane {
         self.archive_project_id = None;
         self.session_archived = false;
         self.own_archive = false;
+        self.clear_side_chat_state();
         self.displayed_session_id = None;
         self.items.clear();
         self.collapsed_inline_reports.clear();
@@ -6945,6 +6978,7 @@ impl ThreadPane {
             self.session_archived = false;
             self.own_archive = false;
             self.archive_project_id = None;
+            self.clear_side_chat_state();
             self.unread_message_id = None;
             self.subtasks_sheet_open = false;
             self.items.clear();
@@ -10205,76 +10239,19 @@ impl Render for ThreadPane {
                                 div()
                                     .flex_shrink_0()
                                     .child(status_badge(palette, status_spec)),
-                            )
-                            .when(self.is_side_chat_session, |el| {
-                                el.child(
-                                    div()
-                                        .id("thread-side-chat-readonly-badge")
-                                        .flex_shrink_0()
-                                        .px(px(space::S2U))
-                                        .py(px(space::S0_5U))
-                                        .rounded(px(radius::PILL))
-                                        .bg(rgba(palette.hov))
-                                        .text_size(px(type_scale::XS2))
-                                        .line_height(px(type_scale::LH_XS2))
-                                        .text_color(rgb(palette.fg2))
-                                        .child(self.display_lang.text("읽기 전용", "Read-only")),
-                                )
-                            }),
+                            ),
                     )
                     .when(self.session_id.is_some() && !self.items.is_empty(), |row| {
                         let md_copied = self.copied_item_id.as_deref() == Some("export:md");
                         let json_copied = self.copied_item_id.as_deref() == Some("export:json");
                         let pane_md = cx.entity().clone();
                         let pane_json = cx.entity().clone();
-                        let side_chat_add = if self.is_side_chat_session {
-                            let answer = last_finished_side_chat_answer(&self.items, turn_active);
-                            match (answer, self.side_chat_parent_id.clone()) {
-                                (Some(text), Some(parent_id)) => {
-                                    Some((parent_id, text, self.side_chat_parent_blocked_reason))
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        let on_add_parent = self.on_add_side_chat_to_parent.clone();
-                        let add_label =
-                            self.display_lang.text("본 대화에 넣기", "Add to main chat");
                         row.child(
                             div()
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(space::S1U))
-                                .when_some(side_chat_add, |btns, (parent_id, text, blocked)| {
-                                    let enabled = blocked.is_none() && on_add_parent.is_some();
-                                    let cb = on_add_parent.clone();
-                                    btns.child(
-                                        div()
-                                            .id("thread-side-chat-add-to-parent")
-                                            .flex_shrink_0()
-                                            .px(px(space::S2_5U))
-                                            .py(px(space::S1U))
-                                            .rounded(px(radius::SM))
-                                            .bg(rgb(palette.action_bg))
-                                            .text_size(px(type_scale::XS2))
-                                            .line_height(px(type_scale::LH_XS2))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(palette.action_fg))
-                                            .when(enabled, |d| {
-                                                d.cursor_pointer().on_click(move |_, _, _| {
-                                                    if let Some(cb) = &cb {
-                                                        cb(parent_id.clone(), text.clone());
-                                                    }
-                                                })
-                                            })
-                                            .when(!enabled, |d| {
-                                                d.opacity(crate::theme::opacity::DISABLED)
-                                            })
-                                            .child(add_label),
-                                    )
-                                })
                                 .child(render_labeled_copy_chip(
                                     "thread-export-md-btn",
                                     "MD 복사",
@@ -10308,8 +10285,93 @@ impl Render for ThreadPane {
                         )
                     }),
             );
-            if self.is_side_chat_session
-                && last_finished_side_chat_answer(&self.items, turn_active).is_some()
+        }
+
+        if self.is_side_chat_session {
+            let side_chat_add = if turn_active {
+                None
+            } else {
+                match (
+                    self.side_chat_completed_answer.clone(),
+                    self.side_chat_parent_id.clone(),
+                ) {
+                    (Some(text), Some(parent_id)) => {
+                        Some((parent_id, text, self.side_chat_parent_blocked_reason))
+                    }
+                    _ => None,
+                }
+            };
+            let has_add_btn = side_chat_add.is_some();
+            let on_add_parent = self.on_add_side_chat_to_parent.clone();
+            let add_label = self.display_lang.text("본 대화에 넣기", "Add to main chat");
+            let readonly_label = self.display_lang.text("읽기 전용", "Read-only");
+            root = root.child(
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .px(px(space::S6U))
+                    .py(px(space::S2U))
+                    .bg(rgb(palette.s1))
+                    .border_b_1()
+                    .border_color(rgba(palette.line))
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock() {
+                                if let Some(b) = children.first().copied() {
+                                    map.insert("thread-side-chat-readonly-badge", b);
+                                }
+                                if has_add_btn && let Some(b) = children.get(1).copied() {
+                                    map.insert("thread-side-chat-add-to-parent", b);
+                                }
+                            }
+                        })
+                    })
+                    .child(
+                        div()
+                            .id("thread-side-chat-readonly-badge")
+                            .flex_shrink_0()
+                            .px(px(space::S2U))
+                            .py(px(space::S0_5U))
+                            .rounded(px(radius::PILL))
+                            .bg(rgba(palette.hov))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_XS2))
+                            .text_color(rgb(palette.fg2))
+                            .child(readonly_label),
+                    )
+                    .when_some(side_chat_add, |bar, (parent_id, text, blocked)| {
+                        let enabled = blocked.is_none() && on_add_parent.is_some();
+                        let cb = on_add_parent.clone();
+                        bar.child(
+                            div()
+                                .id("thread-side-chat-add-to-parent")
+                                .flex_shrink_0()
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1U))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.action_bg))
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.action_fg))
+                                .when(enabled, |d| {
+                                    d.cursor_pointer().on_click(move |_, _, _| {
+                                        if let Some(cb) = &cb {
+                                            cb(parent_id.clone(), text.clone());
+                                        }
+                                    })
+                                })
+                                .when(!enabled, |d| d.opacity(crate::theme::opacity::DISABLED))
+                                .child(add_label),
+                        )
+                    }),
+            );
+            if !turn_active
+                && self.side_chat_completed_answer.is_some()
                 && let Some(reason) = self.side_chat_parent_blocked_reason
             {
                 root = root.child(
@@ -10325,7 +10387,20 @@ impl Render for ThreadPane {
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_XS2))
                         .text_color(rgb(palette.fg2))
-                        .child(reason),
+                        .when_some(self.layout_probe.clone(), |el, probe| {
+                            el.child(
+                                div()
+                                    .on_children_prepainted(move |children, _, _| {
+                                        if let Ok(mut map) = probe.lock()
+                                            && let Some(b) = children.first().copied()
+                                        {
+                                            map.insert("thread-side-chat-blocked-reason", b);
+                                        }
+                                    })
+                                    .child(div().child(reason)),
+                            )
+                        })
+                        .when(self.layout_probe.is_none(), |el| el.child(reason)),
                 );
             }
         }
@@ -11953,12 +12028,7 @@ impl Render for ThreadPane {
                 self.work_items_device_read_only,
             );
             let has_held_queued = self.queued_messages.iter().any(|qm| qm.is_held());
-            let show_send_now_warning = should_show_queue_send_now_warning(
-                !self.queued_messages.is_empty(),
-                queue_is_running && !has_held_queued,
-                q_enabled,
-            );
-            let queue_guidance = queue_tray_guidance(
+            let queue_guidance_lines = queue_tray_guidance_lines(
                 !self.queued_messages.is_empty(),
                 has_held_queued,
                 queue_is_running,
@@ -11991,19 +12061,31 @@ impl Render for ThreadPane {
                             .child(format!("대기 중인 메시지 {}건", self.queued_messages.len())),
                     ),
             );
-            if let Some(guide) = queue_guidance {
-                let guide_id = if show_send_now_warning {
-                    "thread-queue-send-now-warning"
-                } else {
-                    "thread-queue-idle-guide"
-                };
-                tray = tray.child(
-                    div()
-                        .id(guide_id)
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg3))
-                        .child(guide),
+            if !queue_guidance_lines.is_empty() {
+                let ids: Vec<&'static str> =
+                    queue_guidance_lines.iter().map(|(id, _)| *id).collect();
+                let mut guide_col = div().flex().flex_col().gap(px(space::S0_5U)).when_some(
+                    self.layout_probe.clone(),
+                    |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock() {
+                                for (id, bounds) in ids.iter().zip(children.iter().copied()) {
+                                    map.insert(id, bounds);
+                                }
+                            }
+                        })
+                    },
                 );
+                for (guide_id, guide_text) in queue_guidance_lines {
+                    guide_col = guide_col.child(
+                        div()
+                            .id(guide_id)
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(guide_text),
+                    );
+                }
+                tray = tray.child(guide_col);
             }
             if self.queue_editing_message_id.is_some() {
                 tray = tray.child(
@@ -15505,6 +15587,7 @@ pub(crate) fn build_thread_working_card_data(
 }
 
 pub(crate) const QUEUE_SEND_NOW_WARNING_KO: &str = "지금 보내면 하던 답을 멈춰요";
+pub(crate) const QUEUE_SEND_NOW_WARNING_EN: &str = "Sending now will interrupt the current answer.";
 pub(crate) const QUEUE_IDLE_GUIDE_KO: &str =
     "진행 중인 답이 없어 자동 전송되지 않아요. 지금 보내거나 지울 수 있어요.";
 pub(crate) const QUEUE_IDLE_GUIDE_EN: &str = "No turn is running, so queued messages will not auto-send. You can send them now or remove them.";
@@ -15517,42 +15600,35 @@ pub(crate) const QUEUE_HELD_LABEL_EN: &str = "Held";
 pub(crate) const QUEUE_SEND_NOW_LABEL_KO: &str = "지금 보내기";
 pub(crate) const QUEUE_CANCEL_LABEL_KO: &str = "취소";
 
-pub(crate) fn queue_tray_guidance(
+pub(crate) fn queue_tray_guidance_lines(
     has_queued_messages: bool,
     has_held_messages: bool,
     is_running: bool,
     actions_enabled: bool,
     lang: crate::ui_components::nara::NaraDisplayLang,
-) -> Option<&'static str> {
+) -> Vec<(&'static str, &'static str)> {
     if !has_queued_messages || !actions_enabled {
-        return None;
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    if is_running {
+        lines.push((
+            "thread-queue-send-now-warning",
+            lang.text(QUEUE_SEND_NOW_WARNING_KO, QUEUE_SEND_NOW_WARNING_EN),
+        ));
     }
     if has_held_messages {
-        return Some(lang.text(QUEUE_HELD_GUIDE_KO, QUEUE_HELD_GUIDE_EN));
+        lines.push((
+            "thread-queue-idle-guide",
+            lang.text(QUEUE_HELD_GUIDE_KO, QUEUE_HELD_GUIDE_EN),
+        ));
+    } else if !is_running {
+        lines.push((
+            "thread-queue-idle-guide",
+            lang.text(QUEUE_IDLE_GUIDE_KO, QUEUE_IDLE_GUIDE_EN),
+        ));
     }
-    if !is_running {
-        return Some(lang.text(QUEUE_IDLE_GUIDE_KO, QUEUE_IDLE_GUIDE_EN));
-    }
-    Some(QUEUE_SEND_NOW_WARNING_KO)
-}
-
-pub(crate) fn last_finished_side_chat_answer(
-    items: &[ThreadItemView],
-    is_turn_active: bool,
-) -> Option<String> {
-    if is_turn_active {
-        return None;
-    }
-    items.iter().rev().find_map(|item| {
-        if item.role_kind != ThreadRoleKind::Assistant {
-            return None;
-        }
-        if item.meta.as_deref() == Some("작성 중…") {
-            return None;
-        }
-        let text = item.body.trim();
-        (!text.is_empty()).then(|| text.to_string())
-    })
+    lines
 }
 
 pub(crate) fn format_side_chat_delivery_badge(
@@ -15579,6 +15655,7 @@ pub(crate) fn queue_actions_enabled(
     !busy && connected && !archived && !read_only_device
 }
 
+#[cfg(test)]
 pub(crate) fn should_show_queue_send_now_warning(
     has_queued_messages: bool,
     is_turn_active: bool,
@@ -21739,71 +21816,46 @@ mod tests {
         assert!(should_render_top_subagent_panel(true, 0));
         let ko = crate::ui_components::nara::NaraDisplayLang::Ko;
         let en = crate::ui_components::nara::NaraDisplayLang::En;
-        assert_eq!(queue_tray_guidance(false, false, false, true, ko), None);
-        assert_eq!(queue_tray_guidance(true, true, false, false, ko), None);
+        assert!(queue_tray_guidance_lines(false, false, false, true, ko).is_empty());
+        assert!(queue_tray_guidance_lines(true, true, false, false, ko).is_empty());
         assert_eq!(
-            queue_tray_guidance(true, true, false, true, ko),
-            Some(QUEUE_HELD_GUIDE_KO)
+            queue_tray_guidance_lines(true, true, false, true, ko),
+            vec![("thread-queue-idle-guide", QUEUE_HELD_GUIDE_KO)]
         );
         assert_eq!(
-            queue_tray_guidance(true, true, true, true, en),
-            Some(QUEUE_HELD_GUIDE_EN)
+            queue_tray_guidance_lines(true, true, true, true, ko),
+            vec![
+                ("thread-queue-send-now-warning", QUEUE_SEND_NOW_WARNING_KO),
+                ("thread-queue-idle-guide", QUEUE_HELD_GUIDE_KO),
+            ]
         );
         assert_eq!(
-            queue_tray_guidance(true, false, false, true, ko),
-            Some(QUEUE_IDLE_GUIDE_KO)
+            queue_tray_guidance_lines(true, true, true, true, en),
+            vec![
+                ("thread-queue-send-now-warning", QUEUE_SEND_NOW_WARNING_EN),
+                ("thread-queue-idle-guide", QUEUE_HELD_GUIDE_EN),
+            ]
         );
         assert_eq!(
-            queue_tray_guidance(true, false, false, true, en),
-            Some(QUEUE_IDLE_GUIDE_EN)
+            queue_tray_guidance_lines(true, false, false, true, ko),
+            vec![("thread-queue-idle-guide", QUEUE_IDLE_GUIDE_KO)]
         );
         assert_eq!(
-            queue_tray_guidance(true, false, true, true, ko),
-            Some(QUEUE_SEND_NOW_WARNING_KO)
+            queue_tray_guidance_lines(true, false, false, true, en),
+            vec![("thread-queue-idle-guide", QUEUE_IDLE_GUIDE_EN)]
+        );
+        assert_eq!(
+            queue_tray_guidance_lines(true, false, true, true, ko),
+            vec![("thread-queue-send-now-warning", QUEUE_SEND_NOW_WARNING_KO)]
+        );
+        assert_eq!(
+            queue_tray_guidance_lines(true, false, true, true, en),
+            vec![("thread-queue-send-now-warning", QUEUE_SEND_NOW_WARNING_EN)]
         );
     }
 
     #[test]
-    fn side_chat_answer_extraction_and_origin_badge_work_for_any_provider() {
-        let items = vec![
-            ThreadItemView {
-                id: "u-1".into(),
-                badge: "나".into(),
-                role_kind: ThreadRoleKind::User,
-                body: "질문".into(),
-                meta: None,
-                error_summary: None,
-                file_evidence: None,
-                genui_blocks: None,
-            },
-            ThreadItemView {
-                id: "a-1".into(),
-                badge: "에이전트".into(),
-                role_kind: ThreadRoleKind::Assistant,
-                body: "  요약 답변  ".into(),
-                meta: Some("10:00".into()),
-                error_summary: None,
-                file_evidence: None,
-                genui_blocks: None,
-            },
-        ];
-        assert_eq!(
-            last_finished_side_chat_answer(&items, false).as_deref(),
-            Some("요약 답변")
-        );
-        assert_eq!(last_finished_side_chat_answer(&items, true), None);
-        let streaming = vec![ThreadItemView {
-            id: "a-2".into(),
-            badge: "에이전트".into(),
-            role_kind: ThreadRoleKind::Assistant,
-            body: "작성 중 답변".into(),
-            meta: Some("작성 중…".into()),
-            error_summary: None,
-            file_evidence: None,
-            genui_blocks: None,
-        }];
-        assert_eq!(last_finished_side_chat_answer(&streaming, false), None);
-
+    fn side_chat_origin_badge_and_completed_answer_check_work_for_any_provider() {
         let delivery = desk_protocol::SideChatDelivery {
             session_id: "1a2b3c4d-side".into(),
             title: Some("아키텍처 질문".into()),
@@ -21823,6 +21875,74 @@ mod tests {
             ),
             "Delivered from side chat “아키텍처 질문”"
         );
+        let mk_snap = |status: desk_protocol::TurnStatus| desk_protocol::SessionSnapshot {
+            seq: 1,
+            session: serde_json::from_value(serde_json::json!({
+                "id": "sc-1", "projectId": "p-1", "role": "agent", "status": "idle",
+                "provider": "later-provider"
+            }))
+            .unwrap(),
+            threads: vec![desk_protocol::Thread {
+                id: "th-root".into(),
+                session_id: "sc-1".into(),
+                parent_thread_id: None,
+                parent_item_id: None,
+                title: None,
+                agent_type: None,
+                created_at: String::new(),
+            }],
+            turns: vec![desk_protocol::Turn {
+                id: "t-1".into(),
+                thread_id: "th-root".into(),
+                session_id: "sc-1".into(),
+                status,
+                started_at: String::new(),
+                row_id: None,
+                completed_at: None,
+                error: None,
+                fork_point: None,
+                kind: None,
+            }],
+            items: vec![desk_protocol::ItemRecord {
+                session_id: "sc-1".into(),
+                turn_id: "t-1".into(),
+                thread_id: "th-root".into(),
+                position: 1,
+                item: desk_protocol::Item::AssistantMessage(
+                    desk_protocol::AssistantMessageFields {
+                        id: "a-1".into(),
+                        status: desk_protocol::ItemStatus::Completed,
+                        text: "완료 답변".into(),
+                        file_evidence: None,
+                        genui_blocks: Vec::new(),
+                    },
+                ),
+                created_at: String::new(),
+                updated_at: String::new(),
+            }],
+            work_items: Vec::new(),
+            focused: None,
+            project_archived: false,
+            earlier_turns: 0,
+            has_more_turns: Some(false),
+        };
+        assert_eq!(
+            crate::backend::last_completed_side_chat_answer(&mk_snap(
+                desk_protocol::TurnStatus::Completed
+            ))
+            .as_deref(),
+            Some("완료 답변")
+        );
+        for non_done in [
+            desk_protocol::TurnStatus::Interrupted,
+            desk_protocol::TurnStatus::Failed,
+            desk_protocol::TurnStatus::Running,
+        ] {
+            assert_eq!(
+                crate::backend::last_completed_side_chat_answer(&mk_snap(non_done)),
+                None
+            );
+        }
     }
 
     #[test]

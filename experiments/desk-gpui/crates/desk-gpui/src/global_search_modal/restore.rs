@@ -11,7 +11,8 @@ use gpui::{
 use super::{DirectoryEntry, GlobalSearchClickHandler, GlobalSearchModal, matching_entries};
 use crate::DeskApp;
 use crate::backend::{
-    BackendController, BackendMsg, UnarchiveQueueSummary, refresh_connection_snapshot,
+    BackendController, BackendMsg, UnarchiveQueueState, UnarchiveQueueSummary,
+    refresh_connection_snapshot,
 };
 use crate::reports_pane::local_tz_offset_minutes;
 use crate::schedule_pane::local_date_time_from_utc_ms;
@@ -67,7 +68,7 @@ impl GlobalSearchModal {
         &mut self,
         id: &str,
         result: Result<bool, &'static str>,
-        queued: Option<UnarchiveQueueSummary>,
+        queued: UnarchiveQueueState,
         cx: &mut Context<Self>,
     ) -> bool {
         self.restoring_sessions.remove(id);
@@ -84,7 +85,7 @@ impl GlobalSearchModal {
         match result {
             Ok(listed) => {
                 let entry = directory.entries.remove(at);
-                restore.restored = Some(restored_notice_text(&entry.title, listed, queued));
+                restore.restored = Some(restored_notice_text(Some(&entry.title), listed, queued));
                 directory.matches = matching_entries(&directory.entries, &query);
                 self.selected_index = self
                     .selected_index
@@ -238,31 +239,38 @@ fn refusal_reason(err: &DeskError) -> &'static str {
 }
 
 pub(crate) fn restored_notice_text(
-    title: &str,
+    title: Option<&str>,
     listed: bool,
-    queued: Option<UnarchiveQueueSummary>,
+    queued: UnarchiveQueueState,
 ) -> String {
+    let head = match title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(name) => format!("{name} 대화를 되돌렸어요."),
+        None => "대화를 되돌렸어요.".to_string(),
+    };
     let place = if listed {
         " 대화 목록에서 열 수 있어요."
     } else {
         ""
     };
     let tail = match queued {
-        Some(q) if q.held > 0 && q.held >= q.total => format!(
+        UnarchiveQueueState::Unknown => {
+            " 대기 중인 메시지 상태를 확인하지 못했어요. 대화에서 직접 확인해 주세요.".to_string()
+        }
+        UnarchiveQueueState::Loaded(q) if q.held > 0 && q.held >= q.total => format!(
             " 멈춘 말 {}건은 자동 전송되지 않아요. 대화에서 지금 보내거나 지울 수 있어요.",
             q.held
         ),
-        Some(q) if q.held > 0 => format!(
+        UnarchiveQueueState::Loaded(q) if q.held > 0 => format!(
             " 대기 중인 말 {}건 중 멈춘 말 {}건은 자동 전송되지 않아요. 대화에서 지금 보내거나 지울 수 있어요.",
             q.total, q.held
         ),
-        Some(q) if q.total > 0 => format!(
+        UnarchiveQueueState::Loaded(q) if q.total > 0 => format!(
             " 대기 중인 말 {}건은 진행 중인 답이 없어 자동 전송되지 않아요. 대화에서 지금 보내거나 지울 수 있어요.",
             q.total
         ),
-        _ => String::new(),
+        UnarchiveQueueState::Loaded(_) => String::new(),
     };
-    format!("{title} 대화를 되돌렸어요.{place}{tail}")
+    format!("{head}{place}{tail}")
 }
 
 fn request_restore(backend: &BackendController, session_id: String) {
@@ -270,8 +278,9 @@ fn request_restore(backend: &BackendController, session_id: String) {
     let Some(client) = client else {
         let _ = tx.try_send(BackendMsg::SessionUnarchived {
             session_id,
+            session_title: None,
             result: Err("서버에 연결한 뒤 다시 눌러 주세요."),
-            queued: None,
+            queued: UnarchiveQueueState::Loaded(UnarchiveQueueSummary::default()),
         });
         return;
     };
@@ -279,16 +288,23 @@ fn request_restore(backend: &BackendController, session_id: String) {
     let realtime = backend.shared_realtime_slot();
     let current = Arc::clone(&backend.realtime_gen);
     backend.runtime.spawn(async move {
-        let (result, queued) = match client.unarchive_session(&session_id).await {
-            Ok(_) => {
-                let queued = client
-                    .list_session_queue(&session_id)
-                    .await
-                    .ok()
-                    .map(|msgs| UnarchiveQueueSummary {
+        let (session_title, result, queued) = match client.unarchive_session(&session_id).await {
+            Ok(resp) => {
+                let title = resp
+                    .session
+                    .title
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| {
+                        let purpose = resp.session.purpose.trim();
+                        (!purpose.is_empty()).then(|| purpose.to_string())
+                    });
+                let queued = match client.list_session_queue(&session_id).await {
+                    Ok(msgs) => UnarchiveQueueState::Loaded(UnarchiveQueueSummary {
                         total: msgs.len(),
                         held: msgs.iter().filter(|m| m.is_held()).count(),
-                    });
+                    }),
+                    Err(_) => UnarchiveQueueState::Unknown,
+                };
                 refresh_connection_snapshot(
                     &client,
                     &realtime,
@@ -296,13 +312,18 @@ fn request_restore(backend: &BackendController, session_id: String) {
                     Some((&current, tx.connection())),
                 )
                 .await;
-                (Ok(()), queued)
+                (title, Ok(()), queued)
             }
-            Err(err) => (Err(refusal_reason(&err)), None),
+            Err(err) => (
+                None,
+                Err(refusal_reason(&err)),
+                UnarchiveQueueState::Loaded(UnarchiveQueueSummary::default()),
+            ),
         };
         let _ = tx
             .send(BackendMsg::SessionUnarchived {
                 session_id,
+                session_title,
                 result,
                 queued,
             })
@@ -324,8 +345,9 @@ impl DeskApp {
     pub(crate) fn finish_archive_restore(
         &mut self,
         session_id: &str,
+        session_title: Option<String>,
         result: Result<(), &'static str>,
-        queued: Option<UnarchiveQueueSummary>,
+        queued: UnarchiveQueueState,
         cx: &mut Context<Self>,
     ) {
         let listed = result.is_ok()
@@ -341,16 +363,24 @@ impl DeskApp {
                     self.action_notice = Some((reason.to_string(), true));
                     cx.notify();
                 }
-                Ok(()) if queued.is_some_and(|q| q.total > 0) => {
-                    let title = self
-                        .sessions_meta
-                        .get(session_id)
-                        .map(|_| session_id)
-                        .unwrap_or("대화");
-                    self.action_notice = Some((restored_notice_text(title, listed, queued), false));
-                    cx.notify();
+                Ok(()) => {
+                    let needs_notice = match queued {
+                        UnarchiveQueueState::Unknown => true,
+                        UnarchiveQueueState::Loaded(q) => q.total > 0,
+                    };
+                    if needs_notice {
+                        let normalized = session_title
+                            .as_deref()
+                            .map(normalize_session_title)
+                            .filter(|t| !t.trim().is_empty());
+                        let is_warning = matches!(queued, UnarchiveQueueState::Unknown);
+                        self.action_notice = Some((
+                            restored_notice_text(normalized.as_deref(), listed, queued),
+                            is_warning,
+                        ));
+                        cx.notify();
+                    }
                 }
-                Ok(()) => {}
             }
         }
     }
@@ -396,7 +426,7 @@ mod tests {
         request_restore(&backend, "s-1".to_string());
         assert!(matches!(
             rx.try_recv().unwrap().for_connection(now),
-            Some(BackendMsg::SessionUnarchived { session_id, result: Err(_), queued: None }) if session_id == "s-1"
+            Some(BackendMsg::SessionUnarchived { session_id, result: Err(_), .. }) if session_id == "s-1"
         ));
     }
 
@@ -464,35 +494,43 @@ mod tests {
     #[test]
     fn restored_notice_includes_held_and_idle_queue_guidance() {
         assert_eq!(
-            restored_notice_text("봄 안내", true, None),
+            restored_notice_text(
+                Some("봄 안내"),
+                true,
+                UnarchiveQueueState::Loaded(UnarchiveQueueSummary { total: 0, held: 0 }),
+            ),
             "봄 안내 대화를 되돌렸어요. 대화 목록에서 열 수 있어요."
         );
         assert_eq!(
             restored_notice_text(
-                "봄 안내",
-                true,
-                Some(UnarchiveQueueSummary { total: 0, held: 0 })
+                None,
+                false,
+                UnarchiveQueueState::Loaded(UnarchiveQueueSummary { total: 0, held: 0 }),
             ),
-            "봄 안내 대화를 되돌렸어요. 대화 목록에서 열 수 있어요."
+            "대화를 되돌렸어요."
         );
+        let unknown = restored_notice_text(None, true, UnarchiveQueueState::Unknown);
+        assert!(unknown.starts_with("대화를 되돌렸어요."));
+        assert!(!unknown.contains("대화 대화"));
+        assert!(unknown.contains("대기 중인 메시지 상태를 확인하지 못했어요"));
         let all_held = restored_notice_text(
-            "봄 안내",
+            Some("봄 안내"),
             true,
-            Some(UnarchiveQueueSummary { total: 2, held: 2 }),
+            UnarchiveQueueState::Loaded(UnarchiveQueueSummary { total: 2, held: 2 }),
         );
         assert!(all_held.contains("멈춘 말 2건"));
         assert!(all_held.contains("자동 전송되지 않아요"));
         let mixed = restored_notice_text(
-            "봄 안내",
+            Some("봄 안내"),
             false,
-            Some(UnarchiveQueueSummary { total: 3, held: 1 }),
+            UnarchiveQueueState::Loaded(UnarchiveQueueSummary { total: 3, held: 1 }),
         );
         assert!(mixed.contains("대기 중인 말 3건 중 멈춘 말 1건"));
         assert!(mixed.contains("자동 전송되지 않아요"));
         let pending = restored_notice_text(
-            "봄 안내",
+            Some("봄 안내"),
             true,
-            Some(UnarchiveQueueSummary { total: 1, held: 0 }),
+            UnarchiveQueueState::Loaded(UnarchiveQueueSummary { total: 1, held: 0 }),
         );
         assert!(pending.contains("대기 중인 말 1건"));
         assert!(pending.contains("진행 중인 답이 없어 자동 전송되지 않아요"));

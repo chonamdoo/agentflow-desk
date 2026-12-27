@@ -219,7 +219,9 @@ fn build_chat_view(
                             window.refresh();
                         }),
                     );
-                if state == PartState::Running {
+                if crate::ui_components::nara::should_show_queued_after_turn(
+                    state == PartState::Running,
+                ) {
                     queued_actions_row = queued_actions_row.child(
                         nara_action_button("gallery-q-after", "끝난 뒤", false, false, palette)
                             .cursor_pointer()

@@ -922,25 +922,47 @@ async fn a_restored_session_with_held_queue_shows_guidance_without_auto_send(
         !crate::ui_components::nara::should_show_queued_after_turn(is_running),
         "after-turn action must be hidden when idle",
     )?;
+    stage.draw()?;
     check(
-        crate::thread_pane::queue_tray_guidance(
+        stage
+            .placed(&stage.thread, "thread-queue-idle-guide")
+            .is_some()
+            && stage
+                .placed(&stage.thread, "thread-queue-send-now-warning")
+                .is_none(),
+        "idle queued-message session must render idle guidance and no send-now warning",
+    )?;
+    check(
+        crate::thread_pane::queue_tray_guidance_lines(
             true,
             has_held,
             is_running,
             true,
             crate::ui_components::nara::NaraDisplayLang::Ko,
-        ) == Some(crate::thread_pane::QUEUE_IDLE_GUIDE_KO),
+        ) == vec![(
+            "thread-queue-idle-guide",
+            crate::thread_pane::QUEUE_IDLE_GUIDE_KO,
+        )],
         "idle queued-message session must expose idle guidance copy",
     )?;
     check(
-        crate::thread_pane::queue_tray_guidance(
+        crate::thread_pane::queue_tray_guidance_lines(
             true,
             true,
-            is_running,
+            true,
             true,
             crate::ui_components::nara::NaraDisplayLang::Ko,
-        ) == Some(crate::thread_pane::QUEUE_HELD_GUIDE_KO),
-        "wire held-state queued message must expose held guidance copy",
+        ) == vec![
+            (
+                "thread-queue-send-now-warning",
+                crate::thread_pane::QUEUE_SEND_NOW_WARNING_KO,
+            ),
+            (
+                "thread-queue-idle-guide",
+                crate::thread_pane::QUEUE_HELD_GUIDE_KO,
+            ),
+        ],
+        "running held-queue session must expose both interrupt warning and held guidance",
     )?;
     Ok(())
 }
@@ -977,6 +999,23 @@ async fn a_side_chat_delivery_preserves_draft_and_blocks_archived_parent(
         .runtime
         .block_on(world.owner.get_session_snapshot(&side_id, None))
         .map_err(|err| err.to_string())?;
+    let root_thread_id = side_snap
+        .threads
+        .iter()
+        .find(|t| t.parent_thread_id.is_none())
+        .map(|t| t.id.clone())
+        .ok_or_else(|| "side chat root thread missing".to_string())?;
+    sqlite(
+        &world.database,
+        &format!(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at, completed_at) VALUES \
+             ('{side_id}', 'turn-sc-done', '{root_thread_id}', 'completed', '2026-12-20T00:00:00.000Z', '2026-12-20T00:00:01.000Z'); \
+             INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) VALUES \
+             ('{side_id}', 'item-sc-answer', '{root_thread_id}', 'turn-sc-done', 1, 'assistant_message', 'completed', \
+              '{{\"id\":\"item-sc-answer\",\"kind\":\"assistant_message\",\"status\":\"completed\",\"text\":\"사이드 핵심 결론\"}}', \
+              '2026-12-20T00:00:01.000Z', '2026-12-20T00:00:01.000Z');"
+        ),
+    )?;
     check(
         side_snap
             .session
@@ -1027,57 +1066,74 @@ async fn a_side_chat_delivery_preserves_draft_and_blocks_archived_parent(
         .map_err(|err| err.to_string())?;
     stage
         .until("side chat session active", |app, cx| {
+            let pane = app.thread_pane.read(cx);
             app.active_session_id.as_deref() == Some(side_id.as_str())
-                && app.thread_pane.read(cx).displayed_session_id.as_deref()
-                    == Some(side_id.as_str())
+                && pane.displayed_session_id.as_deref() == Some(side_id.as_str())
+                && !pane.show_header
+                && pane.side_chat_completed_answer.as_deref() == Some("사이드 핵심 결론")
                 && app.side_chat_sessions.contains(&side_id)
                 && app.side_chat_parents.get(&side_id).map(String::as_str)
                     == Some(parent_id.as_str())
         })
         .await?;
-    stage.update(|app, cx| {
-        app.add_side_chat_answer_to_parent(parent_id.clone(), "사이드 핵심 결론".to_string(), cx);
-    })?;
-    let (active_after, composer_after, notice_after) = stage.read(|app, cx| {
-        (
-            app.active_session_id.clone(),
-            app.thread_pane.read(cx).composer.text().to_string(),
-            app.action_notice.clone(),
-        )
-    })?;
+    stage.draw()?;
     check(
-        active_after.as_deref() == Some(parent_id.as_str())
-            && composer_after == "기존 초안\n\n사이드 핵심 결론"
-            && notice_after == Some(("본 대화 입력창에 넣었어요".to_string(), false)),
-        &format!(
-            "side chat insert must preserve draft: active={active_after:?} composer={composer_after:?} notice={notice_after:?}"
-        ),
+        stage
+            .placed(&stage.thread, "thread-side-chat-readonly-badge")
+            .is_some()
+            && stage
+                .placed(&stage.thread, "thread-side-chat-add-to-parent")
+                .is_some(),
+        "side chat bar and add-to-parent button must render with show_header disabled",
     )?;
+    let clicked =
+        stage.read(|app, cx| app.thread_pane.read(cx).trigger_side_chat_add_to_parent())?;
+    check(clicked, "add-to-parent button handler must be enabled")?;
+    stage
+        .until("side chat answer added to parent draft", |app, cx| {
+            app.active_session_id.as_deref() == Some(parent_id.as_str())
+                && app.thread_pane.read(cx).composer.text() == "기존 초안\n\n사이드 핵심 결론"
+                && app.action_notice == Some(("본 대화 입력창에 넣었어요".to_string(), false))
+        })
+        .await?;
 
     world
         .runtime
         .block_on(world.owner.archive_session(&parent_id, false))
         .map_err(|err| err.to_string())?;
+    world.backend.refresh_snapshot();
+    stage
+        .until("archived parent synced from real server", |app, _| {
+            app.sessions_meta
+                .get(&parent_id)
+                .is_some_and(|meta| meta.archived)
+                || !app.sessions_meta.contains_key(&parent_id)
+        })
+        .await?;
     world
         .backend
         .ui_tx
         .try_send(BackendMsg::SelectSession(side_id.clone()))
         .map_err(|err| err.to_string())?;
     stage
-        .until("side chat active again", |app, _| {
+        .until("side chat active again with blocked parent", |app, cx| {
             app.active_session_id.as_deref() == Some(side_id.as_str())
+                && app.thread_pane.read(cx).displayed_session_id.as_deref()
+                    == Some(side_id.as_str())
         })
         .await?;
-    stage.update(|app, cx| {
-        if let Some(meta) = app.sessions_meta.get_mut(&parent_id) {
-            meta.archived = true;
-        }
-        app.add_side_chat_answer_to_parent(parent_id.clone(), "차단되어야 함".to_string(), cx);
-    })?;
-    let blocked_notice = stage.read(|app, _| app.action_notice.clone())?;
+    stage.draw()?;
     check(
-        blocked_notice == Some(("본 대화를 보관해서 넣을 수 없어요.".to_string(), true)),
-        &format!("archived parent must block side chat insert: {blocked_notice:?}"),
+        stage
+            .placed(&stage.thread, "thread-side-chat-blocked-reason")
+            .is_some(),
+        "archived parent must render blocked reason bar below side chat bar",
+    )?;
+    let blocked_click =
+        stage.read(|app, cx| app.thread_pane.read(cx).trigger_side_chat_add_to_parent())?;
+    check(
+        !blocked_click,
+        "add-to-parent button must refuse when parent is archived",
     )?;
     let _ = world
         .runtime
