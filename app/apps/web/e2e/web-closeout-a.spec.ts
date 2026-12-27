@@ -1,6 +1,8 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createSocket } from "node:net";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, type Locator, type Page, type TestInfo, test } from "@playwright/test";
 import { openFactoryProject, startFactoryServer } from "./support/factory-server";
 import { type E2eServer, startE2eServer } from "./support/server";
@@ -55,7 +57,7 @@ async function captureFit(
         const found: string[] = [];
         if (bounds.left < -1 || bounds.right > window.innerWidth + 1) found.push("root outside");
         for (const el of root.querySelectorAll<HTMLElement>(
-          "button, input, textarea, dt, dd, p, .badge",
+          "button, input, textarea, dt, dd, p, code, .badge",
         )) {
           const rect = el.getBoundingClientRect();
           if (rect.width === 0 || rect.height === 0) continue;
@@ -140,6 +142,8 @@ test("the owner adds a custom MCP server and manages its OAuth token (#3325, #39
   page,
 }, info) => {
   const bearers: string[] = [];
+  const received: string[] = [];
+  const longId = `remote-notes-${"x".repeat(50)}`;
   const remote = createServer((req, res) => {
     let body = "";
     req.on("data", (chunk) => {
@@ -154,6 +158,7 @@ test("the owner adds a custom MCP server and manages its OAuth token (#3325, #39
         return;
       }
       bearers.push(String(req.headers.authorization ?? ""));
+      received.push(`${JSON.stringify(req.headers)}${body}`);
       const message = JSON.parse(body || "{}");
       if (message.id === undefined) {
         res.statusCode = 202;
@@ -204,7 +209,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     await dialog.getByLabel("Arguments (one per line)").fill(script);
     const add = dialog.getByRole("button", { name: "Add", exact: true });
     await expect(add).toBeDisabled();
-    await dialog.getByRole("checkbox").check();
+    await dialog.getByRole("checkbox", { name: /approve running/ }).check();
     await dialog.getByRole("button", { name: "Test connection" }).click();
     await expect(dialog.getByRole("status")).toContainText("1 tools");
     await captureFit(page, info, dialog, "mcp-custom");
@@ -221,12 +226,21 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 
     await view.getByRole("button", { name: "Add your own" }).click();
     await dialog.getByLabel("Name", { exact: true }).fill("Remote notes");
-    await dialog.getByLabel("Install ID").fill("remote-notes");
+    await dialog.getByLabel("Install ID").fill("my-files");
+    await expect(dialog.getByRole("alert")).toContainText("already used");
+    await dialog.getByLabel("Install ID").fill(longId);
+    await dialog.getByRole("button", { name: "Add secret" }).click();
+    await dialog.getByLabel("Secret name 1").fill("LOCAL_KEY");
+    await dialog.getByLabel("Secret value 1").fill("local-only-secret");
+    await captureFit(page, info, dialog, "mcp-secret", dialog.getByLabel("Secret value 1"));
     await dialog.getByRole("button", { name: "Remote URL (HTTP)" }).click();
+    await expect(dialog.getByLabel("Secret value 1")).toHaveCount(0);
     await dialog.getByLabel("Server URL", { exact: true }).fill(`${origin}/mcp`);
-    await dialog.getByRole("checkbox").check();
+    await dialog.getByRole("checkbox", { name: /approve running/ }).check();
+    const installed = page.waitForRequest((req) => req.url().endsWith("/mcp-marketplace/install"));
     await dialog.getByRole("button", { name: "Add", exact: true }).click();
-    const row = view.getByTestId("mcp-installed-row-remote-notes");
+    expect((await installed).postData()).not.toContain("local-only-secret");
+    const row = view.getByTestId(`mcp-installed-row-${longId}`);
     await expect(row).toBeVisible();
 
     await row.getByRole("button", { name: "Add OAuth token" }).click();
@@ -236,28 +250,190 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     await dialog.getByLabel("Client ID (needed to refresh)").fill("notes-client");
     const save = dialog.getByRole("button", { name: "Save", exact: true });
     await expect(save).toBeDisabled();
-    await dialog.getByRole("checkbox").check();
+    await dialog.getByLabel("Expires in (seconds, optional)").fill("-1");
+    await dialog.getByRole("checkbox", { name: /approve storing/ }).check();
+    await expect(save).toBeDisabled();
+    await dialog.getByLabel("Expires in (seconds, optional)").fill("");
+    await dialog.getByRole("checkbox", { name: /approve storing/ }).check();
     await captureFit(page, info, dialog, "mcp-oauth");
     await save.click();
-    await expect(row.getByTestId("mcp-oauth-status-remote-notes")).toHaveText("OAuth connected");
+    await expect(row.getByTestId(`mcp-oauth-status-${longId}`)).toHaveText("OAuth connected");
 
     await row.getByRole("button", { name: "Refresh token" }).click();
     await expect(view.getByTestId("mcp-marketplace-status")).toContainText("Refreshed the token");
-    await row.getByTestId("mcp-test-remote-notes").click();
+    await row.getByTestId(`mcp-test-${longId}`).click();
     await expect.poll(() => bearers.at(-1)).toBe("Bearer rotated-token");
     const listed = JSON.stringify(await api("GET", "/mcp-marketplace/installs"));
     for (const secret of ["first-token", "rotated-token", "refresh-secret"]) {
       expect(listed).not.toContain(secret);
     }
+    expect(received.join("\n")).not.toContain("local-only-secret");
     await captureFit(page, info, view.getByTestId("mcp-installed-section"), "mcp-installed");
 
-    await row.getByTestId("mcp-toggle-remote-notes").click();
-    await expect(row.getByTestId("mcp-toggle-remote-notes")).toHaveText("켜기");
-    await row.getByTestId("mcp-uninstall-remote-notes").click();
+    await row.getByTestId(`mcp-toggle-${longId}`).click();
+    await expect(row.getByTestId(`mcp-toggle-${longId}`)).toHaveText("켜기");
+    await row.getByTestId(`mcp-uninstall-${longId}`).click();
     await expect(row).toHaveCount(0);
   } finally {
     await server.stop();
     remote.close();
+  }
+});
+
+async function freePort(): Promise<number> {
+  const socket = createSocket();
+  await new Promise<void>((resolve) => socket.listen(0, "127.0.0.1", resolve));
+  const address = socket.address();
+  if (!address || typeof address === "string") throw new Error("no port");
+  await new Promise((resolve) => socket.close(resolve));
+  return address.port;
+}
+
+test("a remote desktop session cannot add its own MCP server or OAuth token (#3932)", async ({
+  page,
+  browser,
+}, info) => {
+  const attachPort = await freePort();
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: (base, env) => {
+      const hostMode = join(base, "host-mode");
+      writeFileSync(hostMode, "normal\n");
+      return {
+        ...env,
+        AFDESK_HEADLESS_HOST: "1",
+        AFDESK_HOST_MODE_FILE: hostMode,
+        AFDESK_SSH_ATTACH_PORT: String(attachPort),
+      };
+    },
+  });
+  const context = await browser.newContext();
+  try {
+    const api = apiFor(server, page);
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    await api("PATCH", "/settings", { appearance: { language: "en" } });
+    const custom = {
+      catalogId: "custom",
+      installId: "remote-notes",
+      name: "Remote notes",
+      transport: "streamable-http",
+      pinnedVersion: "custom",
+      specWithoutSecrets: { type: "http", url: "https://notes.example.invalid/mcp" },
+      confirmedByOwner: true,
+      targetProviders: ["claude"],
+    };
+    await api("POST", "/mcp-marketplace/install", custom);
+    const code = await api("POST", "/auth/device/issue", { label: "Second computer" });
+    const attach = `http://127.0.0.1:${attachPort}`;
+    const headers = { origin: attach };
+    const exchanged = await context.request.post(`${attach}/api/auth/device/exchange`, {
+      headers,
+      data: { code: code.code, deviceLabel: "Second computer", instanceId: code.instanceId },
+    });
+    expect(exchanged.status(), await exchanged.text()).toBe(200);
+    const remote = await context.newPage();
+    await remote.goto(`${attach}/agents?tab=mcp&project=global`);
+    const view = remote.getByTestId("mcp-marketplace-view");
+    await expect(view.getByTestId("mcp-owner-blocked")).toContainText(
+      "computer running the server",
+    );
+    await expect(view.getByRole("button", { name: "Add your own" })).toBeDisabled();
+    await expect(view.getByRole("button", { name: "Add OAuth token" })).toBeDisabled();
+    for (const [path, data] of [
+      ["/mcp-marketplace/install", { ...custom, installId: "second" }],
+      [
+        "/mcp-marketplace/installs/remote-notes/oauth/token",
+        { confirmedByOwner: true, oauth: { accessToken: "stolen" } },
+      ],
+    ] as const) {
+      const refused = await context.request.post(`${attach}/api${path}`, { headers, data });
+      expect(refused.status(), await refused.text()).toBe(403);
+      expect((await refused.json()).error.code).toBe("local_confirmation_required");
+    }
+    await captureFit(remote, info, view.getByTestId("mcp-installed-section"), "mcp-remote-blocked");
+  } finally {
+    await context.close();
+    await server.stop();
+  }
+});
+
+test("a factory item shows its revise round, and an old saved limit still loads (#3254)", async ({
+  page,
+}, info) => {
+  const server = await startFactoryServer();
+  try {
+    const project = await openFactoryProject(server, page, true);
+    const api = apiFor(server, page);
+    await api("PUT", `/projects/${project.id}/vision`, { vision: "# Vision\n- Small changes\n" });
+    await api("PUT", `/projects/${project.id}/autonomy`, {
+      mode: "software_factory",
+      limits: { dailyBudgetUsd: 5 },
+    });
+    const head = "a".repeat(40);
+    const item = {
+      id: "item-71",
+      issue: {
+        repo: "codeden-e2e/factory-demo",
+        number: 71,
+        title: "Fix the build",
+        author: "owner",
+        labels: [],
+        created_at: 1_764_892_800,
+      },
+      work_type: "bug",
+      trust: "trusted",
+      fixAttempts: 2,
+      last_request_id: "req-71",
+      data: {
+        stage: "held",
+        reason: "needs_human",
+        previous: {
+          stage: "verifying",
+          substage: "gates",
+          run: "run-71",
+          done_sha: head,
+          pr: null,
+          gates: null,
+          ci_wait_since: null,
+        },
+      },
+    };
+    const db = new DatabaseSync(join(server.home, "agentflow.db"));
+    try {
+      db.exec("PRAGMA busy_timeout = 5000");
+      db.prepare(
+        "INSERT INTO factory_items (id, project_id, stage, work_key, item, created_at, updated_at) VALUES (?, ?, 'held', 'issue:71', ?, ?, ?)",
+      ).run(
+        item.id,
+        project.id,
+        JSON.stringify(item),
+        "2026-12-22T00:00:00Z",
+        "2026-12-22T00:00:00Z",
+      );
+      db.prepare(
+        "UPDATE projects SET factory_limits = json_set(factory_limits, '$.maxFixAttempts', 5) WHERE id = ?",
+      ).run(project.id);
+    } finally {
+      db.close();
+    }
+    await page.goto(`${server.url}/projects/${project.id}?tab=work`);
+    const chip = page.getByTestId("pipeline-chip").filter({ hasText: "#71" });
+    await expect(chip).toHaveAttribute("title", /Revise round 2 of 2/);
+    await chip.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: info.outputPath("factory-revise-round.png") });
+    await page.getByTestId("autonomy-mode-button").click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByLabel("Revise rounds", { exact: true })).toHaveValue("2");
+    const saved = page.waitForResponse(
+      (res) => res.request().method() === "PUT" && res.url().endsWith("/autonomy"),
+    );
+    await dialog.getByRole("button", { name: "Save settings" }).click();
+    const response = await saved;
+    expect(response.status(), await response.text()).toBe(200);
+    expect(response.request().postDataJSON().limits.maxFixAttempts).toBe(2);
+  } finally {
+    await server.stop();
   }
 });
 

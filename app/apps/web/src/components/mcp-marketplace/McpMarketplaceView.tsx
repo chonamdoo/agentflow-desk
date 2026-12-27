@@ -2,6 +2,7 @@ import type {
   McpCatalogEntry,
   McpMarketplaceCategory,
   McpMarketplaceInstallView,
+  McpVaultWarning,
 } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -34,6 +35,7 @@ import { type BotOptionItem, McpInstallDrawer } from "./McpInstallDrawer";
 import { McpOAuthActions, McpOAuthBadge } from "./McpOAuthControls";
 import { McpRemoteCatalogDialog } from "./McpRemoteCatalogDialog";
 import { evaluateMcpInstallState, searchUsableMcpTools } from "./mcp-install-state";
+import { useMcpOwnerAccess } from "./use-mcp-owner-access";
 
 type MarketplaceFilterCategory = McpMarketplaceCategory | "all" | "social";
 
@@ -163,6 +165,8 @@ export function McpMarketplaceView({
   const [toolSearch, setToolSearch] = useState("");
   const [remoteOpen, setRemoteOpen] = useState(false);
   const [customOpen, setCustomOpen] = useState(false);
+  const [vaultWarnings, setVaultWarnings] = useState<readonly McpVaultWarning[]>([]);
+  const owner = useMcpOwnerAccess();
   const [selectedEntry, setSelectedEntry] = useState<McpCatalogEntry | null>(null);
   const [selectedExisting, setSelectedExisting] = useState<McpMarketplaceInstallView | null>(null);
   const [wizardKind, setWizardKind] = useState<ExternalConnectorKind | null>(null);
@@ -387,7 +391,13 @@ export function McpMarketplaceView({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-[var(--s2u)]">
-          <Button type="button" size="sm" variant="outline" onClick={() => setCustomOpen(true)}>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={owner.blocked}
+            onClick={() => setCustomOpen(true)}
+          >
             <Plus className="mr-1.5 size-3.5" />
             {t("mcp.custom.open")}
           </Button>
@@ -408,6 +418,11 @@ export function McpMarketplaceView({
             새로고침
           </Button>
         </div>
+        {owner.reason ? (
+          <p className="basis-full t-2xs text-needs" data-testid="mcp-owner-blocked">
+            {owner.reason}
+          </p>
+        ) : null}
         {catalogQuery.data?.source === "remote_cached" && catalogQuery.data.remoteUpdatedAt ? (
           <p className="basis-full t-2xs text-fg3" data-testid="mcp-remote-catalog-active">
             {t("mcp.remote.active", {
@@ -423,9 +438,15 @@ export function McpMarketplaceView({
       </div>
       {customOpen ? (
         <McpCustomDialog
+          existingIds={
+            installsQuery.data
+              ? new Set(installsQuery.data.installs.map((install) => install.installId))
+              : null
+          }
           onClose={() => setCustomOpen(false)}
-          onInstalled={(install) => {
+          onInstalled={(install, warnings) => {
             setCustomOpen(false);
+            setVaultWarnings(warnings);
             setActionError(null);
             setStatusMessage(t("mcp.custom.added", { name: install.titleKo }));
             void queryClient.invalidateQueries({ queryKey: ["mcp-marketplace", "installs"] });
@@ -467,6 +488,16 @@ export function McpMarketplaceView({
         </div>
       ) : null}
 
+      {vaultWarnings.length > 0 ? (
+        <div className="well px-3 py-2 text-xs text-needs" data-testid="mcp-vault-warnings">
+          {vaultWarnings.map((warning) => (
+            <p key={`${warning.code}:${warning.message}`} className="break-words">
+              {t("mcp.vaultWarning", { message: warning.message })}
+            </p>
+          ))}
+        </div>
+      ) : null}
+
       {installs.length > 0 ? (
         <section className="card flex flex-col gap-3 p-4" data-testid="mcp-installed-section">
           <h3 className="text-xs font-bold text-fg2">설치된 MCP 서버 ({installs.length})</h3>
@@ -485,9 +516,11 @@ export function McpMarketplaceView({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-xs font-semibold text-fg">{install.titleKo}</span>
+                      <span className="min-w-0 break-words text-xs font-semibold text-fg">
+                        {install.titleKo}
+                      </span>
                       <code
-                        className="rounded border border-line bg-s2 px-1.5 py-0.5 font-mono text-3xs text-fg3"
+                        className="min-w-0 max-w-full break-all rounded border border-line bg-s2 px-1.5 py-0.5 font-mono text-3xs text-fg3"
                         data-testid={`mcp-install-id-${install.installId}`}
                       >
                         {install.installId}
@@ -567,7 +600,9 @@ export function McpMarketplaceView({
                     <McpOAuthActions
                       install={install}
                       disabled={testingThis || uninstallingThis}
-                      onChanged={(message) => {
+                      owner={owner}
+                      onChanged={(message, warnings) => {
+                        setVaultWarnings(warnings);
                         setActionError(null);
                         setStatusMessage(message);
                         void queryClient.invalidateQueries({

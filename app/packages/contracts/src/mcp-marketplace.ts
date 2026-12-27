@@ -321,9 +321,24 @@ export const McpOAuthTokenInput = z.object({
   tokenEndpoint: z.string().min(1).optional(),
   clientId: z.string().min(1).optional(),
   clientSecret: z.string().min(1).optional(),
-  expiresIn: z.number().int().positive().optional(),
+  expiresIn: z.number().int().nonnegative().optional(),
 });
 export type McpOAuthTokenInput = z.infer<typeof McpOAuthTokenInput>;
+
+export const McpOAuthTokenRequest = z.object({
+  confirmedByOwner: z.literal(true),
+  oauth: McpOAuthTokenInput,
+  rememberSecrets: z.literal(true).optional(),
+});
+export type McpOAuthTokenRequest = z.infer<typeof McpOAuthTokenRequest>;
+
+export const McpVaultWarning = z.object({ code: z.string(), message: z.string() });
+export type McpVaultWarning = z.infer<typeof McpVaultWarning>;
+
+export const McpOAuthTokenResponse = z.object({
+  vaultWarnings: z.array(McpVaultWarning).optional(),
+});
+export type McpOAuthTokenResponse = z.infer<typeof McpOAuthTokenResponse>;
 
 export const McpCustomSpec = z.discriminatedUnion("type", [
   z.object({
@@ -351,6 +366,7 @@ export const McpCustomInstallRequest = z.object({
   confirmedByOwner: z.literal(true),
   targetProviders: z.array(McpMarketplaceProviderTarget).min(1),
   targetBotIds: z.array(z.string().min(1).max(128)).default([]),
+  rememberSecrets: z.literal(true).optional(),
 });
 export type McpCustomInstallRequest = z.input<typeof McpCustomInstallRequest>;
 
@@ -437,6 +453,7 @@ export type McpMarketplaceRemoteRefreshResponse = z.infer<
 
 export const McpMarketplaceInstallEnvelope = z.object({
   install: McpMarketplaceInstallView,
+  vaultWarnings: z.array(McpVaultWarning).optional(),
 });
 export type McpMarketplaceInstallEnvelope = z.infer<typeof McpMarketplaceInstallEnvelope>;
 

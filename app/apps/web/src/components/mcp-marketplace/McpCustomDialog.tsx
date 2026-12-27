@@ -2,6 +2,7 @@ import {
   type McpCustomSpec,
   McpMarketplaceInstallId,
   type McpMarketplaceInstallView,
+  type McpVaultWarning,
 } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { Plus, Trash2 } from "lucide-react";
@@ -18,7 +19,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { installCustomMcp, testCustomMcp } from "@/lib/api/mcp-owner-api";
+import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useProviderChoices } from "@/lib/provider-choices";
 
@@ -32,6 +33,7 @@ interface CustomForm {
   args: string;
   url: string;
   secrets: readonly { key: number; name: string; value: string }[];
+  remember: boolean;
   providers: readonly string[] | null;
 }
 
@@ -43,6 +45,7 @@ const EMPTY_FORM: CustomForm = {
   args: "",
   url: "",
   secrets: [],
+  remember: false,
   providers: null,
 };
 
@@ -59,12 +62,15 @@ function specOf(form: CustomForm): McpCustomSpec {
 }
 
 export function McpCustomDialog({
+  existingIds,
   onClose,
   onInstalled,
 }: {
+  existingIds: ReadonlySet<string> | null;
   onClose: () => void;
-  onInstalled: (install: McpMarketplaceInstallView) => void;
+  onInstalled: (install: McpMarketplaceInstallView, warnings: readonly McpVaultWarning[]) => void;
 }) {
+  const client = useClient();
   const { t } = useI18n();
   const id = useId();
   const providerChoices = useProviderChoices({});
@@ -80,12 +86,17 @@ export function McpCustomDialog({
   const test = useMutation({
     networkMode: "always",
     mutationFn: () =>
-      testCustomMcp({ catalogId: "custom", spec: specOf(form), secrets, confirmedByOwner: true }),
+      client.mcpMarketplace.testCustom({
+        catalogId: "custom",
+        spec: specOf(form),
+        secrets,
+        confirmedByOwner: true,
+      }),
   });
   const add = useMutation({
     networkMode: "always",
     mutationFn: () =>
-      installCustomMcp({
+      client.mcpMarketplace.installCustom({
         catalogId: "custom",
         installId: form.installId,
         name: form.name.trim(),
@@ -95,8 +106,9 @@ export function McpCustomDialog({
         secrets,
         confirmedByOwner: true,
         targetProviders: [...providers],
+        rememberSecrets: form.remember && Object.keys(secrets).length > 0 ? true : undefined,
       }),
-    onSuccess: (res) => onInstalled(res.install),
+    onSuccess: (res) => onInstalled(res.install, res.vaultWarnings ?? []),
   });
 
   const patch = (next: Partial<CustomForm>) => {
@@ -106,8 +118,12 @@ export function McpCustomDialog({
     add.reset();
   };
   const idValid = McpMarketplaceInstallId.safeParse(form.installId).success;
+  const duplicate = existingIds?.has(form.installId) ?? false;
   const target = form.transport === "stdio" ? form.command : form.url;
-  const complete = Boolean(form.name.trim() && idValid && target.trim() && providers.length > 0);
+  const complete =
+    existingIds !== null &&
+    !duplicate &&
+    Boolean(form.name.trim() && idValid && target.trim() && providers.length > 0);
   const busy = test.isPending || add.isPending;
   const testFailed = test.data?.ok === false || test.isError;
   const error = add.error ?? test.error;
@@ -140,13 +156,18 @@ export function McpCustomDialog({
                 id={`${id}-id`}
                 value={form.installId}
                 autoComplete="off"
-                aria-invalid={form.installId !== "" && !idValid}
+                aria-invalid={form.installId !== "" && (!idValid || duplicate)}
                 aria-describedby={`${id}-id-help`}
                 onChange={(e) => patch({ installId: e.target.value.trim() })}
               />
               <p id={`${id}-id-help`} className="text-2xs text-fg3">
                 {t("mcp.custom.idHelp")}
               </p>
+              {duplicate ? (
+                <p role="alert" className="text-2xs text-[var(--failed)]">
+                  {t("mcp.custom.duplicate")}
+                </p>
+              ) : null}
             </div>
           </div>
           <fieldset className="flex flex-col gap-[var(--s1_5u)]">
@@ -164,7 +185,11 @@ export function McpCustomDialog({
                       ? "chip border-fg/30 bg-s3 font-semibold text-fg"
                       : "chip bg-s2 text-fg3"
                   }
-                  onClick={() => patch({ transport: value })}
+                  onClick={() => {
+                    if (value !== form.transport) {
+                      patch({ transport: value, secrets: [], remember: false });
+                    }
+                  }}
                 >
                   {t(value === "stdio" ? "mcp.custom.stdio" : "mcp.custom.http")}
                 </button>
@@ -264,6 +289,22 @@ export function McpCustomDialog({
             >
               <Plus /> {t("mcp.custom.secretAdd")}
             </Button>
+            {form.secrets.length > 0 ? (
+              <>
+                <p className="text-2xs text-fg3">{t("mcp.secrets.memoryOnly")}</p>
+                <label className="flex cursor-pointer items-center gap-[var(--s2u)] text-xs text-fg2">
+                  <input
+                    type="checkbox"
+                    checked={form.remember}
+                    onChange={(e) => {
+                      const remember = e.target.checked;
+                      setForm((prev) => ({ ...prev, remember }));
+                    }}
+                  />
+                  <span>{t("mcp.secrets.remember")}</span>
+                </label>
+              </>
+            ) : null}
           </div>
           <fieldset className="flex flex-col gap-[var(--s1_5u)]">
             <legend className="mb-[var(--s1_5u)] text-xs font-semibold text-fg2">

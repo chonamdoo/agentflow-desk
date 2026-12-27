@@ -1,4 +1,8 @@
-import type { McpMarketplaceInstallView, McpOAuthStatus } from "@codeden/contracts";
+import type {
+  McpMarketplaceInstallView,
+  McpOAuthStatus,
+  McpVaultWarning,
+} from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { type FormEvent, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -12,7 +16,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { refreshMcpOAuthToken, saveMcpOAuthToken } from "@/lib/api/mcp-owner-api";
+import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 
 const STATUS_KEYS = {
@@ -28,7 +32,7 @@ const FIELDS = [
   { key: "tokenEndpoint", label: "mcp.oauth.tokenEndpoint", type: "url" },
   { key: "clientId", label: "mcp.oauth.clientId", type: "text" },
   { key: "clientSecret", label: "mcp.oauth.clientSecret", type: "password" },
-  { key: "expiresIn", label: "mcp.oauth.expiresIn", type: "number" },
+  { key: "expiresIn", label: "mcp.oauth.expiresIn", type: "text" },
 ] as const;
 
 type FieldKey = (typeof FIELDS)[number]["key"];
@@ -47,24 +51,34 @@ export function McpOAuthBadge({ install }: { install: McpMarketplaceInstallView 
   );
 }
 
+function expirySeconds(raw: string): number | null | undefined {
+  const text = raw.trim();
+  if (!text) return undefined;
+  const seconds = Number(text);
+  return /^\d+$/.test(text) && Number.isSafeInteger(seconds) ? seconds : null;
+}
+
 export function McpOAuthActions({
   install,
   disabled,
+  owner,
   onChanged,
   onError,
 }: {
   install: McpMarketplaceInstallView;
   disabled: boolean;
-  onChanged: (message: string) => void;
+  owner: { blocked: boolean; viewOnly: boolean; reason: string | null };
+  onChanged: (message: string, warnings: readonly McpVaultWarning[]) => void;
   onError: (message: string) => void;
 }) {
+  const client = useClient();
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const name = install.titleKo;
   const refresh = useMutation({
     networkMode: "always",
-    mutationFn: () => refreshMcpOAuthToken(install.installId),
-    onSuccess: () => onChanged(t("mcp.oauth.refreshed", { name })),
+    mutationFn: () => client.mcpMarketplace.refreshOAuthToken(install.installId),
+    onSuccess: () => onChanged(t("mcp.oauth.refreshed", { name }), []),
     onError: (e) => onError(e.message),
   });
   if (install.transport === "stdio") return null;
@@ -75,7 +89,7 @@ export function McpOAuthActions({
           type="button"
           size="xs"
           variant="outline"
-          disabled={disabled || refresh.isPending}
+          disabled={disabled || refresh.isPending || owner.viewOnly}
           onClick={() => refresh.mutate()}
         >
           {t("mcp.oauth.refresh")}
@@ -85,7 +99,8 @@ export function McpOAuthActions({
         type="button"
         size="xs"
         variant="outline"
-        disabled={disabled}
+        disabled={disabled || owner.blocked}
+        title={owner.reason ?? undefined}
         onClick={() => setOpen(true)}
       >
         {t(install.oauth ? "mcp.oauth.replace" : "mcp.oauth.register")}
@@ -95,9 +110,9 @@ export function McpOAuthActions({
           installId={install.installId}
           name={name}
           onClose={() => setOpen(false)}
-          onSaved={() => {
+          onSaved={(warnings) => {
             setOpen(false);
-            onChanged(t("mcp.oauth.saved", { name }));
+            onChanged(t("mcp.oauth.saved", { name }), warnings);
           }}
         />
       ) : null}
@@ -114,29 +129,36 @@ function McpOAuthDialog({
   installId: string;
   name: string;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (warnings: readonly McpVaultWarning[]) => void;
 }) {
+  const client = useClient();
   const { t } = useI18n();
   const id = useId();
+  const [remember, setRemember] = useState(false);
   const [values, setValues] = useState<Partial<Record<FieldKey, string>>>({});
   const [confirmed, setConfirmed] = useState(false);
   const save = useMutation({
     networkMode: "always",
     mutationFn: () => {
       const text = (key: FieldKey) => values[key]?.trim() || undefined;
-      const expiresIn = Number(text("expiresIn"));
-      return saveMcpOAuthToken(installId, {
-        accessToken: text("accessToken") ?? "",
-        refreshToken: text("refreshToken"),
-        tokenEndpoint: text("tokenEndpoint"),
-        clientId: text("clientId"),
-        clientSecret: text("clientSecret"),
-        expiresIn: Number.isInteger(expiresIn) && expiresIn > 0 ? expiresIn : undefined,
+      return client.mcpMarketplace.saveOAuthToken(installId, {
+        confirmedByOwner: true,
+        oauth: {
+          accessToken: text("accessToken") ?? "",
+          refreshToken: text("refreshToken"),
+          tokenEndpoint: text("tokenEndpoint"),
+          clientId: text("clientId"),
+          clientSecret: text("clientSecret"),
+          expiresIn: expiry ?? undefined,
+        },
+        rememberSecrets: remember ? true : undefined,
       });
     },
-    onSuccess: onSaved,
+    onSuccess: (res) => onSaved(res.vaultWarnings ?? []),
   });
-  const ready = Boolean(values.accessToken?.trim()) && confirmed && !save.isPending;
+  const expiry = expirySeconds(values.expiresIn ?? "");
+  const ready =
+    Boolean(values.accessToken?.trim()) && confirmed && expiry !== null && !save.isPending;
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -157,6 +179,8 @@ function McpOAuthDialog({
               <Input
                 id={`${id}-${field.key}`}
                 type={field.type}
+                inputMode={field.key === "expiresIn" ? "numeric" : undefined}
+                aria-invalid={field.key === "expiresIn" && expiry === null}
                 autoComplete="off"
                 value={values[field.key] ?? ""}
                 onChange={(e) => {
@@ -164,8 +188,22 @@ function McpOAuthDialog({
                   setConfirmed(false);
                 }}
               />
+              {field.key === "expiresIn" && expiry === null ? (
+                <p role="alert" className="text-2xs text-[var(--failed)]">
+                  {t("mcp.oauth.expiresInvalid")}
+                </p>
+              ) : null}
             </div>
           ))}
+          <p className="text-2xs text-fg3">{t("mcp.secrets.memoryOnly")}</p>
+          <label className="flex cursor-pointer items-center gap-[var(--s2u)] text-xs text-fg2">
+            <input
+              type="checkbox"
+              checked={remember}
+              onChange={(e) => setRemember(e.target.checked)}
+            />
+            <span>{t("mcp.secrets.remember")}</span>
+          </label>
           <label className="well flex cursor-pointer items-center gap-[var(--s2u)] p-[var(--s3u)] text-xs font-semibold text-fg">
             <input
               type="checkbox"

@@ -214,9 +214,10 @@ export function UpdateCheck({
           </div>
         )}
       </div>
-      {(evaluation.phase === "error" ||
-        evaluation.phase === "offline" ||
-        evaluation.phase === "unverified") &&
+      {!notConfigured &&
+        (evaluation.phase === "error" ||
+          evaluation.phase === "offline" ||
+          evaluation.phase === "unverified") &&
         evaluation.lastKnownLatest && (
           <p
             className="text-[var(--fg3,var(--muted-foreground))] tabular-nums"

@@ -151,6 +151,7 @@ export const NO_SIZE_LIMIT = 4_294_967_295;
 
 const PositiveNumber = z.number().positive();
 const PositiveInt = z.int().positive();
+const OverFixAttempts = z.int().gt(MAX_FACTORY_FIX_ATTEMPTS);
 const LimitsRecord = z.record(z.string(), z.unknown());
 
 export function stripBudgetUsd(raw: unknown): Record<string, unknown> {
@@ -176,6 +177,9 @@ export function fromServerLimitNames(raw: unknown): unknown {
   budget("itemBudget", limits.itemBudgetUsd);
   count("maxConcurrentSessions", limits.maxConcurrentBuilds);
   count("pauseAfterConsecutiveFailures", limits.consecutiveFailureLimit);
+  if (OverFixAttempts.safeParse(limits.maxFixAttempts).success) {
+    limits.maxFixAttempts = MAX_FACTORY_FIX_ATTEMPTS;
+  }
   return limits;
 }
 

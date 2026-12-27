@@ -1,7 +1,8 @@
-import type {
-  CapabilityUnavailableReason,
-  Project,
-  ProjectExecutionBackend,
+import {
+  type CapabilityUnavailableReason,
+  capabilityState,
+  type Project,
+  type ProjectExecutionBackend,
 } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { ExperimentalBadge } from "@/components/factory/autonomy-dialog";
@@ -41,8 +42,8 @@ function HostFacts() {
     ]);
   }
   for (const [id, label] of HOST_CAPABILITIES) {
-    const state = capabilities.items[id];
-    if (!state) continue;
+    if (!(id in capabilities.items)) continue;
+    const state = capabilityState(capabilities, id);
     rows.push([
       t(label),
       state.state === "available" ? t("execution.available") : t(REASON_KEYS[state.reason]),

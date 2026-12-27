@@ -1098,6 +1098,17 @@ export const enSettings = {
   "mcp.custom.add": "Add",
   "mcp.custom.adding": "Adding…",
   "mcp.custom.added": "Added {name}.",
+  "mcp.custom.duplicate": "This install ID is already used. Choose another one.",
+  "mcp.owner.remote":
+    "Adding your own server or an OAuth token works only on the computer running the server.",
+  "mcp.owner.viewOnly": "View-only access cannot add servers or change tokens.",
+  "mcp.owner.unknown":
+    "Could not check your access, so adding servers and OAuth tokens is locked.",
+  "mcp.secrets.memoryOnly":
+    "By default secrets stay in server memory only and are lost when the server restarts.",
+  "mcp.secrets.remember": "Save them encrypted (kept after a server restart).",
+  "mcp.vaultWarning": "Storage warning: {message}",
+  "mcp.oauth.expiresInvalid": "Enter a whole number, 0 or more.",
   "mcp.oauth.connected": "OAuth connected",
   "mcp.oauth.expiring": "OAuth expiring",
   "mcp.oauth.expired": "OAuth expired",
@@ -1109,7 +1120,7 @@ export const enSettings = {
   "mcp.oauth.saved": "Saved the token for {name}.",
   "mcp.oauth.title": "OAuth token for {name}",
   "mcp.oauth.description":
-    "Paste a token you already have. It is stored encrypted and never shown again. This screen does not open a sign-in page.",
+    "Paste a token you already have. It is never shown again after saving. This screen does not open a sign-in page.",
   "mcp.oauth.accessToken": "Access token",
   "mcp.oauth.refreshToken": "Refresh token (optional)",
   "mcp.oauth.tokenEndpoint": "Token URL (https, needed to refresh)",
