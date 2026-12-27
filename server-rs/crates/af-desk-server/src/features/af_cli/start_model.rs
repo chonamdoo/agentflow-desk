@@ -4,7 +4,9 @@ use crate::providers::SupportedProvider;
 
 pub(crate) const MANAGED_COST_UNOBSERVED: &str = "managed_cost_unobserved";
 
-const CORE_MODEL_ALIASES: [&str; 3] = ["fable", "opus", "sonnet"];
+const CORE_MODEL_ALIASES: [&str; 7] = [
+    "default", "best", "opusplan", "fable", "opus", "sonnet", "haiku",
+];
 
 pub(crate) type StartModelRefusal = (&'static str, String);
 
@@ -21,9 +23,9 @@ pub(crate) fn is_valid_managed_worker_model_name(name: &str) -> bool {
         && bytes
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(b))
-        && bytes.contains(&b'-')
-        && bytes.iter().any(u8::is_ascii_digit)
-        && !CORE_MODEL_ALIASES.contains(&name)
+        && !CORE_MODEL_ALIASES
+            .iter()
+            .any(|alias| alias.eq_ignore_ascii_case(name))
         && !af_redact::core_token_pattern(name)
 }
 
@@ -71,7 +73,7 @@ pub(crate) fn select_start_model(
     let name = resolve(provider, &requested).unwrap_or(requested);
     if !is_valid_managed_worker_model_name(&name) {
         return Err(invalid_request(format!(
-            "모델 이름 '{name}'은 관리 모드 워커 형식(3–128자, 영숫자로 시작, [A-Za-z0-9._-], `-`와 숫자 포함, 별칭·비밀 모양 금지)에 맞지 않습니다."
+            "모델 이름 '{name}'은 관리 모드 워커 형식(3–128자, 영숫자로 시작, [A-Za-z0-9._-], 별칭·비밀 모양 금지)에 맞지 않습니다."
         )));
     }
     Ok(Some(StartModelArgs {
@@ -198,6 +200,9 @@ mod tests {
             "gpt-5.4",
             "a-1",
             "claude_x-1.0",
+            "claude-fable",
+            "claude5",
+            "carbon",
             &format!("a-1{}", "x".repeat(125)),
         ] {
             assert!(is_valid_managed_worker_model_name(ok), "{ok}");
@@ -207,15 +212,24 @@ mod tests {
             "ab",
             "-claude-1",
             ".claude-1",
-            "claude-fable",
-            "claude5",
             "claude fable-5",
             "claude/fable-5",
             "claude+fable-5",
             "클로드-5",
             "opus",
+            "OPUS",
             "fable",
+            "Fable",
             "sonnet",
+            "SONNET",
+            "haiku",
+            "HAIKU",
+            "best",
+            "BEST",
+            "opusplan",
+            "OpusPlan",
+            "default",
+            "DEFAULT",
             &format!("a-1{}", "x".repeat(126)),
         ] {
             assert!(!is_valid_managed_worker_model_name(bad), "{bad}");
