@@ -298,22 +298,6 @@ public enum ProviderCliUpdateCopy {
         "\(providers.name(for: wire)) CLI"
     }
 
-    public static func installMethodLabelKo(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return nil
-        }
-        switch trimmed.lowercased() {
-        case "native": return "공식 설치"
-        case "npm": return "npm"
-        case "homebrew", "brew": return "Homebrew"
-        case "nix": return "Nix"
-        case "snap": return "Snap"
-        case "system_package": return "시스템 패키지"
-        case "unknown": return "설치 방식 확인 불가"
-        default: return trimmed
-        }
-    }
-
     public static func deferReasonLabelKo(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
@@ -331,26 +315,6 @@ public enum ProviderCliUpdateCopy {
         case "provider_disabled": return "프로바이더 꺼짐"
         case "unsupported_install_method": return "지원하지 않는 설치 방식"
         default: return "업데이트 보류 (\(trimmed))"
-        }
-    }
-
-    public static func outcomeDetailLabelKo(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return nil
-        }
-        switch trimmed.lowercased() {
-        case "upgraded": return "버전 상향 확인"
-        case "unchanged": return "버전 변경 없음"
-        case "downgraded": return "버전 하향으로 실패 기록"
-        case "binary_path_changed": return "실행 파일 경로 변경 감지"
-        case "auth_or_source_error": return "인증·권한 또는 출처 검증 실패"
-        case "transient_network": return "일시 네트워크 오류"
-        case "timeout": return "설치 제한 시간 초과"
-        case "estop_active": return "전체 정지로 중단"
-        case "server_restarted": return "서버 재기동으로 결과 미확정"
-        case "nonzero_exit": return "설치 명령 오류 종료"
-        case "version_unparseable": return "설치 후 버전 해석 불가"
-        default: return trimmed
         }
     }
 }

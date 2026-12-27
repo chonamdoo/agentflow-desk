@@ -309,12 +309,6 @@ public final class PersonalDeviceStore {
         observeScenePhase(isActive ? .active : .background)
     }
 
-    public func handlePermissionRevoked() {
-        refreshCalendarAuthorization()
-        invalidateAndDiscard(reason: .permissionRevoked, clearLoadedState: false)
-        errorBanner = "권한이 철회되어 진행 중인 요청과 응답을 즉시 폐기했습니다."
-    }
-
     public func refreshCalendarAuthorization() {
         let latest = calendarProvider.authorizationState()
         let hadRead = calendarAuth.canReadBusyIntervals

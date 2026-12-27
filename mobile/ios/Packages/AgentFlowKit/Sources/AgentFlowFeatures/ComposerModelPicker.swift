@@ -119,25 +119,6 @@ enum ComposerModelFormatters {
         }
     }
 
-    static func effortCaptionKo(_ effort: String?) -> String {
-        switch effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "" {
-        case "":
-            return "모델 기본 추론 강도를 사용합니다"
-        case "low":
-            return "빠른 응답에 집중합니다"
-        case "medium":
-            return "속도와 정확도의 균형을 맞춥니다"
-        case "high":
-            return "깊은 추론으로 정확도를 높입니다"
-        case "xhigh":
-            return "복잡한 문제에 더 오래 생각합니다"
-        case "max":
-            return "가장 높은 수준으로 추론합니다"
-        default:
-            return "선택한 추론 강도를 적용합니다"
-        }
-    }
-
     static func groupedByProvider(
         _ models: [ComposerModel],
         providers: ProviderDirectory

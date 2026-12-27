@@ -230,29 +230,6 @@ struct ChannelManagementPreview: View {
     }
 }
 
-struct TicketPreview: View {
-    @Environment(\.colorScheme) private var scheme
-    @State private var preview = ChannelPreview()
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            HStack {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                    Text("채널 ActionTicket").font(.subheadline.weight(.semibold))
-                    Text("지정한 발신자가 한 번 사용할 수 있습니다.").font(.caption).foregroundStyle(AgentFlowPalette.resolved(for: scheme).fg2)
-                }
-                Spacer()
-                Button(preview.ticketVisible ? "예시 티켓 폐기" : "발급 미리보기") { preview.ticketVisible.toggle() }
-                    .buttonStyle(SurfaceSecondaryButtonStyle(fillsWidth: false)).font(.footnote.weight(.semibold))
-            }
-            .padding(AgentFlowSpace.u3_5).agentFlowCard(elevated: false, cornerRadius: AgentFlowRadius.md)
-            if preview.ticketVisible {
-                PreviewNotice(text: "예시 티켓 · 사용 전 · 실제 코드는 발급하지 않았습니다.")
-            }
-        }
-    }
-}
-
 struct InboundPreview: View {
     @Environment(\.colorScheme) private var scheme
     let scope: DirectoryScope
