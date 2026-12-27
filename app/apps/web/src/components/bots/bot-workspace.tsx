@@ -174,6 +174,7 @@ import {
   resolveBotChatSpeaker,
 } from "./bot-chat-state";
 import { BotDelegateAf } from "./bot-delegate-af";
+import { BotKnowledgeFolders } from "./bot-knowledge-folders";
 import { BotDashboardPanel } from "./bot-dashboard-panel";
 import {
   AF_BTN_ACTION,
@@ -1539,6 +1540,7 @@ export function BotWorkspace({
   };
   const [routinesDisclosureOpen, setRoutinesDisclosureOpen] = useState(false);
   const [workflowsDisclosureOpen, setWorkflowsDisclosureOpen] = useState(false);
+  const [knowledgeOpenBotId, setKnowledgeOpenBotId] = useState<string | null>(null);
   const onboardingScrollCleanupRef = useRef<(() => void) | null>(null);
   const scrollInspectorTarget = useCallback((selector: string) => {
     onboardingScrollCleanupRef.current?.();
@@ -7461,6 +7463,25 @@ export function BotWorkspace({
                     }
                   />
                 </div>
+              </details>
+
+              <details
+                key={`knowledge-${activeBot.botId}`}
+                open={knowledgeOpenBotId === activeBot.botId}
+                onToggle={(event) =>
+                  setKnowledgeOpenBotId(event.currentTarget.open ? activeBot.botId : null)
+                }
+                data-testid="inspector-disclosure-knowledge"
+                className="rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+              >
+                <summary className="cursor-pointer list-none text-[length:var(--t-2xs)] font-semibold text-foreground">
+                  {t("bots.folders.title")}
+                </summary>
+                {knowledgeOpenBotId === activeBot.botId && (
+                  <div className="mt-2.5">
+                    <BotKnowledgeFolders botId={activeBot.botId} disabled={changesLocked} />
+                  </div>
+                )}
               </details>
 
               {activeBot.autonomyLevel === 3 && activeBot.status !== "paused" && (
