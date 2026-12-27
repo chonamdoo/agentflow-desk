@@ -3,11 +3,11 @@ import type { TranscriptState } from "./transcript/reducer";
 
 /**
  * What the **Open PR** buttons send. In a session the user started, the agent opens a pull
- * request only when asked, so the button asks: the agent writes the title and description and
- * commits what is left with `create_pull_request`.
+ * request only when asked, so the button asks: the agent writes the title and description,
+ * commits what is left, pushes the branch and opens the pull request with the `gh` CLI.
  */
 export const OPEN_PR_PROMPT =
-  "Open a pull request for this work with `create_pull_request`. Commit anything uncommitted first, and write a title and description that say what changed, why, and how it was tested.";
+  "Open a pull request for this work with the `gh` CLI. Commit anything uncommitted first, push the branch, then run `gh pr create` with a title and description that say what changed, why, and how it was tested.";
 
 /** Whether a message is the **Open PR** buttons' request. */
 export const isOpenPrPrompt = (text: string) => text.trim() === OPEN_PR_PROMPT;
@@ -31,7 +31,8 @@ export function canAskForPullRequest(
 ): boolean {
   if (!session || project?.kind !== "github") return false;
   if (session.role !== "agent" || session.startedBy.kind !== "user") return false;
-  if (session.autonomy === "read_only" || session.archivedAt) return false;
+  if ((session.effectiveAutonomy ?? session.autonomy) === "read_only" || session.archivedAt)
+    return false;
   if (!session.worktreePath || !session.branch || session.branch === session.baseBranch) {
     return false;
   }

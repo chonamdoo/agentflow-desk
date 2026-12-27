@@ -10,7 +10,7 @@ import { AutonomyBadge } from "@/components/thread/autonomy";
 import { AuthoritySummary } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
 import { useCapNote, useOwnerCap } from "@/lib/autonomy-cap";
-import { shownAutonomy } from "@/lib/fork-origin";
+import { requestedAutonomy, shownAutonomy } from "@/lib/fork-origin";
 import { ago, duration } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useSession } from "@/lib/queries";
@@ -148,7 +148,12 @@ function ForkedFromRow({ origin }: { origin: ForkOrigin }) {
 export function DetailsPanel({ session }: { session: Session }) {
   const { t, lang } = useI18n();
   const muted = useVoiceStore((s) => Boolean(s.muted[session.id]));
-  const lowered = useCapNote(useOwnerCap())(shownAutonomy(session));
+  const capNote = useCapNote(useOwnerCap());
+  const effective = shownAutonomy(session);
+  const lowered =
+    effective === requestedAutonomy(session)
+      ? capNote(effective)
+      : t("composer.capLowers", { level: t(`composer.level.${effective}`) });
   const setMuted = useVoiceStore((s) => s.setMuted);
   const openSideChat = useLayoutStore((s) => s.openSideChat);
   const sideChats = useSideChats(session.id);

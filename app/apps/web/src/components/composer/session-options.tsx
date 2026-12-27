@@ -9,7 +9,12 @@ import { useNavigate } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { supportsReadOnly } from "@/components/thread/autonomy";
 import { useClient } from "@/lib/api";
-import { isReadOnlyChat, isReadOnlyRefusal, shownAutonomy } from "@/lib/fork-origin";
+import {
+  isReadOnlyChat,
+  isReadOnlyRefusal,
+  requestedAutonomy,
+  shownAutonomy,
+} from "@/lib/fork-origin";
 import { t } from "@/lib/i18n";
 import { sessionRecordKey, snapshotKey, useEnabledProviders } from "@/lib/queries";
 import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
@@ -85,6 +90,7 @@ export function SessionOptions({
   const handoffBlocked = useHandoffBlocked(session);
   const role = session.role;
   const autonomy = shownAutonomy(session);
+  const requested = requestedAutonomy(session);
   const roleChat = role === "orchestrator" || role === "pm";
   const scope = { id: `session-options-${session.id}` };
   const account = useMutation({
@@ -136,11 +142,12 @@ export function SessionOptions({
       {session.role === "agent" && (
         <div className="message-settings">
           <AutonomyPicker
-            value={autonomy}
+            value={requested}
+            effective={autonomy}
             readOnlySupported={supportsReadOnly(providerInfo)}
             lockedReason={isReadOnlyChat(session) ? t("composer.readOnlyChat") : undefined}
             onChange={(next) => {
-              if (next !== autonomy) save({ autonomy: next });
+              if (next !== requested) save({ autonomy: next });
             }}
           />
           {providerInfo && (

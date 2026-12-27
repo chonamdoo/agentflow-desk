@@ -18,7 +18,7 @@ import { useClient } from "@/lib/api";
 import { ago } from "@/lib/format";
 import { t as translateCurrent, useI18n } from "@/lib/i18n";
 import { isClientDisconnected, offlineActionErrorMessage } from "@/lib/offline-guard";
-import { useProjectArchived, useSession } from "@/lib/queries";
+import { useProjectArchived, useSession, useSnapshotData } from "@/lib/queries";
 import type { TranscriptState } from "@/lib/transcript/reducer";
 import { subscribeBotConversationAuthAndScope } from "@/stores/bot-conversation-scope";
 import { useConnectionStore } from "@/stores/connection";
@@ -161,6 +161,12 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
   const client = useClient();
   const queryClient = useQueryClient();
   const session = useSession(sessionId);
+  const capabilities = useSnapshotData(
+    (s) => s.runner.providers.find((p) => p.id === session?.provider)?.capabilities,
+    undefined,
+  );
+  const noLiveTodos = capabilities?.liveTodoStream === false;
+  const noLiveSubagents = capabilities?.liveSubagentStream === false;
   const viewOnly = useConnectionStore((s) => s.viewOnly);
   const archived = useProjectArchived(session?.projectId) || Boolean(session?.archivedAt);
   const transcript = useTranscriptsStore((s) => (sessionId ? s.byId[sessionId] : undefined));
@@ -409,6 +415,20 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
       </div>
 
       <div className="min-h-0 flex-1 space-y-[var(--s3u)] overflow-y-auto px-[var(--s3u)] py-[var(--s3u)] scroll-thin">
+        {(noLiveTodos || noLiveSubagents) && (
+          <p
+            data-testid="work-items-live-unsupported"
+            className="break-words text-xs text-[var(--fg3,var(--muted-foreground))]"
+          >
+            {t(
+              noLiveTodos && noLiveSubagents
+                ? "workItems.noLiveBoth"
+                : noLiveTodos
+                  ? "workItems.noLiveTodos"
+                  : "workItems.noLiveSubagents",
+            )}
+          </p>
+        )}
         <div
           data-testid="work-items-authority-notice"
           className="break-words rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/60 px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg3,var(--muted-foreground))]"
