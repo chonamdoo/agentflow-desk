@@ -2,6 +2,7 @@ import { Lock, MessageSquareText, X } from "lucide-react";
 import { EmptyState } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { SessionComposer } from "@/components/composer/composer";
+import { SessionSecretRequests } from "@/components/thread/session-secret-requests";
 import { Transcript } from "@/components/thread/transcript";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -78,6 +79,13 @@ export function SideChatPanel({ sessionId, onClose }: { sessionId: string; onClo
             sessionId={sessionId}
             earlier={earlier}
             contentClassName="max-w-none px-4 pt-4"
+            footer={
+              <SessionSecretRequests
+                key={sessionId}
+                sessionId={sessionId}
+                archived={Boolean(session?.archivedAt)}
+              />
+            }
           />
         ) : loading || isLoading ? (
           <div className="space-y-3 p-4">

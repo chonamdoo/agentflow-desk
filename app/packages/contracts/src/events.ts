@@ -41,6 +41,7 @@ import { ProviderAccountId } from "./provider-accounts";
 import { QaResultEvent } from "./qa";
 import { PtyId } from "./runner/commands";
 import { RunnerDeletedPayload, RunnerRecordRef, RunnerRegisteredPayload } from "./runners";
+import { SessionSecretRequestUpdatedPayload } from "./secret-request";
 import { Settings } from "./settings";
 import {
   SessionToolApprovalRequestedPayload,
@@ -1252,6 +1253,7 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("session.work_items.updated", SessionWorkItemsUpdatedPayload),
   globalEvent("session.tool_approval.requested", SessionToolApprovalRequestedPayload),
   globalEvent("session.tool_approval.resolved", SessionToolApprovalResolvedPayload),
+  globalEvent("session.secret_request.updated", SessionSecretRequestUpdatedPayload),
 ]);
 export const EventEnvelope = z.preprocess(normalizeLegacyEventEnvelope, EventEnvelopeUnion);
 export type EventEnvelope = z.infer<typeof EventEnvelope>;

@@ -123,6 +123,7 @@ import type { ProviderAccountsApi } from "./provider-accounts-api";
 import type { QaApi } from "./qa-api";
 import type { QueueApi } from "./queue-api";
 import type { RiskBriefing } from "./risk-briefing-api";
+import type { SecretRequestsApi } from "./secret-requests-api";
 import type { SelfImprovementApi } from "./self-improvement-api";
 import type { StudiosApi } from "./studios-api";
 import type { TurnTimingApi } from "./turn-timing-api";
@@ -452,6 +453,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   readonly decisionMetrics: DecisionMetricsApi;
   readonly diagnostics: DiagnosticsApi;
   readonly mobileAccess: MobileAccessApi;
+  readonly secretRequests: SecretRequestsApi;
   readonly prFeedbackFix: PrFeedbackFixApi;
   readonly turnTiming: TurnTimingApi;
   readonly worktreeConflicts: WorktreeConflictsApi;
