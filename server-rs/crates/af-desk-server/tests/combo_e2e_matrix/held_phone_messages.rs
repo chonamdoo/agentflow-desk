@@ -818,3 +818,240 @@ async fn phone_disconnect_holds_queued_message_until_owner_sends_it() {
 
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn duplicate_send_now_on_held_message_syncs_state_and_drains_next_turn() {
+    let harness = SandboxHarness::start("held-dup-send-now").await;
+    let provider = SupportedProvider::ALL[0];
+    install(&harness, provider);
+
+    let proj_dir = harness.root.join("proj-dup");
+    fs::create_dir_all(&proj_dir).expect("project dir");
+    let (status, made) = harness
+        .request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "proj-dup", "path": proj_dir.display().to_string() })),
+        )
+        .await;
+    assert!(status.is_success(), "{made}");
+    let pid = made["project"]["id"].as_str().expect("pid").to_string();
+
+    let (status, created) = harness
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": provider.id(),
+                "projectId": pid,
+                "text": "dup-init",
+                "cwd": proj_dir.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    assert_eq!(
+        answers_when_idle(&harness, &sid).await,
+        [answer("dup-init", "completed", "reply-1")]
+    );
+
+    let dup_cmid = "held-dup-cmid-1";
+    let (dup_turn_st, dup_turn) = harness
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "dup-original", "clientMessageId": dup_cmid })),
+        )
+        .await;
+    assert_eq!(dup_turn_st, StatusCode::OK, "{dup_turn}");
+    assert_eq!(
+        answers_when_idle(&harness, &sid).await,
+        [
+            answer("dup-init", "completed", "reply-1"),
+            answer("dup-original", "completed", "reply-2"),
+        ]
+    );
+    assert_eq!(calls(&harness), 2);
+
+    fs::write(harness.root.join("hold-3"), "1").expect("hold-3");
+    let (blocker_st, blocker_resp) = harness
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "dup-blocker" })),
+        )
+        .await;
+    assert_eq!(blocker_st, StatusCode::OK, "{blocker_resp}");
+    let held_flag_3 = harness.root.join("hold-3");
+    let running_flag_3 = harness.root.join("held-3");
+    tokio::time::timeout(TIMEOUT, async {
+        while !running_flag_3.exists() {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("blocker turn starts");
+
+    let (phone_sid, phone_tok) = pair_phone(
+        &harness,
+        "held-dup-dev-a",
+        "Nam Dup Phone",
+        "mobile:standard",
+        &[&pid],
+    )
+    .await;
+    let (qm_st, qm_resp) = call_as(
+        &harness,
+        &phone_tok,
+        Method::POST,
+        &format!("/api/sessions/{sid}/queue"),
+        json!({ "input": { "text": "dup-original", "clientMessageId": dup_cmid } }),
+    )
+    .await;
+    assert_eq!(qm_st, StatusCode::CREATED, "{qm_resp}");
+    let held_dup_id = qm_resp["message"]["id"]
+        .as_str()
+        .expect("held dup id")
+        .to_string();
+
+    let (rev_st, rev_resp) = harness
+        .request(
+            Method::DELETE,
+            &format!("/api/network/devices/{phone_sid}"),
+            None,
+        )
+        .await;
+    assert_eq!(rev_st, StatusCode::OK, "{rev_resp}");
+
+    let (after_st, after_resp) = harness
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "after-dup-held" })),
+        )
+        .await;
+    assert_eq!(after_st, StatusCode::OK, "{after_resp}");
+    assert_eq!(after_resp["status"], "queued", "{after_resp}");
+
+    fs::remove_file(held_flag_3).expect("release hold-3");
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let snap = snapshot(&harness, &sid).await;
+            if snap["turns"][2]["status"] == "completed"
+                && harness.server().active_turn_count() == 0
+            {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("blocker turn finishes");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(calls(&harness), 3);
+    assert_eq!(snapshot(&harness, &sid).await["session"]["status"], "idle");
+
+    let expected_inbox_id = format!("held:{sid}");
+    let seq_before_send = max_event_seq(&harness);
+    let mut subscriber = harness.server().state().batch4_state.subscribe();
+    let (send_st, sent) = harness
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{sid}/queue/{held_dup_id}/send-now"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(send_st, StatusCode::OK, "{sent}");
+    assert_eq!(sent["status"], "steered", "{sent}");
+    assert_eq!(sent["sent"]["id"], held_dup_id, "{sent}");
+    assert_eq!(sent["sent"]["state"], "held", "{sent}");
+    assert_eq!(sent["sent"]["deviceName"], "Nam Dup Phone", "{sent}");
+    assert_eq!(sent["turn"]["duplicate"], true, "{sent}");
+
+    let mut saw_sent_now = false;
+    let mut saw_inbox_resolved = false;
+    let mut saw_status_recomputed = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !(saw_sent_now && saw_inbox_resolved && saw_status_recomputed) {
+            if let Ok(event) = subscriber.recv().await {
+                let kind = event.event_type.as_str();
+                let payload = &event.payload;
+                if kind == "session.queue.sent_now" && payload["messageId"] == held_dup_id {
+                    saw_sent_now = true;
+                }
+                if kind == "inbox.updated"
+                    && payload["item"]["id"] == expected_inbox_id
+                    && payload["item"]["status"] == "resolved"
+                {
+                    saw_inbox_resolved = true;
+                }
+                if kind == "session.updated"
+                    && payload["session"]["id"] == sid
+                    && matches!(
+                        payload["session"]["status"].as_str(),
+                        Some("queued" | "running")
+                    )
+                {
+                    saw_status_recomputed = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("live events synced after duplicate send-now");
+
+    assert_eq!(
+        answers_when_idle(&harness, &sid).await,
+        [
+            answer("dup-init", "completed", "reply-1"),
+            answer("dup-original", "completed", "reply-2"),
+            answer("dup-blocker", "completed", "reply-3"),
+            answer("after-dup-held", "completed", "reply-4"),
+        ]
+    );
+    assert_eq!(calls(&harness), 4);
+
+    let (queue_st, queue_after) = harness
+        .request(Method::GET, &format!("/api/sessions/{sid}/queue"), None)
+        .await;
+    assert_eq!(queue_st, StatusCode::OK, "{queue_after}");
+    assert_eq!(queue_after["messages"], json!([]), "{queue_after}");
+
+    let (open_st, open_after) = harness
+        .request(Method::GET, "/api/inbox?status=open", None)
+        .await;
+    assert_eq!(open_st, StatusCode::OK, "{open_after}");
+    assert!(
+        open_after
+            .as_array()
+            .expect("open inbox array")
+            .iter()
+            .all(|item| item["id"] != expected_inbox_id),
+        "held inbox item still open: {open_after}"
+    );
+
+    let events = events_after(&harness, seq_before_send);
+    assert!(
+        events
+            .iter()
+            .any(|(t, p)| t == "session.queue.sent_now" && p["messageId"] == held_dup_id),
+        "session.queue.sent_now missing: {events:?}"
+    );
+    assert!(
+        events.iter().any(|(t, p)| {
+            t == "inbox.updated"
+                && p["item"]["id"] == expected_inbox_id
+                && p["item"]["status"] == "resolved"
+        }),
+        "inbox.updated missing: {events:?}"
+    );
+    assert!(
+        events.iter().any(|(t, p)| t == "session.updated"
+            && p["session"]["id"] == sid
+            && p["session"]["status"] == "queued"),
+        "session.updated (queued) missing: {events:?}"
+    );
+
+    harness.shutdown().await;
+}

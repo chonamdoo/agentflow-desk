@@ -4104,13 +4104,29 @@ impl DeskDb {
                         dup_resp["appliedQuotes"] = applied;
                     }
                     let claimed = match send_now_queued_msg {
-                        Some(mid) => Some(finish_send_now_queued_message_on_tx(
-                            tx,
-                            &sid,
-                            mid,
-                            Some((&existing.thread_id, &existing.item_id)),
-                            is_owner,
-                        )?),
+                        Some(mid) => {
+                            let claimed = finish_send_now_queued_message_on_tx(
+                                tx,
+                                &sid,
+                                mid,
+                                Some((&existing.thread_id, &existing.item_id)),
+                                is_owner,
+                            )?;
+                            crate::held_queue::recompute_session_status_after_remove_on_tx(
+                                tx, &sid, &now,
+                            )?;
+                            let updated = get_session_on_conn(tx, &sid)?;
+                            if updated.status != session.status {
+                                let updated_val = serialize_session_record_value(&updated)?;
+                                append_event_on_conn(
+                                    tx,
+                                    Some(&sid),
+                                    "session.updated",
+                                    &json!({ "session": updated_val }),
+                                )?;
+                            }
+                            Some(claimed)
+                        }
                         None => None,
                     };
                     return Ok((dup_resp, claimed));

@@ -1574,6 +1574,8 @@ async fn dispatch_session_turn_action_locked_inner(
             )
             .await;
         }
+    } else if claimed_queued.is_some() {
+        sync_db_events_and_notify(env.db, env.realtime).await;
     }
     if let Some((session, thread_id, turn_id, prompt, attachments, turn_wake)) = spawn_info {
         crate::session_runner::spawn_session_turn_with_provenance(
@@ -5675,6 +5677,40 @@ async fn handle_queue(
             Err(err) => return Some(session_turn_error_response(ctx, err, &b1)),
         };
         let (popped, messages) = claimed.unwrap_or_default();
+        let is_duplicate = dispatched.get("duplicate").and_then(Value::as_bool) == Some(true);
+        if is_duplicate
+            && popped.as_ref().and_then(|m| m.state.as_deref()) == Some(af_desk_db::HELD_STATE_HELD)
+        {
+            let sid_drain = sid.clone();
+            let can_drain = run_db(ctx.db, move |db| {
+                let session = db.get_session(&sid_drain)?;
+                Ok(session.archived_at.is_none()
+                    && !session.status.eq_ignore_ascii_case("archived")
+                    && session.status != "stopped")
+            })
+            .await
+            .unwrap_or(false);
+            if can_drain {
+                let has_active = ctx
+                    .state
+                    .session
+                    .active_turns
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains_key(&sid);
+                if !has_active {
+                    drop(_guard);
+                    crate::session_runner::drain_next_queued_turn(
+                        ctx.db,
+                        &ctx.state.session,
+                        ctx.realtime,
+                        ctx.data_dir,
+                        &sid,
+                    )
+                    .await;
+                }
+            }
+        }
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({
