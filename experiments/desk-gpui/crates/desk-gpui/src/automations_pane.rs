@@ -715,7 +715,7 @@ impl AutomationDraft {
             };
             cfg.catch_up_missed = self.guard_catch_up_missed;
         }
-        cfg.validate()?;
+        cfg.validate_for_scope(extended_guards)?;
         Ok(cfg)
     }
 
@@ -1037,12 +1037,16 @@ impl AutomationDraft {
             clashes.push("조건");
         }
         let action_kind_edited = self.action_kind != before.action_kind;
-        let prompt_edited = was_typed(&self.prompt, &before.prompt);
-        let msg_edited = was_typed(&self.message, &before.message);
-        let instr_edited = was_typed(&self.instructions, &before.instructions);
-        let policy_edited = self.triage_comment != before.triage_comment
-            || self.triage_close_rejected != before.triage_close_rejected
-            || self.triage_auto_start != before.triage_auto_start;
+        let prompt_edited = before.action_kind.is_some_and(ActionKind::takes_prompt)
+            && was_typed(&self.prompt, &before.prompt);
+        let msg_edited = before.action_kind == Some(ActionKind::MessagePm)
+            && was_typed(&self.message, &before.message);
+        let instr_edited = before.action_kind == Some(ActionKind::Triage)
+            && was_typed(&self.instructions, &before.instructions);
+        let policy_edited = before.action_kind == Some(ActionKind::Triage)
+            && (self.triage_comment != before.triage_comment
+                || self.triage_close_rejected != before.triage_close_rejected
+                || self.triage_auto_start != before.triage_auto_start);
         if action_kind_edited {
             if latest.action != base.action {
                 clashes.push("동작");
@@ -1062,9 +1066,7 @@ impl AutomationDraft {
             next.triage_comment = now.triage_comment;
             next.triage_close_rejected = now.triage_close_rejected;
             next.triage_auto_start = now.triage_auto_start;
-            if takes_prompt(&base.action) {
-                clashes.push(ACTION_KIND);
-            }
+            clashes.push(ACTION_KIND);
         } else if (msg_edited && now.action_kind != Some(ActionKind::MessagePm))
             || ((instr_edited || policy_edited) && now.action_kind != Some(ActionKind::Triage))
         {
@@ -1085,7 +1087,7 @@ impl AutomationDraft {
             if self.triage_auto_start == before.triage_auto_start {
                 next.triage_auto_start = now.triage_auto_start;
             }
-            clashes.push("동작");
+            clashes.push(ACTION_KIND);
         } else {
             next.action_kind = now.action_kind;
             if prompt_edited {
@@ -1254,12 +1256,30 @@ fn with_edits(base: &AutomationRecord, edits: UpdateAutomationRequest) -> Automa
     next
 }
 
+fn post_rebase_invalid_triage(
+    merged: &AutomationDraft,
+    latest: &AutomationRecord,
+) -> Option<&'static str> {
+    let now = AutomationDraft::of(latest);
+    if merged.action_kind == Some(ActionKind::Triage)
+        && merged.kind != Some(TriggerKindFilter::Event)
+        && (merged.action_kind != now.action_kind || merged.kind != now.kind)
+    {
+        return Some("분류(triage) 동작은 이벤트 조건에서만 사용할 수 있습니다.");
+    }
+    None
+}
+
 enum EditOutcome {
     Saved(Box<AutomationRecord>),
     Unchanged,
     Clash {
         latest: Box<AutomationRecord>,
         labels: Vec<&'static str>,
+    },
+    Invalid {
+        latest: Box<AutomationRecord>,
+        message: &'static str,
     },
 }
 
@@ -1279,6 +1299,12 @@ async fn send_edits(
         return Ok(EditOutcome::Clash {
             latest: Box::new(latest),
             labels,
+        });
+    }
+    if let Some(message) = post_rebase_invalid_triage(&merged, &latest) {
+        return Ok(EditOutcome::Invalid {
+            latest: Box::new(latest),
+            message,
         });
     }
     let edits = merged.edits(&latest, extended_guards);
@@ -1903,6 +1929,14 @@ impl AutomationsPane {
                 set_composer(&mut self.instructions_composer, &carried);
             }
         }
+        let reset_policy = self
+            .editing
+            .as_ref()
+            .map(|auto| AutomationTriagePolicy::from_action_value(&auto.action))
+            .unwrap_or_default();
+        self.draft_triage_comment = reset_policy.comment;
+        self.draft_triage_close_rejected = reset_policy.close_rejected;
+        self.draft_triage_auto_start = reset_policy.auto_start;
         self.draft_action_kind = Some(kind);
         cx.notify();
     }
@@ -2164,6 +2198,15 @@ impl AutomationsPane {
                 return;
             }
             (Ok(EditOutcome::Clash { .. }), None) => return,
+            (Ok(EditOutcome::Invalid { latest, message }), Some(base)) => {
+                let _ = self.adopt_latest(base, *latest);
+                self.editor_notice = Some(message.to_string());
+                return;
+            }
+            (Ok(EditOutcome::Invalid { message, .. }), None) => {
+                self.editor_notice = Some(message.to_string());
+                return;
+            }
             (Ok(EditOutcome::Saved(saved)), Some(_)) => (Some(*saved), "자동화를 수정했습니다."),
             (Ok(EditOutcome::Saved(saved)), None) => (Some(*saved), "새 자동화를 만들었습니다."),
             (Ok(EditOutcome::Unchanged), _) => (base.clone(), "바뀐 내용이 없습니다."),
@@ -2211,6 +2254,9 @@ impl AutomationsPane {
             Ok(EditOutcome::Saved(_) | EditOutcome::Unchanged) => None,
             Ok(EditOutcome::Clash { .. }) => Some(format!(
                 "닫은 자동화 '{name}'은(는) 다른 곳에서 먼저 바뀌어 저장하지 않았습니다."
+            )),
+            Ok(EditOutcome::Invalid { message, .. }) => Some(format!(
+                "닫은 자동화 '{name}'을(를) 저장하지 못했습니다: {message}"
             )),
             Err(err) if is_not_found_error(&err) => Some(format!(
                 "닫은 자동화 '{name}'이(가) 삭제되어 바꾼 내용을 저장하지 못했습니다."
@@ -5308,5 +5354,147 @@ mod tests {
         assert_eq!(guards["maxPerDay"], json!(10));
         assert_eq!(guards["quietHours"]["start"], json!("01:00"));
         assert_eq!(guards["catchUpMissed"], json!(true));
+    }
+
+    #[test]
+    fn r3_second_saves_after_action_kind_conflicts_and_post_rebase_triage_guard() {
+        let base_session = AutomationRecord {
+            id: "r3-1".to_string(),
+            name: "before".to_string(),
+            trigger: json!({ "type": "event", "event": "issue.opened" }),
+            action: json!({ "type": "start_session", "prompt": "ask" }),
+            guards: json!({}),
+            ..Default::default()
+        };
+        let mut remote_triage = base_session.clone();
+        remote_triage.action = json!({
+            "type": "triage",
+            "instructions": "theirs",
+            "policy": { "comment": true, "closeRejected": false, "autoStart": false }
+        });
+
+        let mut mine = AutomationDraft::of(&base_session);
+        mine.prompt = "mine".to_string();
+        let (mut after_clash, clashes) = mine.rebase(&base_session, &remote_triage, true);
+        assert_eq!(clashes, vec![ACTION_KIND]);
+        assert_eq!(after_clash.action_kind, Some(ActionKind::Triage));
+        assert_eq!(after_clash.prompt, "mine");
+
+        after_clash.instructions = "my triage".to_string();
+        after_clash.triage_auto_start = true;
+        let (second_merged, second_clashes) =
+            after_clash.rebase(&remote_triage, &remote_triage, true);
+        assert!(second_clashes.is_empty());
+        assert_eq!(second_merged.instructions, "my triage");
+        assert!(second_merged.triage_auto_start);
+        let second_patch = second_merged.edits(&remote_triage, true);
+        let act = second_patch.action.unwrap();
+        assert_eq!(act["instructions"], json!("my triage"));
+        assert_eq!(act["policy"]["autoStart"], json!(true));
+
+        let base_msg = AutomationRecord {
+            id: "r3-2".to_string(),
+            name: "msg".to_string(),
+            trigger: json!({ "type": "event", "event": "pr.opened" }),
+            action: json!({ "type": "message_pm", "message": "old" }),
+            guards: json!({}),
+            ..Default::default()
+        };
+        let mut remote_session = base_msg.clone();
+        remote_session.action = json!({ "type": "start_session", "prompt": "remote" });
+        let mut mine_msg = AutomationDraft::of(&base_msg);
+        mine_msg.name = "msg-2".to_string();
+        mine_msg.message = "new msg".to_string();
+        let (msg_after_clash, msg_clashes) = mine_msg.rebase(&base_msg, &remote_session, true);
+        assert_eq!(msg_clashes, vec![ACTION_KIND]);
+        assert_eq!(msg_after_clash.action_kind, Some(ActionKind::StartSession));
+        let (msg_second, msg_second_clashes) =
+            msg_after_clash.rebase(&remote_session, &remote_session, true);
+        assert!(msg_second_clashes.is_empty());
+        assert!(msg_second.edits(&remote_session, true).action.is_none());
+        assert_eq!(
+            msg_second.edits(&remote_session, true).name.as_deref(),
+            Some("msg-2")
+        );
+
+        let base_triage = AutomationRecord {
+            id: "r3-3".to_string(),
+            name: "tri".to_string(),
+            trigger: json!({ "type": "event", "event": "issue.opened" }),
+            action: json!({
+                "type": "triage",
+                "instructions": "old",
+                "policy": { "comment": true, "closeRejected": false, "autoStart": false }
+            }),
+            guards: json!({}),
+            ..Default::default()
+        };
+        let mut remote_sess_from_triage = base_triage.clone();
+        remote_sess_from_triage.action = json!({ "type": "start_session", "prompt": "remote" });
+        let mut mine_triage = AutomationDraft::of(&base_triage);
+        mine_triage.name = "tri-2".to_string();
+        mine_triage.instructions = "edited".to_string();
+        mine_triage.triage_auto_start = true;
+        let (tri_after_clash, tri_clashes) =
+            mine_triage.rebase(&base_triage, &remote_sess_from_triage, true);
+        assert_eq!(tri_clashes, vec![ACTION_KIND]);
+        assert_eq!(tri_after_clash.action_kind, Some(ActionKind::StartSession));
+        let (tri_second, tri_second_clashes) =
+            tri_after_clash.rebase(&remote_sess_from_triage, &remote_sess_from_triage, true);
+        assert!(tri_second_clashes.is_empty());
+        assert!(
+            tri_second
+                .edits(&remote_sess_from_triage, true)
+                .action
+                .is_none()
+        );
+        assert_eq!(
+            tri_second
+                .edits(&remote_sess_from_triage, true)
+                .name
+                .as_deref(),
+            Some("tri-2")
+        );
+
+        let mut round_trip = AutomationDraft::of(&base_session);
+        round_trip.name = "renamed".to_string();
+        round_trip.triage_auto_start = true;
+        let (rt_merged, rt_clashes) = round_trip.rebase(&base_session, &base_session, true);
+        assert!(rt_clashes.is_empty());
+        assert!(rt_merged.edits(&base_session, true).action.is_none());
+        assert_eq!(
+            rt_merged.edits(&base_session, true).name.as_deref(),
+            Some("renamed")
+        );
+
+        let mut remote_manual = base_session.clone();
+        remote_manual.trigger = json!({ "type": "manual" });
+        let mut user_triage = AutomationDraft::of(&base_session);
+        user_triage.action_kind = Some(ActionKind::Triage);
+        let (invalid_merged, invalid_clashes) =
+            user_triage.rebase(&base_session, &remote_manual, true);
+        assert!(invalid_clashes.is_empty());
+        assert!(post_rebase_invalid_triage(&invalid_merged, &remote_manual).is_some());
+
+        let mut legacy_triage_cron = base_triage.clone();
+        legacy_triage_cron.trigger = json!({ "type": "cron", "expression": "0 9 * * 1" });
+        let mut legacy_rename = AutomationDraft::of(&legacy_triage_cron);
+        legacy_rename.name = "legacy-renamed".to_string();
+        assert!(post_rebase_invalid_triage(&legacy_rename, &legacy_triage_cron).is_none());
+
+        let mut zero_day_record = base_session.clone();
+        zero_day_record.guards = json!({ "overlapPolicy": "skip-if-running", "maxPerDay": 0 });
+        let mut overlap_only = AutomationDraft::of(&zero_day_record);
+        overlap_only.overlap_policy = "queue".to_string();
+        assert!(
+            overlap_only
+                .validate_for_save(Some(&zero_day_record), false)
+                .is_ok()
+        );
+        assert!(
+            overlap_only
+                .validate_for_save(Some(&zero_day_record), true)
+                .is_err()
+        );
     }
 }

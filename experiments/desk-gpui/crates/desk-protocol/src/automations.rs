@@ -289,26 +289,32 @@ impl AutomationGuardsConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_for_scope(true)
+    }
+
+    pub fn validate_for_scope(&self, include_extended: bool) -> Result<(), String> {
         if !AUTOMATION_OVERLAP_POLICIES.contains(&self.overlap_policy.as_str()) {
             return Err(format!(
                 "지원하지 않는 중복 실행 정책입니다: {}",
                 self.overlap_policy
             ));
         }
-        if let Some(n) = self.max_concurrent
-            && n < 1
-        {
-            return Err("동시 실행 상한은 1 이상이어야 합니다.".to_string());
-        }
-        if let Some(n) = self.max_per_day
-            && n < 1
-        {
-            return Err("하루 최대 실행 수는 1 이상이어야 합니다.".to_string());
-        }
-        if let Some(ref q) = self.quiet_hours
-            && (!is_valid_hhmm(&q.start) || !is_valid_hhmm(&q.end))
-        {
-            return Err("조용한 시간은 HH:MM 형식(00:00~23:59)이어야 합니다.".to_string());
+        if include_extended {
+            if let Some(n) = self.max_concurrent
+                && n < 1
+            {
+                return Err("동시 실행 상한은 1 이상이어야 합니다.".to_string());
+            }
+            if let Some(n) = self.max_per_day
+                && n < 1
+            {
+                return Err("하루 최대 실행 수는 1 이상이어야 합니다.".to_string());
+            }
+            if let Some(ref q) = self.quiet_hours
+                && (!is_valid_hhmm(&q.start) || !is_valid_hhmm(&q.end))
+            {
+                return Err("조용한 시간은 HH:MM 형식(00:00~23:59)이어야 합니다.".to_string());
+            }
         }
         Ok(())
     }
@@ -618,5 +624,13 @@ mod tests {
         assert!(updated.get("maxConcurrent").is_none());
         assert_eq!(updated["quietHours"]["futureQuiet"], json!(true));
         assert_eq!(updated["quietHours"]["start"], json!("23:00"));
+
+        let legacy_zero_day = AutomationGuardsConfig {
+            overlap_policy: "queue".to_string(),
+            max_per_day: Some(0),
+            ..Default::default()
+        };
+        assert!(legacy_zero_day.validate_for_scope(false).is_ok());
+        assert!(legacy_zero_day.validate_for_scope(true).is_err());
     }
 }
