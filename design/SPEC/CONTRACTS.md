@@ -687,7 +687,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 메시지, steer, interrupt, 도구 승인 질문의 응답, 메시지 큐는 CodeDen 그대로다. af를 부르지 않는다. 일반 Desk 세션의 워크트리 등록·보관·기간 정리·수동 삭제는 §49를 따른다.
 
-- **보관한 대화 보내기 거절과 진행 중 턴 종료 (`#2811`, `#2933`, `#3814`, `#3844`).** 보관한 대화에는 말을 보내지 못한다. `messages`, `steer`, `queue`, `compact`, `queue/:messageId/send-now`는 `pm`과 `orchestrator` 대화면 `409 role_session_archived`, 나머지는 `409 session_archived`이고 쓰기 0이다. `side-chat`은 역할과 관계없이 `409 session_archived`이고 쓰기 0이다. 보관을 자동으로 풀지 않는다. `interrupt`와 `stop`은 받는다. 부모 대화를 보관해도 작업 세션의 진행과 `확인`에서 답하기는 막지 않는다(§54.7). 답하는 중인 대화를 보관하면(`start-fresh`로 보관되는 때도 같다) 진행 중인(`running`, `starting`) 턴은 `interrupted`(`stopReason: "system_interrupted"`)로 끝나고 `queued` 턴은 건드리지 않는다.
+- **보관한 대화 보내기 거절과 진행 중 턴 종료 (`#2811`, `#2933`, `#3814`, `#3844`).** 보관한 대화에는 말을 보내지 못한다. `messages`, `steer`, `queue`, `compact`, `queue/:messageId/send-now`는 `pm`과 `orchestrator` 대화면 `409 role_session_archived`, 나머지는 `409 session_archived`이고 쓰기 0이다. `side-chat`은 역할과 관계없이 `409 session_archived`이고 쓰기 0이다. 보관을 자동으로 풀지 않는다. `interrupt`와 `stop`은 받는다. 부모 대화를 보관해도 작업 세션의 진행과 `확인`에서 답하기는 막지 않는다(§54.7). 답하는 중인 대화를 보관하면(`start-fresh`로 보관되는 때도 같다) 진행 중인(`running`, `starting`) 턴은 `interrupted`(`stopReason: "system_interrupted"`)로 끝나고 소유자(`owner`) 대기 `queued` 턴은 지우지 않고 남긴다(`#2817`). `queued_messages`도 남기고, 비사용자 대기 턴(`Host`, `resume_recovery` 등)은 `interrupted`(`stopReason: "system_interrupted"`)로 끝낸다. 보관을 풀어도, 그 뒤 새 말을 보내도, `stop`/`interrupt`를 불러도 남긴 말은 그대로 남고 자동으로 보내지 않는다. 사람이 하나씩 보내거나 지운다. 보관하지 않은 대화의 줄 선 말은 지금처럼 차례로 보낸다. 프로젝트 보관·복원 때도 같은 규칙으로 줄 서 있던 말을 남기고 자동 보내기를 막는다.
 
 - **바뀐 것이 없는 읽기 (`#3140`).** `GET /api/sessions`(`?ids=...` 포함), `GET /api/sessions/:id`, `GET /api/snapshot`은 범위 필터가 끝난 최종 응답 본문으로 `ETag`를 계산해 싣고, `Cache-Control: no-cache`(기존 `no-store`가 없으면)와 `Vary: Authorization, Cookie`(기존 토큰 보존)를 붙인다. `GET /api/sessions`와 `GET /api/sessions/:id`는 강한 태그(`"..."`), `GET /api/snapshot`은 시각(`generatedAt`)과 목록 판 번호(`afInboxVersion.revision`)를 뺀 약한 태그(`W/"..."`)다. 요청의 `If-None-Match`가 RFC 9110 약한 비교(쉼표 목록, `*` 포함)로 지금 값과 같으면 본문·`Content-Type`·`Content-Length` 없이 `ETag`·`Cache-Control`·`Vary`를 실어 `304`를 돌려준다. `Cache-Control: no-store` 응답과 오류 응답에는 `ETag`나 `304`를 붙이지 않는다. 이 헤더를 보내지 않은 요청의 응답 본문은 지금과 같다.
 
@@ -825,8 +825,9 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
   - **`publish`**: `af publish --run <run>`(§3.8). 헤드리스 호스트의 `publish` 전용 자격 경계는 §7.1을 그대로 따르며, 1차 공장의 GitHub 읽기(`gh`)는 사용자가 `gh auth login`을 해 둔 기계에서만 연다(H5; 미인증 시 `worker.reason = "gh_unauthenticated"`). 공장 루프가 스스로 하는 `gh` 쓰기는 감시를 켠 프로젝트의 되돌리기 PR 초안 생성(`gh pr revert --draft`) 하나다(§52.4, 2026-12-22 승인).
   - **`abort`**: `af abort --run <run> --cause user`(§3.5). 전역 또는 프로젝트 `kill switch`로 미발행 빌드를 멈출 때만 부른다. `--cause` 집합(`user|hold`, §3.5)은 넓히지 않는다.
   - **금지 동사.** **`af merge --expect`(§16.6, 사람 주체 전용 — 1차 자동 병합 금지, `autoMerge: true`는 `409 auto_merge_unavailable`)**, `continue`(특히 `--approve`), `spec approve`, `decision answer`, `pause`, `resume`, `hold`, `project`, `install`, `gc`, `review set`, `skill`·`stack` 쓰기 동사 등 위 다섯 종 밖의 모든 `af` 동사는 공장 루프가 부를 수 없다. 자동 병합은 3차(S12)에서 §16.6 별도 계약 개정 뒤에만 연다.
-- **공장 설정 검증과 거절.** PUT /api/projects/:id/autonomy와 PATCH /api/projects/:id의 limits(factoryLimits)와 tuning은 서버가 저장하고 적용하는 키만 받는다. 모르는 키나 지원하지 않는 키가 있으면 저장하지 않고 400 invalid_request로 거절한다. autoMerge: true는 프로젝트 모드와 호출 경로를 가리지 않고 409 auto_merge_unavailable로 거절한다. `limits.maxFixAttempts`는 기본값 `2`이며 `0..=2`(`MAX_FACTORY_FIX_ATTEMPTS = MAX_REVIEW_ROUNDS - 1`, `REVIEW.md` §1)만 허용하고, 명시 입력에서 `2`를 넘는 값이나 음수·비정수는 `400 invalid_request`로 거절한다(구형 저장 행의 `> 2` 값은 읽기 시 `2`로 클램프해 `limits` 없는 모드 변경을 막지 않는다). 감시 시간은 §52.2대로 limits.mainCiWatchSeconds(초) 하나만 쓴다.
+- **공장 설정 검증과 거절.** PUT /api/projects/:id/autonomy의 limits·tuning과 PATCH /api/projects/:id의 factoryLimits는 서버가 저장하고 적용하는 키만 받는다. `tuning`은 `PUT /api/projects/:id/autonomy` 전용이며 `PATCH /api/projects/:id`는 `tuning`을 `400 invalid_request`로 거절한다. `tuning`이 허용하는 키는 `spotCheckPercent`(`0..=100` 정수 또는 `null`)와 `learnFromReviews`(불리언 또는 `null`, 미설정 시 기본값 `true`)뿐이다. `learnFromReviews`가 `false`이면 공장 루프는 리뷰 지적에서 `factory_lessons`를 새로 기록하지 않고 새 `af start` 작업 문구에 `<lessons>`를 넣지 않는다(`true`이면 신뢰 항목의 리뷰 지적을 판정당 1회, 심각도 순으로 잊은 교훈을 제외한 뒤 최대 3건까지 순수 메시지 기준 중복 제거·마스킹해 프로젝트별 `factory_lessons`에 저장하고 최근 20건을 다음 작업 문구에 참고 데이터로 넣으며, 잊은 교훈은 다시 기록하지 않는다). 모르는 키나 지원하지 않는 키가 있으면 저장하지 않고 400 invalid_request로 거절한다. autoMerge: true는 프로젝트 모드와 호출 경로를 가리지 않고 409 auto_merge_unavailable로 거절한다. `limits.maxFixAttempts`는 기본값 `2`이며 `0..=2`(`MAX_FACTORY_FIX_ATTEMPTS = MAX_REVIEW_ROUNDS - 1`, `REVIEW.md` §1)만 허용하고, 명시 입력에서 `2`를 넘는 값이나 음수·비정수는 `400 invalid_request`로 거절한다(구형 저장 행의 `> 2` 값은 읽기 시 `2`로 클램프해 `limits` 없는 모드 변경을 막지 않는다). 감시 시간은 §52.2대로 limits.mainCiWatchSeconds(초) 하나만 쓴다.
 - **리뷰 자동 수정 루프와 항목 응답 (`#3254`).** PR 리뷰 검증이 서명된 리뷰 이력·체크포인트로 현재 PR·`head_sha`·실제 `git merge-base <base> <head>`와 일치하는 `changes_requested`를 반환하면, 패스 증명 파일이 없거나 CI가 실패 상태여도 이를 리뷰 거절로 판정한다(이전 `head_sha`·`merge_base`의 낡은 거절은 `stale_review_rejection` 오류를 기록하고 패스 증명 기반 경로로 떨어지지 않아 `fixAttempts`를 소비하지 않는다). `boot-hold`·`estop`·`kill switch`·보관 프로젝트나 일시 정지(`daily_budget`·`failures`·`regression`)가 없으면, `item.fixAttempts < effective_max_fix_attempts`(기본 `2`, 상한 `2`)일 때 `revise_requested` 이벤트를 기록해 `fixAttempts`만 `1` 올리고(수동 재시도 `retry_count`와 분리), 경로와 메시지를 모두 가리고 `</review_findings>`·줄바꿈을 중화한 리뷰 지적 사항(`<= 4,000`자)과 이전 PR 번호·`head_sha`를 `reviseFeedback`으로 저장해 다음 `StartRequest` 작업 문구에 포함한다. 이전 PR과 run ID는 `previousPrs`·`previousRuns`에 남기고(수동 `Retry`에서도 이전 run/PR을 기록하되 `reviseFeedback`은 지운다), `maxOpenPrs` 계산 시 닫히거나 병합되지 않은 `previousPrs`는 종결·보류 항목이어도 중복 없이 포함하며 재수정 면제는 `reviseFeedback`이 있고 자신의 `previousPrs` 중 열린 PR이 있을 때만 허용한다. 항목 누적 예산(`itemBudgetUsd`) 검사 시 `Building`·`Verifying`·`Ready`·`Queued` 전반에서 `previousRuns`와 현재 run 비용을 합산한다. `fixAttempts >= effective_max_fix_attempts`(`0` 설정 시 첫 회 즉시 포함)이거나 `human_review_required`이면 일시 정지 중이어도 즉시 `review_escalated`(`held`, 사유 `needs_human`)로 전환해 사람 확인 알림을 올린다. 일시 정지 중이고 수정 횟수가 남은 `Ready` 항목은 새 실행 없이 `Rereview`로 `ReadyToMerge`에서 내린다. `GET /api/projects/:id/factory`의 `items[]`/`held[]`, `GET /api/projects/:id/factory/items/:itemId`, `admit`·항목 제어 응답(`retry`/`dismiss`/`spec`), `spot-check`·`follow-ups` 및 구형 `update_factory_item_stage`의 `item`은 모두 프로젝트 유효 `maxFixAttempts`(`0..=2`), `fixAttempts`, `attempts`(기존 값이 없을 때만 `fixAttempts` 반영), `work_type`(기존 유지)·`workType`, `step`(`candidate`|`ignored`|`queued`|`building`|`publishing`|`gates`|`ci`|`ready`|`held`|`watching`|`merged`|`reverted`|`rejected`|`failed`)을 돌려준다. 기존 저장 행에 `fixAttempts`가 없으면 `0`으로 읽는다.
+- **비전 저장 이벤트와 대기열 자동 소비.** `PUT /api/projects/:id/vision`은 보관된 프로젝트(`archived_at IS NOT NULL`)를 `409 project_archived`로 거절하고, 파일 교체(`commit_file`)가 성공한 뒤 같은 트랜잭션에서 프로젝트 범위 `project.updated`(`{ "project": Project }`) 이벤트를 경로 변경 여부와 관계없이 1회 기록해 즉시 브로드캐스트한다. `POST /api/sessions/:id/queue`로 `queued_messages`에 적재된 메시지는 `drain_next_queued_turn` 실행 시 `turns` 대기 턴과 `created_at` 기준 FIFO(동률 시 `turns` 우선)로 승격·소비되며, 선두 행이 정책·권한·`effort`·비상 중지·자동화 일시중지(`scope_paused`/`project_paused`)·세션/프로젝트 보관·중지·보류(`held_state = 'held'`)·선행 보류·연결 끊긴 모바일 발신자 조건에 걸리면 뒤쪽 대기 턴을 먼저 실행하지 않고 보존한다. 승격된 참석(attended) 메시지는 `input.origin = "owner"`·`clientMessageId`·`turnEffortPatch`를 유지해 실행 전 hold 상태에서도 `GET /queue`와 편집·삭제·`send-now`에 그대로 노출되며, 턴 시작 시 `message.dequeued`와 `agent.item.completed`를 발행한다. 공백 전용 메시지와 기존 턴에 이미 존재하는 동일 `clientMessageId` 중복 행은 실행 없이 제거(`session.queue.deleted`)하고 다음 항목으로 진행한다. `clientMessageId`가 같지만 본문·인용·제외 메모리·자료 참조가 다른 행(`idempotency_key_conflict`) 및 잘못된 `quoteRefs`·`excludeMemoryIds` 메타데이터가 저장된 레거시 행도 실행하지 않고 `session.queue.deleted`로 제거한 뒤 다음 항목으로 진행한다.
 - **호출의 유일한 근거는 `board`.** 공장 루프는 직전 `af` 호출의 표준 출력이나 서버 DB 행을 근거로 다음 `af` 동사를 이어 부르지 않는다. 모든 쓰기 호출은 해당 pass에서 새로 읽은 `af status --board`의 **안정 필드**(§19; 진단 필드 금지)로 전제를 확인한 뒤 단발 멱등 호출로 낸다:
   1. `af start`: board에 같은 `origin`의 끝나지 않은 run과 `queued` 요청이 없고 `control.hold == null`일 때만 부른다. `--request-id`는 호출 전에 항목에 먼저 기록하고 재시도·복구 시 같은 값을 재사용한다(§3.4 멱등성, I2). 일시적 거절(`busy`, `on_hold`, `at_capacity`, §3.4)은 실패로 세지 않는다.
   2. `af publish`: board가 해당 run의 `desired == "done"`을 보이고 `prs[]`에 그 run의 PR이 없을 때만 부른다(I3; §3.8 멱등성). 종료 코드 0이나 워커 프로세스 종료는 완료가 아니다(§7.5 P3).
@@ -4647,6 +4648,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - **프로젝트의 답.** 읽기 전용 `GET /api/projects/:id/coding-workers`는 `{"selected", "workers":[{"provider","attached":B,"managed":B}], "dailyUnpricedRuns":{"limit","used"}}`다. `B`는 `{"state":"available","notice"}` 또는 위와 같은 `unavailable`이며 1–10을 사람의 시작 기준으로 본다. `notice`는 `null`이거나 시작한 뒤 사람이 할 일이다(요구사항 확인, 터미널에서 잇기). 화면은 이 값을 그대로 보이고 판정하지 않는다. 서버는 시작 요청에서 다시 판정한다. 이 API가 없는 옛 서버에서는 `afCodingDelegation`을 따른다.
 - 클라이언트는 쓸 수 없는 프로바이더를 숨기지 않고 `message`를 보인다. 다른 프로바이더를 대신 고르지 않는다.
 - 프로바이더 기록이 없는 진행 중 run은 `unrecorded_worker`가 이어받고 화면에 그 사실을 보인다. 끝난 run은 바꾸지 않는다.
+- PM 병렬 작업(`start_session`, `plan_slices`, `revise`, `approve`, `retry`, `dispatch`)도 모두 `select_coding_worker`를 탄다. 비활성 프로바이더는 `409 provider_disabled`, 등록되지 않은 id는 `400 unknown_provider`, 코딩 위임 능력이 없는 프로바이더는 `400 unsupported_af_coding_provider`(`missing: "attached"`)로 거절하고 `af start`를 0회 호출한다. 작업 세션(`desk_session`)이 MCP 도구 전송이 없는 프로바이더(`SkillTransport::Host`)로 턴을 결과 없이 마치면 `no_result` 대신 `needs_review` 이유 `provider_mcp_unsupported`를 보인다.
 - Desk의 선택은 허가가 아니다. 코어는 띄우기 직전에 켜짐, 주체, 고정 해시, 샌드박스, 실측 기록을 다시 본다.
 
 ### 53.4 코어 답과 기록 (`afdesk/10`)
@@ -4800,7 +4802,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 - `af providers --json`의 `start_authorities`에 `approved-plan`이 없으면 코어가 이 근거를 읽지 못하는 것이다. Desk는 인자를 보내지 않는다. 이때 `unattended_start`가 `any`인 프로바이더는 지금처럼 시작하고, 나머지는 `af_too_old`로 거절한다. `af start`와 프로바이더 프로세스는 0회다.
 - 그 run의 진행 루프 호출은 `ci`다. 자동으로 이어도 되는지는 §53.8의 약관 확인 뒤에 정한다. 그전에는 사람이 잇는다.
 - 약관이 이 시작을 사람의 시작으로 보는지는 확인하지 않았다(`[미확인]`). §53.8의 약관 확인에 이 항목을 넣는다. 이 규칙만으로 새로 열리는 프로바이더는 없다.
-- 구현하는 곳: 근거의 판정은 `#2630`이 §53.3의 선택 함수와 함께 배선한다. 코어의 인자와 답은 `#2606`이다. 그전까지 `af start`의 인자와 결과는 지금과 같다.
+- 구현하는 곳: PM 프로바이더 선택(`select_coding_worker`)은 `#2630`이 배선했다. 승인 근거의 `owner_start_required`/`start_authorities` 판정과 코어 인자·답은 `#2606`이 남았다. 그전까지 `af start`의 인자와 결과는 지금과 같다.
 
 ### 54.4 상태
 
@@ -4811,13 +4813,13 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 | `not_started` | 시작 전 | `plan_not_approved` |
 | `waiting` | 대기 | `dependency`, `slot`, `host_hold` |
 | `running` | 진행 중 | `null` |
-| `needs_review` | 확인 필요 | `result`, `question`, `send`, `send_check`, `no_result`, `start_unknown`, `run_needs_you`, `run_blocked` |
-| `paused` | 멈춤 | `user`, `estop`, `server_restarted`, `turn_interrupted` |
+| `needs_review` | 확인 필요 | `result`, `question`, `send`, `send_check`, `no_result`, `provider_mcp_unsupported`, `start_unknown`, `run_needs_you`, `run_blocked` |
+| `paused` | 멈춤 | `user`, `estop`, `server_restarted`, `turn_interrupted`, `provider_disabled`, `unknown_provider`, `unsupported_af_coding_provider`, `provider_not_selected` |
 | `failed` | 실패 | `turn_failed`, `start_failed`, `run_failed`, `cancelled`, `withdrawn` |
 | `done` | 완료 | `null` |
 
 - 판정 순서는 `done`, `failed`(되돌릴 수 없는 것), 열린 요청, `paused`, `running`, `waiting`, 나머지다. 멈춘 작업에 열린 요청이 있으면 `needs_review`다.
-- `no_result`는 턴이 끝났는데 결과도 질문도 없는 때다. 사용자가 직접 말하거나 `이어서`를 누른다.
+- `no_result`는 턴이 끝났는데 결과도 질문도 없는 때다. 사용자가 직접 말하거나 `이어서`를 누른다. `provider_mcp_unsupported`는 작업 세션의 프로바이더가 MCP 도구 전송을 지원하지 않아 `desk.session.work.submit_result`를 부를 수 없을 때 턴이 결과 없이 끝난 경우다.
 - `run_blocked`는 보드의 `card_state`가 `BLOCKED`(중단만 가능)인 때다. `card_state`가 `CANCELLED`인 작업은 `requests[].refused`가 있으면 `start_failed`(거절된 시작), 없으면 `cancelled`(취소)다.
 - 모르는 `status`나 `reason`을 받은 클라이언트는 `확인 필요`로 보인다.
 
@@ -4860,7 +4862,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 ### 54.7 멈춤, 재시작, 보관
 
-- `pause`는 작업 하나에만 걸린다. 도는 턴을 취소하고 다음 턴을 보내지 않는다. `checks` 작업은 `af pause`와 `af resume`을 사람의 조작으로 부른다. `resume`은 정지 중이면 `409 estop_active`다. 끝난 작업이면 둘 다 `409 task_already_done`이고 `af`를 부르지 않는다. `pause`, `resume`, 보관은 저장해 둔 보드가 아니라 새로 읽은 보드로 판정한다.
+- `pause`는 작업 하나에만 걸린다. 도는 턴을 취소하고 다음 턴을 보내지 않는다. `checks` 작업은 `af pause`와 `af resume`을 사람의 조작으로 부른다. `resume`은 정지 중이면 `409 estop_active`다. `canResume`이 `false`인 작업(예: `run_blocked`, `provider_mcp_unsupported`, 프로바이더 거절)은 `409`로 거절하며, 그 외 재개 불가 상태는 `409 work_task_not_resumable`이다. 끝난 작업이면 둘 다 `409 task_already_done`이고 `af`를 부르지 않는다. `pause`, `resume`, 보관은 저장해 둔 보드가 아니라 새로 읽은 보드로 판정한다.
 - 사용자가 작업 세션에 직접 말하면 멈춤이 풀린다. PM의 다음 턴 문맥에 그 말과 작업 상태가 들어간다.
 - 서버를 다시 켜면 `approved`인 작업은 남아서 계속 기다린다. 끊긴 턴은 `server_restarted`로 멈추고 자동으로 다시 돌리지 않는다. 시작한 작업에 세션을 하나 더 만들지 않는다. 표지가 꺼져 있으면 `approved`는 지금처럼 `withdrawn`이 된다.
 - 자리는 `af` run과 함께 센다(§16.7, 전체 8, 프로바이더 6). 턴이 도는 작업 세션만 자리를 차지한다. 사람을 기다리는 동안은 비운다.
@@ -4926,7 +4928,7 @@ CREATE INDEX completion_check_chains_active_pgid ON completion_check_chains(proj
 
 - 승인, 시작 근거, 한 번 시작, 사람만 완료, 정지, 발송 한 번은 Class A다. 표지를 끄면 새 시작과 새 턴이 0이고 이미 있는 행은 남는다.
 - 모델은 `pm_work_tasks_model`이다. 모델이 보지 않는 것: `estop_epoch` 재확인과 `af start` 사이의 짧은 틈(코어의 보류 검사가 받는다), 커넥터 상대편의 중복 처리, 자리 계산의 정확성(`swarm_board_model` 17b, `#2579`), 대화·작업 세션·프로젝트의 보관(§54.7, 실제 서버 시험이 받는다), 화면.
-- 아직 없는 것: 저장소에 파일을 쓰는 작업 세션(소유자 결정 대기), 승인한 작업의 자동 이어 가기(§53.8), `claude`·`codex` 밖의 작업자(`#2630`).
+- 아직 없는 것: 저장소에 파일을 쓰는 작업 세션(소유자 결정 대기), 승인한 작업의 자동 이어 가기(§53.8), 승인 근거의 `owner_start_required`/`start_authorities` 배선(§54.3, `#2606`). (`#2630` PM 프로바이더 선택 동등성은 배선됨.)
 - **D22 S0-Models 형식 검증 근거 (Option A, `#3727`, `b4aafd72c6`, `ADR-0041`).** `abort_model`(`d22_orchestration.rs`: 상태 `965`, 전이 `2,028`, 도달 `6/6`, 변이 `12/12`), `gates_model`(`d22_gates.rs`: 상태 `254`, 전이 `465`, 도달 `5/5`, 변이 `10/10`), `policy_model`(`d22_policy.rs`: 입력 `368,640`, 성질 `8/8`, 변이 `12/12`), `swarm_board_model`(`d22_board.rs`: 상태 `840`, 전이 `3,338`, 도달 `6/6`, 변이 `9/9`), `pm_work_tasks_model`(`d22_work_tasks.rs`: 상태 `1,541`, 전이 `3,711`, 도달 `6/6`, 변이 `10/10`) 5개 모델 모두 반례 `0`, 변이 검출 `53/53`(`100%`)이다.
 
 ---

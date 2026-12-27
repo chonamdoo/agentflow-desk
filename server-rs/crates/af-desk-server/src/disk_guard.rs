@@ -50,6 +50,7 @@ impl DiskGuard {
     }
 
     /// Overrides reported free bytes for deterministic guard tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_override_free_bytes(&self, bytes: Option<u64>) {
         let mut guard = self
             .override_free_bytes

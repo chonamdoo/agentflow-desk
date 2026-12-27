@@ -25,9 +25,9 @@ use serde_json::{Value, json};
 use crate::auth::try_decode_uri_component;
 use crate::batch1_context::db_error_response;
 use crate::chat_attachments::{
-    AttachmentError, PendingUploads, SavedChatAttachment,
-    register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
-    rehydrate_saved_attachments_from_body, stage_session_uploads, validate_chat_attachments,
+    AttachmentError, PendingUploads, register_saved_attachments_as_artifacts_on_db,
+    rehydrate_saved_attachments, rehydrate_saved_attachments_from_body, stage_session_uploads,
+    validate_chat_attachments,
 };
 use crate::event_hub::Batch4State;
 use crate::event_hub::sync_db_events_and_notify;
@@ -557,10 +557,7 @@ pub(crate) fn session_turn_error_response(
 }
 
 pub(super) fn agy_ro_conflict_err() -> DbError {
-    DbError::Conflict {
-        code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
-        message: crate::providers::agy_read_only_unavailable_message(),
-    }
+    crate::session_runner::agy_ro_conflict_db_error()
 }
 
 pub(crate) fn session_violates_agy_read_only(
@@ -569,31 +566,11 @@ pub(crate) fn session_violates_agy_read_only(
     session: &SessionRecord,
     provider_override: Option<&str>,
 ) -> bool {
-    let effective_provider = provider_override.unwrap_or(&session.provider);
-    let Ok(resolved_provider) = crate::providers::SupportedProvider::from_id(effective_provider)
-    else {
-        return false;
-    };
-    if crate::providers::read_only_supported(Some(data_dir), resolved_provider) {
-        return false;
-    }
-    let settings = af_desk_db::read_settings_json(data_dir);
-    let (enforced_autonomy, enforced_ask) =
-        crate::policy_shadow::evaluate_session_autonomy_on_db(db, &settings, session, None, None);
-    let permission = crate::providers::ResolvedPermission::from_session_policy(
-        session,
-        enforced_autonomy,
-        enforced_ask,
-    );
-    crate::providers::is_read_only_or_unattended_permission(
-        permission.profile(),
-        permission.policy(),
-    ) || crate::providers::is_agy_read_only_session_input(
+    crate::session_runner::session_violates_agy_read_only_for_provider(
+        db,
         data_dir,
-        effective_provider,
-        &session.role,
-        Some(enforced_autonomy.as_str()),
-        session.plan_mode,
+        session,
+        provider_override,
     )
 }
 
@@ -1923,33 +1900,39 @@ fn find_last_user_prompt(
     db: &DeskDb,
     session_id: &str,
     data_dir: &Path,
-) -> (
-    String,
-    Vec<SavedChatAttachment>,
-    crate::policy_shadow::TurnProvenance,
-) {
-    if let Ok(mut messages) = db.list_items(session_id) {
-        messages.retain(|rec| rec.item.get("kind").and_then(Value::as_str) == Some("user_message"));
-        let received_last = messages.iter().map(|rec| &rec.created_at).max();
-        for rec in messages.iter().rev() {
-            let attachments = rehydrate_saved_attachments_from_body(&rec.item, data_dir, Some(db));
-            if let Some(prompt) = extract_prompt_text(&rec.item) {
-                let sender = crate::policy_shadow::message_sender_db(
-                    db,
-                    session_id,
-                    &rec.turn_id,
-                    received_last == Some(&rec.created_at),
-                );
-                return (prompt, attachments, sender);
-            }
+) -> Result<(crate::restart_resume::ResumeInput, Option<String>), DbError> {
+    let mut messages = db.list_items(session_id)?;
+    let leftovers = db.archived_leftover_turn_ids(session_id)?;
+    let received_last = messages
+        .iter()
+        .filter(|rec| rec.item.get("kind").and_then(Value::as_str) == Some("user_message"))
+        .map(|rec| rec.created_at.clone())
+        .max();
+    messages.retain(|rec| {
+        rec.item.get("kind").and_then(Value::as_str) == Some("user_message")
+            && !leftovers.contains(&rec.turn_id)
+    });
+    for rec in messages.iter().rev() {
+        let attachments = rehydrate_saved_attachments_from_body(&rec.item, data_dir, Some(db));
+        if let Some(prompt) = extract_prompt_text(&rec.item) {
+            let sender = crate::policy_shadow::message_sender_db(
+                db,
+                session_id,
+                &rec.turn_id,
+                received_last.as_ref() == Some(&rec.created_at),
+            );
+            return Ok(((prompt, attachments, sender), Some(rec.turn_id.clone())));
         }
     }
-    (
-        "Continue the previous task.".to_string(),
-        Vec::new(),
-        crate::policy_shadow::get_last_turn_provenance_db(db, session_id)
-            .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest),
-    )
+    Ok((
+        (
+            "Continue the previous task.".to_string(),
+            Vec::new(),
+            crate::policy_shadow::get_last_turn_provenance_db(db, session_id)
+                .unwrap_or_else(crate::policy_shadow::TurnProvenance::narrowest),
+        ),
+        None,
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -2850,11 +2833,13 @@ pub async fn handle(
         });
         return Some(match outcome {
             Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
-            Err(err) => ctx.err(
-                match err.code.as_str() {
+            Err(err) => {
+                let status = match err.code.as_str() {
                     "plan_not_found" => StatusCode::NOT_FOUND,
                     "invalid_request"
                     | "invalid_params"
+                    | "provider_not_selected"
+                    | "unknown_provider"
                     | "unsupported_af_coding_provider"
                     | "composition_not_found"
                     | "composition_invalid"
@@ -2867,10 +2852,24 @@ pub async fn handle(
                     | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
-                },
-                &err.code,
-                &err.message,
-            ),
+                };
+                if let Some(missing) = err.missing.as_deref() {
+                    json_response_opts(
+                        status,
+                        &json!({
+                            "error": {
+                                "code": err.code,
+                                "message": err.message,
+                                "missing": missing,
+                            }
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                } else {
+                    ctx.err(status, &err.code, &err.message)
+                }
+            }
         });
     }
     if *method == Method::GET
@@ -2969,10 +2968,14 @@ pub async fn handle(
         });
         return Some(match outcome {
             Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
-            Err(err) => ctx.err(
-                match err.code.as_str() {
+            Err(err) => {
+                let status = match err.code.as_str() {
                     "plan_not_found" => StatusCode::NOT_FOUND,
-                    "invalid_request" | "invalid_slice_ref" => StatusCode::BAD_REQUEST,
+                    "invalid_request"
+                    | "invalid_slice_ref"
+                    | "provider_not_selected"
+                    | "unknown_provider"
+                    | "unsupported_af_coding_provider" => StatusCode::BAD_REQUEST,
                     "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
                     "af_board_unavailable"
                     | "boot_hold_active"
@@ -2981,10 +2984,24 @@ pub async fn handle(
                     | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
-                },
-                &err.code,
-                &err.message,
-            ),
+                };
+                if let Some(missing) = err.missing.as_deref() {
+                    json_response_opts(
+                        status,
+                        &json!({
+                            "error": {
+                                "code": err.code,
+                                "message": err.message,
+                                "missing": missing,
+                            }
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                } else {
+                    ctx.err(status, &err.code, &err.message)
+                }
+            }
         });
     }
     if *method == Method::POST
@@ -3052,9 +3069,12 @@ pub async fn handle(
         });
         return Some(match decision {
             Ok(result) => json_response_opts(StatusCode::OK, &result, ctx.csp_host, ctx.skip_csp),
-            Err(err) => ctx.err(
-                match err.code.as_str() {
+            Err(err) => {
+                let status = match err.code.as_str() {
                     "plan_not_found" => StatusCode::NOT_FOUND,
+                    "provider_not_selected"
+                    | "unknown_provider"
+                    | "unsupported_af_coding_provider" => StatusCode::BAD_REQUEST,
                     "estop_active" | "protected_path" => StatusCode::FORBIDDEN,
                     "af_board_unavailable"
                     | "boot_hold_active"
@@ -3063,10 +3083,24 @@ pub async fn handle(
                     | "scope_measurement_degraded" => StatusCode::SERVICE_UNAVAILABLE,
                     "db_error" => StatusCode::INTERNAL_SERVER_ERROR,
                     _ => StatusCode::CONFLICT,
-                },
-                &err.code,
-                &err.message,
-            ),
+                };
+                if let Some(missing) = err.missing.as_deref() {
+                    json_response_opts(
+                        status,
+                        &json!({
+                            "error": {
+                                "code": err.code,
+                                "message": err.message,
+                                "missing": missing,
+                            }
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                } else {
+                    ctx.err(status, &err.code, &err.message)
+                }
+            }
         });
     }
     let resolution_id = path
@@ -4323,12 +4357,14 @@ pub async fn handle(
                     let raw = crate::session_runner::resolve_raw_session_autonomy_on_db(
                         db, &settings, &current,
                     );
+                    let (fallback_prompt, fallback_turn_id) =
+                        find_last_user_prompt(db, &sid_c, &data_dir_for_rec)?;
                     let ((last_prompt, last_attachments, last_sender), recovery_source) =
                         crate::restart_resume::input_after_restart(
                             db,
                             &sid_c,
                             &data_dir_for_rec,
-                            find_last_user_prompt(db, &sid_c, &data_dir_for_rec),
+                            fallback_prompt,
                             extract_prompt_text,
                         )?;
                     let preview_stored_prov = if let Some((_, ref q_tid, _, _)) =
@@ -4413,9 +4449,11 @@ pub async fn handle(
                         current.project_id.as_deref(),
                     )?;
                     let val = match recovery_source {
-                        crate::restart_resume::RecoverySource::Unchanged => {
-                            db.resume_session_recovery(&sid_c)?
-                        }
+                        crate::restart_resume::RecoverySource::Unchanged => db
+                            .resume_session_recovery_for_turn(
+                                &sid_c,
+                                fallback_turn_id.as_deref(),
+                            )?,
                         crate::restart_resume::RecoverySource::Turn(source_turn_id) => {
                             db.resume_session_recovery_for_turn(&sid_c, source_turn_id.as_deref())?
                         }
@@ -6522,6 +6560,45 @@ fn queued_input(body: Value) -> Value {
     input
 }
 
+fn lift_queue_metadata(
+    body: &Value,
+    raw_input: &mut Value,
+    include_cmid: bool,
+) -> Result<(), DbError> {
+    let top_cmid = include_cmid
+        .then(|| {
+            body.get("clientMessageId")
+                .or_else(|| body.get("client_message_id"))
+                .cloned()
+        })
+        .flatten();
+    let top_quote_refs = body.get("quoteRefs").cloned();
+    let top_exclude_memory_ids = body.get("excludeMemoryIds").cloned();
+    if let Some(raw_quotes) = top_quote_refs.as_ref().filter(|v| !v.is_null()) {
+        af_desk_db::conversation_recall::parse_and_validate_quote_refs(raw_quotes)?;
+    }
+    if top_exclude_memory_ids.is_some() {
+        af_desk_db::approved_recall::parse_exclude_memory_ids(top_exclude_memory_ids.as_ref())?;
+    }
+    let has_metadata =
+        top_cmid.is_some() || top_quote_refs.is_some() || top_exclude_memory_ids.is_some();
+    if has_metadata && let Value::String(text) = raw_input.clone() {
+        *raw_input = json!({ "text": text });
+    }
+    if let Some(obj) = raw_input.as_object_mut() {
+        if let Some(cmid) = top_cmid {
+            obj.entry("clientMessageId".to_string()).or_insert(cmid);
+        }
+        if let Some(qr) = top_quote_refs {
+            obj.entry("quoteRefs".to_string()).or_insert(qr);
+        }
+        if let Some(ex) = top_exclude_memory_ids {
+            obj.entry("excludeMemoryIds".to_string()).or_insert(ex);
+        }
+    }
+    Ok(())
+}
+
 async fn handle_queue(
     method: &Method,
     sid: String,
@@ -6558,13 +6635,10 @@ async fn handle_queue(
             .get("sender")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        let top_client_message_id = body
-            .get("clientMessageId")
-            .or_else(|| body.get("client_message_id"))
-            .cloned();
+        let body_meta = body.clone();
         let mut raw_input = queued_input(body);
-        if let (Some(cmid), Some(obj)) = (top_client_message_id, raw_input.as_object_mut()) {
-            obj.entry("clientMessageId".to_string()).or_insert(cmid);
+        if let Err(err) = lift_queue_metadata(&body_meta, &mut raw_input, true) {
+            return Some(db_error_response(err, &b1));
         }
         if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&raw_input)
         {
@@ -6595,17 +6669,32 @@ async fn handle_queue(
             }
         };
         let data_dir_for_db = ctx.data_dir.to_path_buf();
+        let actor_for_quotes = ctx.actor.to_string();
+        let quote_scope = queue_recall_scope.clone();
         let sent_by = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
         let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
         let lock = ctx.state.session_lock(&sid);
         let _guard = lock.lock().await;
         let res = run_db(ctx.db, move |db| {
+            let mut input_checked = input;
+            if let Err(recall_err) =
+                crate::conversation_recall::validate_and_prepare_session_message_quotes_on_db(
+                    db,
+                    &data_dir_for_db,
+                    &actor_for_quotes,
+                    &quote_scope,
+                    &sid,
+                    &mut input_checked,
+                )
+            {
+                return Ok(Err(recall_err));
+            }
             let mut pending = saved_attachments;
             let new_ids = pending.artifact_ids();
             let mut added = false;
             let result = db.enqueue_session_message_with_sender(
                 &sid,
-                &input,
+                &input_checked,
                 sender.as_deref(),
                 &new_ids,
                 sender_device.as_ref(),
@@ -6630,14 +6719,14 @@ async fn handle_queue(
                     &saved_attachments,
                 );
             }
-            Ok(result)
+            Ok(Ok(result))
         })
         .await;
-        if res.is_ok() {
+        if matches!(res, Ok(Ok(_))) {
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         return Some(match res {
-            Ok((created, messages)) => json_response_opts(
+            Ok(Ok((created, messages))) => json_response_opts(
                 StatusCode::CREATED,
                 &json!({
                     "message": crate::held_queue::shape_queued_message_json(&created, is_owner),
@@ -6646,6 +6735,7 @@ async fn handle_queue(
                 ctx.csp_host,
                 ctx.skip_csp,
             ),
+            Ok(Err(recall_err)) => recall_err.into_response(ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
         });
     }
@@ -6681,14 +6771,21 @@ async fn handle_queue(
         let provider_update_peek = Arc::clone(&ctx.state.env.provider_update);
         let (peeked, rights) = match run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_peek)?;
-            if current.archived_at.is_some() || current.status == "archived" {
-                return Err(DbError::Conflict {
-                    code: if matches!(current.role.as_str(), "orchestrator" | "pm") {
+            if db.is_session_or_project_archived(&sid_peek)? {
+                let code = if current.archived_at.is_some()
+                    || current.status.eq_ignore_ascii_case("archived")
+                {
+                    if matches!(current.role.as_str(), "orchestrator" | "pm") {
                         "role_session_archived"
                     } else {
                         "session_archived"
-                    },
-                    message: format!("Session {sid_peek} is archived"),
+                    }
+                } else {
+                    "project_archived"
+                };
+                return Err(DbError::Conflict {
+                    code,
+                    message: format!("Session {sid_peek} or its project is archived"),
                 });
             }
             let queued = db.peek_queued_message(&sid_peek, &mid_peek)?;
@@ -6875,7 +6972,11 @@ async fn handle_queue(
             if let Err(err) = af_desk_db::write_sessions::reject_reserved_client_message_id(&body) {
                 return Some(db_error_response(err, &b1));
             }
+            let body_meta = body.clone();
             let mut raw_input = queued_input(body);
+            if let Err(err) = lift_queue_metadata(&body_meta, &mut raw_input, false) {
+                return Some(db_error_response(err, &b1));
+            }
             if let Err(resp) = accept_session_material(ctx, &mut raw_input, &sid).await {
                 return Some(*resp);
             }
@@ -6897,14 +6998,29 @@ async fn handle_queue(
                 }
             };
             let data_dir_for_db = ctx.data_dir.to_path_buf();
+            let actor_for_quotes = ctx.actor.to_string();
+            let quote_scope = queue_recall_scope.clone();
             let edited_id = mid_owned.clone();
             let res = run_db(ctx.db, move |db| {
+                let mut input_checked = input;
+                if let Err(recall_err) =
+                    crate::conversation_recall::validate_and_prepare_session_message_quotes_on_db(
+                        db,
+                        &data_dir_for_db,
+                        &actor_for_quotes,
+                        &quote_scope,
+                        &sid,
+                        &mut input_checked,
+                    )
+                {
+                    return Ok(Err(recall_err));
+                }
                 let mut pending = saved_attachments;
                 let new_ids = pending.artifact_ids();
                 let result = db.update_queued_message_with_publish(
                     &sid,
                     &mid_owned,
-                    &input,
+                    &input_checked,
                     &new_ids,
                     is_owner,
                     Some(&mut || pending.publish()),
@@ -6922,14 +7038,14 @@ async fn handle_queue(
                         &saved_attachments,
                     );
                 }
-                Ok(result)
+                Ok(Ok(result))
             })
             .await;
-            if res.is_ok() {
+            if matches!(res, Ok(Ok(_))) {
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             }
             return Some(match res {
-                Ok(messages) => {
+                Ok(Ok(messages)) => {
                     let Some(edited) = messages.iter().find(|message| message.id == edited_id)
                     else {
                         return Some(ctx.err(
@@ -6955,6 +7071,7 @@ async fn handle_queue(
                     ));
                     json_response_opts(StatusCode::OK, &response, ctx.csp_host, ctx.skip_csp)
                 }
+                Ok(Err(recall_err)) => recall_err.into_response(ctx.csp_host, ctx.skip_csp),
                 Err(err) => db_error_response(err, &b1),
             });
         }

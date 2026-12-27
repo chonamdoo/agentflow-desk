@@ -1,5 +1,7 @@
 package com.agentflow.mobile
 
+import kotlinx.collections.immutable.persistentListOf
+import com.agentflow.mobile.core.model.WorktreeConflictNotice
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.CardState
@@ -1514,5 +1516,67 @@ class ProjectSessionViewModelTest {
 
         vm.closeSession("sess-race")
         runCurrent()
+    }
+
+    @Test
+    fun overlapWarningRetriesAfterAFailureRefreshesAfterItsLifetimeAndStopsWithTheSession() = runTest(testDispatcher) {
+        var now = 1_000_000L
+        var calls = 0
+        var cancelled = 0
+        var answer: CompletableDeferred<Result<List<WorktreeConflictNotice>>>? = null
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(sessionId = sessionId, projectId = "p1", title = sessionId, status = "idle"),
+                    messages = emptyList<ProjectSessionMessage>().toImmutableList(),
+                ),
+            )
+
+            override suspend fun loadWorktreeConflicts(
+                projectId: String,
+                sessionId: String,
+            ): Result<List<WorktreeConflictNotice>> {
+                calls += 1
+                answer?.let { pending ->
+                    try {
+                        return pending.await()
+                    } finally {
+                        if (!pending.isCompleted) cancelled += 1
+                    }
+                }
+                if (calls == 1) return Result.failure(IllegalStateException("offline"))
+                return Result.success(listOf(WorktreeConflictNotice("s2", "other-$calls", false, persistentListOf("a.kt"), 1)))
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> =
+                error("unused")
+        }
+        val vm = ProjectSessionViewModel(repo, clockMs = { now })
+        fun nextPoll(elapsedMs: Long) {
+            now += elapsedMs
+            advanceTimeBy(5_001L)
+            runCurrent()
+        }
+
+        vm.openSession("s1")
+        runCurrent()
+        assertEquals(1, calls)
+        nextPoll(5_000L)
+        assertEquals(2, calls)
+        assertEquals("other-2", vm.state.value.worktreeConflicts.single().otherTitle)
+        nextPoll(5_000L)
+        assertEquals(2, calls)
+        nextPoll(20_000L)
+        assertEquals("other-3", vm.state.value.worktreeConflicts.single().otherTitle)
+
+        answer = CompletableDeferred()
+        nextPoll(20_000L)
+        assertEquals(4, calls)
+        vm.openSession("s3")
+        runCurrent()
+        assertEquals(1, cancelled)
+        vm.closeSession("s3")
+        runCurrent()
+        assertEquals(2, cancelled)
     }
 }

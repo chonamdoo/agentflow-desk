@@ -12,6 +12,7 @@ use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -71,6 +72,15 @@ impl Harness {
             spawn_server_with_isolated_discovery(config, discovery_home, discovery_bin, true)
                 .await
                 .expect("spawn server");
+        let fake_cli = root.join("fake-provider-cli.sh");
+        let script = "#!/bin/sh\n\
+            case \"$*\" in *--input-format*) ;; *) /bin/cat >/dev/null ;; esac\n\
+            printf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fake-auto-1\"}\\n'\n\
+            printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"fake-auto-1\",\"result\":\"ok\"}\\n'\n";
+        fs::write(&fake_cli, script).expect("write fake provider cli");
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake provider cli");
+        server.set_test_provider_bin(Some(fake_cli));
         Self {
             server,
             data_dir,

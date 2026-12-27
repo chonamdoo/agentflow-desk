@@ -188,19 +188,26 @@ fn request_message(
         }
         return Ok(read(own_sql, &source_turn)?);
     }
-    Ok(read(
+    let fallback_sql = format!(
         "SELECT COALESCE(i.turn_id, ''), i.data FROM items i \
          JOIN turns t ON t.session_id = i.session_id AND t.id = ?2 \
          WHERE i.session_id = ?1 AND i.kind = 'user_message' \
            AND t.kind = 'resume_recovery' AND i.created_at <= t.started_at \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM turns src \
+               WHERE src.session_id = i.session_id \
+                 AND src.id = i.turn_id \
+                 AND src.held_state = '{}' \
+           ) \
            AND (TRIM(COALESCE(json_extract(i.data, '$.input.text'), \
                               json_extract(i.data, '$.text'), \
                               json_extract(i.data, '$.content'), '')) <> '' \
              OR json_array_length(i.data, '$.input.attachments') > 0 \
              OR json_array_length(i.data, '$.attachments') > 0) \
          ORDER BY i.position DESC LIMIT 1",
-        turn_id,
-    )?)
+        crate::held_queue::HELD_STATE_ARCHIVED_LEFTOVER
+    );
+    Ok(read(&fallback_sql, turn_id)?)
 }
 
 impl DeskDb {

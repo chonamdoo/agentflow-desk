@@ -1226,6 +1226,7 @@ impl InstructionChannel {
 pub struct ModelPolicy {
     pub refresh: ModelRefreshPolicy,
     pub reasoning_effort: bool,
+    pub strict_live_effort_validation: bool,
     pub visual_decision: VisualDecisionSupport,
 }
 
