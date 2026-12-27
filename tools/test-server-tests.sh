@@ -2644,6 +2644,7 @@ SH
   esac
   lacks "$CALLS" "bypassenv server "
   has "$CALLS" "livedisc server 1"
+  reset_fixtures
   run_ok env \
     AFDESK_DISABLE_LIVE_MODEL_DISCOVERY="0" \
     AFDESK_TEST_PROVIDER_BIN="/host/bypass/cli" \
@@ -2653,6 +2654,7 @@ SH
     "${RUNNER_ENV[@]}" "${run[@]}" run
   lacks "$CALLS" "bypassenv server "
   has "$CALLS" "livedisc server 1"
+  lacks "$CALLS" "livedisc server 0"
 
   CASE="adapter file with multiple binary_name entries blocks all non-test binaries"
   reset_fixtures

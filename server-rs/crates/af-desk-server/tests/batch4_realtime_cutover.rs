@@ -706,6 +706,7 @@ async fn g4_real_interactive_pty_ws_session() {
     let mut cmd =
         af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env_clear()
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env("PATH", path_env)
         .env("HOME", &home_dir)
         .env("SHELL", "/bin/sh")
