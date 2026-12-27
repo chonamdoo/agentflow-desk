@@ -59,7 +59,7 @@ function HostAlertMuteActions({ kind }: { kind: MutableHostPressure }) {
         {t(open ? "hostResources.less" : "hostResources.more")}
       </button>
       {open && (
-        <fieldset className="flex min-w-0 flex-wrap items-center gap-[var(--s1u)]">
+        <fieldset className="flex min-w-0 basis-full flex-wrap items-center gap-[var(--s1u)]">
           <legend className="mb-[calc(var(--s1u)/2)] text-[length:var(--t-2xs)] text-[var(--fg3)]">
             {t("hostResources.hideHere")}
           </legend>

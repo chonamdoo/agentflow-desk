@@ -1,3 +1,4 @@
+import type { RateLimitWindow } from "@codeden/contracts";
 import { Link, useLocation } from "@tanstack/react-router";
 import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
 import { type ReactNode, useId, useState } from "react";
@@ -59,10 +60,23 @@ function Disclosure({
   );
 }
 
-function AccountLimits({ account, now }: { account: Account; now: number }) {
+function AccountLimits({
+  account,
+  windows,
+  now,
+}: {
+  account: Account;
+  windows: readonly RateLimitWindow[];
+  now: number;
+}) {
   const { t, lang } = useI18n();
   const entry = account.entry;
-  const periods = account.windows
+  const reached = entry?.state === "limited" || entry?.state === "restricted";
+  const readings =
+    reached && !account.signedOut
+      ? windows.filter((w) => w.provider === entry.provider && w.accountId === account.id)
+      : account.windows;
+  const periods = readings
     .filter((w) => w.windowId.trim() && quotaPeriod(w, lang).trim())
     .sort((a, b) => Number(isFiveHourWindow(b.windowId)) - Number(isFiveHourWindow(a.windowId)));
   if (!periods.length) {
@@ -165,7 +179,7 @@ function SubscriptionUsage() {
                 }
               >
                 <div className="space-y-[var(--s3u)] pb-[var(--s3u)] text-ui text-fg3 [overflow-wrap:anywhere]">
-                  <AccountLimits account={a} now={now} />
+                  <AccountLimits account={a} windows={data.windows} now={now} />
                 </div>
               </Disclosure>
             ))}

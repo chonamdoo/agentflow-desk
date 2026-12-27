@@ -188,8 +188,9 @@ test("PR 08 paired quota display on real af-desk-server without route mocking", 
 
     await page.goto(`${server.url}/settings/usage`);
     const usage = page.getByTestId("settings-usage");
-    await usage.getByRole("button", { name: "계정 알파" }).click();
-    await expect(usage).toContainText(leftThisWeek);
+    await expect(usage.getByText(leftThisWeek)).toBeVisible();
+    await usage.getByRole("button", { name: "계정 베타" }).click();
+    await expect(usage.getByText("이번 주 · 사용 제한 중")).toBeVisible();
 
     expect(pageErrors).toEqual([]);
   } finally {
