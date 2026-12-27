@@ -4,7 +4,7 @@ const sv=(port,label,source,projectId)=>({port,host:'localhost',url:`http://loca
 const SV3=[sv(4226,'sccache','agent'),sv(5173,'웹 개발 서버','project','prj_workout'),sv(3000,'로컬 API','host')]
 const SVS={'':SV3,none:[],many:[...SV3,sv(5174,'관리자 화면','project','prj_workout'),sv(6006,'부품 갤러리','project','prj_workout'),sv(8081,'앱 묶음 서버','project','prj_workout'),sv(4000,'동생들과 보는 요양원 비교표 미리보기','project','prj_family'),sv(4310,'테스트용 배포 서버','agent'),sv(9229,'디버거','agent'),sv(5432,'PostgreSQL','host'),sv(6379,'Redis','host'),sv(8080,'문서 서버','host')]}
 const SVK={project:['프로젝트','folder'],agent:['에이전트','spark'],host:['호스트','pc']},SVP={J05:'prj_workout',J17:'prj_family'}
-const hostR=()=>({...HOSTS[S.hk||''],...S.hx})
+const hostR=()=>({...HOSTS[S.hk||''],...(S.host==HL[0].id?{}:{hostName:hn()}),...S.hx})
 const hkind=h=>h.pressureKind||(h.diskLow?'disk':h.overloaded?'cpu':'')
 const gb=(b,u)=>(Math.round(b/u*10)/10).toLocaleString('ko-KR'),GIB=2**30,GB=1e9
 const josa=t=>{const c=String(t).trim().charCodeAt(String(t).trim().length-1)-44032;return c>=0&&c<11172&&c%28?'이':'가'}
