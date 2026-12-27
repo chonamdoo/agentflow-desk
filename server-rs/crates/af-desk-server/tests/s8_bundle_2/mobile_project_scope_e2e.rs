@@ -5604,6 +5604,24 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
             false,
         ),
         (
+            "inbox.updated",
+            Some(alpha),
+            json!({"item": {"projectId": "proj-alpha", "sessionId": bravo}}),
+            false,
+        ),
+        (
+            "inbox.updated",
+            Some(bravo),
+            json!({"item": {"projectId": "proj-alpha", "sessionId": alpha}}),
+            false,
+        ),
+        (
+            "inbox.updated",
+            Some(alpha),
+            json!({"sessionId": bravo}),
+            false,
+        ),
+        (
             "session.updated",
             Some(free),
             json!({"sessionId": free}),
