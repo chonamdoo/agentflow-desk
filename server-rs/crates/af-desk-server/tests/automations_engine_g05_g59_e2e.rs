@@ -2379,7 +2379,7 @@ async fn issue_2582_github_sync_baseline_diff_7_events_and_restart_idempotency()
             "author": "outsider",
             "authorAssociation": "none",
             "comments": 2,
-            "newComments": [{ "id": 9, "author": "outsider", "body": "evil", "createdAt": "2026-12-27T00:00:00Z", "url": "https://github.com/acme/demo/issues/1#issuecomment-9", "fromCodeden": false }]
+            "newComments": [{ "id": 9, "author": "outsider", "body": "evil", "createdAt": "2026-12-27T00:00:00Z", "url": "https://github.com/acme/demo/issues/1#issuecomment-9", "fromSelf": false }]
         }),
         json!({
             "number": 10,
@@ -3028,8 +3028,12 @@ if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
 fi
 if [ "$1" = "api" ]; then
   case "$2" in
+    graphql)
+      printf '{"data":{"repository":{"issues":{"nodes":[{"number":1,"authorAssociation":"OWNER"}]}}}}\n'
+      exit 0
+      ;;
     repos/acme/demo/issues*)
-      printf '[{"number":1,"author_association":"OWNER"}]\n'
+      printf '[{"number":1,"author_association":"OWNER"},{"number":99,"author_association":"NONE","pull_request":{"url":"https://api.github.com/repos/acme/demo/pulls/99"}}]\n'
       exit 0
       ;;
     repos/acme/demo/pulls*)
@@ -3065,7 +3069,7 @@ exit 2
 
     let (_detail, comments) = gh.view_issue_details(&repo, 1).await.expect("view issue");
     assert_eq!(comments.len(), 1);
-    assert_eq!(comments[0]["fromCodeden"], true);
+    assert_eq!(comments[0]["fromSelf"], true);
 
     let data_dir = root.join("data");
     let repo_dir = root.join("repo");
@@ -3623,7 +3627,262 @@ async fn issue_2582_r2_pm_reuse_turn_scoped_loop_guard_and_mobile_watch_toggle()
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{denied}");
 
+    let (st, denied_upsert) = send_req_with_bearer(
+        port,
+        "POST",
+        "/api/bots/watches",
+        &phone.session_token,
+        Some(&json!({
+            "botId": bot_b_id,
+            "watchId": "  w-proj-b  ",
+            "watchTarget": { "kind": "repo", "projectId": pid_a }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{denied_upsert}");
+
+    let bot_a = db
+        .create_bot(&json!({ "name": "BotA", "role": "monitor" }))
+        .expect("bot a");
+    let bot_a_id = bot_a["botId"].as_str().expect("bot a id").to_string();
+    let (st, denied_cross_bot) = send_req_with_bearer(
+        port,
+        "POST",
+        "/api/bots/watches",
+        &phone.session_token,
+        Some(&json!({
+            "botId": bot_a_id,
+            "watchId": " w-proj-b ",
+            "watchTarget": { "kind": "repo", "projectId": pid_a }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{denied_cross_bot}");
+
+    let intact = db
+        .list_bot_watch_cursors(Some(&bot_b_id))
+        .expect("list b")
+        .into_iter()
+        .find(|w| w["watchId"] == "w-proj-b")
+        .expect("w-proj-b intact");
+    assert_eq!(
+        intact
+            .pointer("/watermark/watchTarget/projectId")
+            .and_then(Value::as_str),
+        Some(pid_b.as_str())
+    );
+    assert_eq!(intact["watchDisabled"], false);
+
     let _ = state.shutdown_tx.send(true);
     srv_task.abort();
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn issue_2582_r3_regressions() {
+    let root = unique_temp_dir("2582-r3-gh-fallback");
+    let bin = root.join("fake-gh-rest.sh");
+    let script = r#"#!/bin/sh
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  printf '[{"number":1,"title":"Owner Issue","state":"OPEN","url":"https://github.com/acme/demo/issues/1","labels":[],"author":{"login":"owner"},"body":"b","comments":[],"createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-02T00:00:00Z","closedAt":null,"stateReason":null}]\n'
+  exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
+  echo "graphql unavailable" >&2
+  exit 1
+fi
+if [ "$1" = "api" ]; then
+  case "$2" in
+    repos/acme/demo/issues*)
+      printf '[{"number":1,"author_association":"MEMBER","pull_request":{"url":"https://api.github.com/repos/acme/demo/pulls/1"}},{"number":1,"author_association":"OWNER"}]\n'
+      exit 0
+      ;;
+  esac
+fi
+exit 2
+"#;
+    fs::write(&bin, script).expect("write rest fake gh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let gh = af_desk_server::factory::github_gh::GhCli::with_bin(bin);
+    let repo = af_desk_server::factory::ports::RepoRef::new("acme", "demo").expect("repo");
+    let issues = gh.sync_project_issues(&repo).await.expect("fallback sync");
+    assert_eq!(issues[0]["authorAssociation"], "owner");
+    let _ = fs::remove_dir_all(&root);
+
+    let all_comments: Vec<Value> = (3..=22)
+        .map(|id| json!({ "id": id, "fromSelf": false, "body": format!("c{id}") }))
+        .collect();
+    let (fresh, all_self) =
+        af_desk_server::routes_batch2::automations_github_qa::slice_new_issue_comments(
+            22,
+            19,
+            &all_comments,
+        )
+        .expect("19->22 slice");
+    assert!(!all_self);
+    let ids: Vec<i64> = fresh.iter().filter_map(|c| c["id"].as_i64()).collect();
+    assert_eq!(ids, vec![20, 21, 22]);
+    assert!(
+        af_desk_server::routes_batch2::automations_github_qa::slice_new_issue_comments(
+            50,
+            10,
+            &all_comments
+        )
+        .is_none(),
+        "delta > fetched cap must fail closed"
+    );
+
+    let (srv_root, _port, state, srv_task, pid) = start_test_server("2582-r3-db").await;
+    let db = Arc::clone(state.db.as_ref().expect("db"));
+    let base_issue = json!({
+        "number": 7,
+        "title": "Base {{{x}}}\u{200B}\u{E0041}",
+        "state": "open",
+        "url": "https://github.com/acme/demo/issues/7",
+        "labels": ["a"],
+        "author": "owner",
+        "authorAssociation": "owner",
+        "comments": 1,
+        "body": "ok"
+    });
+    db.sync_github_cache(&pid, &[base_issue.clone()], &[])
+        .expect("baseline");
+
+    let mut overwrite_issue = base_issue.clone();
+    overwrite_issue["labels"] = json!(["a", "b"]);
+    overwrite_issue["comments"] = json!(2);
+    db.upsert_github_issue(&pid, &overwrite_issue)
+        .expect("out-of-band upsert");
+
+    let cursor = db.head_seq().expect("cursor");
+    let mut long_labels: Vec<String> = (0..30).map(|i| format!("long-label-name-{i:02}")).collect();
+    long_labels.push("b".to_string());
+    let mut synced_next = base_issue.clone();
+    synced_next["labels"] = json!(long_labels);
+    synced_next["comments"] = json!(2);
+    synced_next["commentsUnverified"] = json!(true);
+    db.sync_github_cache(&pid, &[synced_next], &[])
+        .expect("next sync");
+    let evs = db
+        .list_events_in_range(cursor, db.head_seq().expect("head"), 50)
+        .expect("evs");
+    assert!(
+        evs.iter().all(|e| e.event_type != "issue.commented"),
+        "commentsUnverified must fail closed: {evs:?}"
+    );
+    let labeled = evs
+        .iter()
+        .find(|e| e.event_type == "issue.labeled")
+        .expect("out-of-band upsert must not swallow issue.labeled diff");
+    let dk = labeled.payload["dedupKey"].as_str().expect("dedupKey");
+    assert!(dk.starts_with('g'), "generation must lead dedupKey: {dk}");
+    let title = labeled.payload["issue"]["title"].as_str().expect("title");
+    assert!(!title.contains("{{"), "{title}");
+    assert!(!title.contains("}}"), "{title}");
+    assert!(!title.contains('\u{200B}'), "{title}");
+    assert!(!title.contains('\u{E0041}'), "{title}");
+
+    let sanitized_dk = af_desk_server::automation_engine::sanitize_automation_event_payload(
+        "issue.labeled",
+        &labeled.payload,
+    )["dedupKey"]
+        .as_str()
+        .expect("sanitized dk")
+        .to_string();
+    assert!(
+        sanitized_dk.starts_with(&format!("{}:", dk.split(':').next().unwrap_or(""))),
+        "truncated dedupKey must preserve leading generation: {sanitized_dk}"
+    );
+
+    let (pm, _) = db
+        .create_session(
+            &json!({
+                "projectId": pid,
+                "role": "pm",
+                "title": "Spoof PM"
+            }),
+            af_desk_db::UsageInitiatorKind::Owner,
+        )
+        .expect("pm");
+    let spoof = db
+        .append_session_turn_message(
+            &pm.id,
+            "message",
+            &json!({ "text": "spoof", "clientMessageId": "auto-run-fake" }),
+            TurnOrigin::Host,
+        )
+        .expect("spoof turn");
+    let spoof_tid = spoof["turnId"].as_str().expect("tid");
+    assert!(
+        !db.is_automation_run_turn(&pm.id, spoof_tid)
+            .expect("check spoof"),
+        "unmatched auto-run-fake clientMessageId must not suppress turn"
+    );
+
+    let watch_root = srv_root.join("watch-repo");
+    fs::create_dir_all(watch_root.join(".git")).expect("git dir");
+    let outside = srv_root.join("outside");
+    fs::create_dir_all(&outside).expect("outside");
+    fs::write(outside.join("secret.txt"), "top-secret").expect("secret");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, watch_root.join("sublink")).expect("dir symlink");
+        let pipe = watch_root.join("named-pipe");
+        let rc = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .expect("mkfifo");
+        assert!(rc.success());
+    }
+    let (watch_proj, _) = db
+        .create_project(
+            &json!({ "name": "SafeWatchProj", "path": watch_root.display().to_string() }),
+        )
+        .expect("watch proj");
+    let bot = db
+        .create_bot(&json!({ "name": "SafeWatchBot", "role": "monitor" }))
+        .expect("bot");
+    let bot_id = bot["botId"].as_str().expect("bot id").to_string();
+    db.upsert_bot_watch_cursor(&json!({
+        "botId": bot_id,
+        "watchId": "w-parent-sym",
+        "watchTarget": { "kind": "file", "projectId": watch_proj.id, "path": "sublink/secret.txt" }
+    }))
+    .expect("parent symlink watch");
+    db.upsert_bot_watch_cursor(&json!({
+        "botId": bot_id,
+        "watchId": "w-fifo",
+        "watchTarget": { "kind": "file", "projectId": watch_proj.id, "path": "named-pipe" }
+    }))
+    .expect("fifo watch");
+
+    let changed = af_desk_server::workflow_runtime::poll_bot_watch_targets(
+        &db,
+        &state.batch4_state,
+        af_desk_db::write::now_millis(),
+    )
+    .await
+    .expect("poll safe targets");
+    assert_eq!(changed, 0);
+    for wid in ["w-parent-sym", "w-fifo"] {
+        let cur = db
+            .list_bot_watch_cursors(Some(&bot_id))
+            .expect("cursors")
+            .into_iter()
+            .find(|w| w["watchId"] == wid)
+            .expect("cursor");
+        assert_eq!(cur["baselineRecorded"], false, "{wid}: {cur}");
+        assert!(
+            cur["consecutiveErrors"].as_i64().unwrap_or(0) >= 1,
+            "{wid}: {cur}"
+        );
+    }
+
+    let _ = state.shutdown_tx.send(true);
+    srv_task.abort();
+    let _ = fs::remove_dir_all(&srv_root);
 }

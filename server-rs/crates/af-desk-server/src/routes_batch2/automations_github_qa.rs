@@ -3136,9 +3136,6 @@ async fn handle_github(
             if !prev_comment_counts.is_empty() {
                 let mut fetched = 0usize;
                 for issue in &mut issues {
-                    if fetched >= 20 {
-                        break;
-                    }
                     let Some(num) = issue.get("number").and_then(Value::as_i64) else {
                         continue;
                     };
@@ -3147,31 +3144,34 @@ async fn handle_github(
                         continue;
                     };
                     if new_count > prev_count {
-                        fetched += 1;
-                        if let Ok((_detail, all_comments)) =
-                            gh.view_issue_details(&repo, num as u64).await
-                        {
-                            let skip_n = usize::try_from(prev_count.max(0)).unwrap_or(0);
-                            let mut fresh: Vec<Value> = if all_comments.len() > skip_n {
-                                all_comments.into_iter().skip(skip_n).collect()
-                            } else {
-                                let delta = usize::try_from((new_count - prev_count).max(0))
-                                    .unwrap_or(0)
-                                    .min(all_comments.len());
-                                all_comments
-                                    .into_iter()
-                                    .rev()
-                                    .take(delta)
-                                    .collect::<Vec<_>>()
-                                    .into_iter()
-                                    .rev()
-                                    .collect()
-                            };
-                            if fresh.len() > 10 {
-                                fresh = fresh[fresh.len() - 10..].to_vec();
-                            }
+                        if fetched >= 20 {
                             if let Some(obj) = issue.as_object_mut() {
-                                obj.insert("newComments".into(), Value::Array(fresh));
+                                obj.insert("commentsUnverified".into(), json!(true));
+                            }
+                            continue;
+                        }
+                        fetched += 1;
+                        match gh.view_issue_details(&repo, num as u64).await {
+                            Ok((_detail, all_comments)) => {
+                                let Some((non_self, all_self)) =
+                                    slice_new_issue_comments(new_count, prev_count, &all_comments)
+                                else {
+                                    if let Some(obj) = issue.as_object_mut() {
+                                        obj.insert("commentsUnverified".into(), json!(true));
+                                    }
+                                    continue;
+                                };
+                                if let Some(obj) = issue.as_object_mut() {
+                                    obj.insert("newComments".into(), Value::Array(non_self));
+                                    if all_self {
+                                        obj.insert("allCommentsSelf".into(), json!(true));
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(obj) = issue.as_object_mut() {
+                                    obj.insert("commentsUnverified".into(), json!(true));
+                                }
                             }
                         }
                     }
@@ -4789,6 +4789,30 @@ fn read_remote_image(
         return Err(RemoteImageFailure::too_large());
     }
     Ok((content_type, response.body))
+}
+
+pub fn slice_new_issue_comments(
+    new_count: i64,
+    prev_count: i64,
+    all_comments: &[Value],
+) -> Option<(Vec<Value>, bool)> {
+    let delta = usize::try_from(new_count.checked_sub(prev_count)?).ok()?;
+    if delta == 0 || delta > all_comments.len() {
+        return None;
+    }
+    let fresh_slice = &all_comments[all_comments.len() - delta..];
+    let all_self = fresh_slice
+        .iter()
+        .all(|c| c.get("fromSelf").and_then(Value::as_bool) == Some(true));
+    let mut non_self: Vec<Value> = fresh_slice
+        .iter()
+        .filter(|c| c.get("fromSelf").and_then(Value::as_bool) != Some(true))
+        .cloned()
+        .collect();
+    if non_self.len() > 10 {
+        non_self = non_self[non_self.len() - 10..].to_vec();
+    }
+    Some((non_self, all_self))
 }
 
 #[cfg(test)]

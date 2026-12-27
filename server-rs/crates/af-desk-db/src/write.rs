@@ -2454,22 +2454,18 @@ impl DeskDb {
         session_id: &str,
     ) -> Result<Option<String>, DbError> {
         self.with_conn(|conn| {
+            let sql = format!(
+                "SELECT r.automation_id
+                 FROM automation_runs r
+                 JOIN sessions s ON s.id = r.session_id
+                 WHERE r.session_id = ?1
+                   AND {}
+                 ORDER BY r.started_at DESC
+                 LIMIT 1",
+                automation_run_owns_session_sql("s")
+            );
             let val: Option<String> = conn
-                .query_row(
-                    "SELECT r.automation_id
-                     FROM automation_runs r
-                     JOIN sessions s ON s.id = r.session_id
-                     WHERE r.session_id = ?1
-                       AND (
-                         s.role NOT IN ('pm', 'orchestrator')
-                         OR COALESCE(json_extract(s.started_by, '$.kind'), '') = 'automation'
-                         OR COALESCE(json_extract(s.start_meta, '$.automationRunOwned'), 0) = 1
-                       )
-                     ORDER BY r.started_at DESC
-                     LIMIT 1",
-                    [session_id],
-                    |r| r.get(0),
-                )
+                .query_row(&sql, [session_id], |r| r.get(0))
                 .optional()?;
             Ok(val)
         })
@@ -2871,26 +2867,24 @@ impl DeskDb {
     pub fn is_automation_run_session(&self, session_id: &str) -> Result<bool, DbError> {
         let sid = session_id.to_string();
         self.with_conn(|conn| {
-            let found: Option<i64> = conn
-                .query_row(
-                    "SELECT 1
-                     FROM sessions s
-                     WHERE s.id = ?1
-                       AND (
-                         COALESCE(json_extract(s.started_by, '$.kind'), '') = 'automation'
-                         OR COALESCE(json_extract(s.start_meta, '$.automationRunOwned'), 0) = 1
-                         OR (
-                           s.role NOT IN ('pm', 'orchestrator')
-                           AND EXISTS (
-                             SELECT 1 FROM automation_runs r WHERE r.session_id = s.id
-                           )
-                         )
+            let sql = format!(
+                "SELECT 1
+                 FROM sessions s
+                 WHERE s.id = ?1
+                   AND (
+                     COALESCE(json_extract(s.started_by, '$.kind'), '') = 'automation'
+                     OR COALESCE(json_extract(s.start_meta, '$.automationRunOwned'), 0) = 1
+                     OR (
+                       {}
+                       AND EXISTS (
+                         SELECT 1 FROM automation_runs r WHERE r.session_id = s.id
                        )
-                     LIMIT 1",
-                    [&sid],
-                    |r| r.get(0),
-                )
-                .optional()?;
+                     )
+                   )
+                 LIMIT 1",
+                automation_run_owns_session_sql("s")
+            );
+            let found: Option<i64> = conn.query_row(&sql, [&sid], |r| r.get(0)).optional()?;
             Ok(found.is_some())
         })
     }
@@ -2904,12 +2898,16 @@ impl DeskDb {
         self.with_conn(|conn| {
             let found: Option<i64> = conn
                 .query_row(
-                    "SELECT 1 FROM items
-                     WHERE session_id = ?1
-                       AND turn_id = ?2
-                       AND kind = 'user_message'
-                       AND json_valid(data)
-                       AND json_extract(data, '$.clientMessageId') LIKE 'auto-run-%'
+                    "SELECT 1 FROM items i
+                     WHERE i.session_id = ?1
+                       AND i.turn_id = ?2
+                       AND i.kind = 'user_message'
+                       AND json_valid(i.data)
+                       AND EXISTS (
+                         SELECT 1 FROM automation_runs r
+                         WHERE r.session_id = i.session_id
+                           AND json_extract(i.data, '$.clientMessageId') = 'auto-run-' || r.id
+                       )
                      LIMIT 1",
                     params![sid, tid],
                     |r| r.get(0),
@@ -3551,38 +3549,116 @@ fn event_safe_pr_json(pr: &Value, untrusted: bool) -> Value {
     out
 }
 
-fn build_automation_baseline_json(issues: &[Value], prs: &[Value]) -> Value {
-    let mut iss_map = serde_json::Map::new();
-    for issue in issues {
-        let Some(num) = issue["number"].as_i64() else {
-            continue;
-        };
-        let labels = issue.get("labels").cloned().unwrap_or_else(|| json!([]));
-        let comments = issue.get("comments").and_then(Value::as_i64).unwrap_or(0);
-        iss_map.insert(
-            num.to_string(),
-            json!({ "labels": labels, "comments": comments }),
-        );
+pub fn automation_run_owns_session_sql(session_alias: &str) -> String {
+    format!(
+        "({session_alias}.role NOT IN ('pm', 'orchestrator') \
+         OR COALESCE(json_extract({session_alias}.started_by, '$.kind'), '') = 'automation' \
+         OR COALESCE(json_extract({session_alias}.start_meta, '$.automationRunOwned'), 0) = 1)"
+    )
+}
+
+fn neutralize_event_template_delimiters(raw: &str) -> String {
+    let mut out = raw.to_string();
+    while out.contains("{{") || out.contains("}}") {
+        out = out.replace("{{", "{ {").replace("}}", "} }");
     }
-    let mut pr_map = serde_json::Map::new();
-    for pr in prs {
-        let Some(num) = pr["number"].as_i64() else {
+    out
+}
+
+fn is_invisible_or_bidi_event_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202F}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+fn sanitize_event_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for esc in chars.by_ref() {
+                    if ('@'..='~').contains(&esc) {
+                        break;
+                    }
+                }
+            }
             continue;
-        };
-        let state = pr.get("state").and_then(Value::as_str).unwrap_or("open");
-        let head_sha = pr.get("headSha").cloned().unwrap_or(Value::Null);
-        let failing = pr.get("checks").is_some_and(pr_checks_are_failing);
-        let mut entry = json!({
-            "state": state,
-            "headSha": head_sha,
-            "checks": { "state": if failing { "failure" } else { "success" }, "failed": i64::from(failing) },
-        });
-        if let Some(rr) = pr.get("requestedReviewers") {
-            entry["requestedReviewers"] = rr.clone();
         }
-        pr_map.insert(num.to_string(), entry);
+        let is_ctrl = ch.is_control() && !matches!(ch, '\n' | '\t');
+        if is_invisible_or_bidi_event_char(ch) || is_ctrl {
+            continue;
+        }
+        out.push(ch);
     }
-    json!({ "issues": Value::Object(iss_map), "prs": Value::Object(pr_map) })
+    neutralize_event_template_delimiters(&out)
+}
+
+fn sanitize_event_text_value(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            *s = sanitize_event_string(s);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_event_text_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                sanitize_event_text_value(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_issue_baseline_entry(issue: &Value) -> Value {
+    let labels = normalize_github_labels(issue.get("labels"));
+    let comments = issue
+        .get("comments")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    json!({ "labels": labels, "comments": comments })
+}
+
+fn build_pr_baseline_entry(pr: &Value, prev: Option<&Value>) -> Value {
+    let incoming_state =
+        normalize_github_pr_state(str_f(pr, "state"), pr["isDraft"].as_bool().unwrap_or(false));
+    let prev_state = prev.and_then(|p| p.get("state").and_then(Value::as_str));
+    let state = if prev_state == Some("merged") {
+        "merged"
+    } else {
+        incoming_state
+    };
+    let head_sha = str_f(pr, "headSha")
+        .or_else(|| str_f(pr, "headRefOid"))
+        .map(|s| Value::String(s.to_string()))
+        .or_else(|| prev.and_then(|p| p.get("headSha").cloned()))
+        .unwrap_or(Value::Null);
+    let checks_norm = normalize_github_checks_summary(pr.get("checks"));
+    let failing = pr_checks_are_failing(&checks_norm);
+    let mut entry = json!({
+        "state": state,
+        "headSha": head_sha,
+        "checks": { "state": if failing { "failure" } else { "success" }, "failed": i64::from(failing) },
+    });
+    if let Some(rr) = pr.get("requestedReviewers").filter(|v| !v.is_null()) {
+        entry["requestedReviewers"] = rr.clone();
+    } else if let Some(prev_rr) = prev.and_then(|p| p.get("requestedReviewers")) {
+        entry["requestedReviewers"] = prev_rr.clone();
+    }
+    entry
 }
 
 fn baseline_maps_from_json(raw: &Value) -> (HashMap<i64, Value>, HashMap<i64, Value>) {
@@ -3644,9 +3720,10 @@ fn emit_github_diff_events_on_tx(
         };
         match snap.prev_issues.get(&num) {
             None => {
-                let payload = attach_meta(json!({
+                let mut payload = attach_meta(json!({
                     "dedupKey": format!("issue.opened:{project_id}:{num}"),
                 }));
+                sanitize_event_text_value(&mut payload);
                 append_event_on_conn(tx, None, "issue.opened", &payload)?;
             }
             Some(prev) => {
@@ -3666,52 +3743,53 @@ fn emit_github_diff_events_on_tx(
                     .collect();
                 if !added.is_empty() {
                     added.sort();
-                    let payload = attach_meta(json!({
+                    let mut payload = attach_meta(json!({
                         "added": added,
                         "dedupKey": format!(
-                            "issue.labeled:{project_id}:{num}:{}:g{seq_gen}",
+                            "g{seq_gen}:issue.labeled:{project_id}:{num}:{}",
                             added.join(",")
                         ),
                     }));
+                    sanitize_event_text_value(&mut payload);
                     append_event_on_conn(tx, None, "issue.labeled", &payload)?;
                 }
                 let prev_comments = prev.get("comments").and_then(Value::as_i64).unwrap_or(0);
                 if new_comments > prev_comments {
-                    let raw_new_comments = raw_issue.get("newComments").and_then(Value::as_array);
-                    let all_from_self = raw_new_comments.is_some_and(|arr| {
-                        !arr.is_empty()
-                            && arr.iter().all(|c| {
-                                c.get("fromCodeden").and_then(Value::as_bool) == Some(true)
+                    let unverified = raw_issue
+                        .get("commentsUnverified")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let all_comments_self = raw_issue
+                        .get("allCommentsSelf")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !unverified && !all_comments_self {
+                        let non_self: Vec<Value> = raw_issue
+                            .get("newComments")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter(|c| c.get("fromSelf").and_then(Value::as_bool) != Some(true))
+                            .map(|c| {
+                                let c_assoc = normalized_incoming_assoc(c);
+                                let c_trusted = is_trusted_github_author_assoc(c_assoc.as_deref());
+                                let mut cm = c.clone();
+                                if !c_trusted && let Some(obj) = cm.as_object_mut() {
+                                    obj.remove("body");
+                                }
+                                cm
                             })
-                    });
-                    if !all_from_self {
-                        let comments_payload = raw_new_comments
-                            .map(|arr| {
-                                Value::Array(
-                                    arr.iter()
-                                        .filter(|c| {
-                                            c.get("fromCodeden").and_then(Value::as_bool)
-                                                != Some(true)
-                                        })
-                                        .map(|c| {
-                                            let c_assoc = normalized_incoming_assoc(c);
-                                            let c_trusted =
-                                                is_trusted_github_author_assoc(c_assoc.as_deref());
-                                            let mut cm = c.clone();
-                                            if !c_trusted && let Some(obj) = cm.as_object_mut() {
-                                                obj.remove("body");
-                                            }
-                                            cm
-                                        })
-                                        .collect(),
-                                )
-                            })
-                            .unwrap_or_else(|| json!([]));
-                        let payload = attach_meta(json!({
-                            "comments": comments_payload,
-                            "dedupKey": format!("issue.commented:{project_id}:{num}:{new_comments}:g{seq_gen}"),
-                        }));
-                        append_event_on_conn(tx, None, "issue.commented", &payload)?;
+                            .collect();
+                        if !non_self.is_empty() {
+                            let mut payload = attach_meta(json!({
+                                "comments": Value::Array(non_self),
+                                "dedupKey": format!(
+                                    "g{seq_gen}:issue.commented:{project_id}:{num}:{new_comments}"
+                                ),
+                            }));
+                            sanitize_event_text_value(&mut payload);
+                            append_event_on_conn(tx, None, "issue.commented", &payload)?;
+                        }
                     }
                 }
             }
@@ -3747,16 +3825,18 @@ fn emit_github_diff_events_on_tx(
         };
         let prev = snap.prev_prs.get(&num);
         if prev.is_none() && new_state != "merged" {
-            let payload = attach_meta(json!({
+            let mut payload = attach_meta(json!({
                 "dedupKey": format!("pr.opened:{project_id}:{num}"),
             }));
+            sanitize_event_text_value(&mut payload);
             append_event_on_conn(tx, None, "pr.opened", &payload)?;
         }
         let prev_state = prev.and_then(|p| p.get("state").and_then(Value::as_str));
         if new_state == "merged" && prev_state != Some("merged") {
-            let payload = attach_meta(json!({
+            let mut payload = attach_meta(json!({
                 "dedupKey": format!("pr.merged:{project_id}:{num}"),
             }));
+            sanitize_event_text_value(&mut payload);
             append_event_on_conn(tx, None, "pr.merged", &payload)?;
         }
         let prev_failing = prev
@@ -3766,9 +3846,10 @@ fn emit_github_diff_events_on_tx(
             .and_then(|p| p.get("headSha").and_then(Value::as_str))
             .unwrap_or("");
         if new_failing && (!prev_failing || (!new_head.is_empty() && new_head != prev_head)) {
-            let payload = attach_meta(json!({
-                "dedupKey": format!("pr.checks_failed:{project_id}:{num}:{new_head}:g{seq_gen}"),
+            let mut payload = attach_meta(json!({
+                "dedupKey": format!("g{seq_gen}:pr.checks_failed:{project_id}:{num}:{new_head}"),
             }));
+            sanitize_event_text_value(&mut payload);
             append_event_on_conn(tx, None, "pr.checks_failed", &payload)?;
         }
         if let Some(new_reviewers) = normalize_reviewers_vec(raw_pr.get("requestedReviewers")) {
@@ -3782,13 +3863,14 @@ fn emit_github_diff_events_on_tx(
                 .collect();
             if !added.is_empty() {
                 added.sort();
-                let payload = attach_meta(json!({
+                let mut payload = attach_meta(json!({
                     "reviewers": added,
                     "dedupKey": format!(
-                        "pr.review_requested:{project_id}:{num}:{}:g{seq_gen}",
+                        "g{seq_gen}:pr.review_requested:{project_id}:{num}:{}",
                         added.join(",")
                     ),
                 }));
+                sanitize_event_text_value(&mut payload);
                 append_event_on_conn(tx, None, "pr.review_requested", &payload)?;
             }
         }
@@ -4041,11 +4123,30 @@ impl DeskDb {
                     }
                     upsert_github_pr_tx(tx, project_id, pr, &now)?;
                 }
-                let saved_issues = list_github_issues_on_conn(tx, project_id)?;
-                let saved_prs = list_github_prs_on_conn(tx, project_id)?;
+                let mut next_baseline_issues = serde_json::Map::new();
+                for (num, v) in &prev_issues {
+                    next_baseline_issues.insert(num.to_string(), v.clone());
+                }
+                for (&num, issue) in &incoming_issues {
+                    next_baseline_issues
+                        .insert(num.to_string(), build_issue_baseline_entry(issue));
+                }
+                let mut next_baseline_prs = serde_json::Map::new();
+                for (num, v) in &prev_prs {
+                    next_baseline_prs.insert(num.to_string(), v.clone());
+                }
+                for (&num, pr) in &incoming_prs {
+                    next_baseline_prs.insert(
+                        num.to_string(),
+                        build_pr_baseline_entry(pr, prev_prs.get(&num)),
+                    );
+                }
                 etags_obj.insert(
                     "_automationBaseline".to_string(),
-                    build_automation_baseline_json(&saved_issues, &saved_prs),
+                    json!({
+                        "issues": Value::Object(next_baseline_issues),
+                        "prs": Value::Object(next_baseline_prs),
+                    }),
                 );
                 let etags_json = serde_json::to_string(&Value::Object(etags_obj))?;
                 tx.execute(

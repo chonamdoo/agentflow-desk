@@ -297,10 +297,7 @@ fn normalize_pr_json(item: &Value) -> Option<Value> {
 
 pub fn is_self_posted_comment_body(body: &str) -> bool {
     let lc = body.to_ascii_lowercase();
-    lc.contains("<!-- afdesk-")
-        || lc.contains("<!-- af-desk-")
-        || lc.contains("<!-- agentflow-")
-        || lc.contains("<!-- codeden")
+    lc.contains("<!-- afdesk-") || lc.contains("<!-- af-desk-") || lc.contains("<!-- agentflow-")
 }
 
 fn parse_issue_comments_with_mode(
@@ -349,7 +346,7 @@ fn parse_issue_comments_with_mode(
                 "body": body,
                 "createdAt": created_at,
                 "url": url,
-                "fromCodeden": is_self_posted_comment_body(body),
+                "fromSelf": is_self_posted_comment_body(body),
             });
             if let Some(a) = assoc {
                 obj["authorAssociation"] = Value::String(a);
@@ -606,6 +603,33 @@ impl GhCli {
         if repo.validate().is_err() {
             return std::collections::HashMap::new();
         }
+        if endpoint == "issues" {
+            let query = "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){issues(first:100,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{number authorAssociation}}}}";
+            let q_arg = format!("query={query}");
+            let o_arg = format!("owner={}", repo.owner);
+            let n_arg = format!("name={}", repo.name);
+            if let Ok(raw) = self
+                .run_gh_json(
+                    &["api", "graphql", "-f", &q_arg, "-f", &o_arg, "-f", &n_arg],
+                    "gh api graphql",
+                )
+                .await
+                && let Some(nodes) = raw
+                    .pointer("/data/repository/issues/nodes")
+                    .and_then(Value::as_array)
+            {
+                let mut out = std::collections::HashMap::new();
+                for item in nodes {
+                    if let (Some(num), Some(assoc)) = (
+                        item.get("number").and_then(Value::as_i64),
+                        normalize_author_association(item),
+                    ) {
+                        out.insert(num, assoc);
+                    }
+                }
+                return out;
+            }
+        }
         let path = format!("repos/{}/{endpoint}?state=all&per_page=100", repo.slug());
         let Ok(raw) = self.run_gh_json(&["api", &path], "gh api").await else {
             return std::collections::HashMap::new();
@@ -615,6 +639,9 @@ impl GhCli {
         };
         let mut out = std::collections::HashMap::new();
         for item in arr {
+            if endpoint == "issues" && item.get("pull_request").is_some() {
+                continue;
+            }
             if let (Some(num), Some(assoc)) = (
                 item.get("number").and_then(Value::as_i64),
                 normalize_author_association(item),

@@ -4624,11 +4624,11 @@ fn sanitize_issue_event_payload(event_type: &str, payload: &Value) -> Value {
             .into_iter()
             .flatten()
             .take(10)
-            .filter(|c| c.get("fromCodeden").and_then(Value::as_bool) != Some(true))
+            .filter(|c| c.get("fromSelf").and_then(Value::as_bool) != Some(true))
             .map(|c| {
                 let c_trusted = is_trusted_external_author(c, None);
                 let mut cm = Map::new();
-                for k in ["id", "createdAt", "fromCodeden"] {
+                for k in ["id", "createdAt", "fromSelf"] {
                     if let Some(v) = c.get(k) {
                         cm.insert(k.to_string(), v.clone());
                     }
@@ -4892,7 +4892,7 @@ async fn dispatch_automation_event_skipping_completed(
         && !arr.is_empty()
         && arr
             .iter()
-            .all(|c| c.get("fromCodeden").and_then(Value::as_bool) == Some(true))
+            .all(|c| c.get("fromSelf").and_then(Value::as_bool) == Some(true))
     {
         return (Vec::new(), false);
     }

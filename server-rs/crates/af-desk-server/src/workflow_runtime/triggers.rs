@@ -162,7 +162,7 @@ pub async fn dispatch_workflow_event_trigger(
         && !arr.is_empty()
         && arr
             .iter()
-            .all(|c| c.get("fromCodeden").and_then(Value::as_bool) == Some(true))
+            .all(|c| c.get("fromSelf").and_then(Value::as_bool) == Some(true))
     {
         return Ok(Vec::new());
     }

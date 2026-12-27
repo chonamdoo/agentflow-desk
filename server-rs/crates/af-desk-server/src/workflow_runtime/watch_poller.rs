@@ -8,6 +8,9 @@ use std::time::{Duration, UNIX_EPOCH};
 use af_desk_db::DeskDb;
 use af_desk_db::migrate::DbError;
 use af_desk_db::write_bots::{is_sensitive_watch_path, validate_watch_target};
+use af_skill_bundle::fs_no_follow::{
+    NoFollowTarget, inspect_contained_target_no_follow, list_root_dir_entries_no_follow,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
@@ -37,26 +40,24 @@ fn hex_sha256(hasher: Sha256) -> String {
     out
 }
 
-fn rel_path_string(repo_root: &Path, full_path: &Path) -> Result<String, String> {
-    let rel = full_path
-        .strip_prefix(repo_root)
-        .map_err(|_| "watch path escapes project root".to_string())?;
-    let parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_string())
-        .collect();
-    Ok(parts.join("/"))
-}
-
-fn open_no_follow(path: &Path) -> Result<fs::File, std::io::Error> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+fn hash_dir_entries(prefix: &str, entries: Vec<(String, bool, u64, u128)>, hasher: &mut Sha256) {
+    hasher.update(b"DIR\0");
+    hasher.update(prefix.as_bytes());
+    hasher.update(b"\0");
+    for (name, is_dir, len, mtime_ms) in entries {
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if is_sensitive_watch_path(&rel) || is_sensitive_watch_path(&name) {
+            continue;
+        }
+        hasher.update(name.as_bytes());
+        hasher.update([u8::from(is_dir)]);
+        hasher.update(len.to_le_bytes());
+        hasher.update(mtime_ms.to_le_bytes());
     }
-    options.open(path)
 }
 
 fn hash_contained_file(
@@ -67,121 +68,55 @@ fn hash_contained_file(
     if is_sensitive_watch_path(rel_path) {
         return Err("sensitive path rejected".to_string());
     }
-    let joined = repo_root.join(rel_path);
-    let meta = match fs::symlink_metadata(&joined) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+    let target = inspect_contained_target_no_follow(repo_root, rel_path, MAX_WATCH_DIR_ENTRIES)
+        .map_err(|err| err.to_string())?;
+    match target {
+        NoFollowTarget::Missing => {
             hasher.update(b"MISSING\0");
             hasher.update(rel_path.as_bytes());
             hasher.update(b"\0");
-            return Ok(());
+            Ok(())
         }
-        Err(err) => return Err(format!("stat failed: {err}")),
-    };
-    if meta.file_type().is_symlink() {
-        return Err("symlink watch target rejected".to_string());
-    }
-    let resolved =
-        fs::canonicalize(&joined).map_err(|err| format!("canonicalize failed: {err}"))?;
-    let resolved_rel = rel_path_string(repo_root, &resolved)?;
-    if is_sensitive_watch_path(&resolved_rel) {
-        return Err("sensitive resolved path rejected".to_string());
-    }
-    if meta.is_dir() {
-        return hash_directory_metadata(repo_root, &resolved, rel_path, hasher);
-    }
-    if !meta.is_file() {
-        return Err("watch path is not a regular file".to_string());
-    }
-    let mut file = open_no_follow(&resolved).map_err(|err| format!("open failed: {err}"))?;
-    let opened_meta = file
-        .metadata()
-        .map_err(|err| format!("fstat failed: {err}"))?;
-    if !opened_meta.is_file() {
-        return Err("opened watch target is not a regular file".to_string());
-    }
-    let len = opened_meta.len();
-    if len > MAX_WATCH_FILE_BYTES {
-        hasher.update(b"LARGE\0");
-        hasher.update(rel_path.as_bytes());
-        hasher.update(len.to_le_bytes());
-        let mtime_ms = opened_meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0u128, |d| d.as_millis());
-        hasher.update(mtime_ms.to_le_bytes());
-        return Ok(());
-    }
-    let mut buf = [0u8; 8192];
-    let mut read_total = 0u64;
-    hasher.update(b"FILE\0");
-    hasher.update(rel_path.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(len.to_le_bytes());
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|err| format!("read failed: {err}"))?;
-        if n == 0 {
-            break;
+        NoFollowTarget::Dir(entries) => {
+            hash_dir_entries(rel_path, entries, hasher);
+            Ok(())
         }
-        read_total = read_total.saturating_add(n as u64);
-        if read_total > MAX_WATCH_FILE_BYTES {
-            return Err("file grew past watch limit".to_string());
+        NoFollowTarget::File(mut file, opened_meta) => {
+            let len = opened_meta.len();
+            if len > MAX_WATCH_FILE_BYTES {
+                hasher.update(b"LARGE\0");
+                hasher.update(rel_path.as_bytes());
+                hasher.update(len.to_le_bytes());
+                let mtime_ms = opened_meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0u128, |d| d.as_millis());
+                hasher.update(mtime_ms.to_le_bytes());
+                return Ok(());
+            }
+            let mut buf = [0u8; 8192];
+            let mut read_total = 0u64;
+            hasher.update(b"FILE\0");
+            hasher.update(rel_path.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(len.to_le_bytes());
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .map_err(|err| format!("read failed: {err}"))?;
+                if n == 0 {
+                    break;
+                }
+                read_total = read_total.saturating_add(n as u64);
+                if read_total > MAX_WATCH_FILE_BYTES {
+                    return Err("file grew past watch limit".to_string());
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(())
         }
-        hasher.update(&buf[..n]);
     }
-    Ok(())
-}
-
-fn hash_directory_metadata(
-    repo_root: &Path,
-    dir: &Path,
-    prefix: &str,
-    hasher: &mut Sha256,
-) -> Result<(), String> {
-    let mut entries = Vec::new();
-    let rd = fs::read_dir(dir).map_err(|err| format!("read_dir failed: {err}"))?;
-    for entry in rd.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        let entry_path = entry.path();
-        if let Ok(rel) = rel_path_string(repo_root, &entry_path)
-            && is_sensitive_watch_path(&rel)
-        {
-            continue;
-        }
-        if is_sensitive_watch_path(&name) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let mtime_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0u128, |d| d.as_millis());
-        entries.push((name, meta.is_dir(), meta.len(), mtime_ms));
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    entries.truncate(MAX_WATCH_DIR_ENTRIES);
-    hasher.update(b"DIR\0");
-    hasher.update(prefix.as_bytes());
-    hasher.update(b"\0");
-    for (name, is_dir, len, mtime_ms) in entries {
-        hasher.update(name.as_bytes());
-        hasher.update([u8::from(is_dir)]);
-        hasher.update(len.to_le_bytes());
-        hasher.update(mtime_ms.to_le_bytes());
-    }
-    Ok(())
 }
 
 async fn run_git_read_only(repo_root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -296,8 +231,10 @@ async fn compute_watch_digest(repo_root: &Path, target: &Value) -> Result<String
     }
     let root_c = canon_root.clone();
     tokio::task::spawn_blocking(move || {
+        let entries = list_root_dir_entries_no_follow(&root_c, MAX_WATCH_DIR_ENTRIES)
+            .map_err(|err| err.to_string())?;
         let mut hasher = Sha256::new();
-        hash_directory_metadata(&root_c, &root_c, "", &mut hasher)?;
+        hash_dir_entries("", entries, &mut hasher);
         Ok(hex_sha256(hasher))
     })
     .await
@@ -369,7 +306,10 @@ pub async fn poll_bot_watch_targets(
         let db_err = Arc::clone(db);
         let _ = run_db(&db_err, move |d| {
             for wid in bad_ids {
-                let _ = d.record_bot_watch_poll_error(&wid, now_ms);
+                if is_estop_active(d) {
+                    break;
+                }
+                let _ = d.record_bot_watch_poll_error(&wid);
             }
             Ok(())
         })
@@ -380,43 +320,49 @@ pub async fn poll_bot_watch_targets(
         return Ok(0);
     }
 
-    let mut results = Vec::with_capacity(pending.len());
+    let mut changed_count = 0usize;
     for item in pending {
-        let digest = compute_watch_digest(Path::new(&item.project_path), &item.target).await;
-        results.push((item.watch_id, item.prev_digest, digest));
-    }
-
-    let db_apply = Arc::clone(db);
-    let changed = run_db(&db_apply, move |d| {
-        if is_estop_active(d) {
-            return Ok(0usize);
+        let db_check = Arc::clone(db);
+        let stopped = run_db(&db_check, |d| Ok(is_estop_active(d)))
+            .await
+            .unwrap_or(true);
+        if stopped {
+            break;
         }
-        let mut changed_count = 0usize;
-        for (watch_id, prev_digest, digest_res) in results {
+        let digest_res = compute_watch_digest(Path::new(&item.project_path), &item.target).await;
+        let db_apply = Arc::clone(db);
+        let wid = item.watch_id;
+        let prev = item.prev_digest;
+        let applied = run_db(&db_apply, move |d| {
+            if is_estop_active(d) {
+                return Ok(None);
+            }
             match digest_res {
-                Ok(digest) => match d.record_bot_watch_poll_success(
-                    &watch_id,
-                    prev_digest.as_deref(),
-                    &digest,
-                    now_ms,
-                ) {
-                    Ok(true) => changed_count += 1,
-                    Ok(false) => {}
-                    Err(_) => {
-                        let _ = d.record_bot_watch_poll_error(&watch_id, now_ms);
+                Ok(digest) => {
+                    match d.record_bot_watch_poll_success(&wid, prev.as_deref(), &digest, now_ms) {
+                        Ok(changed) => Ok(Some(changed)),
+                        Err(_) => {
+                            let _ = d.record_bot_watch_poll_error(&wid);
+                            Ok(Some(false))
+                        }
                     }
-                },
+                }
                 Err(_) => {
-                    let _ = d.record_bot_watch_poll_error(&watch_id, now_ms);
+                    let _ = d.record_bot_watch_poll_error(&wid);
+                    Ok(Some(false))
                 }
             }
+        })
+        .await?;
+        match applied {
+            None => break,
+            Some(true) => changed_count += 1,
+            Some(false) => {}
         }
-        Ok(changed_count)
-    })
-    .await?;
+    }
 
-    if changed > 0 {
+    if changed_count > 0 {
         sync_db_events_and_notify(db, realtime).await;
     }
-    Ok(changed)
+    Ok(changed_count)
 }

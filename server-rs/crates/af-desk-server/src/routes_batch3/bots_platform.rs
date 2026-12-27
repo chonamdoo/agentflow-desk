@@ -5156,43 +5156,6 @@ pub async fn handle(
                     .map(ToString::to_string);
                 let allowed = scope.allowed_in(db)?;
                 let aliases = crate::features::read_api::registry::Registry::aliases(db)?;
-                if is_toggle && let Some(ref list) = allowed {
-                    let watch_id = body
-                        .get("watchId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| af_desk_db::DbError::InvalidInput {
-                            code: "invalid_watch_request",
-                            message: "watchId is required".to_string(),
-                        })?;
-                    let existing = db
-                        .list_bot_watch_cursors_in_projects(None, Some(list))?
-                        .into_iter()
-                        .find(|w| w.get("watchId").and_then(Value::as_str) == Some(watch_id))
-                        .ok_or_else(|| af_desk_db::DbError::NotFound {
-                            code: "watch_not_found",
-                            message: format!("Watch cursor {watch_id} not found"),
-                        })?;
-                    if let Some(stored_pid) = existing
-                        .pointer("/watermark/watchTarget/projectId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        let mut stored_storage_pid = stored_pid.to_string();
-                        aliases.storage_id(&mut stored_storage_pid);
-                        if !list
-                            .iter()
-                            .any(|p| p == &stored_storage_pid || p == stored_pid)
-                        {
-                            return Err(af_desk_db::DbError::NotFound {
-                                code: "watch_not_found",
-                                message: format!("Watch cursor {watch_id} not found"),
-                            });
-                        }
-                    }
-                }
                 if let Some(pid) = target_pid {
                     let mut storage_pid = pid.clone();
                     aliases.storage_id(&mut storage_pid);
@@ -5223,7 +5186,7 @@ pub async fn handle(
                         }
                     }
                 }
-                db.upsert_bot_watch_cursor_with_owner(&body, is_owner)
+                db.upsert_bot_watch_cursor_with_access(&body, is_owner, allowed.as_deref())
             })
             .await;
             return Some(match res {

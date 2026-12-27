@@ -7075,7 +7075,7 @@ impl BotsDb<'_> {
     }
 
     pub fn upsert_bot_watch_cursor(&self, body: &Value) -> Result<Value, DbError> {
-        self.upsert_bot_watch_cursor_with_owner(body, true)
+        self.upsert_bot_watch_cursor_with_access(body, true, None)
     }
 
     pub fn upsert_bot_watch_cursor_with_owner(
@@ -7083,7 +7083,41 @@ impl BotsDb<'_> {
         body: &Value,
         is_owner: bool,
     ) -> Result<Value, DbError> {
+        self.upsert_bot_watch_cursor_with_access(body, is_owner, None)
+    }
+
+    pub fn upsert_bot_watch_cursor_with_access(
+        &self,
+        body: &Value,
+        is_owner: bool,
+        allowed_project_ids: Option<&[String]>,
+    ) -> Result<Value, DbError> {
         let now = now_millis();
+        let watch_bot_allowed =
+            |tx: &Connection, bot_id: &str, allowed: &[String]| -> Result<bool, DbError> {
+                let param = af_desk_db_core::allowed_projects_param(Some(allowed));
+                let sql = format!(
+                    "SELECT 1 WHERE {}",
+                    af_desk_db_core::bot_in_allowed_projects("?1", 2)
+                );
+                let ok: Option<i64> = tx
+                    .query_row(&sql, params![bot_id, param], |r| r.get(0))
+                    .optional()?;
+                Ok(ok.is_some())
+            };
+        let watch_target_project_allowed = |wm_raw: &str, allowed: &[String]| -> bool {
+            let wm: Value = serde_json::from_str(wm_raw).unwrap_or_else(|_| json!({}));
+            let Some(pid) = wm
+                .pointer("/watchTarget/projectId")
+                .or_else(|| wm.pointer("/watermark/watchTarget/projectId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return true;
+            };
+            allowed.iter().any(|p| p == pid)
+        };
         if !is_owner && watch_body_has_precheck_keys(body) {
             return Err(DbError::Forbidden {
                 code: "owner_required",
@@ -7094,6 +7128,7 @@ impl BotsDb<'_> {
             let watch_id = body
                 .get("watchId")
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| DbError::InvalidInput {
                     code: "invalid_watch_request",
@@ -7123,6 +7158,15 @@ impl BotsDb<'_> {
                             message: format!("Watch cursor {watch_id} not found"),
                         });
                     };
+                    if let Some(allowed) = allowed_project_ids
+                        && (!watch_bot_allowed(tx, &bid, allowed)?
+                            || !watch_target_project_allowed(&wm_raw, allowed))
+                    {
+                        return Err(DbError::NotFound {
+                            code: "watch_not_found",
+                            message: format!("Watch cursor {watch_id} not found"),
+                        });
+                    }
                     if !is_owner && routine_wm_has_precheck(&wm_raw) {
                         return Err(DbError::Forbidden {
                             code: "owner_required",
@@ -7199,6 +7243,7 @@ impl BotsDb<'_> {
             .get("watchId")
             .or_else(|| body.get("watchId"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(new_uuid);
@@ -7265,13 +7310,42 @@ impl BotsDb<'_> {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                if let Some((owner_bot_id, _)) = &existing_by_watch
-                    && owner_bot_id != &bid
-                {
-                    return Err(DbError::Conflict {
-                        code: "watch_bot_mismatch",
-                        message: format!("Watch cursor {watch_id} belongs to another bot"),
-                    });
+                if let Some((owner_bot_id, existing_wm)) = &existing_by_watch {
+                    if let Some(allowed) = allowed_project_ids
+                        && (!watch_bot_allowed(tx, owner_bot_id, allowed)?
+                            || !watch_target_project_allowed(existing_wm, allowed))
+                    {
+                        return Err(DbError::NotFound {
+                            code: "watch_not_found",
+                            message: format!("Watch cursor {watch_id} not found"),
+                        });
+                    }
+                    if owner_bot_id != &bid {
+                        return Err(DbError::Conflict {
+                            code: "watch_bot_mismatch",
+                            message: format!("Watch cursor {watch_id} belongs to another bot"),
+                        });
+                    }
+                }
+                if let Some(allowed) = allowed_project_ids {
+                    if !watch_bot_allowed(tx, &bid, allowed)? {
+                        return Err(DbError::NotFound {
+                            code: "bot_not_found",
+                            message: format!("Bot {bid} not found"),
+                        });
+                    }
+                    if let Some(pid) = watermark
+                        .pointer("/watchTarget/projectId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && !allowed.iter().any(|p| p == pid)
+                    {
+                        return Err(DbError::NotFound {
+                            code: "project_not_found",
+                            message: format!("Project {pid} not found"),
+                        });
+                    }
                 }
                 let prefix = format!("{bid}:");
                 let bare_rid = routine_id
@@ -7502,7 +7576,7 @@ impl BotsDb<'_> {
         })
     }
 
-    pub fn record_bot_watch_poll_error(&self, watch_id: &str, _now_ms: i64) -> Result<(), DbError> {
+    pub fn record_bot_watch_poll_error(&self, watch_id: &str) -> Result<(), DbError> {
         let wid = watch_id.trim().to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {

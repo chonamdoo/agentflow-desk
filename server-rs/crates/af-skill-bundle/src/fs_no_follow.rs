@@ -759,6 +759,206 @@ fn open_no_follow(path: &Path, directory: bool) -> Result<(File, fs::Metadata), 
     Ok((file, meta))
 }
 
+pub enum NoFollowTarget {
+    File(File, fs::Metadata),
+    Dir(Vec<(String, bool, u64, u128)>),
+    Missing,
+}
+
+#[cfg(unix)]
+fn collect_dir_entries_from_fd(
+    dir_fd: &rustix::fd::OwnedFd,
+    max_entries: usize,
+) -> Result<Vec<(String, bool, u64, u128)>, SkillBundleError> {
+    use rustix::fs::{AtFlags, Dir, FileType, statat};
+
+    let dup_fd = dup_dir_fd_cloexec(dir_fd)?;
+    let reader = Dir::read_from(dup_fd).map_err(|e| SkillBundleError::Io(e.into()))?;
+    let mut entries = Vec::new();
+    for item in reader {
+        let entry = item.map_err(|e| SkillBundleError::Io(e.into()))?;
+        let name_bytes = entry.file_name().to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let Ok(st) = statat(dir_fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        let ftype = FileType::from_raw_mode(st.st_mode);
+        if ftype == FileType::Symlink {
+            continue;
+        }
+        let is_dir = ftype == FileType::Directory;
+        let is_file = ftype == FileType::RegularFile;
+        if !is_dir && !is_file {
+            continue;
+        }
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        let len = if is_file {
+            u64::try_from(st.st_size).unwrap_or(0)
+        } else {
+            0
+        };
+        let mtime_ms = u128::try_from(st.st_mtime)
+            .unwrap_or(0)
+            .saturating_mul(1_000)
+            .saturating_add(u128::try_from(st.st_mtime_nsec).unwrap_or(0) / 1_000_000);
+        entries.push((name, is_dir, len, mtime_ms));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.truncate(max_entries);
+    Ok(entries)
+}
+
+#[cfg(unix)]
+pub fn inspect_contained_target_no_follow(
+    root: &Path,
+    rel_path: &str,
+    max_dir_entries: usize,
+) -> Result<NoFollowTarget, SkillBundleError> {
+    use rustix::fs::{AtFlags, FileType, statat};
+
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.contains('\\')
+        || rel_path.contains('\0')
+    {
+        return Err(SkillBundleError::rejected(
+            "path_escape",
+            format!("Unsafe relative path: {rel_path}"),
+        ));
+    }
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return Err(SkillBundleError::rejected(
+            "path_escape",
+            format!("Unsafe relative path: {rel_path}"),
+        ));
+    }
+
+    let mut cur_fd = open_dir_fd_no_follow(root)?;
+    for (idx, seg) in segments.iter().enumerate() {
+        let c_name = std::ffi::CString::new(*seg).map_err(|_| {
+            SkillBundleError::rejected("path_escape", format!("Invalid segment: {seg}"))
+        })?;
+        let is_last = idx + 1 == segments.len();
+        if !is_last {
+            cur_fd = open_child_at_no_follow(&cur_fd, &c_name, true, rel_path)?;
+            continue;
+        }
+        let st = match statat(&cur_fd, &c_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(s) => s,
+            Err(rustix::io::Errno::NOENT) => return Ok(NoFollowTarget::Missing),
+            Err(errno) => return Err(SkillBundleError::Io(std::io::Error::from(errno))),
+        };
+        let ftype = FileType::from_raw_mode(st.st_mode);
+        if ftype == FileType::Symlink {
+            return Err(SkillBundleError::rejected(
+                "symlink_rejected",
+                format!("Symlink rejected: {rel_path}"),
+            ));
+        }
+        if ftype == FileType::Directory {
+            let dir_fd = open_child_at_no_follow(&cur_fd, &c_name, true, rel_path)?;
+            let entries = collect_dir_entries_from_fd(&dir_fd, max_dir_entries)?;
+            return Ok(NoFollowTarget::Dir(entries));
+        }
+        if ftype == FileType::RegularFile {
+            let file_fd = open_child_at_no_follow(&cur_fd, &c_name, false, rel_path)?;
+            let file = File::from(file_fd);
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(SkillBundleError::rejected(
+                    "non_regular_file",
+                    format!("Opened target is not a regular file: {rel_path}"),
+                ));
+            }
+            return Ok(NoFollowTarget::File(file, meta));
+        }
+        return Err(SkillBundleError::rejected(
+            "non_regular_file",
+            format!("Target is not a regular file or directory: {rel_path}"),
+        ));
+    }
+    Ok(NoFollowTarget::Missing)
+}
+
+#[cfg(unix)]
+pub fn list_root_dir_entries_no_follow(
+    root: &Path,
+    max_entries: usize,
+) -> Result<Vec<(String, bool, u64, u128)>, SkillBundleError> {
+    let dir_fd = open_dir_fd_no_follow(root)?;
+    collect_dir_entries_from_fd(&dir_fd, max_entries)
+}
+
+#[cfg(not(unix))]
+pub fn inspect_contained_target_no_follow(
+    root: &Path,
+    rel_path: &str,
+    max_dir_entries: usize,
+) -> Result<NoFollowTarget, SkillBundleError> {
+    let joined = root.join(rel_path);
+    match fs::symlink_metadata(&joined) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(NoFollowTarget::Missing),
+        Err(err) => Err(SkillBundleError::Io(err)),
+        Ok(meta) if meta.file_type().is_symlink() => Err(SkillBundleError::rejected(
+            "symlink_rejected",
+            format!("Symlink rejected: {rel_path}"),
+        )),
+        Ok(meta) if meta.file_type().is_dir() => {
+            let entries = list_root_dir_entries_no_follow(&joined, max_dir_entries)?;
+            Ok(NoFollowTarget::Dir(entries))
+        }
+        Ok(meta) if meta.file_type().is_file() => {
+            let file = File::open(&joined)?;
+            let fmeta = file.metadata()?;
+            Ok(NoFollowTarget::File(file, fmeta))
+        }
+        Ok(_) => Err(SkillBundleError::rejected(
+            "non_regular_file",
+            format!("Target is not a regular file: {rel_path}"),
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn list_root_dir_entries_no_follow(
+    root: &Path,
+    max_entries: usize,
+) -> Result<Vec<(String, bool, u64, u128)>, SkillBundleError> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(root)?.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let is_file = meta.is_file();
+        if !is_dir && !is_file {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0u128, |d| d.as_millis());
+        entries.push((name, is_dir, if is_file { meta.len() } else { 0 }, mtime_ms));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.truncate(max_entries);
+    Ok(entries)
+}
+
 /// Opens a regular file without following a symlink at the last segment and returns the handle's own metadata.
 pub fn open_regular_no_follow(path: &Path) -> Result<(File, fs::Metadata), SkillBundleError> {
     open_no_follow(path, false)
