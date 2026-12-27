@@ -551,6 +551,7 @@ impl AgentConfigPane {
             },
             move |view, result, cx| {
                 view.busy = false;
+                view.notify_mcp_changed();
                 match result {
                     Ok(McpEditOutcome::Saved(saved)) => {
                         view.close_mcp_form();
@@ -629,6 +630,7 @@ impl AgentConfigPane {
             },
             move |view, result, cx| {
                 view.busy = false;
+                view.notify_mcp_changed();
                 match result {
                     Ok(left) => {
                         view.show_mcp_servers(shown_for, left, cx);

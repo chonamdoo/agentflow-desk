@@ -2118,7 +2118,6 @@ pub const RECONNECT_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(60);
 const CRASH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Class A bounded exponential backoff state (`1s -> 2s -> ... -> 60s`) with explicit reset.
 pub fn apply_bounded_jitter(base: Duration, seed: u64, attempt: u32, max: Duration) -> Duration {
     if base.is_zero() || max.is_zero() {
         return Duration::ZERO;
@@ -2145,6 +2144,7 @@ pub fn apply_bounded_jitter(base: Duration, seed: u64, attempt: u32, max: Durati
     Duration::new(secs, subsec).min(max)
 }
 
+/// Class A bounded exponential backoff state (`1s -> 2s -> ... -> 60s`) with explicit reset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundedReconnectBackoff {
     initial: Duration,
@@ -2367,6 +2367,7 @@ struct ManagedSupervisorContext {
     shutdown_rx: watch::Receiver<bool>,
     reset_rx: watch::Receiver<u64>,
     policy: CrashRestartPolicy,
+    mcp_preview_cache: Arc<Mutex<McpPreviewCache>>,
 }
 
 async fn supervise_managed_server_with_restart<F, Fut>(
@@ -2482,6 +2483,10 @@ async fn supervise_managed_server_with_restart<F, Fut>(
                         &restarted.client,
                         restarted.connection_mode.clone(),
                     );
+                    ctx.mcp_preview_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .invalidate_all();
                     if let Some(mut old_tunnel) = register_connected_in_pool(
                         &ctx.host_pool,
                         &restarted.client,
@@ -2677,6 +2682,8 @@ impl Drop for CliUpdatePollerGuard {
     }
 }
 
+const MCP_PREVIEW_CACHE_TTL: Duration = Duration::from_secs(60);
+
 type McpPreviewCacheKey = (u64, Option<String>, Option<String>);
 
 enum McpPreviewFetchStart {
@@ -2685,18 +2692,42 @@ enum McpPreviewFetchStart {
     Fetch { epoch: u64 },
 }
 
-#[derive(Default)]
+struct McpPreviewCacheEntry {
+    cached_at: Instant,
+    servers: Vec<McpPreviewServer>,
+}
+
 struct McpPreviewCache {
     epoch: u64,
-    entries: HashMap<McpPreviewCacheKey, Vec<McpPreviewServer>>,
+    ttl: Duration,
+    entries: HashMap<McpPreviewCacheKey, McpPreviewCacheEntry>,
     in_flight: HashMap<McpPreviewCacheKey, u64>,
 }
 
+impl Default for McpPreviewCache {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            ttl: MCP_PREVIEW_CACHE_TTL,
+            entries: HashMap::new(),
+            in_flight: HashMap::new(),
+        }
+    }
+}
+
 impl McpPreviewCache {
-    fn begin(&mut self, key: McpPreviewCacheKey, force: bool) -> McpPreviewFetchStart {
+    fn begin(
+        &mut self,
+        key: McpPreviewCacheKey,
+        force: bool,
+        now: Instant,
+    ) -> McpPreviewFetchStart {
         if !force {
-            if let Some(servers) = self.entries.get(&key) {
-                return McpPreviewFetchStart::Hit(servers.clone());
+            if let Some(entry) = self.entries.get(&key) {
+                if now.duration_since(entry.cached_at) < self.ttl {
+                    return McpPreviewFetchStart::Hit(entry.servers.clone());
+                }
+                self.entries.remove(&key);
             }
             if self.in_flight.get(&key) == Some(&self.epoch) {
                 return McpPreviewFetchStart::Coalesced;
@@ -2713,16 +2744,22 @@ impl McpPreviewCache {
         key: &McpPreviewCacheKey,
         result: Option<Vec<McpPreviewServer>>,
         still_current_gen: bool,
-    ) {
+        now: Instant,
+    ) -> bool {
         if self.in_flight.get(key) == Some(&epoch) {
             self.in_flight.remove(key);
         }
-        if epoch == self.epoch
-            && still_current_gen
-            && let Some(servers) = result
-        {
-            self.entries.insert(key.clone(), servers);
+        let accept = epoch == self.epoch && still_current_gen;
+        if accept && let Some(servers) = result {
+            self.entries.insert(
+                key.clone(),
+                McpPreviewCacheEntry {
+                    cached_at: now,
+                    servers,
+                },
+            );
         }
+        accept
     }
 
     fn invalidate_all(&mut self) {
@@ -3381,6 +3418,7 @@ impl BackendController {
                 shutdown_rx: self.shutdown_tx.subscribe(),
                 reset_rx: self.manual_reset_tx.subscribe(),
                 policy: CrashRestartPolicy::default(),
+                mcp_preview_cache: self.mcp_preview_cache.clone(),
             };
             spawn_managed_server_supervisor(
                 &self.runtime,
@@ -3772,6 +3810,7 @@ impl BackendController {
         let managed_slot = self.managed_server_slot.clone();
         let supervisor_gen = self.managed_supervisor_gen.clone();
         let supervisor_handle = self.managed_supervisor_handle.clone();
+        let mcp_preview_cache = self.mcp_preview_cache.clone();
         let shutdown_rx = self.shutdown_tx.subscribe();
         let reset_rx = self.manual_reset_tx.subscribe();
 
@@ -4013,6 +4052,7 @@ impl BackendController {
                             shutdown_rx: shutdown_rx.clone(),
                             reset_rx: reset_rx.clone(),
                             policy: CrashRestartPolicy::default(),
+                            mcp_preview_cache: mcp_preview_cache.clone(),
                         };
                         let args_for_sup = args.clone();
                         let sup_handle = runtime_handle.spawn(async move {
@@ -6262,6 +6302,10 @@ impl BackendController {
         self.refresh_mcp_preview_inner(project_id, bot_id, false);
     }
 
+    pub fn refresh_mcp_preview_force(&self, project_id: Option<String>, bot_id: Option<String>) {
+        self.refresh_mcp_preview_inner(project_id, bot_id, true);
+    }
+
     fn refresh_mcp_preview_inner(
         &self,
         project_id: Option<String>,
@@ -6280,7 +6324,7 @@ impl BackendController {
             .mcp_preview_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .begin(key.clone(), force)
+            .begin(key.clone(), force, Instant::now())
         {
             McpPreviewFetchStart::Hit(servers) => {
                 let _ = self.ui_tx.try_send(BackendMsg::McpPreviewLoaded {
@@ -6303,13 +6347,14 @@ impl BackendController {
                 .map(|r| r.servers)
                 .ok();
             let still_current = rt_gen.load(Ordering::Acquire) == expected_gen;
-            cache.lock().unwrap_or_else(PoisonError::into_inner).finish(
+            let accept = cache.lock().unwrap_or_else(PoisonError::into_inner).finish(
                 epoch,
                 &key,
                 fetched.clone(),
                 still_current,
+                Instant::now(),
             );
-            if still_current {
+            if accept {
                 let _ = tx
                     .send(BackendMsg::McpPreviewLoaded {
                         project_id,
@@ -12479,12 +12524,10 @@ impl BackendController {
                 .await
                 .map(|env| (Box::new(env.install), env.vault_warnings))
                 .map_err(|e| format_refusal_or_fallback(&e, "MCP 도구를 설치하지 못했습니다"));
-            if result.is_ok() {
-                cache
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .invalidate_all();
-            }
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let _ = tx
                 .send(BackendMsg::McpMarketplaceInstalled {
                     request_id: Some(request_id),
@@ -12538,12 +12581,10 @@ impl BackendController {
                 .await
                 .map(|env| (Box::new(env.install), env.vault_warnings))
                 .map_err(|e| format_refusal_or_fallback(&e, "직접 추가 MCP를 등록하지 못했습니다"));
-            if result.is_ok() {
-                cache
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .invalidate_all();
-            }
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let _ = tx
                 .send(BackendMsg::McpMarketplaceInstalled {
                     request_id: Some(request_id),
@@ -12574,12 +12615,10 @@ impl BackendController {
                 .await
                 .map(|env| (Box::new(env.install), env.vault_warnings))
                 .map_err(|e| format_refusal_or_fallback(&e, "OAuth 토큰을 저장하지 못했습니다"));
-            if result.is_ok() {
-                cache
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .invalidate_all();
-            }
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let _ = tx
                 .send(BackendMsg::McpOAuthTokenSaved { request_id, result })
                 .await;
@@ -12598,21 +12637,19 @@ impl BackendController {
         let cache = self.mcp_preview_cache.clone();
         self.runtime.spawn(async move {
             let message = match client.refresh_mcp_oauth_token(&install_id).await {
-                Ok(env) => {
-                    cache
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .invalidate_all();
-                    Some(format!(
-                        "{} OAuth 토큰을 갱신했습니다.",
-                        env.install.title_ko
-                    ))
-                }
+                Ok(env) => Some(format!(
+                    "{} OAuth 토큰을 갱신했습니다.",
+                    env.install.title_ko
+                )),
                 Err(err) => Some(format_refusal_or_fallback(
                     &err,
                     "OAuth 토큰을 갱신하지 못했습니다",
                 )),
             };
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let installs = client
                 .list_mcp_marketplace_installs()
                 .await
@@ -12633,8 +12670,13 @@ impl BackendController {
             });
             return;
         };
+        let cache = self.mcp_preview_cache.clone();
         self.runtime.spawn(async move {
             let outcome = client.test_mcp_marketplace_install(&install_id).await;
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let message = match &outcome {
                 Ok(resp) => match &resp.result {
                     McpServerTestResult::Ok { tool_count, .. } => {
@@ -12675,18 +12717,16 @@ impl BackendController {
             let action = client
                 .toggle_mcp_marketplace_install(&install_id, &req)
                 .await;
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let message = match action {
-                Ok(env) => {
-                    cache
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .invalidate_all();
-                    Some(if env.install.enabled {
-                        format!("{} 활성화됨", env.install.title_ko)
-                    } else {
-                        format!("{} 비활성화됨", env.install.title_ko)
-                    })
-                }
+                Ok(env) => Some(if env.install.enabled {
+                    format!("{} 활성화됨", env.install.title_ko)
+                } else {
+                    format!("{} 비활성화됨", env.install.title_ko)
+                }),
                 Err(err) => Some(format_refusal_or_fallback(&err, "상태 변경 실패")),
             };
             let installs = client
@@ -12712,15 +12752,13 @@ impl BackendController {
         let cache = self.mcp_preview_cache.clone();
         self.runtime.spawn(async move {
             let message = match client.uninstall_mcp_marketplace(&install_id).await {
-                Ok(()) => {
-                    cache
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .invalidate_all();
-                    Some("MCP 서버를 제거했습니다.".to_string())
-                }
+                Ok(()) => Some("MCP 서버를 제거했습니다.".to_string()),
                 Err(err) => Some(format_refusal_or_fallback(&err, "제거 실패")),
             };
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .invalidate_all();
             let installs = client
                 .list_mcp_marketplace_installs()
                 .await
@@ -14473,11 +14511,13 @@ fn is_transient_snapshot_error(err: &DeskError) -> bool {
 }
 
 fn snapshot_jitter_seed() -> u64 {
+    static JITTER_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
-    nanos ^ (u64::from(std::process::id()) << 32)
+    let seq = JITTER_SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    nanos ^ (u64::from(std::process::id()) << 32) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 fn jittered_snapshot_backoff(attempt: usize, policy: SnapshotRetryPolicy, seed: u64) -> Duration {
@@ -24029,6 +24069,7 @@ Idle: 2
                 poll_interval: Duration::from_millis(5),
                 reset_after_uptime: Duration::from_secs(30),
             },
+            mcp_preview_cache: Arc::new(Mutex::new(McpPreviewCache::default())),
         };
 
         let sup_task = tokio::spawn(async move {
@@ -24157,6 +24198,7 @@ Idle: 2
                 poll_interval: Duration::from_millis(5),
                 reset_after_uptime: Duration::from_secs(30),
             },
+            mcp_preview_cache: Arc::new(Mutex::new(McpPreviewCache::default())),
         };
         let attempts = Arc::new(AtomicU64::new(0));
         let attempts_cb = attempts.clone();
@@ -24421,6 +24463,7 @@ Idle: 2
                 poll_interval: Duration::from_millis(5),
                 reset_after_uptime: Duration::from_secs(60),
             },
+            mcp_preview_cache: Arc::new(Mutex::new(McpPreviewCache::default())),
         };
 
         let sup_task = tokio::spawn(async move {
@@ -26303,5 +26346,55 @@ Idle: 2
         for _ in 0..6 {
             assert_eq!(a.next_delay(), b.next_delay());
         }
+        let seeds: std::collections::BTreeSet<u64> =
+            (0..16).map(|_| snapshot_jitter_seed()).collect();
+        assert_eq!(seeds.len(), 16);
+    }
+
+    #[test]
+    fn g3_mcp_preview_cache_respects_ttl_and_rejects_stale_epoch_finish() {
+        let mut cache = McpPreviewCache::default();
+        let t0 = Instant::now();
+        let key = (1, Some("proj-1".to_string()), None);
+        let McpPreviewFetchStart::Fetch { epoch } = cache.begin(key.clone(), false, t0) else {
+            panic!("expected initial fetch");
+        };
+        assert!(matches!(
+            cache.begin(key.clone(), false, t0),
+            McpPreviewFetchStart::Coalesced
+        ));
+        let server = McpPreviewServer {
+            id: "srv-1".to_string(),
+            name: "n".to_string(),
+            transport: "stdio".to_string(),
+            status: desk_protocol::McpPreviewStatus::Ready,
+            scope: None,
+        };
+        assert!(cache.finish(epoch, &key, Some(vec![server.clone()]), true, t0));
+        assert!(matches!(
+            cache.begin(key.clone(), false, t0 + Duration::from_secs(59)),
+            McpPreviewFetchStart::Hit(ref list) if list.len() == 1 && list[0].id == "srv-1"
+        ));
+        assert!(matches!(
+            cache.begin(key.clone(), false, t0 + Duration::from_secs(60)),
+            McpPreviewFetchStart::Fetch { .. }
+        ));
+        let McpPreviewFetchStart::Fetch { epoch: stale_epoch } =
+            cache.begin(key.clone(), true, t0 + Duration::from_secs(61))
+        else {
+            panic!("expected forced fetch");
+        };
+        cache.invalidate_all();
+        assert!(!cache.finish(
+            stale_epoch,
+            &key,
+            Some(vec![server]),
+            true,
+            t0 + Duration::from_secs(62),
+        ));
+        assert!(matches!(
+            cache.begin(key, false, t0 + Duration::from_secs(62)),
+            McpPreviewFetchStart::Fetch { .. }
+        ));
     }
 }

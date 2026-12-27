@@ -803,6 +803,7 @@ pub struct AgentConfigPane {
     on_back_to_settings: Option<BackToSettingsCallback>,
     on_open_response_style_settings: Option<BackToSettingsCallback>,
     on_sync_cli: Option<SyncCliCallback>,
+    on_mcp_changed: Option<Arc<dyn Fn() + Send + Sync>>,
     response_style: ResponseStyleSettings,
     registry: ProviderRegistry,
     projects: Vec<AgentConfigProjectRef>,
@@ -881,6 +882,7 @@ impl AgentConfigPane {
             on_back_to_settings: None,
             on_open_response_style_settings: None,
             on_sync_cli: None,
+            on_mcp_changed: None,
             response_style: ResponseStyleSettings::default(),
             registry: ProviderRegistry::default(),
             projects: Vec::new(),
@@ -938,6 +940,7 @@ impl AgentConfigPane {
     }
 
     pub fn reset_connection(&mut self, cx: &mut Context<Self>) {
+        self.notify_mcp_changed();
         self.close_file();
         self.connection_generation = self.connection_generation.wrapping_add(1);
         self.request_generation = self.request_generation.wrapping_add(1);
@@ -1006,6 +1009,16 @@ impl AgentConfigPane {
 
     pub fn set_on_sync_cli(&mut self, cb: SyncCliCallback) {
         self.on_sync_cli = Some(cb);
+    }
+
+    pub fn set_on_mcp_changed(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.on_mcp_changed = Some(cb);
+    }
+
+    pub(super) fn notify_mcp_changed(&self) {
+        if let Some(cb) = &self.on_mcp_changed {
+            cb();
+        }
     }
 
     pub fn set_snapshot_data(&mut self, data: AgentConfigSnapshotData, cx: &mut Context<Self>) {
@@ -4282,6 +4295,7 @@ impl AgentConfigPane {
                             !self.loading,
                             palette,
                             cx.listener(|this, _, _, cx| {
+                                this.notify_mcp_changed();
                                 this.reload_all(cx);
                             }),
                         )),

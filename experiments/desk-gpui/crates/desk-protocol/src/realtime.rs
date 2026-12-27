@@ -641,7 +641,11 @@ impl RealtimeLoop {
                         let _ = self.notice_tx.send(RealtimeNotice::HeartbeatAck);
                         continue;
                     }
+                    let acked_pending = pending_ping_id.take().is_some() || missed_heartbeats > 0;
                     missed_heartbeats = 0;
+                    if acked_pending {
+                        let _ = self.notice_tx.send(RealtimeNotice::HeartbeatAck);
+                    }
                     if let Err(err) = self
                         .handle_server_message(parsed, &mut write, &mut subscribed)
                         .await
@@ -2516,9 +2520,8 @@ mod tests {
 
             let _ = ws.next().await;
 
-            let in_idle = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(320);
-            let mut tick = tokio::time::interval(Duration::from_millis(30));
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(480);
+            let mut tick = tokio::time::interval(Duration::from_millis(40));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             while tokio::time::Instant::now() < deadline {
                 tokio::select! {
@@ -2541,14 +2544,19 @@ mod tests {
                 }
             }
 
-            in_idle.store(true, Ordering::Release);
             go_idle_srv.notify_one();
-            let idle_deadline = tokio::time::Instant::now() + Duration::from_millis(240);
+            let idle_deadline = tokio::time::Instant::now() + Duration::from_millis(450);
             while tokio::time::Instant::now() < idle_deadline {
-                match tokio::time::timeout(Duration::from_millis(60), ws.next()).await {
+                match tokio::time::timeout(Duration::from_millis(80), ws.next()).await {
                     Ok(Some(Ok(Message::Text(text)))) => {
                         if text.contains("\"type\":\"ping\"") {
                             idle_pings_srv.fetch_add(1, Ordering::AcqRel);
+                            let ev = serde_json::json!({
+                                "type": "events",
+                                "events": []
+                            })
+                            .to_string();
+                            let _ = ws.send(Message::Text(ev.into())).await;
                             break;
                         }
                     }
@@ -2565,18 +2573,28 @@ mod tests {
             initial_backoff: Duration::from_millis(50),
             max_backoff: Duration::from_millis(100),
             agent_events: None,
-            heartbeat_interval: Duration::from_millis(80),
+            heartbeat_interval: Duration::from_millis(150),
         };
         let handle = RealtimeClient::with_options(client, opts)
             .start()
             .await
             .expect("start");
+        let mut notices = handle.subscribe_notices();
         go_idle.notified().await;
-        tokio::time::sleep(Duration::from_millis(180)).await;
+        let saw_ack = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                if matches!(notices.recv().await, Ok(RealtimeNotice::HeartbeatAck)) {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
         handle.shutdown().await;
         let _ = server.await;
 
         assert_eq!(active_pings.load(Ordering::Acquire), 0);
         assert!(idle_pings.load(Ordering::Acquire) >= 1);
+        assert!(saw_ack);
     }
 }

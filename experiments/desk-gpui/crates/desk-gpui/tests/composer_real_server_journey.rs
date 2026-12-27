@@ -3070,6 +3070,63 @@ fn verify_issue_3382_compact_and_effective_autonomy_real_server(
         }
     }
 
+    while ui_rx.try_recv().is_ok() {}
+    let (queue_seq_before, approvals_seq_before) = desk_app.read_with(cx, |app, _| {
+        (app.queue_load_seq, app.pending_tool_approvals_seq)
+    });
+    desk_app.update(cx, |app, cx| {
+        app.handle_backend_msg(
+            crate::backend::BackendMsg::RealtimeConnectionChanged(
+                desk_protocol::ConnectionState::Disconnected,
+            ),
+            &app_session_slot,
+            cx,
+        );
+        app.handle_backend_msg(
+            crate::backend::BackendMsg::RealtimeConnectionChanged(
+                desk_protocol::ConnectionState::Open,
+            ),
+            &app_session_slot,
+            cx,
+        );
+    });
+    let (queue_seq_after, approvals_seq_after) = desk_app.read_with(cx, |app, _| {
+        (app.queue_load_seq, app.pending_tool_approvals_seq)
+    });
+    if queue_seq_after <= queue_seq_before || approvals_seq_after <= approvals_seq_before {
+        failures.push(
+            "issue3309: clean Disconnected->Open did not restore session queue and approvals"
+                .to_string(),
+        );
+    }
+    let mut saw_rooms_loaded = false;
+    let open_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < open_deadline {
+        match ui_rx.try_recv() {
+            Ok(crate::backend::BackendMsg::RoomsLoaded(_)) => {
+                saw_rooms_loaded = true;
+            }
+            Ok(
+                crate::backend::BackendMsg::ConnectionSnapshotUpdated(_, _)
+                | crate::backend::BackendMsg::StateUpdated(_),
+            ) => {
+                failures.push(
+                    "issue3309: clean Disconnected->Open emitted redundant snapshot".to_string(),
+                );
+            }
+            Ok(_) => {}
+            Err(_) => {
+                if saw_rooms_loaded {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    if !saw_rooms_loaded {
+        failures.push("issue3309: clean Disconnected->Open did not reload rooms".to_string());
+    }
+
     desk_app.update(cx, |app, cx| {
         app.thread_pane.update(cx, |p, cx| {
             p.trigger_manual_compact(cx);

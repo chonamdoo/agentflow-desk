@@ -2916,7 +2916,6 @@ impl StartupHydrationGate {
             return false;
         }
         self.hydrated_generation = Some(generation);
-        self.settings_refreshed_generation = Some(generation);
         true
     }
 
@@ -2926,6 +2925,31 @@ impl StartupHydrationGate {
         }
         self.settings_refreshed_generation = Some(generation);
         true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReconnectRestorePlan {
+    refresh_snapshot: bool,
+    refresh_resolved_inbox: bool,
+    reload_pending_tool_approvals: bool,
+    reload_session_queue: bool,
+    refresh_rooms: bool,
+    refresh_bots_surface: bool,
+    reload_open_tab: bool,
+}
+
+impl ReconnectRestorePlan {
+    fn for_clean_reconnect(has_active_session: bool) -> Self {
+        Self {
+            refresh_snapshot: false,
+            refresh_resolved_inbox: true,
+            reload_pending_tool_approvals: true,
+            reload_session_queue: has_active_session,
+            refresh_rooms: true,
+            refresh_bots_surface: true,
+            reload_open_tab: true,
+        }
     }
 }
 
@@ -2947,8 +2971,13 @@ impl UsagePollGate {
         if !connected || !window_active {
             return false;
         }
-        self.last_poll_at = Some(now);
-        true
+        let stale = self
+            .last_poll_at
+            .is_none_or(|ts| now.duration_since(ts) >= self.stale_after);
+        if stale {
+            self.last_poll_at = Some(now);
+        }
+        stale
     }
 
     fn take_reactivation_poll(&mut self, connected: bool, now: Instant) -> bool {
@@ -5503,6 +5532,7 @@ impl DeskApp {
         let agent_cfg_back_tx = backend.ui_tx.clone();
         let agent_cfg_style_tx = backend.ui_tx.clone();
         let agent_cfg_sync_backend = backend.clone();
+        let agent_cfg_mcp_backend = backend.clone();
         let agent_config_pane = cx.new(|cx| {
             let mut pane = AgentConfigPane::new(cx);
             pane.set_on_back_to_settings(Arc::new(move |_, _| {
@@ -5513,6 +5543,9 @@ impl DeskApp {
             }));
             pane.set_on_sync_cli(Arc::new(move |project_id| {
                 agent_cfg_sync_backend.sync_agent_config_to_cli(project_id, None);
+            }));
+            pane.set_on_mcp_changed(Arc::new(move || {
+                agent_cfg_mcp_backend.invalidate_mcp_preview_cache();
             }));
             pane.set_backend_context(agent_cfg_client_slot, agent_cfg_runtime, cx);
             pane
@@ -5892,6 +5925,7 @@ impl DeskApp {
                 cx,
                 McpMarketplaceCallbacks {
                     on_refresh: Arc::new(move || {
+                        mcp_refresh_backend.invalidate_mcp_preview_cache();
                         mcp_refresh_backend.refresh_mcp_marketplace();
                         mcp_refresh_backend.refresh_connectors();
                     }),
@@ -6797,10 +6831,17 @@ impl DeskApp {
                 .try_claim_startup_burst(initial_generation)
             {
                 app.backend.refresh_bots_summary();
+                app.hydration.bots_dirty = true;
+                app.backend.refresh_rooms(None);
                 app.backend.refresh_provider_accounts();
                 app.backend.refresh_usage_limits();
                 app.backend.fetch_host_status();
-                app.backend.refresh_settings_document();
+                if app
+                    .startup_hydration_gate
+                    .try_claim_settings_refresh(initial_generation)
+                {
+                    app.backend.refresh_settings_document();
+                }
                 app.sync_status_bar_usage(true);
                 app.setup_state.loading = true;
                 app.backend.fetch_setup_status(initial_generation, false);
@@ -10692,6 +10733,7 @@ impl DeskApp {
         fetch_snapshot: bool,
         cx: &mut Context<Self>,
     ) {
+        self.backend.invalidate_mcp_preview_cache();
         self.thread_pane.update(cx, |pane, _| {
             pane.clear_all_failover_notices();
         });
@@ -11324,7 +11366,11 @@ impl DeskApp {
                     });
                 }
                 self.refresh_health_studio_if_open(cx);
-                if should_hydrate_startup {
+                if should_hydrate_startup
+                    && self
+                        .startup_hydration_gate
+                        .try_claim_settings_refresh(generation)
+                {
                     self.backend.refresh_settings_document();
                 }
                 self.backend.refresh_resolved_inbox();
@@ -11599,6 +11645,9 @@ impl DeskApp {
                             self.backend.refresh_bot_scope(bot_id);
                         }
                         if was_disconnected {
+                            let plan = ReconnectRestorePlan::for_clean_reconnect(
+                                self.active_session_id.is_some(),
+                            );
                             let ready_client = self.backend.current_desk_client();
                             let pid = self.active_project_id.clone();
                             let pname = self.active_project().map(|p| p.name.clone());
@@ -11607,7 +11656,72 @@ impl DeskApp {
                             });
                             self.settings_pane
                                 .update(cx, |pane, cx| pane.personal_capability_changed(cx));
-                            self.backend.refresh_snapshot();
+                            if plan.refresh_snapshot {
+                                self.backend.refresh_snapshot();
+                            }
+                            if plan.refresh_resolved_inbox {
+                                self.backend.refresh_resolved_inbox();
+                            }
+                            if plan.reload_pending_tool_approvals {
+                                self.reload_pending_tool_approvals();
+                            }
+                            if plan.refresh_rooms {
+                                self.backend.refresh_rooms(None);
+                            }
+                            if plan.refresh_bots_surface {
+                                self.bots_pane
+                                    .update(cx, |pane, cx| pane.reload_open_page(cx));
+                                if self.center_mode == CenterMode::Bots {
+                                    self.backend.refresh_bots();
+                                    self.hydration.bots_dirty = false;
+                                } else {
+                                    self.backend.refresh_bots_summary();
+                                    self.hydration.bots_dirty = true;
+                                }
+                            }
+                            if plan.reload_open_tab {
+                                match self.center_mode {
+                                    CenterMode::Schedule => {
+                                        self.schedule_pane.update(cx, |pane, cx| {
+                                            pane.reload_current_range(cx);
+                                        });
+                                    }
+                                    CenterMode::HealthStudio => {
+                                        self.refresh_health_studio_if_open(cx);
+                                    }
+                                    CenterMode::AgentConfig => {
+                                        self.agent_config_pane.update(cx, |pane, cx| {
+                                            pane.reload_all(cx);
+                                        });
+                                    }
+                                    CenterMode::Automations => {
+                                        self.automations_pane.update(cx, |pane, cx| {
+                                            pane.refresh(cx);
+                                        });
+                                    }
+                                    CenterMode::Connections => {
+                                        self.backend.refresh_connectors();
+                                        self.connections_pane.update(cx, |pane, cx| {
+                                            pane.reload_ops(cx);
+                                        });
+                                    }
+                                    CenterMode::Settings => {
+                                        self.backend.refresh_settings_document();
+                                    }
+                                    CenterMode::Reports => {
+                                        self.reports_pane.update(cx, |pane, cx| {
+                                            pane.reload_all(cx);
+                                        });
+                                    }
+                                    CenterMode::Project if self.project_tab == ProjectTab::Qa => {
+                                        self.ensure_qa_hydrated(
+                                            self.active_project_id.clone(),
+                                            self.active_qa_run.clone(),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
                             if let Some((pid, project_gen, epoch)) =
                                 self.swarm_batches_state.begin_refresh_active()
                             {
@@ -11616,6 +11730,9 @@ impl DeskApp {
                                 self.backend.load_swarm_batches(pid, project_gen, epoch);
                             }
                             if let Some(active_sid) = self.active_session_id.clone() {
+                                if plan.reload_session_queue {
+                                    self.reload_session_queue(active_sid.clone(), cx);
+                                }
                                 let pane_active = {
                                     let pane = self.thread_pane.read(cx);
                                     pane.awaiting_turn_confirmation
@@ -37300,21 +37417,49 @@ mod tests {
         let mut settings_calls = 0usize;
         if gate.try_claim_startup_burst(1) {
             startup_calls += 7;
-            settings_calls += 1;
+            if gate.try_claim_settings_refresh(1) {
+                settings_calls += 1;
+            }
         }
         if gate.try_claim_settings_refresh(1) {
             settings_calls += 1;
         }
         if gate.try_claim_startup_burst(1) {
             startup_calls += 7;
-            settings_calls += 1;
+            if gate.try_claim_settings_refresh(1) {
+                settings_calls += 1;
+            }
         }
         assert_eq!(startup_calls, 7);
         assert_eq!(settings_calls, 1);
 
+        let mut retry_settings = 0usize;
+        if gate.try_claim_settings_refresh(2) {
+            retry_settings += 1;
+        }
         assert!(gate.try_claim_startup_burst(2));
-        assert!(!gate.try_claim_settings_refresh(2));
+        if gate.try_claim_settings_refresh(2) {
+            retry_settings += 1;
+        }
+        assert_eq!(retry_settings, 1);
         assert!(!gate.try_claim_startup_burst(2));
+    }
+
+    #[test]
+    fn g2_clean_reconnect_restore_plan_recovers_state_without_snapshot() {
+        let with_session = ReconnectRestorePlan::for_clean_reconnect(true);
+        assert!(!with_session.refresh_snapshot);
+        assert!(with_session.refresh_resolved_inbox);
+        assert!(with_session.reload_pending_tool_approvals);
+        assert!(with_session.reload_session_queue);
+        assert!(with_session.refresh_rooms);
+        assert!(with_session.refresh_bots_surface);
+        assert!(with_session.reload_open_tab);
+
+        let without_session = ReconnectRestorePlan::for_clean_reconnect(false);
+        assert!(!without_session.refresh_snapshot);
+        assert!(!without_session.reload_session_queue);
+        assert!(without_session.refresh_rooms);
     }
 
     #[test]
@@ -37329,6 +37474,8 @@ mod tests {
         }
         assert_eq!(polls, 0);
         assert!(gate.take_reactivation_poll(true, start + Duration::from_secs(300)));
+        assert!(!gate.take_timer_poll(true, true, start + Duration::from_secs(310)));
+        assert!(!gate.take_timer_poll(true, true, start + Duration::from_secs(359)));
         assert!(!gate.take_reactivation_poll(true, start + Duration::from_secs(320)));
         assert!(gate.take_timer_poll(true, true, start + Duration::from_secs(360)));
         assert!(!gate.take_reactivation_poll(false, start + Duration::from_secs(500)));
