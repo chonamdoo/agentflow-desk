@@ -15,7 +15,7 @@ TARGET_SECONDS=298
 TARGET_REF_CPUS=18
 SLOWEST_TEST_LIMIT=10
 COUNT_PATTERN='^[1-9][0-9]*$'
-NONNEG_COUNT_PATTERN='^(0|[1-9][0-9]*)$'
+NONNEG_COUNT_PATTERN='^(0|[1-9][0-9]{0,8})$'
 HASH_PATTERN='^[0-9a-f]{40}$'
 MEMORY_DISK_NAME="afm"
 MEMORY_DISK_DIR=/var/tmp
@@ -1602,10 +1602,19 @@ for group in ("server", "other", "nested"):
             "group": group,
             "classname": case.attrib.get("classname", ""),
             "name": case.attrib.get("name", ""),
-            "seconds": round(seconds, 3),
+            "raw_seconds": seconds,
         })
-rows.sort(key=lambda item: (-item["seconds"], item["group"], item["classname"], item["name"]))
-print(json.dumps(rows[:limit], ensure_ascii=False))
+rows.sort(key=lambda item: (-item["raw_seconds"], item["group"], item["classname"], item["name"]))
+top = [
+    {
+        "group": item["group"],
+        "classname": item["classname"],
+        "name": item["name"],
+        "seconds": round(item["raw_seconds"], 3),
+    }
+    for item in rows[:limit]
+]
+print(json.dumps(top, ensure_ascii=False))
 PY
 }
 

@@ -126,12 +126,12 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
             doc_refs_checked = true;
             check_provider_names_repo(&config.repo_root, &mut violations);
             provider_names_checked = true;
-            let base_ref = match source {
-                DiffSource::Staged => Some("HEAD"),
-                DiffSource::Base(base) => Some(base.as_str()),
-                _ => None,
+            let (base_ref, staged_only) = match source {
+                DiffSource::Staged => (Some("HEAD"), true),
+                DiffSource::Base(base) => (Some(base.as_str()), false),
+                _ => (None, false),
             };
-            check_server_test_time_repo(&config.repo_root, base_ref, &mut violations);
+            check_server_test_time_repo(&config.repo_root, base_ref, staged_only, &mut violations);
             server_test_time_checked = true;
         }
         check_g1_pending_list(&file_diffs, &mut violations);
@@ -234,7 +234,12 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
             ("main".to_string(), false)
         };
         if !server_test_time_checked {
-            check_server_test_time_repo(&config.repo_root, Some(&base_ref), &mut violations);
+            check_server_test_time_repo(
+                &config.repo_root,
+                Some(&base_ref),
+                staged_only,
+                &mut violations,
+            );
         }
         let guard_cfg = RepoGuardConfig::new(config.repo_root.clone(), base_ref, staged_only);
         check_repo_guards(&guard_cfg, &mut violations)?;

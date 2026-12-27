@@ -329,6 +329,12 @@ case "$command" in
               printf '<testsuites name="nextest-run" tests="1" failures="0" errors="0"><testsuite name="n" tests="1" errors="0" failures="0"><testcase classname="af-desk-tools::prebuilt_test_binaries" name="nst_7.7" time="7.7"/></testsuite></testsuites>\n' > "$target/nextest/$group/junit.xml"
               ;;
           esac
+        elif [ -n "${FAKE_JUNIT_ROUNDING:-}" ]; then
+          if [ "$group" = server ]; then
+            printf '<testsuites name="nextest-run" tests="2" failures="0" errors="0"><testsuite name="s" tests="2" errors="0" failures="0"><testcase classname="af-desk-server::all" name="earlier_raw" time="1.0001"/><testcase classname="af-desk-server::all" name="later_raw" time="1.0004"/></testsuite></testsuites>\n' > "$target/nextest/$group/junit.xml"
+          else
+            echo "$group" > "$target/nextest/$group/junit.xml"
+          fi
         else
           echo "$group" > "$target/nextest/$group/junit.xml"
         fi
@@ -2883,10 +2889,20 @@ RS
   lacks "$OUT" "경고: 전체 시험 시간"
 
   CASE="invalid SERVER_TESTS_TARGET_SECONDS fails fast before build"
+  for value in abc 1000000000; do
+    reset_fixtures
+    run_blocked "SERVER_TESTS_TARGET_SECONDS=$value" "${run[@]}" run
+    has "$OUT" "SERVER_TESTS_TARGET_SECONDS 는 0 이상의 정수여야 합니다: '$value'"
+    lacks "$CALLS" "nextest run"
+  done
+
+  CASE="slowestTests sorts by unrounded seconds before rounding"
   reset_fixtures
-  run_blocked SERVER_TESTS_TARGET_SECONDS=abc "${run[@]}" run
-  has "$OUT" "SERVER_TESTS_TARGET_SECONDS 는 0 이상의 정수여야 합니다: 'abc'"
-  lacks "$CALLS" "nextest run"
+  mkdir -p "$TMP_DIR/target/nextest/server"
+  FAKE_JUNIT_ROUNDING=1 run_ok "${run[@]}" run
+  jq -e '(.slowestTests[0].name == "later_raw") and (.slowestTests[0].seconds == 1.0) and (.slowestTests[1].name == "earlier_raw") and (.slowestTests[1].seconds == 1.0)' \
+    "$TMP_DIR/target/nextest/default/timings.json" > /dev/null \
+    || fail "raw rounding sort mismatch: $(cat "$TMP_DIR/target/nextest/default/timings.json")"
 
   echo "ok: $SHELL_BIN"
 done

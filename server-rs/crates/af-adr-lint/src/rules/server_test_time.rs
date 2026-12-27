@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -7,6 +7,7 @@ use std::process::Command;
 use crate::Violation;
 use crate::diff::{FileDiff, FileStatus};
 use crate::lexer::{Language, lex_source};
+use crate::text::is_word_start;
 
 pub const STANDALONE_TEST_RULE: &str = "server-standalone-test-shrink-only";
 pub const NESTED_CARGO_TEST_RULE: &str = "server-nested-cargo-test-shrink-only";
@@ -24,7 +25,7 @@ const SERVER_CARGO_TOML: &str = "server-rs/crates/af-desk-server/Cargo.toml";
 const CRATES_ROOT: &str = "server-rs/crates";
 
 fn is_disabled() -> bool {
-    ["AF_TEST_TIME_GUARD_OFF", "AFDESK_B_OFF", "AF_B_OFF"]
+    [DISABLE_ENV, "AFDESK_B_OFF", "AF_B_OFF"]
         .into_iter()
         .any(|key| env::var(key).as_deref() == Ok("1"))
 }
@@ -78,93 +79,471 @@ pub fn parse_suite_merged_names(suite_source: &str) -> BTreeSet<String> {
     merged
 }
 
-pub fn parse_feature_gated_tests(cargo_toml: &str) -> BTreeSet<String> {
-    let mut gated = BTreeSet::new();
-    let mut in_test = false;
-    let mut name: Option<String> = None;
-    let mut has_features = false;
-
-    let flush =
-        |name: &mut Option<String>, has_features: &mut bool, gated: &mut BTreeSet<String>| {
-            if *has_features && let Some(test_name) = name.take() {
-                gated.insert(test_name);
-            } else {
-                *name = None;
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
             }
-            *has_features = false;
-        };
-
-    for raw in cargo_toml.lines() {
-        let line = raw.trim();
-        if line.starts_with('[') {
-            if in_test {
-                flush(&mut name, &mut has_features, &mut gated);
-            }
-            in_test = line == "[[test]]";
-            continue;
-        }
-        if !in_test {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("name")
-            && let Some(val) = rest.trim_start().strip_prefix('=')
-            && let Some(quoted) = val.trim().strip_prefix('"')
-            && let Some(end) = quoted.find('"')
-        {
-            name = Some(quoted[..end].to_string());
-        } else if let Some(rest) = line.strip_prefix("required-features")
-            && let Some(val) = rest.trim_start().strip_prefix('=')
-        {
-            let trimmed = val.trim();
-            if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                has_features = inner.contains('"');
-            }
+        } else if ch == '"' {
+            in_string = true;
+        } else if ch == '#' {
+            return &line[..idx];
         }
     }
-    if in_test {
-        flush(&mut name, &mut has_features, &mut gated);
-    }
-    gated
+    line
 }
 
-fn tail_ends_with_compact(source: &str, end_byte: usize, needle: &str) -> bool {
-    let start = end_byte.saturating_sub(needle.len() + 64);
-    let Some(slice) = source.get(start..end_byte) else {
+fn extract_quoted_strings(text: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut chars = text.char_indices();
+    while let Some((_, ch)) = chars.next() {
+        if ch != '"' {
+            continue;
+        }
+        let mut value = String::new();
+        let mut escaped = false;
+        for (_, inner) in chars.by_ref() {
+            if escaped {
+                value.push(inner);
+                escaped = false;
+            } else if inner == '\\' {
+                escaped = true;
+            } else if inner == '"' {
+                values.push(value);
+                break;
+            } else {
+                value.push(inner);
+            }
+        }
+    }
+    values
+}
+
+struct DeclaredTest {
+    name: Option<String>,
+    path: Option<String>,
+    required_features: Vec<String>,
+    test_enabled: bool,
+}
+
+impl DeclaredTest {
+    fn new() -> Self {
+        Self {
+            name: None,
+            path: None,
+            required_features: Vec::new(),
+            test_enabled: true,
+        }
+    }
+
+    fn is_feature_gated(&self) -> bool {
+        self.required_features
+            .iter()
+            .any(|feature| feature != "test-support")
+    }
+}
+
+fn parse_declared_tests(cargo_toml: &str) -> Vec<DeclaredTest> {
+    let mut declared = Vec::new();
+    let mut current: Option<DeclaredTest> = None;
+    let mut in_features_array = false;
+    let mut features_buf = String::new();
+
+    let flush_features = |target: &mut DeclaredTest, buf: &mut String| {
+        if let Some(end) = buf.find(']') {
+            target.required_features = extract_quoted_strings(&buf[..end]);
+        }
+        buf.clear();
+    };
+
+    for raw in cargo_toml.lines() {
+        let line = strip_toml_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_features_array {
+            features_buf.push(' ');
+            features_buf.push_str(line);
+            if line.contains(']') {
+                in_features_array = false;
+                if let Some(target) = current.as_mut() {
+                    flush_features(target, &mut features_buf);
+                }
+            }
+            continue;
+        }
+        if line.starts_with('[') {
+            if let Some(prev) = current.take() {
+                declared.push(prev);
+            }
+            current = (line == "[[test]]").then(DeclaredTest::new);
+            continue;
+        }
+        let Some(target) = current.as_mut() else {
+            continue;
+        };
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "name" => {
+                target.name = extract_quoted_strings(val).into_iter().next();
+            }
+            "path" => {
+                target.path = extract_quoted_strings(val).into_iter().next();
+            }
+            "test" => {
+                if val == "false" {
+                    target.test_enabled = false;
+                } else if val == "true" {
+                    target.test_enabled = true;
+                }
+            }
+            "required-features" => {
+                if let Some(after_open) = val.strip_prefix('[') {
+                    if after_open.contains(']') {
+                        features_buf.clear();
+                        features_buf.push_str(after_open);
+                        flush_features(target, &mut features_buf);
+                    } else {
+                        in_features_array = true;
+                        features_buf.clear();
+                        features_buf.push_str(after_open);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(prev) = current {
+        declared.push(prev);
+    }
+    declared
+}
+
+pub fn parse_feature_gated_tests(cargo_toml: &str) -> BTreeSet<String> {
+    parse_declared_tests(cargo_toml)
+        .into_iter()
+        .filter(|target| target.is_feature_gated())
+        .filter_map(|target| target.name)
+        .collect()
+}
+
+fn find_command_new_arg_ranges(code_only: &str) -> Vec<(usize, usize, usize)> {
+    let bytes = code_only.as_bytes();
+    let needle = "Command::new";
+    let mut ranges = Vec::new();
+    let mut search = 0usize;
+
+    while let Some(offset) = code_only[search..].find(needle) {
+        let start = search + offset;
+        let after = start + needle.len();
+        search = after;
+        if !is_word_start(bytes, start) {
+            continue;
+        }
+        let mut cursor = after;
+        while let Some(&b) = bytes.get(cursor) {
+            if b.is_ascii_whitespace() {
+                cursor += 1;
+            } else {
+                break;
+            }
+        }
+        if bytes.get(cursor) != Some(&b'(') {
+            continue;
+        }
+        let arg_start = cursor + 1;
+        let mut depth = 1usize;
+        let mut scan = arg_start;
+        while scan < bytes.len() && depth > 0 {
+            match bytes[scan] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            if depth > 0 {
+                scan += 1;
+            }
+        }
+        if depth == 0 {
+            let line = bytes[..start].iter().filter(|&&b| b == b'\n').count() + 1;
+            ranges.push((line, arg_start, scan));
+        }
+    }
+    ranges
+}
+
+fn code_ends_with_call(code_only: &str, end_byte: usize, call: &str) -> bool {
+    let Some(prefix) = code_only.get(..end_byte) else {
         return false;
     };
-    let compact: String = slice.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.ends_with(needle)
+    let trimmed = prefix.trim_end();
+    let Some(before) = trimmed.strip_suffix(call) else {
+        return false;
+    };
+    let Some(prev) = before.chars().next_back() else {
+        return true;
+    };
+    !prev.is_ascii_alphanumeric() && prev != '_'
+}
+
+fn is_cargo_env_call_at(code_only: &str, lit_start: usize, value: &str) -> bool {
+    if value != "CARGO" {
+        return false;
+    }
+    code_ends_with_call(code_only, lit_start, "env!(")
+        || code_ends_with_call(code_only, lit_start, "option_env!(")
+        || code_ends_with_call(code_only, lit_start, "var(")
+        || code_ends_with_call(code_only, lit_start, "var_os(")
+}
+
+fn bound_ident_for_cargo_var(code_only: &str, lit_start: usize) -> Option<String> {
+    let prefix = code_only.get(..lit_start)?;
+    let stmt_start = prefix.rfind([';', '{', '}']).map_or(0, |idx| idx + 1);
+    let stmt = prefix.get(stmt_start..)?;
+    let trimmed = stmt.trim_start();
+    let rest = trimmed.strip_prefix("let")?;
+    let first = rest.chars().next()?;
+    if !first.is_whitespace() {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix("mut").map_or(rest, |tail| {
+        if tail.chars().next().is_some_and(char::is_whitespace) {
+            tail.trim_start()
+        } else {
+            rest
+        }
+    });
+    let ident_end = rest
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or(rest.len());
+    let ident = rest.get(..ident_end)?;
+    if ident.is_empty() || ident == "_" {
+        return None;
+    }
+    let after_ident = rest.get(ident_end..)?.trim_start();
+    if after_ident.starts_with('=') || after_ident.starts_with(':') {
+        Some(ident.to_string())
+    } else {
+        None
+    }
+}
+
+fn command_arg_ident(code_only: &str, arg_start: usize, arg_end: usize) -> Option<&str> {
+    let raw = code_only.get(arg_start..arg_end)?.trim();
+    let without_ref = raw.trim_start_matches('&').trim_start();
+    let without_mut = without_ref
+        .strip_prefix("mut")
+        .filter(|tail| tail.chars().next().is_some_and(char::is_whitespace))
+        .map_or(without_ref, str::trim_start);
+    let without_comma = without_mut.strip_suffix(',').unwrap_or(without_mut).trim();
+    if without_comma.is_empty() {
+        return None;
+    }
+    without_comma
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        .then_some(without_comma)
+}
+
+pub fn find_nested_cargo_lines(source: &str) -> Vec<usize> {
+    let lexed = lex_source(Language::Rust, source);
+    let code_only = lexed.code_only.as_str();
+    let command_ranges = find_command_new_arg_ranges(lexed.code_no_strings.as_str());
+    if command_ranges.is_empty() {
+        return Vec::new();
+    }
+
+    let mut bound_cargo_idents = BTreeSet::new();
+    let mut hit_lines = BTreeSet::new();
+
+    for lit in &lexed.strings {
+        if lit.value == "CARGO"
+            && is_cargo_env_call_at(code_only, lit.start_byte, &lit.value)
+            && let Some(ident) = bound_ident_for_cargo_var(code_only, lit.start_byte)
+        {
+            bound_cargo_idents.insert(ident);
+        }
+    }
+
+    for &(cmd_line, arg_start, arg_end) in &command_ranges {
+        let Some(arg_text) = code_only.get(arg_start..arg_end) else {
+            continue;
+        };
+        let trimmed_arg = arg_text
+            .trim()
+            .strip_suffix(',')
+            .unwrap_or(arg_text.trim())
+            .trim();
+        let mut matched = false;
+        for lit in &lexed.strings {
+            if lit.start_byte < arg_start || lit.end_byte > arg_end {
+                continue;
+            }
+            if lit.value == "cargo" && trimmed_arg == lit.raw.trim() {
+                hit_lines.insert(lit.start_line);
+                matched = true;
+                break;
+            }
+            if lit.value == "CARGO" && is_cargo_env_call_at(code_only, lit.start_byte, &lit.value) {
+                hit_lines.insert(lit.start_line);
+                matched = true;
+                break;
+            }
+        }
+        if !matched
+            && let Some(ident) = command_arg_ident(code_only, arg_start, arg_end)
+            && bound_cargo_idents.contains(ident)
+        {
+            hit_lines.insert(cmd_line);
+        }
+    }
+
+    hit_lines.into_iter().collect()
 }
 
 pub fn find_nested_cargo_line(source: &str) -> Option<usize> {
-    let lexed = lex_source(Language::Rust, source);
-    let mut cargo_env_line: Option<usize> = None;
+    find_nested_cargo_lines(source).into_iter().next()
+}
 
-    for lit in &lexed.strings {
-        if lit.value == "cargo"
-            && tail_ends_with_compact(&lexed.normalized_source, lit.start_byte, "Command::new(")
-        {
-            return Some(lit.start_line);
+enum SourceSnapshot<'a> {
+    WorkingTree {
+        repo_root: &'a Path,
+    },
+    GitIndex {
+        repo_root: &'a Path,
+        files: BTreeSet<String>,
+    },
+}
+
+impl<'a> SourceSnapshot<'a> {
+    fn open(repo_root: &'a Path, staged_only: bool) -> Result<Self, String> {
+        if !staged_only {
+            return Ok(Self::WorkingTree { repo_root });
         }
-        if lit.value == "CARGO" {
-            if tail_ends_with_compact(&lexed.normalized_source, lit.start_byte, "env!(")
-                || tail_ends_with_compact(&lexed.normalized_source, lit.start_byte, "option_env!(")
-            {
-                return Some(lit.start_line);
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(["-c", "core.quotepath=false", "ls-files", "--stage", "-z"])
+            .output()
+            .map_err(|err| format!("could not run git ls-files --stage: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "git ls-files --stage failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let mut files = BTreeSet::new();
+        for entry in String::from_utf8_lossy(&output.stdout).split('\0') {
+            if let Some((meta, path)) = entry.split_once('\t') {
+                let mode = meta.split_whitespace().next().unwrap_or("");
+                if matches!(mode, "100644" | "100755") && !path.is_empty() {
+                    files.insert(path.replace('\\', "/"));
+                }
             }
-            if cargo_env_line.is_none()
-                && (tail_ends_with_compact(&lexed.normalized_source, lit.start_byte, "var(")
-                    || tail_ends_with_compact(&lexed.normalized_source, lit.start_byte, "var_os("))
-            {
-                cargo_env_line = Some(lit.start_line);
+        }
+        Ok(Self::GitIndex { repo_root, files })
+    }
+
+    fn has_dir(&self, rel_dir: &str) -> bool {
+        match self {
+            Self::WorkingTree { repo_root } => repo_root.join(rel_dir).is_dir(),
+            Self::GitIndex { files, .. } => {
+                let prefix = format!("{}/", rel_dir.trim_end_matches('/'));
+                files.iter().any(|path| path.starts_with(&prefix))
             }
         }
     }
 
-    if cargo_env_line.is_some() && lexed.code_no_strings.contains("Command::new(") {
-        cargo_env_line
-    } else {
-        None
+    fn exists_file(&self, rel_path: &str) -> bool {
+        match self {
+            Self::WorkingTree { repo_root } => repo_root.join(rel_path).is_file(),
+            Self::GitIndex { files, .. } => files.contains(rel_path),
+        }
+    }
+
+    fn read_file(&self, rel_path: &str) -> Option<String> {
+        match self {
+            Self::WorkingTree { repo_root } => fs::read_to_string(repo_root.join(rel_path)).ok(),
+            Self::GitIndex { repo_root, files } => {
+                if !files.contains(rel_path) {
+                    return None;
+                }
+                read_git_file(repo_root, "", rel_path)
+            }
+        }
+    }
+
+    fn list_files_under(&self, rel_dir: &str) -> Result<Vec<String>, String> {
+        match self {
+            Self::WorkingTree { repo_root } => {
+                let dir = repo_root.join(rel_dir);
+                if !dir.is_dir() {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::new();
+                collect_rs_under(&dir, repo_root, &mut out);
+                out.sort();
+                Ok(out)
+            }
+            Self::GitIndex { files, .. } => {
+                let prefix = format!("{}/", rel_dir.trim_end_matches('/'));
+                Ok(files
+                    .iter()
+                    .filter(|path| path.starts_with(&prefix) && path.ends_with(".rs"))
+                    .cloned()
+                    .collect())
+            }
+        }
+    }
+
+    fn list_crate_test_files(&self) -> Result<Vec<String>, String> {
+        match self {
+            Self::WorkingTree { repo_root } => {
+                let crates_dir = repo_root.join(CRATES_ROOT);
+                if !crates_dir.is_dir() {
+                    return Ok(Vec::new());
+                }
+                let mut files = Vec::new();
+                let entries = fs::read_dir(&crates_dir)
+                    .map_err(|err| format!("could not read {CRATES_ROOT}: {err}"))?;
+                for entry in entries.flatten() {
+                    let tests_dir = entry.path().join("tests");
+                    if tests_dir.is_dir() {
+                        collect_rs_under(&tests_dir, repo_root, &mut files);
+                    }
+                }
+                files.sort();
+                Ok(files)
+            }
+            Self::GitIndex { files, .. } => {
+                let prefix = format!("{CRATES_ROOT}/");
+                Ok(files
+                    .iter()
+                    .filter(|path| {
+                        let Some(rest) = path.strip_prefix(&prefix) else {
+                            return false;
+                        };
+                        let mut parts = rest.splitn(3, '/');
+                        let _crate_name = parts.next();
+                        parts.next() == Some("tests") && path.ends_with(".rs")
+                    })
+                    .cloned()
+                    .collect())
+            }
+        }
     }
 }
 
@@ -191,62 +570,118 @@ fn collect_rs_under(dir: &Path, repo_root: &Path, out: &mut Vec<String>) {
     }
 }
 
-pub fn scan_standalone_server_tests(repo_root: &Path) -> Result<BTreeSet<String>, String> {
-    let tests_dir = repo_root.join(SERVER_TESTS_DIR);
-    if !tests_dir.is_dir() {
+fn scan_standalone_server_tests_in(
+    snapshot: &SourceSnapshot<'_>,
+) -> Result<BTreeSet<String>, String> {
+    if !snapshot.has_dir(SERVER_TESTS_DIR) {
         return Ok(BTreeSet::new());
     }
-    let suite_src = fs::read_to_string(repo_root.join(SERVER_SUITE_ALL))
-        .map_err(|err| format!("could not read {SERVER_SUITE_ALL}: {err}"))?;
-    let cargo_src = fs::read_to_string(repo_root.join(SERVER_CARGO_TOML))
-        .map_err(|err| format!("could not read {SERVER_CARGO_TOML}: {err}"))?;
+    let suite_src = snapshot
+        .read_file(SERVER_SUITE_ALL)
+        .ok_or_else(|| format!("could not read {SERVER_SUITE_ALL}"))?;
+    let cargo_src = snapshot
+        .read_file(SERVER_CARGO_TOML)
+        .ok_or_else(|| format!("could not read {SERVER_CARGO_TOML}"))?;
     let merged = parse_suite_merged_names(&suite_src);
-    let gated = parse_feature_gated_tests(&cargo_src);
+    let declared = parse_declared_tests(&cargo_src);
+    let gated: BTreeSet<String> = declared
+        .iter()
+        .filter(|target| target.is_feature_gated())
+        .filter_map(|target| target.name.clone())
+        .collect();
+    let disabled_paths: BTreeSet<String> = declared
+        .iter()
+        .filter(|target| !target.test_enabled)
+        .filter_map(|target| {
+            target
+                .path
+                .as_deref()
+                .map(|p| format!("{SERVER_CRATE_DIR}/{}", p.trim_start_matches("./")))
+        })
+        .collect();
+    let gated_paths: BTreeSet<String> = declared
+        .iter()
+        .filter(|target| target.is_feature_gated())
+        .filter_map(|target| {
+            target
+                .path
+                .as_deref()
+                .map(|p| format!("{SERVER_CRATE_DIR}/{}", p.trim_start_matches("./")))
+        })
+        .collect();
 
     let mut standalone = BTreeSet::new();
-    let entries = fs::read_dir(&tests_dir)
-        .map_err(|err| format!("could not read {SERVER_TESTS_DIR}: {err}"))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() || path.extension().is_none_or(|ext| ext != "rs") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+    let prefix = format!("{SERVER_TESTS_DIR}/");
+    for rel in snapshot.list_files_under(SERVER_TESTS_DIR)? {
+        let Some(rest) = rel.strip_prefix(&prefix) else {
             continue;
         };
-        if merged.contains(stem) || gated.contains(stem) {
+        let parts: Vec<&str> = rest.split('/').collect();
+        let target_name = match parts.as_slice() {
+            [file] => file.strip_suffix(".rs"),
+            [dir, "main.rs"] => Some(*dir),
+            _ => None,
+        };
+        let Some(stem) = target_name else {
+            continue;
+        };
+        if merged.contains(stem)
+            || gated.contains(stem)
+            || disabled_paths.contains(&rel)
+            || gated_paths.contains(&rel)
+        {
             continue;
         }
-        standalone.insert(format!("{SERVER_TESTS_DIR}/{stem}.rs"));
+        standalone.insert(rel);
     }
+
+    for target in &declared {
+        if !target.test_enabled || target.is_feature_gated() {
+            continue;
+        }
+        let Some(raw_path) = target.path.as_deref() else {
+            continue;
+        };
+        let rel = format!("{SERVER_CRATE_DIR}/{}", raw_path.trim_start_matches("./"));
+        if !snapshot.exists_file(&rel) {
+            continue;
+        }
+        if target.name.as_deref().is_some_and(|n| merged.contains(n)) {
+            continue;
+        }
+        standalone.insert(rel);
+    }
+
     Ok(standalone)
 }
 
-pub fn scan_nested_cargo_tests(repo_root: &Path) -> Result<Vec<(String, usize)>, String> {
-    let crates_dir = repo_root.join(CRATES_ROOT);
-    if !crates_dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut files = Vec::new();
-    let entries =
-        fs::read_dir(&crates_dir).map_err(|err| format!("could not read {CRATES_ROOT}: {err}"))?;
-    for entry in entries.flatten() {
-        let tests_dir = entry.path().join("tests");
-        if tests_dir.is_dir() {
-            collect_rs_under(&tests_dir, repo_root, &mut files);
-        }
-    }
-    files.sort();
-    let mut hits = Vec::new();
-    for rel in files {
-        let Ok(source) = fs::read_to_string(repo_root.join(&rel)) else {
+pub fn scan_standalone_server_tests(repo_root: &Path) -> Result<BTreeSet<String>, String> {
+    let snapshot = SourceSnapshot::WorkingTree { repo_root };
+    scan_standalone_server_tests_in(&snapshot)
+}
+
+fn scan_nested_cargo_tests_in(
+    snapshot: &SourceSnapshot<'_>,
+) -> Result<BTreeMap<String, Vec<usize>>, String> {
+    let mut hits = BTreeMap::new();
+    for rel in snapshot.list_crate_test_files()? {
+        let Some(source) = snapshot.read_file(&rel) else {
             continue;
         };
-        if let Some(line) = find_nested_cargo_line(&source) {
-            hits.push((rel, line));
+        let lines = find_nested_cargo_lines(&source);
+        if !lines.is_empty() {
+            hits.insert(rel, lines);
         }
     }
     Ok(hits)
+}
+
+pub fn scan_nested_cargo_tests(repo_root: &Path) -> Result<Vec<(String, usize)>, String> {
+    let snapshot = SourceSnapshot::WorkingTree { repo_root };
+    Ok(scan_nested_cargo_tests_in(&snapshot)?
+        .into_iter()
+        .filter_map(|(path, lines)| lines.into_iter().next().map(|line| (path, line)))
+        .collect())
 }
 
 fn check_list_state(
@@ -335,12 +770,48 @@ fn check_list_state(
     }
 }
 
-fn read_git_file(repo_root: &Path, base_ref: &str, rel_path: &str) -> Option<String> {
-    let spec = format!("{base_ref}:{rel_path}");
+fn check_nested_cargo_growth(
+    repo_root: &Path,
+    comparison_ref: &str,
+    list: Option<&str>,
+    actual: &BTreeMap<String, Vec<usize>>,
+    violations: &mut Vec<Violation>,
+) {
+    let Some(list) = list else {
+        return;
+    };
+    let listed = parse_list_paths(list);
+    for (path, lines) in actual {
+        if !listed.contains(path) {
+            continue;
+        }
+        let Some(base_src) = read_git_file(repo_root, comparison_ref, path) else {
+            continue;
+        };
+        let base_count = find_nested_cargo_lines(&base_src).len();
+        if lines.len() > base_count {
+            let line = lines.last().copied().unwrap_or(1);
+            violations.push(Violation {
+                rule: NESTED_CARGO_TEST_RULE,
+                path: path.clone(),
+                line,
+                message: format!(
+                    "test `{path}` added {} new `cargo` invocation(s) ({} > {} at {comparison_ref}); pass a prebuilt binary via env var + `TEST_BINS` in tools/server-tests.sh or use `env!(\"CARGO_BIN_EXE_<bin>\")`",
+                    lines.len() - base_count,
+                    lines.len(),
+                    base_count
+                ),
+            });
+        }
+    }
+}
+
+fn read_git_file(repo_root: &Path, git_ref: &str, rel_path: &str) -> Option<String> {
+    let spec = format!("{git_ref}:{rel_path}");
     let output = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["show", &spec])
+        .args(["-c", "core.quotepath=false", "show", &spec])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -349,29 +820,65 @@ fn read_git_file(repo_root: &Path, base_ref: &str, rel_path: &str) -> Option<Str
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn resolve_comparison_ref(repo_root: &Path, base_ref: &str, staged_only: bool) -> String {
+    if staged_only || base_ref == "HEAD" {
+        return "HEAD".to_string();
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["merge-base", base_ref, "HEAD"])
+        .output();
+    if let Ok(out) = output
+        && out.status.success()
+    {
+        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !sha.is_empty() {
+            return sha;
+        }
+    }
+    base_ref.to_string()
+}
+
 pub fn check_server_test_time_repo(
     repo_root: &Path,
     base_ref: Option<&str>,
+    staged_only: bool,
     violations: &mut Vec<Violation>,
 ) {
     if is_disabled() {
         return;
     }
-    let has_rule = repo_root.join(SERVER_TEST_TIME_RULE_SOURCE).exists();
-    let has_standalone_list = repo_root.join(STANDALONE_TESTS_LIST).exists();
-    let has_cargo_list = repo_root.join(NESTED_CARGO_TESTS_LIST).exists();
+    let snapshot = match SourceSnapshot::open(repo_root, staged_only) {
+        Ok(snapshot) => snapshot,
+        Err(message) => {
+            violations.push(Violation {
+                rule: STANDALONE_TEST_RULE,
+                path: STANDALONE_TESTS_LIST.to_string(),
+                line: 1,
+                message,
+            });
+            return;
+        }
+    };
+    let has_rule = snapshot.exists_file(SERVER_TEST_TIME_RULE_SOURCE);
+    let has_standalone_list = snapshot.exists_file(STANDALONE_TESTS_LIST);
+    let has_cargo_list = snapshot.exists_file(NESTED_CARGO_TESTS_LIST);
     if !has_rule && !has_standalone_list && !has_cargo_list {
         return;
     }
-    if !repo_root.join(SERVER_CRATE_DIR).is_dir() {
+    if !snapshot.has_dir(SERVER_CRATE_DIR) {
         return;
     }
 
-    match scan_standalone_server_tests(repo_root) {
+    let comparison_ref = base_ref.map(|base| resolve_comparison_ref(repo_root, base, staged_only));
+
+    match scan_standalone_server_tests_in(&snapshot) {
         Ok(standalone) => {
             let actual: Vec<(String, usize)> = standalone.into_iter().map(|p| (p, 1)).collect();
-            let list = fs::read_to_string(repo_root.join(STANDALONE_TESTS_LIST)).ok();
-            let base_entries = base_ref
+            let list = snapshot.read_file(STANDALONE_TESTS_LIST);
+            let base_entries = comparison_ref
+                .as_deref()
                 .and_then(|base| read_git_file(repo_root, base, STANDALONE_TESTS_LIST))
                 .map(|src| parse_list_paths(&src));
             check_list_state(
@@ -400,10 +907,15 @@ pub fn check_server_test_time_repo(
         }),
     }
 
-    match scan_nested_cargo_tests(repo_root) {
-        Ok(actual) => {
-            let list = fs::read_to_string(repo_root.join(NESTED_CARGO_TESTS_LIST)).ok();
-            let base_entries = base_ref
+    match scan_nested_cargo_tests_in(&snapshot) {
+        Ok(actual_map) => {
+            let actual: Vec<(String, usize)> = actual_map
+                .iter()
+                .filter_map(|(path, lines)| lines.first().map(|&line| (path.clone(), line)))
+                .collect();
+            let list = snapshot.read_file(NESTED_CARGO_TESTS_LIST);
+            let base_entries = comparison_ref
+                .as_deref()
                 .and_then(|base| read_git_file(repo_root, base, NESTED_CARGO_TESTS_LIST))
                 .map(|src| parse_list_paths(&src));
             check_list_state(
@@ -419,6 +931,15 @@ pub fn check_server_test_time_repo(
                 },
                 violations,
             );
+            if let Some(comp) = comparison_ref.as_deref() {
+                check_nested_cargo_growth(
+                    repo_root,
+                    comp,
+                    list.as_deref(),
+                    &actual_map,
+                    violations,
+                );
+            }
         }
         Err(message) => violations.push(Violation {
             rule: NESTED_CARGO_TEST_RULE,
@@ -518,50 +1039,237 @@ pub fn check_server_test_time_lists_diff(file_diffs: &[FileDiff], violations: &m
 mod tests {
     use super::*;
     use crate::lint_diff_text;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_repo(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "af-server-test-time-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["config", "user.email", "t@example.com"]);
+        git(&dir, &["config", "user.name", "t"]);
+        dir
+    }
+
+    fn write_repo_file(root: &Path, rel: &str, content: &str) {
+        let full = root.join(rel);
+        fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        fs::write(full, content).expect("write");
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    }
 
     #[test]
-    fn parses_suite_merged_and_feature_gated_tests() {
+    fn parses_suite_merged_and_multiline_feature_gated_tests() {
         let suite = "#[path = \"../common/codemode.rs\"]\nmod support;\n\n#[path = \"../alpha.rs\"]\nmod alpha;\n#[path = \"../suite/nested.rs\"]\nmod nested;\n#[path = \"../mismatch.rs\"]\nmod other;\n";
         let merged = parse_suite_merged_names(suite);
         assert_eq!(merged, BTreeSet::from(["alpha".to_string()]));
 
-        let cargo_toml = "[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\ntest = false\n\n[[test]]\nname = \"gated\"\nrequired-features = [\"extra\"]\n\n[[test]]\nname = \"empty_feat\"\nrequired-features = []\n";
+        let cargo_toml = "[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\ntest = false\n\n[[test]]\nname = \"gated\"\nrequired-features = [\n    \"extra\", # inline comment\n]\n\n[[test]]\nname = \"test_support_only\"\nrequired-features = [\"test-support\"]\n\n[[test]]\nname = \"empty_feat\"\nrequired-features = []\n";
         let gated = parse_feature_gated_tests(cargo_toml);
         assert_eq!(gated, BTreeSet::from(["gated".to_string()]));
     }
 
     #[test]
-    fn detects_nested_cargo_calls_without_prose_false_positives() {
+    fn detects_nested_cargo_calls_utf8_comments_and_avoids_false_positives() {
         assert_eq!(
-            find_nested_cargo_line("fn t() { let _ = std::process::Command::new(\"cargo\"); }\n"),
-            Some(1)
+            find_nested_cargo_lines("fn t() { let _ = std::process::Command::new(\"cargo\"); }\n"),
+            vec![1]
         );
         assert_eq!(
-            find_nested_cargo_line(
-                "fn t() {\n    let _ = Command::new(\n        \"cargo\"\n    );\n}\n"
+            find_nested_cargo_lines(
+                "fn t() {\n    let _ = \"한글한글한글한글한글한글한글한글한글한글\";\n    let _ = Command::new(/* 한글 주석 */ \"cargo\");\n}\n"
             ),
-            Some(3)
+            vec![3]
         );
         assert_eq!(
-            find_nested_cargo_line("fn t() { let _ = Command::new(env!(\"CARGO\")); }\n"),
-            Some(1)
+            find_nested_cargo_lines("fn t() { let _ = Command::new(env!(\"CARGO\")); }\n"),
+            vec![1]
         );
         assert_eq!(
-            find_nested_cargo_line(
-                "fn t() { let c = std::env::var(\"CARGO\").unwrap(); Command::new(c); }\n"
+            find_nested_cargo_lines(
+                "fn t() { let c = std::env::var(\"CARGO\").unwrap(); Command::new(&c); }\n"
             ),
-            Some(1)
+            vec![1]
         );
         assert_eq!(
-            find_nested_cargo_line(
+            find_nested_cargo_lines("fn t() { let _ = env!(\"CARGO\"); }\n"),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            find_nested_cargo_lines(
+                "fn t() { unsafe { std::env::set_var(\"CARGO\", \"x\"); std::env::remove_var(\"CARGO\"); } let _ = Command::new(\"git\"); }\n"
+            ),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            find_nested_cargo_lines(
+                "fn t() { let _ = std::env::var(\"CARGO\"); let _ = Command::new(\"git\"); }\n"
+            ),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            find_nested_cargo_lines(
                 "fn t() { let _ = \"cargo test PASS\"; let _ = env!(\"CARGO_BIN_EXE_app\"); let _ = std::env::var_os(\"CARGO_MANIFEST_DIR\"); }\n"
             ),
-            None
+            Vec::<usize>::new()
         );
         assert_eq!(
-            find_nested_cargo_line("fn t() { assert!(std::env::var(\"CARGO\").is_some()); }\n"),
-            None
+            find_nested_cargo_lines(
+                "fn t() { let _ = Command::new(\"cargo\"); let _ = Command::new(\"cargo\"); }\n"
+            ),
+            vec![1]
         );
+        assert_eq!(
+            find_nested_cargo_lines(
+                "fn t() {\n    let _ = Command::new(\"cargo\");\n    let _ = Command::new(\"cargo\");\n}\n"
+            ),
+            vec![2, 3]
+        );
+    }
+
+    #[test]
+    fn staged_mode_reads_index_and_detects_nested_cargo_growth_and_merge_base() {
+        let dir = make_temp_repo("staged-and-base");
+        write_repo_file(&dir, SERVER_TEST_TIME_RULE_SOURCE, "pub fn ok() {}\n");
+        write_repo_file(&dir, SERVER_SUITE_ALL, "");
+        write_repo_file(
+            &dir,
+            SERVER_CARGO_TOML,
+            "[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\ntest = false\n",
+        );
+        write_repo_file(
+            &dir,
+            "server-rs/crates/af-desk-server/tests/listed.rs",
+            "fn a() { let _ = Command::new(\"cargo\"); }\n",
+        );
+        write_repo_file(
+            &dir,
+            STANDALONE_TESTS_LIST,
+            "server-rs/crates/af-desk-server/tests/listed.rs\texisting\n",
+        );
+        write_repo_file(
+            &dir,
+            NESTED_CARGO_TESTS_LIST,
+            "server-rs/crates/af-desk-server/tests/listed.rs\texisting\n",
+        );
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "base"]);
+
+        write_repo_file(
+            &dir,
+            "server-rs/crates/af-desk-server/tests/staged_only.rs",
+            "fn s() {}\n",
+        );
+        git(
+            &dir,
+            &[
+                "add",
+                "server-rs/crates/af-desk-server/tests/staged_only.rs",
+            ],
+        );
+        fs::remove_file(dir.join("server-rs/crates/af-desk-server/tests/staged_only.rs"))
+            .expect("remove from wt");
+
+        let mut staged_violations = Vec::new();
+        check_server_test_time_repo(&dir, Some("HEAD"), true, &mut staged_violations);
+        assert!(
+            staged_violations
+                .iter()
+                .any(|v| v.path.ends_with("staged_only.rs")),
+            "{staged_violations:?}"
+        );
+
+        git(&dir, &["reset", "--hard", "-q", "HEAD"]);
+        write_repo_file(
+            &dir,
+            "server-rs/crates/af-desk-server/tests/listed.rs",
+            "fn a() {\n    let _ = Command::new(\"cargo\");\n    let _ = Command::new(\"cargo\");\n}\n",
+        );
+        let mut growth_violations = Vec::new();
+        check_server_test_time_repo(&dir, Some("main"), false, &mut growth_violations);
+        assert!(
+            growth_violations
+                .iter()
+                .any(|v| v.message.contains("added 1 new `cargo` invocation")),
+            "{growth_violations:?}"
+        );
+
+        git(
+            &dir,
+            &[
+                "checkout",
+                "-q",
+                "server-rs/crates/af-desk-server/tests/listed.rs",
+            ],
+        );
+        git(&dir, &["checkout", "-q", "-b", "feature"]);
+        write_repo_file(&dir, "README.md", "feature\n");
+        git(&dir, &["add", "README.md"]);
+        git(&dir, &["commit", "-q", "-m", "feature"]);
+
+        git(&dir, &["checkout", "-q", "main"]);
+        write_repo_file(&dir, STANDALONE_TESTS_LIST, "");
+        git(&dir, &["add", STANDALONE_TESTS_LIST]);
+        git(&dir, &["commit", "-q", "-m", "main shrank list"]);
+
+        git(&dir, &["checkout", "-q", "feature"]);
+        let mut branch_violations = Vec::new();
+        check_server_test_time_repo(&dir, Some("main"), false, &mut branch_violations);
+        assert!(
+            !branch_violations
+                .iter()
+                .any(|v| v.message.contains("not in the base branch")),
+            "{branch_violations:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_subdir_main_rs_and_declared_cargo_test_paths() {
+        let dir = make_temp_repo("subdir-and-declared");
+        write_repo_file(&dir, SERVER_TEST_TIME_RULE_SOURCE, "pub fn ok() {}\n");
+        write_repo_file(&dir, SERVER_SUITE_ALL, "");
+        write_repo_file(
+            &dir,
+            SERVER_CARGO_TOML,
+            "[[test]]\nname = \"all\"\npath = \"tests/suite/all.rs\"\ntest = false\n\n[[test]]\nname = \"custom\"\npath = \"tests/custom/entry.rs\"\n\n[[test]]\nname = \"ts_only\"\nrequired-features = [\"test-support\"]\n",
+        );
+        write_repo_file(
+            &dir,
+            "server-rs/crates/af-desk-server/tests/sub/main.rs",
+            "fn a() {}\n",
+        );
+        write_repo_file(
+            &dir,
+            "server-rs/crates/af-desk-server/tests/custom/entry.rs",
+            "fn b() {}\n",
+        );
+        write_repo_file(
+            &dir,
+            "server-rs/crates/af-desk-server/tests/ts_only.rs",
+            "fn c() {}\n",
+        );
+        let standalone = scan_standalone_server_tests(&dir).expect("scan");
+        assert!(standalone.contains("server-rs/crates/af-desk-server/tests/sub/main.rs"));
+        assert!(standalone.contains("server-rs/crates/af-desk-server/tests/custom/entry.rs"));
+        assert!(standalone.contains("server-rs/crates/af-desk-server/tests/ts_only.rs"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
