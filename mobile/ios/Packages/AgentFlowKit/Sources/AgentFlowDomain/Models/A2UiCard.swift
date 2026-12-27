@@ -165,6 +165,9 @@ public enum A2UiCardDocument {
             node.childIds.compactMap { element($0, nodes: nodes, model: model, edits: edits, depth: depth + 1, visited: &visited) }
         }
         func input(_ kind: A2UiCardInput.Kind) -> A2UiCardElement {
+            if A2UiCardPolicy.isSecretInput(node, model: model) {
+                return .text(id: node.id, value: A2UiCardPolicy.refusalText, variant: "caption")
+            }
             var key = "#\(node.id)"
             if case .object(let binding)? = node.props["value"], case .string(let path)? = binding["@path"] { key = path }
             let value = edits[key] ?? A2UiExpression.evaluate(node.props["value"], model: model)
@@ -227,7 +230,9 @@ public enum A2UiCardDocument {
             }
             return .button(A2UiCardButton(
                 id: id, label: isBlocked ? blockedButtonLabel : texts.joined(separator: " "),
-                isEnabled: enabled && !isBlocked && actionName(node) != nil, isPrimary: text("variant") == "primary"
+                isEnabled: enabled && !isBlocked && actionName(node) != nil
+                    && !nodes.values.contains { A2UiCardPolicy.isSecretInput($0, model: model) },
+                isPrimary: text("variant") == "primary"
             ))
         default:
             return nil
@@ -248,7 +253,7 @@ public enum A2UiCardDocument {
     }
 
     static func isBlockedButton(_ texts: [String]) -> Bool {
-        (texts + [texts.joined(separator: " "), texts.joined()]).contains(where: A2UiButtonCopy.isBlocked)
+        [texts.joined(separator: " "), texts.joined()].contains(where: A2UiButtonCopy.isBlocked)
     }
 
     static func actionName(_ node: A2UiComponentNode) -> String? {
@@ -298,7 +303,7 @@ public struct A2UiCardPaging: Equatable, Sendable {
             heading = trailingLead
             folded = preamble.filter { $0.buttons.isEmpty }
             body = preamble.filter { !$0.buttons.isEmpty } + body
-            foldLabel = Self.label(for: folded)
+            foldLabel = folded.isEmpty ? nil : Self.label(for: folded)
         } else {
             body = preamble + body
             heading = []
@@ -386,6 +391,13 @@ public enum A2UiCardPolicy {
     public static let refusalText = "보여 줄 수 없는 카드예요"
     private static let inputComponents: Set<String> = ["TextField", "ChoicePicker", "CheckBox", "Slider", "DateTimeInput"]
 
+    static func isSecretInput(_ node: A2UiComponentNode, model: [String: A2UiValue]) -> Bool {
+        guard inputComponents.contains(node.component) else { return false }
+        let hints = [node.id] + ["label", "placeholder", "name", "hint"].map { A2UiExpression.text(node.props[$0], model: model) }
+        let variant = A2UiExpression.text(node.props["variant"], model: model).lowercased()
+        return hints.contains(where: A2UiSurfaceValidator.asksSecret) || ["password", "obscured"].contains(variant)
+    }
+
     public static func verdict(_ surface: A2UiSurface) -> A2UiCardVerdict {
         let nodes = Dictionary(surface.components.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
         let model = surface.dataModel
@@ -397,13 +409,7 @@ public enum A2UiCardPolicy {
                     guard let name = A2UiCardDocument.actionName(node), A2UiCardDocument.replyActions.contains(name) else { return .refused }
                 }
             }
-            if inputComponents.contains(node.component) {
-                let hints = [node.id] + ["label", "placeholder", "name", "hint"].map { A2UiExpression.text(node.props[$0], model: model) }
-                let variant = A2UiExpression.text(node.props["variant"], model: model).lowercased()
-                if hints.contains(where: A2UiSurfaceValidator.asksSecret) || ["password", "obscured"].contains(variant) {
-                    return .refused
-                }
-            }
+            if isSecretInput(node, model: model) { return .refused }
             if node.component == "Text",
                A2UiSurfaceValidator.mimicsSummary(A2UiExpression.text(node.props["text"], model: model)) {
                 return .refused

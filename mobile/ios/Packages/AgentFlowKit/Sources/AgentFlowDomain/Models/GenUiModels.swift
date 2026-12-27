@@ -541,7 +541,10 @@ public enum A2UiSurfaceValidator {
 
     static func asksSecret(_ text: String) -> Bool {
         let visible = text.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespacesAndNewlines)
-        let spaced = visible.replacing(/([a-z0-9])([A-Z])/) { "\($0.output.1) \($0.output.2)" }.lowercased()
+        let spaced = visible
+            .replacing(/([A-Z])([A-Z][a-z])/) { "\($0.output.1) \($0.output.2)" }
+            .replacing(/([a-z0-9])([A-Z])/) { "\($0.output.1) \($0.output.2)" }
+            .lowercased()
         let lower = visible.lowercased()
         if secretHints.contains(where: { lower.contains($0) || spaced.contains($0) }) { return true }
         return spaced.split { !($0.isASCII && ($0.isLetter || $0.isNumber)) }.contains { secretWords.contains(String($0)) }

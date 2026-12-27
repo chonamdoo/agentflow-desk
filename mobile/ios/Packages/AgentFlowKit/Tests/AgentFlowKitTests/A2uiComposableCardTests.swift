@@ -126,6 +126,73 @@ final class A2uiComposableCardTests: XCTestCase {
         XCTAssertEqual(verdict("shipping_address", ["label": .string("배송 주소"), "placeholder": .string("shipping")]), .render)
     }
 
+    func testAnUpperCaseShortSecretWordIsFoundInsideACamelCaseName() {
+        for name in ["PINNumber", "SSNNumber", "OTPValue", "myPINCode", "userOTP"] {
+            XCTAssertTrue(A2UiSurfaceValidator.asksSecret(name), name)
+        }
+        for name in ["shipping", "ShippingAddress", "PINGResult"] {
+            XCTAssertFalse(A2UiSurfaceValidator.asksSecret(name), name)
+        }
+    }
+
+    func testAnInputThatStartsAskingForASecretAfterAChoiceIsBlockedAndNothingIsSent() {
+        let surface = A2UiSurface(surfaceId: "live", root: "root", components: [
+            A2UiComponentNode(id: "root", component: "Column", children: ["kind", "field", "send"]),
+            A2UiComponentNode(id: "kind", component: "ChoicePicker", props: [
+                "label": .string("종류"), "value": .object(["@path": .string("/kind")]),
+                "options": .array([.object(["id": .string("OTP"), "label": .string("번호")])])
+            ]),
+            A2UiComponentNode(id: "field", component: "TextField", props: [
+                "label": .string("값"), "placeholder": .object(["@path": .string("/kind")]),
+                "value": .object(["@path": .string("/value")])
+            ]),
+            A2UiComponentNode(id: "send", component: "Button", props: [
+                "text": .string("보내기"), "action": .object(["event": .object(["name": .string("card.reply")])])
+            ])
+        ], dataModel: ["kind": .string("이름"), "value": .string("123456")])
+        XCTAssertEqual(A2UiCardPolicy.verdict(surface), .render)
+        XCTAssertNotNil(A2UiCardDocument.reply(buttonId: "send", surface: surface, edits: [:]))
+
+        let edits: [String: A2UiValue] = ["/kind": .string("OTP")]
+        let elements = A2UiCardDocument.elements(of: surface, edits: edits)
+        XCTAssertEqual(elements.flatMap(\.inputs).map(\.id), ["kind"])
+        XCTAssertTrue(elements.contains(.text(id: "field", value: A2UiCardPolicy.refusalText, variant: "caption")))
+        XCTAssertEqual(elements.flatMap(\.buttons).first?.isEnabled, false)
+        XCTAssertNil(A2UiCardDocument.reply(buttonId: "send", surface: surface, edits: edits))
+    }
+
+    func testAWholeWordRuleAppliesToTheComposedButtonTextOnly() {
+        func button(_ parts: [String]) -> A2UiCardButton? {
+            let children = parts.indices.map { "t\($0)" }
+            let surface = A2UiSurface(surfaceId: "s", root: "send", components: [
+                A2UiComponentNode(id: "send", component: "Button", children: ["row"], props: [
+                    "action": .object(["event": .object(["name": .string("card.reply")])])
+                ]),
+                A2UiComponentNode(id: "row", component: "Row", children: children)
+            ] + zip(children, parts).map { A2UiComponentNode(id: $0, component: "Text", props: ["text": .string($1)]) })
+            return A2UiCardDocument.elements(of: surface).flatMap(\.buttons).first
+        }
+        XCTAssertEqual(button(["확인", "후 계속"])?.isEnabled, true)
+        XCTAssertEqual(button(["확인", "후 계속"])?.label, "확인 후 계속")
+        XCTAssertEqual(button(["Confirm", "email address"])?.isEnabled, true)
+        for parts in [["확", "인"], ["확인", "."], ["승", "인"], ["설치", "승인"], ["계속", "허용"]] {
+            XCTAssertEqual(button(parts)?.isEnabled, false, parts.joined(separator: "+"))
+        }
+    }
+
+    func testThereIsNoFoldButtonWhenOnlyButtonsStandBeforeTheFirstInput() {
+        let buttons = (0..<4).map { index in
+            A2UiCardElement.button(A2UiCardButton(id: "b\(index)", label: "단추", isEnabled: true, isPrimary: false))
+        }
+        let field = A2UiCardElement.input(A2UiCardInput(
+            id: "field", key: "/v", label: "값", placeholder: "", kind: .text(multiline: false), value: nil
+        ))
+        let paging = A2UiCardPaging(elements: buttons + [field])
+        XCTAssertNil(paging.foldLabel)
+        XCTAssertTrue(paging.folded.isEmpty)
+        XCTAssertEqual(paging.pages.flatMap { $0.flatMap(\.buttons) }.count, 4)
+    }
+
     func testRegexChecksMatchSafePatternsAndNeverRunUnsafeOnes() {
         func regex(_ pattern: String, _ value: String) -> Bool? {
             A2UiExpression.flag(.object(["@call": .string("regex"), "args": .object([
