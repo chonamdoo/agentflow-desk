@@ -5,6 +5,9 @@ export const PROVIDER_LOGIN_DEFAULT_TTL_SECS = 300;
 export const PROVIDER_LOGIN_POLL_INTERVAL_MIN_MS = 1_000;
 export const PROVIDER_LOGIN_POLL_INTERVAL_MAX_MS = 2_000;
 export const PROVIDER_LOGIN_MAX_ID_LEN = 128;
+export const PROVIDER_LOGIN_MAX_URL_LEN = 4_096;
+export const PROVIDER_LOGIN_MAX_CALLBACK_CODE_LEN = 2_048;
+export const PROVIDER_LOGIN_MAX_CALLBACK_STATE_LEN = 1_024;
 
 export const PROVIDER_ACCOUNT_ERROR_AUTO_SWITCH_FORBIDDEN = "account_auto_switch_forbidden";
 export const PROVIDER_ACCOUNT_ERROR_RETRY_TRANSFER_FORBIDDEN =
@@ -147,6 +150,15 @@ export const ProviderLoginCommandRequest = z.union([
 ]);
 export type ProviderLoginCommandRequest = z.infer<typeof ProviderLoginCommandRequest>;
 
+const HTTPS_USERINFO_PATTERN = /^https:\/\/[^/?#]*@/i;
+
+const ProviderLoginExternalUrl = z
+  .url({ protocol: /^https$/ })
+  .max(PROVIDER_LOGIN_MAX_URL_LEN)
+  .refine((value) => !HTTPS_USERINFO_PATTERN.test(value))
+  .optional()
+  .catch(undefined);
+
 export const ProviderLoginSessionResponse = z.object({
   attemptId: z.string().min(1),
   accountId: z.string().min(1),
@@ -157,12 +169,35 @@ export const ProviderLoginSessionResponse = z.object({
   requestId: z.string().min(1).optional(),
   authGeneration: z.number().int().nonnegative().optional(),
   deviceUserCode: z.string().min(1).optional(),
+  deviceVerificationUrl: ProviderLoginExternalUrl,
+  authorizationUrl: ProviderLoginExternalUrl,
   reasonCode: z.string().min(1).optional(),
   message: z.string().optional(),
   deduplicated: z.boolean().optional(),
   recheckRequired: z.boolean().optional(),
 });
 export type ProviderLoginSessionResponse = z.infer<typeof ProviderLoginSessionResponse>;
+
+const nonBlank = (max: number) => z.string().trim().min(1).max(max);
+
+export const ProviderLoginCallbackRelayRequest = z.union([
+  z.strictObject({ callbackUrl: nonBlank(PROVIDER_LOGIN_MAX_URL_LEN) }),
+  z.strictObject({
+    code: nonBlank(PROVIDER_LOGIN_MAX_CALLBACK_CODE_LEN),
+    state: nonBlank(PROVIDER_LOGIN_MAX_CALLBACK_STATE_LEN).optional(),
+  }),
+  z.strictObject({ query: nonBlank(PROVIDER_LOGIN_MAX_URL_LEN) }),
+]);
+export type ProviderLoginCallbackRelayRequest = z.infer<typeof ProviderLoginCallbackRelayRequest>;
+
+export const ProviderLoginCallbackRelayResponse = z.object({
+  ok: z.boolean(),
+  attemptId: z.string().min(1),
+  outcome: z.enum(["forwarded", "relayed", "unknown"]).catch("unknown"),
+  forwardedStatus: z.number().int().optional(),
+  message: z.string().optional(),
+});
+export type ProviderLoginCallbackRelayResponse = z.infer<typeof ProviderLoginCallbackRelayResponse>;
 
 export function matchesLoginAuthGeneration(
   response: Pick<ProviderLoginSessionResponse, "authGeneration">,

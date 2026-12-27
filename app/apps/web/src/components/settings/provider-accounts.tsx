@@ -74,6 +74,7 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import { t as translateNow, useI18n } from "@/lib/i18n";
 import { snapshotKey, useOptionalSnapshotData } from "@/lib/queries";
 import { invalidateLimitResumeSessions } from "@/lib/realtime";
+import { isLoginSessionSupported, needsRemoteLoginTerms } from "@/lib/remote-login";
 import { describeErrorCode, describeRequestError, type ErrorMessages } from "@/lib/request-error";
 import { useConnectionStore } from "@/stores/connection";
 import { AddAccountDialog } from "./add-account-dialog";
@@ -486,9 +487,7 @@ export function ProviderAccountsSettings({
   const loginRequestSeqRef = useRef(0);
   const pendingLoginRequestIdRef = useRef<{ accountId: string; requestId: string } | null>(null);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
-  const hostKindRef = useRef<string>("local_other");
-  const viewOnlyRef = useRef(viewOnly);
-  viewOnlyRef.current = viewOnly;
+  const cancelledLoginSeqsRef = useRef(new Set<number>());
   const [impactDialog, setImpactDialog] = useState<{
     accountId: string;
     mode: "logout" | "disconnect";
@@ -502,7 +501,8 @@ export function ProviderAccountsSettings({
   const accounts = data?.accounts ?? [];
   const hostKind = data?.hostKind ?? "local_other";
   const isBOff = data?.isBOff ?? false;
-  hostKindRef.current = hostKind;
+  const loginSessionSupported = isLoginSessionSupported(data?.loginSessionSupported, hostKind);
+  const canStartLoginSession = loginSessionSupported && !viewOnly;
   const windows = usageLimits?.windows ?? [];
   const activeProjects = snapshotProjects.filter((p) => !p.archivedAt);
   const activeProject =
@@ -658,6 +658,13 @@ export function ProviderAccountsSettings({
       if (pendingLoginRequestIdRef.current?.requestId === requestId) {
         pendingLoginRequestIdRef.current = null;
       }
+      if (cancelledLoginSeqsRef.current.delete(seq) && outcome.kind === "session") {
+        client.providerAccounts
+          .cancelLoginSession(id, outcome.session.attemptId)
+          .catch((error: unknown) =>
+            toast.error(formatProviderAccountMutationError(error, t("providers.login.failed"))),
+          );
+      }
       if (loginRequestSeqRef.current !== seq) return;
       setLoginAttempt((prev) =>
         prev && prev.accountId === id && prev.seq === seq
@@ -666,6 +673,7 @@ export function ProviderAccountsSettings({
       );
     },
     onError: (error, { id, seq }) => {
+      cancelledLoginSeqsRef.current.delete(seq);
       if (loginRequestSeqRef.current !== seq) return;
       setLoginAttempt((prev) =>
         prev && prev.accountId === id && prev.seq === seq
@@ -682,7 +690,7 @@ export function ProviderAccountsSettings({
       ? (target.status.authGeneration ?? target.account.authGeneration ?? null)
       : null;
     setLoginAttempt({ accountId: id, seq, expectedAuthGeneration, outcome: null, error: null });
-    if (hostKindRef.current === "cloud_vm" || viewOnlyRef.current) return;
+    if (!canStartLoginSession || needsRemoteLoginTerms(hostKind)) return;
     const reusedRequestId =
       pendingLoginRequestIdRef.current?.accountId === id
         ? pendingLoginRequestIdRef.current.requestId
@@ -696,6 +704,21 @@ export function ProviderAccountsSettings({
     pendingLoginRequestIdRef.current = { accountId: id, requestId };
     startLoginMutation.mutate({ id, requestId, seq });
   };
+
+  const closeLogin = () => {
+    loginRequestSeqRef.current += 1;
+    pendingLoginRequestIdRef.current = null;
+    setLoginAttempt(null);
+  };
+
+  const loginAccount = accounts.find((entry) => entry.account.id === loginAttempt?.accountId);
+  const loginProviderId = loginAccount
+    ? normalizeAccountFailoverProvider(loginAccount.account.providerKind)
+    : null;
+  const loginAccountLabel =
+    loginAccount && loginProviderId
+      ? `${providerLabel(loginProviderId)} · ${effectiveAccountDisplayName(loginAccount, accountsByProvider(loginProviderId))}`
+      : null;
 
   const handleSetProjectDefault = async (project: Project, item: ProviderAccountWithStatus) => {
     const providerKey = normalizeAccountFailoverProvider(item.account.providerKind);
@@ -1072,7 +1095,7 @@ export function ProviderAccountsSettings({
           >
             <div className="space-y-[var(--s4u)] p-[var(--s4u)]">
               <p className="text-xs text-muted-foreground">
-                {hostKind === "cloud_vm"
+                {!loginSessionSupported
                   ? "원격 호스트: API 키 기반 계정을 우선 권장합니다."
                   : "공식 CLI로 직접 로그인하며, 서버가 실제 신원을 확인한 계정만 연결됨으로 표시합니다."}
               </p>
@@ -1372,7 +1395,7 @@ export function ProviderAccountsSettings({
       <AddAccountDialog
         open={addOpen}
         onOpenChange={setAddOpen}
-        hostKind={hostKind}
+        subscriptionLoginSupported={loginSessionSupported}
         initialProvider={addProvider}
         providers={snapshotProviders}
         existingAccounts={accounts}
@@ -1875,8 +1898,10 @@ export function ProviderAccountsSettings({
       <ProviderLoginDialog
         key={loginAttempt ? `${loginAttempt.accountId}:${loginAttempt.seq}` : "closed"}
         accountId={loginAttempt?.accountId ?? null}
+        accountLabel={loginAccountLabel}
         expectedAuthGeneration={loginAttempt?.expectedAuthGeneration ?? null}
         hostKind={hostKind}
+        loginSessionSupported={loginSessionSupported}
         viewOnly={viewOnly}
         startOutcome={loginAttempt?.outcome ?? null}
         startPending={startLoginMutation.isPending && loginAttempt !== null}
@@ -1885,11 +1910,11 @@ export function ProviderAccountsSettings({
         onCancelled={() => {
           pendingLoginRequestIdRef.current = null;
         }}
-        onClose={() => {
-          loginRequestSeqRef.current += 1;
-          pendingLoginRequestIdRef.current = null;
-          setLoginAttempt(null);
+        onCancelPending={() => {
+          if (loginAttempt) cancelledLoginSeqsRef.current.add(loginAttempt.seq);
+          closeLogin();
         }}
+        onClose={closeLogin}
         onProbe={(id) => void handleProbe(id)}
         onVerified={refresh}
         formatError={formatProviderAccountMutationError}

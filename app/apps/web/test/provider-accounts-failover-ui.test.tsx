@@ -645,7 +645,6 @@ describe("Multi-account & session settings UI (#1989)", () => {
           <AddAccountDialog
             open
             onOpenChange={vi.fn()}
-            hostKind="local_mac"
             initialProvider="agy"
             providers={[
               makeProviderInfo("agy", "AGY", {

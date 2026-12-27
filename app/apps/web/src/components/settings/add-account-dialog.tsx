@@ -1,6 +1,5 @@
 import {
   type AccountAuthMode,
-  type HostDeploymentKind,
   type ProviderAccountWithStatus,
   type ProviderInfo,
   type ProviderKind,
@@ -41,7 +40,7 @@ const FALLBACK_PROVIDER_OPTIONS: Array<{ readonly value: ProviderKind; readonly 
 export function AddAccountDialog({
   open,
   onOpenChange,
-  hostKind,
+  subscriptionLoginSupported = true,
   initialProvider,
   providers,
   existingAccounts = [],
@@ -50,7 +49,7 @@ export function AddAccountDialog({
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
-  readonly hostKind: HostDeploymentKind;
+  readonly subscriptionLoginSupported?: boolean;
   readonly initialProvider?: ProviderKind;
   readonly providers?: readonly ProviderInfo[];
   readonly existingAccounts?: readonly ProviderAccountWithStatus[];
@@ -62,9 +61,8 @@ export function AddAccountDialog({
   const [providerKind, setProviderKind] = useState<ProviderKind>(initialProvider ?? "codex");
   const [aliasInput, setAliasInput] = useState("");
   const [aliasError, setAliasError] = useState<string | null>(null);
-  const [authMode, setAuthMode] = useState<AccountAuthMode>(
-    hostKind === "cloud_vm" ? "api_key" : "subscription_cli",
-  );
+  const [chosenAuthMode, setChosenAuthMode] = useState<AccountAuthMode | null>(null);
+  const authMode = chosenAuthMode ?? (subscriptionLoginSupported ? "subscription_cli" : "api_key");
   const [apiKey, setApiKey] = useState("");
   const [endpointUrl, setEndpointUrl] = useState("");
   const [busy, setBusy] = useState(false);
@@ -128,7 +126,7 @@ export function AddAccountDialog({
       onOpenChange(false);
       toast.success(
         resolvedAuthMode === "subscription_cli"
-          ? "계정 프로필을 만들었습니다. 호스트에서 공식 CLI 로그인을 마친 뒤 상태를 확인하세요."
+          ? "계정을 추가했어요. 목록에서 로그인을 눌러 연결해 주세요."
           : "프로바이더 계정이 추가되었습니다.",
       );
     } catch (error) {
@@ -144,15 +142,14 @@ export function AddAccountDialog({
         <DialogHeader>
           <DialogTitle>계정 추가</DialogTitle>
           <DialogDescription>
-            호스트의 공식 CLI로 로그인하며, 서버가 실제 계정 신원을 확인하기 전에는 연결됨으로
-            표시하지 않습니다.
+            추가한 뒤 로그인하면, 서버가 계정을 확인하고 연결됨으로 표시해요.
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-[var(--s3u)]">
-          {hostKind === "cloud_vm" && (
+          {!subscriptionLoginSupported && (
             <p className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground">
-              원격 호스트 환경에서는 API 키 방식을 우선 권장합니다. 브라우저 기반 공식 CLI 로그인은
-              로컬 호스트에서 실행하세요.
+              이 연결에서는 구독 계정에 로그인할 수 없어요. API 키를 쓰거나, 계정을 관리할 수 있는
+              기기에서 추가해 주세요.
             </p>
           )}
           {!initialProvider && (
@@ -166,11 +163,11 @@ export function AddAccountDialog({
                   setProviderKind(next);
                   setAliasError(null);
                   if (next === "ollama" || next === "lmstudio") {
-                    setAuthMode("local_none");
+                    setChosenAuthMode("local_none");
                   } else if (next === "openai_compat") {
-                    setAuthMode("api_key");
+                    setChosenAuthMode("api_key");
                   } else if (authMode === "local_none") {
-                    setAuthMode(hostKind === "cloud_vm" ? "api_key" : "subscription_cli");
+                    setChosenAuthMode(null);
                   }
                 }}
                 className="h-9 w-full rounded-md border border-border bg-background px-[var(--s2_5u)] text-sm text-foreground"
@@ -211,18 +208,18 @@ export function AddAccountDialog({
               <select
                 aria-label="인증 방식"
                 value={authMode}
-                onChange={(e) => setAuthMode(e.target.value as AccountAuthMode)}
+                onChange={(e) => setChosenAuthMode(e.target.value as AccountAuthMode)}
                 className="h-9 w-full rounded-md border border-border bg-background px-[var(--s2_5u)] text-sm text-foreground"
               >
                 <option
                   value="subscription_cli"
                   disabled={
-                    hostKind === "cloud_vm" || !officialLoginSupported || !multiProfileSupported
+                    !subscriptionLoginSupported || !officialLoginSupported || !multiProfileSupported
                   }
                 >
                   공식 CLI 구독 로그인{" "}
-                  {hostKind === "cloud_vm"
-                    ? "(로컬 전용)"
+                  {!subscriptionLoginSupported
+                    ? "(이 연결에서 로그인 불가)"
                     : !multiProfileSupported
                       ? "(단일 호스트 로그인만 지원)"
                       : "(격리 프로필)"}
