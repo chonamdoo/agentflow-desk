@@ -50,6 +50,7 @@ public struct ProjectSessionView: View {
     @FocusState private var composerFocused: Bool
     @State private var scrollToEnd = ScrollToEndTracker()
     @FocusState private var sideChatFieldFocused: Bool
+    @State private var isRealtimeStreamOpen = false
 
     public init(
         sessionId: String,
@@ -918,7 +919,7 @@ public struct ProjectSessionView: View {
         .sheet(item: $sideChatTarget, onDismiss: invalidateSideChatRequest) { target in
             sideChatSheet(target: target, palette: palette)
         }
-        .task(id: "\(hostId ?? "")-\(sessionId)-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)-\(isTurnInFlight)-\(store.state.isRealtimeConnected)") {
+        .task(id: "\(hostId ?? "")-\(sessionId)-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)-\(isTurnInFlight)-\(store.state.isAwaitingReply)-\(store.state.isRealtimeConnected)-\(isRealtimeStreamOpen)") {
             guard scenePhase == .active, !requiresRepair else { return }
             let refresh: @MainActor () -> Void = {
                 workItemsRefreshToken &+= 1
@@ -927,16 +928,22 @@ public struct ProjectSessionView: View {
                 sessionId: sessionId,
                 store: store,
                 cachedSession: cachedSession,
-                gateOnRealtimeConnected: realtimeClient != nil,
+                gateOnRealtimeConnected: realtimeClient != nil && isRealtimeStreamOpen,
                 onRefresh: refresh
             )
         }
         .task(id: checkUsageRequest) { await checkUsage.read(checkUsageRequest, from: usageSource) }
         .task(id: "rt-\(hostId ?? "")-\(sessionId)-\(connectionStore?.state.pairedGeneration ?? 0)-\(scenePhase == .active)-\(requiresRepair)") {
+            isRealtimeStreamOpen = false
             store.send(.clearFailoverNotice)
             guard scenePhase == .active, !requiresRepair, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
                 if Task.isCancelled { break }
+                if case .disconnected = event {
+                    isRealtimeStreamOpen = false
+                } else {
+                    isRealtimeStreamOpen = true
+                }
                 secretRequests.receive(event)
                 Self.handleRealtimeEvent(event, store: store) {
                     workItemsRefreshToken &+= 1
@@ -945,6 +952,7 @@ public struct ProjectSessionView: View {
                     }
                 }
             }
+            isRealtimeStreamOpen = false
         }
     }
 
@@ -1011,18 +1019,16 @@ public struct ProjectSessionView: View {
         },
         onRefresh: (@MainActor () -> Void)? = nil
     ) async {
-        if gateOnRealtimeConnected && store.state.isRealtimeConnected {
-            return
-        }
         var activePolls = 0
         while !Task.isCancelled {
-            if gateOnRealtimeConnected && store.state.isRealtimeConnected {
-                break
-            }
             let matchesSession = store.state.sessionId == sessionId
             let currentSession = matchesSession ? (store.state.session ?? cachedSession) : cachedSession
             let isActiveTurn = (currentSession?.isActiveTurn == true)
                 || (matchesSession && store.state.isTurnInFlight)
+            let isAwaitingReply = matchesSession && store.state.isAwaitingReply
+            if gateOnRealtimeConnected && store.state.isRealtimeConnected && !isActiveTurn && !isAwaitingReply {
+                break
+            }
             let step = policy.nextStep(isActiveTurn: isActiveTurn, activePolls: activePolls)
             activePolls = step.nextActivePolls
             do {
@@ -1031,7 +1037,13 @@ public struct ProjectSessionView: View {
                 break
             }
             if Task.isCancelled { break }
-            if gateOnRealtimeConnected && store.state.isRealtimeConnected { break }
+            let postMatches = store.state.sessionId == sessionId
+            let postSession = postMatches ? (store.state.session ?? cachedSession) : cachedSession
+            let postActive = (postSession?.isActiveTurn == true) || (postMatches && store.state.isTurnInFlight)
+            let postAwaiting = postMatches && store.state.isAwaitingReply
+            if gateOnRealtimeConnected && store.state.isRealtimeConnected && !postActive && !postAwaiting {
+                break
+            }
             if store.state.isDeleted { break }
             if store.state.sessionId.isEmpty { continue }
             guard store.state.sessionId == sessionId else { break }

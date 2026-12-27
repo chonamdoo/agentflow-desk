@@ -28,10 +28,23 @@ private final class NetOptMockSocket: DeskWebSocketConnection, @unchecked Sendab
     private var pendingError: Error?
     private var waiters: [CheckedContinuation<URLSessionWebSocketTask.Message, Error>] = []
     private var closed = false
+    private let respondToPing: Bool
     private(set) var cancelCodes: [URLSessionWebSocketTask.CloseCode] = []
+    private(set) var pingCount = 0
 
-    init(initialMessages: [String] = []) {
+    init(initialMessages: [String] = [], respondToPing: Bool = true) {
         self.queue = initialMessages.map { .string($0) }
+        self.respondToPing = respondToPing
+    }
+
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
+        let shouldRespond = lock.withLock { () -> Bool in
+            pingCount += 1
+            return respondToPing
+        }
+        if shouldRespond {
+            pongReceiveHandler(nil)
+        }
     }
 
     func resume() {}
@@ -446,17 +459,19 @@ final class NetworkOptimizationTests: XCTestCase {
             var refreshes = 0
         }
         let openClock = ClockState()
+        var stalenessChecks = 0
         await RootView.runSnapshotPollLoop(
             isRealtimeOpen: true,
             intervalSeconds: 20,
             sleep: { seconds in
                 openClock.elapsed += seconds
-                if openClock.elapsed >= 60 { throw CancellationError() }
+                if openClock.elapsed > 60 { throw CancellationError() }
             },
+            onCheckStaleness: { stalenessChecks += 1 },
             refresh: { openClock.refreshes += 1 }
         )
         XCTAssertEqual(openClock.refreshes, 0)
-        XCTAssertEqual(openClock.elapsed, 0)
+        XCTAssertEqual(stalenessChecks, 3)
 
         let closedClock = ClockState()
         await RootView.runSnapshotPollLoop(
@@ -544,13 +559,22 @@ final class NetworkOptimizationTests: XCTestCase {
         XCTAssertEqual(high.recordFailureDelaySeconds(jitterRatio: 0.2, randomUnit: { 1.0 }), 0.9, accuracy: 0.0001)
         XCTAssertEqual(high.recordFailureDelaySeconds(jitterRatio: 0.2, randomUnit: { 1.0 }), 1.8, accuracy: 0.0001)
         XCTAssertEqual(high.recordFailureDelaySeconds(jitterRatio: 0.2, randomUnit: { 1.0 }), 3.6, accuracy: 0.0001)
+        for _ in 0..<10 {
+            let delay = high.recordFailureDelaySeconds(jitterRatio: 0.2, randomUnit: { 1.0 })
+            XCTAssertGreaterThan(delay, 0.0)
+            XCTAssertLessThanOrEqual(delay, 15.0)
+        }
+        XCTAssertEqual(DeskRealtimeReconnectState.applyJitter(to: 15.0, jitterRatio: 0.2, maxDelay: 15.0, randomUnit: { 1.0 }), 15.0, accuracy: 0.0001)
+        XCTAssertEqual(DeskRealtimeReconnectState.applyJitter(to: 15.0, jitterRatio: 0.2, maxDelay: 15.0, randomUnit: { 0.0 }), 12.0, accuracy: 0.0001)
+        XCTAssertGreaterThan(DeskRealtimeReconnectState.applyJitter(to: 0.0001, jitterRatio: 1.0, maxDelay: 15.0, randomUnit: { 0.0 }), 0.0)
 
         let policy = AgUiReconnectPolicy(initialDelaySeconds: 1.0, maxDelaySeconds: 10.0, multiplier: 2.0, jitterRatio: 0.2)
         XCTAssertEqual(policy.jitteredDelaySeconds(forAttempt: 1, randomUnit: { 0.0 }), 0.8, accuracy: 0.0001)
         XCTAssertEqual(policy.jitteredDelaySeconds(forAttempt: 1, randomUnit: { 0.5 }), 1.0, accuracy: 0.0001)
         XCTAssertEqual(policy.jitteredDelaySeconds(forAttempt: 1, randomUnit: { 1.0 }), 1.2, accuracy: 0.0001)
         XCTAssertEqual(policy.jitteredDelaySeconds(forAttempt: 5, randomUnit: { 0.0 }), 8.0, accuracy: 0.0001)
-        XCTAssertEqual(policy.jitteredDelaySeconds(forAttempt: 5, randomUnit: { 1.0 }), 12.0, accuracy: 0.0001)
+        XCTAssertEqual(policy.jitteredDelaySeconds(forAttempt: 5, randomUnit: { 1.0 }), 10.0, accuracy: 0.0001)
+        XCTAssertLessThanOrEqual(policy.jitteredDelaySeconds(forAttempt: 5, randomUnit: { 1.0 }), 10.0)
 
         let (profileStore, _) = try await makeProfileStore(host: "https://jitter-unit.tail.ts.net")
         let delayBox = NetOptDelayBox()
@@ -578,5 +602,375 @@ final class NetworkOptimizationTests: XCTestCase {
         let delays = delayBox.snapshot
         XCTAssertEqual(delays[0], 0.9, accuracy: 0.0001)
         XCTAssertEqual(delays[1], 1.8, accuracy: 0.0001)
+    }
+
+    func testR2HalfOpenSocketPingTimeoutClosesAndReconnects() async throws {
+        let (profileStore, _) = try await makeProfileStore(host: "https://ping-timeout.tail.ts.net")
+        let socketBox = NetOptSocketBox()
+        let client = LiveDeskRoomRealtimeClient(
+            profileStore: profileStore,
+            webSocketFactory: { _ in
+                let socket = NetOptMockSocket(
+                    initialMessages: [#"{"type":"hello","protocolVersion":1,"seq":5}"#],
+                    respondToPing: false
+                )
+                socketBox.append(socket)
+                return socket
+            },
+            retrySleep: { _ in },
+            pingIdleIntervalSeconds: 0.03,
+            pongTimeoutSeconds: 0.03
+        )
+        let eventBox = NetOptDelayBox()
+        let task = Task {
+            for await event in client.streamHostResourcesEvents() {
+                if case .disconnected = event {
+                    eventBox.append(1)
+                }
+            }
+        }
+        let reconnected = await waitUntil(timeoutSeconds: 3.0) {
+            client.hub.openedSocketCount >= 2 && eventBox.count >= 1
+        }
+        task.cancel()
+        XCTAssertTrue(reconnected)
+        XCTAssertEqual(socketBox.first?.cancelCodes.contains(.goingAway), true)
+    }
+
+    func testR2SnapshotMutationEpochIsolatesInFlightAndPreventsCachePollution() async throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://snap-epoch.tail.ts.net"))
+        let gate = DispatchSemaphore(value: 0)
+        NetOptURLProtocol.reset { request, index in
+            if request.httpMethod == "POST" {
+                return .init(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data(#"{"rev":1,"label":"mutated"}"#.utf8),
+                    delayNanoseconds: 0
+                )
+            }
+            if index == 1 {
+                _ = gate.wait(timeout: .now() + 2.0)
+                return .init(
+                    statusCode: 200,
+                    headers: ["ETag": "\"old\"", "Content-Type": "application/json"],
+                    body: Data(#"{"rev":1,"label":"stale"}"#.utf8),
+                    delayNanoseconds: 0
+                )
+            }
+            return .init(
+                statusCode: 200,
+                headers: ["ETag": "\"new\"", "Content-Type": "application/json"],
+                body: Data(#"{"rev":2,"label":"fresh"}"#.utf8),
+                delayNanoseconds: 0
+            )
+        }
+
+        let api = AgentFlowAPIClient(session: NetOptURLProtocol.makeSession())
+        let staleTask = Task {
+            try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok") as TestSnapshot
+        }
+        let startedStale = await waitUntil { NetOptURLProtocol.snapshotState().count == 1 }
+        XCTAssertTrue(startedStale)
+
+        let _: TestSnapshot = try await api.post(
+            baseURL: baseURL,
+            path: "/api/items",
+            body: TestSnapshot(rev: 1, label: "write"),
+            bearerToken: "tok"
+        )
+        let fresh: TestSnapshot = try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok")
+        XCTAssertEqual(fresh, TestSnapshot(rev: 2, label: "fresh"))
+        gate.signal()
+        let stale = try await staleTask.value
+        XCTAssertEqual(stale, TestSnapshot(rev: 1, label: "stale"))
+        let afterBoth = NetOptURLProtocol.snapshotState()
+        XCTAssertEqual(afterBoth.count, 3)
+        XCTAssertNil(afterBoth.ifNoneMatchHeaders[2])
+    }
+
+    func testR2SnapshotCacheCleared304RetriesOnceWithoutIfNoneMatch() async throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://snap-304-retry.tail.ts.net"))
+        let api = AgentFlowAPIClient(session: NetOptURLProtocol.makeSession())
+        let gate = DispatchSemaphore(value: 0)
+        NetOptURLProtocol.reset { _, index in
+            if index == 1 {
+                return .init(
+                    statusCode: 200,
+                    headers: ["ETag": "\"v1\"", "Content-Type": "application/json"],
+                    body: Data(#"{"rev":1,"label":"v1"}"#.utf8),
+                    delayNanoseconds: 0
+                )
+            }
+            if index == 2 {
+                _ = gate.wait(timeout: .now() + 2.0)
+                return .init(
+                    statusCode: 304,
+                    headers: ["ETag": "\"v1\""],
+                    body: Data(),
+                    delayNanoseconds: 0
+                )
+            }
+            return .init(
+                statusCode: 200,
+                headers: ["ETag": "\"v2\"", "Content-Type": "application/json"],
+                body: Data(#"{"rev":2,"label":"v2"}"#.utf8),
+                delayNanoseconds: 0
+            )
+        }
+        let first: TestSnapshot = try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok")
+        XCTAssertEqual(first, TestSnapshot(rev: 1, label: "v1"))
+
+        let secondTask = Task {
+            try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok") as TestSnapshot
+        }
+        let sentConditional = await waitUntil { NetOptURLProtocol.snapshotState().count == 2 }
+        XCTAssertTrue(sentConditional)
+        api.clearSnapshotCache(for: baseURL)
+        gate.signal()
+
+        let recovered = try await secondTask.value
+        XCTAssertEqual(recovered, TestSnapshot(rev: 2, label: "v2"))
+        let state = NetOptURLProtocol.snapshotState()
+        XCTAssertEqual(state.count, 3)
+        XCTAssertEqual(state.ifNoneMatchHeaders, [nil, "\"v1\"", nil])
+    }
+
+    func testR2SnapshotPartialAndFullWaiterImmediateCancel() async throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://snap-cancel.tail.ts.net"))
+        let gate = DispatchSemaphore(value: 0)
+        NetOptURLProtocol.reset { _, _ in
+            _ = gate.wait(timeout: .now() + 5.0)
+            return .init(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"],
+                body: Data(#"{"rev":9,"label":"ok"}"#.utf8),
+                delayNanoseconds: 0
+            )
+        }
+        let api = AgentFlowAPIClient(session: NetOptURLProtocol.makeSession())
+        let waiter1 = Task {
+            try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok") as TestSnapshot
+        }
+        let waiter2 = Task {
+            try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok") as TestSnapshot
+        }
+        let started = await waitUntil { NetOptURLProtocol.snapshotState().count == 1 }
+        XCTAssertTrue(started)
+
+        waiter1.cancel()
+        do {
+            _ = try await waiter1.value
+            XCTFail("Expected CancellationError for cancelled waiter")
+        } catch is CancellationError {
+        }
+        gate.signal()
+        let survivor = try await waiter2.value
+        XCTAssertEqual(survivor, TestSnapshot(rev: 9, label: "ok"))
+        XCTAssertEqual(NetOptURLProtocol.snapshotState().count, 1)
+
+        NetOptURLProtocol.reset { _, _ in
+            _ = gate.wait(timeout: .now() + 5.0)
+            return .init(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"],
+                body: Data(#"{"rev":10,"label":"never"}"#.utf8),
+                delayNanoseconds: 0
+            )
+        }
+        let solo = Task {
+            try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok") as TestSnapshot
+        }
+        let soloStarted = await waitUntil { NetOptURLProtocol.snapshotState().count == 1 }
+        XCTAssertTrue(soloStarted)
+        let cancelStart = Date()
+        solo.cancel()
+        do {
+            _ = try await solo.value
+            XCTFail("Expected CancellationError for solo waiter")
+        } catch is CancellationError {
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(cancelStart), 1.0)
+        gate.signal()
+    }
+
+    func testR2SnapshotPerCallerErrorClassificationDoesNotCrossContaminate() async throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://snap-classify.tail.ts.net"))
+        NetOptURLProtocol.reset { _, _ in
+            .init(
+                statusCode: 401,
+                headers: ["Content-Type": "application/json"],
+                body: Data(#"{"error":{"code":"unauthorized","message":"nope"}}"#.utf8),
+                delayNanoseconds: 60_000_000
+            )
+        }
+        let api = AgentFlowAPIClient(session: NetOptURLProtocol.makeSession())
+        async let standardCall: Result<TestSnapshot, Error> = {
+            do {
+                return .success(try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok"))
+            } catch {
+                return .failure(error)
+            }
+        }()
+        async let styleCall: Result<TestSnapshot, Error> = {
+            do {
+                return .success(try await api.get(baseURL: baseURL, path: "/api/snapshot", bearerToken: "tok", classifyReplyStyle: true))
+            } catch {
+                return .failure(error)
+            }
+        }()
+        let (stdResult, styleResult) = await (standardCall, styleCall)
+        if case .failure(let err) = stdResult, case DomainError.unauthorized = err {
+        } else {
+            XCTFail("Expected DomainError.unauthorized")
+        }
+        if case .failure(let err) = styleResult, let styleErr = err as? ReplyStyleFailure {
+            XCTAssertEqual(styleErr, .denied)
+        } else {
+            XCTFail("Expected ReplyStyleFailure")
+        }
+        XCTAssertEqual(NetOptURLProtocol.snapshotState().count, 1)
+    }
+
+    func testR2InvalidateHubWakesPendingBackoffImmediately() async throws {
+        let (profileStore, _) = try await makeProfileStore(host: "https://backoff-wake.tail.ts.net")
+        let enteredBackoff = NetOptDelayBox()
+        let client = LiveDeskRoomRealtimeClient(
+            profileStore: profileStore,
+            webSocketFactory: { _ in
+                let socket = NetOptMockSocket()
+                socket.fail(URLError(.networkConnectionLost))
+                return socket
+            },
+            retrySleep: { _ in
+                enteredBackoff.append(1)
+                try? await Task.sleep(for: .seconds(15))
+            }
+        )
+        let task = Task {
+            for await _ in client.streamWorkspaceEvents() {
+                if Task.isCancelled { break }
+            }
+        }
+        let sleeping = await waitUntil { enteredBackoff.count == 1 }
+        XCTAssertTrue(sleeping)
+
+        let startedAt = Date()
+        client.invalidateHub()
+        let reopened = await waitUntil(timeoutSeconds: 2.0) { client.hub.openedSocketCount >= 2 }
+        let elapsed = Date().timeIntervalSince(startedAt)
+        task.cancel()
+        XCTAssertTrue(reopened)
+        XCTAssertLessThan(elapsed, 2.0)
+    }
+
+    func testR2LateJoinOnDisconnectedHubAndServerRestartedHeadSeq() async throws {
+        let (profileStore, _) = try await makeProfileStore(host: "https://late-join.tail.ts.net")
+        let socketBox = NetOptSocketBox()
+        let client = LiveDeskRoomRealtimeClient(
+            profileStore: profileStore,
+            webSocketFactory: { _ in
+                let socket = NetOptMockSocket(initialMessages: [
+                    #"{"type":"hello","protocolVersion":1,"seq":100}"#,
+                    #"{"type":"resync","reason":"server_restarted","seq":3,"headSeq":3}"#
+                ])
+                socketBox.append(socket)
+                return socket
+            },
+            retrySleep: { _ in
+                try? await Task.sleep(for: .seconds(10))
+            }
+        )
+        let firstTask = Task {
+            for await _ in client.streamWorkspaceEvents() {
+                if Task.isCancelled { break }
+            }
+        }
+        let connected = await waitUntil { client.hub.isSocketOpen }
+        XCTAssertTrue(connected)
+
+        let lateSessionBox = NetOptDelayBox()
+        let secondTask = Task {
+            for await event in client.streamSessionEvents(sessionId: "sess-r") {
+                if case .changed = event {
+                    lateSessionBox.append(1)
+                    break
+                }
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+        socketBox.first?.enqueue(#"{"type":"events","events":[{"seq":4,"type":"session.todo_plan.changed","payload":{"sessionId":"sess-r"}}]}"#)
+        let sawAfterRestart = await waitUntil { lateSessionBox.count == 1 }
+        XCTAssertTrue(sawAfterRestart)
+
+        secondTask.cancel()
+        socketBox.first?.fail(URLError(.networkConnectionLost))
+        let dropped = await waitUntil { !client.hub.isSocketOpen }
+        XCTAssertTrue(dropped)
+
+        let disconnectReplay = NetOptDelayBox()
+        let thirdTask = Task {
+            for await event in client.streamSessionEvents(sessionId: "sess-r") {
+                if case .disconnected = event {
+                    disconnectReplay.append(1)
+                    break
+                }
+            }
+        }
+        let sawDisconnectReplay = await waitUntil { disconnectReplay.count == 1 }
+        thirdTask.cancel()
+        firstTask.cancel()
+        XCTAssertTrue(sawDisconnectReplay)
+    }
+
+    func testR2SessionAndWorkspaceEventMappings() {
+        var cursor = DeskRealtimeFrameParser.SessionCursor()
+        cursor.resume(from: 10, subscribingFrom: 10, previous: nil)
+        let types = [
+            ("session.queue.updated", #"{"type":"events","events":[{"seq":11,"type":"session.queue.updated","payload":{"sessionId":"s1"}}]}"#),
+            ("session.todo_plan.changed", #"{"type":"events","events":[{"seq":12,"type":"session.todo_plan.changed","payload":{"sessionId":"s1"}}]}"#),
+            ("session.needs_input", #"{"type":"events","events":[{"seq":13,"type":"session.needs_input","payload":{"sessionId":"s1"}}]}"#),
+            ("agent.turn.started", #"{"type":"events","events":[{"seq":14,"type":"agent.turn.started","payload":{"sessionId":"s1"}}]}"#),
+            ("todo_list", #"{"type":"events","events":[{"seq":15,"type":"agent.item.updated","payload":{"sessionId":"s1","item":{"kind":"todo_list"}}}]}"#)
+        ]
+        for (label, json) in types {
+            let parsed = DeskRealtimeFrameParser.parseSessionEvents(from: Data(json.utf8), sessionId: "s1", cursor: &cursor)
+            XCTAssertEqual(parsed, [.changed(sessionId: "s1")], label)
+        }
+        let estop = DeskRealtimeFrameParser.parseWorkspaceEvents(
+            from: Data(#"{"type":"events","events":[{"seq":16,"type":"bots.estop.updated","payload":{}}]}"#.utf8)
+        )
+        XCTAssertEqual(estop, [.estopUpdated])
+    }
+
+    @MainActor
+    func testR2RunSyncLoopContinuesWhileAwaitingReplyOrActiveTurnWhenRealtimeConnected() async {
+        final class Probe: @unchecked Sendable {
+            var sleeps: [TimeInterval] = []
+            var refreshes = 0
+        }
+        let session = ProjectSessionSummary(id: "sess-active", projectId: "p1", title: "PM", status: "running", role: "pm")
+        let probe = Probe()
+        let store = ProjectSessionStore(
+            initialState: ProjectSessionState(sessionId: session.id, session: session, isRealtimeConnected: true, isAwaitingReply: true),
+            reducer: ProjectSessionReducer()
+        ) { effect, dispatch in
+            if case .fetchSession(_, let generation) = effect {
+                dispatch(.loaded(ProjectSessionDetail(session: session, messages: []), generation: generation))
+            }
+        }
+        await ProjectSessionView.runSyncLoop(
+            sessionId: session.id,
+            store: store,
+            cachedSession: session,
+            gateOnRealtimeConnected: true,
+            sleep: { seconds in
+                probe.sleeps.append(seconds)
+                if probe.sleeps.count >= 2 { throw CancellationError() }
+            },
+            onRefresh: { probe.refreshes += 1 }
+        )
+        XCTAssertEqual(probe.sleeps.count, 2)
+        XCTAssertEqual(probe.refreshes, 1)
     }
 }

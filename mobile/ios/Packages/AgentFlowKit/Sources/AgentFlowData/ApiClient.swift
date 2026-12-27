@@ -153,7 +153,7 @@ public struct SnapshotCacheStats: Sendable, Equatable {
     }
 }
 
-private actor SnapshotRequestCoordinator {
+private final class SnapshotRequestCoordinator: @unchecked Sendable {
     struct Key: Hashable, Sendable {
         let origin: String
         let path: String
@@ -166,6 +166,7 @@ private actor SnapshotRequestCoordinator {
         let response: HTTPURLResponse
         let version: UInt64
         let fromNotModified: Bool
+        let missingCacheFor304: Bool
     }
 
     struct CacheEntry {
@@ -178,12 +179,16 @@ private actor SnapshotRequestCoordinator {
 
     private struct InFlightEntry {
         let id: UUID
-        let task: Task<RawResult, Error>
-        var waiters: Set<UUID>
+        let epoch: UInt64
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<RawResult, Error>]
     }
 
+    private let lock = NSLock()
+    private let decodeLock = NSLock()
     private var entries: [Key: CacheEntry] = [:]
     private var inFlight: [Key: InFlightEntry] = [:]
+    private var epochByOrigin: [String: UInt64] = [:]
     private var nextVersion: UInt64 = 1
     private var networkRequests = 0
     private var coalescedHits = 0
@@ -191,61 +196,137 @@ private actor SnapshotRequestCoordinator {
     private var decodeCount = 0
     private var decodedCacheHits = 0
 
+    private final class WaiterSlot: @unchecked Sendable {
+        let lock = NSLock()
+        var entryId: UUID?
+        var cancelled = false
+    }
+
     func fetch(
         key: Key,
         request: URLRequest,
         perform: @escaping @Sendable (URLRequest) async throws -> (data: Data, response: HTTPURLResponse)
     ) async throws -> RawResult {
         try Task.checkCancellation()
-        evictMismatchedAuth(for: key)
         let waiterId = UUID()
-        let entryId: UUID
-        let entryTask: Task<RawResult, Error>
-        if var existing = inFlight[key] {
-            coalescedHits += 1
-            existing.waiters.insert(waiterId)
-            inFlight[key] = existing
-            entryId = existing.id
-            entryTask = existing.task
-        } else {
-            let cachedEtag = entries[key]?.etag
-            var conditionalRequest = request
-            if let cachedEtag, !cachedEtag.isEmpty {
-                conditionalRequest.setValue(cachedEtag, forHTTPHeaderField: "If-None-Match")
+        let slot = WaiterSlot()
+        let result = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let shouldCancelImmediately = lock.withLock { () -> Bool in
+                    let alreadyCancelled = slot.lock.withLock { slot.cancelled }
+                    if alreadyCancelled || Task.isCancelled {
+                        return true
+                    }
+                    evictMismatchedAuthLocked(for: key)
+                    let currentEpoch = epochByOrigin[key.origin, default: 0]
+                    if var existing = inFlight[key], existing.epoch == currentEpoch {
+                        coalescedHits += 1
+                        existing.waiters[waiterId] = continuation
+                        inFlight[key] = existing
+                        slot.lock.withLock { slot.entryId = existing.id }
+                        return false
+                    }
+                    let cachedEtag = entries[key]?.etag
+                    var conditionalRequest = request
+                    if let cachedEtag, !cachedEtag.isEmpty {
+                        conditionalRequest.setValue(cachedEtag, forHTTPHeaderField: "If-None-Match")
+                    }
+                    networkRequests += 1
+                    let token = UUID()
+                    slot.lock.withLock { slot.entryId = token }
+                    let task = Task<Void, Never> { [weak self] in
+                        do {
+                            let raw = try await perform(conditionalRequest)
+                            self?.finishInFlightSuccess(key: key, entryId: token, requestEpoch: currentEpoch, result: raw)
+                        } catch {
+                            self?.finishInFlightFailure(key: key, entryId: token, error: error)
+                        }
+                    }
+                    inFlight[key] = InFlightEntry(
+                        id: token,
+                        epoch: currentEpoch,
+                        task: task,
+                        waiters: [waiterId: continuation]
+                    )
+                    return false
+                }
+                if shouldCancelImmediately {
+                    continuation.resume(throwing: CancellationError())
+                }
             }
-            networkRequests += 1
-            let token = UUID()
-            let task = Task<RawResult, Error> {
-                let result = try await perform(conditionalRequest)
-                return self.storeResult(key: key, result: result)
-            }
-            inFlight[key] = InFlightEntry(id: token, task: task, waiters: [waiterId])
-            entryId = token
-            entryTask = task
-        }
-        defer {
-            removeWaiter(key: key, entryId: entryId, waiterId: waiterId, cancelIfEmpty: false)
-        }
-        return try await withTaskCancellationHandler {
-            let value = try await entryTask.value
-            try Task.checkCancellation()
-            return value
         } onCancel: {
-            Task { await self.removeWaiter(key: key, entryId: entryId, waiterId: waiterId, cancelIfEmpty: true) }
+            let entryId: UUID? = slot.lock.withLock {
+                slot.cancelled = true
+                return slot.entryId
+            }
+            if let entryId {
+                self.cancelWaiter(key: key, entryId: entryId, waiterId: waiterId)
+            }
+        }
+        if result.missingCacheFor304 {
+            var retryRequest = request
+            retryRequest.setValue(nil, forHTTPHeaderField: "If-None-Match")
+            let retryEpoch = lock.withLock { () -> UInt64 in
+                networkRequests += 1
+                return epochByOrigin[key.origin, default: 0]
+            }
+            let raw = try await perform(retryRequest)
+            return storeResult(key: key, requestEpoch: retryEpoch, result: raw)
+        }
+        return result
+    }
+
+    private func finishInFlightSuccess(
+        key: Key,
+        entryId: UUID,
+        requestEpoch: UInt64,
+        result: (data: Data, response: HTTPURLResponse)
+    ) {
+        let rawResult = storeResult(key: key, requestEpoch: requestEpoch, result: result)
+        let continuations: [CheckedContinuation<RawResult, Error>] = lock.withLock {
+            guard let existing = inFlight[key], existing.id == entryId else {
+                return []
+            }
+            inFlight.removeValue(forKey: key)
+            return Array(existing.waiters.values)
+        }
+        for continuation in continuations {
+            continuation.resume(returning: rawResult)
         }
     }
 
-    private func removeWaiter(key: Key, entryId: UUID, waiterId: UUID, cancelIfEmpty: Bool) {
-        guard var existing = inFlight[key], existing.id == entryId else { return }
-        existing.waiters.remove(waiterId)
-        if existing.waiters.isEmpty {
-            inFlight.removeValue(forKey: key)
-            if cancelIfEmpty {
-                existing.task.cancel()
+    private func finishInFlightFailure(
+        key: Key,
+        entryId: UUID,
+        error: Error
+    ) {
+        let continuations: [CheckedContinuation<RawResult, Error>] = lock.withLock {
+            guard let existing = inFlight[key], existing.id == entryId else {
+                return []
             }
-        } else {
-            inFlight[key] = existing
+            inFlight.removeValue(forKey: key)
+            return Array(existing.waiters.values)
         }
+        for continuation in continuations {
+            continuation.resume(throwing: error)
+        }
+    }
+
+    private func cancelWaiter(key: Key, entryId: UUID, waiterId: UUID) {
+        let (waiterContinuation, taskToCancel): (CheckedContinuation<RawResult, Error>?, Task<Void, Never>?) = lock.withLock {
+            guard var existing = inFlight[key], existing.id == entryId else {
+                return (nil, nil)
+            }
+            let cont = existing.waiters.removeValue(forKey: waiterId)
+            if existing.waiters.isEmpty {
+                inFlight.removeValue(forKey: key)
+                return (cont, existing.task)
+            }
+            inFlight[key] = existing
+            return (cont, nil)
+        }
+        waiterContinuation?.resume(throwing: CancellationError())
+        taskToCancel?.cancel()
     }
 
     func decodeCachedOrParse<Response: Decodable & Sendable>(
@@ -255,42 +336,67 @@ private actor SnapshotRequestCoordinator {
         parse: (Data) throws -> Response
     ) throws -> Response {
         let typeId = ObjectIdentifier(type)
-        if let entry = entries[key],
-           entry.version == result.version,
-           let cached = entry.decodedByType[typeId] as? Response {
-            decodedCacheHits += 1
-            return cached
+        return try decodeLock.withLock {
+            if let cached = lock.withLock({ () -> Response? in
+                guard let entry = entries[key],
+                      entry.version == result.version,
+                      let hit = entry.decodedByType[typeId] as? Response else {
+                    return nil
+                }
+                decodedCacheHits += 1
+                return hit
+            }) {
+                return cached
+            }
+            let parsed = try parse(result.data)
+            lock.withLock {
+                decodeCount += 1
+                if var entry = entries[key], entry.version == result.version {
+                    entry.decodedByType[typeId] = parsed
+                    entries[key] = entry
+                }
+            }
+            return parsed
         }
-        let parsed = try parse(result.data)
-        decodeCount += 1
-        if var entry = entries[key], entry.version == result.version {
-            entry.decodedByType[typeId] = parsed
-            entries[key] = entry
-        }
-        return parsed
     }
 
     func clear(origin: String? = nil) {
-        if let origin {
+        lock.withLock {
+            if let origin {
+                epochByOrigin[origin, default: 0] &+= 1
+                entries = entries.filter { $0.key.origin != origin }
+            } else {
+                let allOrigins = Set(entries.keys.map(\.origin))
+                    .union(inFlight.keys.map(\.origin))
+                    .union(epochByOrigin.keys)
+                for item in allOrigins {
+                    epochByOrigin[item, default: 0] &+= 1
+                }
+                entries.removeAll()
+            }
+        }
+    }
+
+    func bumpEpoch(origin: String) {
+        lock.withLock {
+            epochByOrigin[origin, default: 0] &+= 1
             entries = entries.filter { $0.key.origin != origin }
-            inFlight = inFlight.filter { $0.key.origin != origin }
-        } else {
-            entries.removeAll()
-            inFlight.removeAll()
         }
     }
 
     func stats() -> SnapshotCacheStats {
-        SnapshotCacheStats(
-            networkRequests: networkRequests,
-            coalescedHits: coalescedHits,
-            notModifiedHits: notModifiedHits,
-            decodeCount: decodeCount,
-            decodedCacheHits: decodedCacheHits
-        )
+        lock.withLock {
+            SnapshotCacheStats(
+                networkRequests: networkRequests,
+                coalescedHits: coalescedHits,
+                notModifiedHits: notModifiedHits,
+                decodeCount: decodeCount,
+                decodedCacheHits: decodedCacheHits
+            )
+        }
     }
 
-    private func evictMismatchedAuth(for key: Key) {
+    private func evictMismatchedAuthLocked(for key: Key) {
         entries = entries.filter { existingKey, _ in
             !(existingKey.origin == key.origin && existingKey.path == key.path && existingKey.authToken != key.authToken)
         }
@@ -298,38 +404,55 @@ private actor SnapshotRequestCoordinator {
 
     private func storeResult(
         key: Key,
+        requestEpoch: UInt64,
         result: (data: Data, response: HTTPURLResponse)
     ) -> RawResult {
-        if result.response.statusCode == 304, let existing = entries[key] {
-            notModifiedHits += 1
+        lock.withLock {
+            let currentEpoch = epochByOrigin[key.origin, default: 0]
+            if result.response.statusCode == 304 {
+                if let existing = entries[key], currentEpoch == requestEpoch {
+                    notModifiedHits += 1
+                    return RawResult(
+                        data: existing.data,
+                        response: existing.response,
+                        version: existing.version,
+                        fromNotModified: true,
+                        missingCacheFor304: false
+                    )
+                }
+                return RawResult(
+                    data: Data(),
+                    response: result.response,
+                    version: 0,
+                    fromNotModified: true,
+                    missingCacheFor304: true
+                )
+            }
+            let version = nextVersion
+            nextVersion &+= 1
+            if currentEpoch == requestEpoch {
+                if let rawEtag = result.response.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawEtag.isEmpty,
+                   (200..<300).contains(result.response.statusCode) {
+                    entries[key] = CacheEntry(
+                        etag: rawEtag,
+                        data: result.data,
+                        response: result.response,
+                        version: version,
+                        decodedByType: [:]
+                    )
+                } else if (200..<300).contains(result.response.statusCode) {
+                    entries.removeValue(forKey: key)
+                }
+            }
             return RawResult(
-                data: existing.data,
-                response: existing.response,
-                version: existing.version,
-                fromNotModified: true
-            )
-        }
-        let version = nextVersion
-        nextVersion &+= 1
-        if let rawEtag = result.response.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawEtag.isEmpty,
-           (200..<300).contains(result.response.statusCode) {
-            entries[key] = CacheEntry(
-                etag: rawEtag,
                 data: result.data,
                 response: result.response,
                 version: version,
-                decodedByType: [:]
+                fromNotModified: false,
+                missingCacheFor304: false
             )
-        } else {
-            entries.removeValue(forKey: key)
         }
-        return RawResult(
-            data: result.data,
-            response: result.response,
-            version: version,
-            fromNotModified: false
-        )
     }
 }
 
@@ -354,13 +477,13 @@ public final class AgentFlowAPIClient: Sendable {
         self.encoder = encoder
     }
 
-    public func clearSnapshotCache(for baseURL: URL? = nil) async {
+    public func clearSnapshotCache(for baseURL: URL? = nil) {
         let origin = baseURL.flatMap { Self.snapshotOrigin(for: $0) }
-        await snapshotCoordinator.clear(origin: origin)
+        snapshotCoordinator.clear(origin: origin)
     }
 
     public func snapshotCacheStats() async -> SnapshotCacheStats {
-        await snapshotCoordinator.stats()
+        snapshotCoordinator.stats()
     }
 
     private static func snapshotOrigin(for url: URL) -> String? {
@@ -418,24 +541,29 @@ public final class AgentFlowAPIClient: Sendable {
             bodyData: nil,
             cachePolicy: cachePolicy
         )
-        if let snapshotKey = Self.snapshotCacheKey(
-            baseURL: baseURL,
-            path: path,
-            queryItems: queryItems,
-            bearerToken: bearerToken
-        ) {
+        if cachePolicy != .reloadIgnoringLocalCacheData,
+           let snapshotKey = Self.snapshotCacheKey(
+               baseURL: baseURL,
+               path: path,
+               queryItems: queryItems,
+               bearerToken: bearerToken
+           ) {
             let result = try await snapshotCoordinator.fetch(key: snapshotKey, request: request) { [self] req in
-                let allowNotModified: Set<Int> = req.value(forHTTPHeaderField: "If-None-Match") != nil ? [304] : []
-                return try await self.sendRaw(
-                    req,
+                try await self.performTransport(req)
+            }
+            if !result.fromNotModified {
+                try classifyResponse(
+                    request: request,
+                    data: result.data,
+                    http: result.response,
                     classifyApprovalRead: classifyApprovalRead,
                     classifyRecall: classifyRecall,
                     classifyReplyStyle: classifyReplyStyle,
                     classifyPersonalDraft: classifyPersonalDraft,
-                    passthroughStatuses: allowNotModified
+                    passthroughStatuses: []
                 )
             }
-            return try await snapshotCoordinator.decodeCachedOrParse(
+            return try snapshotCoordinator.decodeCachedOrParse(
                 Response.self,
                 key: snapshotKey,
                 result: result
@@ -710,16 +838,8 @@ public final class AgentFlowAPIClient: Sendable {
         try await sendRaw(request).data
     }
 
-    private func sendRaw(
-        _ request: URLRequest,
-        classifyRoomRefusal: Bool = false,
-        classifyApprovalRead: Bool = false,
-        classifySessionRead: Bool = false,
-        classifyRecall: Bool = false,
-        classifyRecallSend: Bool = false,
-        classifyReplyStyle: Bool = false,
-        classifyPersonalDraft: Bool = false,
-        passthroughStatuses: Set<Int> = []
+    private func performTransport(
+        _ request: URLRequest
     ) async throws -> (data: Data, response: HTTPURLResponse) {
         let data: Data
         let response: URLResponse
@@ -736,12 +856,15 @@ public final class AgentFlowAPIClient: Sendable {
             }
             throw DomainError.networkFailure(error.localizedDescription)
         }
-
         guard let http = response as? HTTPURLResponse else {
             throw DomainError.networkFailure("Invalid HTTP response")
         }
+        handleAuthSideEffects(request: request, data: data, http: http)
+        return (data, http)
+    }
 
-        let envelope = ((200..<300).contains(http.statusCode) || passthroughStatuses.contains(http.statusCode))
+    private func handleAuthSideEffects(request: URLRequest, data: Data, http: HTTPURLResponse) {
+        let envelope = (200..<300).contains(http.statusCode) || http.statusCode == 304
             ? nil
             : try? decoder.decode(ApiErrorEnvelope.self, from: data)
         if let url = request.url,
@@ -753,18 +876,75 @@ public final class AgentFlowAPIClient: Sendable {
                 if cleanCode.map({ Self.sessionAuthErrorCodes.contains($0) }) ?? true {
                     connectionIdStore.clear(for: url)
                     if let origin = Self.snapshotOrigin(for: url) {
-                        await snapshotCoordinator.clear(origin: origin)
+                        snapshotCoordinator.clear(origin: origin)
                     }
                 }
             } else if http.statusCode == 403 {
                 if let cleanCode, Self.authLossForbiddenCodes.contains(cleanCode) {
                     connectionIdStore.clear(for: url)
                     if let origin = Self.snapshotOrigin(for: url) {
-                        await snapshotCoordinator.clear(origin: origin)
+                        snapshotCoordinator.clear(origin: origin)
                     }
                 }
             }
         }
+    }
+
+    private func sendRaw(
+        _ request: URLRequest,
+        classifyRoomRefusal: Bool = false,
+        classifyApprovalRead: Bool = false,
+        classifySessionRead: Bool = false,
+        classifyRecall: Bool = false,
+        classifyRecallSend: Bool = false,
+        classifyReplyStyle: Bool = false,
+        classifyPersonalDraft: Bool = false,
+        passthroughStatuses: Set<Int> = []
+    ) async throws -> (data: Data, response: HTTPURLResponse) {
+        let method = (request.httpMethod ?? "GET").uppercased()
+        let isMutation = method != "GET" && method != "HEAD"
+        if isMutation, let url = request.url, let origin = Self.snapshotOrigin(for: url) {
+            snapshotCoordinator.bumpEpoch(origin: origin)
+        }
+        let (data, http) = try await performTransport(request)
+        if isMutation,
+           ((200..<300).contains(http.statusCode) || passthroughStatuses.contains(http.statusCode)),
+           let url = request.url,
+           let origin = Self.snapshotOrigin(for: url) {
+            snapshotCoordinator.bumpEpoch(origin: origin)
+        }
+        try classifyResponse(
+            request: request,
+            data: data,
+            http: http,
+            classifyRoomRefusal: classifyRoomRefusal,
+            classifyApprovalRead: classifyApprovalRead,
+            classifySessionRead: classifySessionRead,
+            classifyRecall: classifyRecall,
+            classifyRecallSend: classifyRecallSend,
+            classifyReplyStyle: classifyReplyStyle,
+            classifyPersonalDraft: classifyPersonalDraft,
+            passthroughStatuses: passthroughStatuses
+        )
+        return (data, http)
+    }
+
+    private func classifyResponse(
+        request: URLRequest,
+        data: Data,
+        http: HTTPURLResponse,
+        classifyRoomRefusal: Bool = false,
+        classifyApprovalRead: Bool = false,
+        classifySessionRead: Bool = false,
+        classifyRecall: Bool = false,
+        classifyRecallSend: Bool = false,
+        classifyReplyStyle: Bool = false,
+        classifyPersonalDraft: Bool = false,
+        passthroughStatuses: Set<Int> = []
+    ) throws {
+        let envelope = ((200..<300).contains(http.statusCode) || passthroughStatuses.contains(http.statusCode))
+            ? nil
+            : try? decoder.decode(ApiErrorEnvelope.self, from: data)
 
         if classifyReplyStyle, !(200..<300).contains(http.statusCode), !passthroughStatuses.contains(http.statusCode) {
             let saving = request.httpMethod == "POST" && request.url?.path.hasSuffix("/personal-assist/style/examples") == true
@@ -845,8 +1025,6 @@ public final class AgentFlowAPIClient: Sendable {
             }
             throw DomainError.networkFailure("HTTP \(http.statusCode)")
         }
-
-        return (data, http)
     }
 
     static let sessionAuthErrorCodes: Set<String> = ["unauthorized", "sign_in_required"]

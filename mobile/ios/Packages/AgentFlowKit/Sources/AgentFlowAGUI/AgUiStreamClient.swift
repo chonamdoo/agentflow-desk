@@ -43,10 +43,12 @@ public struct AgUiReconnectPolicy: Sendable, Equatable {
         randomUnit: () -> Double = { Double.random(in: 0.0...1.0) }
     ) -> Double {
         let base = delaySeconds(forAttempt: attempt)
+        guard base > 0 else { return 0.0 }
         guard jitterRatio > 0 else { return base }
         let unit = max(0.0, min(1.0, randomUnit()))
         let factor = 1.0 + (unit * 2.0 - 1.0) * jitterRatio
-        return max(0.0, base * factor)
+        let upper = max(0.001, maxDelaySeconds)
+        return min(upper, max(0.001, base * factor))
     }
 }
 

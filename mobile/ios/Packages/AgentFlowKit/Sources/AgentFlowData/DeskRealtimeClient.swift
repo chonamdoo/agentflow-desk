@@ -293,6 +293,24 @@ public enum DeskRealtimeFrameParser {
                         )
                     )
                 )
+            case "agent.turn.started":
+                guard let obj = envelope.payload?.objectValue else { continue }
+                let eventSessionId = obj["sessionId"]?.stringValue
+                    ?? obj["turn"]?.objectValue?["sessionId"]?.stringValue
+                guard eventSessionId == sessionId, cursor.accept(envelope.seq, ephemeral: false) else { continue }
+                signals.append(.resyncSignal)
+            case "session.todo_plan.changed", "session.needs_input":
+                guard let obj = envelope.payload?.objectValue else { continue }
+                let eventSessionId = obj["sessionId"]?.stringValue
+                    ?? obj["session"]?.objectValue?["id"]?.stringValue
+                guard eventSessionId == sessionId, cursor.accept(envelope.seq, ephemeral: false) else { continue }
+                signals.append(.resyncSignal)
+            case let eventType where eventType.hasPrefix("session.queue."):
+                guard let obj = envelope.payload?.objectValue else { continue }
+                let eventSessionId = obj["sessionId"]?.stringValue
+                    ?? obj["session"]?.objectValue?["id"]?.stringValue
+                guard eventSessionId == sessionId, cursor.accept(envelope.seq, ephemeral: false) else { continue }
+                signals.append(.resyncSignal)
             case "agent.turn.completed", "agent.turn.failed", "agent.turn.cancelled":
                 guard let obj = envelope.payload?.objectValue else { continue }
                 let eventSessionId = obj["sessionId"]?.stringValue
@@ -366,8 +384,15 @@ public enum DeskRealtimeFrameParser {
                 }
                 guard let obj = envelope.payload?.objectValue,
                       obj["sessionId"]?.stringValue == sessionId,
-                      let itemObj = obj["item"]?.objectValue,
-                      (itemObj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "subagent",
+                      let itemObj = obj["item"]?.objectValue else {
+                    continue
+                }
+                let itemKind = (itemObj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if itemKind == "todo_list" {
+                    if cursor.accept(envelope.seq, ephemeral: false) { signals.append(.resyncSignal) }
+                    continue
+                }
+                guard itemKind == "subagent",
                       cursor.accept(envelope.seq, ephemeral: false),
                       let subagent = DtoMapper.mapSessionSubagent(
                         itemObj: itemObj,
@@ -507,6 +532,8 @@ public enum DeskRealtimeFrameParser {
                 return .settingsUpdated
             case "providers.updated":
                 return .providersUpdated
+            case "bots.estop.updated":
+                return .estopUpdated
             default:
                 return nil
             }
@@ -768,13 +795,16 @@ public struct DeskRealtimeReconnectState: Sendable, Equatable {
     public static func applyJitter(
         to baseDelay: Double,
         jitterRatio: Double = defaultJitterRatio,
+        maxDelay: Double = 15.0,
         randomUnit: () -> Double = { Double.random(in: 0.0...1.0) }
     ) -> Double {
         let clampedBase = max(0.0, baseDelay)
+        guard clampedBase > 0 else { return 0.0 }
         let clampedRatio = max(0.0, min(1.0, jitterRatio))
         let unit = max(0.0, min(1.0, randomUnit()))
         let factor = 1.0 + (unit * 2.0 - 1.0) * clampedRatio
-        return clampedBase * factor
+        let upper = max(0.001, maxDelay)
+        return min(upper, max(0.001, clampedBase * factor))
     }
 
     public mutating func recordFailureDelaySeconds(
@@ -784,11 +814,83 @@ public struct DeskRealtimeReconnectState: Sendable, Equatable {
         consecutiveFailures += 1
         let base = min(15.0, 0.75 * pow(2.0, Double(max(0, consecutiveFailures - 1))))
         guard jitterRatio > 0 else { return base }
-        return Self.applyJitter(to: base, jitterRatio: jitterRatio, randomUnit: randomUnit)
+        return Self.applyJitter(to: base, jitterRatio: jitterRatio, maxDelay: 15.0, randomUnit: randomUnit)
+    }
+}
+
+private final class DeskBackoffWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var woken = false
+
+    func wait(
+        delaySeconds: Double,
+        sleep: @escaping @Sendable (Double) async -> Void
+    ) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let alreadyWoken = lock.withLock { () -> Bool in
+                if woken {
+                    return true
+                }
+                continuation = cont
+                return false
+            }
+            if alreadyWoken {
+                cont.resume()
+                return
+            }
+            Task { [weak self] in
+                await sleep(delaySeconds)
+                self?.wake()
+            }
+        }
+    }
+
+    func wake() {
+        let cont = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            woken = true
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        cont?.resume()
+    }
+}
+
+private final class DeskPingGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var resolved = false
+
+    func attach(_ cont: CheckedContinuation<Bool, Never>) {
+        let alreadyResolved = lock.withLock { () -> Bool in
+            if resolved {
+                return true
+            }
+            continuation = cont
+            return false
+        }
+        if alreadyResolved {
+            cont.resume(returning: false)
+        }
+    }
+
+    func finish(_ alive: Bool) {
+        let cont = lock.withLock { () -> CheckedContinuation<Bool, Never>? in
+            guard !resolved else { return nil }
+            resolved = true
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        cont?.resume(returning: alive)
     }
 }
 
 public final class DeskRealtimeHub: @unchecked Sendable {
+    public static let defaultPingIdleIntervalSeconds: Double = 25.0
+    public static let defaultPongTimeoutSeconds: Double = 8.0
+
     struct EndpointKey: Equatable, Sendable {
         let profileId: String
         let environmentId: String?
@@ -812,10 +914,43 @@ public final class DeskRealtimeHub: @unchecked Sendable {
         case finished
     }
 
-    private struct Subscriber {
+    private final class Subscriber: @unchecked Sendable {
+        let deliveryLock = NSLock()
         let onEvent: @Sendable (Event) -> Void
         let requiresStrictSubscribeSend: Bool
         let boundHost: RemoteHostProfile?
+        var pendingReplay: Event?
+
+        init(
+            onEvent: @escaping @Sendable (Event) -> Void,
+            requiresStrictSubscribeSend: Bool,
+            boundHost: RemoteHostProfile?,
+            pendingReplay: Event?
+        ) {
+            self.onEvent = onEvent
+            self.requiresStrictSubscribeSend = requiresStrictSubscribeSend
+            self.boundHost = boundHost
+            self.pendingReplay = pendingReplay
+        }
+
+        func deliver(_ event: Event) {
+            deliveryLock.withLock {
+                if let replay = pendingReplay {
+                    pendingReplay = nil
+                    onEvent(replay)
+                }
+                onEvent(event)
+            }
+        }
+
+        func flushPendingReplay() {
+            deliveryLock.withLock {
+                if let replay = pendingReplay {
+                    pendingReplay = nil
+                    onEvent(replay)
+                }
+            }
+        }
     }
 
     private let lock = NSLock()
@@ -824,16 +959,23 @@ public final class DeskRealtimeHub: @unchecked Sendable {
     private let retrySleep: @Sendable (Double) async -> Void
     private let jitterRatio: Double
     private let randomUnit: @Sendable () -> Double
+    private let pingIdleIntervalSeconds: Double
+    private let pongTimeoutSeconds: Double
+    private let watchdogSleep: @Sendable (Double) async throws -> Void
     private let connectionIdStore: RealtimeConnectionIdStore?
     private let unauthorizedHandlerBox: UnauthorizedHandlerBox
 
     private var subscribers: [UUID: Subscriber] = [:]
     private var runTask: Task<Void, Never>?
     private var runGeneration: UInt64 = 0
+    private var hubEpoch: UInt64 = 0
+    private var connectionToken: UInt64 = 0
     private var activeSocket: (any DeskWebSocketConnection)?
     private var activeEndpoint: EndpointKey?
+    private var activeBackoffWaiter: DeskBackoffWaiter?
     private var reconnectState = DeskRealtimeReconnectState()
     private var isConnected = false
+    private var hasKnownDisconnect = false
     private var lastHello: (headSeq: Int64, connectionId: String?, profile: RemoteHostProfile)?
     private var skipNextBackoff = false
     private var openedSockets = 0
@@ -844,6 +986,11 @@ public final class DeskRealtimeHub: @unchecked Sendable {
         retrySleep: @escaping @Sendable (Double) async -> Void,
         jitterRatio: Double = DeskRealtimeReconnectState.defaultJitterRatio,
         randomUnit: @escaping @Sendable () -> Double = { Double.random(in: 0.0...1.0) },
+        pingIdleIntervalSeconds: Double = DeskRealtimeHub.defaultPingIdleIntervalSeconds,
+        pongTimeoutSeconds: Double = DeskRealtimeHub.defaultPongTimeoutSeconds,
+        watchdogSleep: @escaping @Sendable (Double) async throws -> Void = { seconds in
+            try await Task.sleep(for: .seconds(seconds))
+        },
         connectionIdStore: RealtimeConnectionIdStore?,
         unauthorizedHandlerBox: UnauthorizedHandlerBox
     ) {
@@ -852,6 +999,9 @@ public final class DeskRealtimeHub: @unchecked Sendable {
         self.retrySleep = retrySleep
         self.jitterRatio = jitterRatio
         self.randomUnit = randomUnit
+        self.pingIdleIntervalSeconds = pingIdleIntervalSeconds
+        self.pongTimeoutSeconds = pongTimeoutSeconds
+        self.watchdogSleep = watchdogSleep
         self.connectionIdStore = connectionIdStore
         self.unauthorizedHandlerBox = unauthorizedHandlerBox
     }
@@ -874,15 +1024,7 @@ public final class DeskRealtimeHub: @unchecked Sendable {
         onEvent: @escaping @Sendable (Event) -> Void
     ) -> UUID {
         let id = UUID()
-        let replayHello: Event?
-        let shouldStartLoop: Bool
-        let generationToStart: UInt64
-        (replayHello, shouldStartLoop, generationToStart) = lock.withLock {
-            subscribers[id] = Subscriber(
-                onEvent: onEvent,
-                requiresStrictSubscribeSend: requiresStrictSubscribeSend,
-                boundHost: boundHost
-            )
+        let entry: Subscriber = lock.withLock {
             let replay: Event?
             if isConnected, let lastHello {
                 replay = .hello(
@@ -893,78 +1035,103 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                     shouldResync: false,
                     previousSeq: reconnectState.lastSeenSeq
                 )
+            } else if hasKnownDisconnect {
+                replay = .disconnected
             } else {
                 replay = nil
             }
+            let subscriber = Subscriber(
+                onEvent: onEvent,
+                requiresStrictSubscribeSend: requiresStrictSubscribeSend,
+                boundHost: boundHost,
+                pendingReplay: replay
+            )
+            subscribers[id] = subscriber
             if runTask == nil {
                 runGeneration &+= 1
-                return (replay, true, runGeneration)
-            }
-            return (replay, false, runGeneration)
-        }
-        if let replayHello {
-            onEvent(replayHello)
-        }
-        if shouldStartLoop {
-            let task = Task<Void, Never> { [weak self] in
-                guard let self else { return }
-                await self.runLoop(generation: generationToStart)
-            }
-            let shouldCancel = lock.withLock { () -> Bool in
-                guard runGeneration == generationToStart, !subscribers.isEmpty else {
-                    return true
+                let generationToStart = runGeneration
+                runTask = Task<Void, Never> { [weak self] in
+                    guard let self else { return }
+                    await self.runLoop(generation: generationToStart)
                 }
-                runTask = task
-                return false
             }
-            if shouldCancel {
-                task.cancel()
-            }
+            return subscriber
         }
+        entry.flushPendingReplay()
         return id
     }
 
     func unsubscribe(_ id: UUID) {
-        let socketToClose: (any DeskWebSocketConnection)?
-        let taskToCancel: Task<Void, Never>?
-        (socketToClose, taskToCancel) = lock.withLock {
+        let (socketToClose, taskToCancel, waiterToWake): ((any DeskWebSocketConnection)?, Task<Void, Never>?, DeskBackoffWaiter?) = lock.withLock {
             subscribers.removeValue(forKey: id)
             guard subscribers.isEmpty else {
-                return (nil, nil)
+                return (nil, nil, nil)
             }
             runGeneration &+= 1
+            hubEpoch &+= 1
+            connectionToken &+= 1
             let task = runTask
             runTask = nil
             let socket = activeSocket
             activeSocket = nil
             activeEndpoint = nil
+            let waiter = activeBackoffWaiter
+            activeBackoffWaiter = nil
             isConnected = false
+            hasKnownDisconnect = false
             lastHello = nil
             skipNextBackoff = false
             reconnectState = DeskRealtimeReconnectState()
-            return (socket, task)
+            return (socket, task, waiter)
         }
+        waiterToWake?.wake()
         taskToCancel?.cancel()
         socketToClose?.cancel(with: .normalClosure, reason: nil)
     }
 
     public func invalidate() {
-        let socketToClose: (any DeskWebSocketConnection)? = lock.withLock {
-            guard activeSocket != nil || isConnected else {
-                reconnectState = DeskRealtimeReconnectState()
-                activeEndpoint = nil
-                return nil
-            }
+        let (socketToClose, waiterToWake): ((any DeskWebSocketConnection)?, DeskBackoffWaiter?) = lock.withLock {
+            hubEpoch &+= 1
+            connectionToken &+= 1
             let socket = activeSocket
             activeSocket = nil
             activeEndpoint = nil
+            let waiter = activeBackoffWaiter
+            activeBackoffWaiter = nil
             isConnected = false
             lastHello = nil
             skipNextBackoff = true
             reconnectState = DeskRealtimeReconnectState()
-            return socket
+            return (socket, waiter)
         }
+        waiterToWake?.wake()
         socketToClose?.cancel(with: .goingAway, reason: nil)
+    }
+
+    public func probeOrReconnect() {
+        let (waiterToWake, socketToProbe, probeGeneration, probeToken): (DeskBackoffWaiter?, (any DeskWebSocketConnection)?, UInt64, UInt64) = lock.withLock {
+            if let waiter = activeBackoffWaiter {
+                activeBackoffWaiter = nil
+                skipNextBackoff = true
+                return (waiter, nil, runGeneration, connectionToken)
+            }
+            if isConnected, let socket = activeSocket {
+                return (nil, socket, runGeneration, connectionToken)
+            }
+            return (nil, nil, runGeneration, connectionToken)
+        }
+        if let waiterToWake {
+            waiterToWake.wake()
+            return
+        }
+        guard let socketToProbe else { return }
+        Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            let alive = await self.performPing(socket: socketToProbe, timeoutSeconds: self.pongTimeoutSeconds)
+            if !alive && self.isCurrentConnection(generation: probeGeneration, connectionToken: probeToken) {
+                socketToProbe.cancel(with: .goingAway, reason: nil)
+            }
+        }
     }
 
     func cancelActiveSocket() {
@@ -974,10 +1141,62 @@ public final class DeskRealtimeHub: @unchecked Sendable {
         socketToClose?.cancel(with: .goingAway, reason: nil)
     }
 
+    private func isCurrentConnection(generation: UInt64, connectionToken token: UInt64) -> Bool {
+        lock.withLock {
+            runGeneration == generation && connectionToken == token && !subscribers.isEmpty
+        }
+    }
+
+    private func performPing(
+        socket: any DeskWebSocketConnection,
+        timeoutSeconds: Double
+    ) async -> Bool {
+        let gate = DeskPingGate()
+        let timeoutSleep = self.watchdogSleep
+        let timeoutTask = Task<Void, Never> {
+            do {
+                try await timeoutSleep(timeoutSeconds)
+            } catch {
+                return
+            }
+            gate.finish(false)
+        }
+        let alive = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            gate.attach(cont)
+            socket.sendPing { error in
+                gate.finish(error == nil)
+            }
+        }
+        timeoutTask.cancel()
+        return alive
+    }
+
+    private func runWatchdog(
+        socket: any DeskWebSocketConnection,
+        generation: UInt64,
+        connectionToken token: UInt64
+    ) async {
+        while !Task.isCancelled && isCurrentConnection(generation: generation, connectionToken: token) {
+            do {
+                try await watchdogSleep(pingIdleIntervalSeconds)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled && isCurrentConnection(generation: generation, connectionToken: token) else {
+                return
+            }
+            let alive = await performPing(socket: socket, timeoutSeconds: pongTimeoutSeconds)
+            if !alive && isCurrentConnection(generation: generation, connectionToken: token) {
+                socket.cancel(with: .goingAway, reason: nil)
+                return
+            }
+        }
+    }
+
     private func broadcast(_ event: Event) {
         let targets = lock.withLock { Array(subscribers.values) }
         for target in targets {
-            target.onEvent(event)
+            target.deliver(event)
         }
     }
 
@@ -989,10 +1208,14 @@ public final class DeskRealtimeHub: @unchecked Sendable {
 
     private func runLoop(generation: UInt64) async {
         while !Task.isCancelled && hasActiveSubscribers(generation: generation) {
+            let connectEpoch = lock.withLock { hubEpoch }
             guard let profile = await profileStore.activeProfile(),
                   let wsURL = LiveDeskRoomRealtimeClient.webSocketURL(for: profile) else {
+                let stale = lock.withLock { hubEpoch != connectEpoch }
+                if stale { continue }
                 lock.withLock {
                     isConnected = false
+                    hasKnownDisconnect = true
                     lastHello = nil
                     activeEndpoint = nil
                     if runGeneration == generation {
@@ -1002,6 +1225,9 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                 broadcast(.disconnected)
                 broadcast(.finished)
                 return
+            }
+            if lock.withLock({ hubEpoch != connectEpoch }) {
+                continue
             }
             let (rejectedSubscribers, shouldReturn) = lock.withLock { () -> ([Subscriber], Bool) in
                 var rejected: [Subscriber] = []
@@ -1024,13 +1250,16 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                 return (rejected, false)
             }
             for rejected in rejectedSubscribers {
-                rejected.onEvent(.disconnected)
-                rejected.onEvent(.finished)
+                rejected.deliver(.disconnected)
+                rejected.deliver(.finished)
             }
             if shouldReturn {
                 return
             }
             let rawToken = await profileStore.bearerToken(for: profile.id)
+            if lock.withLock({ hubEpoch != connectEpoch }) {
+                continue
+            }
             let endpoint = EndpointKey(
                 profileId: profile.id,
                 environmentId: profile.environmentId,
@@ -1048,30 +1277,32 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
             let socket = webSocketFactory(request)
-            let shouldProceed = lock.withLock { () -> Bool in
-                guard runGeneration == generation, !subscribers.isEmpty else {
-                    return false
+            let myToken: UInt64? = lock.withLock {
+                guard runGeneration == generation, hubEpoch == connectEpoch, !subscribers.isEmpty else {
+                    return nil
                 }
                 if let previousEndpoint = activeEndpoint, previousEndpoint != endpoint {
                     reconnectState = DeskRealtimeReconnectState()
                 }
                 activeEndpoint = endpoint
                 activeSocket = socket
+                connectionToken &+= 1
                 isConnected = false
                 lastHello = nil
                 skipNextBackoff = false
                 openedSockets += 1
-                return true
+                return connectionToken
             }
-            guard shouldProceed else {
+            guard let myToken else {
                 socket.cancel(with: .normalClosure, reason: nil)
-                return
+                continue
             }
             socket.resume()
+            var watchdogTask: Task<Void, Never>?
             var shouldStopForUnauthorized = false
 
             do {
-                while !Task.isCancelled && hasActiveSubscribers(generation: generation) {
+                while !Task.isCancelled && isCurrentConnection(generation: generation, connectionToken: myToken) {
                     let message = try await socket.receive()
                     let data: Data
                     switch message {
@@ -1086,16 +1317,44 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                         let (previous, decision, strictSend) = lock.withLock { () -> (Int64?, (subscribeFromSeq: Int64, shouldResync: Bool), Bool) in
                             let prev = reconnectState.lastSeenSeq
                             let dec = reconnectState.handleHello(headSeq: hello.seq)
-                            isConnected = true
-                            lastHello = (hello.seq, hello.connectionId, profile)
                             let strict = subscribers.values.contains { $0.requiresStrictSubscribeSend }
                             return (prev, dec, strict)
                         }
                         let subscribePayload = #"{"type":"subscribe","fromSeq":\#(decision.subscribeFromSeq)}"#
+                        let subscribeSucceeded: Bool
                         if strictSend {
                             try await socket.send(.string(subscribePayload))
+                            subscribeSucceeded = true
                         } else {
-                            try? await socket.send(.string(subscribePayload))
+                            do {
+                                try await socket.send(.string(subscribePayload))
+                                subscribeSucceeded = true
+                            } catch {
+                                subscribeSucceeded = false
+                            }
+                        }
+                        guard subscribeSucceeded else {
+                            throw URLError(.networkConnectionLost)
+                        }
+                        let becameConnected = lock.withLock { () -> Bool in
+                            guard runGeneration == generation,
+                                  hubEpoch == connectEpoch,
+                                  connectionToken == myToken,
+                                  !subscribers.isEmpty else {
+                                return false
+                            }
+                            isConnected = true
+                            hasKnownDisconnect = false
+                            lastHello = (hello.seq, hello.connectionId, profile)
+                            return true
+                        }
+                        guard becameConnected else {
+                            socket.cancel(with: .goingAway, reason: nil)
+                            break
+                        }
+                        watchdogTask?.cancel()
+                        watchdogTask = Task<Void, Never> { [weak self] in
+                            await self?.runWatchdog(socket: socket, generation: generation, connectionToken: myToken)
                         }
                         broadcast(
                             .hello(
@@ -1113,6 +1372,9 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                         let previous = lock.withLock { () -> Int64? in
                             let prev = reconnectState.lastSeenSeq
                             _ = reconnectState.recordResync(resync)
+                            if resync.reason == "server_restarted", let seq = resync.resumeSeq, seq >= 0, let currentHello = lastHello {
+                                lastHello = (seq, currentHello.connectionId, currentHello.profile)
+                            }
                             return prev
                         }
                         broadcast(.resync(resync, previousSeq: previous))
@@ -1125,10 +1387,15 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                     broadcast(.data(data, profile: profile))
                 }
             } catch {
+                watchdogTask?.cancel()
+                watchdogTask = nil
                 lock.withLock {
-                    isConnected = false
-                    lastHello = nil
-                    activeSocket = nil
+                    if connectionToken == myToken {
+                        isConnected = false
+                        hasKnownDisconnect = true
+                        lastHello = nil
+                        activeSocket = nil
+                    }
                 }
                 if !Task.isCancelled,
                    hasActiveSubscribers(generation: generation),
@@ -1145,40 +1412,52 @@ public final class DeskRealtimeHub: @unchecked Sendable {
                     }
                 }
                 socket.cancel(with: .goingAway, reason: nil)
-                if !Task.isCancelled && !shouldStopForUnauthorized && hasActiveSubscribers(generation: generation) {
+                if !Task.isCancelled && hasActiveSubscribers(generation: generation) {
                     broadcast(.disconnected)
                 }
             }
+            watchdogTask?.cancel()
+            watchdogTask = nil
 
-            let delaySeconds: Double? = lock.withLock {
-                isConnected = false
-                lastHello = nil
-                activeSocket = nil
+            let delayAndWaiter: (delay: Double, waiter: DeskBackoffWaiter)? = lock.withLock {
+                if connectionToken == myToken {
+                    isConnected = false
+                    lastHello = nil
+                    activeSocket = nil
+                }
                 if shouldStopForUnauthorized || runGeneration != generation || subscribers.isEmpty {
                     if runGeneration == generation {
                         runTask = nil
                     }
                     return nil
                 }
-                if skipNextBackoff {
+                if skipNextBackoff || hubEpoch != connectEpoch {
                     skipNextBackoff = false
-                    return 0.0
+                    return (0.0, DeskBackoffWaiter())
                 }
-                return reconnectState.recordFailureDelaySeconds(
+                let delay = reconnectState.recordFailureDelaySeconds(
                     jitterRatio: jitterRatio,
                     randomUnit: randomUnit
                 )
+                let waiter = DeskBackoffWaiter()
+                activeBackoffWaiter = waiter
+                return (delay, waiter)
             }
             socket.cancel(with: .normalClosure, reason: nil)
             if shouldStopForUnauthorized {
                 broadcast(.finished)
                 return
             }
-            guard !Task.isCancelled, let delaySeconds else {
+            guard !Task.isCancelled, let delayAndWaiter else {
                 return
             }
-            if delaySeconds > 0 {
-                await retrySleep(delaySeconds)
+            if delayAndWaiter.delay > 0 {
+                await delayAndWaiter.waiter.wait(delaySeconds: delayAndWaiter.delay, sleep: retrySleep)
+                lock.withLock {
+                    if activeBackoffWaiter === delayAndWaiter.waiter {
+                        activeBackoffWaiter = nil
+                    }
+                }
             }
         }
         lock.withLock {
@@ -1195,12 +1474,16 @@ protocol DeskWebSocketConnection: Sendable {
     func resume()
     func receive() async throws -> URLSessionWebSocketTask.Message
     func send(_ message: URLSessionWebSocketTask.Message) async throws
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void)
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
 }
 
 extension DeskWebSocketConnection {
     var closeCodeRawValue: Int { URLSessionWebSocketTask.CloseCode.invalid.rawValue }
     var httpStatusCode: Int? { nil }
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
+        pongReceiveHandler(nil)
+    }
 }
 
 private final class URLSessionDeskWebSocketConnection: DeskWebSocketConnection, @unchecked Sendable {
@@ -1228,6 +1511,10 @@ private final class URLSessionDeskWebSocketConnection: DeskWebSocketConnection, 
 
     func send(_ message: URLSessionWebSocketTask.Message) async throws {
         try await task.send(message)
+    }
+
+    func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
+        task.sendPing(pongReceiveHandler: pongReceiveHandler)
     }
 
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
@@ -1303,6 +1590,11 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         retrySleep: @escaping @Sendable (Double) async -> Void = { _ in },
         jitterRatio: Double = DeskRealtimeReconnectState.defaultJitterRatio,
         randomUnit: @escaping @Sendable () -> Double = { Double.random(in: 0.0...1.0) },
+        pingIdleIntervalSeconds: Double = DeskRealtimeHub.defaultPingIdleIntervalSeconds,
+        pongTimeoutSeconds: Double = DeskRealtimeHub.defaultPongTimeoutSeconds,
+        watchdogSleep: @escaping @Sendable (Double) async throws -> Void = { seconds in
+            try await Task.sleep(for: .seconds(seconds))
+        },
         connectionIdStore: RealtimeConnectionIdStore? = nil,
         onUnauthorized: (@Sendable (String) -> Void)? = nil
     ) {
@@ -1316,6 +1608,9 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
             retrySleep: retrySleep,
             jitterRatio: jitterRatio,
             randomUnit: randomUnit,
+            pingIdleIntervalSeconds: pingIdleIntervalSeconds,
+            pongTimeoutSeconds: pongTimeoutSeconds,
+            watchdogSleep: watchdogSleep,
             connectionIdStore: connectionIdStore,
             unauthorizedHandlerBox: handlerBox
         )
@@ -1323,6 +1618,10 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
 
     public func invalidateHub() {
         hub.invalidate()
+    }
+
+    public func probeOrReconnect() {
+        hub.probeOrReconnect()
     }
 
     public func setUnauthorizedHandler(_ handler: (@Sendable (String) -> Void)?) {

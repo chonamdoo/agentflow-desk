@@ -26,6 +26,9 @@ public final class HostLinkMonitor {
     func resume() { update { $0.resume(at: $1) } }
 
     func networkChanged(isOnline: Bool) {
+        if !isOnline {
+            isRealtimeOpen = false
+        }
         update { $0.networkChanged(isOnline: isOnline, at: $1) }
     }
 
@@ -95,7 +98,10 @@ struct HostLinkTracking: ViewModifier {
                 }
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { stores.hostLink.resume() }
+                if phase == .active {
+                    stores.hostLink.resume()
+                    stores.probeRealtimeConnection()
+                }
             }
     }
 }

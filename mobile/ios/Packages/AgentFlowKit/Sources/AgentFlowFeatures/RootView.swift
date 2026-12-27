@@ -90,6 +90,7 @@ public struct RootView: View {
 
     private func retryHostLink() {
         stores.hostLink.retry()
+        stores.probeRealtimeConnection()
         streamAttempt += 1
         stores.refreshAll()
     }
@@ -565,6 +566,8 @@ public struct RootView: View {
             for await _ in stores.roomRealtimeClient.streamInboxEvents() {
                 if Task.isCancelled { break }
                 stores.notifications.send(.load)
+                if !stores.inbox.state.isLoading { stores.inbox.send(.load) }
+                stores.board.send(.load)
             }
         }
         .task(id: workspaceStreamTaskId) {
@@ -607,6 +610,10 @@ public struct RootView: View {
             guard scenePhase == .active, stores.shouldPoll else { return }
             await Self.runSnapshotPollLoop(
                 isRealtimeOpen: stores.hostLink.isRealtimeOpen,
+                onCheckStaleness: {
+                    guard scenePhase == .active, stores.shouldPoll else { return }
+                    stores.hostResources.send(.checkStaleness())
+                },
                 refresh: {
                     guard scenePhase == .active, stores.shouldPoll else { return }
                     stores.refreshData()
@@ -1250,9 +1257,9 @@ public struct RootView: View {
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
             try await Task.sleep(for: .seconds(seconds))
         },
+        onCheckStaleness: (@MainActor () -> Void)? = nil,
         refresh: @MainActor () -> Void
     ) async {
-        guard !isRealtimeOpen else { return }
         while !Task.isCancelled {
             do {
                 try await sleep(intervalSeconds)
@@ -1260,7 +1267,10 @@ public struct RootView: View {
                 break
             }
             guard !Task.isCancelled else { break }
-            refresh()
+            onCheckStaleness?()
+            if !isRealtimeOpen {
+                refresh()
+            }
         }
     }
 

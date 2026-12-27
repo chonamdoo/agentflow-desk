@@ -243,6 +243,7 @@ public final class AppStores {
     public let roomRealtimeClient: any RoomRealtimeClient
     public let realtimeSignals = DeskRealtimeSignals()
     private let invalidateRealtimeState: @Sendable () -> Void
+    private let clearSnapshotCache: (@Sendable () -> Void)?
     private let biometrics: any BiometricAuthenticator
     private let signer: any BiometricSigner
     let composerModelRepository: any ComposerModelRepository & ComposerUsageRepository & SessionCompactionPolicyRepository
@@ -468,7 +469,7 @@ public final class AppStores {
         }
         let invalidateRealtimeState: @Sendable () -> Void = {
             apiClient.connectionIdStore.clearAll()
-            Task { await apiClient.clearSnapshotCache() }
+            apiClient.clearSnapshotCache()
             if let liveRealtime = roomRealtimeClient as? LiveDeskRoomRealtimeClient {
                 liveRealtime.invalidateHub()
             }
@@ -476,6 +477,7 @@ public final class AppStores {
         self.roomRealtimeClient = roomRealtimeClient
         self.clearRealtimeConnectionId = clearRealtimeConnectionId
         self.invalidateRealtimeState = invalidateRealtimeState
+        self.clearSnapshotCache = { apiClient.clearSnapshotCache() }
         self.biometrics = biometrics
         self.signer = signer
         self.composerModelRepository = container.liveRepository()
@@ -1972,13 +1974,27 @@ public final class AppStores {
         case .providersUpdated:
             realtimeSignals.snapshot.providersRevision &+= 1
             projects.send(.load)
+        case .estopUpdated:
+            halt.send(.refresh)
+            bots.send(.load)
         case .resync:
+            invalidateRealtimeStateCacheOnly()
             realtimeSignals.snapshot.bumpAll()
             refreshData()
             if let selectedBotId = bots.state.selectedBotId {
                 bots.send(.loadBotAutomations(botId: selectedBotId))
             }
         }
+    }
+
+    public func probeRealtimeConnection() {
+        if let liveRealtime = roomRealtimeClient as? LiveDeskRoomRealtimeClient {
+            liveRealtime.probeOrReconnect()
+        }
+    }
+
+    public func invalidateRealtimeStateCacheOnly() {
+        clearSnapshotCache?()
     }
 
     private static func errorMessage(_ error: Error) -> String {
