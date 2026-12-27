@@ -330,12 +330,14 @@ public final class LivePersonalDeviceClient: PersonalDeviceClientProtocol, Senda
                 cachePolicy: .reloadIgnoringLocalCacheData
             )
             let capabilities = Self.mapCapabilities(snapshot.capabilities)
-            let connectorsDTO: ConnectorsListResponseDTO? = try? await api.get(
-                baseURL: context.profile.baseURL,
-                path: "/api/connectors",
-                bearerToken: context.token,
-                cachePolicy: .reloadIgnoringLocalCacheData
-            )
+            let connectorsDTO: ConnectorsListResponseDTO? = try await OptionalRead.value {
+                try await api.get(
+                    baseURL: context.profile.baseURL,
+                    path: "/api/connectors",
+                    bearerToken: context.token,
+                    cachePolicy: .reloadIgnoringLocalCacheData
+                )
+            }
             let isStandard = context.profile.scope == .standard
             var pendingQueries: [PersonalDevicePendingRequest] = []
             var deviceId: String?

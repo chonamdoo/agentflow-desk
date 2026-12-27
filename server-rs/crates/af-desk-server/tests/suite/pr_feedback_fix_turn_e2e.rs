@@ -220,6 +220,7 @@ async fn spawn_test_server(root: &Path, label: &str) -> (RunningServer, PathBuf)
         instance_id: format!("pffb-{label}"),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -1481,6 +1482,7 @@ async fn pr_feedback_fix_turn_supports_every_provider_uniformly() {
             instance_id: format!("pffb-{label}"),
             attach_port: None,
             headless_host: true,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };

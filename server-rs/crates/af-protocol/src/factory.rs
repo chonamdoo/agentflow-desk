@@ -44,7 +44,7 @@ pub const SPOT_CHECK_NOTE_MAX: usize = 4_000;
 
 pub const AUTO_MERGE_UNAVAILABLE_MESSAGE: &str = "Auto-merge is not available in this factory.";
 
-pub const KNOWN_FACTORY_LIMIT_KEYS: [&str; 15] = [
+pub const KNOWN_FACTORY_LIMIT_KEYS: [&str; 16] = [
     "maxConcurrentBuilds",
     "maxOpenPrs",
     "dailyBudgetUsd",
@@ -52,6 +52,7 @@ pub const KNOWN_FACTORY_LIMIT_KEYS: [&str; 15] = [
     "consecutiveFailureLimit",
     "maxReviewableLines",
     "maxReviewableFiles",
+    "maxFixAttempts",
     "protectedPaths",
     "trustedAuthors",
     "intakeBatchLimit",

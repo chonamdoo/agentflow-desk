@@ -257,10 +257,7 @@ export function GeneralSettings() {
             </span>
           </div>
         )}
-        <SettingRow
-          label="데이터 폴더 경로"
-          help="앱과 CLI가 함께 쓰는 폴더입니다 (읽기 전용)."
-        >
+        <SettingRow label="데이터 폴더 경로" help="앱과 CLI가 함께 쓰는 폴더입니다 (읽기 전용).">
           <Input
             readOnly
             data-testid="af-state-root"
@@ -317,6 +314,7 @@ export function ProviderSettings({
         <div className="set-model">
           <ModelPicker
             providers={enabledProviders}
+            requireReadOnly={role !== "agent"}
             triggerVariant="field"
             align="end"
             placeholder={ko ? "기본 모델" : "Auto"}
@@ -327,7 +325,7 @@ export function ProviderSettings({
             }
             onChange={(next) => update({ providers: { [role]: next } })}
             footer={(close) => (
-              <>
+              <div className="flex w-full min-w-0 flex-col gap-1">
                 {role !== "agent" && (
                   <p className="t-2xs ink3 px-[var(--s2u)]">
                     {ko
@@ -348,7 +346,7 @@ export function ProviderSettings({
                     ? "사용 가능한 첫 프로바이더의 기본 모델"
                     : "Auto: the first ready provider and its default model"}
                 </PickerFooterChoice>
-              </>
+              </div>
             )}
           />
         </div>

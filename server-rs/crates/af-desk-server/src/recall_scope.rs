@@ -127,11 +127,7 @@ impl RecallProjectScope {
         Some(ids)
     }
 
-    pub(crate) fn owned_ids(
-        &self,
-        requested: Option<&str>,
-        aliases: &Registry,
-    ) -> Option<Vec<String>> {
+    pub fn owned_ids(&self, requested: Option<&str>, aliases: &Registry) -> Option<Vec<String>> {
         let Self::Projects(allowed) = self else {
             return None;
         };

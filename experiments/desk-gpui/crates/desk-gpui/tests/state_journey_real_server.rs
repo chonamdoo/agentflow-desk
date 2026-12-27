@@ -175,11 +175,16 @@ struct IsolatedRealServer {
     base_url: String,
     token: String,
     server_bin_sha256: String,
+    enable_ssh_attach: bool,
     child: Option<Child>,
 }
 
 impl IsolatedRealServer {
     fn start(root: PathBuf) -> Result<Self, String> {
+        Self::start_with_ssh_attach(root, false)
+    }
+
+    fn start_with_ssh_attach(root: PathBuf, enable_ssh_attach: bool) -> Result<Self, String> {
         let server_bin = crate::test_server_bin::af_desk_server_bin();
         let migrations_dir = crate::test_server_bin::migrations_dir();
         if !migrations_dir.is_dir() {
@@ -229,6 +234,7 @@ impl IsolatedRealServer {
             base_url: format!("http://127.0.0.1:{port}"),
             token,
             server_bin_sha256,
+            enable_ssh_attach,
             child: None,
         };
         srv.spawn_process()?;
@@ -237,15 +243,19 @@ impl IsolatedRealServer {
 
     fn spawn_process(&mut self) -> Result<(), String> {
         let port_str = self.port.to_string();
-        let mut child = Command::new(&self.server_bin)
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port_str,
-                "--attach-port",
-                "0",
-            ])
+        let mut cmd = Command::new(&self.server_bin);
+        cmd.args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port_str,
+            "--attach-port",
+            "0",
+        ]);
+        if self.enable_ssh_attach {
+            cmd.arg("--enable-ssh-attach");
+        }
+        let mut child = cmd
             .arg("--lock-home")
             .arg(self.root.join("lock"))
             .arg("--data-dir")
@@ -3610,4 +3620,475 @@ pub fn run_skill_script_only() {
 
 pub fn run() {
     run_with_isolated_server("af-gpui-891-state-journey", false);
+}
+
+#[cfg(test)]
+#[test]
+fn multi_host_pool_backend_dispatch_fail_closed_and_recovery_e2e() {
+    use crate::backend::{BackendController, BackendMsg};
+    use crate::host_pool::{
+        ActionEligibility, HostCapabilityAction, HostConnectionStatus, HostDispatchError, HostId,
+        REMOTE_DISCONNECT_EXIT_CODE,
+    };
+    use crate::new_session_modal::NewSessionSubmit;
+    use desk_protocol::{CapabilityId, CapabilityState, HostMode, StartSessionOutcome};
+    use std::sync::Arc;
+
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime"),
+    );
+
+    let root_a = create_private_temp_dir("af-multihost-a").expect("create host A temp dir");
+    let _guard_a = TempDirGuard(root_a.clone());
+    let root_b = create_private_temp_dir("af-multihost-b").expect("create host B temp dir");
+    let _guard_b = TempDirGuard(root_b.clone());
+
+    let server_a =
+        IsolatedRealServer::start_with_ssh_attach(root_a.clone(), false).expect("start host A");
+    let mut server_b =
+        IsolatedRealServer::start_with_ssh_attach(root_b.clone(), true).expect("start host B");
+
+    let client_a = DeskClient::new(
+        DeskConfig::new(server_a.base_url.clone(), server_a.token.clone()).expect("cfg A"),
+    )
+    .expect("client A");
+    let client_b = DeskClient::new(
+        DeskConfig::new(server_b.base_url.clone(), server_b.token.clone()).expect("cfg B"),
+    )
+    .expect("client B");
+
+    let (snap_a, snap_b) = runtime.block_on(async {
+        let (a, b) = tokio::join!(client_a.get_snapshot(), client_b.get_snapshot());
+        (a.expect("host A snapshot"), b.expect("host B snapshot"))
+    });
+
+    let caps_a = snap_a.capabilities.clone().expect("host A capabilities");
+    let caps_b = snap_b.capabilities.clone().expect("host B capabilities");
+    assert_eq!(caps_a.ssh_attach_enabled, Some(false));
+    assert_eq!(caps_b.ssh_attach_enabled, Some(true));
+    assert_eq!(caps_b.os.as_deref(), Some(std::env::consts::OS));
+    assert_eq!(caps_b.arch.as_deref(), Some(std::env::consts::ARCH));
+
+    let (ui_tx, ui_rx) = async_channel::unbounded::<BackendMsg>();
+    let controller = BackendController::new(runtime.clone(), ui_tx);
+
+    let host_a = HostId::local();
+    let host_b = HostId::remote("ops@remote-host-b").expect("remote host id");
+
+    controller.connect_client_with_host_state(
+        client_a.clone(),
+        ConnectionMode::Local {
+            is_standalone: false,
+            identity: None,
+        },
+        snap_a.host_mode.or(Some(HostMode::Normal)),
+        None,
+    );
+    let conn_gen = controller.connection_generation();
+    controller.update_active_host_capabilities_if_current(conn_gen, Some(caps_a));
+
+    controller.register_pool_host(
+        host_b.clone(),
+        client_b.clone(),
+        ConnectionMode::Remote {
+            destination: "ops@remote-host-b".to_string(),
+            instance_id: "host-b-1".to_string(),
+            local_port: server_b.port,
+        },
+        Some(caps_b.clone()),
+        snap_b.host_mode.or(Some(HostMode::Normal)),
+        None,
+    );
+
+    let pool_entries = controller.pool_snapshot();
+    assert_eq!(pool_entries.len(), 2);
+    assert!(
+        pool_entries
+            .iter()
+            .any(|e| { e.host_id == host_a && e.status == HostConnectionStatus::Connected })
+    );
+    assert!(
+        pool_entries
+            .iter()
+            .any(|e| { e.host_id == host_b && e.status == HostConnectionStatus::Connected })
+    );
+
+    assert_eq!(
+        controller.check_host_action(&host_b, HostCapabilityAction::InteractiveSession),
+        ActionEligibility::Allowed
+    );
+    let worker_state = caps_b
+        .items
+        .get(CapabilityId::HostManagedCodingWorker.id())
+        .copied()
+        .expect("server reports host.managed_coding_worker");
+    match worker_state {
+        CapabilityState::Available => {
+            assert_eq!(
+                controller.check_host_action(&host_b, HostCapabilityAction::ManagedCodingWorker),
+                ActionEligibility::Allowed
+            );
+        }
+        CapabilityState::Unavailable { reason } => {
+            assert!(matches!(
+                controller.check_host_action(&host_b, HostCapabilityAction::ManagedCodingWorker),
+                ActionEligibility::Unavailable { ref reason_code, .. }
+                    if reason_code == reason.as_str()
+            ));
+            if cfg!(not(target_os = "linux")) {
+                assert_eq!(reason.as_str(), "unsupported_platform");
+            }
+        }
+    }
+    let mobile_qa_state = caps_b
+        .items
+        .get(CapabilityId::HostMobileQa.id())
+        .copied()
+        .expect("server reports host.mobile_qa");
+    match mobile_qa_state {
+        CapabilityState::Available => {
+            assert_eq!(
+                controller.check_host_action(&host_b, HostCapabilityAction::MobileQa),
+                ActionEligibility::Allowed
+            );
+        }
+        CapabilityState::Unavailable { reason } => {
+            assert!(matches!(
+                controller.check_host_action(&host_b, HostCapabilityAction::MobileQa),
+                ActionEligibility::Unavailable { ref reason_code, .. }
+                    if reason_code == reason.as_str()
+            ));
+        }
+    }
+
+    let (proj_a_status, proj_a_body) = http_json_request(
+        &server_a.base_url,
+        Some(&server_a.token),
+        "POST",
+        "/api/projects",
+        Some(&json!({
+            "id": "proj-host-a",
+            "name": "Host A Project",
+            "path": server_a.root_path().join("repo"),
+        })),
+    )
+    .expect("create project on host A");
+    assert_eq!(proj_a_status, 201, "create host A project: {proj_a_body}");
+
+    let (proj_b_status, proj_b_body) = http_json_request(
+        &server_b.base_url,
+        Some(&server_b.token),
+        "POST",
+        "/api/projects",
+        Some(&json!({
+            "id": "proj-host-b",
+            "name": "Host B Project",
+            "path": server_b.root_path().join("repo"),
+        })),
+    )
+    .expect("create project on host B");
+    assert_eq!(proj_b_status, 201, "create host B project: {proj_b_body}");
+
+    while ui_rx.try_recv().is_ok() {}
+
+    let submit_a = NewSessionSubmit {
+        project_id: Some("proj-host-a".to_string()),
+        provider: Some("claude".to_string()),
+        model: Some("claude-sonnet-4-6".to_string()),
+        effort: None,
+        account_id: None,
+        text: "hello host A via backend controller".to_string(),
+        attachments: Vec::new(),
+        work_key: Some("wk-host-a-1".to_string()),
+        issue: None,
+    };
+    let submit_b = NewSessionSubmit {
+        project_id: Some("proj-host-b".to_string()),
+        provider: Some("claude".to_string()),
+        model: Some("claude-sonnet-4-6".to_string()),
+        effort: None,
+        account_id: None,
+        text: "hello host B via backend controller".to_string(),
+        attachments: Vec::new(),
+        work_key: Some("wk-host-b-1".to_string()),
+        issue: None,
+    };
+
+    controller.start_session(submit_a);
+    controller.start_session_on_host(host_b.clone(), submit_b);
+
+    let recv_host_session_started = |rx: &async_channel::Receiver<BackendMsg>,
+                                     expected: &HostId| {
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for BackendMsg::HostSessionStarted"
+                );
+                let msg = tokio::time::timeout(remaining, rx.recv())
+                    .await
+                    .expect("HostSessionStarted recv timeout")
+                    .expect("ui channel open");
+                if let BackendMsg::HostSessionStarted { host_id, result } = msg {
+                    assert_eq!(&host_id, expected);
+                    return result;
+                }
+            }
+        })
+    };
+
+    let mut active_started = None;
+    let mut remote_started = None;
+    runtime.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while active_started.is_none() || remote_started.is_none() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for concurrent active+remote session starts"
+            );
+            let msg = tokio::time::timeout(remaining, ui_rx.recv())
+                .await
+                .expect("concurrent session start timeout")
+                .expect("ui channel open");
+            match msg {
+                BackendMsg::SessionStarted(res) => {
+                    active_started = Some(res.expect("host A start_session succeeds"));
+                }
+                BackendMsg::HostSessionStarted { host_id, result } => {
+                    assert_eq!(host_id, host_b);
+                    remote_started = Some(result.expect("host B start_session_on_host succeeds"));
+                }
+                _ => {}
+            }
+        }
+    });
+    assert!(matches!(
+        active_started,
+        Some(
+            StartSessionOutcome::Started { .. }
+                | StartSessionOutcome::Queued { .. }
+                | StartSessionOutcome::Joined { .. }
+        )
+    ));
+    assert!(matches!(
+        remote_started,
+        Some(
+            StartSessionOutcome::Started { .. }
+                | StartSessionOutcome::Queued { .. }
+                | StartSessionOutcome::Joined { .. }
+        )
+    ));
+
+    let (after_a, after_b) = runtime.block_on(async {
+        let (a, b) = tokio::join!(client_a.get_snapshot(), client_b.get_snapshot());
+        (a.expect("host A snapshot"), b.expect("host B snapshot"))
+    });
+    assert_eq!(after_a.sessions.len(), 1);
+    assert_eq!(after_b.sessions.len(), 1);
+    let session_id_a = after_a.sessions[0].id.clone();
+    let session_id_b = after_b.sessions[0].id.clone();
+    assert_ne!(session_id_a, session_id_b);
+    assert!(after_a.projects.iter().any(|p| p.id == "proj-host-a"));
+    assert!(!after_a.projects.iter().any(|p| p.id == "proj-host-b"));
+    assert!(!after_a.sessions.iter().any(|s| s.id == session_id_b));
+    assert!(after_b.projects.iter().any(|p| p.id == "proj-host-b"));
+    assert!(!after_b.projects.iter().any(|p| p.id == "proj-host-a"));
+    assert!(!after_b.sessions.iter().any(|s| s.id == session_id_a));
+
+    controller.update_pool_host_mode(&host_b, HostMode::Quarantine);
+    controller.start_session_on_host(
+        host_b.clone(),
+        NewSessionSubmit {
+            project_id: Some("proj-host-b".to_string()),
+            provider: Some("claude".to_string()),
+            model: Some("claude-sonnet-4-6".to_string()),
+            effort: None,
+            account_id: None,
+            text: "must be blocked in quarantine".to_string(),
+            attachments: Vec::new(),
+            work_key: None,
+            issue: None,
+        },
+    );
+    let quarantine_err = recv_host_session_started(&ui_rx, &host_b)
+        .expect_err("quarantine mode must fail closed before HTTP dispatch");
+    assert!(
+        quarantine_err.contains("host_quarantine"),
+        "expected host_quarantine error, got: {quarantine_err}"
+    );
+
+    controller.update_pool_host_mode(&host_b, HostMode::BootHold);
+    controller.start_session_on_host(
+        host_b.clone(),
+        NewSessionSubmit {
+            project_id: Some("proj-host-b".to_string()),
+            provider: Some("claude".to_string()),
+            model: Some("claude-sonnet-4-6".to_string()),
+            effort: None,
+            account_id: None,
+            text: "must be blocked in boot-hold".to_string(),
+            attachments: Vec::new(),
+            work_key: None,
+            issue: None,
+        },
+    );
+    let boot_hold_err = recv_host_session_started(&ui_rx, &host_b)
+        .expect_err("boot-hold mode must fail closed before HTTP dispatch");
+    assert!(
+        boot_hold_err.contains("host_boot_hold"),
+        "expected host_boot_hold error, got: {boot_hold_err}"
+    );
+
+    let snap_b_after_protected = runtime.block_on(async {
+        client_b
+            .get_snapshot()
+            .await
+            .expect("host B snapshot after protected mode rejections")
+    });
+    assert_eq!(snap_b_after_protected.sessions.len(), 1);
+    controller.update_pool_host_mode(&host_b, HostMode::Normal);
+
+    server_b.stop_process();
+    controller.disconnect_pool_host(&host_b, Some("remote host B stopped".to_string()));
+    assert_eq!(
+        controller
+            .prepare_host_dispatch(&host_b, HostCapabilityAction::InteractiveSession)
+            .unwrap_err(),
+        HostDispatchError::HostDisconnected {
+            host_id: host_b.clone(),
+            exit_code: Some(REMOTE_DISCONNECT_EXIT_CODE),
+            reason: "remote host B stopped".to_string(),
+        }
+    );
+    controller.start_session_on_host(
+        host_b.clone(),
+        NewSessionSubmit {
+            project_id: Some("proj-host-b".to_string()),
+            provider: Some("claude".to_string()),
+            model: Some("claude-sonnet-4-6".to_string()),
+            effort: None,
+            account_id: None,
+            text: "must fail with exit 75 and never fall back to host A".to_string(),
+            attachments: Vec::new(),
+            work_key: None,
+            issue: None,
+        },
+    );
+    let disconnect_err = recv_host_session_started(&ui_rx, &host_b)
+        .expect_err("disconnected remote host must reject session start");
+    assert!(
+        disconnect_err.contains("exit 75"),
+        "expected exit 75 in disconnect error, got: {disconnect_err}"
+    );
+
+    let host_a_during_disconnect = runtime.block_on(async {
+        controller
+            .prepare_host_dispatch(&host_a, HostCapabilityAction::InteractiveSession)
+            .expect("host A remains healthy while host B is down")
+            .get_snapshot()
+            .await
+            .expect("host A snapshot while host B is down")
+    });
+    assert_eq!(host_a_during_disconnect.sessions.len(), 1);
+    assert_eq!(host_a_during_disconnect.sessions[0].id, session_id_a);
+
+    server_b
+        .restart()
+        .expect("restart host B on same home directory");
+    let client_b_restarted = DeskClient::new(
+        DeskConfig::new(server_b.base_url.clone(), server_b.token.clone())
+            .expect("cfg B after restart"),
+    )
+    .expect("client B after restart");
+    let snap_b_restarted = runtime.block_on(async {
+        client_b_restarted
+            .get_snapshot()
+            .await
+            .expect("host B snapshot after same-home restart")
+    });
+    assert!(
+        snap_b_restarted
+            .sessions
+            .iter()
+            .any(|s| s.id == session_id_b),
+        "restarted host B must retain original session from same SQLite home"
+    );
+    let caps_b_restarted = snap_b_restarted
+        .capabilities
+        .clone()
+        .expect("restarted host B capabilities");
+    assert_eq!(caps_b_restarted.ssh_attach_enabled, Some(true));
+
+    controller.register_pool_host(
+        host_b.clone(),
+        client_b_restarted.clone(),
+        ConnectionMode::Remote {
+            destination: "ops@remote-host-b".to_string(),
+            instance_id: "host-b-1".to_string(),
+            local_port: server_b.port,
+        },
+        Some(caps_b_restarted),
+        snap_b_restarted.host_mode.or(Some(HostMode::Normal)),
+        None,
+    );
+
+    controller.start_session_on_host(
+        host_b.clone(),
+        NewSessionSubmit {
+            project_id: Some("proj-host-b".to_string()),
+            provider: Some("claude".to_string()),
+            model: Some("claude-sonnet-4-6".to_string()),
+            effort: None,
+            account_id: None,
+            text: "post-restart session on host B".to_string(),
+            attachments: Vec::new(),
+            work_key: Some("wk-host-b-2".to_string()),
+            issue: None,
+        },
+    );
+    let post_restart_id = match recv_host_session_started(&ui_rx, &host_b)
+        .expect("post-restart start_session on host B succeeds")
+    {
+        StartSessionOutcome::Started { session_id, .. }
+        | StartSessionOutcome::Queued { session_id, .. }
+        | StartSessionOutcome::Joined { session_id } => session_id,
+        other => panic!("unexpected post-restart outcome: {other:?}"),
+    };
+
+    let (final_a, final_b) = runtime.block_on(async {
+        let client_a_live = controller
+            .prepare_host_dispatch(&host_a, HostCapabilityAction::InteractiveSession)
+            .expect("host A still connected after host B restart");
+        let client_b_live = controller
+            .prepare_host_dispatch(&host_b, HostCapabilityAction::InteractiveSession)
+            .expect("host B connected after restart");
+        let (a, b) = tokio::join!(client_a_live.get_snapshot(), client_b_live.get_snapshot());
+        (
+            a.expect("final host A snapshot"),
+            b.expect("final host B snapshot"),
+        )
+    });
+
+    assert_eq!(final_a.sessions.len(), 1);
+    assert!(final_a.sessions.iter().any(|s| s.id == session_id_a));
+    assert!(!final_a.sessions.iter().any(|s| s.id == post_restart_id));
+
+    assert_eq!(final_b.sessions.len(), 2);
+    assert!(final_b.sessions.iter().any(|s| s.id == session_id_b));
+    assert!(final_b.sessions.iter().any(|s| s.id == post_restart_id));
+    assert!(!final_b.sessions.iter().any(|s| s.id == session_id_a));
+
+    controller.shutdown();
+    println!(
+        "MULTI_HOST_POOL_E2E_PASS hostA_sessions={} hostB_sessions_after_restart={}",
+        final_a.sessions.len(),
+        final_b.sessions.len()
+    );
 }

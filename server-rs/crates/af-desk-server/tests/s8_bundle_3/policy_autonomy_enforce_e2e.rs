@@ -933,11 +933,48 @@ async fn blackbox_nodes_owner_unattended_and_parent_caps_enforce_p2_p9() {
     assert_eq!(st, StatusCode::OK);
 
     let mobile_token = fx.pair_mobile_standard().await;
+    let init_fork_git = |dir: &Path| {
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@localhost"],
+            vec!["config", "user.name", "Test"],
+            vec!["commit", "--allow-empty", "-m", "init"],
+        ] {
+            let out = af_desk_server::git_env::git_std_command()
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    };
+    init_fork_git(&fx.repo);
+    let (st, sup_proj) = fx
+        .req(
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "Sup Fork Repo",
+                "path": fx.repo.display().to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sup_proj}");
+    let sup_project_id = sup_proj["project"]["id"]
+        .as_str()
+        .or_else(|| sup_proj["id"].as_str())
+        .expect("sup project id");
     let (st, sup_parent) = fx
         .req(
             Method::POST,
             "/api/sessions",
             Some(json!({
+                "projectId": sup_project_id,
+                "role": "agent",
                 "provider": "claude",
                 "autonomy": "supervised",
                 "cwd": fx.repo.display().to_string(),
@@ -2901,6 +2938,23 @@ async fn mobile_provider_binding_update_narrows_bound_bots_like_the_switch_route
 #[tokio::test]
 async fn session_effective_autonomy_exposed_across_http_without_mutating_stored_autonomy() {
     let fx = AutonomyPolicyFx::start().await;
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "test@localhost"],
+        vec!["config", "user.name", "Test"],
+        vec!["commit", "--allow-empty", "-m", "init"],
+    ] {
+        let out = af_desk_server::git_env::git_std_command()
+            .current_dir(&fx.repo)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     fs::write(
         fx.root.join("data/settings.json"),
         serde_json::to_string(&json!({

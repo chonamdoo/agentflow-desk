@@ -144,18 +144,22 @@ public final class LiveReviewConfigClient: ReviewConfigClientProtocol, Sendable 
                 )
             }
 
-            let accountsDto = try? await api.get(
-                baseURL: context.profile.baseURL,
-                path: "/api/provider-accounts",
-                bearerToken: context.token
-            ) as ReviewProviderAccountsResponseDTO
+            let accountsDto = try await OptionalRead.value {
+                try await api.get(
+                    baseURL: context.profile.baseURL,
+                    path: "/api/provider-accounts",
+                    bearerToken: context.token
+                ) as ReviewProviderAccountsResponseDTO
+            }
             try await profileStore.verifyContextActive(context)
 
-            let limitsDto = try? await api.get(
-                baseURL: context.profile.baseURL,
-                path: "/api/usage/limits",
-                bearerToken: context.token
-            ) as UsageLimitsDTO
+            let limitsDto = try await OptionalRead.value {
+                try await api.get(
+                    baseURL: context.profile.baseURL,
+                    path: "/api/usage/limits",
+                    bearerToken: context.token
+                ) as UsageLimitsDTO
+            }
             try await profileStore.verifyContextActive(context)
 
             let formatter = ISO8601DateFormatter()

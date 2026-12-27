@@ -39,6 +39,7 @@ pub enum PolicyDenyReason {
     ProtectedPath,
     #[serde(rename = "capability_unavailable")]
     ReadOnlyUnavailable,
+    OwnerAutonomyCapReadOnly,
 }
 
 impl PolicyDenyReason {
@@ -57,6 +58,7 @@ impl PolicyDenyReason {
             Self::AccountUnavailable => "account_unavailable",
             Self::ProtectedPath => "protected_path",
             Self::ReadOnlyUnavailable => "capability_unavailable",
+            Self::OwnerAutonomyCapReadOnly => "owner_autonomy_cap_read_only",
         }
     }
 
@@ -66,7 +68,8 @@ impl PolicyDenyReason {
             | Self::ProtectedPath
             | Self::CredentialForwardingForbidden
             | Self::CompletionSpoofingForbidden
-            | Self::PermissionEscalationDenied => Some(403),
+            | Self::PermissionEscalationDenied
+            | Self::OwnerAutonomyCapReadOnly => Some(403),
             Self::HostBootHold
             | Self::ScopePaused
             | Self::ProjectPaused

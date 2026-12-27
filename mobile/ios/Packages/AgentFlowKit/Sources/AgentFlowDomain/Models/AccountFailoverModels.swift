@@ -557,6 +557,7 @@ public enum AccountFailoverIntent: Sendable, Equatable {
     case load, dismissFailoverToast, dismissLimitNotice, dismissShellError, resetForConnectionChange
     case loaded(AccountFailoverSnapshot, generation: Int, startEpoch: Int)
     case loadFailed(String, generation: Int)
+    case loadCancelled(generation: Int)
     case selectConversationAccount(provider: ProviderId, accountId: String)
     case receivedRealtime(DeskFailoverRealtimeEvent)
 }
@@ -597,6 +598,11 @@ public struct AccountFailoverReducer: MviReducer {
             next.isLoading = false
             next.errorMessage = nil
             next.providerErrors = [:]
+            next.rebuildSlice()
+            return ReduceResult(state: next)
+        case .loadCancelled(let gen):
+            guard gen == next.loadGeneration else { return ReduceResult(state: next) }
+            next.isLoading = false
             next.rebuildSlice()
             return ReduceResult(state: next)
         case .loadFailed(let message, let gen):

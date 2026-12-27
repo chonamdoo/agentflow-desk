@@ -1447,7 +1447,7 @@ fn typed_triggers_select_server_skill_and_room_member_without_starting_a_run() {
         .block_on(client.list_global_slash_commands(None))
         .expect("server slash commands");
     let (range, query) = extract_slash_command_query("/", 1).expect("slash query");
-    let items = build_slash_suggestions(&commands, &query, None, None, false);
+    let items = build_slash_suggestions(&commands, &query, None, None, false, false);
     let skill = items
         .iter()
         .find(|item| item.name == "composer-review")
@@ -1611,7 +1611,15 @@ fn refused_new_session_shows_the_words_the_server_sent() {
 
     let (tx, rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(runtime.clone(), tx));
-    backend.connect_client(client.clone());
+    backend.connect_client_with_host_state(
+        client.clone(),
+        crate::backend::ConnectionMode::Local {
+            is_standalone: false,
+            identity: None,
+        },
+        Some(desk_protocol::HostMode::Normal),
+        None,
+    );
     backend.start_session(NewSessionSubmit {
         project_id: None,
         provider: None,

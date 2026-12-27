@@ -12,6 +12,10 @@ private struct StubComposerUsageRepository: ComposerUsageRepository {
 final class ComposerDirectoryQueryTests: XCTestCase {
     private typealias Query = ComposerDirectoryQuery
 
+    private func skills(_ names: [String]) -> [ComposerDirectoryEntry] {
+        names.map { ComposerDirectoryEntry(name: $0, kind: .skill) }
+    }
+
     func testExplicitSkillPreservesAnExistingMessage() {
         let draft = "첫 줄\n둘째 줄"
         XCTAssertEqual(Query.active(in: draft, choosingSkill: true), .skill(""))
@@ -60,35 +64,35 @@ final class ComposerDirectoryQueryTests: XCTestCase {
 
         if state.begin(requestA, scope: scopeA) {
             fetchCount += 1
-            state.finish(["review", "plan"], for: requestA)
+            state.finish(skills(["review", "plan"]), for: requestA)
         }
         XCTAssertEqual(fetchCount, 1)
-        XCTAssertEqual(state.names, ["review", "plan"])
+        XCTAssertEqual(state.entries, skills(["review", "plan"]))
         XCTAssertEqual(state.loaded, requestA)
 
         XCTAssertFalse(state.begin(nil, scope: scopeA))
-        XCTAssertTrue(state.names.isEmpty)
+        XCTAssertTrue(state.entries.isEmpty)
 
         XCTAssertTrue(state.begin(requestA, scope: scopeA))
-        XCTAssertEqual(state.names, ["review", "plan"])
+        XCTAssertEqual(state.entries, skills(["review", "plan"]))
         XCTAssertEqual(state.loaded, requestA)
         fetchCount += 1
-        state.finish(["review", "plan", "ship"], for: requestA)
+        state.finish(skills(["review", "plan", "ship"]), for: requestA)
         XCTAssertEqual(fetchCount, 2)
-        XCTAssertEqual(state.names, ["review", "plan", "ship"])
+        XCTAssertEqual(state.entries, skills(["review", "plan", "ship"]))
         XCTAssertEqual(state.loaded, requestA)
 
         state.syncScope(scopeRelogin)
-        XCTAssertTrue(state.names.isEmpty)
+        XCTAssertTrue(state.entries.isEmpty)
         XCTAssertNil(state.loaded)
-        state.finish(["stale-a"], for: requestA)
-        XCTAssertTrue(state.names.isEmpty)
+        state.finish(skills(["stale-a"]), for: requestA)
+        XCTAssertTrue(state.entries.isEmpty)
 
         let expiredSource = ComposerUsageSource(profile: hostA, repository: StubComposerUsageRepository(), workspace: nil, generation: 2)
         let expiredScope = ComposerDirectorySuggestions.cacheScope(for: expiredSource)
         XCTAssertNil(expiredScope)
         state.syncScope(expiredScope)
-        XCTAssertTrue(state.names.isEmpty)
+        XCTAssertTrue(state.entries.isEmpty)
         XCTAssertNil(state.loaded)
 
         let requestRelogin = ComposerDirectorySuggestions.Request(
@@ -99,11 +103,11 @@ final class ComposerDirectoryQueryTests: XCTestCase {
             retry: 0
         )
         XCTAssertTrue(state.begin(requestRelogin, scope: scopeRelogin))
-        XCTAssertTrue(state.names.isEmpty)
+        XCTAssertTrue(state.entries.isEmpty)
         fetchCount += 1
-        state.finish(["deploy"], for: requestRelogin)
+        state.finish(skills(["deploy"]), for: requestRelogin)
         XCTAssertEqual(fetchCount, 3)
-        XCTAssertEqual(state.names, ["deploy"])
+        XCTAssertEqual(state.entries, skills(["deploy"]))
 
         let requestB = ComposerDirectorySuggestions.Request(
             target: .project("proj-1"),
@@ -113,10 +117,10 @@ final class ComposerDirectoryQueryTests: XCTestCase {
             retry: 0
         )
         XCTAssertTrue(state.begin(requestB, scope: scopeB))
-        XCTAssertTrue(state.names.isEmpty)
+        XCTAssertTrue(state.entries.isEmpty)
         fetchCount += 1
-        state.finish(["other-host"], for: requestB)
+        state.finish(skills(["other-host"]), for: requestB)
         XCTAssertEqual(fetchCount, 4)
-        XCTAssertEqual(state.names, ["other-host"])
+        XCTAssertEqual(state.entries, skills(["other-host"]))
     }
 }

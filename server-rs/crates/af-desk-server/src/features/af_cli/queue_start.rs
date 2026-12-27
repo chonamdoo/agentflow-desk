@@ -261,6 +261,8 @@ impl QueueRound {
         let path = project.path.clone();
         let start = start.clone();
         tokio::task::spawn_blocking(move || {
+            let permission = pm_slice_permission(&db, start.origin.as_deref());
+            let attended = matches!(permission, StartPermission::Open);
             let is_refused = recorded_providers(&start.start_args)
                 .iter()
                 .any(|provider| {
@@ -273,13 +275,17 @@ impl QueueRound {
                         explicit_provider: provider.as_deref(),
                         explicit_model: None,
                         write_target: Some(&path),
+                        autonomy: crate::policy_shadow::AfStartAutonomy {
+                            requested: af_protocol::policy::AutonomyLevel::WorkspaceAuto,
+                            attended,
+                        },
                     })
                     .is_err()
                 });
             if is_refused {
                 return StartPermission::Blocked;
             }
-            pm_slice_permission(&db, start.origin.as_deref())
+            permission
         })
         .await
         .unwrap_or(StartPermission::Blocked)

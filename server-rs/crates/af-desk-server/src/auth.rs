@@ -1303,6 +1303,7 @@ pub fn is_cds_denied_path_with_flags(
         || matches_path_prefix(path, "/api/bots/backups")
         || matches_path_prefix(path, "/api/studios/backup")
         || matches_path_prefix(path, "/api/lsp")
+        || matches_path_prefix(path, "/api/diagnostics/harness")
         || matches_path_prefix(path, "/api/updates/deployment")
         || is_provider_update_path(path)
     {
@@ -2421,6 +2422,21 @@ mod cds_denied_path_tests {
             assert!(is_cds_denied_path(
                 &Method::POST,
                 "/api/mcp-marketplace/installs/inst-1/test",
+                scope
+            ));
+            assert!(is_cds_denied_path(
+                &Method::PUT,
+                "/api/mcp-marketplace/installs/inst-1/oauth/token",
+                scope
+            ));
+            assert!(is_cds_denied_path(
+                &Method::POST,
+                "/api/mcp-marketplace/installs/inst-1/oauth/token",
+                scope
+            ));
+            assert!(is_cds_denied_path(
+                &Method::POST,
+                "/api/mcp-marketplace/installs/inst-1/oauth/refresh",
                 scope
             ));
             assert!(is_cds_denied_path(

@@ -51,9 +51,9 @@ fn floor_char_boundary(text: &str, idx: usize) -> usize {
     i
 }
 
-/// Parses a leading `/btw` or `/side` command at prompt start.
+/// Parses a leading `/btw` or `/side` command at prompt start (ignoring leading whitespace).
 pub fn parse_side_chat_draft(text: &str) -> Option<ParsedSideChatDraft> {
-    let rest = text.strip_prefix('/')?;
+    let rest = text.trim_start().strip_prefix('/')?;
     let mut token_end = 0usize;
     for (idx, ch) in rest.char_indices() {
         if ch.is_whitespace() {
@@ -162,18 +162,26 @@ pub fn build_slash_suggestions(
     side_chat_disabled_reason: Option<&str>,
     compact_disabled_reason: Option<&str>,
     include_compact: bool,
+    workflow_btw_priority: bool,
 ) -> Vec<SlashSuggestion> {
+    let (btw_description, btw_disabled_reason) = if workflow_btw_priority {
+        ("현재 워크플로우 진행 상태와 막힌 지점을 조회합니다", None)
+    } else {
+        (
+            "메인 스레드를 바꾸지 않고 읽기 전용으로 빠르게 질문합니다",
+            side_chat_disabled_reason.map(ToString::to_string),
+        )
+    };
     let mut host_entries: Vec<SlashSuggestion> = vec![
         to_suggestion(
             SlashCommand {
                 name: "btw".to_string(),
-                description: "메인 스레드를 바꾸지 않고 읽기 전용으로 빠르게 질문합니다"
-                    .to_string(),
+                description: btw_description.to_string(),
                 kind: SlashCommandKind::Command,
                 provider: None,
                 argument_hint: Some("<질문>".to_string()),
             },
-            side_chat_disabled_reason.map(ToString::to_string),
+            btw_disabled_reason,
         ),
         to_suggestion(
             SlashCommand {
@@ -475,6 +483,20 @@ mod tests {
                 question: String::new(),
             })
         );
+        assert_eq!(
+            parse_side_chat_draft(" /btw leading question"),
+            Some(ParsedSideChatDraft {
+                command: SideChatVerb::Btw,
+                question: "leading question".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_side_chat_draft("\t/side check"),
+            Some(ParsedSideChatDraft {
+                command: SideChatVerb::Side,
+                question: "check".to_string(),
+            })
+        );
         assert_eq!(parse_side_chat_draft("/btween"), None);
         assert_eq!(parse_side_chat_draft("explain /btw"), None);
         assert!(is_compact_draft("/compact"));
@@ -515,6 +537,7 @@ mod tests {
             Some(SIDE_CHAT_NEEDS_REPLY_REASON_KO),
             None,
             true,
+            false,
         );
         let labels: Vec<&str> = all.iter().map(|s| s.label.as_str()).collect();
         assert_eq!(
@@ -533,7 +556,27 @@ mod tests {
         );
         assert_eq!(all[2].disabled_reason, None);
 
-        let skill_only = build_slash_suggestions(&server, "skill:react", None, None, true);
+        let workflow_all = build_slash_suggestions(
+            &server,
+            "",
+            Some(SIDE_CHAT_NEEDS_REPLY_REASON_KO),
+            None,
+            true,
+            true,
+        );
+        assert_eq!(workflow_all[0].label, "/btw");
+        assert_eq!(workflow_all[0].disabled_reason, None);
+        assert_eq!(
+            workflow_all[0].description,
+            "현재 워크플로우 진행 상태와 막힌 지점을 조회합니다"
+        );
+        assert_eq!(workflow_all[1].label, "/side");
+        assert_eq!(
+            workflow_all[1].disabled_reason.as_deref(),
+            Some(SIDE_CHAT_NEEDS_REPLY_REASON_KO)
+        );
+
+        let skill_only = build_slash_suggestions(&server, "skill:react", None, None, true, false);
         assert_eq!(skill_only.len(), 1);
         assert_eq!(skill_only[0].insert, "/skill:react-best-practices");
 

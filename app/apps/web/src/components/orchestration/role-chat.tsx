@@ -666,6 +666,7 @@ export function StartComposer({
           <div className="message-options message-role-options flex flex-nowrap items-center justify-end gap-1.5">
             <ModelPicker
               providers={enabledProviders}
+              requireReadOnly
               accounts={role === "pm" && projectId ? undefined : []}
               align="end"
               disabled={modelLocked}
