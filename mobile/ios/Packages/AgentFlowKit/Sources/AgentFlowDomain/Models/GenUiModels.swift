@@ -479,9 +479,7 @@ public enum A2UiSurfaceValidator {
         return composed
     }
 
-    private static func composedCard(
-        _ surface: A2UiSurface, id: String, agentName: String, isSubmitted: Bool = false
-    ) -> GenUiBlock {
+    private static func composedCard(_ surface: A2UiSurface, id: String, agentName: String) -> GenUiBlock {
         func plain(_ text: String) -> GenUiBlock {
             GenUiBlock(id: id, rawKind: GenUiBlock.textKind, agentName: agentName, title: "", plainTextFallback: text, isSubmitted: true)
         }
@@ -489,15 +487,42 @@ public enum A2UiSurfaceValidator {
         case .refused: return plain(A2UiCardPolicy.refusalText)
         case .textOnly(let text): return plain(text)
         case .render:
+            var card = surface
+            if let picker = loneMultiplePicker(in: surface) {
+                guard A2UiCardDocument.hasUsableChoices(picker, model: surface.dataModel) else {
+                    return plain(collectFallback(surface))
+                }
+                card = requiring(picker, in: surface)
+            }
             return GenUiBlock(
                 id: id, rawKind: GenUiBlock.cardKind, agentName: agentName, title: "",
-                plainTextFallback: collectFallback(surface), isSubmitted: isSubmitted, card: surface
+                plainTextFallback: collectFallback(surface), card: card
             )
         }
     }
 
+    private static func loneMultiplePicker(in surface: A2UiSurface) -> A2UiComponentNode? {
+        let inputs = surface.components.filter(A2UiCardPolicy.isInput)
+        let buttons = surface.components.filter { $0.component == "Button" }
+        guard inputs.count == 1, let picker = inputs.first, picker.component == "ChoicePicker",
+              buttons.count == 1, A2UiCardDocument.actionName(buttons[0]) == "choice.submit",
+              A2UiCardDocument.isMultipleChoice(picker, model: surface.dataModel) else { return nil }
+        return picker
+    }
+
+    private static func requiring(_ picker: A2UiComponentNode, in surface: A2UiSurface) -> A2UiSurface {
+        let required = A2UiComponentNode(
+            id: picker.id, component: picker.component, child: picker.child, children: picker.children,
+            props: picker.props.merging(["required": .bool(true)]) { _, new in new }
+        )
+        return A2UiSurface(
+            surfaceId: surface.surfaceId, root: surface.root, kindHint: surface.kindHint,
+            components: surface.components.map { $0.id == picker.id ? required : $0 }, dataModel: surface.dataModel
+        )
+    }
+
     private static func multipleChoiceCard(
-        title: String, options: [GenUiOption], surface: A2UiSurface, agentName: String, isSubmitted: Bool
+        title: String, options: [GenUiOption], surface: A2UiSurface, agentName: String
     ) -> GenUiBlock {
         let original = composedCard(surface, id: surface.surfaceId, agentName: agentName)
         guard original.card != nil else { return original }
@@ -515,11 +540,10 @@ public enum A2UiSurfaceValidator {
             ]),
             A2UiComponentNode(id: "send", component: "Button", props: [
                 "text": .string("선택"),
-                "enabled": .object(["@call": .string("required"), "args": .object(["value": selected])]),
                 "action": .object(["event": .object(["name": .string("choice.submit")])])
             ])
         ], dataModel: ["selected": .array(options.filter(\.selected).map { .string($0.id) })])
-        return composedCard(composed, id: surface.surfaceId, agentName: agentName, isSubmitted: isSubmitted)
+        return composedCard(composed, id: surface.surfaceId, agentName: agentName)
     }
 
     private static func children(of node: A2UiComponentNode, byId: [String: A2UiComponentNode]) -> [A2UiComponentNode] {
@@ -615,7 +639,8 @@ public enum A2UiSurfaceValidator {
             return relabel(form, title: title, submitLabel: label)
         }
         guard controls.count == 1, let picker = controls.first, picker.component == "ChoicePicker" else { return invalid }
-        guard !A2UiCardDocument.isMultipleChoice(picker, model: surface.dataModel) else {
+        if A2UiCardDocument.isMultipleChoice(picker, model: surface.dataModel) {
+            guard A2UiCardDocument.hasUsableChoices(picker, model: surface.dataModel) else { return invalid }
             return .valid(composedCard(surface, id: surface.surfaceId, agentName: agentName))
         }
         guard case .array(let raw)? = picker.props["options"], !raw.isEmpty else { return invalid }
@@ -689,7 +714,7 @@ public enum A2UiSurfaceValidator {
                     if itemTitle.isEmpty { itemTitle = nodeText(rc, model: surface.dataModel) }
                     else if itemSub.isEmpty { itemSub = nodeText(rc, model: surface.dataModel) }
                 case "ChoicePicker":
-                    if A2UiCardDocument.isMultipleChoice(rc, model: surface.dataModel) {
+                    if session, A2UiCardDocument.isMultipleChoice(rc, model: surface.dataModel) {
                         guard rc.props["options"] == nil else { return nil }
                         isMultiple = true
                     }
@@ -711,9 +736,7 @@ public enum A2UiSurfaceValidator {
         }
         let heading = title.isEmpty ? "선택 목록" : title
         if isMultiple {
-            return multipleChoiceCard(
-                title: heading, options: options, surface: surface, agentName: agentName, isSubmitted: isSubmitted && !session
-            )
+            return multipleChoiceCard(title: heading, options: options, surface: surface, agentName: agentName)
         }
         return GenUiBlock(
             id: surface.surfaceId,

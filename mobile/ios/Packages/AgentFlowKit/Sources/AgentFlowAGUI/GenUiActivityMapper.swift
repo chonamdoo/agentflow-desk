@@ -102,7 +102,7 @@ public enum GenUiActivityMapper {
             return (.valid(refused), replayed)
         }
         guard !replayed, case .valid(let flat) = result else { return (result, replayed) }
-        if session && !flat.isSubmitted { return (result, false) }
+        if session && !flat.isSubmitted || flat.rawKind == GenUiBlock.textKind { return (result, false) }
         let labeled = A2UiSurfaceValidator.relabel(
             flat, title: string(content["title"]), submitLabel: string(content["submitLabel"])
         )
@@ -546,7 +546,8 @@ public enum GenUiActivityMapper {
         )
         let result = A2UiSurfaceValidator.validate(submittable, agentName: agentName, isSubmitted: isSubmitted, session: session)
         if case .valid(let block) = result, let declared = surface.kindHint, declared != block.rawKind {
-            guard block.card != nil, declared == GenUiAllowedKind.choiceList.rawValue else { return nil }
+            guard declared == GenUiAllowedKind.choiceList.rawValue,
+                  block.card != nil || block.rawKind == GenUiBlock.textKind else { return nil }
         }
         return result
     }

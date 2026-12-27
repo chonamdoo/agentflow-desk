@@ -120,6 +120,7 @@ public enum A2UiCardDocument {
     public static let replyActions: Set<String> = ["choice.submit", "form.submit", "card.reply"]
     public static let blockedButtonLabel = "보낼 수 없는 말이에요"
     private static let depthLimit = 16
+    private static let checkLimit = 32
 
     public static func model(of surface: A2UiSurface, edits: [String: A2UiValue]) -> [String: A2UiValue] {
         var model = surface.dataModel
@@ -168,11 +169,9 @@ public enum A2UiCardDocument {
             if A2UiCardPolicy.isSecretInput(node, model: model) {
                 return .text(id: node.id, value: A2UiCardPolicy.refusalText, variant: "caption")
             }
-            var key = "#\(node.id)"
-            if case .object(let binding)? = node.props["value"], case .string(let path)? = binding["@path"] { key = path }
-            let value = edits[key] ?? A2UiExpression.evaluate(node.props["value"], model: model)
             return .input(A2UiCardInput(
-                id: node.id, key: key, label: text("label"), placeholder: text("placeholder"), kind: kind, value: value
+                id: node.id, key: inputKey(node), label: text("label"), placeholder: text("placeholder"), kind: kind,
+                value: inputValue(node, model: model, edits: edits)
             ))
         }
         switch node.component {
@@ -204,15 +203,7 @@ public enum A2UiCardDocument {
             let step = A2UiExpression.number(node.props["step"], model: model) ?? 1
             return input(.slider(minimum: minimum, maximum: max(declared, minimum + 1), step: step > 0 ? step : 1))
         case "ChoicePicker":
-            var options: [A2UiCardChoice] = []
-            if case .array(let raw)? = node.props["options"] {
-                for case .object(let option) in raw {
-                    let optionId = A2UiExpression.text(option["id"] ?? option["value"], model: model)
-                    let label = A2UiExpression.text(option["label"], model: model)
-                    if !optionId.isEmpty { options.append(A2UiCardChoice(id: optionId, label: label.isEmpty ? optionId : label)) }
-                }
-            }
-            return input(.choice(options: options, multiple: isMultipleChoice(node, model: model)))
+            return input(.choice(options: choices(of: node, model: model), multiple: isMultipleChoice(node, model: model)))
         case "DateTimeInput":
             let date = A2UiExpression.flag(node.props["enableDate"], model: model) ?? true
             let time = A2UiExpression.flag(node.props["enableTime"], model: model) ?? false
@@ -220,15 +211,13 @@ public enum A2UiCardDocument {
         case "Button":
             let texts = buttonTexts(node, nodes: nodes, model: model)
             let isBlocked = isBlockedButton(texts)
-            var enabled = A2UiExpression.flag(node.props["enabled"], model: model) ?? (node.props["enabled"] == nil)
-            if case .array(let checks)? = node.props["checks"] {
-                for case .object(let check) in checks where A2UiExpression.flag(check["condition"], model: model) != true {
-                    enabled = false
-                }
+            let enabled = A2UiExpression.flag(node.props["enabled"], model: model) ?? (node.props["enabled"] == nil)
+            let isReady = enabled && passesChecks(node, model: model) && nodes.values.allSatisfy {
+                !A2UiCardPolicy.isInput($0) || (isAnswered($0, model: model, edits: edits) && passesChecks($0, model: model))
             }
             return .button(A2UiCardButton(
                 id: id, label: isBlocked ? blockedButtonLabel : texts.joined(separator: " "),
-                isEnabled: enabled && !isBlocked && actionName(node) != nil
+                isEnabled: isReady && !isBlocked && actionName(node) != nil
                     && !nodes.values.contains { A2UiCardPolicy.isSecretInput($0, model: model) },
                 isPrimary: text("variant") == "primary"
             ))
@@ -238,8 +227,68 @@ public enum A2UiCardDocument {
     }
 
     static func isMultipleChoice(_ node: A2UiComponentNode, model: [String: A2UiValue]) -> Bool {
-        if case .array? = A2UiExpression.evaluate(node.props["value"] ?? node.props["selected"], model: model) { return true }
+        if case .array? = A2UiExpression.evaluate(boundValue(node), model: model) { return true }
         return A2UiExpression.text(node.props["variant"], model: model).lowercased().hasPrefix("multiple")
+    }
+
+    static func hasUsableChoices(_ node: A2UiComponentNode, model: [String: A2UiValue]) -> Bool {
+        guard case .array(let raw)? = node.props["options"], !raw.isEmpty else { return false }
+        let options = choices(of: node, model: model)
+        func isDistinct(_ texts: [String]) -> Bool {
+            let trimmed = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            return !trimmed.contains("") && Set(trimmed).count == raw.count
+        }
+        return options.count == raw.count && isDistinct(options.map(\.id)) && isDistinct(options.map(\.label))
+    }
+
+    private static func choices(of node: A2UiComponentNode, model: [String: A2UiValue]) -> [A2UiCardChoice] {
+        guard case .array(let raw)? = node.props["options"] else { return [] }
+        return raw.compactMap { item in
+            guard case .object(let option) = item else { return nil }
+            let optionId = A2UiExpression.text(option["id"] ?? option["value"], model: model)
+            let label = A2UiExpression.text(option["label"], model: model)
+            return optionId.isEmpty ? nil : A2UiCardChoice(id: optionId, label: label.isEmpty ? optionId : label)
+        }
+    }
+
+    private static func boundValue(_ node: A2UiComponentNode) -> A2UiValue? {
+        node.props["value"] ?? (node.component == "ChoicePicker" ? node.props["selected"] : nil)
+    }
+
+    private static func inputKey(_ node: A2UiComponentNode) -> String {
+        guard case .object(let binding)? = boundValue(node), case .string(let path)? = binding["@path"] else { return "#\(node.id)" }
+        return path
+    }
+
+    private static func inputValue(
+        _ node: A2UiComponentNode, model: [String: A2UiValue], edits: [String: A2UiValue]
+    ) -> A2UiValue? {
+        edits[inputKey(node)] ?? A2UiExpression.evaluate(boundValue(node), model: model)
+    }
+
+    private static func isAnswered(
+        _ node: A2UiComponentNode, model: [String: A2UiValue], edits: [String: A2UiValue]
+    ) -> Bool {
+        let required = A2UiExpression.text(node.props["required"], model: model)
+        guard required.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true" else { return true }
+        let value = inputValue(node, model: model, edits: edits)
+        if node.component == "CheckBox" { return value == .bool(true) }
+        var answers = [A2UiExpression.string(value)]
+        if case .array(let items)? = value { answers = items.map { A2UiExpression.string($0) } }
+        if node.component == "ChoicePicker" { return choices(of: node, model: model).contains { answers.contains($0.id) } }
+        return answers.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    private static func passesChecks(_ node: A2UiComponentNode, model: [String: A2UiValue]) -> Bool {
+        var checks: [A2UiValue] = []
+        for declared in ["checks", "@checks"].compactMap({ node.props[$0] }) {
+            guard case .array(let items) = declared else { return false }
+            checks += items
+        }
+        return checks.count <= checkLimit && checks.allSatisfy { item in
+            guard case .object(let check) = item, Set(check.keys) == ["condition", "message"] else { return false }
+            return A2UiExpression.flag(check["condition"], model: model) == true
+        }
     }
 
     static func buttonTexts(_ node: A2UiComponentNode, nodes: [String: A2UiComponentNode], model: [String: A2UiValue]) -> [String] {
@@ -394,8 +443,10 @@ public enum A2UiCardPolicy {
     public static let refusalText = "보여 줄 수 없는 카드예요"
     private static let inputComponents: Set<String> = ["TextField", "ChoicePicker", "CheckBox", "Slider", "DateTimeInput"]
 
+    static func isInput(_ node: A2UiComponentNode) -> Bool { inputComponents.contains(node.component) }
+
     static func isSecretInput(_ node: A2UiComponentNode, model: [String: A2UiValue]) -> Bool {
-        guard inputComponents.contains(node.component) else { return false }
+        guard isInput(node) else { return false }
         let hints = [node.id] + ["label", "placeholder", "name", "hint"].map { A2UiExpression.text(node.props[$0], model: model) }
         let variant = A2UiExpression.text(node.props["variant"], model: model).lowercased()
         return hints.contains(where: A2UiSurfaceValidator.asksSecret) || ["password", "obscured"].contains(variant)
