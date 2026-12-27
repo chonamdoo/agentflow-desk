@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   AF_BUILTIN_COMPOSITION_SEEDS,
-  type AfCompositionListResponse,
+  AfCompositionListResponse,
   type AfProjectState,
   type ProviderInfo,
 } from "@codeden/contracts";
@@ -710,5 +710,43 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
       },
     ]);
     expect(resolveAfProviderModels([], "codex")).toEqual([]);
+  });
+});
+
+describe("team pin from .agent-flow/team.yaml (#2874)", () => {
+  it("moves to the pinned flow, disables the others and keeps the server's reason", async () => {
+    const client = makeCodingClient();
+    const base = makeListResponse();
+    const pinned = base.builtins[1];
+    if (!pinned) throw new Error("expected a second built-in flow");
+    const response = AfCompositionListResponse.parse({
+      ...base,
+      pinnedComposition: { kind: "id", label: pinned.label, routable: true, reason: null },
+      builtins: base.builtins.map((item) =>
+        item.id === pinned.id
+          ? { ...item, pinned: true, selectable: true }
+          : { ...item, pinned: false, selectable: false, blockedReason: "team pin conflict" },
+      ),
+    });
+    vi.spyOn(client, "listAfCompositions").mockResolvedValue(response);
+
+    renderWithClient(
+      <AfStartDialog
+        projectId="proj-1"
+        card={null}
+        busy={false}
+        onOpenChange={() => {}}
+        onEditWorkflow={vi.fn()}
+        executeAf={vi.fn(async () => true)}
+      />,
+      client,
+    );
+
+    expect((await screen.findByTestId("af-start-team-pin")).textContent).toContain(pinned.label);
+    const select = screen.getByTestId<HTMLSelectElement>("af-task-composition-select");
+    await waitFor(() => expect(select.value).toBe(pinned.selector));
+    expect(screen.getByTestId<HTMLButtonElement>("af-start-flow-chip-core-stage1").disabled).toBe(
+      pinned.id !== "core-stage1",
+    );
   });
 });

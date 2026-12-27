@@ -154,6 +154,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "계획에 적힌 작업 흐름을 지금은 쓸 수 없습니다. 흐름 파일을 원래대로 되돌린 뒤 다시 시도하거나, PM에게 새 계획을 요청해 주세요.",
   "role.swarmWorkflowNeedsManaged":
     "이 작업 흐름은 관리 모드로만 시작할 수 있습니다. PM에게 다른 흐름으로 새 계획을 요청해 주세요.",
+  "role.swarmWorkflowTeamPin":
+    "팀 설정(.agent-flow/team.yaml)이 고정한 작업 흐름과 달라서 거절됐어요.",
   "role.swarmRevise": "수정",
   "role.swarmReviseTask": "할 일",
   "role.swarmRevisePaths": "고칠 파일·폴더 (한 줄에 하나)",

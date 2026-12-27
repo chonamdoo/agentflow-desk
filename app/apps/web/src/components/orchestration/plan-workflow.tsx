@@ -3,6 +3,7 @@ import { type MessageKey, useI18n } from "@/lib/i18n";
 
 const REFUSAL_KEYS: ReadonlyMap<string, MessageKey> = new Map([
   ["composition_changed", "role.swarmWorkflowChanged"],
+  ["composition_conflicts_team_pin", "role.swarmWorkflowTeamPin"],
   ["composition_not_shown", "role.swarmWorkflowNotShown"],
   ["composition_not_found", "role.swarmWorkflowNotFound"],
   ["composition_invalid", "role.swarmWorkflowInvalid"],

@@ -179,7 +179,11 @@ function BotDelegateAfDialog({ botId, conversationId, onClose }: DelegateDialogP
           >
             <option value="">{t("bots.delegate.compositionDefault")}</option>
             {choices.map((item) => (
-              <option key={item.selector} value={item.selector}>
+              <option
+                key={item.selector}
+                value={item.selector}
+                disabled={item.selectable === false}
+              >
                 {item.label}
               </option>
             ))}

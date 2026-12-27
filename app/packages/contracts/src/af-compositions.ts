@@ -129,6 +129,9 @@ export const AfCompositionItem = z.object({
   edges: z.array(AfCompositionExpandedEdge).optional(),
   nodesSummary: z.array(AfCompositionNodeSummary).optional(),
   hasActiveRun: z.boolean().optional(),
+  pinned: z.boolean().optional(),
+  selectable: z.boolean().optional(),
+  blockedReason: z.string().nullable().optional(),
 });
 export type AfCompositionItem = z.infer<typeof AfCompositionItem>;
 
@@ -140,6 +143,15 @@ export const AfCompositionListResponse = z.object({
   activeRunCount: z.number().int().nonnegative(),
   builtins: z.array(AfCompositionItem),
   customs: z.array(AfCompositionItem),
+  pinnedComposition: z
+    .object({
+      kind: z.string(),
+      label: z.string(),
+      routable: z.boolean(),
+      reason: z.string().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
 });
 export type AfCompositionListResponse = z.infer<typeof AfCompositionListResponse>;
 
