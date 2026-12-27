@@ -2961,12 +2961,20 @@ async fn handle_mcp_marketplace(
         })
         .await;
         return Some(match res {
-            Ok(installs) => json_response_opts(
-                StatusCode::OK,
-                &json!({ "installs": installs }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
+            Ok(mut installs) => {
+                let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
+                for install in &mut installs {
+                    crate::mcp_marketplace_runtime::enrich_install_with_oauth_metadata(
+                        install, vault_ref,
+                    );
+                }
+                json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "installs": installs }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )
+            }
             Err(err) => db_error_response(err, &b1),
         });
     }
@@ -3034,7 +3042,7 @@ async fn handle_mcp_marketplace(
         let staged_vault_refs = upsert_payload.get("vaultRefs").cloned();
         let res = run_db(ctx.db, move |db| db.upsert_mcp_install(&upsert_payload)).await;
         return Some(match res {
-            Ok(upserted) => {
+            Ok(mut upserted) => {
                 let owner_prefix = upserted
                     .install
                     .get("installId")
@@ -3044,6 +3052,10 @@ async fn handle_mcp_marketplace(
                 crate::mcp_marketplace_runtime::cleanup_orphan_vault_keys(
                     owner_prefix.as_deref(),
                     &upserted.orphan_vault_keys,
+                    vault_ref,
+                );
+                crate::mcp_marketplace_runtime::enrich_install_with_oauth_metadata(
+                    &mut upserted.install,
                     vault_ref,
                 );
                 let mut payload = json!({ "install": upserted.install });
@@ -3122,6 +3134,213 @@ async fn handle_mcp_marketplace(
     }
 
     if let Some(rest) = path.strip_prefix("/mcp-marketplace/installs/") {
+        if let Some(id) = rest.strip_suffix("/oauth/token")
+            && matches!(*method, Method::PUT | Method::POST)
+        {
+            if !matches!(ctx.ingress_mode, IngressMode::Local)
+                || !crate::lsp_manager::install::is_local_desktop_owner_actor(ctx.actor)
+            {
+                return Some(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "local_confirmation_required",
+                    "원격 MCP OAuth 자격 증명은 로컬 소유자 세션에서만 저장할 수 있습니다.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            if id.is_empty() || id.contains('/') {
+                return None;
+            }
+            let body = match parse_json_body(ctx.body, ctx) {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            if body.get("confirmedByOwner").and_then(Value::as_bool) != Some(true) {
+                return Some(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "owner_confirmation_required",
+                    "원격 MCP OAuth 자격 증명을 저장하려면 소유자 확인(confirmedByOwner: true)이 필요합니다.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let _install_guard = ctx.state.mcp_install_lock.lock().await;
+            let iid = id.to_string();
+            let existing = match run_db(ctx.db, move |db| db.get_mcp_install(&iid)).await {
+                Ok(v) => v,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            let transport = existing
+                .get("transport")
+                .and_then(Value::as_str)
+                .unwrap_or("stdio");
+            if transport == "stdio" {
+                let (code_num, code, msg) =
+                    crate::mcp_marketplace_runtime::McpOAuthError::TransportMismatch
+                        .into_route_err();
+                let status = StatusCode::from_u16(code_num).unwrap_or(StatusCode::BAD_REQUEST);
+                return Some(json_error_opts(
+                    status,
+                    code,
+                    &msg,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let persistence_mode = match body.get("rememberSecrets").and_then(Value::as_bool) {
+                Some(true) => crate::vault::PersistenceMode::Remember,
+                _ => crate::vault::PersistenceMode::MemoryOnly,
+            };
+            let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let oauth_input = body.get("oauth").filter(|v| v.is_object()).unwrap_or(&body);
+            let bundle =
+                match crate::mcp_marketplace_runtime::parse_mcp_oauth_bundle(oauth_input, now) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        let (code_num, code, msg) = err.into_route_err();
+                        let status =
+                            StatusCode::from_u16(code_num).unwrap_or(StatusCode::BAD_REQUEST);
+                        return Some(json_error_opts(
+                            status,
+                            code,
+                            &msg,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
+            if persistence_mode == crate::vault::PersistenceMode::Remember
+                && let Some(vault) = vault_ref
+                && let Err(e) = vault.check_remember_available()
+            {
+                return Some(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "vault_write_failed",
+                    &e.to_string(),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let (oauth_key, warn) =
+                match crate::mcp_marketplace_runtime::store_mcp_oauth_bundle_in_vault(
+                    id,
+                    &bundle,
+                    persistence_mode,
+                    vault_ref,
+                ) {
+                    Ok(pair) => pair,
+                    Err((code_num, code, msg)) => {
+                        let status =
+                            StatusCode::from_u16(code_num).unwrap_or(StatusCode::BAD_REQUEST);
+                        return Some(json_error_opts(
+                            status,
+                            code,
+                            &msg,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
+            let staged_ref = format!("vault:{oauth_key}");
+            let iid_save = id.to_string();
+            let staged_ref_save = staged_ref.clone();
+            let save_res = run_db(ctx.db, move |db| {
+                db.replace_mcp_install_vault_ref(
+                    &iid_save,
+                    crate::mcp_marketplace_runtime::MCP_OAUTH_VAULT_REF_KEY,
+                    &staged_ref_save,
+                )
+            })
+            .await;
+            return Some(match save_res {
+                Ok(mut upserted) => {
+                    let owner_prefix = crate::mcp_marketplace_runtime::is_valid_mcp_id(id)
+                        .then(|| format!("mcp.{id}."));
+                    crate::mcp_marketplace_runtime::cleanup_orphan_vault_keys(
+                        owner_prefix.as_deref(),
+                        &upserted.orphan_vault_keys,
+                        vault_ref,
+                    );
+                    crate::mcp_marketplace_runtime::enrich_install_with_oauth_metadata(
+                        &mut upserted.install,
+                        vault_ref,
+                    );
+                    let oauth_meta = upserted
+                        .install
+                        .get("oauth")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let mut payload = json!({
+                        "install": upserted.install,
+                        "oauth": oauth_meta,
+                    });
+                    if let Some(w) = warn
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert("vaultWarnings".to_string(), json!([w]));
+                    }
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => {
+                    let rollback_map = json!({
+                        crate::mcp_marketplace_runtime::MCP_OAUTH_VAULT_REF_KEY: staged_ref,
+                    });
+                    crate::mcp_marketplace_runtime::rollback_vault_refs(
+                        Some(&rollback_map),
+                        vault_ref,
+                    );
+                    db_error_response(err, &b1)
+                }
+            });
+        }
+        if let Some(id) = rest.strip_suffix("/oauth/refresh")
+            && *method == Method::POST
+        {
+            if id.is_empty() || id.contains('/') {
+                return None;
+            }
+            let iid = id.to_string();
+            let existing = match run_db(ctx.db, move |db| db.get_mcp_install(&iid)).await {
+                Ok(v) => v,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
+            return Some(
+                match crate::mcp_marketplace_runtime::refresh_install_oauth_token(
+                    &existing, vault_ref, true,
+                )
+                .await
+                {
+                    Ok((_, refreshed)) => {
+                        let mut install = existing;
+                        crate::mcp_marketplace_runtime::enrich_install_with_oauth_metadata(
+                            &mut install,
+                            vault_ref,
+                        );
+                        let oauth_meta = install.get("oauth").cloned().unwrap_or(Value::Null);
+                        json_response_opts(
+                            StatusCode::OK,
+                            &json!({
+                                "install": install,
+                                "oauth": oauth_meta,
+                                "refreshed": refreshed,
+                            }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
+                    Err(err) => {
+                        let (code_num, code, msg) = err.into_route_err();
+                        let status = StatusCode::from_u16(code_num).unwrap_or(StatusCode::CONFLICT);
+                        json_error_opts(status, code, &msg, ctx.csp_host, ctx.skip_csp)
+                    }
+                },
+            );
+        }
         if let Some(id) = rest.strip_suffix("/test")
             && *method == Method::POST
         {
@@ -3150,15 +3369,21 @@ async fn handle_mcp_marketplace(
                     })
                     .await;
                     match save_res {
-                        Ok(Some(updated_install)) => json_response_opts(
-                            StatusCode::OK,
-                            &json!({
-                                "install": updated_install,
-                                "result": outcome.result_json,
-                            }),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ),
+                        Ok(Some(mut updated_install)) => {
+                            crate::mcp_marketplace_runtime::enrich_install_with_oauth_metadata(
+                                &mut updated_install,
+                                vault_ref,
+                            );
+                            json_response_opts(
+                                StatusCode::OK,
+                                &json!({
+                                    "install": updated_install,
+                                    "result": outcome.result_json,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            )
+                        }
                         Ok(None) => json_error_opts(
                             StatusCode::CONFLICT,
                             "mcp_install_changed",
@@ -3182,12 +3407,19 @@ async fn handle_mcp_marketplace(
                     };
                     let res = run_db(ctx.db, move |db| db.update_mcp_install(&iid, &body)).await;
                     Some(match res {
-                        Ok(updated) => json_response_opts(
-                            StatusCode::OK,
-                            &json!({ "install": updated }),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ),
+                        Ok(mut updated) => {
+                            let vault_ref = ctx.server_state.as_ref().map(|s| s.vault.as_ref());
+                            crate::mcp_marketplace_runtime::enrich_install_with_oauth_metadata(
+                                &mut updated,
+                                vault_ref,
+                            );
+                            json_response_opts(
+                                StatusCode::OK,
+                                &json!({ "install": updated }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            )
+                        }
                         Err(err) => db_error_response(err, &b1),
                     })
                 }
