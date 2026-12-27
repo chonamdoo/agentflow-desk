@@ -292,6 +292,10 @@ pub fn verify_production_enum_exhaustiveness() {
         let can_delegate = match p {
             SupportedProvider::Claude | SupportedProvider::Codex => true,
             SupportedProvider::Agy => false,
+            #[cfg(feature = "synthetic-provider")]
+            SupportedProvider::Synthetic => true,
+            #[cfg(feature = "synthetic-provider")]
+            SupportedProvider::SyntheticLocal => false,
         };
         assert_eq!(
             p.descriptor().capabilities.af_coding_delegation,

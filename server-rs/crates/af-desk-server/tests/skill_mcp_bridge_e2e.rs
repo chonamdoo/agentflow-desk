@@ -990,6 +990,18 @@ fn assert_bot_skill_transport(
             assert_eq!(entry["command"], json!(attachment.command));
             assert_eq!(entry["args"], json!(attachment.args));
         }
+        #[cfg(feature = "synthetic-provider")]
+        SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+            let TurnTransport::OneShotCli { spawn, .. } = transport else {
+                panic!("expected CLI")
+            };
+            assert!(
+                !spawn
+                    .args
+                    .iter()
+                    .any(|a| a == "--mcp-config" || a.contains("mcp_servers.af_skills"))
+            );
+        }
     }
 }
 

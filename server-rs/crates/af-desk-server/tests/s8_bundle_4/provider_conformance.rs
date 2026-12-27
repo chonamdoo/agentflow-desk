@@ -251,6 +251,10 @@ fn expected_instruction_delivery(provider: SupportedProvider) -> ExpectedInstruc
         SupportedProvider::Claude => ExpectedInstructionDelivery::FlagAppendSystemPromptEveryTurn,
         SupportedProvider::Codex => ExpectedInstructionDelivery::FirstTurnPromptOnly,
         SupportedProvider::Agy => ExpectedInstructionDelivery::FirstTurnPromptWithFallback,
+        #[cfg(feature = "synthetic-provider")]
+        SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+            ExpectedInstructionDelivery::FirstTurnPromptOnly
+        }
     }
 }
 
@@ -691,6 +695,10 @@ fn assert_provider_permission_flags(
             };
             assert_eq!(has_sandbox, expect_sandbox);
         }
+        #[cfg(feature = "synthetic-provider")]
+        SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+            assert!(spec.args.iter().any(|a| a == "--no-tools"));
+        }
     }
 }
 
@@ -1122,6 +1130,10 @@ fn unattended_non_full_never_prompts() {
                         "unattended interaction must reject or cancel immediately: {int_res}"
                     );
                 }
+                #[cfg(feature = "synthetic-provider")]
+                SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+                    assert!(spec.args.iter().any(|a| a == "--no-tools"));
+                }
             }
         }
     }
@@ -1552,6 +1564,10 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
         let expected_routing = match provider {
             SupportedProvider::Agy => BotRouting::DeskMcpTools,
             SupportedProvider::Claude | SupportedProvider::Codex => BotRouting::ResponseTags,
+            #[cfg(feature = "synthetic-provider")]
+            SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+                BotRouting::ResponseTags
+            }
         };
         assert_eq!(desc.capabilities.bot_routing, expected_routing);
         assert_eq!(desc.capabilities.room_routing, BotRouting::DeskMcpTools);
@@ -1797,6 +1813,13 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
                     }
                     TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
                 },
+                #[cfg(feature = "synthetic-provider")]
+                SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+                    let args = &transport.spawn_spec().args;
+                    assert!(!args.iter().any(|a| {
+                        a == "--mcp-config" || a.contains("mcp_servers.afdesk_work_items")
+                    }));
+                }
             }
         }
 
@@ -1852,6 +1875,16 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
                 }
                 TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
             },
+            #[cfg(feature = "synthetic-provider")]
+            SupportedProvider::Synthetic | SupportedProvider::SyntheticLocal => {
+                assert!(
+                    ro_transport
+                        .spawn_spec()
+                        .args
+                        .iter()
+                        .any(|a| a == "--no-tools")
+                );
+            }
         }
     }
 }
@@ -2906,16 +2939,19 @@ async fn provider_disable_path_divergence_red_list_on_legacy_settings() {
 
 #[test]
 fn synthetic_provider_feature_is_off_in_default_and_release_manifests() {
-    const {
-        assert!(!cfg!(feature = "synthetic-provider"));
+    #[cfg(not(feature = "synthetic-provider"))]
+    {
+        const {
+            assert!(!cfg!(feature = "synthetic-provider"));
+        }
+        assert!(SupportedProvider::from_id("synthetic").is_err());
+        assert!(SupportedProvider::from_id("synthetic-cli").is_err());
+        assert!(
+            all_provider_dtos(None, &[])
+                .iter()
+                .all(|dto| dto.id != "synthetic")
+        );
     }
-    assert!(SupportedProvider::from_id("synthetic").is_err());
-    assert!(SupportedProvider::from_id("synthetic-cli").is_err());
-    assert!(
-        all_provider_dtos(None, &[])
-            .iter()
-            .all(|dto| dto.id != "synthetic")
-    );
     let server_rs_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
