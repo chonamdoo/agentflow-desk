@@ -55,7 +55,7 @@ impl RemoteAttachOptions {
         Ok(Self {
             destination,
             ssh_key: args.remote_ssh_key.clone(),
-            ssh_port: None,
+            ssh_port: args.ssh_port.filter(|&p| p > 0),
             known_hosts_path: None,
             remote_attach_port: args.remote_attach_port,
             ssh_bin: args.ssh_bin.clone(),
@@ -1120,10 +1120,11 @@ fn validate_ssh_host_and_port(host: &str, port: u16) -> std::result::Result<Stri
 }
 
 pub fn format_known_hosts_host_token(host: &str, port: u16) -> String {
+    let lower = host.to_ascii_lowercase();
     if port == 22 {
-        host.to_string()
+        lower
     } else {
-        format!("[{host}]:{port}")
+        format!("[{lower}]:{port}")
     }
 }
 
@@ -2839,6 +2840,27 @@ printf '{"code":"CODE-1","instanceId":"inst-1","version":"0.9.1"}\n'
             ),
             HostFingerprintCheck::Trusted
         );
+
+        let upper_kh = dir.join("known_hosts_upper");
+        let lower_host = "example.com";
+        let upper_hash = hmac::sign(&key, lower_host.as_bytes());
+        let upper_hash_b64 = base64::engine::general_purpose::STANDARD.encode(upper_hash.as_ref());
+        fs::write(
+            &upper_kh,
+            format!("|1|{salt_b64}|{upper_hash_b64} ssh-ed25519 {key_a}\n"),
+        )
+        .expect("write hashed lowercase host");
+        let upper_mismatch = evaluate_host_fingerprint_against_known_hosts(
+            &upper_kh,
+            "Example.com",
+            22,
+            &format!("Example.com ssh-ed25519 {key_b}"),
+            compute_known_hosts_entry_fingerprint,
+        );
+        assert!(matches!(
+            upper_mismatch,
+            HostFingerprintCheck::FingerprintMismatch { .. }
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

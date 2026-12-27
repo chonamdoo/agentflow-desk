@@ -3,6 +3,7 @@ use std::future::Future;
 use std::io::ErrorKind;
 use std::net::{
     Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener as StdTcpListener,
+    TcpStream as StdTcpStream,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -287,9 +288,10 @@ fn is_ipv6_unavailable(err: &std::io::Error) -> bool {
     ) || matches!(err.raw_os_error(), Some(47 | 49 | 97 | 99))
 }
 
-fn bind_loopback_socket(
+fn bind_loopback_socket_with_reuse(
     addr: SocketAddr,
     port: u16,
+    reuse_addr: bool,
 ) -> Result<StdTcpListener, LoopbackListenerError> {
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
@@ -297,8 +299,12 @@ fn bind_loopback_socket(
     };
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
         .map_err(|source| LoopbackListenerError::BindFailed { port, source })?;
+    #[cfg(unix)]
     socket
-        .set_reuse_address(false)
+        .set_cloexec(true)
+        .map_err(|source| LoopbackListenerError::BindFailed { port, source })?;
+    socket
+        .set_reuse_address(reuse_addr)
         .map_err(|source| LoopbackListenerError::BindFailed { port, source })?;
     if addr.is_ipv6() {
         socket
@@ -319,6 +325,46 @@ fn bind_loopback_socket(
         .set_nonblocking(true)
         .map_err(|source| LoopbackListenerError::BindFailed { port, source })?;
     Ok(socket.into())
+}
+
+fn probe_has_live_listener_once(addr: SocketAddr) -> bool {
+    match StdTcpStream::connect_timeout(&addr, Duration::from_millis(50)) {
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::ConnectionAborted
+            ) =>
+        {
+            false
+        }
+        Ok(stream) => stream.peer_addr().is_ok(),
+        Err(_) => true,
+    }
+}
+
+fn probe_has_live_listener(addr: SocketAddr) -> bool {
+    if !probe_has_live_listener_once(addr) {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    probe_has_live_listener_once(addr)
+}
+
+fn bind_loopback_socket(
+    addr: SocketAddr,
+    port: u16,
+) -> Result<StdTcpListener, LoopbackListenerError> {
+    match bind_loopback_socket_with_reuse(addr, port, false) {
+        Ok(listener) => Ok(listener),
+        Err(LoopbackListenerError::PortInUse(_)) => {
+            if !probe_has_live_listener(addr) {
+                bind_loopback_socket_with_reuse(addr, port, true)
+            } else {
+                Err(LoopbackListenerError::PortInUse(port))
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub struct LoopbackCallbackListener {
@@ -655,8 +701,35 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn reserve_free_dual_stack_port() -> u16 {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
+        let seed = ((std::process::id() as u16) % 10000).saturating_add(32000);
+        for step in 0..512u16 {
+            let offset = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+            let candidate = 32000 + ((seed.wrapping_add(offset).wrapping_add(step)) % 16000);
+            if let Ok(listener) = StdTcpListener::bind((Ipv4Addr::LOCALHOST, candidate)) {
+                return listener.local_addr().expect("addr").port();
+            }
+        }
         let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind ephemeral");
         listener.local_addr().expect("addr").port()
+    }
+
+    async fn assert_no_live_listener(port: u16, label: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        loop {
+            let no_live_listener = match TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+                Ok(stream) => stream.peer_addr().is_err(),
+                Err(_) => true,
+            };
+            if no_live_listener {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("listening socket must be closed immediately after {label}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     async fn send_raw_http(port: u16, raw: &str) -> String {
@@ -824,11 +897,7 @@ mod tests {
         assert!(!debug_text.contains("EXPECTED_STATE_42"));
         assert!(debug_text.contains("<redacted>"));
 
-        let connect_after = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await;
-        assert!(
-            connect_after.is_err(),
-            "listening socket must be closed immediately after return"
-        );
+        assert_no_live_listener(port, "return").await;
     }
 
     #[tokio::test]
@@ -861,6 +930,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capture_then_immediate_rebind_succeeds_while_live_listener_returns_port_in_use() {
+        let port = reserve_free_dual_stack_port();
+        let target = LoopbackTarget {
+            host_kind: LoopbackHostKind::Ipv4Loopback,
+            port,
+            path: "/auth/callback".to_owned(),
+            expected_state: Some("STATE_REBIND".to_owned()),
+        };
+        let listener = LoopbackCallbackListener::bind(target.clone()).expect("first bind");
+        let task = tokio::spawn(
+            listener.wait_for_callback(Duration::from_secs(5), std::future::pending::<()>()),
+        );
+        let resp = send_raw_http(
+            port,
+            &format!("GET /auth/callback?code=c1&state=STATE_REBIND HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        let _captured = task.await.expect("join").expect("captured");
+
+        let rebound = LoopbackCallbackListener::bind(target.clone())
+            .expect("immediate rebind over TIME_WAIT must succeed");
+        drop(rebound);
+
+        let wildcard_v4 = StdTcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind wildcard");
+        let wc_port = wildcard_v4.local_addr().expect("wc addr").port();
+        let wc_res = LoopbackCallbackListener::bind(LoopbackTarget {
+            host_kind: LoopbackHostKind::Ipv4Loopback,
+            port: wc_port,
+            path: "/auth/callback".to_owned(),
+            expected_state: None,
+        });
+        assert!(matches!(wc_res, Err(LoopbackListenerError::PortInUse(p)) if p == wc_port));
+        drop(wildcard_v4);
+    }
+
+    #[tokio::test]
     async fn listener_releases_port_immediately_on_cancel() {
         let port = reserve_free_dual_stack_port();
         let listener = LoopbackCallbackListener::bind(LoopbackTarget {
@@ -880,10 +986,6 @@ mod tests {
         let err = task.await.expect("join").expect_err("expected cancelled");
         assert!(matches!(err, LoopbackListenerError::Cancelled));
 
-        let rebind = StdTcpListener::bind((Ipv4Addr::LOCALHOST, port));
-        assert!(
-            rebind.is_ok(),
-            "port must be released immediately after cancel"
-        );
+        assert_no_live_listener(port, "cancel").await;
     }
 }

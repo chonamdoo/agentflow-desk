@@ -3442,6 +3442,7 @@ impl BackendController {
     pub fn switch_to_local(&self, mut args: Args) {
         args.remote_ssh = None;
         args.remote_ssh_key = None;
+        args.ssh_port = None;
         args.remote_attach_port = crate::cli::DEFAULT_REMOTE_ATTACH_PORT;
         let mut tunnels = self
             .host_pool

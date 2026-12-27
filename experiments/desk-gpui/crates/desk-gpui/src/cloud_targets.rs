@@ -242,6 +242,10 @@ impl CloudHostsRegistry {
     pub fn upsert_profile(&mut self, profile: CloudHostProfile) {
         let target = profile.id.trim();
         if let Some(existing) = self.hosts.iter_mut().find(|h| h.id.trim() == target) {
+            if existing.destination != profile.destination || existing.ssh_port != profile.ssh_port
+            {
+                self.subscription_terms_acknowledged_hosts.remove(target);
+            }
             *existing = profile;
         } else {
             self.hosts.push(profile);
@@ -387,6 +391,7 @@ pub fn apply_saved_startup_target(args: &mut Args, registry: &CloudHostsRegistry
     }
     args.remote_ssh = Some(dest.to_string());
     args.remote_ssh_key = profile.ssh_key.clone();
+    args.ssh_port = profile.ssh_port.filter(|&p| p > 0);
     args.remote_attach_port = if profile.attach_port == 0 {
         DEFAULT_REMOTE_ATTACH_PORT
     } else {
@@ -510,6 +515,8 @@ pub fn parse_ssh_address_input(
             return Err("IPv6 주소 뒤 포트 형식이 올바르지 않습니다.".to_string());
         };
         (ipv6, port)
+    } else if host_and_port.parse::<std::net::Ipv6Addr>().is_ok() {
+        (host_and_port, default_port)
     } else if let Some((h, port_str)) = host_and_port.rsplit_once(':') {
         if h.contains(':') {
             return Err("IPv6 주소는 [addr]:port 형식으로 입력해 주세요.".to_string());
@@ -609,17 +616,6 @@ pub fn upsert_cloud_host_profile(
         profile.id = candidate;
     } else {
         profile.id = explicit_id;
-        if let Some(existing) = registry
-            .hosts
-            .iter()
-            .find(|h| h.id.trim() == profile.id.as_str())
-            && (existing.destination != profile.destination
-                || existing.ssh_port != profile.ssh_port)
-        {
-            registry
-                .subscription_terms_acknowledged_hosts
-                .remove(profile.id.as_str());
-        }
     }
     registry.upsert_profile(profile);
     save_registry_atomic(path, &registry).map_err(|err| err.to_string())?;
@@ -1063,6 +1059,18 @@ mod tests {
         empty_dest_reg.set_active_cloud("gcp-seoul");
         let mut plain_empty = Args::try_parse_from(["desk-gpui"]).expect("parse plain empty");
         assert!(apply_saved_startup_target(&mut plain_empty, &empty_dest_reg).is_err());
+
+        let mut port_reg = CloudHostsRegistry::default();
+        let mut port_profile = sample_profile();
+        port_profile.ssh_port = Some(2222);
+        port_reg.upsert_profile(port_profile);
+        port_reg.set_active_cloud("gcp-seoul");
+        let mut plain_port = Args::try_parse_from(["desk-gpui"]).expect("parse plain port");
+        assert!(apply_saved_startup_target(&mut plain_port, &port_reg).expect("apply port"));
+        assert_eq!(plain_port.ssh_port, Some(2222));
+        let opts = crate::remote_attach::RemoteAttachOptions::from_args(&plain_port)
+            .expect("RemoteAttachOptions from_args");
+        assert_eq!(opts.ssh_port, Some(2222));
     }
 
     #[test]
@@ -1087,6 +1095,11 @@ mod tests {
         let ipv6 = parse_ssh_address_input("ops@[::1]:2200", 22).expect("ipv6");
         assert_eq!(ipv6.host, "::1");
         assert_eq!(ipv6.port, 2200);
+
+        let ipv6_saved =
+            parse_ssh_address_input(&ipv6.destination(), 2200).expect("ipv6 roundtrip");
+        assert_eq!(ipv6_saved.host, "::1");
+        assert_eq!(ipv6_saved.port, 2200);
 
         for bad in [
             "",
@@ -1274,6 +1287,56 @@ mod tests {
             !is_host_subscription_terms_acknowledged(&path, "home-linux"),
             "changing ssh_port must clear terms acknowledgement"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_upsert_profile_clears_terms_ack_and_supports_ipv6_roundtrip() {
+        let mut reg = CloudHostsRegistry::default();
+        let mut profile = sample_profile();
+        profile.id = "box".to_string();
+        profile.destination = "ops@::1".to_string();
+        profile.ssh_port = Some(2200);
+        reg.upsert_profile(profile.clone());
+        reg.subscription_terms_acknowledged_hosts
+            .insert("box".to_string());
+
+        reg.upsert_profile(profile.clone());
+        assert!(reg.subscription_terms_acknowledged_hosts.contains("box"));
+
+        let mut changed = profile;
+        changed.destination = "ops@100.88.12.99".to_string();
+        reg.upsert_profile(changed);
+        assert!(!reg.subscription_terms_acknowledged_hosts.contains("box"));
+
+        let dir = unique_temp_dir("ipv6-roundtrip");
+        let path = dir.join("cloud-hosts.json");
+        let first = upsert_cloud_host_profile(
+            &path,
+            CloudHostProfile {
+                id: "ipv6-box".to_string(),
+                label: "IPv6 Box".to_string(),
+                destination: "ops@[::1]:2200".to_string(),
+                ssh_key: None,
+                ssh_port: None,
+                attach_port: 4327,
+                provider: None,
+                region: None,
+                account_or_project: None,
+                gcp_project: None,
+                instance_name: None,
+            },
+        )
+        .expect("first ipv6 upsert");
+        let saved = first.profile_by_id("ipv6-box").expect("saved ipv6").clone();
+        assert_eq!(saved.destination, "ops@::1");
+        assert_eq!(saved.ssh_port, Some(2200));
+
+        let second = upsert_cloud_host_profile(&path, saved).expect("idempotent ipv6 re-upsert");
+        let re_saved = second.profile_by_id("ipv6-box").expect("re-saved ipv6");
+        assert_eq!(re_saved.destination, "ops@::1");
+        assert_eq!(re_saved.ssh_port, Some(2200));
 
         let _ = fs::remove_dir_all(&dir);
     }

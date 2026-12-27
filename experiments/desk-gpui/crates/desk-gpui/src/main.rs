@@ -3253,6 +3253,7 @@ impl DeskApp {
         let mut candidate_args = self.args.clone();
         candidate_args.remote_ssh = None;
         candidate_args.remote_ssh_key = None;
+        candidate_args.ssh_port = None;
         candidate_args.remote_attach_port = DEFAULT_REMOTE_ATTACH_PORT;
         match check_current_process_worktree_guard(&candidate_args) {
             Ok(decision) => {
@@ -3307,6 +3308,7 @@ impl DeskApp {
         let mut candidate_args = self.args.clone();
         candidate_args.remote_ssh = Some(dest);
         candidate_args.remote_ssh_key = profile.ssh_key.clone();
+        candidate_args.ssh_port = profile.ssh_port.filter(|&p| p > 0);
         candidate_args.remote_attach_port = if profile.attach_port == 0 {
             DEFAULT_REMOTE_ATTACH_PORT
         } else {
