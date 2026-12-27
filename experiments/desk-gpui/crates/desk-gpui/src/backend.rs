@@ -1062,6 +1062,10 @@ pub enum BackendMsg {
     },
     OpenSetupView,
     OpenProviderConnect(String),
+    OpenSessionLogin {
+        connection: u64,
+        session_id: String,
+    },
     SetupUiAction(crate::setup_view::SetupAction),
     CopyProviderLoginCommand(String),
     OpenProviderLoginCommandInTerminal(AccountLoginCommandResponse),
@@ -1461,6 +1465,10 @@ impl BackendMsg {
                 ..
             }
             | Self::SwarmDecisionAnswered {
+                connection: generation,
+                ..
+            }
+            | Self::OpenSessionLogin {
                 connection: generation,
                 ..
             }
@@ -5197,10 +5205,10 @@ impl BackendController {
         true
     }
 
-    pub fn fetch_account_login_command(&self, generation: u64, account_id: String) {
+    pub fn fetch_account_login_command(&self, generation: u64, account_id: String) -> bool {
         let Some((request, client)) = self.quota_request(generation, &self.quota_requests.login)
         else {
-            return;
+            return false;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
@@ -5214,6 +5222,7 @@ impl BackendController {
                 ))
                 .await;
         });
+        true
     }
 
     pub fn dismiss_account_login_command(&self, generation: u64) {
