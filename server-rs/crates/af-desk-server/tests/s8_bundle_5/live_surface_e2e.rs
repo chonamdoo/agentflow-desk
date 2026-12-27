@@ -285,6 +285,27 @@ impl TestHarness {
         (exchanged.session_token, exchanged.session_id)
     }
 
+    async fn install_stub_live_tools(&self, label: &str) -> PathBuf {
+        let dir = temp_dir(&format!("stubs-{label}"));
+        let adb = dir.join("adb");
+        write_executable(&adb, "#!/bin/sh\nexit 1\n");
+        let xcrun = dir.join("xcrun");
+        write_executable(
+            &xcrun,
+            "#!/bin/sh\nif [ \"$1\" = \"--find\" ]; then exit 0; fi\nif [ \"$2\" = \"list\" ]; then printf '{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[{\"udid\":\"12345678-1234-4234-8234-1234567890ab\",\"state\":\"Booted\",\"isAvailable\":true,\"deviceTypeIdentifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-16\"}]}}'; exit 0; fi\nexit 1\n",
+        );
+        let idb = dir.join("idb");
+        write_executable(&idb, "#!/bin/sh\nexit 1\n");
+        let chrome = dir.join("chromium");
+        write_executable(&chrome, "#!/bin/sh\nexec sleep 5\n");
+        let bridges = &self.server.state().batch3_state.live_surface_bridges;
+        bridges.set_test_tool_path("adb", Some(adb));
+        bridges.set_test_tool_path("xcrun", Some(xcrun));
+        bridges.set_test_tool_path("idb", Some(idb));
+        self.server.set_test_live_browser_bin(Some(chrome)).await;
+        dir
+    }
+
     async fn shutdown(self) {
         self.server.shutdown().await;
         let _ = fs::remove_dir_all(self.data_dir.parent().unwrap_or(&self.data_dir));
@@ -440,11 +461,27 @@ impl LiveSurfaceInputSink for RecordingInputSink {
 #[tokio::test]
 async fn rest_crud_fixture_shapes_and_ticket_cross_endpoint_rejection() {
     let h = TestHarness::start("rest-ticket").await;
+    let _stubs = h.install_stub_live_tools("rest-ticket").await;
     let auth = format!("Bearer {TOKEN}");
     let rest_fixture: Value = serde_json::from_str(REST_AND_TICKET_FIXTURE).expect("fixture");
 
     let list_path = format!("/api/sessions/{}/live-surfaces", h.allowed_session_id);
     for case in rest_fixture["createValid"].as_array().expect("createValid") {
+        let mut req = case["request"].clone();
+        if case["name"].as_str() == Some("create_ios_mobile_single") {
+            let (bad_status, bad_body) = http_json(
+                h.server.port(),
+                Method::POST,
+                &list_path,
+                Some(&auth),
+                None,
+                None,
+                Some(req.clone()),
+            )
+            .await;
+            assert_eq!(bad_status, StatusCode::BAD_REQUEST, "{bad_body}");
+            req["targetId"] = json!("12345678-1234-4234-8234-1234567890ab");
+        }
         let (status, body) = http_json(
             h.server.port(),
             Method::POST,
@@ -452,7 +489,7 @@ async fn rest_crud_fixture_shapes_and_ticket_cross_endpoint_rejection() {
             Some(&auth),
             None,
             None,
-            Some(case["request"].clone()),
+            Some(req),
         )
         .await;
         assert_eq!(
@@ -715,6 +752,7 @@ async fn rest_crud_fixture_shapes_and_ticket_cross_endpoint_rejection() {
 #[tokio::test]
 async fn ws_binary_afls_frames_pacer_control_lease_validation_and_forced_pause_locks() {
     let h = TestHarness::start("ws-protocol").await;
+    let _stubs = h.install_stub_live_tools("ws-protocol").await;
     let auth = format!("Bearer {TOKEN}");
     let ws_fixture: Value = serde_json::from_str(WS_CONTROL_FIXTURE).expect("fixture");
 
@@ -1057,6 +1095,7 @@ async fn ws_binary_afls_frames_pacer_control_lease_validation_and_forced_pause_l
 #[tokio::test]
 async fn mobile_readonly_forbidden_matrix_project_scope_shrink_revocation_and_qa_node_denial() {
     let h = TestHarness::start("auth-matrix").await;
+    let _stubs = h.install_stub_live_tools("auth-matrix").await;
     let access_fixture: Value = serde_json::from_str(ACCESS_AND_CAPS_FIXTURE).expect("fixture");
     let expected_forbidden_msg =
         access_fixture["mobileReadonlyControlForbiddenResponse"]["body"]["error"]["message"]
@@ -1075,7 +1114,7 @@ async fn mobile_readonly_forbidden_matrix_project_scope_shrink_revocation_and_qa
         Some(&owner_auth),
         None,
         None,
-        Some(json!({ "kind": "android", "viewerMode": "docked" })),
+        Some(json!({ "kind": "android", "targetId": "avd-auth-1", "viewerMode": "docked" })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -1091,7 +1130,7 @@ async fn mobile_readonly_forbidden_matrix_project_scope_shrink_revocation_and_qa
         Some(&owner_auth),
         None,
         None,
-        Some(json!({ "kind": "ios", "viewerMode": "pip" })),
+        Some(json!({ "kind": "ios", "targetId": "12345678-1234-4234-8234-1234567890ac", "viewerMode": "pip" })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -1439,6 +1478,7 @@ async fn mobile_readonly_forbidden_matrix_project_scope_shrink_revocation_and_qa
 #[tokio::test]
 async fn ingress_binding_and_ssh_attach_origin_are_enforced_without_burning_tickets() {
     let h = TestHarness::start("ingress-bind").await;
+    let _stubs = h.install_stub_live_tools("ingress-bind").await;
     let owner_auth = format!("Bearer {TOKEN}");
     let (status, created) = http_json(
         h.server.port(),
@@ -1813,6 +1853,7 @@ async fn mobile_single_enforced_on_docked_surfaces_reconnect_idle_gen_and_frame_
 #[tokio::test]
 async fn client_pause_rejects_server_forced_reasons_and_redaction_join_resumes_automatically() {
     let h = TestHarness::start("r3-regressions").await;
+    let _stubs = h.install_stub_live_tools("r3-regressions").await;
     let auth = format!("Bearer {TOKEN}");
 
     let (status, created_val) = http_json(
@@ -1858,6 +1899,15 @@ async fn client_pause_rejects_server_forced_reasons_and_redaction_join_resumes_a
     .expect("ws1 connect");
     let ready1 = recv_text_json(&mut ws1).await;
     assert_eq!(ready1["type"].as_str(), Some("ready"));
+    let slot = h
+        .server
+        .state()
+        .batch3_state
+        .live_surfaces
+        .get_slot(&surface_id)
+        .expect("slot");
+    let _ = slot.transition_state(LiveSurfaceState::Live, None, None, None, false);
+    let _ = recv_text_json(&mut ws1).await;
 
     let slot = h
         .server
@@ -2006,6 +2056,10 @@ async fn recv_geometry_and_binary(
                 let parsed: Value = serde_json::from_str(&txt).expect("valid json text frame");
                 if parsed["type"].as_str() == Some("geometry") {
                     geometry = Some(parsed);
+                } else if parsed["type"].as_str() == Some("state")
+                    && parsed["state"].as_str() == Some("live")
+                {
+                    continue;
                 } else {
                     panic!("unexpected text frame while awaiting geometry: {parsed}");
                 }
@@ -2048,6 +2102,7 @@ async fn recv_control_changed_owner(
 #[tokio::test]
 async fn d21_s2_mobile_auth_scope_oracle_revocation_and_one_device_open_e2e() {
     let h = TestHarness::start("d21-s2").await;
+    let _stubs = h.install_stub_live_tools("d21-s2").await;
     let owner_auth = format!("Bearer {TOKEN}");
     let tailnet_host = "d21-s2.tailnet.ts.net";
     let (ts_port, ts_stop) = h.spawn_tailscale_ingress(tailnet_host).await;
@@ -2094,7 +2149,7 @@ async fn d21_s2_mobile_auth_scope_oracle_revocation_and_one_device_open_e2e() {
         Some(&owner_auth),
         None,
         None,
-        Some(json!({ "kind": "ios", "targetId": "sim-foreign", "viewerMode": "pip" })),
+        Some(json!({ "kind": "ios", "targetId": "12345678-1234-4234-8234-1234567890ad", "viewerMode": "pip" })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -2840,6 +2895,7 @@ async fn d21_s2_mobile_auth_scope_oracle_revocation_and_one_device_open_e2e() {
 #[tokio::test]
 async fn d21_s3_device_in_use_conflict_anti_oracle_and_release_e2e() {
     let h = TestHarness::start("d21-s3-in-use").await;
+    let _stubs = h.install_stub_live_tools("d21-s3-in-use").await;
     let owner_auth = format!("Bearer {TOKEN}");
 
     let (status, android_a) = http_json(
@@ -2894,7 +2950,7 @@ async fn d21_s3_device_in_use_conflict_anti_oracle_and_release_e2e() {
     )
     .await;
     assert_eq!(still_ok, StatusCode::OK, "{got_a}");
-    assert_eq!(got_a["state"].as_str(), Some("live"));
+    assert_eq!(got_a["state"].as_str(), Some("starting"));
 
     let (del_status, _) = http_json(
         h.server.port(),
@@ -2931,6 +2987,7 @@ async fn d21_s3_device_in_use_conflict_anti_oracle_and_release_e2e() {
 #[tokio::test]
 async fn d21_s3_archive_delete_project_archive_start_fresh_and_ws_reopen_guard_e2e() {
     let h = TestHarness::start("d21-s3-cleanup").await;
+    let _stubs = h.install_stub_live_tools("d21-s3-cleanup").await;
     let owner_auth = format!("Bearer {TOKEN}");
 
     let (status_a, surf_a) = http_json(
@@ -3076,7 +3133,7 @@ async fn d21_s3_archive_delete_project_archive_start_fresh_and_ws_reopen_guard_e
     )
     .await;
     assert_eq!(get_b_status, StatusCode::OK, "{got_b}");
-    assert_eq!(got_b["state"].as_str(), Some("live"));
+    assert_eq!(got_b["state"].as_str(), Some("starting"));
 
     let (reacq_status, reacq_body) = http_json(
         h.server.port(),
@@ -3415,6 +3472,7 @@ async fn d21_s3_rest_browser_open_rejects_archived_session_and_project_e2e() {
 #[tokio::test]
 async fn d21_s3_af_project_remove_cleans_live_surface_releases_device_and_closes_browser_e2e() {
     let h = TestHarness::start("d21-s3-af-rem").await;
+    let _stubs = h.install_stub_live_tools("d21-s3-af-rem").await;
     let owner_auth = format!("Bearer {TOKEN}");
 
     let repo_dir = h.data_dir.join("repo-af-rem");
@@ -3708,10 +3766,13 @@ async fn d21_s4_s5_android_bridge_streams_png_maps_input_blocks_injection_and_cl
     prefixed_png.extend_from_slice(&minimal_png(1080, 2400));
     fs::write(&frame_file, &prefixed_png).expect("write frame");
 
+    let dump_file = tool_dir.join("dumpsys.txt");
+    fs::write(&dump_file, "mDreamingLockscreen=false\n").expect("write dumpsys");
     let fake_adb = tool_dir.join("adb");
     let adb_script = format!(
-        "#!/bin/sh\nif [ \"$3\" = \"exec-out\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+        "#!/bin/sh\nif [ \"$3\" = \"exec-out\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nif [ \"$4\" = \"dumpsys\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
         frame_file.display(),
+        dump_file.display(),
         log_file.display()
     );
     write_executable(&fake_adb, &adb_script);
@@ -3720,6 +3781,22 @@ async fn d21_s4_s5_android_bridge_streams_png_maps_input_blocks_injection_and_cl
         .batch3_state
         .live_surface_bridges
         .set_test_tool_path("adb", Some(fake_adb));
+
+    let (missing_target_status, missing_target_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({ "kind": "android", "viewerMode": "docked" })),
+    )
+    .await;
+    assert_eq!(
+        missing_target_status,
+        StatusCode::BAD_REQUEST,
+        "{missing_target_body}"
+    );
 
     let (status, created) = http_json(
         h.server.port(),
@@ -3948,14 +4025,21 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
     let idb_log = tool_dir.join("idb.log");
     fs::write(&frame_file, minimal_jpeg(1179, 2556)).expect("write jpeg");
 
+    let udid = "12345678-1234-4234-8234-1234567890ab";
     let fake_xcrun = tool_dir.join("xcrun");
     write_executable(
         &fake_xcrun,
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\ncat \"{}\"\nexit 0\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"--find\" ]; then exit 0; fi\nif [ \"$2\" = \"list\" ] && [ \"$3\" = \"devices\" ]; then\n  printf '{{\"devices\":{{\"com.apple.CoreSimulator.SimRuntime.iOS-18-0\":[{{\"udid\":\"{udid}\",\"state\":\"Booted\",\"isAvailable\":true,\"deviceTypeIdentifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-16\"}}]}}}}'\n  exit 0\nfi\nif [ \"$2\" = \"list\" ] && [ \"$3\" = \"devicetypes\" ]; then\n  printf '{{\"devicetypes\":[{{\"identifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-16\",\"bundlePath\":\"{}\"}}]}}'\n  exit 0\nfi\ncat \"{}\"\nexit 0\n",
             xcrun_log.display(),
+            tool_dir.display(),
             frame_file.display()
         ),
+    );
+    let fake_plutil = tool_dir.join("plutil");
+    write_executable(
+        &fake_plutil,
+        "#!/bin/sh\nprintf '{\"capabilities\":{\"displays\":[{\"scale\":3.0}]}}'\nexit 0\n",
     );
     let fake_idb = tool_dir.join("idb");
     write_executable(
@@ -3965,18 +4049,12 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
             idb_log.display()
         ),
     );
-    h.server
-        .state()
-        .batch3_state
-        .live_surface_bridges
-        .set_test_tool_path("xcrun", Some(fake_xcrun));
-    h.server
-        .state()
-        .batch3_state
-        .live_surface_bridges
-        .set_test_tool_path("idb", Some(fake_idb));
+    let bridges = &h.server.state().batch3_state.live_surface_bridges;
+    bridges.set_test_tool_path("xcrun", Some(fake_xcrun));
+    bridges.set_test_tool_path("plutil", Some(fake_plutil));
+    bridges.set_test_tool_path("idb", Some(fake_idb));
 
-    let (_, unsafe_created) = http_json(
+    let (unsafe_status, unsafe_body) = http_json(
         h.server.port(),
         Method::POST,
         &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
@@ -3991,21 +4069,9 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
         })),
     )
     .await;
-    let unsafe_id = unsafe_created["surfaceId"].as_str().expect("unsafe id");
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(unsafe_status, StatusCode::BAD_REQUEST, "{unsafe_body}");
     assert!(!xcrun_log.exists());
-    let _ = http_json(
-        h.server.port(),
-        Method::DELETE,
-        &format!("/api/live-surfaces/{unsafe_id}"),
-        Some(&owner_auth),
-        None,
-        None,
-        None,
-    )
-    .await;
 
-    let udid = "12345678-1234-4234-8234-1234567890ab";
     let (status, created) = http_json(
         h.server.port(),
         Method::POST,
@@ -4015,7 +4081,7 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
         None,
         Some(json!({
             "kind": "ios",
-            "targetId": udid,
+            "targetId": "booted",
             "viewerMode": "docked",
             "maxFps": 10
         })),
@@ -4026,6 +4092,24 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
         .as_str()
         .expect("surfaceId")
         .to_string();
+    assert_eq!(created["state"].as_str(), Some("starting"));
+
+    let (dup_status, dup_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.foreign_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "ios",
+            "viewerMode": "docked",
+            "maxFps": 10
+        })),
+    )
+    .await;
+    assert_eq!(dup_status, StatusCode::CONFLICT, "{dup_body}");
+    assert_eq!(dup_body["error"]["code"].as_str(), Some("in_use"));
 
     let (_, ticket_body) = http_json(
         h.server.port(),
@@ -4048,6 +4132,9 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
     .await
     .expect("ios ws");
     let ready = recv_next_message_of_type(&mut ws, "ready").await;
+    assert_eq!(ready["state"].as_str(), Some("starting"));
+    let initial_live = recv_next_message_of_type(&mut ws, "state").await;
+    assert_eq!(initial_live["state"].as_str(), Some("live"));
     let frame_bytes = recv_next_binary_frame(&mut ws).await;
     let (hdr, _) = decode_live_surface_frame(&frame_bytes).expect("decode afls jpeg");
     assert_eq!(hdr.codec, LiveSurfaceFrameCodec::Jpeg);
@@ -4116,9 +4203,50 @@ async fn d21_s4_s5_ios_bridge_streams_jpeg_rejects_back_and_blocks_unsafe_udid()
     let home_ack = recv_next_message_of_type(&mut ws, "input.ack").await;
     assert_eq!(home_ack["accepted"].as_bool(), Some(true), "{home_ack}");
 
+    ws.send(Message::Text(
+        json!({
+            "type": "input",
+            "inputId": "ios-text-bad",
+            "controlEpoch": epoch,
+            "isComposing": false,
+            "action": { "kind": "text", "text": "bad\u{0000}text" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send bad text");
+    let bad_text_ack = recv_next_message_of_type(&mut ws, "input.ack").await;
+    assert_eq!(bad_text_ack["accepted"].as_bool(), Some(false));
+    assert_eq!(bad_text_ack["reasonCode"].as_str(), Some("invalid_input"));
+
+    ws.send(Message::Text(
+        json!({
+            "type": "input",
+            "inputId": "ios-text-ok",
+            "controlEpoch": epoch,
+            "isComposing": false,
+            "action": { "kind": "text", "text": "--safe" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .expect("send ok text");
+    let ok_text_ack = recv_next_message_of_type(&mut ws, "input.ack").await;
+    assert_eq!(
+        ok_text_ack["accepted"].as_bool(),
+        Some(true),
+        "{ok_text_ack}"
+    );
+
     let idb_text = fs::read_to_string(&idb_log).expect("read idb log");
     assert!(
-        idb_text.contains(&format!("ui tap --udid {udid} 589 1278")),
+        idb_text.contains(&format!("ui tap --udid {udid} 196.33 426")),
+        "{idb_text}"
+    );
+    assert!(
+        idb_text.contains(&format!("ui text --udid {udid} -- --safe")),
         "{idb_text}"
     );
     assert!(
@@ -4156,6 +4284,8 @@ async fn d21_s4_s5_chrome_fake_cdp_streams_frames_emits_live_state_and_dispatche
     let cdp_methods = Arc::new(Mutex::new(Vec::<Value>::new()));
     let cdp_methods_bg = Arc::clone(&cdp_methods);
     let png_b64 = encode_base64_std(&minimal_png(1280, 800));
+    let sensitive_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sensitive_mode_bg = Arc::clone(&sensitive_mode);
     let cdp_task = tokio::spawn(async move {
         let Ok((stream, _)) = cdp_listener.accept().await else {
             return;
@@ -4196,7 +4326,26 @@ async fn d21_s4_s5_chrome_fake_cdp_streams_frames_emits_live_state_and_dispatche
                 "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
                 "Runtime.evaluate" => {
                     let expr = req["params"]["expression"].as_str().unwrap_or("");
-                    if expr.contains("location.href") {
+                    if expr.contains("sensitiveFields") {
+                        let is_sens = sensitive_mode_bg.load(Ordering::Acquire);
+                        json!({
+                            "result": {
+                                "value": {
+                                    "url": if is_sens { "https://accounts.google.com/signin" } else { "https://example.test/home" },
+                                    "title": "Fake",
+                                    "text": "",
+                                    "html": "",
+                                    "dpr": 1.0,
+                                    "sensitiveFields": [],
+                                    "liveBoxes": if is_sens {
+                                        json!([{ "x": 10.0, "y": 10.0, "width": 100.0, "height": 30.0 }])
+                                    } else {
+                                        json!([])
+                                    }
+                                }
+                            }
+                        })
+                    } else if expr.contains("location.href") {
                         json!({ "result": { "value": { "url": "https://example.test/home", "title": "Fake" } } })
                     } else {
                         json!({ "result": { "value": "complete" } })
@@ -4222,7 +4371,45 @@ async fn d21_s4_s5_chrome_fake_cdp_streams_frames_emits_live_state_and_dispatche
             "#!/bin/sh\nPROFILE=\"\"\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    --user-data-dir=*) PROFILE=\"${{arg#--user-data-dir=}}\" ;;\n  esac\ndone\nprintf '{cdp_port}\\n/devtools/browser/fake-cdp-1\\n' > \"$PROFILE/DevToolsActivePort\"\nexec sleep 60\n"
         ),
     );
+    h.server.set_test_live_browser_bin(None).await;
+    let (unavail_status, unavail_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({ "kind": "chrome" })),
+    )
+    .await;
+    assert_eq!(
+        unavail_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{unavail_body}"
+    );
+    assert_eq!(
+        unavail_body["error"]["code"].as_str(),
+        Some("capability_unavailable")
+    );
+
     h.server.set_test_live_browser_bin(Some(fake_chrome)).await;
+    for bad_url in [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+    ] {
+        let (bad_status, bad_body) = http_json(
+            h.server.port(),
+            Method::POST,
+            &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+            Some(&owner_auth),
+            None,
+            None,
+            Some(json!({ "kind": "chrome", "url": bad_url })),
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST, "{bad_url}: {bad_body}");
+    }
 
     let (snap_status, snap_body) = http_json(
         h.server.port(),
@@ -4290,6 +4477,9 @@ async fn d21_s4_s5_chrome_fake_cdp_streams_frames_emits_live_state_and_dispatche
     .await
     .expect("chrome ws");
     let ready = recv_next_message_of_type(&mut ws, "ready").await;
+    assert_eq!(ready["state"].as_str(), Some("starting"));
+    let initial_live = recv_next_message_of_type(&mut ws, "state").await;
+    assert_eq!(initial_live["state"].as_str(), Some("live"));
     let frame_bytes = recv_next_binary_frame(&mut ws).await;
     let (hdr, _) = decode_live_surface_frame(&frame_bytes).expect("decode afls chrome png");
     assert_eq!(hdr.codec, LiveSurfaceFrameCodec::Png);
@@ -4375,6 +4565,15 @@ async fn d21_s4_s5_chrome_fake_cdp_streams_frames_emits_live_state_and_dispatche
     );
     assert!(seen.iter().any(|m| m == "Page.navigate"), "{seen:?}");
 
+    sensitive_mode.store(true, Ordering::Release);
+    let redacted_ev = loop {
+        let ev = recv_next_message_of_type(&mut ws, "state").await;
+        if ev["reasonCode"].as_str() == Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN) {
+            break ev;
+        }
+    };
+    assert_eq!(redacted_ev["state"].as_str(), Some("paused"));
+
     let (del_status, _) = http_json(
         h.server.port(),
         Method::DELETE,
@@ -4392,4 +4591,39 @@ async fn d21_s4_s5_chrome_fake_cdp_streams_frames_emits_live_state_and_dispatche
     cdp_task.abort();
     let _ = fs::remove_dir_all(&tool_dir);
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn d21_r2_paused_connected_viewer_survives_idle_timeout() {
+    let mgr = Arc::new(LiveSurfaceSessionManager::with_timeouts(
+        Duration::from_millis(60),
+        Duration::from_secs(30),
+    ));
+    let created = mgr
+        .create_surface(
+            "sess-paused",
+            serde_json::from_value(json!({ "kind": "chrome" })).expect("req"),
+            true,
+        )
+        .expect("create");
+    let slot = mgr.get_slot(&created.surface_id).expect("slot");
+    let mut viewer = mgr
+        .register_viewer(
+            &slot,
+            "local",
+            true,
+            LiveSurfaceViewerMode::Docked,
+            Some(10),
+            None,
+        )
+        .expect("viewer");
+    mgr.set_viewer_paused(&slot, &mut viewer, true, None)
+        .expect("pause");
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(mgr.get_slot(&created.surface_id).is_some());
+    assert_eq!(slot.current_state(), LiveSurfaceState::Paused);
+    mgr.unregister_viewer(&slot, &viewer.viewer_id);
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(mgr.get_slot(&created.surface_id).is_none());
+    mgr.shutdown().await;
 }

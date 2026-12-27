@@ -16,6 +16,14 @@ static MOBILE_QA_TOOLING_CACHED: OnceLock<bool> = OnceLock::new();
 static MOBILE_QA_PREWARM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static IOS_SIMCTL_CACHE: OnceLock<Mutex<Option<(PathBuf, Option<SystemTime>, u64, bool)>>> =
     OnceLock::new();
+static IOS_SIMCTL_PREWARM_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolProbeOutcome {
+    Available,
+    Missing,
+    Timeout,
+}
 
 pub(crate) fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     let deadline = Instant::now() + timeout;
@@ -166,6 +174,61 @@ pub fn idb_companion_present() -> bool {
     cfg!(target_os = "macos") && is_executable_file(&tool_path("idb"))
 }
 
+pub fn prewarm_live_surface_tooling() {
+    let _ = android_adb_tooling_present();
+    let _ = idb_companion_present();
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    if IOS_SIMCTL_PREWARM_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let xcrun = tool_path("xcrun");
+    if is_executable_file(&xcrun) {
+        let meta = std::fs::metadata(&xcrun).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
+        let outcome = ios_simctl_probe_outcome_with(true, &xcrun, TOOL_PROBE_TIMEOUT);
+        if outcome != ToolProbeOutcome::Timeout {
+            let ok = outcome == ToolProbeOutcome::Available;
+            let cache = IOS_SIMCTL_CACHE.get_or_init(|| Mutex::new(None));
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some((xcrun, mtime, len, ok));
+            }
+        }
+    }
+    IOS_SIMCTL_PREWARM_ACTIVE.store(false, Ordering::Release);
+}
+
+pub fn ios_simctl_tooling_present_cached() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let xcrun = tool_path("xcrun");
+    if !is_executable_file(&xcrun) {
+        return false;
+    }
+    let meta = std::fs::metadata(&xcrun).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
+    let cache = IOS_SIMCTL_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_path, cached_mtime, cached_len, cached_ok)) = guard.as_ref()
+        && *cached_path == xcrun
+        && *cached_mtime == mtime
+        && *cached_len == len
+    {
+        return *cached_ok;
+    }
+    if IOS_SIMCTL_PREWARM_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    ios_simctl_tooling_present()
+}
+
 pub fn ios_simctl_tooling_present() -> bool {
     if !cfg!(target_os = "macos") {
         return false;
@@ -186,18 +249,49 @@ pub fn ios_simctl_tooling_present() -> bool {
     {
         return *cached_ok;
     }
-    let ok = ios_simctl_tooling_present_with(true, &xcrun, TOOL_PROBE_TIMEOUT);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((xcrun, mtime, len, ok));
+    match ios_simctl_probe_outcome_with(true, &xcrun, TOOL_PROBE_TIMEOUT) {
+        ToolProbeOutcome::Available => {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some((xcrun, mtime, len, true));
+            }
+            true
+        }
+        ToolProbeOutcome::Missing => {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some((xcrun, mtime, len, false));
+            }
+            false
+        }
+        ToolProbeOutcome::Timeout => false,
     }
-    ok
+}
+
+pub fn ios_simctl_probe_outcome_with(
+    is_macos: bool,
+    xcrun: &Path,
+    timeout: Duration,
+) -> ToolProbeOutcome {
+    if !is_macos || !is_executable_file(xcrun) {
+        return ToolProbeOutcome::Missing;
+    }
+    let Ok(mut child) = Command::new(xcrun)
+        .args(["--find", "simctl"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return ToolProbeOutcome::Missing;
+    };
+    match wait_child_with_timeout(&mut child, timeout) {
+        Some(status) if status.success() => ToolProbeOutcome::Available,
+        Some(_) => ToolProbeOutcome::Missing,
+        None => ToolProbeOutcome::Timeout,
+    }
 }
 
 pub fn ios_simctl_tooling_present_with(is_macos: bool, xcrun: &Path, timeout: Duration) -> bool {
-    if !is_macos || !is_executable_file(xcrun) {
-        return false;
-    }
-    xcrun_finds_simctl_with_timeout(xcrun, timeout)
+    ios_simctl_probe_outcome_with(is_macos, xcrun, timeout) == ToolProbeOutcome::Available
 }
 
 pub fn tool_path(program: &str) -> PathBuf {

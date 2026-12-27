@@ -4837,8 +4837,9 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
                 .as_deref()
                 .is_some_and(LiveBrowserManager::has_browser_binary),
         )
-        .with_live_ios_available(af_desk_routes::qa_tooling::ios_simctl_tooling_present())
+        .with_live_ios_available(af_desk_routes::qa_tooling::ios_simctl_tooling_present_cached())
         .with_live_android_available(af_desk_routes::qa_tooling::android_adb_tooling_present())
+        .with_live_idb_available(af_desk_routes::qa_tooling::idb_companion_present())
         .with_lsp_runtime_disabled(
             state.lsp_manager.is_disabled() || state.lsp_manager.is_policy_disabled(),
         )

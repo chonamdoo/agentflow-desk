@@ -5,7 +5,7 @@ pub mod ios;
 pub mod validate;
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_protocol::live_surface::{
@@ -22,8 +22,13 @@ use crate::live_surface_sessions::{
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(250);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+const DUMP_TIMEOUT: Duration = Duration::from_secs(2);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_FRAME_QUALITY: u8 = 75;
+const RECONNECTING_THRESHOLD: u32 = 2;
+const ERROR_THRESHOLD: u32 = 10;
+const MAX_STDERR_BYTES: usize = 8 * 1024;
+const MAX_DUMPSYS_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 struct BridgeEntry {
@@ -32,6 +37,7 @@ struct BridgeEntry {
     target_id: Option<String>,
     initial_url: Option<String>,
     slot: Arc<LiveSurfaceSlot>,
+    live_surfaces: Weak<LiveSurfaceSessionManager>,
     live_browser: Option<Arc<LiveBrowserManager>>,
     last_dimensions: Arc<Mutex<Option<(u32, u32)>>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -78,6 +84,16 @@ impl LiveSurfaceBridgeManager {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn has_test_tool_override(&self, name: &str) -> bool {
+        Self::has_tool_override(&self.tool_overrides, name)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn test_tool_overrides(&self) -> Arc<Mutex<BTreeMap<String, std::path::PathBuf>>> {
+        Arc::clone(&self.tool_overrides)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn resolve_tool(
         overrides: &Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
         name: &str,
@@ -112,6 +128,9 @@ impl LiveSurfaceBridgeManager {
         target_id: Option<String>,
         initial_url: Option<String>,
     ) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         let Some(slot) = live_surfaces.get_slot(surface_id) else {
             return;
         };
@@ -122,6 +141,7 @@ impl LiveSurfaceBridgeManager {
             target_id,
             initial_url,
             slot: Arc::clone(&slot),
+            live_surfaces: Arc::downgrade(live_surfaces),
             live_browser,
             last_dimensions: Arc::clone(&last_dimensions),
             #[cfg(any(test, feature = "test-support"))]
@@ -131,9 +151,6 @@ impl LiveSurfaceBridgeManager {
             let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(surface_id.to_owned(), entry.clone());
         }
-        let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let guard = BridgeEntryDropGuard {
             manager: Arc::clone(self),
@@ -237,10 +254,16 @@ async fn run_bridge_loop(entry: BridgeEntry, mut cancel_rx: watch::Receiver<bool
     match entry.kind {
         LiveSurfaceKind::Chrome => {
             let Some(browser) = entry.live_browser.clone() else {
+                entry.slot.note_capture_state(
+                    LiveSurfaceState::Error,
+                    Some("browser_unavailable"),
+                    Some("Live browser manager is unavailable."),
+                );
                 return;
             };
             chrome::run_capture_loop(
                 entry.slot,
+                entry.live_surfaces,
                 browser,
                 entry.session_id,
                 entry.initial_url,
@@ -252,10 +275,16 @@ async fn run_bridge_loop(entry: BridgeEntry, mut cancel_rx: watch::Receiver<bool
         LiveSurfaceKind::Ios => {
             let udid = entry.target_id.unwrap_or_else(|| "booted".to_owned());
             if validate::validate_ios_udid(&udid).is_err() {
+                entry.slot.note_capture_state(
+                    LiveSurfaceState::Error,
+                    Some("invalid_target_id"),
+                    Some("Invalid iOS simulator UDID."),
+                );
                 return;
             }
             ios::run_capture_loop(
                 entry.slot,
+                entry.live_surfaces,
                 udid,
                 entry.last_dimensions,
                 &mut cancel_rx,
@@ -266,13 +295,24 @@ async fn run_bridge_loop(entry: BridgeEntry, mut cancel_rx: watch::Receiver<bool
         }
         LiveSurfaceKind::Android => {
             let Some(serial) = entry.target_id else {
+                entry.slot.note_capture_state(
+                    LiveSurfaceState::Error,
+                    Some("invalid_target_id"),
+                    Some("Android targetId is required."),
+                );
                 return;
             };
             if validate::validate_android_serial(&serial).is_err() {
+                entry.slot.note_capture_state(
+                    LiveSurfaceState::Error,
+                    Some("invalid_target_id"),
+                    Some("Invalid Android serial."),
+                );
                 return;
             }
             android::run_capture_loop(
                 entry.slot,
+                entry.live_surfaces,
                 serial,
                 entry.last_dimensions,
                 &mut cancel_rx,
@@ -300,13 +340,47 @@ pub(super) fn publish_decoded_frame(
         version: LIVE_SURFACE_FRAME_VERSION,
         codec: frame.codec,
         rotation_deg: 0,
-        generation: 0,
+        generation: slot.current_generation(),
         frame_seq: 0,
         timestamp_ms,
         width: frame.width,
         height: frame.height,
     };
     let _ = slot.publish_frame(header, frame.payload);
+}
+
+pub(super) fn record_capture_failure(
+    slot: &LiveSurfaceSlot,
+    consecutive_failures: &mut u32,
+    reason_code: &str,
+    message: &str,
+) {
+    *consecutive_failures = consecutive_failures.saturating_add(1);
+    if *consecutive_failures >= ERROR_THRESHOLD {
+        slot.note_capture_state(LiveSurfaceState::Error, Some(reason_code), Some(message));
+    } else if *consecutive_failures >= RECONNECTING_THRESHOLD {
+        slot.note_capture_state(
+            LiveSurfaceState::Reconnecting,
+            Some(reason_code),
+            Some(message),
+        );
+    }
+}
+
+pub(super) fn apply_screen_restriction(
+    live_surfaces: &Weak<LiveSurfaceSessionManager>,
+    surface_id: &str,
+    code: &str,
+    message: &str,
+) {
+    let Some(mgr) = live_surfaces.upgrade() else {
+        return;
+    };
+    if code == af_protocol::live_surface::LIVE_SURFACE_ERROR_DEVICE_LOCKED {
+        let _ = mgr.pause_for_device_lock(surface_id, message);
+    } else {
+        let _ = mgr.redact_sensitive_screen(surface_id, message);
+    }
 }
 
 pub(super) fn should_capture_now(slot: &LiveSurfaceSlot) -> Option<Duration> {
@@ -335,12 +409,17 @@ pub(super) async fn sleep_or_cancel(
     }
 }
 
+pub(super) struct CommandError {
+    pub(super) message: String,
+    pub(super) stderr: String,
+}
+
 pub(super) async fn run_bounded_stdout_command(
     program: &std::path::Path,
     args: &[String],
     timeout: Duration,
     max_bytes: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, CommandError> {
     use tokio::io::AsyncReadExt;
     use tokio::process::Command;
 
@@ -348,39 +427,64 @@ pub(super) async fn run_bounded_stdout_command(
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|err| format!("spawn failed: {err}"))?;
+        .map_err(|err| CommandError {
+            message: format!("spawn failed: {err}"),
+            stderr: String::new(),
+        })?;
 
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "missing stdout pipe".to_owned())?;
+    let mut stdout = child.stdout.take().ok_or_else(|| CommandError {
+        message: "missing stdout pipe".to_owned(),
+        stderr: String::new(),
+    })?;
+    let mut stderr = child.stderr.take();
 
     let cap = max_bytes.saturating_add(1);
     let result = tokio::time::timeout(timeout, async {
         let mut buf = Vec::new();
-        let mut chunk = [0u8; 64 * 1024];
+        let mut chunk = vec![0u8; 16 * 1024];
         loop {
-            let n = stdout
-                .read(&mut chunk)
-                .await
-                .map_err(|err| format!("read failed: {err}"))?;
+            let n = stdout.read(&mut chunk).await.map_err(|err| CommandError {
+                message: format!("read failed: {err}"),
+                stderr: String::new(),
+            })?;
             if n == 0 {
                 break;
             }
             if buf.len().saturating_add(n) > cap {
-                return Err("frame exceeds maximum size".to_owned());
+                return Err(CommandError {
+                    message: "frame exceeds maximum size".to_owned(),
+                    stderr: String::new(),
+                });
             }
             buf.extend_from_slice(&chunk[..n]);
         }
-        let status = child
-            .wait()
-            .await
-            .map_err(|err| format!("wait failed: {err}"))?;
+        let mut err_buf = Vec::new();
+        if let Some(ref mut err_pipe) = stderr {
+            let mut tmp = vec![0u8; 2048];
+            while err_buf.len() < MAX_STDERR_BYTES {
+                let Ok(n) = err_pipe.read(&mut tmp).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let take = (MAX_STDERR_BYTES - err_buf.len()).min(n);
+                err_buf.extend_from_slice(&tmp[..take]);
+            }
+        }
+        let stderr_text = String::from_utf8_lossy(&err_buf).into_owned();
+        let status = child.wait().await.map_err(|err| CommandError {
+            message: format!("wait failed: {err}"),
+            stderr: stderr_text.clone(),
+        })?;
         if !status.success() {
-            return Err(format!("command exited with {status}"));
+            return Err(CommandError {
+                message: format!("command exited with {status}"),
+                stderr: stderr_text,
+            });
         }
         Ok(buf)
     })
@@ -396,7 +500,10 @@ pub(super) async fn run_bounded_stdout_command(
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            Err("command timed out".to_owned())
+            Err(CommandError {
+                message: "command timed out".to_owned(),
+                stderr: String::new(),
+            })
         }
     }
 }

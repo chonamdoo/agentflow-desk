@@ -593,16 +593,14 @@ impl LiveSurfaceSlot {
     }
 
     pub fn attach_bridge(&self, cancel_tx: watch::Sender<bool>, task: tokio::task::JoinHandle<()>) {
-        if read_lock(&self.inner).shutdown_flag {
-            let _ = cancel_tx.send(true);
-            task.abort();
-            return;
-        }
         if let Some(prev_tx) = mutex_lock(&self.bridge_cancel).replace(cancel_tx) {
             let _ = prev_tx.send(true);
         }
         if let Some(prev_task) = mutex_lock(&self.bridge_task).replace(task) {
             prev_task.abort();
+        }
+        if read_lock(&self.inner).shutdown_flag {
+            self.stop_bridge();
         }
     }
 
@@ -612,6 +610,27 @@ impl LiveSurfaceSlot {
         }
         if let Some(task) = mutex_lock(&self.bridge_task).take() {
             task.abort();
+        }
+    }
+
+    pub fn note_capture_state(
+        &self,
+        next: LiveSurfaceState,
+        reason_code: Option<&str>,
+        message: Option<&str>,
+    ) {
+        let current = self.current_state();
+        if current == next || current.is_terminal() || current == LiveSurfaceState::Paused {
+            return;
+        }
+        if current.can_transition_to(next) {
+            let _ = self.transition_state(
+                next,
+                None,
+                reason_code.map(ToOwned::to_owned),
+                message.map(ToOwned::to_owned),
+                false,
+            );
         }
     }
 
@@ -1147,7 +1166,6 @@ impl LiveSurfaceSlot {
 
     fn close_and_broadcast(&self, reason_code: &str, message: &str) {
         self.cancel_idle_timer();
-        self.stop_bridge();
         let generation = {
             let mut inner = write_lock(&self.inner);
             if inner.shutdown_flag {
@@ -1167,6 +1185,7 @@ impl LiveSurfaceSlot {
             self.frame_tx.send_replace(None);
             inner.generation
         };
+        self.stop_bridge();
         let _ = self.control_tx.send(LiveSurfaceBroadcast::Shutdown {
             surface_id: self.surface_id.clone(),
             generation,
@@ -1243,6 +1262,30 @@ impl LiveSurfaceSessionManager {
         req: CreateLiveSurfaceRequest,
         caller_can_control: bool,
     ) -> LiveSurfaceResult<LiveSurfaceSummary> {
+        self.create_surface_with_state(session_id, req, caller_can_control, LiveSurfaceState::Live)
+    }
+
+    pub fn create_surface_starting(
+        self: &Arc<Self>,
+        session_id: &str,
+        req: CreateLiveSurfaceRequest,
+        caller_can_control: bool,
+    ) -> LiveSurfaceResult<LiveSurfaceSummary> {
+        self.create_surface_with_state(
+            session_id,
+            req,
+            caller_can_control,
+            LiveSurfaceState::Starting,
+        )
+    }
+
+    fn create_surface_with_state(
+        self: &Arc<Self>,
+        session_id: &str,
+        req: CreateLiveSurfaceRequest,
+        caller_can_control: bool,
+        initial_state: LiveSurfaceState,
+    ) -> LiveSurfaceResult<LiveSurfaceSummary> {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(LiveSurfaceError::service_unavailable(
                 "server_shutting_down",
@@ -1258,6 +1301,7 @@ impl LiveSurfaceSessionManager {
             session_id.to_owned(),
             &req,
         ));
+        write_lock(&slot.inner).state = initial_state;
         let to_pause: Vec<Arc<LiveSurfaceSlot>> = {
             let mut map = write_lock(&self.surfaces);
             if self.shutting_down.load(Ordering::Acquire) {
@@ -1429,7 +1473,6 @@ impl LiveSurfaceSessionManager {
         leases.retain(|_, (sid, _)| !surface_ids.iter().any(|target| target == sid));
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn redact_sensitive_screen(
         &self,
         surface_id: &str,
@@ -1447,7 +1490,6 @@ impl LiveSurfaceSessionManager {
         )
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn pause_for_device_lock(
         &self,
         surface_id: &str,
@@ -1927,7 +1969,6 @@ impl LiveSurfaceSessionManager {
                 None,
                 false,
             );
-            self.arm_idle_stop_if_zero(slot);
         } else if should_resume {
             slot.cancel_idle_timer();
             let _ = slot.transition_state(LiveSurfaceState::Live, None, None, None, true);
@@ -1960,10 +2001,7 @@ impl LiveSurfaceSessionManager {
         };
         let expected_gen = {
             let mut inner = write_lock(&slot.inner);
-            if count_active_viewers(&inner.viewers) > 0
-                || inner.state.is_terminal()
-                || inner.shutdown_flag
-            {
+            if !inner.viewers.is_empty() || inner.state.is_terminal() || inner.shutdown_flag {
                 return;
             }
             inner.idle_gen = inner.idle_gen.wrapping_add(1);
@@ -1983,7 +2021,7 @@ impl LiveSurfaceSessionManager {
                 }
                 let mut inner = write_lock(&target_slot.inner);
                 if inner.idle_gen != expected_gen
-                    || count_active_viewers(&inner.viewers) > 0
+                    || !inner.viewers.is_empty()
                     || inner.state.is_terminal()
                     || inner.shutdown_flag
                 {

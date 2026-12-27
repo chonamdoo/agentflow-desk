@@ -1000,7 +1000,7 @@ impl LiveCdpClient {
         Ok(true)
     }
 
-    pub(super) async fn inspect_page(&self) -> LiveBrowserResult<PageInspection> {
+    pub(crate) async fn inspect_page(&self) -> LiveBrowserResult<PageInspection> {
         let (_, session_id) = self.resolve_tab_session(None).await?;
         let script = r#"(() => {
             const url = location.href || "";

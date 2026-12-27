@@ -1,4 +1,13 @@
+use af_protocol::live_surface::{
+    LIVE_SURFACE_ERROR_DEVICE_LOCKED, LIVE_SURFACE_ERROR_SENSITIVE_SCREEN,
+};
+
 pub const MAX_ANDROID_SERIAL_LEN: usize = 64;
+pub const MAX_SWIPE_DURATION_MS: u32 = 4_000;
+
+pub fn clamp_swipe_duration_ms(duration_ms: u32) -> u32 {
+    duration_ms.clamp(1, MAX_SWIPE_DURATION_MS)
+}
 
 pub fn validate_android_serial(raw: &str) -> Result<(), &'static str> {
     if raw.is_empty() || raw.len() > MAX_ANDROID_SERIAL_LEN {
@@ -56,6 +65,112 @@ pub fn encode_safe_android_text(raw: &str) -> Result<String, (&'static str, Stri
     Ok(out)
 }
 
+pub fn validate_ios_text(raw: &str) -> Result<(), (&'static str, String)> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err((
+            "invalid_input",
+            "Text contains control characters not permitted for iOS input dispatch.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn is_sensitive_browser_page(url: &str, title: &str, has_sensitive_box: bool) -> bool {
+    if has_sensitive_box {
+        return true;
+    }
+    let url_lower = url.to_ascii_lowercase();
+    let title_lower = title.to_ascii_lowercase();
+    let sensitive_url_markers = [
+        "accounts.google.com",
+        "login.microsoftonline.com",
+        "appleid.apple.com",
+        "/oauth",
+        "/login",
+        "/signin",
+        "/sign-in",
+        "/reauth",
+        "/2fa",
+        "/mfa",
+        "/sso",
+    ];
+    if sensitive_url_markers
+        .iter()
+        .any(|marker| url_lower.contains(marker))
+    {
+        return true;
+    }
+    let sensitive_title_markers = ["sign in", "log in", "two-factor", "one-time password"];
+    sensitive_title_markers
+        .iter()
+        .any(|marker| title_lower.contains(marker))
+}
+
+pub fn detect_android_window_restriction(dumpsys: &str) -> Option<(&'static str, &'static str)> {
+    let lower = dumpsys.to_ascii_lowercase();
+    let locked_markers = [
+        "mdreaminglockscreen=true",
+        "iskeyguardshowing=true",
+        "isstatusbarkeyguard",
+        "showinglockscreen=true",
+    ];
+    if locked_markers.iter().any(|m| lower.contains(m)) {
+        return Some((
+            LIVE_SURFACE_ERROR_DEVICE_LOCKED,
+            "Android device is locked.",
+        ));
+    }
+    for line in dumpsys.lines() {
+        let trimmed = line.trim();
+        let l = trimmed.to_ascii_lowercase();
+        if (l.contains("mcurrentfocus") || l.contains("mfocusedapp")) && l.contains("keyguard") {
+            return Some((
+                LIVE_SURFACE_ERROR_DEVICE_LOCKED,
+                "Android device is locked.",
+            ));
+        }
+        if l.contains("flag_secure")
+            || (l.contains("mfocusedwindow") && trimmed.contains("SECURE"))
+            || (l.contains("fl=") && trimmed.contains("SECURE"))
+        {
+            return Some((
+                LIVE_SURFACE_ERROR_SENSITIVE_SCREEN,
+                "Protected Android screen redacted.",
+            ));
+        }
+    }
+    None
+}
+
+pub fn detect_ios_screen_restriction(text: &str) -> Option<(&'static str, &'static str)> {
+    let lower = text.to_ascii_lowercase();
+    let locked_markers = [
+        "device_locked",
+        "passcode",
+        "lock screen",
+        "lockscreen",
+        "screen is locked",
+    ];
+    if locked_markers.iter().any(|m| lower.contains(m)) {
+        return Some((LIVE_SURFACE_ERROR_DEVICE_LOCKED, "iOS simulator is locked."));
+    }
+    let sensitive_markers = [
+        "sensitive_screen",
+        "biometric",
+        "face id",
+        "touch id",
+        "authentication required",
+        "password prompt",
+    ];
+    if sensitive_markers.iter().any(|m| lower.contains(m)) {
+        return Some((
+            LIVE_SURFACE_ERROR_SENSITIVE_SCREEN,
+            "Sensitive iOS authentication screen redacted.",
+        ));
+    }
+    None
+}
+
 pub fn normalized_to_pixel(norm: f64, dim: u32) -> u32 {
     if dim == 0 {
         return 0;
@@ -102,6 +217,47 @@ mod tests {
         ] {
             assert!(encode_safe_android_text(bad).is_err(), "{bad}");
         }
+        assert!(validate_ios_text("hello world").is_ok());
+        assert!(validate_ios_text("bad\0text").is_err());
+        assert!(validate_ios_text("bad\ntext").is_err());
+    }
+
+    #[test]
+    fn detects_sensitive_and_locked_screens_and_clamps_swipe() {
+        assert!(is_sensitive_browser_page(
+            "https://example.test",
+            "App",
+            true
+        ));
+        assert!(is_sensitive_browser_page(
+            "https://accounts.google.com/v3/signin",
+            "Account",
+            false
+        ));
+        assert!(!is_sensitive_browser_page(
+            "https://example.test/home",
+            "Home",
+            false
+        ));
+
+        assert_eq!(
+            detect_android_window_restriction("mDreamingLockscreen=true").map(|x| x.0),
+            Some(LIVE_SURFACE_ERROR_DEVICE_LOCKED)
+        );
+        assert_eq!(
+            detect_android_window_restriction("fl=FLAG_SECURE").map(|x| x.0),
+            Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN)
+        );
+        assert_eq!(
+            detect_ios_screen_restriction("screen is locked").map(|x| x.0),
+            Some(LIVE_SURFACE_ERROR_DEVICE_LOCKED)
+        );
+        assert_eq!(
+            detect_ios_screen_restriction("Face ID authentication required").map(|x| x.0),
+            Some(LIVE_SURFACE_ERROR_SENSITIVE_SCREEN)
+        );
+        assert_eq!(clamp_swipe_duration_ms(0), 1);
+        assert_eq!(clamp_swipe_duration_ms(9_999), MAX_SWIPE_DURATION_MS);
     }
 
     #[test]

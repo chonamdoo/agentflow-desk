@@ -1,22 +1,24 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use af_protocol::live_surface::{
     LIVE_SURFACE_MAX_FRAME_BYTES, LiveSurfaceInputAction, LiveSurfaceKey,
 };
 use tokio::sync::watch;
 
-use crate::live_surface_sessions::LiveSurfaceSlot;
+use crate::live_surface_sessions::{LiveSurfaceSessionManager, LiveSurfaceSlot};
 #[cfg(not(any(test, feature = "test-support")))]
 use crate::qa_tooling::tool_path;
 
 use super::{
-    CAPTURE_TIMEOUT, IDLE_POLL_INTERVAL, INPUT_TIMEOUT, RECONNECT_BACKOFF, image,
-    publish_decoded_frame, run_bounded_stdout_command, run_status_command, should_capture_now,
+    CAPTURE_TIMEOUT, DUMP_TIMEOUT, IDLE_POLL_INTERVAL, INPUT_TIMEOUT, MAX_DUMPSYS_BYTES,
+    RECONNECT_BACKOFF, apply_screen_restriction, image, publish_decoded_frame,
+    record_capture_failure, run_bounded_stdout_command, run_status_command, should_capture_now,
     sleep_or_cancel, validate,
 };
 
 pub(super) async fn run_capture_loop(
     slot: Arc<LiveSurfaceSlot>,
+    live_surfaces: Weak<LiveSurfaceSessionManager>,
     serial: String,
     last_dimensions: Arc<Mutex<Option<(u32, u32)>>>,
     cancel_rx: &mut watch::Receiver<bool>,
@@ -24,6 +26,13 @@ pub(super) async fn run_capture_loop(
         Mutex<std::collections::BTreeMap<String, std::path::PathBuf>>,
     >,
 ) {
+    let dump_args = vec![
+        "-s".to_owned(),
+        serial.clone(),
+        "shell".to_owned(),
+        "dumpsys".to_owned(),
+        "window".to_owned(),
+    ];
     let args = vec![
         "-s".to_owned(),
         serial,
@@ -31,6 +40,7 @@ pub(super) async fn run_capture_loop(
         "screencap".to_owned(),
         "-p".to_owned(),
     ];
+    let mut consecutive_failures = 0u32;
     loop {
         if *cancel_rx.borrow() {
             break;
@@ -48,6 +58,18 @@ pub(super) async fn run_capture_loop(
         let adb = super::LiveSurfaceBridgeManager::resolve_tool(&tool_overrides, "adb");
         #[cfg(not(any(test, feature = "test-support")))]
         let adb = tool_path("adb");
+        if let Ok(dump_bytes) =
+            run_bounded_stdout_command(&adb, &dump_args, DUMP_TIMEOUT, MAX_DUMPSYS_BYTES).await
+        {
+            let dump_text = String::from_utf8_lossy(&dump_bytes);
+            if let Some((code, msg)) = validate::detect_android_window_restriction(&dump_text) {
+                apply_screen_restriction(&live_surfaces, &slot.surface_id, code, msg);
+                if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
+                    break;
+                }
+                continue;
+            }
+        }
         let capture =
             run_bounded_stdout_command(&adb, &args, CAPTURE_TIMEOUT, LIVE_SURFACE_MAX_FRAME_BYTES);
         let raw = tokio::select! {
@@ -63,13 +85,27 @@ pub(super) async fn run_capture_loop(
         match raw {
             Ok(bytes) => {
                 if let Ok(decoded) = image::decode_frame(bytes, true) {
+                    consecutive_failures = 0;
                     publish_decoded_frame(&slot, &last_dimensions, decoded);
+                } else {
+                    record_capture_failure(
+                        &slot,
+                        &mut consecutive_failures,
+                        "invalid_frame",
+                        "Android returned an invalid image frame.",
+                    );
                 }
                 if sleep_or_cancel(interval, cancel_rx).await {
                     break;
                 }
             }
             Err(_) => {
+                record_capture_failure(
+                    &slot,
+                    &mut consecutive_failures,
+                    "capture_failed",
+                    "Android frame capture failed.",
+                );
                 if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
                     break;
                 }
@@ -137,7 +173,7 @@ fn build_adb_args(
             args.push(validate::normalized_to_pixel(start.y, h).to_string());
             args.push(validate::normalized_to_pixel(end.x, w).to_string());
             args.push(validate::normalized_to_pixel(end.y, h).to_string());
-            args.push((*duration_ms).clamp(1, 10_000).to_string());
+            args.push(validate::clamp_swipe_duration_ms(*duration_ms).to_string());
         }
         LiveSurfaceInputAction::Scroll {
             point,
@@ -152,8 +188,22 @@ fn build_adb_args(
             })?;
             let sx = validate::normalized_to_pixel(point.x, w) as i64;
             let sy = validate::normalized_to_pixel(point.y, h) as i64;
-            let ex = (sx - delta_x.round() as i64).clamp(0, i64::from(w.saturating_sub(1)));
-            let ey = (sy - delta_y.round() as i64).clamp(0, i64::from(h.saturating_sub(1)));
+            let dx = if delta_x.is_finite() {
+                delta_x.clamp(-100_000.0, 100_000.0).round() as i64
+            } else {
+                0
+            };
+            let dy = if delta_y.is_finite() {
+                delta_y.clamp(-100_000.0, 100_000.0).round() as i64
+            } else {
+                0
+            };
+            let ex = sx
+                .saturating_sub(dx)
+                .clamp(0, i64::from(w.saturating_sub(1)));
+            let ey = sy
+                .saturating_sub(dy)
+                .clamp(0, i64::from(h.saturating_sub(1)));
             args.push("swipe".to_owned());
             args.push(sx.to_string());
             args.push(sy.to_string());

@@ -1,27 +1,30 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use af_protocol::live_surface::{LiveSurfaceInputAction, LiveSurfaceKey};
+use af_protocol::live_surface::{
+    LIVE_SURFACE_ERROR_SENSITIVE_SCREEN, LiveSurfaceInputAction, LiveSurfaceKey,
+};
 use serde_json::json;
 use tokio::sync::watch;
 
 use crate::features::browser_live::{LiveBrowserManager, LiveCdpClient};
-use crate::live_surface_sessions::LiveSurfaceSlot;
+use crate::live_surface_sessions::{LiveSurfaceSessionManager, LiveSurfaceSlot};
 
 use super::{
-    DEFAULT_FRAME_QUALITY, IDLE_POLL_INTERVAL, RECONNECT_BACKOFF, image, publish_decoded_frame,
-    should_capture_now, sleep_or_cancel,
+    DEFAULT_FRAME_QUALITY, IDLE_POLL_INTERVAL, RECONNECT_BACKOFF, apply_screen_restriction, image,
+    publish_decoded_frame, record_capture_failure, should_capture_now, sleep_or_cancel, validate,
 };
 
 pub(super) async fn run_capture_loop(
     slot: Arc<LiveSurfaceSlot>,
+    live_surfaces: Weak<LiveSurfaceSessionManager>,
     browser: Arc<LiveBrowserManager>,
     session_id: String,
     initial_url: Option<String>,
     last_dimensions: Arc<Mutex<Option<(u32, u32)>>>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) {
-    let mut tried_auto_open = false;
+    let mut consecutive_failures = 0u32;
     loop {
         if *cancel_rx.borrow() {
             break;
@@ -38,28 +41,70 @@ pub(super) async fn run_capture_loop(
         let cdp = match browser.active_workbench_cdp(&session_id).await {
             Some(client) => client,
             None => {
-                if !tried_auto_open && browser.has_browser_binary() {
-                    tried_auto_open = true;
-                    let _ = browser
-                        .open_workbench_session(&session_id, initial_url.as_deref())
+                if browser.has_browser_binary() {
+                    let safe_url = initial_url
+                        .as_deref()
+                        .and_then(|u| browser.validate_workbench_url(u).ok());
+                    let open_res = browser
+                        .open_workbench_session(&session_id, safe_url.as_deref())
                         .await;
-                    if let Some(client) = browser.active_workbench_cdp(&session_id).await {
+                    if open_res.is_ok()
+                        && let Some(client) = browser.active_workbench_cdp(&session_id).await
+                    {
                         client
-                    } else if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
-                        break;
                     } else {
+                        record_capture_failure(
+                            &slot,
+                            &mut consecutive_failures,
+                            "browser_open_failed",
+                            "Failed to open Chrome live surface.",
+                        );
+                        if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
+                            break;
+                        }
                         continue;
                     }
-                } else if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
-                    break;
                 } else {
+                    record_capture_failure(
+                        &slot,
+                        &mut consecutive_failures,
+                        "browser_unavailable",
+                        "Headless browser binary is unavailable.",
+                    );
+                    if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
+                        break;
+                    }
                     continue;
                 }
             }
         };
+        if let Ok(info) = cdp.inspect_page().await
+            && validate::is_sensitive_browser_page(
+                &info.url,
+                &info.title,
+                !info.live_boxes.is_empty(),
+            )
+        {
+            apply_screen_restriction(
+                &live_surfaces,
+                &slot.surface_id,
+                LIVE_SURFACE_ERROR_SENSITIVE_SCREEN,
+                "Sensitive authentication screen redacted.",
+            );
+            if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
+                break;
+            }
+            continue;
+        }
         let raw_bytes = match capture_cdp_frame(&cdp).await {
             Ok(bytes) => bytes,
             Err(_) => {
+                record_capture_failure(
+                    &slot,
+                    &mut consecutive_failures,
+                    "capture_failed",
+                    "Chrome frame capture failed.",
+                );
                 if sleep_or_cancel(RECONNECT_BACKOFF, cancel_rx).await {
                     break;
                 }
@@ -67,7 +112,15 @@ pub(super) async fn run_capture_loop(
             }
         };
         if let Ok(decoded) = image::decode_frame(raw_bytes, false) {
+            consecutive_failures = 0;
             publish_decoded_frame(&slot, &last_dimensions, decoded);
+        } else {
+            record_capture_failure(
+                &slot,
+                &mut consecutive_failures,
+                "invalid_frame",
+                "Chrome returned an invalid image frame.",
+            );
         }
         if sleep_or_cancel(interval, cancel_rx).await {
             break;
@@ -150,8 +203,9 @@ pub(super) async fn dispatch_input(
             .await
             .map_err(|err| ("dispatch_failed".to_owned(), err.message))?;
             let steps = 4u32;
+            let clamped = validate::clamp_swipe_duration_ms(*duration_ms);
             let step_delay =
-                Duration::from_millis((u64::from(*duration_ms) / u64::from(steps)).clamp(1, 50));
+                Duration::from_millis((u64::from(clamped) / u64::from(steps)).clamp(1, 50));
             for i in 1..steps {
                 let t = f64::from(i) / f64::from(steps);
                 let mx = sx + (ex - sx) * t;
@@ -228,7 +282,10 @@ pub(super) async fn dispatch_input(
                         "No initial URL configured for Chrome home navigation.".to_owned(),
                     ));
                 };
-                cdp.navigate(None, url)
+                let validated = browser
+                    .validate_workbench_url(url)
+                    .map_err(|err| ("invalid_browser_url".to_owned(), err.message))?;
+                cdp.navigate(None, &validated)
                     .await
                     .map_err(|err| ("dispatch_failed".to_owned(), err.message))?;
                 Ok(())

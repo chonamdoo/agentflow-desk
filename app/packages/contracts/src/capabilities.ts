@@ -97,6 +97,11 @@ export const CapabilityId = z.enum([
   "sessions.human_checks",
   "host.managed_coding_worker",
   "host.mobile_qa",
+  "live.surface",
+  "live.android",
+  "live.ios",
+  "live.chrome",
+  "live.remote_control",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

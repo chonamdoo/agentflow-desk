@@ -176,6 +176,7 @@ pub struct ProbeCtx<'a> {
     live_browser_available: bool,
     live_ios_available: Option<bool>,
     live_android_available: Option<bool>,
+    live_idb_available: Option<bool>,
     lsp_runtime_disabled: Option<bool>,
     personal_reply_style: Option<State>,
     personal_connector_read: Option<PersonalConnectorProbe<'a>>,
@@ -202,6 +203,7 @@ impl<'a> ProbeCtx<'a> {
             live_browser_available: false,
             live_ios_available: None,
             live_android_available: None,
+            live_idb_available: None,
             lsp_runtime_disabled: None,
             personal_reply_style: None,
             personal_connector_read: None,
@@ -287,6 +289,13 @@ impl<'a> ProbeCtx<'a> {
     pub fn with_live_android_available(self, available: bool) -> Self {
         Self {
             live_android_available: Some(available),
+            ..self
+        }
+    }
+
+    pub fn with_live_idb_available(self, available: bool) -> Self {
+        Self {
+            live_idb_available: Some(available),
             ..self
         }
     }
@@ -554,6 +563,7 @@ pub fn prewarm_host_capability_probes() {
         }
     }
     crate::qa_tooling::prewarm_host_mobile_qa_tooling();
+    crate::qa_tooling::prewarm_live_surface_tooling();
 }
 
 fn host_managed_coding_worker_for(
@@ -622,7 +632,7 @@ fn live_ios_state(probe: &ProbeCtx<'_>) -> State {
         cfg!(target_os = "macos"),
         probe
             .live_ios_available
-            .unwrap_or_else(crate::qa_tooling::ios_simctl_tooling_present),
+            .unwrap_or_else(crate::qa_tooling::ios_simctl_tooling_present_cached),
     )
 }
 
@@ -649,7 +659,18 @@ fn live_surface_state(probe: &ProbeCtx<'_>) -> State {
 }
 
 fn live_remote_control_state(probe: &ProbeCtx<'_>) -> State {
-    live_surface_state(probe)
+    let ios_input = live_ios_state(probe) == State::Available
+        && probe
+            .live_idb_available
+            .unwrap_or_else(crate::qa_tooling::idb_companion_present);
+    if live_chrome_state(probe) == State::Available
+        || live_android_state(probe) == State::Available
+        || ios_input
+    {
+        State::Available
+    } else {
+        State::Unavailable(Reason::MissingDependency)
+    }
 }
 
 fn computer_control(probe: &ProbeCtx<'_>) -> State {
@@ -1199,7 +1220,9 @@ mod tests {
             State::Available
         );
 
-        let ios_ctx = none_ctx.with_live_ios_available(true);
+        let ios_ctx = none_ctx
+            .with_live_ios_available(true)
+            .with_live_idb_available(false);
         let expected_ios = if cfg!(target_os = "macos") {
             State::Available
         } else {
@@ -1211,6 +1234,19 @@ mod tests {
         );
         assert_eq!(
             capability_state(Capability::LiveSurface, &ios_ctx),
+            if cfg!(target_os = "macos") {
+                State::Available
+            } else {
+                State::Unavailable(Reason::MissingDependency)
+            }
+        );
+        assert_eq!(
+            capability_state(Capability::LiveRemoteControl, &ios_ctx),
+            State::Unavailable(Reason::MissingDependency)
+        );
+        let ios_with_idb = ios_ctx.with_live_idb_available(true);
+        assert_eq!(
+            capability_state(Capability::LiveRemoteControl, &ios_with_idb),
             if cfg!(target_os = "macos") {
                 State::Available
             } else {
