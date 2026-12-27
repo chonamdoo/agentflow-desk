@@ -1286,7 +1286,6 @@ impl LiveSurfaceSessionManager {
             (slot, device_key)
         };
         let manager = Arc::clone(self);
-        let sid = surface_id.to_owned();
         let task = tokio::spawn(async move {
             manager.finalize_surface_close(
                 &slot,
@@ -1294,7 +1293,6 @@ impl LiveSurfaceSessionManager {
                 "surface_deleted",
                 "Live surface closed.",
             );
-            let _ = sid;
         });
         let _ = task.await;
         Ok(())
@@ -1914,8 +1912,11 @@ impl LiveSurfaceSessionManager {
             if manager.shutting_down.load(Ordering::Acquire) {
                 return;
             }
-            let detached = {
+            let device_key = {
                 let mut surfaces = write_lock(&manager.surfaces);
+                if !surfaces.contains_key(&target_slot.surface_id) {
+                    return;
+                }
                 let mut inner = write_lock(&target_slot.inner);
                 if inner.idle_gen != expected_gen
                     || count_active_viewers(&inner.viewers) > 0
@@ -1924,41 +1925,24 @@ impl LiveSurfaceSessionManager {
                 {
                     return;
                 }
-                inner.shutdown_flag = true;
                 inner.state = LiveSurfaceState::Ended;
                 inner.pause_reason = None;
-                inner.control_owner = LiveSurfaceControlOwnerKind::None;
-                inner.control_owner_viewer_id = None;
-                inner.control_owner_label = None;
-                inner.control_epoch = inner.control_epoch.saturating_add(1);
                 inner.reason_code = Some("idle_timeout".to_owned());
                 inner.message = Some("Live surface closed after zero active viewers.".to_owned());
                 target_slot.frame_tx.send_replace(None);
-                surfaces.remove(&target_slot.surface_id);
-                let device_key = inner.device_key.take();
-                (inner.generation, device_key)
+                if surfaces.remove(&target_slot.surface_id).is_none() {
+                    return;
+                }
+                inner.device_key.take()
             };
-            let (shutdown_gen, device_key) = detached;
             let finalize_mgr = Arc::clone(&manager);
             let finalize_slot = Arc::clone(&target_slot);
             let _ = tokio::spawn(async move {
-                finalize_mgr.release_mobile_leases_for_surfaces(std::slice::from_ref(
-                    &finalize_slot.surface_id,
-                ));
-                finalize_mgr.revoke_tickets_for_surface(&finalize_slot.surface_id);
-                let _ = finalize_slot
-                    .control_tx
-                    .send(LiveSurfaceBroadcast::Shutdown {
-                        surface_id: finalize_slot.surface_id.clone(),
-                        generation: shutdown_gen,
-                        reason_code: "idle_timeout".to_owned(),
-                        message: "Live surface closed after zero active viewers.".to_owned(),
-                    });
-                let mut claims = mutex_lock(&finalize_mgr.device_claims);
-                release_device_claim_locked(
-                    &mut claims,
-                    &finalize_slot.surface_id,
-                    device_key.as_ref(),
+                finalize_mgr.finalize_surface_close(
+                    &finalize_slot,
+                    device_key,
+                    "idle_timeout",
+                    "Live surface closed after zero active viewers.",
                 );
             })
             .await;

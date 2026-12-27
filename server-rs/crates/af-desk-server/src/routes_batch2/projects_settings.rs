@@ -514,70 +514,29 @@ pub async fn handle(
                 }
                 (&Method::DELETE, None) => {
                     let pid_stop = id.clone();
-                    let mut held_locks = std::collections::BTreeMap::new();
-                    if let Some(ref srv) = ctx.server_state {
-                        let pid_list = id.clone();
-                        if let Ok(mut sids) = run_db(ctx.db, move |db| {
-                            Ok(db
-                                .list_sessions(Some(&pid_list), None, None, true)?
-                                .into_iter()
-                                .map(|s| s.id)
-                                .collect::<Vec<_>>())
-                        })
-                        .await
-                        {
-                            sids.sort();
-                            sids.dedup();
-                            for sid in sids {
-                                let guard = srv.batch3_state.session_lock(&sid).lock_owned().await;
-                                held_locks.insert(sid, guard);
-                            }
-                        }
-                    }
-                    let pid_after = id.clone();
-                    let res = run_db(ctx.db, move |db| db.archive_project(&id)).await;
-                    if res.is_ok()
-                        && let Some(ref srv) = ctx.server_state
-                    {
-                        if let Some(ref sup) = srv.factory_supervisor {
-                            sup.stop_project_task(&pid_stop);
-                        }
-                        if let Ok(mut sids) = run_db(ctx.db, move |db| {
-                            Ok(db
-                                .list_sessions(Some(&pid_after), None, None, true)?
-                                .into_iter()
-                                .map(|s| s.id)
-                                .collect::<Vec<_>>())
-                        })
-                        .await
-                        {
-                            sids.sort();
-                            sids.dedup();
-                            let missing: Vec<String> = sids
-                                .iter()
-                                .filter(|sid| !held_locks.contains_key(*sid))
-                                .cloned()
-                                .collect();
-                            for sid in missing {
-                                let guard = srv.batch3_state.session_lock(&sid).lock_owned().await;
-                                held_locks.insert(sid, guard);
-                            }
-                            for sid in sids {
-                                srv.batch3_state
-                                    .live_surfaces
-                                    .cleanup_session_async(
-                                        &sid,
-                                        "project_archived",
-                                        "Project archived; live surface closed.",
-                                    )
-                                    .await;
-                                if let Some(browser) = srv.batch3_state.live_browser() {
-                                    browser.close_workbench_session_if_open(&sid).await;
-                                }
-                            }
-                        }
-                    }
-                    drop(held_locks);
+                    let cleanup_state = ctx
+                        .server_state
+                        .as_ref()
+                        .map(|srv| std::sync::Arc::clone(&srv.batch3_state));
+                    let on_archived = ctx
+                        .server_state
+                        .as_ref()
+                        .and_then(|srv| srv.factory_supervisor.clone())
+                        .map(|sup| {
+                            Box::new(move || {
+                                sup.stop_project_task(&pid_stop);
+                            }) as Box<dyn FnOnce() + Send>
+                        });
+                    let cleanup_ref = cleanup_state
+                        .as_deref()
+                        .map(|s| s as &dyn crate::features::af_cli::context::ProjectArchiveCleanup);
+                    let res = crate::features::af_cli::context::archive_project_and_cleanup(
+                        ctx.db,
+                        &id,
+                        cleanup_ref,
+                        on_archived,
+                    )
+                    .await;
                     return Some(match res {
                         Ok(()) => json_response_opts(
                             StatusCode::OK,

@@ -16,8 +16,82 @@ use crate::live_surface_sessions::{
     LIVE_SURFACE_READONLY_FORBIDDEN_MESSAGE, LiveSurfaceError, TicketBinding,
 };
 use crate::mobile_project_scope::session_in_scope;
-use crate::routes_batch3::{Batch3Context, request_read_scope};
+use std::sync::Arc;
+
+use crate::routes_batch3::{Batch3Context, Batch3State, request_read_scope};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+
+pub async fn cleanup_session_detached(
+    state: &Arc<Batch3State>,
+    session_id: &str,
+    reason_code: &'static str,
+    message: &'static str,
+) {
+    let state = Arc::clone(state);
+    let sid = session_id.to_owned();
+    let task = tokio::spawn(async move {
+        state
+            .live_surfaces
+            .cleanup_session_async(&sid, reason_code, message)
+            .await;
+        if let Some(browser) = state.live_browser() {
+            browser.close_workbench_session_if_open(&sid).await;
+        }
+    });
+    let _ = task.await;
+}
+
+impl crate::features::af_cli::context::ProjectArchiveCleanup for Batch3State {
+    fn cleanup_archived_project<'a>(
+        &'a self,
+        db: Arc<DeskDb>,
+        project_id: String,
+        pre_sids: Vec<String>,
+    ) -> crate::features::af_cli::context::ProjectArchiveCleanupFuture<'a> {
+        let session = Arc::clone(&self.session);
+        let live_surfaces = Arc::clone(&self.live_surfaces);
+        let live_browser = self.live_browser();
+        Box::pin(async move {
+            let task = tokio::spawn(async move {
+                let mut all_sids = pre_sids;
+                let pid_query = project_id.clone();
+                match run_db(&db, move |db| {
+                    Ok(db
+                        .list_sessions(Some(&pid_query), None, None, true)?
+                        .into_iter()
+                        .map(|s| s.id)
+                        .collect::<Vec<_>>())
+                })
+                .await
+                {
+                    Ok(post_sids) => all_sids.extend(post_sids),
+                    Err(err) => {
+                        eprintln!(
+                            "project archive: failed to post-list sessions for {project_id}: {err}"
+                        );
+                    }
+                }
+                all_sids.sort();
+                all_sids.dedup();
+                for sid in all_sids {
+                    let lock = session.session_lock(&sid);
+                    let _guard = lock.lock().await;
+                    live_surfaces
+                        .cleanup_session_async(
+                            &sid,
+                            "project_archived",
+                            "Project archived; live surface closed.",
+                        )
+                        .await;
+                    if let Some(ref browser) = live_browser {
+                        browser.close_workbench_session_if_open(&sid).await;
+                    }
+                }
+            });
+            let _ = task.await;
+        })
+    }
+}
 
 pub async fn handle(
     method: &Method,

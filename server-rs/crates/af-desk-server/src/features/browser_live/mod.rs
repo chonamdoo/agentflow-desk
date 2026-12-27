@@ -1442,6 +1442,42 @@ pub(crate) fn is_safe_browser_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+pub type SessionLocker = Arc<dyn Fn(&str) -> Arc<tokio::sync::Mutex<()>> + Send + Sync>;
+
+pub(crate) async fn session_allows_browser_open(
+    db: &Arc<af_desk_db::DeskDb>,
+    session_id: &str,
+    project_scope: &crate::approved_recall::RecallProjectScope,
+) -> Result<(), (&'static str, &'static str)> {
+    let sid = session_id.to_owned();
+    let scope = project_scope.clone();
+    let check = crate::http_primitives::run_db(db, move |d| {
+        let session = match d.get_session(&sid) {
+            Ok(session) => session,
+            Err(af_desk_db::DbError::NotFound { .. }) => {
+                return Ok(Err(("session_not_found", "Session not found")));
+            }
+            Err(err) => return Err(err),
+        };
+        let aliases = crate::features::read_api::registry::Registry::aliases(d)?;
+        if !crate::mobile_project_scope::session_in_scope(d, &aliases, &scope, &sid)? {
+            return Ok(Err(("session_not_found", "Session not found")));
+        }
+        if d.is_session_or_project_archived(&sid)? {
+            if session.archived_at.is_some() || session.status.eq_ignore_ascii_case("archived") {
+                return Ok(Err(("session_archived", "Session is archived")));
+            }
+            return Ok(Err(("project_archived", "Project is archived")));
+        }
+        Ok(Ok(()))
+    })
+    .await;
+    match check {
+        Ok(inner) => inner,
+        Err(_) => Err(("db_unavailable", "Database unavailable")),
+    }
+}
+
 async fn close_workbench_slot(slot: &WorkbenchSessionSlot) {
     let inner = slot.running.lock().await.take();
     if let Some(inner) = inner {

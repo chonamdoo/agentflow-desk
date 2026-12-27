@@ -66,6 +66,7 @@ pub async fn serve_workbench_browser_ws(
     project_scope: crate::approved_recall::RecallProjectScope,
     db: Arc<DeskDb>,
     manager: Option<Arc<LiveBrowserManager>>,
+    session_locker: super::SessionLocker,
     raw_query: Option<String>,
 ) {
     let Some(manager) = manager else {
@@ -131,18 +132,23 @@ pub async fn serve_workbench_browser_ws(
     };
     let mut rx = slot.subscribe();
 
-    if open_on_connect && slot.active_cdp().await.is_none() {
-        match session_allows_browser_open(&db, &viewer.session_id, &project_scope).await {
-            Ok(()) => {
-                if let Err(err) = manager
-                    .open_workbench_session(&viewer.session_id, None)
-                    .await
-                {
-                    let _ = send_error(ws, err.code, &err.message).await;
+    if open_on_connect {
+        let lock = session_locker(&viewer.session_id);
+        let _guard = lock.lock().await;
+        if slot.active_cdp().await.is_none() {
+            match super::session_allows_browser_open(&db, &viewer.session_id, &project_scope).await
+            {
+                Ok(()) => {
+                    if let Err(err) = manager
+                        .open_workbench_session(&viewer.session_id, None)
+                        .await
+                    {
+                        let _ = send_error(ws, err.code, &err.message).await;
+                    }
                 }
-            }
-            Err((code, message)) => {
-                let _ = send_error(ws, code, message).await;
+                Err((code, message)) => {
+                    let _ = send_error(ws, code, message).await;
+                }
             }
         }
     }
@@ -164,7 +170,8 @@ pub async fn serve_workbench_browser_ws(
                             }
                             continue;
                         };
-                        if handle_client_message(ws, &db, &project_scope, &manager, &slot, &mut viewer, &msg).await.is_err() {
+                        let open_ctx = BrowserOpenContext { db: &db, project_scope: &project_scope, session_locker: &session_locker };
+                        if handle_client_message(ws, &open_ctx, &manager, &slot, &mut viewer, &msg).await.is_err() {
                             break;
                         }
                     }
@@ -325,44 +332,15 @@ async fn send_snapshot(
     Ok(())
 }
 
-async fn session_allows_browser_open(
-    db: &Arc<DeskDb>,
-    session_id: &str,
-    project_scope: &crate::approved_recall::RecallProjectScope,
-) -> Result<(), (&'static str, &'static str)> {
-    let sid = session_id.to_owned();
-    let scope = project_scope.clone();
-    let check = run_db(db, move |d| {
-        let session = match d.get_session(&sid) {
-            Ok(session) => session,
-            Err(af_desk_db::DbError::NotFound { .. }) => {
-                return Ok(Err(("session_not_found", "Session not found")));
-            }
-            Err(err) => return Err(err),
-        };
-        let aliases = crate::features::read_api::registry::Registry::aliases(d)?;
-        if !crate::mobile_project_scope::session_in_scope(d, &aliases, &scope, &sid)? {
-            return Ok(Err(("session_not_found", "Session not found")));
-        }
-        if d.is_session_or_project_archived(&sid)? {
-            if session.archived_at.is_some() || session.status.eq_ignore_ascii_case("archived") {
-                return Ok(Err(("session_archived", "Session is archived")));
-            }
-            return Ok(Err(("project_archived", "Project is archived")));
-        }
-        Ok(Ok(()))
-    })
-    .await;
-    match check {
-        Ok(inner) => inner,
-        Err(_) => Err(("db_unavailable", "Database unavailable")),
-    }
+struct BrowserOpenContext<'a> {
+    db: &'a Arc<DeskDb>,
+    project_scope: &'a crate::approved_recall::RecallProjectScope,
+    session_locker: &'a super::SessionLocker,
 }
 
 async fn handle_client_message(
     ws: &mut WebSocketStream<TokioIo<Upgraded>>,
-    db: &Arc<DeskDb>,
-    project_scope: &crate::approved_recall::RecallProjectScope,
+    open_ctx: &BrowserOpenContext<'_>,
     manager: &LiveBrowserManager,
     slot: &WorkbenchSessionSlot,
     viewer: &mut ViewerLoopState,
@@ -402,8 +380,14 @@ async fn handle_client_message(
             }
         }
         "open" => {
-            if let Err((code, message)) =
-                session_allows_browser_open(db, &viewer.session_id, project_scope).await
+            let lock = (open_ctx.session_locker)(&viewer.session_id);
+            let _guard = lock.lock().await;
+            if let Err((code, message)) = super::session_allows_browser_open(
+                open_ctx.db,
+                &viewer.session_id,
+                open_ctx.project_scope,
+            )
+            .await
             {
                 return send_error(ws, code, message).await;
             }

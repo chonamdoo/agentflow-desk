@@ -3347,3 +3347,248 @@ async fn d21_s3_archive_delete_project_archive_start_fresh_and_ws_reopen_guard_e
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn d21_s3_rest_browser_open_rejects_archived_session_and_project_e2e() {
+    let h = TestHarness::start("d21-s3-br-open").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+
+    let (arch_status, arch_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/archive", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(arch_status, StatusCode::OK, "{arch_body}");
+
+    let (open_sess_status, open_sess_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/browser/open", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(open_sess_status, StatusCode::CONFLICT, "{open_sess_body}");
+    assert_eq!(
+        open_sess_body["error"]["code"].as_str(),
+        Some("session_archived")
+    );
+
+    let (proj_arch_status, proj_arch_body) = http_json(
+        h.server.port(),
+        Method::DELETE,
+        &format!("/api/projects/{}", h.foreign_project_id),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(proj_arch_status, StatusCode::OK, "{proj_arch_body}");
+
+    let (open_proj_status, open_proj_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/browser/open", h.foreign_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(open_proj_status, StatusCode::CONFLICT, "{open_proj_body}");
+    assert_eq!(
+        open_proj_body["error"]["code"].as_str(),
+        Some("project_archived")
+    );
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn d21_s3_af_project_remove_cleans_live_surface_releases_device_and_closes_browser_e2e() {
+    let h = TestHarness::start("d21-s3-af-rem").await;
+    let owner_auth = format!("Bearer {TOKEN}");
+
+    let repo_dir = h.data_dir.join("repo-af-rem");
+    let state_root = h.data_dir.join("af-state-root");
+    let fake_af = h.data_dir.join("fake-af");
+    std::fs::create_dir_all(&repo_dir).expect("repo dir");
+    std::fs::create_dir_all(&state_root).expect("state root");
+    let sha = "a".repeat(64);
+    let script = format!(
+        "#!/bin/sh\n         if [ \"$1\" = \"state-root\" ]; then\n           echo '{{\"resolved\":\"{}\"}}'\n           exit 0\n         fi\n         case \"$1\" in --version|capabilities) exit 0 ;; esac\n         if [ \"$1\" = \"project\" ] && [ \"$2\" = \"add\" ]; then\n           printf '{{\"added\":true,\"kit\":{{\"action\":\"installed\",\"capabilities\":[\"afdesk/5\"],\"differs_from_machine\":false,\"digest\":\"{sha}\",\"version\":\"2.0.0\"}},\"project\":{{\"id\":\"proj-af-rem\",\"path\":\"%s\"}}}}\\n' \"$3\"\n           exit 0\n         fi\n         echo '{{\"ok\":true}}'\n",
+        state_root.display(),
+    );
+    std::fs::write(&fake_af, script).expect("write fake af");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_af, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake af");
+    }
+    std::fs::write(
+        h.data_dir.join("tools.lock.json"),
+        json!({ "schema": 1, "af": { "path": fake_af.display().to_string() } }).to_string(),
+    )
+    .expect("write tools.lock.json");
+
+    let (add_status, add_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        "/api/af/project-add",
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({ "path": repo_dir.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(add_status, StatusCode::OK, "{add_body}");
+
+    let (sess_status, sess_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        "/api/sessions",
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "projectId": "proj-af-rem",
+            "title": "Af Remove Session",
+            "provider": "claude"
+        })),
+    )
+    .await;
+    assert!(sess_status.is_success(), "{sess_status} {sess_body}");
+    let sess_id = sess_body["session"]["id"]
+        .as_str()
+        .or_else(|| sess_body["id"].as_str())
+        .expect("sess id")
+        .to_string();
+
+    let (surf_status, surf_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{sess_id}/live-surfaces"),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "avd-af-remove",
+            "viewerMode": "docked"
+        })),
+    )
+    .await;
+    assert_eq!(surf_status, StatusCode::CREATED, "{surf_body}");
+    let surf_id = surf_body["surfaceId"]
+        .as_str()
+        .expect("surf id")
+        .to_string();
+
+    let mut browser_ws = ws_connect(
+        h.server.port(),
+        &format!("/ws/browser?sessionId={sess_id}"),
+        None,
+        Some(&owner_auth),
+        None,
+    )
+    .await
+    .expect("browser ws connected");
+    let _init_state = recv_text_json(&mut browser_ws).await;
+
+    let (rem_status, rem_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        "/api/af/project-remove",
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({ "id": "proj-af-rem" })),
+    )
+    .await;
+    assert_eq!(rem_status, StatusCode::OK, "{rem_body}");
+
+    let (get_after_rem, _) = http_json(
+        h.server.port(),
+        Method::GET,
+        &format!("/api/live-surfaces/{surf_id}"),
+        Some(&owner_auth),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(get_after_rem, StatusCode::NOT_FOUND);
+
+    let (reacq_status, reacq_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/live-surfaces", h.allowed_session_id),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({
+            "kind": "android",
+            "targetId": "avd-af-remove",
+            "viewerMode": "docked"
+        })),
+    )
+    .await;
+    assert_eq!(reacq_status, StatusCode::CREATED, "{reacq_body}");
+
+    browser_ws
+        .send(Message::Text(json!({ "type": "open" }).to_string().into()))
+        .await
+        .expect("send open on removed project browser ws");
+    let mut saw_closed_tabs = false;
+    let mut saw_closed_state = false;
+    let reopen_err = loop {
+        let ev = recv_text_json(&mut browser_ws).await;
+        match ev["type"].as_str() {
+            Some("tabs") => {
+                assert_eq!(ev["tabs"].as_array().map(Vec::len), Some(0), "{ev}");
+                saw_closed_tabs = true;
+            }
+            Some("state") => {
+                assert_eq!(ev["open"].as_bool(), Some(false), "{ev}");
+                saw_closed_state = true;
+            }
+            _ => break ev,
+        }
+    };
+    assert!(saw_closed_tabs, "expected tabs close broadcast");
+    assert!(saw_closed_state, "expected state close broadcast");
+    assert_eq!(reopen_err["type"].as_str(), Some("error"), "{reopen_err}");
+    assert_eq!(reopen_err["code"].as_str(), Some("project_archived"));
+    let _ = browser_ws.close(None).await;
+
+    let (open_after_rem, open_after_rem_body) = http_json(
+        h.server.port(),
+        Method::POST,
+        &format!("/api/sessions/{sess_id}/browser/open"),
+        Some(&owner_auth),
+        None,
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        open_after_rem,
+        StatusCode::CONFLICT,
+        "{open_after_rem_body}"
+    );
+    assert_eq!(
+        open_after_rem_body["error"]["code"].as_str(),
+        Some("project_archived")
+    );
+
+    h.shutdown().await;
+}
