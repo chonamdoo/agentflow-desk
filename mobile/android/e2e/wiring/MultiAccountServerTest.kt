@@ -191,6 +191,8 @@ class MultiAccountServerTest : WiringServerCase() {
         assertEquals("acc-ma-1", switchedBody.text("accountId"))
         val switchedSession = switchedBody.getValue("session").jsonObject.text("id")
         assertEquals("acc-ma-1", sqlite("SELECT account_id FROM sessions WHERE id = '$switchedSession';"))
+        assertTrue(switchedSession != started)
+        assertEquals("acc-ma-2", sqlite("SELECT account_id FROM sessions WHERE id = '$started';"))
 
         allowSwitch(false)
         val denied = send("POST", "/api/sessions/$switchedSession/switch-account", """{"accountId":"acc-ma-2"}""", standard.token)
@@ -198,6 +200,7 @@ class MultiAccountServerTest : WiringServerCase() {
         assertEquals("mobile_account_switch_forbidden", errorCode(denied.second))
         assertEquals("acc-ma-1", sqlite("SELECT account_id FROM sessions WHERE id = '$switchedSession';"))
 
+        allowSwitch(true)
         val readonlyToken = scopedToken(MobileScope.MOBILE_READONLY, projectId)
         val readonlyStart = send(
             "POST",
