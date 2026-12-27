@@ -9549,11 +9549,19 @@ impl BackendController {
         let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
-            let existing = client
-                .get_bot_detail(&bot_id)
-                .await
-                .map(|d| d.capabilities)
-                .unwrap_or_default();
+            let existing = match client.get_bot_detail(&bot_id).await {
+                Ok(detail) => detail.capabilities,
+                Err(err) => {
+                    if rt_gen_ref.load(Ordering::Acquire) == connection {
+                        decrement_bot_patch_counter(&active_ref, &bot_id);
+                    }
+                    let reason = err.refusal_message().unwrap_or_else(|| {
+                        "봇 정보를 읽지 못해 브라우저 권한을 저장하지 않았습니다.".to_string()
+                    });
+                    let _ = tx.send(BackendMsg::BotsActionResult(Err(reason))).await;
+                    return;
+                }
+            };
             let mut next_caps: Vec<BotCapabilityInput> = existing
                 .into_iter()
                 .filter(|cap| {
