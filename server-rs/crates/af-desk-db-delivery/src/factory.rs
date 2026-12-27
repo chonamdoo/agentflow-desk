@@ -1910,25 +1910,36 @@ impl crate::DeliveryDb<'_> {
         })
     }
 
-    /// Persists a validated relative `vision_path` onto `projects` and emits `project.updated`.
-    pub fn set_project_vision_path(
+    pub fn with_active_project_vision_write<T>(
         &self,
         project_id: &str,
-        vision_path: &str,
-    ) -> Result<ProjectRecord, DbError> {
+        next_vision_path: Option<&str>,
+        validate: impl FnOnce(&ProjectRecord) -> Result<(), DbError>,
+        commit_file: impl FnOnce() -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
         let pid = project_id.to_string();
-        let vp = vision_path.trim().to_string();
+        let next_vp = next_vision_path.map(|vp| vp.trim().to_string());
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let _ = get_project_on_conn(tx, &pid)?;
-                tx.execute(
-                    "UPDATE projects SET vision_path = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![vp, now, pid],
-                )?;
-                let updated = get_project_on_conn(tx, &pid)?;
-                append_event_on_conn(tx, None, "project.updated", &json!({ "project": updated }))?;
-                Ok(updated)
+                let current = ensure_active_project_on_conn(tx, &pid)?;
+                validate(&current)?;
+                if let Some(vp) = next_vp.as_deref()
+                    && current.vision_path != vp
+                {
+                    tx.execute(
+                        "UPDATE projects SET vision_path = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![vp, now, pid],
+                    )?;
+                    let updated = get_project_on_conn(tx, &pid)?;
+                    append_event_on_conn(
+                        tx,
+                        None,
+                        "project.updated",
+                        &json!({ "project": updated }),
+                    )?;
+                }
+                commit_file()
             })
         })
     }

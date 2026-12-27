@@ -49,8 +49,9 @@ use crate::config::HostMode;
 use crate::factory::loop_task::FactorySupervisor;
 use crate::factory::ports::RepoRef;
 use crate::factory::vision::{
-    VisionPolicyError, VisionWriteError, parse_expected_rev_token, parse_if_match_rev,
-    read_project_vision, resolve_project_effective_limits, write_project_vision_conditional,
+    VisionCommitError, VisionPolicyError, VisionWriteError, parse_expected_rev_token,
+    parse_if_match_rev, read_project_vision, resolve_project_effective_limits,
+    write_project_vision_conditional_with_commit,
 };
 use crate::features::read_api::registry::Registry;
 use crate::http_primitives::RouteRequest;
@@ -1443,6 +1444,9 @@ async fn handle_vision_put(
         Ok(proj) => proj,
         Err(err) => return ctx.db_error(err),
     };
+    if let Some(resp) = ensure_project_not_archived(&project, ctx) {
+        return resp;
+    }
     if content.trim().is_empty()
         && loop_task::parse_autonomy_mode(&project.autonomy_mode).is_autonomous_factory()
     {
@@ -1452,19 +1456,42 @@ async fn handle_vision_put(
     let configured_vision_path = project.vision_path.clone();
     let override_path_for_write = override_path.clone();
     let content_owned = content.to_string();
+    let db_for_commit = std::sync::Arc::clone(ctx.db);
+    let pid_for_commit = project_id.clone();
+    let content_is_empty = content.trim().is_empty();
+    let update_vision_path = override_path.is_some();
     let write_result = tokio::task::spawn_blocking(move || {
-        write_project_vision_conditional(
+        write_project_vision_conditional_with_commit(
             &project_path,
             &configured_vision_path,
             override_path_for_write.as_deref(),
             &content_owned,
             expected_rev.as_deref(),
+            |doc_path, rename| {
+                db_for_commit.with_active_project_vision_write(
+                    &pid_for_commit,
+                    update_vision_path.then_some(doc_path),
+                    |current| {
+                        if content_is_empty
+                            && loop_task::parse_autonomy_mode(&current.autonomy_mode)
+                                .is_autonomous_factory()
+                        {
+                            return Err(DbError::Conflict {
+                                code: "vision_required",
+                                message: "A non-empty VISION.md document is required".to_string(),
+                            });
+                        }
+                        Ok(())
+                    },
+                    || rename().map_err(|err| DbError::Io(std::io::Error::other(err.to_string()))),
+                )
+            },
         )
     })
     .await;
     let doc = match write_result {
         Ok(Ok(doc)) => doc,
-        Ok(Err(VisionWriteError::Conflict(current))) => {
+        Ok(Err(VisionCommitError::Write(VisionWriteError::Conflict(current)))) => {
             aliases.public_id(&mut project_id);
             let mut resp = json_response_opts(
                 StatusCode::CONFLICT,
@@ -1485,10 +1512,41 @@ async fn handle_vision_put(
             attach_vision_headers(&mut resp, &current.rev);
             return resp;
         }
-        Ok(Err(VisionWriteError::InvalidExpectedRev(msg))) => {
+        Ok(Err(VisionCommitError::Write(VisionWriteError::InvalidExpectedRev(msg)))) => {
             return ctx.err(StatusCode::BAD_REQUEST, "invalid_expected_rev", &msg);
         }
-        Ok(Err(VisionWriteError::Error(err))) => return vision_error_response(err, ctx),
+        Ok(Err(VisionCommitError::Write(VisionWriteError::Error(err)))) => {
+            return vision_error_response(err, ctx);
+        }
+        Ok(Err(VisionCommitError::Commit(DbError::Conflict {
+            code: "vision_required",
+            ..
+        }))) => {
+            return vision_policy_error_response(VisionPolicyError::VisionRequired, ctx);
+        }
+        Ok(Err(VisionCommitError::Commit(DbError::Io(err)))) => {
+            return ctx.err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                &err.to_string(),
+            );
+        }
+        Ok(Err(VisionCommitError::Commit(err))) => return ctx.db_error(err),
+        Ok(Err(VisionCommitError::RollbackFailed {
+            commit_error,
+            rollback_error,
+        })) => {
+            eprintln!(
+                "vision save commit failed and rollback failed for project {project_id}: commit={commit_error}; rollback={rollback_error}"
+            );
+            return ctx.err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "vision_rollback_failed",
+                &format!(
+                    "Failed to commit vision update ({commit_error}) and failed to restore previous vision file ({rollback_error})"
+                ),
+            );
+        }
         Err(err) => {
             return ctx.err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1497,17 +1555,6 @@ async fn handle_vision_put(
             );
         }
     };
-    if override_path.is_some() && project.vision_path != doc.path {
-        let pid_update = project_id.clone();
-        let next_path = doc.path.clone();
-        if let Err(err) = run_db(ctx.db, move |db| {
-            db.set_project_vision_path(&pid_update, &next_path)
-        })
-        .await
-        {
-            return ctx.db_error(err);
-        }
-    }
     aliases.public_id(&mut project_id);
     let mut resp = json_response_opts(
         StatusCode::OK,

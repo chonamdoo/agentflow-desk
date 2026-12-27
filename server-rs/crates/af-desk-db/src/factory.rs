@@ -245,12 +245,19 @@ impl DeskDb {
         DeliveryDb(&self.handle).get_open_factory_inbox_kind(project_id, item_id)
     }
 
-    pub fn set_project_vision_path(
+    pub fn with_active_project_vision_write<T>(
         &self,
         project_id: &str,
-        vision_path: &str,
-    ) -> Result<ProjectRecord, crate::DbError> {
-        DeliveryDb(&self.handle).set_project_vision_path(project_id, vision_path)
+        next_vision_path: Option<&str>,
+        validate: impl FnOnce(&ProjectRecord) -> Result<(), crate::DbError>,
+        commit_file: impl FnOnce() -> Result<T, crate::DbError>,
+    ) -> Result<T, crate::DbError> {
+        DeliveryDb(&self.handle).with_active_project_vision_write(
+            project_id,
+            next_vision_path,
+            validate,
+            commit_file,
+        )
     }
 
     pub fn get_factory_project_state(&self, project_id: &str) -> Result<Value, crate::DbError> {
