@@ -1154,6 +1154,7 @@ data class ProjectSessionDetail(
     val completionChecks: ImmutableList<CompletionCheck> = persistentListOf(),
     val automaticReturns: ImmutableList<AutomaticReturn> = persistentListOf(),
     val followups: FollowupList? = null,
+    val activeTurnStartedAtEpochMs: Long? = null,
 )
 
 @Immutable

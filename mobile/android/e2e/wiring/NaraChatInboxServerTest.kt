@@ -32,7 +32,7 @@ import org.robolectric.annotation.Config
 class NaraChatInboxServerTest : WiringServerCase() {
     @Test
     fun realServerQueueRoundTripMissingSessionAndNotificationsWorkEndToEnd() {
-        val workDir = File(root, "work-nara-chat")
+        val workDir = File(root, "work-nara-chat").apply { mkdirs() }.canonicalFile
         val projectId = call(
             "POST",
             "/api/projects",

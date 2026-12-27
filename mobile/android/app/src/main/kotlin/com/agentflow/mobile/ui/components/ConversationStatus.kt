@@ -20,7 +20,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -29,6 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -37,7 +40,12 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPaused
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionCopy
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
@@ -51,23 +59,28 @@ import kotlinx.coroutines.delay
 private const val SKELETON_GROUPS = 3
 private const val SKELETON_HALF_PULSE_MS = 700
 private const val FIRST_CONNECTION_DELAY_MS = 1_000L
+private const val PAUSED_RING_FRACTION = 0.25f
 private val SkeletonWidths = listOf(0.25f, 1f, 0.72f)
 
 @Composable
 internal fun ConversationLoadingSkeleton(modifier: Modifier = Modifier) {
     val tokens = AgentFlowTokens.colors
-    val pulse = rememberInfiniteTransition(label = "conversation-skeleton").animateFloat(
-        initialValue = AgentFlowOpacity.MUTED,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(SKELETON_HALF_PULSE_MS), RepeatMode.Reverse),
-        label = "conversation-skeleton-opacity",
-    )
+    val pulse = if (LocalNaraMotionPaused.current) {
+        null
+    } else {
+        rememberInfiniteTransition(label = "conversation-skeleton").animateFloat(
+            initialValue = AgentFlowOpacity.MUTED,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(SKELETON_HALF_PULSE_MS), RepeatMode.Reverse),
+            label = "conversation-skeleton-opacity",
+        )
+    }
     Column(
         modifier = modifier
             .fillMaxWidth()
             .testTag("conversation-loading")
             .clearAndSetSemantics { contentDescription = "이전 대화를 불러오는 중" }
-            .graphicsLayer { alpha = pulse.value },
+            .graphicsLayer { alpha = pulse?.value ?: AgentFlowOpacity.MUTED },
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s5u),
     ) {
         repeat(SKELETON_GROUPS) {
@@ -162,6 +175,89 @@ internal fun ConversationConnectionLine(connection: ConversationConnection, modi
     ) {
         StatusSpinner()
         Text(words, style = MaterialTheme.typography.labelMedium, color = AgentFlowTokens.colors.fg3, maxLines = 1)
+    }
+}
+
+@Composable
+internal fun ProgressRing(
+    color: Color,
+    strokeWidth: Dp,
+    modifier: Modifier = Modifier,
+) {
+    if (LocalNaraMotionPaused.current) {
+        CircularProgressIndicator(
+            progress = { PAUSED_RING_FRACTION },
+            modifier = modifier,
+            color = color,
+            strokeWidth = strokeWidth,
+            trackColor = Color.Transparent,
+        )
+    } else {
+        CircularProgressIndicator(modifier = modifier, color = color, strokeWidth = strokeWidth)
+    }
+}
+
+@Immutable
+internal data class HostConnectionNotice(
+    val label: String,
+    val lastSeen: String?,
+    val canReconnect: Boolean,
+    val hostName: String = "",
+    val isReconnecting: Boolean = false,
+)
+
+@Composable
+internal fun HostConnectionLine(
+    notice: HostConnectionNotice,
+    onReconnect: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = AgentFlowComponentSize.controlMd)
+            .testTag("host-connection-line"),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (notice.isReconnecting) {
+            StatusSpinner()
+        }
+        Row(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .clearAndSetSemantics {
+                    text = AnnotatedString(notice.hostName + notice.label)
+                    liveRegion = LiveRegionMode.Polite
+                },
+        ) {
+            if (notice.hostName.isNotEmpty()) {
+                Text(
+                    text = notice.hostName,
+                    modifier = Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = notice.label,
+                style = MaterialTheme.typography.labelMedium,
+                color = tokens.fg3,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        notice.lastSeen?.let {
+            Text(it, style = MaterialTheme.typography.labelMedium, color = tokens.fg3, maxLines = 1)
+        }
+        if (notice.canReconnect) {
+            TextButton(onClick = onReconnect) {
+                Text(NaraReconnectionCopy.ACTION_RECONNECT, color = tokens.fg, maxLines = 1)
+            }
+        }
     }
 }
 

@@ -33,6 +33,7 @@ import androidx.navigation3.ui.NavDisplay
 import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccessSnackbar
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPaused
 import com.agentflow.mobile.core.designsystem.components.nara.NaraReconnectionNote
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
@@ -761,6 +762,7 @@ fun AgentFlowAppShell(
     ) { splitProjects ->
         Box(Modifier.fillMaxSize()) {
             androidx.compose.runtime.CompositionLocalProvider(
+                LocalNaraMotionPaused provides homeState.isHostOffline,
                 com.agentflow.mobile.ui.components.LocalMobileMenu provides com.agentflow.mobile.ui.components.MobileMenuActions(
                     host = activeHost?.takeUnless { homeState.authExpired || homeState.connectionLost },
                     onUsage = { push(AppDestination.Usage) },
@@ -848,7 +850,7 @@ fun AgentFlowAppShell(
                                 briefingViewModel.send(sid, activeProjects)
                             },
                             onRetry = {
-                                homeViewModel.refresh()
+                                homeViewModel.reconnect()
                                 briefingViewModel.refresh()
                             },
                             onOpenSettings = { push(AppDestination.Settings()) },
@@ -1083,7 +1085,9 @@ fun AgentFlowAppShell(
                             onSelectProject = { selection.value = it },
                             host = activeHost,
                             snapshot = workspaceDisplaySnapshot,
-                            online = homeState.errorMessage == null && !homeState.authExpired,
+                            online = !homeState.isHostOffline && !homeState.authExpired,
+                            isReconnecting = homeState.isReconnecting,
+                            onRetryConnection = homeViewModel::reconnect,
                             scope = actionScope,
                             workspace = workspace,
                             onRefresh = homeViewModel::refresh,
@@ -1321,6 +1325,8 @@ fun AgentFlowAppShell(
                             followupsEnabled = prefs.followUps && (snapshot?.followupsEnabled ?: true),
                             followupsSendOnClick = snapshot?.followupsSendOnClick ?: false,
                             onSendFollowup = projectSessionViewModel::sendFollowup,
+                            hostName = activeHost?.displayName.orEmpty(),
+                            lastReceivedAt = snapshot?.generatedAt,
                             compactAction = {
                                 SessionCompactAction(
                                     enabled = canMutateSession && projectSessionState.session != null,
@@ -2290,6 +2296,8 @@ fun AgentFlowAppShell(
             state = hostResourcesState,
             currentProjectId = currentHostProjectId,
             onDismiss = hostResourcesViewModel::closeSheet,
+            onHidePressure = hostResourcesViewModel::hidePressure,
+            onShowPressure = hostResourcesViewModel::showPressure,
         )
         if (showCreateRoomSheet) {
             val installedBots = remember(snapshot?.bots) {

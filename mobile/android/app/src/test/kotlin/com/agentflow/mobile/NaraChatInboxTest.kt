@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -71,6 +72,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
@@ -271,9 +273,11 @@ class NaraChatInboxTest {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun pendingQueueBubbleTriggersSendNowHoldCancelAndLocksOffline() {
         val actions = mutableListOf<String>()
         var offline by mutableStateOf(false)
+        var canControl by mutableStateOf(true)
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 NaraPendingQueueBubble(
@@ -282,6 +286,7 @@ class NaraChatInboxTest {
                         NaraQueuedMessageItem("q2", "새로 보낸 말"),
                     ),
                     offline = offline,
+                    controlsEnabled = canControl,
                     onSendNow = { actions += "send:$it" },
                     onKeepAfterTurn = { actions += "hold:$it" },
                     onCancel = { actions += "cancel:$it" },
@@ -295,7 +300,25 @@ class NaraChatInboxTest {
         compose.onNodeWithTag("nara-queue-cancel").performClick()
         assertEquals(listOf("send:q2", "hold:q2", "cancel:q2"), actions)
 
-        compose.runOnIdle { offline = true }
+        actions.clear()
+        compose.onNodeWithTag("nara-queue-open").performClick()
+        val sheet = hasAnyAncestor(hasTestTag("nara-part-sheet"))
+        compose.onAllNodes(hasText(NaraStoppedWorkCopy.SEND_NOW_WARNING) and sheet).assertCountEquals(1)
+        compose.onAllNodes(hasText("고치기") and sheet).assertCountEquals(0)
+        compose.onNodeWithTag("nara-queue-sheet-send-now-q1").performClick()
+        compose.onNodeWithTag("nara-queue-sheet-cancel-q2").performClick()
+        assertEquals(listOf("send:q1", "cancel:q2"), actions)
+
+        compose.runOnIdle { canControl = false }
+        compose.onNodeWithTag("nara-queue-sheet-send-now-q1").assertIsNotEnabled()
+        compose.onNodeWithTag("nara-queue-sheet-cancel-q2").assertIsNotEnabled()
+
+        compose.runOnIdle {
+            canControl = true
+            offline = true
+        }
+        compose.onNodeWithTag("nara-queue-sheet-send-now-q1").assertIsNotEnabled()
+        compose.onNodeWithTag("nara-queue-sheet-cancel-q2").assertIsNotEnabled()
         compose.onNodeWithTag("nara-queue-send-now").assertIsNotEnabled()
         compose.onNodeWithTag("nara-queue-after-turn").assertIsNotEnabled()
         compose.onNodeWithTag("nara-queue-cancel").assertIsNotEnabled()
@@ -415,6 +438,76 @@ class NaraChatInboxTest {
         compose.onAllNodesWithText(NaraStoppedWorkCopy.INTERRUPT_TITLE).assertCountEquals(0)
         assertNull(controller.activeAlert)
         assertEquals(0, interrupts)
+    }
+
+    @Test
+    fun turnCardShowsElapsedWithAllSubagentsOpensSheetAndResetsWhenCleared() {
+        val startedAt = System.currentTimeMillis() - (5 * 3_600 + 47 * 60 + 5) * 1_000L
+        val initialItems = persistentListOf(
+            SubagentItem("i-1", "s-1", childThreadId = "c-1", title = "시험 고치기", status = SubagentStatus.IN_PROGRESS),
+            SubagentItem("i-2", "s-1", childThreadId = "c-2", title = "문서 찾기", status = SubagentStatus.COMPLETED),
+        )
+        var screenState by mutableStateOf(
+            ProjectSessionUiState(
+                sessionId = "s-1",
+                projectName = "Nara",
+                session = ProjectSessionSummary("s-1", "p-1", "대화", "running", provider = "claude"),
+                turnStartedAtEpochMs = startedAt,
+                subagents = SubagentUiState(items = initialItems),
+            ),
+        )
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                ProjectSessionScreen(
+                    state = screenState,
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                )
+            }
+        }
+        compose.onNodeWithText("5시간 47분 · 하위 작업 2").assertIsDisplayed()
+        compose.onNodeWithTag("nara-card-deck-single").performClick()
+        compose.onNodeWithTag("session-subagents-sheet").assertIsDisplayed()
+        compose.onNode(hasText("시험 고치기") and hasAnyAncestor(hasTestTag("session-subagents-sheet"))).assertExists()
+        compose.onNode(hasText("문서 찾기") and hasAnyAncestor(hasTestTag("session-subagents-sheet"))).assertExists()
+
+        compose.runOnIdle { screenState = screenState.copy(subagents = SubagentUiState()) }
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("session-subagents-sheet").assertCountEquals(0)
+
+        compose.runOnIdle { screenState = screenState.copy(subagents = SubagentUiState(items = initialItems)) }
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("session-subagents-sheet").assertCountEquals(0)
+    }
+
+    @Test
+    fun elapsedLabelFreezesWhileMotionIsPaused() {
+        val startedAt = System.currentTimeMillis() - 10_000L
+        var paused by mutableStateOf(true)
+        var initialLabel: String? = null
+        compose.setContent {
+            androidx.compose.runtime.CompositionLocalProvider(
+                com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPaused provides paused,
+            ) {
+                AgentFlowTheme(darkTheme = false) {
+                    val label = com.agentflow.mobile.ui.screens.rememberElapsedLabel(startedAt)
+                    if (initialLabel == null) initialLabel = label
+                    androidx.compose.material3.Text(label.orEmpty())
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(3_000L)
+        compose.waitForIdle()
+        compose.onNodeWithText(requireNotNull(initialLabel)).assertIsDisplayed()
+        compose.runOnIdle { paused = false }
     }
 
     @Test

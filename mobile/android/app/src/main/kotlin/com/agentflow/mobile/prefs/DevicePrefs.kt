@@ -130,6 +130,12 @@ class DevicePrefs @Inject constructor(@ApplicationContext context: Context) {
         prefs.edit().putString("last_conversation:$hostId", "$projectId\t$sessionId").apply()
     }
 
+    fun hostPressureHide(hostId: String): String? = prefs.getString("host_pressure_hide:$hostId", null)
+
+    fun setHostPressureHide(hostId: String, record: String?) {
+        prefs.edit().putString("host_pressure_hide:$hostId", record).apply()
+    }
+
     private fun update(key: String, value: Boolean, transform: (DevicePrefsState) -> DevicePrefsState) {
         prefs.edit().putBoolean(key, value).apply()
         mutable.value = transform(mutable.value)

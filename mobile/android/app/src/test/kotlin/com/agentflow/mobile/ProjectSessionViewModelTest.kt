@@ -603,6 +603,42 @@ class ProjectSessionViewModelTest {
     }
 
     @Test
+    fun serverTurnStartReplacesTheUpdatedTimeAndStaysSteadyAcrossPolls() = runTest(testDispatcher) {
+        val startedAt = System.currentTimeMillis() - 5 * 3_600_000L
+        var serverStart: Long? = startedAt
+        val repo = object : TestProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(
+                        sessionId = sessionId,
+                        projectId = "project",
+                        title = "대화",
+                        status = "running",
+                        updatedAtEpochMs = System.currentTimeMillis() - 1_000L,
+                    ),
+                    activeTurnStartedAtEpochMs = serverStart,
+                ),
+            )
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?) =
+                Result.success("running")
+        }
+        val vm = ProjectSessionViewModel(repo)
+        try {
+            vm.openSession("s")
+            runCurrent()
+            assertEquals(startedAt, vm.state.value.turnStartedAtEpochMs)
+            serverStart = null
+            vm.refresh()
+            runCurrent()
+            assertEquals(startedAt, vm.state.value.turnStartedAtEpochMs)
+        } finally {
+            vm.closeSession()
+            runCurrent()
+        }
+    }
+
+    @Test
     fun delayedTerminalCannotFinishANewerTurnAcrossReconnect() = runTest(testDispatcher) {
         val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 16)
         val realtime = object : DeskRealtimeRepository {

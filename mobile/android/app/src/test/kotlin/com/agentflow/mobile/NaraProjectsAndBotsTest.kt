@@ -29,6 +29,7 @@ import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -290,6 +291,67 @@ class NaraProjectsAndBotsTest {
         compose.onNodeWithContentDescription("프로젝트 도구").performClick()
         compose.onNodeWithText("전체 대화 검색").assertIsDisplayed()
         compose.onNodeWithText("전체 작업 · PR").assertIsDisplayed()
+    }
+
+    @Test
+    fun lostConnectionShowsOneGreyHeaderLineEvenInSplitView() {
+        val snapshot = DeskSnapshot(
+            serverVersion = "1",
+            generatedAt = "2026-12-26T00:00:00Z",
+            estop = EstopState(false),
+            bots = emptyList(),
+            approvals = emptyList(),
+            rooms = emptyList(),
+            boardCards = emptyList(),
+            notifications = emptyList(),
+            evidence = emptyList(),
+            orchestratorSessionId = null,
+            projects = listOf(RegisteredProject("p1", "정산 앱")),
+        )
+        val workspace = WorkspaceViewModel(StubWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+        var isReconnecting by mutableStateOf(true)
+        var split by mutableStateOf(true)
+        var retries = 0
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                WorkspaceScreen(
+                    host = host,
+                    snapshot = snapshot,
+                    splitProjects = split,
+                    selected = "p1",
+                    onSelectProject = {},
+                    online = false,
+                    scope = host.scope,
+                    workspace = workspace,
+                    onRefresh = {},
+                    onSearch = {},
+                    onRequest = {},
+                    onSession = { _, _ -> },
+                    onEvidence = {},
+                    onModels = { Result.success(emptyList()) },
+                    onBack = {},
+                    onOpenDrawer = {},
+                    onAllWork = {},
+                    lastReadEpochMs = 0L,
+                    isReconnecting = isReconnecting,
+                    onRetryConnection = { retries++ },
+                )
+            }
+        }
+        compose.onAllNodesWithTag("host-connection-line").assertCountEquals(1)
+        compose.onNodeWithText("desk.tail9f.ts.net에 다시 연결하는 중").assertExists()
+        compose.onNodeWithText("연결 오류").assertDoesNotExist()
+        compose.onNodeWithText("다시 연결").assertDoesNotExist()
+
+        compose.runOnIdle {
+            isReconnecting = false
+            split = false
+        }
+        compose.onAllNodesWithTag("host-connection-line").assertCountEquals(1)
+        compose.onNodeWithText("연결이 끊겼어요").assertIsDisplayed()
+        compose.onNodeWithText("까지 받음", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("다시 연결").performClick()
+        compose.runOnIdle { assertEquals(1, retries) }
     }
 
     @Test

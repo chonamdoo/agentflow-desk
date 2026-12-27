@@ -366,6 +366,7 @@ data class SessionTurnDto(
     val status: String = "",
     val stopReason: String? = null,
     val kind: String? = null,
+    val startedAt: String? = null,
 )
 
 @Serializable
@@ -1219,7 +1220,9 @@ data class RateLimitWindowDto(
     val label: String = "",
     val status: String = "ok",
     val usedPercent: Double? = null,
+    val usedPercentAt: String? = null,
     val resetsAt: String? = null,
+    val observedAt: String? = null,
     val stale: Boolean = false,
 )
 
