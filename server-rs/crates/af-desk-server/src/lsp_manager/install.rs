@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +23,7 @@ use url::{Host, Url};
 use uuid::Uuid;
 
 use super::LspError;
+use super::proposal_card::{AF_LSP_INSTALL_PROPOSAL_TEMPLATE_ID, CompiledLspInstallProposalCard};
 use crate::vault::scrub_child_command_env;
 
 const INTENT_TTL_MS: u64 = 15 * 60 * 1000;
@@ -1630,6 +1632,13 @@ impl Drop for InProgressInstallGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingProposalSnapshot {
+    pub proposal: PendingInstallIntent,
+    pub proposal_card: CompiledLspInstallProposalCard,
+}
+
 #[derive(Debug, Clone)]
 pub struct IssuedProposalSurface {
     pub surface_id: String,
@@ -1643,12 +1652,20 @@ pub struct IssuedProposalSurface {
     pub replay_only: bool,
 }
 
+#[derive(Debug, Clone)]
+struct IssuedSurfaceRecord {
+    surface: IssuedProposalSurface,
+    seq: u64,
+    card: Option<CompiledLspInstallProposalCard>,
+}
+
 pub struct LspInstallCoordinator {
     data_dir: PathBuf,
     db: Option<Arc<DeskDb>>,
     path_override: Option<OsString>,
     intents: Mutex<HashMap<String, PendingInstallIntent>>,
-    surface_issuances: Mutex<HashMap<String, IssuedProposalSurface>>,
+    surface_issuances: Mutex<HashMap<String, IssuedSurfaceRecord>>,
+    next_surface_seq: AtomicU64,
     active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     in_progress_servers: Mutex<HashSet<LspLanguage>>,
     states: Mutex<BTreeMap<LspLanguage, InstallLifecycleState>>,
@@ -1671,6 +1688,7 @@ impl LspInstallCoordinator {
             path_override,
             intents: Mutex::new(HashMap::new()),
             surface_issuances: Mutex::new(HashMap::new()),
+            next_surface_seq: AtomicU64::new(1),
             active_cancels: Mutex::new(HashMap::new()),
             in_progress_servers: Mutex::new(HashSet::new()),
             states: Mutex::new(BTreeMap::new()),
@@ -1680,24 +1698,44 @@ impl LspInstallCoordinator {
         }
     }
 
-    pub fn register_issued_surface(&self, surface: IssuedProposalSurface) {
+    fn insert_issued_surface(
+        &self,
+        surface: IssuedProposalSurface,
+        card: Option<CompiledLspInstallProposalCard>,
+    ) {
         let now = now_ms();
+        let seq = self.next_surface_seq.fetch_add(1, Ordering::AcqRel);
         let mut guard = self
             .surface_issuances
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, existing| existing.expires_at_ms > now);
+        guard.retain(|_, existing| existing.surface.expires_at_ms > now);
         while guard.len() >= MAX_PENDING_INTENTS {
             let Some(oldest) = guard
                 .iter()
-                .min_by_key(|(_, item)| item.expires_at_ms)
+                .min_by_key(|(_, item)| (item.surface.expires_at_ms, item.seq))
                 .map(|(k, _)| k.clone())
             else {
                 break;
             };
             guard.remove(&oldest);
         }
-        guard.insert(surface.surface_id.clone(), surface);
+        guard.insert(
+            surface.surface_id.clone(),
+            IssuedSurfaceRecord { surface, seq, card },
+        );
+    }
+
+    pub fn register_issued_surface(&self, surface: IssuedProposalSurface) {
+        self.insert_issued_surface(surface, None);
+    }
+
+    pub fn register_issued_surface_with_card(
+        &self,
+        surface: IssuedProposalSurface,
+        card: CompiledLspInstallProposalCard,
+    ) {
+        self.insert_issued_surface(surface, Some(card));
     }
 
     pub fn lookup_issued_surface(&self, surface_id: &str) -> Option<IssuedProposalSurface> {
@@ -1705,7 +1743,7 @@ impl LspInstallCoordinator {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(surface_id)
-            .cloned()
+            .map(|record| record.surface.clone())
     }
 
     pub fn mark_surface_replay_only(&self, surface_id: &str) -> bool {
@@ -1713,8 +1751,8 @@ impl LspInstallCoordinator {
             .surface_issuances
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(surface) = guard.get_mut(surface_id) {
-            surface.replay_only = true;
+        if let Some(record) = guard.get_mut(surface_id) {
+            record.surface.replay_only = true;
             return true;
         }
         false
@@ -1725,11 +1763,71 @@ impl LspInstallCoordinator {
             .surface_issuances
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for surface in guard.values_mut() {
-            if surface.approval_id == approval_id {
-                surface.replay_only = true;
+        for record in guard.values_mut() {
+            if record.surface.approval_id == approval_id {
+                record.surface.replay_only = true;
             }
         }
+    }
+
+    pub fn pending_proposal_for(
+        &self,
+        language: LspLanguage,
+        binding: &InstallBinding,
+    ) -> Option<PendingProposalSnapshot> {
+        if !is_local_desktop_owner_actor(&binding.owner) {
+            return None;
+        }
+        let now = now_ms();
+        let mut candidates: Vec<(u64, u64, String, CompiledLspInstallProposalCard)> = {
+            let guard = self
+                .surface_issuances
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .filter_map(|record| {
+                    let surface = &record.surface;
+                    if surface.replay_only
+                        || surface.expires_at_ms <= now
+                        || surface.template_id != AF_LSP_INSTALL_PROPOSAL_TEMPLATE_ID
+                        || surface.owner != binding.owner
+                        || surface.host != binding.host
+                        || surface.root != binding.root
+                        || surface.policy_generation != binding.policy_generation
+                    {
+                        return None;
+                    }
+                    let card = record.card.as_ref()?;
+                    Some((
+                        record.seq,
+                        surface.expires_at_ms,
+                        surface.approval_id.clone(),
+                        card.clone(),
+                    ))
+                })
+                .collect()
+        };
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_seq, _surface_expires_at_ms, approval_id, proposal_card) in candidates {
+            let Some(proposal) = self.peek_pending_intent(&approval_id) else {
+                continue;
+            };
+            if proposal.language == language
+                && proposal.approval_id == approval_id
+                && proposal.expires_at_ms > now
+                && proposal.owner == binding.owner
+                && proposal.host == binding.host
+                && proposal.root == binding.root
+                && proposal.policy_generation == binding.policy_generation
+            {
+                return Some(PendingProposalSnapshot {
+                    proposal,
+                    proposal_card,
+                });
+            }
+        }
+        None
     }
 
     pub fn last_error_for(&self, language: LspLanguage) -> Option<String> {

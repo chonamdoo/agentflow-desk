@@ -12,7 +12,7 @@ use serde_json::json;
 
 use super::install::{
     ApprovalOrigin, InstallApprovalRequest, InstallPreviewInput, IssuedProposalSurface,
-    LspLanguage, is_local_desktop_owner_actor,
+    LspLanguage, PendingProposalSnapshot, is_local_desktop_owner_actor,
 };
 use super::proposal_card::{
     AF_LSP_INSTALL_PROPOSAL_TEMPLATE_ID, LSP_ACTION_APPROVE, LSP_ACTION_CANCEL,
@@ -115,9 +115,13 @@ pub async fn try_handle_lsp_with_query(
                 Ok(root) => root,
                 Err(err) => return Some(error_response(err, ctx.csp_host, ctx.skip_csp)),
             };
+            let binding = ctx.manager.install_binding_for(ctx.actor);
             let snapshot = ctx
                 .manager
-                .status_for_worktree(worktree.as_ref().map(CanonicalWorktreeRoot::path))
+                .status_for_worktree_with_binding(
+                    worktree.as_ref().map(CanonicalWorktreeRoot::path),
+                    Some(&binding),
+                )
                 .await;
             Some(json_response_opts(
                 StatusCode::OK,
@@ -257,9 +261,8 @@ pub async fn try_handle_lsp_with_query(
                     let last_error = ctx.manager.installs().last_error_for(intent.language);
                     match compile_lsp_install_proposal_card(&intent, state, last_error.as_deref()) {
                         Ok(card) => {
-                            ctx.manager
-                                .installs()
-                                .register_issued_surface(IssuedProposalSurface {
+                            ctx.manager.installs().register_issued_surface_with_card(
+                                IssuedProposalSurface {
                                     surface_id: card.surface_id.clone(),
                                     template_id: card.template_id.clone(),
                                     approval_id: intent.approval_id.clone(),
@@ -269,10 +272,15 @@ pub async fn try_handle_lsp_with_query(
                                     policy_generation: intent.policy_generation,
                                     expires_at_ms: intent.expires_at_ms,
                                     replay_only: false,
-                                });
+                                },
+                                card.clone(),
+                            );
                             Some(json_response_opts(
                                 StatusCode::OK,
-                                &json!({ "proposal": intent, "proposalCard": card }),
+                                &PendingProposalSnapshot {
+                                    proposal: intent,
+                                    proposal_card: card,
+                                },
                                 ctx.csp_host,
                                 ctx.skip_csp,
                             ))
