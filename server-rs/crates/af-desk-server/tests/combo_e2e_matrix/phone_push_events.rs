@@ -718,10 +718,10 @@ async fn computed_af_inbox_items_push_once_and_respect_project_scope_and_redacti
 
     rig.harness
         .server()
-        .publish_computed_af_inbox(vec![fail_tick_1, other_needs_interactive]);
+        .publish_computed_af_inbox(vec![fail_tick_1, other_needs_interactive.clone()]);
     rig.harness
         .server()
-        .publish_computed_af_inbox(vec![fail_tick_2]);
+        .publish_computed_af_inbox(vec![fail_tick_2, other_needs_interactive]);
 
     let mut expected = vec![
         heard(

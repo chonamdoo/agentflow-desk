@@ -669,9 +669,7 @@ pub fn spawn_af_inbox_broadcaster(
                 versioned_af_inbox_with_dir(Some(&data_dir), Some(&supervisor), &pr_notices);
             drop(supervisor);
             last_sent = serde_json::to_value(&computed).unwrap_or(Value::Null);
-            if !computed.is_empty() {
-                realtime.publish_computed_af_inbox(computed.clone());
-            }
+            realtime.publish_computed_af_inbox(computed.clone());
             items.extend(computed);
             realtime.publish_frame(json!({
                 "type": "inbox",
@@ -927,11 +925,15 @@ mod tests {
         assert!(frame.contains(&item.id), "{frame}");
 
         pr_tx.send(Vec::new()).expect("clear pr notices");
+        let cleared = tokio::time::timeout(Duration::from_secs(5), af_rx.recv())
+            .await
+            .expect("cleared push snapshot timeout")
+            .expect("cleared push snapshot");
+        assert!(cleared.is_empty(), "{cleared:?}");
         let _ = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
             .await
             .expect("clear frame timeout")
             .expect("clear frame");
-        assert!(af_rx.try_recv().is_err());
 
         let _ = shutdown_tx.send(true);
         let _ = std::fs::remove_dir_all(&dir);
