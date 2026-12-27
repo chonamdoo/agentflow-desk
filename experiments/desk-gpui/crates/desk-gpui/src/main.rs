@@ -41,6 +41,7 @@ mod gallery;
 pub(crate) mod genui_view;
 pub(crate) mod global_search_modal;
 pub(crate) mod health_studio;
+pub mod host_pool;
 pub(crate) mod icons;
 #[allow(dead_code)]
 pub(crate) mod ime;

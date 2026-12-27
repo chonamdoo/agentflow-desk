@@ -74,6 +74,10 @@ use crate::features::workflows::af_workflow_codec::{
 };
 use crate::features::workflows::af_workflow_modal::AfWorkflowSave;
 use crate::features::workflows::workflow_edit::{WorkflowEditOutcome, send_workflow_edits};
+use crate::host_pool::{
+    ActionEligibility, HostCapabilityAction, HostDispatchError, HostId, HostPoolEntrySnapshot,
+    MultiHostPool, SubmitJobOutcome,
+};
 use crate::inbox_pane::InboxItemView;
 use crate::new_session_modal::{NewSessionSubmit, StarterIssueRevalidationRequest};
 use crate::remote_attach::{ManagedSshTunnel, RemoteAttachOptions, connect_remote_desk};
@@ -86,7 +90,7 @@ use crate::thread_pane::{
 };
 use crate::todo_list::TodoList;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum ConnectionMode {
     Local {
         is_standalone: bool,
@@ -1795,6 +1799,29 @@ fn install_desk_client_with_mode(
     generation.fetch_add(1, Ordering::AcqRel) + 1
 }
 
+fn host_id_for_mode(mode: &ConnectionMode) -> Option<HostId> {
+    match mode {
+        ConnectionMode::Local { .. } => Some(HostId::local()),
+        ConnectionMode::Remote {
+            destination,
+            instance_id,
+            ..
+        } => HostId::new(destination).or_else(|| HostId::new(instance_id)),
+    }
+}
+
+fn register_connected_in_pool(
+    pool: &Mutex<MultiHostPool>,
+    client: &DeskClient,
+    mode: &ConnectionMode,
+    host_mode: Option<HostMode>,
+) -> Option<ManagedSshTunnel> {
+    let host_id = host_id_for_mode(mode)?;
+    pool.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .register_connected(host_id, client.clone(), mode.clone(), None, host_mode, None)
+}
+
 #[derive(Debug, Default)]
 pub struct BotChatSettings {
     pub execution_mode: Option<String>,
@@ -2103,6 +2130,7 @@ struct ManagedSupervisorContext {
     managed_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
     client_slot: Arc<Mutex<Option<DeskClient>>>,
     connection_mode_slot: Arc<Mutex<Option<ConnectionMode>>>,
+    host_pool: Arc<Mutex<MultiHostPool>>,
     rt_slot: Arc<Mutex<Option<RealtimeHandle>>>,
     rt_gen: Arc<AtomicU64>,
     supervisor_gen: Arc<AtomicU64>,
@@ -2225,6 +2253,14 @@ async fn supervise_managed_server_with_restart<F, Fut>(
                         &restarted.client,
                         restarted.connection_mode.clone(),
                     );
+                    if let Some(mut old_tunnel) = register_connected_in_pool(
+                        &ctx.host_pool,
+                        &restarted.client,
+                        &restarted.connection_mode,
+                        restarted.initial_host_mode,
+                    ) {
+                        let _ = tokio::task::spawn_blocking(move || old_tunnel.shutdown()).await;
+                    }
                     let old_rt = ctx.rt_slot.lock().expect("realtime slot").take();
                     if let Some(prev) = old_rt {
                         prev.shutdown().await;
@@ -2415,6 +2451,7 @@ pub struct BackendController {
     pub ui_tx: async_channel::Sender<BackendMsg>,
     pub client_slot: Arc<Mutex<Option<DeskClient>>>,
     pub(crate) connection_mode_slot: Arc<Mutex<Option<ConnectionMode>>>,
+    pub host_pool: Arc<Mutex<MultiHostPool>>,
     realtime_slot: Arc<Mutex<Option<RealtimeHandle>>>,
     pub(crate) realtime_gen: Arc<AtomicU64>,
     tailscale_op_gen: Arc<AtomicU64>,
@@ -2759,6 +2796,7 @@ impl BackendController {
             ui_tx,
             client_slot,
             connection_mode_slot: Arc::new(Mutex::new(None)),
+            host_pool: Arc::new(Mutex::new(MultiHostPool::new())),
             realtime_slot,
             realtime_gen,
             tailscale_op_gen,
@@ -2850,6 +2888,91 @@ impl BackendController {
         }
     }
 
+    pub fn pool_snapshot(&self) -> Vec<HostPoolEntrySnapshot> {
+        self.host_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot_hosts()
+    }
+
+    pub fn client_for_host(
+        &self,
+        host_id: &HostId,
+    ) -> std::result::Result<DeskClient, HostDispatchError> {
+        self.host_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resolve_client_for_host(host_id)
+    }
+
+    pub fn check_host_action(
+        &self,
+        host_id: &HostId,
+        action: HostCapabilityAction,
+    ) -> ActionEligibility {
+        self.host_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .check_action(host_id, action)
+    }
+
+    pub fn submit_host_job(
+        &self,
+        host_id: HostId,
+        project_id: String,
+        request_id: String,
+        action: HostCapabilityAction,
+    ) -> std::result::Result<SubmitJobOutcome, HostDispatchError> {
+        self.host_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .submit_job_binding(host_id, project_id, request_id, action)
+    }
+
+    pub fn cancel_host_job(&self, request_id: &str) -> bool {
+        self.host_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cancel_job_binding(request_id)
+    }
+
+    pub fn update_pool_capabilities(
+        &self,
+        host_id: &HostId,
+        capabilities: desk_protocol::Capabilities,
+    ) {
+        self.host_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .update_host_capabilities(host_id, capabilities);
+    }
+
+    pub fn disconnect_pool_host(&self, host_id: &HostId, reason: Option<String>) {
+        let tunnel = {
+            let mut pool = self
+                .host_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pool.mark_disconnected(host_id, reason)
+        };
+        if let Some(mut old_tunnel) = tunnel {
+            self.runtime.spawn_blocking(move || {
+                old_tunnel.shutdown();
+            });
+        }
+    }
+
+    fn shutdown_pool_tunnels(&self) {
+        let tunnels = self
+            .host_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain_tunnels();
+        for mut tunnel in tunnels {
+            tunnel.shutdown();
+        }
+    }
+
     pub fn set_managed_server(&self, server: Option<ManagedDeskServer>) {
         self.stop_managed_server_supervisor();
         let prev = {
@@ -2877,6 +3000,7 @@ impl BackendController {
                 managed_slot: self.managed_server_slot.clone(),
                 client_slot: self.client_slot.clone(),
                 connection_mode_slot: self.connection_mode_slot.clone(),
+                host_pool: self.host_pool.clone(),
                 rt_slot: self.realtime_slot.clone(),
                 rt_gen: self.realtime_gen.clone(),
                 supervisor_gen: self.managed_supervisor_gen.clone(),
@@ -3110,8 +3234,15 @@ impl BackendController {
             &self.connection_mode_slot,
             &self.realtime_gen,
             &client,
-            mode,
+            mode.clone(),
         );
+        if let Some(mut old_tunnel) =
+            register_connected_in_pool(&self.host_pool, &client, &mode, None)
+        {
+            self.runtime.spawn_blocking(move || {
+                old_tunnel.shutdown();
+            });
+        }
         self.start_connected_client(client, expected_gen);
     }
 
@@ -3182,6 +3313,7 @@ impl BackendController {
         let runtime_handle = self.runtime.handle().clone();
         let client_slot = self.client_slot.clone();
         let connection_mode_slot = self.connection_mode_slot.clone();
+        let host_pool = self.host_pool.clone();
         let rt_slot = self.realtime_slot.clone();
         let rt_gen = self.realtime_gen.clone();
         let managed_slot = self.managed_server_slot.clone();
@@ -3215,17 +3347,29 @@ impl BackendController {
                         if let Some(mut old) = prev_tunnel {
                             let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                         }
+                        let remote_mode = ConnectionMode::Remote {
+                            destination: attached.destination.clone(),
+                            instance_id: attached.instance_id.clone(),
+                            local_port: attached.local_port,
+                        };
                         let expected_gen = install_desk_client_with_mode(
                             &client_slot,
                             &connection_mode_slot,
                             &rt_gen,
                             &attached.client,
-                            ConnectionMode::Remote {
-                                destination: attached.destination.clone(),
-                                instance_id: attached.instance_id.clone(),
-                                local_port: attached.local_port,
-                            },
+                            remote_mode.clone(),
                         );
+                        if let Some(mut old_pool_tunnel) = register_connected_in_pool(
+                            &host_pool,
+                            &attached.client,
+                            &remote_mode,
+                            attached.host_mode,
+                        ) {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                old_pool_tunnel.shutdown();
+                            })
+                            .await;
+                        }
                         let old_rt = rt_slot.lock().expect("realtime slot").take();
                         if let Some(prev) = old_rt {
                             prev.shutdown().await;
@@ -3319,6 +3463,17 @@ impl BackendController {
                         &client,
                         connection_mode.clone(),
                     );
+                    if let Some(mut old_pool_tunnel) = register_connected_in_pool(
+                        &host_pool,
+                        &client,
+                        &connection_mode,
+                        initial_host_mode,
+                    ) {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            old_pool_tunnel.shutdown();
+                        })
+                        .await;
+                    }
                     let old_rt = rt_slot.lock().expect("realtime slot").take();
                     if let Some(prev) = old_rt {
                         prev.shutdown().await;
@@ -3337,6 +3492,7 @@ impl BackendController {
                             managed_slot: managed_slot.clone(),
                             client_slot: client_slot.clone(),
                             connection_mode_slot: connection_mode_slot.clone(),
+                            host_pool: host_pool.clone(),
                             rt_slot: rt_slot.clone(),
                             rt_gen: rt_gen.clone(),
                             supervisor_gen: supervisor_gen.clone(),
@@ -12220,6 +12376,7 @@ impl BackendController {
                 handle.shutdown().await;
             });
         }
+        self.shutdown_pool_tunnels();
         self.shutdown_remote_tunnel();
         self.shutdown_managed_server();
     }
@@ -12234,6 +12391,7 @@ impl Drop for BackendController {
         {
             handle.abort();
         }
+        self.shutdown_pool_tunnels();
         self.shutdown_remote_tunnel();
         self.shutdown_managed_server();
     }
@@ -22019,6 +22177,7 @@ Idle: 2
             managed_slot: managed_slot.clone(),
             client_slot,
             connection_mode_slot: Arc::new(Mutex::new(None)),
+            host_pool: Arc::new(Mutex::new(MultiHostPool::new())),
             rt_slot,
             rt_gen,
             supervisor_gen,
@@ -22146,6 +22305,7 @@ Idle: 2
             ))),
             client_slot: Arc::new(Mutex::new(None)),
             connection_mode_slot: Arc::new(Mutex::new(None)),
+            host_pool: Arc::new(Mutex::new(MultiHostPool::new())),
             rt_slot: Arc::new(Mutex::new(None)),
             rt_gen: Arc::new(AtomicU64::new(0)),
             supervisor_gen: Arc::new(AtomicU64::new(1)),
@@ -22306,6 +22466,7 @@ Idle: 2
             managed_slot: managed_slot.clone(),
             client_slot,
             connection_mode_slot: Arc::new(Mutex::new(None)),
+            host_pool: Arc::new(Mutex::new(MultiHostPool::new())),
             rt_slot,
             rt_gen,
             supervisor_gen,
