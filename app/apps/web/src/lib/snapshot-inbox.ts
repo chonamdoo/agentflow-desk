@@ -8,11 +8,35 @@ import {
   withoutPersonalReplyStyleCapability,
 } from "./personal-assist-authority";
 
+import { clearSnapshotCoalesce, coalesceSnapshotRequest } from "./snapshot-coalesce";
+
 export const snapshotKey = ["snapshot"] as const;
 
 const wsInboxSeqByClient = new WeakMap<QueryClient, number>();
 const snapshotEpochByClient = new WeakMap<QueryClient, number>();
 const retiredInboxServers = new WeakMap<QueryClient, Set<string>>();
+const snapshotInvalidateWatchers = new WeakMap<QueryClient, Set<CodeDenClient>>();
+
+function watchSnapshotInvalidations(client: CodeDenClient, queryClient: QueryClient): void {
+  let clients = snapshotInvalidateWatchers.get(queryClient);
+  if (clients) {
+    clients.add(client);
+    return;
+  }
+  clients = new Set([client]);
+  snapshotInvalidateWatchers.set(queryClient, clients);
+  queryClient.getQueryCache().subscribe((event) => {
+    if (
+      event.type === "updated" &&
+      event.query.queryKey[0] === "snapshot" &&
+      event.action.type === "invalidate"
+    ) {
+      for (const watched of snapshotInvalidateWatchers.get(queryClient) ?? []) {
+        clearSnapshotCoalesce(watched);
+      }
+    }
+  });
+}
 
 type LiveInbox = Extract<UiServerMessage, { type: "inbox" }>;
 type AfInboxVersion = NonNullable<Snapshot["afInboxVersion"]>;
@@ -134,18 +158,27 @@ export function mergeGuardedSnapshot(
 }
 
 export function snapshotQueryOptions(client: CodeDenClient, queryClient: QueryClient) {
+  watchSnapshotInvalidations(client, queryClient);
   return queryOptions({
     queryKey: snapshotKey,
     queryFn: async ({ signal }) => {
       signal?.throwIfAborted();
-      const read = snapshotReadGuard(queryClient);
-      const authorityEpoch = getPersonalAssistAuthorityState().epoch;
-      const snap = await client.getSnapshot();
-      const guarded = isPersonalAssistEpochCurrent(authorityEpoch)
-        ? snap
-        : withoutPersonalReplyStyleCapability(snap);
-      const prev = queryClient.getQueryData<Snapshot>(snapshotKey);
-      return mergeGuardedSnapshot(prev, guarded, queryClient, read);
+      const onAbort = () => {
+        clearSnapshotCoalesce(client);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        const read = snapshotReadGuard(queryClient);
+        const authorityEpoch = getPersonalAssistAuthorityState().epoch;
+        const snap = await coalesceSnapshotRequest(client, () => client.getSnapshot());
+        const guarded = isPersonalAssistEpochCurrent(authorityEpoch)
+          ? snap
+          : withoutPersonalReplyStyleCapability(snap);
+        const prev = queryClient.getQueryData<Snapshot>(snapshotKey);
+        return mergeGuardedSnapshot(prev, guarded, queryClient, read);
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
     },
   });
 }

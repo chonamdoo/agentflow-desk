@@ -25,8 +25,10 @@ import {
 import { DiffPanel, FilesPanel } from "@/components/on-demand";
 import { HostResourceNote, HostServersSection } from "@/components/shell/host-resources";
 import { useClient } from "@/lib/api";
+import { isActive } from "@/lib/format";
 import { resolveHostPressureKind } from "@/lib/host-resources";
 import { useI18n } from "@/lib/i18n";
+import { useLivePollInterval } from "@/lib/live-poll";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useSession, useSessionLookup } from "@/lib/queries";
 import { hasRightPanel, isNotGitRepo } from "@/lib/session-workspace";
@@ -54,6 +56,8 @@ export function useRightPanelAutoOpen(
   hasWorkbench: boolean,
 ): number {
   const client = useClient();
+  const session = useSession(sessionId);
+  const gitPollMs = useLivePollInterval(15_000, Boolean(session && isActive(session.status)));
   const autoOpenRightForSession = useLayoutStore((s) => s.autoOpenRightForSession);
   const dismissedForSession = useLayoutStore((s) =>
     sessionId ? Boolean(s.dismissedRightForSession[sessionId]) : false,
@@ -65,7 +69,9 @@ export function useRightPanelAutoOpen(
     enabled,
     staleTime: 10_000,
     retry: false,
-    refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : 15_000),
+    refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : gitPollMs),
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
   });
   const diff = useQuery({
     queryKey: ["diff", sessionId ?? "", SESSION_DIFF_SCOPE],

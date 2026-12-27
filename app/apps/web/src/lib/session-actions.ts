@@ -38,6 +38,7 @@ import {
   useHandoffBlocked,
   useReviewBlocked,
 } from "./session-availability";
+import { clearSnapshotCoalesce } from "./snapshot-coalesce";
 import { withArchivedSession, withDeletedSession } from "./snapshot-reducer";
 import { useWriteBlockedReason, VIEW_ONLY_CHANGE_REASON } from "./view-only";
 import {
@@ -293,6 +294,7 @@ export function useSessionActions(session: Session) {
     },
     onSuccess: (result) => {
       if (result === "pending") {
+        clearSnapshotCoalesce(client);
         void queryClient.refetchQueries({ queryKey: snapshotKey });
         toast.info("Stop requested. Cleanup is pending.");
         return;

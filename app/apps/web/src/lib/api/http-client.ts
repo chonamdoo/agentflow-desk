@@ -81,6 +81,7 @@ import {
   parseSetupCompleteResponse,
   parseSetupStatus,
 } from "@/lib/setup-compat";
+import { clearSnapshotCoalesce, coalesceSnapshotRequest } from "@/lib/snapshot-coalesce";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -226,6 +227,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     getConnectionId: () => socket?.getConnectionId() ?? null,
     onAuthLoss: () => {
       fileCache.clear();
+      clearSnapshotCoalesce(client);
       socket?.clearConnectionId();
       useTranscriptsStore.getState().clearSubagentControls();
     },
@@ -235,6 +237,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
   socket = new RealtimeSocket(`${wsBase}/ws`, {
     onAuthRevoked: (reason) => {
       fileCache.clear();
+      clearSnapshotCoalesce(client);
       useTranscriptsStore.getState().clearSubagentControls();
       if (opts.onUnauthorized) {
         opts.onUnauthorized(reason);
@@ -296,10 +299,11 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     return rankMentions(list, query);
   };
 
-  return {
+  const client: CodeDenClient = {
     kind: "http",
     draftIdentity: httpDraftIdentity(origin),
-    getSnapshot: () => get("/snapshot", (v) => Snapshot.parse(v)),
+    getSnapshot: () =>
+      coalesceSnapshotRequest(client, () => get("/snapshot", (v) => Snapshot.parse(v))),
     getSessionSnapshot: (id, query = {}) => {
       const params = new URLSearchParams();
       if (query.turns !== undefined) params.set("turns", String(query.turns));
@@ -776,6 +780,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       ),
     providerAccounts: createHttpProviderAccountsApi(http),
   };
+  return client;
 }
 
 /** `@` mention candidates: paths containing the query, shortest first. */

@@ -7,6 +7,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { useClient } from "./api";
 import { isActive } from "./format";
+import { useLivePollResolver } from "./live-poll";
 import { useSnapshotData } from "./queries";
 import { isWorkSession } from "./session-filter";
 
@@ -46,12 +47,25 @@ const NO_SESSIONS: Snapshot["sessions"] = [];
 export function useProjectStatus(projectId: string): { work: WorkSummary[] } {
   const client = useClient();
   const live = useSnapshotData((s) => s.sessions, NO_SESSIONS);
+  const liveIds = new Set(live.map((s) => s.id));
+  const hasLiveActive = live.some(
+    (s) =>
+      s.projectId === projectId && isWorkSession(s) && !isSideChatSession(s) && isActive(s.status),
+  );
+  const resolvePollMs = useLivePollResolver(15_000);
   const { data } = useQuery({
     queryKey: projectStatusKey(projectId),
     queryFn: () => client.orchestration.projectStatus(projectId),
-    refetchInterval: 15_000,
+    refetchInterval: (query) => {
+      const serverActive = (query.state.data?.sessions ?? []).some(
+        (s) =>
+          !liveIds.has(s.id) && isWorkSession(s) && !isSideChatSession(s) && isActive(s.status),
+      );
+      return resolvePollMs(hasLiveActive || serverActive);
+    },
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: "always",
   });
-  const liveIds = new Set(live.map((s) => s.id));
   const onlyOnServer = (data?.sessions ?? []).filter((s) => !liveIds.has(s.id));
   return { work: activeWork([...live, ...onlyOnServer], projectId) };
 }

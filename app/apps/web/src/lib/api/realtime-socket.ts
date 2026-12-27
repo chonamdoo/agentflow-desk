@@ -5,6 +5,28 @@ import { ApiRequestError, normalizeConnectionId } from "./http";
 export type ConnectionState = "connecting" | "open" | "closed";
 
 const WS_CLOSE_SESSION_REVOKED = 4001;
+const RECONNECT_BASE_DELAY_MS = 500;
+const RECONNECT_MAX_DELAY_MS = 10_000;
+const HIDDEN_RECONNECT_MIN_DELAY_MS = 15_000;
+const HIDDEN_RECONNECT_MAX_DELAY_MS = 60_000;
+const RECONNECT_JITTER_RATIO = 0.2;
+const WS_PING_IDLE_MS = 25_000;
+const WS_PONG_TIMEOUT_MS = 5_000;
+
+function isDocumentHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
+function applyJitter(
+  delayMs: number,
+  random: () => number,
+  maxDelayMs: number,
+  minDelayMs = 1,
+): number {
+  const sample = Math.min(1, Math.max(0, random()));
+  const factor = 1 + (sample * 2 - 1) * RECONNECT_JITTER_RATIO;
+  return Math.min(maxDelayMs, Math.max(minDelayMs, Math.round(delayMs * factor)));
+}
 
 function normalizeServerMessage(raw: unknown): unknown {
   if (typeof raw !== "object" || raw === null) return raw;
@@ -32,6 +54,9 @@ export interface RealtimeSocketOptions {
   readonly checkRevoked?: () => Promise<boolean>;
   readonly resolveUrl?: (signal: AbortSignal) => Promise<string>;
   readonly createSocket?: (url: string) => WebSocket;
+  readonly random?: () => number;
+  readonly pingIdleMs?: number;
+  readonly pongTimeoutMs?: number;
 }
 
 interface Subscription {
@@ -45,9 +70,14 @@ export class RealtimeSocket {
   private readonly stateListeners = new Set<(s: ConnectionState) => void>();
   private state: ConnectionState = "closed";
   private connectionId: string | null = null;
-  private delay = 500;
+  private delay = RECONNECT_BASE_DELAY_MS;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private timerForHidden = false;
+  private pingIdleTimer: ReturnType<typeof setTimeout> | undefined;
+  private pongTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  private pingSeq = 0;
   private onlineCleanup: (() => void) | undefined;
+  private visibilityCleanup: (() => void) | undefined;
   private checkingRevoked = false;
   private connectGen = 0;
   private resolveAbort: AbortController | undefined;
@@ -60,7 +90,7 @@ export class RealtimeSocket {
   subscribe(fromSeq: number, listener: (msg: UiServerMessage) => void): () => void {
     const sub: Subscription = { seq: fromSeq, listener };
     this.subscription = sub;
-    this.ensureOnlineListener();
+    this.ensureListeners();
     this.ensureOpen();
     this.sendSubscribe();
     return () => {
@@ -98,6 +128,7 @@ export class RealtimeSocket {
 
   private connect(): void {
     this.timer = undefined;
+    this.timerForHidden = false;
     this.connectionId = null;
     this.resolveAbort?.abort();
     this.resolveAbort = undefined;
@@ -130,8 +161,7 @@ export class RealtimeSocket {
             return;
           }
           void this.stopIfRevoked();
-          this.timer = setTimeout(() => this.connect(), this.delay);
-          this.delay = Math.min(this.delay * 2, 10_000);
+          this.scheduleReconnect();
         });
       return;
     }
@@ -148,15 +178,18 @@ export class RealtimeSocket {
     ws.onopen = () => {
       if (this.ws !== ws || gen !== this.connectGen) return;
       opened = true;
-      this.delay = 500;
+      this.delay = RECONNECT_BASE_DELAY_MS;
       this.sendSubscribe();
+      this.resetHeartbeat(ws, gen);
     };
     ws.onmessage = (event) => {
       if (this.ws !== ws || gen !== this.connectGen) return;
+      this.resetHeartbeat(ws, gen);
       this.onMessage(event.data);
     };
     ws.onclose = (event) => {
       if (this.ws !== ws || gen !== this.connectGen) return;
+      this.clearHeartbeatTimers();
       this.ws = undefined;
       this.connectionId = null;
       this.setState("closed");
@@ -166,8 +199,7 @@ export class RealtimeSocket {
       }
       if (!this.subscription) return;
       if (!opened) void this.stopIfRevoked();
-      this.timer = setTimeout(() => this.connect(), this.delay);
-      this.delay = Math.min(this.delay * 2, 10_000);
+      this.scheduleReconnect();
     };
   }
 
@@ -186,6 +218,9 @@ export class RealtimeSocket {
     try {
       raw = JSON.parse(String(data));
     } catch {
+      return;
+    }
+    if (typeof raw === "object" && raw !== null && (raw as { type?: unknown }).type === "pong") {
       return;
     }
     const swarmBatch = parseSwarmBatchFrame(raw);
@@ -234,30 +269,100 @@ export class RealtimeSocket {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
 
-  private ensureOnlineListener(): void {
-    if (this.onlineCleanup || typeof window === "undefined") return;
-    const onOnline = () => {
-      if (!this.subscription || this.ws || this.resolveAbort || !this.timer) return;
-      clearTimeout(this.timer);
-      this.timer = undefined;
-      this.delay = 500;
-      this.connect();
-    };
-    window.addEventListener("online", onOnline);
-    this.onlineCleanup = () => {
-      window.removeEventListener("online", onOnline);
-      this.onlineCleanup = undefined;
-    };
+  private clearHeartbeatTimers(): void {
+    if (this.pingIdleTimer) clearTimeout(this.pingIdleTimer);
+    if (this.pongTimeoutTimer) clearTimeout(this.pongTimeoutTimer);
+    this.pingIdleTimer = undefined;
+    this.pongTimeoutTimer = undefined;
+  }
+
+  private resetHeartbeat(ws: WebSocket, gen: number): void {
+    this.clearHeartbeatTimers();
+    if (this.ws !== ws || gen !== this.connectGen) return;
+    const idleMs = this.options.pingIdleMs ?? WS_PING_IDLE_MS;
+    const pongTimeoutMs = this.options.pongTimeoutMs ?? WS_PONG_TIMEOUT_MS;
+    this.pingIdleTimer = setTimeout(() => {
+      this.pingIdleTimer = undefined;
+      if (this.ws !== ws || gen !== this.connectGen || ws.readyState !== WebSocket.OPEN) return;
+      this.send({ type: "ping", id: `hb-${++this.pingSeq}` });
+      this.pongTimeoutTimer = setTimeout(() => {
+        this.pongTimeoutTimer = undefined;
+        if (this.ws !== ws || gen !== this.connectGen) return;
+        this.clearHeartbeatTimers();
+        this.ws = undefined;
+        this.connectionId = null;
+        this.setState("closed");
+        ws.close();
+        if (this.subscription) {
+          this.scheduleReconnect();
+        }
+      }, pongTimeoutMs);
+    }, idleMs);
+  }
+
+  private scheduleReconnect(): void {
+    if (this.timer) clearTimeout(this.timer);
+    const hidden = isDocumentHidden();
+    const minCap = hidden ? HIDDEN_RECONNECT_MIN_DELAY_MS : 1;
+    const maxCap = hidden ? HIDDEN_RECONNECT_MAX_DELAY_MS : RECONNECT_MAX_DELAY_MS;
+    const base = hidden
+      ? Math.min(Math.max(this.delay, HIDDEN_RECONNECT_MIN_DELAY_MS), maxCap)
+      : Math.min(this.delay, maxCap);
+    const delayMs = applyJitter(base, this.options.random ?? Math.random, maxCap, minCap);
+    this.timerForHidden = hidden;
+    this.timer = setTimeout(() => this.connect(), delayMs);
+    const nextBase = hidden ? Math.max(this.delay, HIDDEN_RECONNECT_MIN_DELAY_MS) : this.delay;
+    this.delay = Math.min(nextBase * 2, maxCap);
+  }
+
+  private reconnectNow(): void {
+    if (!this.subscription || this.ws || this.resolveAbort || !this.timer) return;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.timerForHidden = false;
+    this.delay = RECONNECT_BASE_DELAY_MS;
+    this.connect();
+  }
+
+  private ensureListeners(): void {
+    if (!this.onlineCleanup && typeof window !== "undefined") {
+      const onOnline = () => this.reconnectNow();
+      window.addEventListener("online", onOnline);
+      this.onlineCleanup = () => {
+        window.removeEventListener("online", onOnline);
+        this.onlineCleanup = undefined;
+      };
+    }
+    if (!this.visibilityCleanup && typeof document !== "undefined") {
+      const onVisibility = () => {
+        if (!this.subscription) return;
+        if (!isDocumentHidden()) {
+          this.delay = RECONNECT_BASE_DELAY_MS;
+          if (!this.ws && !this.resolveAbort && this.timer) {
+            this.reconnectNow();
+          }
+        } else if (!this.ws && !this.resolveAbort && this.timer && !this.timerForHidden) {
+          this.scheduleReconnect();
+        }
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+      this.visibilityCleanup = () => {
+        document.removeEventListener("visibilitychange", onVisibility);
+        this.visibilityCleanup = undefined;
+      };
+    }
   }
 
   private closeIfIdle(): void {
     if (this.subscription) return;
     this.onlineCleanup?.();
+    this.visibilityCleanup?.();
     this.disconnect();
   }
 
   private disconnect(): void {
     this.connectGen += 1;
+    this.clearHeartbeatTimers();
     this.resolveAbort?.abort();
     this.resolveAbort = undefined;
     const ws = this.ws;
@@ -265,6 +370,7 @@ export class RealtimeSocket {
     this.connectionId = null;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
+    this.timerForHidden = false;
     ws?.close();
     this.setState("closed");
   }

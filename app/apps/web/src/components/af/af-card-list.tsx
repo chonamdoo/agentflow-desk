@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { clearSnapshotCoalesce } from "@/lib/snapshot-coalesce";
 import { findCardAttachBlocked } from "./af-attach";
 import type { ExecuteAf } from "./af-card-actions";
 import { AfCardRow } from "./af-card-row";
@@ -439,6 +440,7 @@ export function AfCardList({
   const reconcileAfterAmbiguous = async (targetKey: string) => {
     reconcileTargetWithSnapshot(targetKey, queryClient.getQueryData<Snapshot>(snapshotKey));
     try {
+      clearSnapshotCoalesce(client);
       await queryClient.refetchQueries({ queryKey: snapshotKey });
     } catch (err) {
       void err;
@@ -505,6 +507,7 @@ export function AfCardList({
       if ((result.code === 0 || result.code === 4) && resultBestEffort) {
         setBestEffortNotice((prev) => ({ seq: (prev?.seq ?? 0) + 1, trigger: "cancel" }));
       }
+      clearSnapshotCoalesce(client);
       await queryClient.refetchQueries({ queryKey: snapshotKey });
       scheduleProjectionSync();
     } catch (error) {
@@ -549,6 +552,7 @@ export function AfCardList({
       setPending((current) => new Set(current).add(key));
       try {
         const result = await client.afOp(op, body);
+        clearSnapshotCoalesce(client);
         await queryClient.refetchQueries({ queryKey: snapshotKey });
         scheduleProjectionSync();
         const resultBestEffort = isBestEffortStdout(result.stdout) || bestEffortEnv;
@@ -613,6 +617,7 @@ export function AfCardList({
     };
 
   const rereadBoard = () => {
+    clearSnapshotCoalesce(client);
     void queryClient.refetchQueries({ queryKey: snapshotKey });
   };
 
