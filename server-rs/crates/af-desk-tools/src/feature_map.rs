@@ -329,7 +329,46 @@ pub fn collect_citable_web_testids(repo_root: &Path) -> BTreeSet<String> {
     found
 }
 
+fn extract_first_quoted_arg(text: &str, fn_name: &str, predicate: fn(u8) -> bool) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let fbytes = fn_name.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos + fbytes.len() <= bytes.len() {
+        let Some(rel) = text[pos..].find(fn_name) else {
+            break;
+        };
+        let start = pos + rel;
+        if is_word_boundary_before(bytes, start) {
+            let mut cur = skip_ascii_ws(bytes, start + fbytes.len());
+            if bytes.get(cur) == Some(&b'(') {
+                cur = skip_ascii_ws(bytes, cur + 1);
+                if bytes.get(cur) == Some(&b'"') {
+                    cur += 1;
+                    let val_start = cur;
+                    while cur < bytes.len() && predicate(bytes[cur]) {
+                        cur += 1;
+                    }
+                    if cur > val_start && bytes.get(cur) == Some(&b'"') {
+                        let val_end = cur;
+                        cur = skip_ascii_ws(bytes, cur + 1);
+                        if bytes.get(cur) == Some(&b',') {
+                            out.push(text[val_start..val_end].to_string());
+                            pos = cur + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        pos = start + 1;
+    }
+    out
+}
+
 pub fn collect_gpui_ids(repo_root: &Path) -> BTreeSet<String> {
+    const GPUI_ID_WRAPPERS: [&str; 2] = ["nara_header_tab", "render_work_item_draft_field"];
     let gpui_root = repo_root
         .join("experiments")
         .join("desk-gpui")
@@ -345,6 +384,11 @@ pub fn collect_gpui_ids(repo_root: &Path) -> BTreeSet<String> {
         let text = strip_rust_cfg_test(&read_text_lossy(&path));
         for val in extract_quoted_after(&text, ".id(", false, ")", false, is_selector_byte) {
             found.insert(val);
+        }
+        for wrapper in GPUI_ID_WRAPPERS {
+            for val in extract_first_quoted_arg(&text, wrapper, is_selector_byte) {
+                found.insert(val);
+            }
         }
     }
     found
@@ -1483,5 +1527,74 @@ export const options = [{ testId: "object-field" }];
         assert!(api_routes.contains("/api/sessions"));
         assert!(api_routes.contains("/api/af/status"));
         assert!(!api_routes.contains("/api/dry-run"));
+    }
+
+    #[test]
+    fn extracts_gpui_ids_from_wrapper_calls_only() {
+        let tmp = ScopedTempDir::new("af-fm-gpui-wrappers-").expect("temp dir");
+        let root = &tmp.path;
+
+        let gpui_file =
+            root.join("experiments/desk-gpui/crates/desk-gpui/src/project_header_bar.rs");
+        fs::create_dir_all(gpui_file.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &gpui_file,
+            r#"
+fn render(dynamic_id: &'static str) {
+    div().id("direct-gpui-id");
+    nara_header_tab(
+        "wrapper-tab-id",
+        "not-an-id-label",
+        true,
+        palette,
+    );
+    nara_header_tab(dynamic_id, "ignored-tab-label", false, palette);
+    other_nara_header_tab("wrong-fn-id", "ignored", true, palette);
+    self.render_work_item_draft_field(
+        "wrapper-field-id",
+        WorkItemDraftField::Title,
+        "ignored-placeholder",
+        window,
+        palette,
+        cx,
+    );
+    self.render_work_item_draft_field(
+        dynamic_id,
+        WorkItemDraftField::Constraint,
+        "ignored-dynamic-placeholder",
+        window,
+        palette,
+        cx,
+    );
+    self.other_render_work_item_draft_field(
+        "wrong-method-id",
+        WorkItemDraftField::Title,
+        "ignored",
+        window,
+        palette,
+        cx,
+    );
+}
+#[cfg(test)]
+mod tests {
+    fn t() {
+        nara_header_tab("test-only-tab-id", "ignored", true, palette);
+    }
+}
+"#,
+        )
+        .expect("write");
+
+        let gpui_ids = collect_gpui_ids(root);
+        assert!(gpui_ids.contains("direct-gpui-id"));
+        assert!(gpui_ids.contains("wrapper-tab-id"));
+        assert!(gpui_ids.contains("wrapper-field-id"));
+        assert!(!gpui_ids.contains("not-an-id-label"));
+        assert!(!gpui_ids.contains("ignored-tab-label"));
+        assert!(!gpui_ids.contains("wrong-fn-id"));
+        assert!(!gpui_ids.contains("ignored-placeholder"));
+        assert!(!gpui_ids.contains("ignored-dynamic-placeholder"));
+        assert!(!gpui_ids.contains("wrong-method-id"));
+        assert!(!gpui_ids.contains("test-only-tab-id"));
     }
 }
