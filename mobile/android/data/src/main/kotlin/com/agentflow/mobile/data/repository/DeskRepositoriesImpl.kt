@@ -32,6 +32,7 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.CompletionCheckMapper
 import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.data.mapper.LiveSurfaceCapabilityMapper
 import com.agentflow.mobile.data.mapper.OutboundSendMapper
 import com.agentflow.mobile.data.mapper.approvalsWithStoppedRuns
 import com.agentflow.mobile.data.mapper.ParallelReviewMapper
@@ -262,9 +263,7 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
                         ?.items?.get("projects.materials")?.state == "available",
                     completionChecksAvailable = CompletionCheckMapper.isAvailable(snapBody.capabilities),
-                    liveSurfaceAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
-                        ?.items?.get(com.agentflow.mobile.core.model.LiveSurfaceConstants.CAPABILITY_SURFACE)
-                        ?.state == "available",
+                    liveSurfaceCapabilities = LiveSurfaceCapabilityMapper.map(snapBody.capabilities),
                     providers = mapProviderDirectory(snapBody.providers, snapBody.runner?.providers.orEmpty()),
                 ),
             )

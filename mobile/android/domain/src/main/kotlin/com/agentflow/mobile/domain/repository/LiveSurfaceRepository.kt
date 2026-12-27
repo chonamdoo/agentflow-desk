@@ -2,12 +2,16 @@ package com.agentflow.mobile.domain.repository
 
 import com.agentflow.mobile.core.model.LiveSurfaceFrame
 import com.agentflow.mobile.core.model.LiveSurfaceInputAction
+import com.agentflow.mobile.core.model.LiveSurfaceKind
 import com.agentflow.mobile.core.model.LiveSurfaceSummary
+import com.agentflow.mobile.core.model.LiveSurfaceTarget
 import com.agentflow.mobile.core.model.LiveSurfaceTicket
 
 class LiveSurfaceHttpException(
     val statusCode: Int,
     override val message: String,
+    val code: String? = null,
+    val reason: String? = null,
 ) : IllegalStateException(message)
 
 interface LiveSurfaceStreamSession {
@@ -38,6 +42,7 @@ interface LiveSurfaceEventListener {
         lastFrameAt: String?,
         reasonCode: String?,
         message: String?,
+        generation: Long = 0L,
     )
     fun onControlChanged(
         surfaceId: String,
@@ -63,6 +68,9 @@ interface LiveSurfaceEventListener {
 
 interface LiveSurfaceRepository {
     suspend fun listSurfaces(sessionId: String): Result<List<LiveSurfaceSummary>>
+    suspend fun createSurface(sessionId: String, kind: LiveSurfaceKind, targetId: String?): Result<LiveSurfaceSummary>
+    suspend fun deleteSurface(surfaceId: String): Result<Unit>
+    suspend fun listAndroidTargets(): Result<List<LiveSurfaceTarget>>
     suspend fun issueTicket(surfaceId: String): Result<LiveSurfaceTicket>
     fun openStream(
         ticket: LiveSurfaceTicket,

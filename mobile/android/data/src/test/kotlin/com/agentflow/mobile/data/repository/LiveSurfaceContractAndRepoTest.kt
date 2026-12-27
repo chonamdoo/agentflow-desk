@@ -1,5 +1,7 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.LiveCapabilityState
+import com.agentflow.mobile.core.model.LiveSurfaceCapabilities
 import com.agentflow.mobile.core.model.LiveSurfaceFrameCodec
 import com.agentflow.mobile.core.model.LiveSurfaceInputAction
 import com.agentflow.mobile.core.model.LiveSurfaceKind
@@ -8,11 +10,14 @@ import com.agentflow.mobile.core.model.validateLiveSurfaceText
 import com.agentflow.mobile.core.model.validateNormalizedPoint
 import com.agentflow.mobile.core.network.api.LiveSurfaceApi
 import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.realtime.LiveSurfaceServerEvent
 import com.agentflow.mobile.core.network.realtime.LiveSurfaceWsClient
 import com.agentflow.mobile.core.network.realtime.parseServerEvent
+import com.agentflow.mobile.data.mapper.LiveSurfaceCapabilityMapper
+import com.agentflow.mobile.domain.repository.LiveSurfaceHttpException
 import java.io.File
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -159,5 +164,68 @@ class LiveSurfaceContractAndRepoTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun createSendsContractBodyKeepsServerReasonAndOnlyListsRunningEmulators() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val hosts = FakeHostRepository()
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            hosts.activeProfile.value = requireNotNull(hosts.activeProfile.value).copy(baseUrl = baseUrl)
+            val registry = ActiveHostRegistry().apply { update(baseUrl, "tok-1") }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideRetrofit(client, NetworkModule.provideJson()).create(LiveSurfaceApi::class.java)
+            val repo = LiveSurfaceRepositoryImpl(hosts, api, LiveSurfaceWsClient(client))
+
+            server.enqueue(
+                MockResponse().setResponseCode(201).setBody("""{"surfaceId":"s-1","sessionId":"sess-1","kind":"ios","state":"live"}"""),
+            )
+            assertEquals(LiveSurfaceKind.IOS, repo.createSurface("sess-1", LiveSurfaceKind.IOS, null).getOrThrow().kind)
+            val request = server.takeRequest()
+            assertEquals("POST /api/sessions/sess-1/live-surfaces", "${request.method} ${request.path}")
+            assertEquals(
+                json.parseToJsonElement("""{"kind":"ios","viewerMode":"mobile_single","maxFps":15}"""),
+                json.parseToJsonElement(request.body.readUtf8()),
+            )
+
+            server.enqueue(
+                MockResponse().setResponseCode(503).setBody(
+                    """{"error":{"code":"capability_unavailable","message":"off","capability":"live.ios","reason":"missing_dependency"}}""",
+                ),
+            )
+            val failure = repo.createSurface("sess-1", LiveSurfaceKind.IOS, null).exceptionOrNull() as LiveSurfaceHttpException
+            assertEquals(
+                listOf<Any?>(503, "capability_unavailable", "missing_dependency"),
+                listOf(failure.statusCode, failure.code, failure.reason),
+            )
+
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"devices":[{"platform":"android","deviceId":"emulator-5554","name":"Pixel 8","state":"device"},{"platform":"android","deviceId":"R3CN30","name":"내 휴대폰","state":"device"},{"platform":"android","deviceId":"avd:Tablet","name":"Tablet","state":"stopped"},{"platform":"android","deviceId":"emulator-5556","name":"Old","state":"offline"},{"platform":"ios","deviceId":"emulator-9","name":"iPhone","state":"device"}]}""",
+                ),
+            )
+            assertEquals(listOf("emulator-5554"), repo.listAndroidTargets().getOrThrow().map { it.id })
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun capabilityMapperTreatsMissingUnknownAndNewSchemaAsNotReported() {
+        fun map(raw: String) = LiveSurfaceCapabilityMapper.map(json.decodeFromString<CapabilitiesSnapshotDto>(raw))
+        val mixed = map(
+            """{"schema":1,"items":{"live.surface":{"state":"available"},"live.android":{"state":"available"},"live.ios":{"state":"unavailable","reason":"unsupported_platform"},"live.chrome":{"state":"soon"}}}""",
+        )
+        assertEquals(LiveCapabilityState.Available, mixed.forKind(LiveSurfaceKind.ANDROID))
+        assertEquals(LiveCapabilityState.Unavailable("unsupported_platform"), mixed.forKind(LiveSurfaceKind.IOS))
+        assertEquals(LiveCapabilityState.Missing, mixed.forKind(LiveSurfaceKind.CHROME))
+        assertFalse(mixed.remoteControlAvailable)
+
+        assertEquals(LiveSurfaceCapabilities(), map("""{"schema":2,"items":{"live.surface":{"state":"available"}}}"""))
+        val withoutSurface = map("""{"schema":1,"items":{"live.android":{"state":"available"}}}""")
+        assertFalse(withoutSurface.isReported)
+        assertEquals(LiveCapabilityState.Missing, withoutSurface.forKind(LiveSurfaceKind.ANDROID))
     }
 }

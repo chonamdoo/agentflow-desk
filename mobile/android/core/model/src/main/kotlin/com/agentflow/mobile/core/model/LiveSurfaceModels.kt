@@ -10,6 +10,12 @@ object LiveSurfaceConstants {
     const val TICKET_SCOPE: String = "live_surface"
     const val WS_PATH: String = "/ws/live-surface"
     const val CAPABILITY_SURFACE: String = "live.surface"
+    const val CAPABILITY_ANDROID: String = "live.android"
+    const val CAPABILITY_IOS: String = "live.ios"
+    const val CAPABILITY_CHROME: String = "live.chrome"
+    const val CAPABILITY_REMOTE_CONTROL: String = "live.remote_control"
+    const val VIEWER_MODE: String = "mobile_single"
+    const val MAX_FPS: Int = 15
     const val ERROR_SENSITIVE_SCREEN: String = "sensitive_screen_redacted"
     const val ERROR_STALE_CONTROL_EPOCH: String = "stale_control_epoch"
     const val ERROR_CONTROL_NOT_HELD: String = "control_not_held"

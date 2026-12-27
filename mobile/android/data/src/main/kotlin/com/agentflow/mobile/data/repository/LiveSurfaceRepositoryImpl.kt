@@ -9,7 +9,9 @@ import com.agentflow.mobile.core.model.LiveSurfaceInputAction
 import com.agentflow.mobile.core.model.LiveSurfaceKind
 import com.agentflow.mobile.core.model.LiveSurfaceState
 import com.agentflow.mobile.core.model.LiveSurfaceSummary
+import com.agentflow.mobile.core.model.LiveSurfaceTarget
 import com.agentflow.mobile.core.model.LiveSurfaceTicket
+import com.agentflow.mobile.core.network.api.CreateLiveSurfaceRequestDto
 import com.agentflow.mobile.core.network.api.LiveSurfaceApi
 import com.agentflow.mobile.core.network.api.LiveSurfaceSummaryDto
 import com.agentflow.mobile.core.network.api.LiveSurfaceTicketResponseDto
@@ -26,6 +28,7 @@ import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
+import retrofit2.Response
 
 @Singleton
 class LiveSurfaceRepositoryImpl @Inject constructor(
@@ -40,12 +43,57 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
         if (response.code() == 401) throw UnauthorizedSessionException()
         val body = response.body()
         if (!response.isSuccessful || body == null) {
-            throw LiveSurfaceHttpException(
-                statusCode = response.code(),
-                message = "실행 화면 목록을 불러오지 못했습니다 (HTTP ${response.code()})",
-            )
+            throw httpFailure(response, "실행 화면 목록을 불러오지 못했습니다")
         }
         body.surfaces.map(::mapSummary)
+    }
+
+    override suspend fun createSurface(
+        sessionId: String,
+        kind: LiveSurfaceKind,
+        targetId: String?,
+    ): Result<LiveSurfaceSummary> = runCatchingSuspend {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val response = api.createSurface(
+            sessionId,
+            CreateLiveSurfaceRequestDto(
+                kind = kind.wire,
+                targetId = targetId,
+                viewerMode = LiveSurfaceConstants.VIEWER_MODE,
+                maxFps = LiveSurfaceConstants.MAX_FPS,
+            ),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null || body.surfaceId.isBlank()) {
+            throw httpFailure(response, "실행 화면을 열지 못했습니다")
+        }
+        mapSummary(body)
+    }
+
+    override suspend fun deleteSurface(surfaceId: String): Result<Unit> = runCatchingSuspend {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val response = api.deleteSurface(surfaceId)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (!response.isSuccessful) throw httpFailure(response, "실행 화면을 닫지 못했습니다")
+    }
+
+    override suspend fun listAndroidTargets(): Result<List<LiveSurfaceTarget>> = runCatchingSuspend {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val response = api.listMobileDevices()
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            throw httpFailure(response, "Android 에뮬레이터 목록을 불러오지 못했습니다")
+        }
+        body.devices
+            .filter {
+                it.platform == LiveSurfaceKind.ANDROID.wire &&
+                    it.state == ANDROID_READY_STATE &&
+                    it.deviceId.startsWith(ANDROID_EMULATOR_PREFIX)
+            }
+            .map { LiveSurfaceTarget(id = it.deviceId, name = it.name.ifBlank { it.deviceId }) }
+            .distinctBy { it.id }
     }
 
     override suspend fun issueTicket(surfaceId: String): Result<LiveSurfaceTicket> = runCatchingSuspend {
@@ -54,10 +102,7 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
         if (response.code() == 401) throw UnauthorizedSessionException()
         val body = response.body()
         if (!response.isSuccessful || body == null) {
-            throw LiveSurfaceHttpException(
-                statusCode = response.code(),
-                message = "실행 화면 연결 표를 발급하지 못했습니다 (HTTP ${response.code()})",
-            )
+            throw httpFailure(response, "실행 화면 연결 표를 발급하지 못했습니다")
         }
         mapTicket(body, surfaceId)
     }
@@ -94,6 +139,7 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
                             lastFrameAt = event.lastFrameAt,
                             reasonCode = event.reasonCode,
                             message = event.message,
+                            generation = event.generation,
                         )
                         is LiveSurfaceServerEvent.ControlChanged -> listener.onControlChanged(
                             surfaceId = event.surfaceId,
@@ -139,6 +185,16 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
                     handle.sendFrameAck(generation, frameSeq)
                 override fun close(reason: String) = handle.close(reason)
             },
+        )
+    }
+
+    private fun httpFailure(response: Response<*>, fallback: String): LiveSurfaceHttpException {
+        val detail = parseApiError(response.errorBody()?.string())
+        return LiveSurfaceHttpException(
+            statusCode = response.code(),
+            message = "$fallback (HTTP ${response.code()})",
+            code = detail?.code?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
+            reason = detail?.reason?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -194,5 +250,10 @@ class LiveSurfaceRepositoryImpl @Inject constructor(
         throw ce
     } catch (t: Throwable) {
         Result.failure(t)
+    }
+
+    private companion object {
+        const val ANDROID_READY_STATE = "device"
+        const val ANDROID_EMULATOR_PREFIX = "emulator-"
     }
 }

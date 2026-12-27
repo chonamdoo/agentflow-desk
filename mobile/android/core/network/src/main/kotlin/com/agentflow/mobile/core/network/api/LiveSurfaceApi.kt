@@ -4,6 +4,7 @@ import com.agentflow.mobile.core.network.dto.EmptyJsonBodyDto
 import kotlinx.serialization.Serializable
 import retrofit2.Response
 import retrofit2.http.Body
+import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.POST
 import retrofit2.http.Path
@@ -63,11 +64,46 @@ data class LiveSurfaceTicketResponseDto(
     val canControl: Boolean = false,
 )
 
+@Serializable
+data class CreateLiveSurfaceRequestDto(
+    val kind: String,
+    val targetId: String? = null,
+    val viewerMode: String,
+    val maxFps: Int,
+)
+
+@Serializable
+data class MobileDeviceDto(
+    val platform: String = "",
+    val deviceId: String = "",
+    val name: String = "",
+    val state: String = "",
+)
+
+@Serializable
+data class MobileDeviceListResponseDto(
+    val devices: List<MobileDeviceDto> = emptyList(),
+)
+
 interface LiveSurfaceApi {
     @GET("/api/sessions/{sessionId}/live-surfaces")
     suspend fun listSurfaces(
         @Path("sessionId") sessionId: String,
     ): Response<LiveSurfaceListResponseDto>
+
+    @POST("/api/sessions/{sessionId}/live-surfaces")
+    suspend fun createSurface(
+        @Path("sessionId") sessionId: String,
+        @Body body: CreateLiveSurfaceRequestDto,
+    ): Response<LiveSurfaceSummaryDto>
+
+    @DELETE("/api/live-surfaces/{surfaceId}")
+    suspend fun deleteSurface(
+        @Path("surfaceId") surfaceId: String,
+    ): Response<Unit>
+
+    @GET("/api/qa/mobile/devices")
+    suspend fun listMobileDevices(): Response<MobileDeviceListResponseDto>
 
     @POST("/api/live-surfaces/{surfaceId}/ticket")
     suspend fun issueTicket(

@@ -1,0 +1,99 @@
+package com.agentflow.mobile.core.model
+
+import androidx.compose.runtime.Immutable
+
+@Immutable
+sealed interface LiveCapabilityState {
+    data object Available : LiveCapabilityState
+    data class Unavailable(val reason: String?) : LiveCapabilityState
+    data object Missing : LiveCapabilityState
+}
+
+val LIVE_SURFACE_OPENABLE_KINDS: List<LiveSurfaceKind> = listOf(
+    LiveSurfaceKind.ANDROID,
+    LiveSurfaceKind.IOS,
+    LiveSurfaceKind.CHROME,
+)
+
+@Immutable
+data class LiveSurfaceCapabilities(
+    val surface: LiveCapabilityState = LiveCapabilityState.Missing,
+    val android: LiveCapabilityState = LiveCapabilityState.Missing,
+    val ios: LiveCapabilityState = LiveCapabilityState.Missing,
+    val chrome: LiveCapabilityState = LiveCapabilityState.Missing,
+    val remoteControl: LiveCapabilityState = LiveCapabilityState.Missing,
+) {
+    val surfaceAvailable: Boolean
+        get() = surface == LiveCapabilityState.Available
+
+    val remoteControlAvailable: Boolean
+        get() = surfaceAvailable && remoteControl == LiveCapabilityState.Available
+
+    val isReported: Boolean
+        get() = surface != LiveCapabilityState.Missing
+
+    fun forKind(kind: LiveSurfaceKind): LiveCapabilityState {
+        if (!surfaceAvailable) return surface
+        return when (kind) {
+            LiveSurfaceKind.ANDROID -> android
+            LiveSurfaceKind.IOS -> ios
+            LiveSurfaceKind.CHROME -> chrome
+            LiveSurfaceKind.UNKNOWN -> LiveCapabilityState.Missing
+        }
+    }
+}
+
+@Immutable
+data class LiveSurfaceTarget(
+    val id: String,
+    val name: String,
+)
+
+fun liveSurfaceKindLabel(kind: LiveSurfaceKind): String = when (kind) {
+    LiveSurfaceKind.ANDROID -> "Android 에뮬레이터"
+    LiveSurfaceKind.IOS -> "iOS 시뮬레이터"
+    LiveSurfaceKind.CHROME -> "Chrome"
+    LiveSurfaceKind.UNKNOWN -> "실행 화면"
+}
+
+fun liveCapabilityReasonText(kind: LiveSurfaceKind, state: LiveCapabilityState): String? = when (state) {
+    LiveCapabilityState.Available -> null
+    LiveCapabilityState.Missing -> "컴퓨터가 이 기능을 알려 주지 않았어요."
+    is LiveCapabilityState.Unavailable -> liveCapabilityReasonText(kind, state.reason)
+}
+
+fun liveCapabilityReasonText(kind: LiveSurfaceKind, reason: String?): String = when (reason) {
+    "missing_dependency" -> when (kind) {
+        LiveSurfaceKind.ANDROID -> "컴퓨터에 Android 개발 도구(adb)가 없어요."
+        LiveSurfaceKind.IOS -> "컴퓨터에 iOS 시뮬레이터 도구가 없어요."
+        LiveSurfaceKind.CHROME -> "컴퓨터에 Chrome이 없어요."
+        LiveSurfaceKind.UNKNOWN -> "컴퓨터에 필요한 도구가 없어요."
+    }
+    "unsupported_platform" -> "이 컴퓨터에서는 쓸 수 없어요."
+    "disabled" -> "컴퓨터 설정에서 꺼져 있어요."
+    "not_built" -> "이 서버 판에는 아직 없어요."
+    else -> "지금은 컴퓨터에서 쓸 수 없어요."
+}
+
+fun liveSurfaceOpenErrorText(
+    kind: LiveSurfaceKind,
+    statusCode: Int,
+    code: String?,
+    reason: String?,
+): String {
+    val label = liveSurfaceKindLabel(kind)
+    return when {
+        code == "in_use" -> "$label 화면을 다른 작업에서 쓰고 있어요. 그 화면을 닫은 뒤 다시 눌러 주세요."
+        code == "capability_unavailable" -> liveCapabilityReasonText(kind, reason)
+        code == "session_archived" || code == "project_archived" -> "보관한 대화에서는 화면을 열 수 없어요."
+        code == "live_surface_limit_exceeded" -> "열린 화면이 너무 많아요. 하나를 닫은 뒤 다시 눌러 주세요."
+        statusCode == 401 -> "컴퓨터와 다시 연결해 주세요."
+        statusCode == 403 -> "이 휴대폰은 보기만 할 수 있어요. 화면은 허용한 컴퓨터에서 열어 주세요."
+        statusCode == 404 -> "대화를 찾을 수 없어요. 새로고침한 뒤 다시 눌러 주세요."
+        statusCode == 400 && kind == LiveSurfaceKind.IOS ->
+            "켜진 iOS 시뮬레이터가 없어요. 컴퓨터에서 시뮬레이터를 켠 뒤 다시 눌러 주세요."
+        statusCode == 400 && kind == LiveSurfaceKind.ANDROID ->
+            "Android 에뮬레이터를 찾지 못했어요. 컴퓨터에서 에뮬레이터를 켠 뒤 다시 눌러 주세요."
+        else -> "$label 화면을 열지 못했어요. 잠시 뒤 다시 눌러 주세요."
+    }
+}

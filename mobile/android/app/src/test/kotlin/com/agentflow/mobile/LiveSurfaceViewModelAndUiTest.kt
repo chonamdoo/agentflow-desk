@@ -32,6 +32,7 @@ import com.agentflow.mobile.core.model.LiveSurfaceKey
 import com.agentflow.mobile.core.model.LiveSurfaceKind
 import com.agentflow.mobile.core.model.LiveSurfaceState
 import com.agentflow.mobile.core.model.LiveSurfaceSummary
+import com.agentflow.mobile.core.model.LiveSurfaceTarget
 import com.agentflow.mobile.core.model.LiveSurfaceTicket
 import com.agentflow.mobile.core.model.formatLiveSurfaceTime
 import com.agentflow.mobile.domain.repository.LiveSurfaceEventListener
@@ -137,6 +138,16 @@ class LiveSurfaceViewModelAndUiTest {
             return Result.success(surfacesToReturn)
         }
 
+        override suspend fun createSurface(
+            sessionId: String,
+            kind: LiveSurfaceKind,
+            targetId: String?,
+        ): Result<LiveSurfaceSummary> = Result.failure(LiveSurfaceHttpException(503, "unavailable"))
+
+        override suspend fun deleteSurface(surfaceId: String): Result<Unit> = Result.success(Unit)
+
+        override suspend fun listAndroidTargets(): Result<List<LiveSurfaceTarget>> = Result.success(emptyList())
+
         override suspend fun issueTicket(surfaceId: String): Result<LiveSurfaceTicket> {
             ticketCalls += 1
             ticketError?.let { return Result.failure(it) }
@@ -181,7 +192,7 @@ class LiveSurfaceViewModelAndUiTest {
     fun localLeaseDistinguishesOtherDeviceAndTextClearsOnlyAfterInputAck() = runTest {
         val repo = FakeLiveSurfaceRepo(listOf(surface(owner = LiveSurfaceControlOwner.USER)))
         val vm = LiveSurfaceViewModel(repo)
-        vm.attachSession("sess-1", available = true, isReadOnly = false)
+        vm.attachSession("sess-1", capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
         runCurrent()
         vm.openOverlay()
         runCurrent()
@@ -267,7 +278,7 @@ class LiveSurfaceViewModelAndUiTest {
         )
         val repo = FakeLiveSurfaceRepo(listOf(noPointer))
         val vm = LiveSurfaceViewModel(repo)
-        vm.attachSession("sess-1", available = true, isReadOnly = false)
+        vm.attachSession("sess-1", capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
         runCurrent()
         vm.openOverlay()
         runCurrent()
@@ -308,7 +319,7 @@ class LiveSurfaceViewModelAndUiTest {
     fun terminalTicket404AndSensitiveRedactionClearFramesAndStopReconnect() = runTest {
         val repo = FakeLiveSurfaceRepo(listOf(surface()))
         val vm = LiveSurfaceViewModel(repo)
-        vm.attachSession("sess-1", available = true, isReadOnly = false)
+        vm.attachSession("sess-1", capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
         runCurrent()
         vm.openOverlay()
         runCurrent()
@@ -347,7 +358,7 @@ class LiveSurfaceViewModelAndUiTest {
     fun disconnectSchedulesBackoffReconnectAndCancelsCleanlyOnClose() = runTest {
         val repo = FakeLiveSurfaceRepo(listOf(surface()))
         val vm = LiveSurfaceViewModel(repo)
-        vm.attachSession("sess-1", available = true, isReadOnly = false)
+        vm.attachSession("sess-1", capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
         runCurrent()
         vm.openOverlay()
         runCurrent()
@@ -374,7 +385,7 @@ class LiveSurfaceViewModelAndUiTest {
     fun backgroundThreadDisconnectRacingWithCloseOverlayLeavesNoOrphanReconnect() = runTest {
         val repo = FakeLiveSurfaceRepo(listOf(surface()))
         val vm = LiveSurfaceViewModel(repo)
-        vm.attachSession("sess-1", available = true, isReadOnly = false)
+        vm.attachSession("sess-1", capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
         runCurrent()
         vm.openOverlay()
         runCurrent()
@@ -404,7 +415,7 @@ class LiveSurfaceViewModelAndUiTest {
         )
         val state = LiveSurfaceUiState(
             sessionId = "sess-1",
-            available = true,
+            capabilities = ALL_LIVE_CAPABILITIES,
             isReadOnly = false,
             surfaces = persistentListOf(noBackOrHome),
             activeSurfaceId = "s-locked",
@@ -440,7 +451,7 @@ class LiveSurfaceViewModelAndUiTest {
     fun connectedErrorBannerIsVisibleAndOtherUserShowsTakeoverWithEnabledHomeAndBack() {
         val state = LiveSurfaceUiState(
             sessionId = "sess-1",
-            available = true,
+            capabilities = ALL_LIVE_CAPABILITIES,
             isReadOnly = false,
             surfaces = persistentListOf(surface(owner = LiveSurfaceControlOwner.USER)),
             activeSurfaceId = "s-and",
@@ -494,7 +505,7 @@ class LiveSurfaceViewModelAndUiTest {
         val iosSurface = surface(id = "s-ios", kind = LiveSurfaceKind.IOS, name = "iPhone 17")
         val androidState = LiveSurfaceUiState(
             sessionId = "sess-1",
-            available = true,
+            capabilities = ALL_LIVE_CAPABILITIES,
             isReadOnly = false,
             surfaces = persistentListOf(androidSurface, iosSurface),
             activeSurfaceId = "s-and",

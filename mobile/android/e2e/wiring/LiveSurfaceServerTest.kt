@@ -4,9 +4,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.onAllNodesWithTag
+import com.agentflow.mobile.ALL_LIVE_CAPABILITIES
 import com.agentflow.mobile.InMemoryHostRepository
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.LiveSurfaceCapabilities
 import com.agentflow.mobile.core.model.LiveSurfaceControlOwner
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.TailscaleTransportKind
@@ -89,7 +91,7 @@ class LiveSurfaceServerTest : WiringServerCase() {
             }
         }
         compose.runOnIdle {
-            vm.attachSession(sessionId, available = true, isReadOnly = false)
+            vm.attachSession(sessionId, capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
         }
         await { !vm.state.value.loading }
 
@@ -114,7 +116,7 @@ class LiveSurfaceServerTest : WiringServerCase() {
         }
         try {
             compose.runOnIdle {
-                vm.attachSession(sessionId, available = true, isReadOnly = false)
+                vm.attachSession(sessionId, capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
             }
             await { !vm.state.value.loading && vm.state.value.surfaces.any { it.surfaceId == surfaceId } }
             compose.onAllNodesWithTag("live-surface-chip").assertCountEquals(1)
@@ -154,8 +156,8 @@ class LiveSurfaceServerTest : WiringServerCase() {
         }
         try {
             compose.runOnIdle {
-                viewerA.attachSession(sessionId, available = true, isReadOnly = false)
-                viewerB.attachSession(sessionId, available = true, isReadOnly = false)
+                viewerA.attachSession(sessionId, capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
+                viewerB.attachSession(sessionId, capabilities = ALL_LIVE_CAPABILITIES, isReadOnly = false)
             }
             await {
                 viewerA.state.value.surfaces.any { it.surfaceId == surfaceId } &&
@@ -230,15 +232,15 @@ class LiveSurfaceServerTest : WiringServerCase() {
         try {
             assertTrue(surfaceId.isNotBlank())
             compose.runOnIdle {
-                vm.attachSession(sessionId, available = false, isReadOnly = false)
+                vm.attachSession(sessionId, capabilities = LiveSurfaceCapabilities(), isReadOnly = false)
             }
             compose.waitForIdle()
             assertFalse(vm.state.value.available)
             assertTrue(vm.state.value.surfaces.isEmpty())
             compose.onAllNodesWithTag("live-surface-chip").assertCountEquals(0)
-            if (!snapshot.liveSurfaceAvailable) {
+            if (!snapshot.liveSurfaceCapabilities.surfaceAvailable) {
                 compose.runOnIdle {
-                    vm.attachSession(sessionId, available = snapshot.liveSurfaceAvailable, isReadOnly = false)
+                    vm.attachSession(sessionId, capabilities = snapshot.liveSurfaceCapabilities, isReadOnly = false)
                 }
                 compose.waitForIdle()
                 compose.onAllNodesWithTag("live-surface-chip").assertCountEquals(0)
