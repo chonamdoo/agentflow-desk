@@ -844,10 +844,6 @@ impl DeskDb {
             .try_promote_queued_bot_run(bot_id, routine_id, run_id)
     }
 
-    pub fn promote_ready_queued_routine_runs(&self) -> Result<Vec<Value>, DbError> {
-        self.bots().promote_ready_queued_routine_runs()
-    }
-
     pub fn list_ready_queued_routine_runs_excluding(
         &self,
         excluded_run_ids: &HashSet<String>,
