@@ -295,13 +295,7 @@ impl ConnectionsPane {
         self.connectors = resp.connectors;
         self.mcp_connectors = resp.mcp_connectors;
         self.gate = resp.gate;
-        let runtime_blocked = self.estop_active || self.host_mode != HostMode::Normal;
         let blocked = is_connector_gate_blocked(&self.gate, self.host_mode, self.estop_active);
-        let ops_connectors = self.connectors.clone();
-        let ops_gate = self.gate.clone();
-        self.ops_view.update(cx, |ops, cx| {
-            ops.set_connectors_snapshot(ops_connectors, ops_gate, runtime_blocked, cx);
-        });
         self.personal_view.update(cx, |personal, cx| {
             personal.set_gate_blocked(blocked, cx);
         });

@@ -620,6 +620,7 @@ pub struct ChannelsOpsView {
     caret_visible: bool,
     field_geometry: HashMap<ChannelsFieldKey, (Bounds<Pixels>, Pixels)>,
     request_generation: u64,
+    connection_generation: u64,
     loaded_config: Option<DeskConfig>,
     last_loaded_at: Option<Instant>,
     capabilities: Option<Capabilities>,
@@ -706,6 +707,7 @@ impl ChannelsOpsView {
             caret_visible: false,
             field_geometry: HashMap::new(),
             request_generation: 0,
+            connection_generation: 0,
             loaded_config: None,
             last_loaded_at: None,
             capabilities: None,
@@ -792,6 +794,40 @@ impl ChannelsOpsView {
         self.personal_link_busy_id.as_deref() == Some(connector_id)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn emit_connectors_changed_for_test(
+        &mut self,
+        resp: UnifiedConnectorsResponse,
+        cx: &mut Context<Self>,
+    ) {
+        let emitted = resp.clone();
+        self.apply_connectors_gate_update(resp.connectors, resp.gate);
+        if let Some(cb) = self.on_connectors_changed.clone() {
+            cb(emitted, cx);
+        }
+        cx.notify();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn connection_generation_for_test(&self) -> u64 {
+        self.connection_generation
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reset_for_config_for_test(&mut self, next: Option<&DeskConfig>) {
+        self.reset_for_config(next);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_telegram_toggle_busy_for_test(&mut self, id: Option<String>) {
+        self.telegram_toggle_busy_id = id;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn connector_gate_blocked_for_test(&self) -> bool {
+        self.connector_gate.blocked
+    }
+
     pub fn any_personal_link_busy(&self) -> bool {
         self.personal_link_busy_id.is_some()
     }
@@ -835,9 +871,8 @@ impl ChannelsOpsView {
                     return;
                 }
                 if let Ok(resp) = result {
-                    let mut emitted = resp.clone();
+                    let emitted = resp.clone();
                     view.apply_connectors_gate_update(resp.connectors, resp.gate);
-                    emitted.gate = view.connector_gate.clone();
                     if let Some(cb) = view.on_connectors_changed.clone() {
                         cb(emitted, cx);
                     }
@@ -864,7 +899,7 @@ impl ChannelsOpsView {
                 return;
             }
         };
-        let req_gen = self.request_generation;
+        let conn_gen = self.connection_generation;
         let req_config = client.config().clone();
         self.telegram_toggle_busy_id = Some(connector_id.clone());
         self.telegram_toggle_errors.remove(&connector_id);
@@ -886,8 +921,8 @@ impl ChannelsOpsView {
             move |view, result, cx| {
                 let cur_config = view.current_client().ok().map(|cur| cur.config().clone());
                 if !is_current_generation_and_config(
-                    view.request_generation,
-                    req_gen,
+                    view.connection_generation,
+                    conn_gen,
                     cur_config.as_ref(),
                     &req_config,
                 ) {
@@ -900,9 +935,8 @@ impl ChannelsOpsView {
                 view.telegram_toggle_busy_id = None;
                 match result {
                     Ok(resp) => {
-                        let mut emitted = resp.clone();
+                        let emitted = resp.clone();
                         view.apply_connectors_gate_update(resp.connectors, resp.gate);
-                        emitted.gate = view.connector_gate.clone();
                         view.status_banner = Some(if next_auto_receive {
                             "Telegram 자동 수신을 켰습니다. 이전 밀린 메시지는 건너뜁니다."
                                 .to_string()
@@ -940,7 +974,7 @@ impl ChannelsOpsView {
                 return;
             }
         };
-        let req_gen = self.request_generation;
+        let conn_gen = self.connection_generation;
         let req_config = client.config().clone();
         self.personal_link_busy_id = Some(connector_id.clone());
         self.personal_link_messages.remove(&connector_id);
@@ -960,8 +994,8 @@ impl ChannelsOpsView {
             move |view, result, cx| {
                 let cur_config = view.current_client().ok().map(|cur| cur.config().clone());
                 if !is_current_generation_and_config(
-                    view.request_generation,
-                    req_gen,
+                    view.connection_generation,
+                    conn_gen,
                     cur_config.as_ref(),
                     &req_config,
                 ) {
@@ -1029,7 +1063,7 @@ impl ChannelsOpsView {
                 return;
             }
         };
-        let req_gen = self.request_generation;
+        let conn_gen = self.connection_generation;
         let req_config = client.config().clone();
         self.busy = true;
         self.send_req_error = None;
@@ -1046,8 +1080,8 @@ impl ChannelsOpsView {
             move |view, result, cx| {
                 let cur_config = view.current_client().ok().map(|cur| cur.config().clone());
                 if !is_current_generation_and_config(
-                    view.request_generation,
-                    req_gen,
+                    view.connection_generation,
+                    conn_gen,
                     cur_config.as_ref(),
                     &req_config,
                 ) {
@@ -1115,6 +1149,7 @@ impl ChannelsOpsView {
             return;
         }
         self.request_generation = self.request_generation.wrapping_add(1);
+        self.connection_generation = self.connection_generation.wrapping_add(1);
         self.pairings.clear();
         self.pending_pairings.clear();
         self.tickets.clear();
@@ -5042,6 +5077,23 @@ mod tests {
             &cfg_a
         ));
         assert!(!is_current_generation_and_config(3, 3, None, &cfg_a));
+
+        let read_gen_before = 1u64;
+        let conn_gen_before = 1u64;
+        let read_gen_after_same_cfg_reload = read_gen_before + 1;
+        let conn_gen_after_same_cfg_reload = conn_gen_before;
+        assert!(!is_current_generation_and_config(
+            read_gen_after_same_cfg_reload,
+            read_gen_before,
+            Some(&cfg_a),
+            &cfg_a
+        ));
+        assert!(is_current_generation_and_config(
+            conn_gen_after_same_cfg_reload,
+            conn_gen_before,
+            Some(&cfg_a),
+            &cfg_a
+        ));
 
         let open_gate = ConnectorGateState {
             blocked: false,

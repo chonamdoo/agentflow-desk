@@ -546,6 +546,67 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
         }
     }
 
+    let ops_entity = conn_pane.read(cx).ops_view.clone();
+    conn_pane.update(cx, |pane, cx| {
+        pane.set_runtime_safety(desk_protocol::HostMode::Normal, true, cx);
+    });
+    let open_resp = UnifiedConnectorsResponse {
+        connectors: Vec::new(),
+        gate: ConnectorGateState {
+            blocked: false,
+            code: None,
+            host_mode: "normal".to_string(),
+            estop: false,
+        },
+        mcp_connectors: Vec::new(),
+        oauth_configured_providers: Vec::new(),
+    };
+    ops_entity.update(cx, |ops, cx| {
+        ops.emit_connectors_changed_for_test(open_resp, cx);
+        if !ops.connector_gate_blocked_for_test() {
+            failures.push("ops_view lost runtime estop block on open server gate".to_string());
+        }
+    });
+    if conn_pane.read(cx).gate.blocked {
+        failures.push(
+            "on_connectors_changed latched runtime block into ConnectionsPane.gate.blocked"
+                .to_string(),
+        );
+    }
+    conn_pane.update(cx, |pane, cx| {
+        pane.set_runtime_safety(desk_protocol::HostMode::Normal, false, cx);
+    });
+    if conn_pane.read(cx).gate.blocked {
+        failures.push("ConnectionsPane.gate.blocked stayed true after estop cleared".to_string());
+    }
+    if ops_entity.read(cx).connector_gate_blocked_for_test() {
+        failures.push("ops_view stayed blocked after estop cleared".to_string());
+    }
+    let cfg_a = desk_protocol::DeskConfig::new("http://127.0.0.1:10001", "tok-a").unwrap();
+    let cfg_b = desk_protocol::DeskConfig::new("http://127.0.0.1:10002", "tok-b").unwrap();
+    ops_entity.update(cx, |ops, _| {
+        ops.reset_for_config_for_test(Some(&cfg_a));
+        let conn_gen_1 = ops.connection_generation_for_test();
+        ops.set_telegram_toggle_busy_for_test(Some("tg-1".to_string()));
+        ops.reset_for_config_for_test(Some(&cfg_a));
+        if ops.connection_generation_for_test() != conn_gen_1 {
+            failures.push(
+                "same-config reset_for_config unexpectedly bumped connection_generation"
+                    .to_string(),
+            );
+        }
+        if !ops.telegram_toggle_busy() {
+            failures.push("same-config reset_for_config cleared in-flight toggle busy".to_string());
+        }
+        ops.reset_for_config_for_test(Some(&cfg_b));
+        if ops.connection_generation_for_test() == conn_gen_1 {
+            failures.push("config change did not bump connection_generation".to_string());
+        }
+        if ops.telegram_toggle_busy() {
+            failures.push("config change did not clear toggle busy".to_string());
+        }
+    });
+
     if failures.is_empty() {
         println!(
             "channels_agents_layout: {measured_count} measured CoreText/Taffy checks passed across 900x640, 1024x700, 1280x800 (Dark & Light)"
