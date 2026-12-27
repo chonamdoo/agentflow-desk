@@ -512,12 +512,12 @@ fn queue_fence_blocks_generic_consumers_from_taking_or_editing_completion_check_
         "generic consumer must never dequeue completion_check turn: {next:?}"
     );
 
-    let edit_res = db.change_queued_owner_turn(&sid, &auto_tid, Some("hijack"));
+    let edit_res = db.change_queued_owner_turn_checked(&sid, &auto_tid, Some("hijack"), true);
     assert!(
         edit_res.is_err(),
         "owner edit must reject completion_check turn"
     );
-    let del_res = db.change_queued_owner_turn(&sid, &auto_tid, None);
+    let del_res = db.change_queued_owner_turn_checked(&sid, &auto_tid, None, true);
     assert!(
         del_res.is_err(),
         "owner delete must reject completion_check turn"
@@ -1185,8 +1185,17 @@ fn a_waiting_retry_turn_does_not_make_the_session_busy_or_start_by_a_generic_pat
     let seed = seed_chain(&db, root.path());
     start_check(&db, &seed.chain);
     let auto_turn = queue_retry(&db, &seed, 0);
-    let taken = db.start_queued_session_turn(&seed.session, &seed.thread, &auto_turn);
-    assert!(!taken.expect("generic start"));
+    let taken = db.start_queued_session_turn_checked(
+        (&seed.session, &seed.thread, &auto_turn),
+        false,
+        &std::collections::HashSet::new(),
+        false,
+        None,
+    );
+    assert_ne!(
+        taken.expect("generic start").0,
+        af_desk_db::PreStartTurnOutcome::Ready
+    );
     assert!(
         db.is_session_turn_queued(&seed.session, &auto_turn)
             .expect("queued"),

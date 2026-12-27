@@ -147,6 +147,37 @@ pub struct VerifiedAttachSession {
     pub expires_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedMobileDevice {
+    pub session_id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobileDeviceVerifyError {
+    Unauthorized,
+    InvalidScope,
+}
+
+pub fn verified_mobile_device_for_caller(
+    actor: &str,
+    bearer_token: Option<&str>,
+    verify: impl FnOnce(&str) -> Option<crate::http_primitives::VerifiedMobileSession>,
+) -> Result<Option<VerifiedMobileDevice>, MobileDeviceVerifyError> {
+    if !actor.starts_with("mobile:") {
+        return Ok(None);
+    }
+    let token = bearer_token.ok_or(MobileDeviceVerifyError::Unauthorized)?;
+    let session = verify(token).ok_or(MobileDeviceVerifyError::Unauthorized)?;
+    if !crate::http_primitives::is_valid_mobile_scope(&session.scope) {
+        return Err(MobileDeviceVerifyError::InvalidScope);
+    }
+    Ok(Some(VerifiedMobileDevice {
+        session_id: session.session_id,
+        label: session.label,
+    }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEndReason {
     Revoked,
@@ -3013,5 +3044,55 @@ mod cds_denied_path_tests {
             "/api/sessions/sess-1/work-items/todos",
             "mobile:readonly"
         ));
+    }
+
+    #[test]
+    fn verified_mobile_device_for_caller_fails_closed_on_missing_or_invalid_session() {
+        use crate::auth::{
+            MobileDeviceVerifyError, VerifiedMobileDevice, verified_mobile_device_for_caller,
+        };
+        let valid = |scope: &str| crate::http_primitives::VerifiedMobileSession {
+            session_id: "dev-1".to_string(),
+            label: "Phone".to_string(),
+            scope: scope.to_string(),
+            bound_host: "localhost".to_string(),
+            node_id: None,
+            allowed_project_ids: vec![],
+            project_scope_restricted: false,
+            allowed_platforms: vec![],
+        };
+        assert_eq!(
+            verified_mobile_device_for_caller("owner", None, |_| unreachable!()),
+            Ok(None)
+        );
+        assert_eq!(
+            verified_mobile_device_for_caller("bot:worker", None, |_| unreachable!()),
+            Ok(None)
+        );
+        assert_eq!(
+            verified_mobile_device_for_caller("mobile:standard", None, |_| Some(valid(
+                "mobile:standard"
+            ))),
+            Err(MobileDeviceVerifyError::Unauthorized)
+        );
+        assert_eq!(
+            verified_mobile_device_for_caller("mobile:standard", Some("tok"), |_| None),
+            Err(MobileDeviceVerifyError::Unauthorized)
+        );
+        assert_eq!(
+            verified_mobile_device_for_caller("mobile:standard", Some("tok"), |_| Some(valid(
+                "invalid:scope"
+            ))),
+            Err(MobileDeviceVerifyError::InvalidScope)
+        );
+        assert_eq!(
+            verified_mobile_device_for_caller("mobile:standard", Some("tok"), |_| Some(valid(
+                "mobile:standard"
+            ))),
+            Ok(Some(VerifiedMobileDevice {
+                session_id: "dev-1".to_string(),
+                label: "Phone".to_string(),
+            }))
+        );
     }
 }

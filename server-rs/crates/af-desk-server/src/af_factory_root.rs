@@ -54,6 +54,7 @@ pub use af_desk_sessions::git_env;
 pub use af_desk_sessions::github_gh;
 pub use af_desk_sessions::github_remote;
 pub use af_desk_sessions::harness_issue_tool;
+pub use af_desk_sessions::held_queue;
 pub use af_desk_sessions::hill_climb_value;
 pub use af_desk_sessions::hold_gate_scalars;
 pub use af_desk_sessions::home_text;

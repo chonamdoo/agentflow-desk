@@ -1776,11 +1776,12 @@ async fn archived_queue_patch_with_attachment_writes_zero_files_on_disk() {
             )
             .expect("create session");
         let (msg, _) = db
-            .enqueue_session_message(
+            .enqueue_session_message_with_sender(
                 &sess.id,
                 &json!({ "text": "original" }),
                 Some("human"),
                 &[],
+                None,
                 None,
             )
             .expect("enqueue");

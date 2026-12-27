@@ -192,6 +192,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let data_dir = ctx.data_dir.to_path_buf();
             let subagent_control = ctx.subagent_control.clone();
             let session_id = id.clone();
+            let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 let mut detail = db.session_detail(&id)?;
                 let raw_project_id = detail.session.project_id.clone();
@@ -222,8 +223,13 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 );
                 aliases.session(&mut detail.session);
                 let session = with_limit_resume(db, &data_dir, &detail.session)?;
+                let queued_messages = crate::held_queue::shape_queued_messages_json(
+                    &detail.queued_messages,
+                    is_owner,
+                );
                 let mut detail = serde_json::to_value(&detail)?;
                 detail["session"] = session;
+                detail["queuedMessages"] = Value::Array(queued_messages);
                 Ok((detail, attached_control))
             })
             .await;
@@ -372,6 +378,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         Some("queue") => {
+            let is_owner = crate::http_primitives::is_owner_approval_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
                 db.get_session(&id)?.validate_wire_role()?;
                 db.list_queued_messages(&id)
@@ -380,7 +387,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             Some(match res {
                 Ok(messages) => json_response_opts(
                     StatusCode::OK,
-                    &json!({ "messages": messages }),
+                    &json!({ "messages": crate::held_queue::shape_queued_messages_json(&messages, is_owner) }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),

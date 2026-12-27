@@ -35,11 +35,18 @@ where
                 lock_open_role_sessions(&db, &state, role, project_id.clone()).await?;
             let start = Arc::clone(&start);
             let started = run_db(&db, move |db| {
+                let mut non_held_by_session = Vec::new();
+                for session_id in &held {
+                    non_held_by_session.push((
+                        session_id.clone(),
+                        db.list_non_held_queued_turn_ids(session_id)?,
+                    ));
+                }
                 let started = start(db, Some(&held))?;
                 for session_id in &started.2 {
                     crate::policy_shadow::clear_queued_turn_provenance_db(db, session_id);
                 }
-                Ok(started)
+                Ok((started, non_held_by_session))
             })
             .await;
             match started {
@@ -47,9 +54,19 @@ where
                 started => break (started?, leases),
             }
         };
+        let (started, non_held_by_session) = started;
         for session_id in &started.2 {
             cancel_active_turn(&state.session, session_id);
-            state.clear_queued_turn_wakes(session_id);
+            if let Some((_, non_held_ids)) = non_held_by_session
+                .iter()
+                .find(|(sid, _)| sid == session_id)
+            {
+                crate::held_queue::remove_queued_turn_wakes(
+                    &state.session,
+                    session_id,
+                    non_held_ids,
+                );
+            }
         }
         drop(leases);
         sync_db_events_and_notify(&db, &realtime).await;

@@ -60,6 +60,7 @@ pub use af_desk_bots::git_env;
 pub use af_desk_bots::github_gh;
 pub use af_desk_bots::github_remote;
 pub use af_desk_bots::harness_issue_tool;
+pub use af_desk_bots::held_queue;
 pub use af_desk_bots::hill_climb_value;
 pub use af_desk_bots::hold_gate_scalars;
 pub use af_desk_bots::home_text;

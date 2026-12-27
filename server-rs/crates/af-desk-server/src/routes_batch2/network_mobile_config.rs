@@ -1,8 +1,9 @@
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use af_desk_db::DeskDb;
 use af_desk_db::write::{sha256_lower_hex, write_json_atomic};
 use bytes::Bytes;
 use chrono::{SecondsFormat, Utc};
@@ -24,6 +25,7 @@ use crate::agent_instructions::{
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::auth::IngressMode;
+use crate::event_hub::Batch4State;
 pub use crate::network_config_file::read_network_json_for_update;
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::system_fs::{
@@ -31,10 +33,10 @@ use crate::routes_batch1::system_fs::{
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch2::{
-    Batch2Context, IssuedPairCode, PAIR_VERIFICATION_VERSION, PairExchangeError, PairExchangeInput,
-    PairExchangeTxError, QaNodeGrantScope, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE, hosts_match,
-    is_loopback_bound_host, is_valid_mobile_scope, is_valid_pair_scope, pair_verification_code,
-    parse_json_body, parse_json_body_or_empty_obj,
+    Batch2Context, Batch2State, IssuedPairCode, PAIR_VERIFICATION_VERSION, PairExchangeError,
+    PairExchangeInput, PairExchangeTxError, QaNodeGrantScope, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE,
+    hosts_match, is_loopback_bound_host, is_valid_mobile_scope, is_valid_pair_scope,
+    pair_verification_code, parse_json_body, parse_json_body_or_empty_obj,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::DeviceExchangeInput;
@@ -265,14 +267,7 @@ pub async fn handle(
         if is_remote_network_caller(ctx) {
             return Some(local_network_mutation_required_error(ctx));
         }
-        let revoke_res = ctx.state.revoke_all_devices_with_persist(|| {
-            let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
-            if let Some(obj) = net.as_object_mut() {
-                obj.insert("devices".to_string(), json!([]));
-            }
-            persist_network_json(ctx.data_dir, &net)
-        });
-        if let Err(err) = revoke_res {
+        if let Err(err) = revoke_all_devices_and_hold_atomic(ctx).await {
             return Some(json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "storage_write_failed",
@@ -398,7 +393,7 @@ pub async fn handle(
         });
     }
     if path == "/mobile/biometric-key" && matches!(*method, Method::POST | Method::DELETE) {
-        return Some(handle_mobile_biometric_key(method, ctx));
+        return Some(handle_mobile_biometric_key(method, ctx).await);
     }
 
     if path.starts_with("/agent-config") {
@@ -3951,25 +3946,187 @@ fn publish_network_tailscale_updated(ctx: &Batch2Context<'_>, enabled: bool) {
     }
 }
 
-fn revoke_conflicting_sessions(
+fn remove_devices_from_network_json(
+    data_dir: &Path,
+    port: u16,
+    ids: &[String],
+) -> Result<(), String> {
+    let mut net = read_network_json_for_update(data_dir, port)?;
+    if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
+        arr.retain(|d| {
+            d.get("id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| !ids.iter().any(|target| target == id))
+        });
+    }
+    persist_network_json(data_dir, &net)
+}
+
+fn flush_expired_mobile_devices_with_report(
+    db: &DeskDb,
+    state: &Batch2State,
+    data_dir: &Path,
+    port: u16,
+) -> (bool, Option<String>) {
+    let expired_ids = state.sweep_expired_mobile_device_ids();
+    if expired_ids.is_empty() {
+        return (false, None);
+    }
+    state.with_remote_access_lock(|| {
+        let changed = match db.disconnect_mobile_devices_and_hold(&expired_ids) {
+            Ok(changed) => changed,
+            Err(err) => {
+                state.record_expired_mobile_device_ids(expired_ids.clone());
+                return (
+                    false,
+                    Some(format!("Failed to hold expired mobile device turns: {err}")),
+                );
+            }
+        };
+        let persist_err = remove_devices_from_network_json(data_dir, port, &expired_ids).err();
+        if persist_err.is_some() {
+            state.record_expired_mobile_device_ids(expired_ids.clone());
+        }
+        (changed, persist_err)
+    })
+}
+
+pub(crate) async fn flush_expired_mobile_devices(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch2State>,
+    data_dir: &Path,
+    port: u16,
+    realtime: Option<&Arc<Batch4State>>,
+) -> Result<bool, String> {
+    let db_cl = Arc::clone(db);
+    let state_cl = Arc::clone(state);
+    let dir = data_dir.to_path_buf();
+    let (changed, err) = tokio::task::spawn_blocking(move || {
+        flush_expired_mobile_devices_with_report(&db_cl, &state_cl, &dir, port)
+    })
+    .await
+    .map_err(|err| format!("Expired mobile device sweep task failed: {err}"))?;
+    if changed && let Some(rt) = realtime {
+        crate::event_hub::sync_db_events_and_notify(db, rt).await;
+    }
+    if let Some(err) = err {
+        return Err(err);
+    }
+    Ok(changed)
+}
+
+async fn revoke_devices_and_hold_atomic(
+    ctx: &Batch2Context<'_>,
+    device_ids: &[String],
+) -> Result<Vec<String>, String> {
+    if device_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let db_cl = Arc::clone(ctx.db);
+    let state_cl = Arc::clone(ctx.state);
+    let dir = ctx.data_dir.to_path_buf();
+    let port = ctx.port;
+    let ids = device_ids.to_vec();
+    let (removed, changed, persist_err) = tokio::task::spawn_blocking(move || {
+        let mut held_changed = false;
+        let mut persist_err: Option<String> = None;
+        let res = state_cl.revoke_devices_with_persist(&ids, || -> Result<(), String> {
+            held_changed = db_cl
+                .disconnect_mobile_devices_and_hold(&ids)
+                .map_err(|err| format!("Failed to revoke mobile devices: {err}"))?;
+            if let Err(err) = remove_devices_from_network_json(&dir, port, &ids) {
+                persist_err = Some(err);
+            }
+            Ok(())
+        });
+        res.map(|removed| (removed, held_changed, persist_err))
+    })
+    .await
+    .map_err(|err| format!("Revoke device task failed: {err}"))??;
+    if changed && let Some(server_state) = ctx.server_state.as_ref() {
+        crate::event_hub::sync_db_events_and_notify(ctx.db, &server_state.batch4_state).await;
+    }
+    if let Some(err) = persist_err {
+        ctx.state
+            .record_expired_mobile_device_ids(device_ids.to_vec());
+        return Err(err);
+    }
+    ctx.state
+        .clear_pending_expired_mobile_device_ids(device_ids);
+    Ok(removed)
+}
+
+async fn revoke_all_devices_and_hold_atomic(ctx: &Batch2Context<'_>) -> Result<(), String> {
+    let db_cl = Arc::clone(ctx.db);
+    let state_cl = Arc::clone(ctx.state);
+    let dir = ctx.data_dir.to_path_buf();
+    let port = ctx.port;
+    let (removed_ids, changed, persist_err) = tokio::task::spawn_blocking(move || {
+        let mut held_changed = false;
+        let mut persist_err: Option<String> = None;
+        let res = state_cl.revoke_all_devices_with_persist_and_ids(|| -> Result<(), String> {
+            held_changed = db_cl
+                .disconnect_all_mobile_devices_and_hold()
+                .map_err(|err| format!("Failed to revoke all mobile devices: {err}"))?;
+            let update_res = (|| -> Result<(), String> {
+                let mut net = read_network_json_for_update(&dir, port)?;
+                if let Some(obj) = net.as_object_mut() {
+                    obj.insert("devices".to_string(), json!([]));
+                }
+                persist_network_json(&dir, &net)
+            })();
+            if let Err(err) = update_res {
+                persist_err = Some(err);
+            } else {
+                state_cl.take_expired_mobile_device_ids();
+            }
+            Ok(())
+        });
+        res.map(|removed| (removed, held_changed, persist_err))
+    })
+    .await
+    .map_err(|err| format!("Revoke all devices task failed: {err}"))??;
+    if changed && let Some(server_state) = ctx.server_state.as_ref() {
+        crate::event_hub::sync_db_events_and_notify(ctx.db, &server_state.batch4_state).await;
+    }
+    if let Some(err) = persist_err {
+        ctx.state.record_expired_mobile_device_ids(removed_ids);
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn revoke_conflicting_sessions(
     session_ids: &[String],
     ctx: &Batch2Context<'_>,
 ) -> Result<Vec<String>, String> {
-    let mut revoked = Vec::with_capacity(session_ids.len());
-    for sid in session_ids {
-        let removed = ctx.state.revoke_device_with_persist(sid, || {
-            let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
-            if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
-                arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(sid.as_str()));
-            }
-            persist_network_json(ctx.data_dir, &net)
-        })?;
-        if removed {
-            publish_network_devices_updated(ctx, "revoked", Some(sid));
-        }
-        revoked.push(sid.clone());
+    let removed = revoke_devices_and_hold_atomic(ctx, session_ids).await?;
+    for sid in &removed {
+        publish_network_devices_updated(ctx, "revoked", Some(sid));
     }
-    Ok(revoked)
+    Ok(session_ids.to_vec())
+}
+
+async fn rollback_unissued_pair_session(ctx: &Batch2Context<'_>, sid: &str) -> Result<(), String> {
+    let sid_owned = sid.to_string();
+    match revoke_devices_and_hold_atomic(ctx, std::slice::from_ref(&sid_owned)).await {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let fallback = ctx.state.revoke_device_with_persist(&sid_owned, || {
+                remove_devices_from_network_json(
+                    ctx.data_dir,
+                    ctx.port,
+                    std::slice::from_ref(&sid_owned),
+                )
+            });
+            if let Err(fallback_err) = fallback {
+                eprintln!(
+                    "network_mobile_config: pair rollback fallback failed for {sid_owned}: {fallback_err}"
+                );
+            }
+            Err(err)
+        }
+    }
 }
 
 fn pairing_key_changed_response(
@@ -4112,7 +4269,7 @@ fn delete_mobile_biometric_key(
     }
 }
 
-fn register_mobile_biometric_key(
+async fn register_mobile_biometric_key(
     ctx: &Batch2Context<'_>,
     owner: &BiometricKeyOwner,
     body: &Value,
@@ -4186,7 +4343,7 @@ fn register_mobile_biometric_key(
         Err(err) => return biometric_storage_failed(ctx, &err),
     };
     if !conflicting.is_empty() {
-        return match revoke_conflicting_sessions(&conflicting, ctx) {
+        return match revoke_conflicting_sessions(&conflicting, ctx).await {
             Ok(revoked) => pairing_key_changed_response(&revoked, ctx),
             Err(err) => biometric_storage_failed(ctx, &err),
         };
@@ -4200,7 +4357,10 @@ fn register_mobile_biometric_key(
     )
 }
 
-fn handle_mobile_biometric_key(method: &Method, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_mobile_biometric_key(
+    method: &Method,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
     let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
         Ok(v) => v,
         Err(r) => return *r,
@@ -4212,7 +4372,7 @@ fn handle_mobile_biometric_key(method: &Method, ctx: &Batch2Context<'_>) -> Resp
     if *method == Method::DELETE {
         return delete_mobile_biometric_key(ctx, &owner);
     }
-    register_mobile_biometric_key(ctx, &owner, &body)
+    register_mobile_biometric_key(ctx, &owner, &body).await
 }
 
 async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
@@ -4425,7 +4585,7 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         find_conflicting_key_session_ids(&net, &identity, biometric_public_key.as_deref())
     });
     if !conflicting_ids.is_empty() {
-        return match revoke_conflicting_sessions(&conflicting_ids, ctx) {
+        return match revoke_conflicting_sessions(&conflicting_ids, ctx).await {
             Ok(revoked) => pairing_key_changed_response(&revoked, ctx),
             Err(err) => json_error_opts(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -4521,6 +4681,23 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
         }
     };
 
+    let reg_sid = output.session_id.clone();
+    if let Err(err) = run_db(ctx.db, move |db| db.register_mobile_device_state(&reg_sid)).await {
+        if let Err(rollback_err) = rollback_unissued_pair_session(ctx, &output.session_id).await {
+            return json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_write_failed",
+                &format!(
+                    "Failed to register mobile device ({err}) and rollback failed: {rollback_err}"
+                ),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        let b1 = ctx.as_batch1();
+        return db_error_response(err, &b1);
+    }
+
     if output.scope == SCOPE_QA_NODE
         && let Some(ref nid) = output.node_id
     {
@@ -4532,14 +4709,18 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
             "projectIds": output.allowed_project_ids,
         });
         if let Err(err) = run_db(ctx.db, move |db| db.register_qa_node(&reg_payload)).await {
-            let sid = output.session_id.clone();
-            let _ = ctx.state.revoke_device_with_persist(&sid, || {
-                let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
-                if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
-                    arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(sid.as_str()));
-                }
-                persist_network_json(ctx.data_dir, &net)
-            });
+            if let Err(rollback_err) = rollback_unissued_pair_session(ctx, &output.session_id).await
+            {
+                return json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage_write_failed",
+                    &format!(
+                        "Failed to register QA node ({err}) and rollback failed: {rollback_err}"
+                    ),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
             let b1 = ctx.as_batch1();
             return db_error_response(err, &b1);
         }
@@ -4616,25 +4797,37 @@ async fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Fu
             ctx.skip_csp,
         );
     }
-    let revoke_res = ctx.state.revoke_device_with_persist(did, || {
-        let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
-        if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
-            arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(did));
-        }
-        persist_network_json(ctx.data_dir, &net)
-    });
-    let mobile_revoked = match revoke_res {
-        Ok(revoked) => revoked,
-        Err(err) => {
-            return json_error_opts(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage_write_failed",
-                &err,
-                ctx.csp_host,
-                ctx.skip_csp,
-            );
-        }
-    };
+    let did_owned = did.to_string();
+    let mobile_revoked =
+        match revoke_devices_and_hold_atomic(ctx, std::slice::from_ref(&did_owned)).await {
+            Ok(removed) => !removed.is_empty(),
+            Err(err) => {
+                return json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "storage_write_failed",
+                    &err,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
+        };
+    if let Err(err) = flush_expired_mobile_devices(
+        ctx.db,
+        ctx.state,
+        ctx.data_dir,
+        ctx.port,
+        ctx.server_state.as_ref().map(|s| &s.batch4_state),
+    )
+    .await
+    {
+        return json_error_opts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_write_failed",
+            &err,
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     let sid_db = did.to_string();
     let _ = run_db(ctx.db, move |db| db.revoke_qa_node_by_session_id(&sid_db)).await;
     let sid_push = did.to_string();
@@ -4876,30 +5069,42 @@ async fn handle_sign_out(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         };
         if host_matches {
             let sid = verified.session_id;
-            let revoked = match ctx.state.revoke_device_with_persist(&sid, || {
-                let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
-                if let Some(arr) = net.get_mut("devices").and_then(Value::as_array_mut) {
-                    arr.retain(|d| d.get("id").and_then(Value::as_str) != Some(sid.as_str()));
-                }
-                persist_network_json(ctx.data_dir, &net)
-            }) {
-                Ok(revoked) => revoked,
-                Err(err) => {
-                    return with_no_store(json_error_opts(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "storage_write_failed",
-                        &err,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
-                }
-            };
+            let removed =
+                match revoke_devices_and_hold_atomic(ctx, std::slice::from_ref(&sid)).await {
+                    Ok(removed) => removed,
+                    Err(err) => {
+                        return with_no_store(json_error_opts(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "storage_write_failed",
+                            &err,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                };
             let sid_push = sid.clone();
             let _ = run_db(ctx.db, move |db| db.delete_mobile_push_token(&sid_push)).await;
-            if revoked {
+            if !removed.is_empty() {
                 publish_network_devices_updated(ctx, "signed_out", Some(&sid));
             }
         }
+    }
+    if let Err(err) = flush_expired_mobile_devices(
+        ctx.db,
+        ctx.state,
+        ctx.data_dir,
+        ctx.port,
+        ctx.server_state.as_ref().map(|s| &s.batch4_state),
+    )
+    .await
+    {
+        return with_no_store(json_error_opts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_write_failed",
+            &err,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
     }
     resp
 }

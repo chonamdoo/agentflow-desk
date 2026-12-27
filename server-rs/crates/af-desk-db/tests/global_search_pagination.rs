@@ -171,14 +171,20 @@ fn write_sessions_populates_item_search_live_and_cursor_paginates_mixed_items() 
         .expect("fail turn 2");
     expected_s1_ids_newest_first.push(fail_res["itemId"].as_str().expect("err itemId").to_string());
 
-    let started = db
-        .start_queued_session_turn(
-            &s1.id,
-            t3["threadId"].as_str().expect("t3 threadId"),
-            t3["turnId"].as_str().expect("t3 turnId"),
+    let (started, _) = db
+        .start_queued_session_turn_checked(
+            (
+                &s1.id,
+                t3["threadId"].as_str().expect("t3 threadId"),
+                t3["turnId"].as_str().expect("t3 turnId"),
+            ),
+            false,
+            &std::collections::HashSet::new(),
+            false,
+            None,
         )
         .expect("start queued turn 3");
-    assert!(started);
+    assert_eq!(started, af_desk_db::PreStartTurnOutcome::Ready);
 
     let t4 = db
         .append_session_turn_message(
