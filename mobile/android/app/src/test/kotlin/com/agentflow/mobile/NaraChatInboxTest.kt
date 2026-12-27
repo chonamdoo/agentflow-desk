@@ -441,23 +441,25 @@ class NaraChatInboxTest {
     }
 
     @Test
-    fun turnCardShowsElapsedWithRunningSubagentsAndSubagentRowOpensSheet() {
+    fun turnCardShowsElapsedWithAllSubagentsOpensSheetAndResetsWhenCleared() {
         val startedAt = System.currentTimeMillis() - (5 * 3_600 + 47 * 60 + 5) * 1_000L
+        val initialItems = persistentListOf(
+            SubagentItem("i-1", "s-1", childThreadId = "c-1", title = "시험 고치기", status = SubagentStatus.IN_PROGRESS),
+            SubagentItem("i-2", "s-1", childThreadId = "c-2", title = "문서 찾기", status = SubagentStatus.COMPLETED),
+        )
+        var screenState by mutableStateOf(
+            ProjectSessionUiState(
+                sessionId = "s-1",
+                projectName = "Nara",
+                session = ProjectSessionSummary("s-1", "p-1", "대화", "running", provider = "claude"),
+                turnStartedAtEpochMs = startedAt,
+                subagents = SubagentUiState(items = initialItems),
+            ),
+        )
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 ProjectSessionScreen(
-                    state = ProjectSessionUiState(
-                        sessionId = "s-1",
-                        projectName = "Nara",
-                        session = ProjectSessionSummary("s-1", "p-1", "대화", "running", provider = "claude"),
-                        turnStartedAtEpochMs = startedAt,
-                        subagents = SubagentUiState(
-                            items = persistentListOf(
-                                SubagentItem("i-1", "s-1", childThreadId = "c-1", title = "시험 고치기", status = SubagentStatus.IN_PROGRESS),
-                                SubagentItem("i-2", "s-1", childThreadId = "c-2", title = "문서 찾기", status = SubagentStatus.COMPLETED),
-                            ),
-                        ),
-                    ),
+                    state = screenState,
                     scope = MobileScope.MOBILE_STANDARD.wire,
                     estopActive = false,
                     hostMode = HostMode.NORMAL,
@@ -470,11 +472,42 @@ class NaraChatInboxTest {
                 )
             }
         }
-        compose.onNodeWithTag("nara-card-deck-toggle").performClick()
-        compose.onNodeWithText("5시간 47분 · 하위 작업 1").assertIsDisplayed()
-        compose.onNodeWithTag("nara-card-deck-item-subagents").performClick()
+        compose.onNodeWithText("5시간 47분 · 하위 작업 2").assertIsDisplayed()
+        compose.onNodeWithTag("nara-card-deck-single").performClick()
         compose.onNodeWithTag("session-subagents-sheet").assertIsDisplayed()
+        compose.onNode(hasText("시험 고치기") and hasAnyAncestor(hasTestTag("session-subagents-sheet"))).assertExists()
         compose.onNode(hasText("문서 찾기") and hasAnyAncestor(hasTestTag("session-subagents-sheet"))).assertExists()
+
+        compose.runOnIdle { screenState = screenState.copy(subagents = SubagentUiState()) }
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("session-subagents-sheet").assertCountEquals(0)
+
+        compose.runOnIdle { screenState = screenState.copy(subagents = SubagentUiState(items = initialItems)) }
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("session-subagents-sheet").assertCountEquals(0)
+    }
+
+    @Test
+    fun elapsedLabelFreezesWhileMotionIsPaused() {
+        val startedAt = System.currentTimeMillis() - 10_000L
+        var paused by mutableStateOf(true)
+        var initialLabel: String? = null
+        compose.setContent {
+            androidx.compose.runtime.CompositionLocalProvider(
+                com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPaused provides paused,
+            ) {
+                AgentFlowTheme(darkTheme = false) {
+                    val label = com.agentflow.mobile.ui.screens.rememberElapsedLabel(startedAt)
+                    if (initialLabel == null) initialLabel = label
+                    androidx.compose.material3.Text(label.orEmpty())
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(3_000L)
+        compose.waitForIdle()
+        compose.onNodeWithText(requireNotNull(initialLabel)).assertIsDisplayed()
+        compose.runOnIdle { paused = false }
     }
 
     @Test

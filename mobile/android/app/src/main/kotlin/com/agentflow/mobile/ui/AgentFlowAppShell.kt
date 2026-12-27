@@ -1325,6 +1325,8 @@ fun AgentFlowAppShell(
                             followupsEnabled = prefs.followUps && (snapshot?.followupsEnabled ?: true),
                             followupsSendOnClick = snapshot?.followupsSendOnClick ?: false,
                             onSendFollowup = projectSessionViewModel::sendFollowup,
+                            hostName = activeHost?.displayName.orEmpty(),
+                            lastReceivedAt = snapshot?.generatedAt,
                             compactAction = {
                                 SessionCompactAction(
                                     enabled = canMutateSession && projectSessionState.session != null,

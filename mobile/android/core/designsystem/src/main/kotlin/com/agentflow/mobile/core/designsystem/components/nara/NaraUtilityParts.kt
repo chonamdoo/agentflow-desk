@@ -76,20 +76,26 @@ fun NaraNum(
             color = if (state == NaraLoadState.FAILED || isCritical) tokens.failed else tokens.fg,
         )
         if (limitRatio != null && state != NaraLoadState.FAILED) {
+            val clampedRatio = limitRatio.coerceIn(0f, 1f)
+            val emptyCritical = isCritical || clampedRatio <= 0f
+            val trackColor = if (emptyCritical) tokens.failed.copy(alpha = 0.22f) else tokens.s3
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(AgentFlowSpacing.s1u)
                     .clip(RoundedCornerShape(AgentFlowRadius.xs))
-                    .background(tokens.s3),
+                    .background(trackColor)
+                    .testTag(if (emptyCritical) "nara-num-track-critical" else "nara-num-track"),
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(limitRatio.coerceIn(0f, 1f))
-                        .height(AgentFlowSpacing.s1u)
-                        .clip(RoundedCornerShape(AgentFlowRadius.xs))
-                        .background(tokens.fg2),
-                )
+                if (clampedRatio > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(clampedRatio)
+                            .height(AgentFlowSpacing.s1u)
+                            .clip(RoundedCornerShape(AgentFlowRadius.xs))
+                            .background(if (isCritical) tokens.failed else tokens.fg2),
+                    )
+                }
             }
         }
         val meta = listOfNotNull(comparison, measuredAt).joinToString(" · ")

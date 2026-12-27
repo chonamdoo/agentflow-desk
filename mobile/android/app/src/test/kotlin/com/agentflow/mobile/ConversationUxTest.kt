@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
@@ -22,6 +23,7 @@ import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -188,13 +190,16 @@ class ConversationUxTest {
             state = state.copy(isConnectionLost = true)
         }
         input.assertIsDisplayed().assertIsFocused().assertTextContains("쓰던 글")
-        compose.onNodeWithText(NaraReconnectionCopy.OFFLINE).assertIsDisplayed()
-        compose.onNodeWithText("쓰던 글은 그대로 남아 있어요.").assertIsDisplayed()
+        compose.onAllNodesWithTag("host-connection-line").assertCountEquals(1)
+        compose.onNodeWithText("연결이 끊겼어요").assertIsDisplayed()
+        compose.onNodeWithTag("composer-offline-draft-hint").assertIsDisplayed()
+        compose.onNodeWithText("글은 남겨 두고, 이어지면 보낼 수 있어요").assertIsDisplayed()
         compose.onNodeWithContentDescription("보내기").assertIsNotEnabled()
         compose.onNodeWithText(NaraReconnectionCopy.ACTION_RECONNECT).performClick()
         assertEquals(1, retried)
         compose.runOnIdle { state = state.copy(isReconnecting = true) }
-        compose.onNodeWithTag("conversation-connection-line").assertIsDisplayed()
+        compose.onAllNodesWithTag("host-connection-line").assertCountEquals(1)
+        compose.onNodeWithText("컴퓨터에 다시 연결하는 중").assertIsDisplayed()
         compose.runOnIdle {
             scope = MobileScope.MOBILE_STANDARD.wire
             state = state.copy(isReconnecting = false, isConnectionLost = false)

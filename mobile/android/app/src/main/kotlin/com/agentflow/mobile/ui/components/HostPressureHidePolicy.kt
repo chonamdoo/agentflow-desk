@@ -23,7 +23,7 @@ data class HostPressureHide(
 
 object HostPressureHidePolicy {
     const val ONE_HOUR_MS: Long = 60 * 60_000L
-    const val CALM_RELEASE_MS: Long = 2 * 60_000L
+    const val CALM_RELEASE_MS: Long = 3 * 60_000L
 
     fun canHide(kind: HostPressureKind?): Boolean =
         kind == HostPressureKind.CPU || kind == HostPressureKind.MEMORY
@@ -37,13 +37,12 @@ object HostPressureHidePolicy {
     }
 
     fun advance(hide: HostPressureHide, current: HostPressureKind?, nowMs: Long): HostPressureHide? {
-        val overload = current?.takeIf(::canHide)
-        if (overload != null && overload != hide.kind) return null
+        if (current != null && current != hide.kind) return null
         if (hide.untilEpochMs != null) {
             return hide.takeIf { hide.untilEpochMs - nowMs in 1L..ONE_HOUR_MS }
         }
         val calmSince = hide.calmSinceEpochMs?.takeIf { it <= nowMs }
         if (calmSince != null && nowMs - calmSince >= CALM_RELEASE_MS) return null
-        return hide.copy(calmSinceEpochMs = if (overload == null) calmSince ?: nowMs else null)
+        return hide.copy(calmSinceEpochMs = if (current == null) calmSince ?: nowMs else null)
     }
 }

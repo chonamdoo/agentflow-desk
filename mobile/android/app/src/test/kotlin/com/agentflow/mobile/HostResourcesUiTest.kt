@@ -215,13 +215,24 @@ class HostResourcesUiTest {
 
         assertNull(HostPressureHidePolicy.advance(untilCalm, HostPressureKind.MEMORY, now))
         assertNull(HostPressureHidePolicy.advance(oneHour, HostPressureKind.MEMORY, now))
+        assertNull(HostPressureHidePolicy.advance(untilCalm, HostPressureKind.DISK, now))
+        assertNull(HostPressureHidePolicy.advance(oneHour, HostPressureKind.DISK, now))
         assertEquals(oneHour, HostPressureHidePolicy.advance(oneHour, null, now + 59 * 60_000L))
         assertNull(HostPressureHidePolicy.advance(oneHour, HostPressureKind.CPU, now + 60 * 60_000L))
 
-        val calm = HostPressureHidePolicy.advance(untilCalm, HostPressureKind.DISK, now)!!
-        val flapped = HostPressureHidePolicy.advance(calm, HostPressureKind.CPU, now + 119_000L)!!
+        val calm = HostPressureHidePolicy.advance(untilCalm, null, now)!!
+        assertEquals(now, calm.calmSinceEpochMs)
+        val stillHidden = HostPressureHidePolicy.advance(calm, null, now + 179_000L)!!
+        assertEquals(now, stillHidden.calmSinceEpochMs)
+        val flapped = HostPressureHidePolicy.advance(stillHidden, HostPressureKind.CPU, now + 179_000L)!!
         assertNull(flapped.calmSinceEpochMs)
-        assertNull(HostPressureHidePolicy.advance(calm, HostPressureKind.CPU, now + 120_000L))
+        assertNull(HostPressureHidePolicy.advance(calm, null, now + 180_000L))
+        assertNull(HostPressureHidePolicy.advance(calm, HostPressureKind.CPU, now + 180_000L))
+
+        assertEquals(180_000L, HostPressureHidePolicy.CALM_RELEASE_MS)
+        val afterDisk = HostPressureHidePolicy.advance(untilCalm, HostPressureKind.DISK, now)
+        assertNull(afterDisk)
+        assertNull(afterDisk?.let { HostPressureHidePolicy.advance(it, HostPressureKind.CPU, now + 1_000L) })
 
         val hidden = HostResourcesUiState(resources = cpuSnapshot, hiddenPressureKind = HostPressureKind.CPU)
         assertEquals(HostPressureKind.DISK, hidden.activePressureKind)

@@ -43,6 +43,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import com.agentflow.mobile.core.designsystem.components.WorkingElapsedFormatter
+import com.agentflow.mobile.core.designsystem.components.nara.LocalNaraMotionPaused
 import com.agentflow.mobile.core.designsystem.components.nara.NaraNote
 import com.agentflow.mobile.core.designsystem.components.nara.NaraSheet
 import com.agentflow.mobile.core.designsystem.components.nara.NaraTouchMetrics
@@ -369,8 +370,10 @@ private fun NaraPendingQueueSheet(
 @Composable
 internal fun rememberElapsedLabel(startedAtEpochMs: Long?): String? {
     if (startedAtEpochMs == null) return null
+    val paused = LocalNaraMotionPaused.current
     var nowMs by remember(startedAtEpochMs) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(startedAtEpochMs) {
+    LaunchedEffect(startedAtEpochMs, paused) {
+        if (paused) return@LaunchedEffect
         while (true) {
             nowMs = System.currentTimeMillis()
             delay(1_000L)

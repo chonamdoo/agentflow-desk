@@ -203,6 +203,7 @@ internal data class HostConnectionNotice(
     val lastSeen: String?,
     val canReconnect: Boolean,
     val hostName: String = "",
+    val isReconnecting: Boolean = false,
 )
 
 @Composable
@@ -220,6 +221,9 @@ internal fun HostConnectionLine(
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (notice.isReconnecting) {
+            StatusSpinner()
+        }
         Row(
             modifier = Modifier
                 .weight(1f, fill = false)

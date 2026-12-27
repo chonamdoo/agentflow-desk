@@ -349,7 +349,7 @@ class NaraProjectsAndBotsTest {
         }
         compose.onAllNodesWithTag("host-connection-line").assertCountEquals(1)
         compose.onNodeWithText("연결이 끊겼어요").assertIsDisplayed()
-        compose.onNodeWithText("마지막", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("까지 받음", substring = true).assertIsDisplayed()
         compose.onNodeWithText("다시 연결").performClick()
         compose.runOnIdle { assertEquals(1, retries) }
     }

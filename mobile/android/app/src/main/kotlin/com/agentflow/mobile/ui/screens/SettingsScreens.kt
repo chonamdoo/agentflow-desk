@@ -868,7 +868,7 @@ fun UsageScreen(
                                 else -> null
                             },
                             limitRatio = remainingPercent?.let { it / 100f },
-                            comparison = w.measuredAtEpochMs?.let { "${UiFormat.relativeAgo(nowMs, it)} 확인" },
+                            comparison = w.measuredAtEpochMs?.takeIf { it > 0L }?.let { "${UiFormat.relativeAgo(nowMs, it)} 확인" },
                             measuredAt = if (w.stale) "오래된 값" else null,
                             isCritical = w.isReached,
                             state = when {
@@ -886,7 +886,13 @@ fun UsageScreen(
                 }
                 items(u.budgets.size) { index ->
                     val b = u.budgets[index]
-                    val budgetFraction = if (b.limitUsd > 0.0) (b.spentUsd / b.limitUsd).toFloat() else null
+                    val budgetRemainingRatio = if (b.limitUsd > 0.0) {
+                        (1.0 - b.spentUsd / b.limitUsd).toFloat().coerceIn(0f, 1f)
+                    } else {
+                        null
+                    }
+                    val budgetRemainingUsd = (b.limitUsd - b.spentUsd).coerceAtLeast(0.0)
+                    val budgetReached = budgetRemainingRatio == 0f || b.level == BudgetLevel.EXCEEDED
                     val budgetTone = when (b.level) {
                         BudgetLevel.OK -> StatusTone.DONE
                         BudgetLevel.WARNING -> StatusTone.NEEDS
@@ -909,8 +915,13 @@ fun UsageScreen(
                         NaraNum(
                             label = "누적 사용",
                             value = UiFormat.usd(b.spentUsd),
-                            comparison = "${UiFormat.usd(b.spentUsd)} / ${UiFormat.usd(b.limitUsd)}",
-                            limitRatio = budgetFraction,
+                            comparison = if (b.limitUsd > 0.0) {
+                                "${UiFormat.usd(b.spentUsd)} / ${UiFormat.usd(b.limitUsd)} · ${UiFormat.usd(budgetRemainingUsd)} 남음"
+                            } else {
+                                "${UiFormat.usd(b.spentUsd)} / ${UiFormat.usd(b.limitUsd)}"
+                            },
+                            limitRatio = budgetRemainingRatio,
+                            isCritical = budgetReached,
                             state = NaraLoadState.READY,
                         )
                     }

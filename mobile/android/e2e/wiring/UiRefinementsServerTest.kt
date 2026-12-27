@@ -4,7 +4,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
@@ -12,6 +14,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import com.agentflow.mobile.InMemoryHostRepository
+import com.agentflow.mobile.core.designsystem.components.nara.NaraSheetController
+import com.agentflow.mobile.core.designsystem.components.nara.ProvideNaraSheetHost
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
@@ -28,8 +32,8 @@ import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.usecase.LoadHomeDashboardUseCase
 import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.prefs.DevicePrefs
-import com.agentflow.mobile.ui.components.HostPressureHideMode
 import com.agentflow.mobile.ui.components.HostPressureKind
+import com.agentflow.mobile.ui.components.HostResourcesSheet
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.UsageScreen
@@ -40,7 +44,6 @@ import java.time.Instant
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -96,6 +99,48 @@ class UiRefinementsServerTest : WiringServerCase() {
         await { conversation.state.value.queuedMessages.map { it.text } == listOf("둘째 대기 말") }
         val stored = runBlocking { device.sessions.loadSession(sessionId).getOrThrow() }
         assertEquals(listOf("둘째 대기 말"), stored.queuedMessages.map { it.text })
+        compose.runOnIdle { conversation.closeSession() }
+    }
+
+    @Test
+    fun turnCardOpensSubagentSheetFromRealServerItems() {
+        val sessionId = createSession("하위 작업 여정")
+        call("POST", "/api/sessions/$sessionId/messages", """{"text":"ROOM_WAIT 하위 작업 확인"}""")
+        waitForFile("room.started")
+        val threadId = sqlite("SELECT thread_id FROM turns WHERE session_id = '$sessionId' AND status = 'running';")
+        val turnId = sqlite("SELECT id FROM turns WHERE session_id = '$sessionId' AND status = 'running';")
+        val now = Instant.now().toString()
+        sqlite(
+            "INSERT INTO items(session_id,id,thread_id,turn_id,position,kind,status,data,created_at,updated_at) VALUES " +
+                "('$sessionId','sub-run','$threadId','$turnId',100,'subagent','in_progress','{\"id\":\"sub-run\",\"kind\":\"subagent\",\"status\":\"in_progress\",\"childThreadId\":\"child-1\",\"description\":\"실행 중 하위 작업\"}','$now','$now')," +
+                "('$sessionId','sub-done','$threadId','$turnId',101,'subagent','completed','{\"id\":\"sub-done\",\"kind\":\"subagent\",\"status\":\"completed\",\"childThreadId\":\"child-2\",\"description\":\"끝난 하위 작업\"}','$now','$now');",
+        )
+        val device = owner()
+        val conversation = ProjectSessionViewModel(device.sessions)
+        compose.setContent {
+            val state by conversation.state.collectAsState()
+            AgentFlowTheme(darkTheme = false) {
+                ProjectSessionScreen(
+                    state = state,
+                    scope = MobileScope.MOBILE_STANDARD.wire,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    onEditInput = {},
+                    onSendMessage = {},
+                    onLoadModels = { Result.success(emptyList()) },
+                    onSelectModel = {},
+                    onRetry = {},
+                    onBack = {},
+                )
+            }
+        }
+        compose.runOnIdle { conversation.openSession(sessionId) }
+        await { conversation.state.value.subagents.items.size == 2 }
+        compose.onNodeWithText("하위 작업 2", substring = true).assertIsDisplayed()
+        compose.onNodeWithTag("nara-card-deck-single").performClick()
+        compose.onNodeWithTag("session-subagents-sheet").assertIsDisplayed()
+        compose.onNode(hasText("실행 중 하위 작업") and hasAnyAncestor(hasTestTag("session-subagents-sheet"))).assertExists()
+        compose.onNode(hasText("끝난 하위 작업") and hasAnyAncestor(hasTestTag("session-subagents-sheet"))).assertExists()
         compose.runOnIdle { conversation.closeSession() }
     }
 
@@ -203,19 +248,36 @@ class UiRefinementsServerTest : WiringServerCase() {
         )
         val prefs = DevicePrefs(RuntimeEnvironment.getApplication())
         val first = HostResourcesViewModel(store, prefs)
+        val sheetController = NaraSheetController()
+        compose.setContent {
+            val ui by first.state.collectAsState()
+            AgentFlowTheme(darkTheme = false) {
+                ProvideNaraSheetHost(controller = sheetController) {
+                    HostResourcesSheet(
+                        state = ui,
+                        currentProjectId = null,
+                        onDismiss = first::closeSheet,
+                        onHidePressure = first::hidePressure,
+                        onShowPressure = first::showPressure,
+                    )
+                }
+            }
+        }
         await { first.state.value.resources != null }
         report("cpu")
         await { first.state.value.showPressureCard() }
-        first.hidePressure(HostPressureHideMode.UNTIL_CALM)
-        assertFalse(first.state.value.showPressureCard())
+        compose.runOnIdle { first.openSheet() }
+        compose.onNodeWithTag("host-pressure-hide-UNTIL_CALM").assertIsDisplayed().performClick()
+        await { !first.state.value.showPressureCard() }
 
         val reopened = HostResourcesViewModel(store, DevicePrefs(RuntimeEnvironment.getApplication()))
         await { reopened.state.value.isPressureHidden }
-        report("memory")
-        await { reopened.state.value.activePressureKind == HostPressureKind.MEMORY }
         report("disk")
         await { reopened.state.value.activePressureKind == HostPressureKind.DISK }
-        reopened.hidePressure(HostPressureHideMode.ONE_HOUR)
+        compose.runOnIdle { first.openSheet() }
+        compose.onAllNodesWithTag("host-pressure-hide").assertCountEquals(0)
+        report("cpu")
+        await { reopened.state.value.activePressureKind == HostPressureKind.CPU && !reopened.state.value.isPressureHidden }
         assertTrue(reopened.state.value.showPressureCard())
     }
 }

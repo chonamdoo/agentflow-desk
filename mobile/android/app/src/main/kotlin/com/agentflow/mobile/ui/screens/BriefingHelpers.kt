@@ -268,9 +268,10 @@ object HomeBriefingHelpers {
         val lastSeenMs = lastSnapshotAt?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
         return HostConnectionNotice(
             label = if (isReconnecting) "에 다시 연결하는 중" else "연결이 끊겼어요",
-            lastSeen = lastSeenMs?.let { "마지막 ${UiFormat.lastSeenLabel(nowMs, it)}" },
+            lastSeen = lastSeenMs?.let { "${UiFormat.lastSeenLabel(nowMs, it)}까지 받음" },
             canReconnect = !isReconnecting,
             hostName = if (isReconnecting) hostName.trim().ifEmpty { "컴퓨터" } else "",
+            isReconnecting = isReconnecting,
         )
     }
 

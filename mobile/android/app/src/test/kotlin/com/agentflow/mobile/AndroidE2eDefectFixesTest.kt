@@ -298,7 +298,7 @@ class AndroidE2eDefectFixesTest {
             }
         }
 
-        composeRule.onNodeWithText(projectSessionLockNoticeText(ProjectSessionComposerLockReason.OFFLINE)).assertIsDisplayed()
+        composeRule.onNodeWithText("연결이 끊겼어요").assertIsDisplayed()
         composeRule.onAllNodesWithText(projectSessionLockNoticeText(ProjectSessionComposerLockReason.READ_ONLY)).assertCountEquals(0)
     }
 

@@ -39,6 +39,8 @@ class HostResourcesViewModel internal constructor(
             store.activeProfile.collect { profile ->
                 store.syncActiveHost(profile)
                 if (profile == null) {
+                    hideExpiryJob?.cancel()
+                    hideExpiryJob = null
                     mutableUiState.value = HostResourcesUiReducer.onReset()
                 } else {
                     refresh()
@@ -109,8 +111,16 @@ class HostResourcesViewModel internal constructor(
     }
 
     private fun advanceHide(storeState: HostResourcesStoreState): HostPressureHide? {
-        val hostId = storeState.hostId ?: return null
-        val saved = HostPressureHide.decode(devicePrefs.hostPressureHide(hostId)) ?: return null
+        val hostId = storeState.hostId ?: run {
+            hideExpiryJob?.cancel()
+            hideExpiryJob = null
+            return null
+        }
+        val saved = HostPressureHide.decode(devicePrefs.hostPressureHide(hostId)) ?: run {
+            hideExpiryJob?.cancel()
+            hideExpiryJob = null
+            return null
+        }
         val resources = storeState.hostResources ?: return saved
         val next = HostPressureHidePolicy.advance(saved, HostResourcesFormatter.resolvePressureKind(resources), clockMs())
         saveHide(hostId, next)
@@ -121,6 +131,7 @@ class HostResourcesViewModel internal constructor(
         val record = hide?.encode()
         if (record != devicePrefs.hostPressureHide(hostId)) devicePrefs.setHostPressureHide(hostId, record)
         hideExpiryJob?.cancel()
+        hideExpiryJob = null
         val untilMs = hide?.untilEpochMs ?: return
         hideExpiryJob = viewModelScope.launch {
             delay((untilMs - clockMs()).coerceAtLeast(0L))
