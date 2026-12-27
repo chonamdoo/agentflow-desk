@@ -2551,6 +2551,7 @@ pub struct ThreadPane {
     composer_content_height: Pixels,
     composer_viewport_height: Pixels,
     outbox: SendOutbox,
+    queued_send_ids: HashSet<u64>,
     moved_chats: moved_chat::MovedChats,
     send_server: Option<Arc<str>>,
     send_ready: bool,
@@ -2806,6 +2807,7 @@ impl ThreadPane {
             composer_content_height: px(THREAD_COMPOSER_LINE_HEIGHT_PX),
             composer_viewport_height: px(THREAD_COMPOSER_MIN_HEIGHT_PX),
             outbox: SendOutbox::default(),
+            queued_send_ids: HashSet::new(),
             moved_chats: moved_chat::MovedChats::default(),
             send_server: None,
             send_ready: false,
@@ -6558,6 +6560,22 @@ impl ThreadPane {
             && self.model_picker.selection_available()
     }
 
+    fn has_composer_draft(&self) -> bool {
+        !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty()
+    }
+
+    fn queue_blocked_reason(&self) -> Option<&'static str> {
+        resolve_queue_blocked_reason(
+            self.is_session_archived(),
+            self.archive_notice(),
+            self.draft_scope_locked,
+            self.send_connection().is_some(),
+            self.controls_ready(),
+            self.new_task_draft,
+            self.model_picker.selection_available(),
+        )
+    }
+
     fn apply_a2ui_send_outcome(&mut self, failed: bool, sent_text: &str) {
         match resolve_a2ui_submit(&mut self.last_a2ui_submit, failed, sent_text) {
             A2uiSubmitOutcome::Unrelated | A2uiSubmitOutcome::Failed { .. } => {}
@@ -6574,6 +6592,7 @@ impl ThreadPane {
     }
 
     pub(crate) fn forget_restored_send(&mut self, id: u64) {
+        self.queued_send_ids.remove(&id);
         self.outbox
             .forget_restored_send(id, &mut self.working_last_attachments);
     }
@@ -6610,6 +6629,7 @@ impl ThreadPane {
             self.moved_chats.forget(&entry.intent.origin);
         }
         let active = self.outbox.finish(id, result.err());
+        let was_queued_send = self.queued_send_ids.remove(&id);
         if !failed && !completed_files.is_empty() {
             for att in &completed_files {
                 let still_referenced = self
@@ -6637,18 +6657,53 @@ impl ThreadPane {
         }
         if let Some(intent) = &active {
             if failed {
-                detach_restored_files(&mut self.working_last_attachments, &intent.content.files);
-                self.reset_working_tracking();
-                self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
+                if was_queued_send {
+                    let failure_info = self
+                        .outbox
+                        .entries
+                        .get(&id)
+                        .and_then(|entry| entry.failure.as_ref())
+                        .map(|failure| {
+                            (
+                                failure.reason().to_string(),
+                                !matches!(failure, SendFailure::Unknown),
+                            )
+                        });
+                    if let Some((err_reason, can_restore)) = failure_info {
+                        self.error_message = Some(err_reason);
+                        if can_restore
+                            && restore_failed_queued_draft(
+                                self.draft_scope_locked,
+                                &mut self.composer,
+                                &mut self.pending_attachments,
+                                intent.content.text.as_ref(),
+                                &intent.content.files,
+                            )
+                        {
+                            self.outbox.entries.remove(&id);
+                        }
+                    }
+                    self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
+                } else {
+                    detach_restored_files(
+                        &mut self.working_last_attachments,
+                        &intent.content.files,
+                    );
+                    self.reset_working_tracking();
+                    self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
+                }
             } else {
                 self.apply_a2ui_send_outcome(false, intent.content.text.as_ref());
-                if self.pending_stop_after_send {
-                    self.pending_stop_after_send = false;
-                    self.awaiting_turn_confirmation = false;
-                    self.working_stopped_by_user = true;
-                    self.trigger_stop_or_interrupt(true);
-                } else {
-                    self.awaiting_turn_confirmation = !can_interrupt_session(&self.session_status);
+                if !was_queued_send {
+                    if self.pending_stop_after_send {
+                        self.pending_stop_after_send = false;
+                        self.awaiting_turn_confirmation = false;
+                        self.working_stopped_by_user = true;
+                        self.trigger_stop_or_interrupt(true);
+                    } else {
+                        self.awaiting_turn_confirmation =
+                            !can_interrupt_session(&self.session_status);
+                    }
                 }
             }
             self.sync_working_timer(cx);
@@ -7285,6 +7340,14 @@ impl ThreadPane {
         }
         self.close_composer_tools();
         if self.draft_scope_locked || self.send_held_by_modal || self.is_session_archived() {
+            if !self.send_held_by_modal
+                && can_interrupt_session(&self.session_status)
+                && self.has_composer_draft()
+                && let Some(reason) = self.queue_blocked_reason()
+            {
+                self.error_message = Some(reason.to_string());
+                cx.notify();
+            }
             return;
         }
         if self.queue_editing_message_id.is_some() {
@@ -7367,7 +7430,14 @@ impl ThreadPane {
             }
             None => {}
         }
-        if can_interrupt_session(&self.session_status) || !self.can_send() {
+        if !self.can_send() {
+            if can_interrupt_session(&self.session_status)
+                && self.has_composer_draft()
+                && let Some(reason) = self.queue_blocked_reason()
+            {
+                self.error_message = Some(reason.to_string());
+                cx.notify();
+            }
             return;
         }
         let draft_text = self.composer.text().to_string();
@@ -7448,11 +7518,18 @@ impl ThreadPane {
     }
 
     fn dispatch_send(&mut self, intent: Arc<SendIntent>, cx: &mut Context<Self>) {
+        self.error_message = None;
+        if should_queue_send_during_active_turn(&intent.origin.chat, &self.session_status) {
+            self.queued_send_ids.insert(intent.id);
+            self.sync_working_timer(cx);
+            (self.on_send)(intent);
+            cx.notify();
+            return;
+        }
         if let Some(session_id) = self.session_id.clone() {
             self.login_again.expired(&session_id);
         }
         let now = Instant::now();
-        self.error_message = None;
         self.working_started_at = Some(now);
         self.working_last_activity_at = Some(now);
         self.working_final_elapsed_ms = None;
@@ -9563,8 +9640,9 @@ impl Render for ThreadPane {
         let status_spec = badge_for_session_status(&self.session_status);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let can_send = self.can_send();
-        let has_draft =
-            !self.composer.text().trim().is_empty() || !self.pending_attachments.is_empty();
+        let has_draft = self.has_composer_draft();
+        let running = can_interrupt_session(&self.session_status);
+        let sending = self.sending();
         let turn_active = self.is_turn_active();
         let lookup = resolve_composer_special_route(
             self.composer.text(),
@@ -9573,7 +9651,8 @@ impl Render for ThreadPane {
             self.session_id.is_some(),
         )
         .is_some();
-        let send_enabled = lookup || (!turn_active && can_send && has_draft);
+        let send_enabled =
+            is_composer_send_enabled(lookup, can_send, has_draft, turn_active, running, sending);
         let show_jump =
             item_count > 0 && !self.is_search_filtering() && !self.is_following_latest();
         let selected_detail = self
@@ -10592,14 +10671,23 @@ impl Render for ThreadPane {
                 });
             composer_card = composer_card.child(notices);
         }
-        root = root.when(turn_active && has_draft, |section| {
+        let turn_hint = composer_turn_hint(
+            has_draft,
+            turn_active,
+            lookup,
+            running,
+            sending,
+            can_send,
+            self.queue_blocked_reason(),
+        );
+        root = root.when_some(turn_hint, |section, hint| {
             section.child(
                 div()
                     .px(px(space::S3_5U))
                     .pt(px(space::S2U))
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.fg3))
-                    .child("응답이 끝나면 보낼 수 있습니다."),
+                    .child(hint),
             )
         });
         let followup_suggestion = self.visible_followup_suggestion().cloned();
@@ -10874,6 +10962,13 @@ impl Render for ThreadPane {
                                         )
                                         .with_icon(IconName::Search)
                                         .with_tooltip("조회")
+                                    } else if running && !sending && can_send && has_draft {
+                                        ComposerSendButton::standard(
+                                            "thread-send-btn",
+                                            palette,
+                                            send_enabled,
+                                        )
+                                        .with_tooltip(QUEUE_SEND_TOOLTIP_KO)
                                     } else {
                                         ComposerSendButton::standard(
                                             "thread-send-btn",
@@ -12854,6 +12949,98 @@ pub(crate) fn thread_mention_name(candidate: &BotMentionCandidate, home: bool) -
     } else {
         candidate.mention_name()
     }
+}
+
+const QUEUE_READ_ONLY_REASON_KO: &str =
+    "읽기 전용 상태에서는 메시지를 대기열에 넣을 수 없어요. 작성한 내용은 그대로 남겨 뒀어요.";
+const QUEUE_OFFLINE_REASON_KO: &str = "서버와 연결되지 않았어요. 작성한 내용은 그대로 남겨 뒀어요.";
+const QUEUE_LOADING_REASON_KO: &str =
+    "대화를 불러오는 중이라 지금은 메시지를 보낼 수 없어요. 작성한 내용은 그대로 남겨 뒀어요.";
+const QUEUE_HINT_READY_KO: &str = "Enter로 대기열에 추가할 수 있습니다.";
+const QUEUE_HINT_SENDING_KO: &str = "메시지를 보내는 중입니다.";
+const QUEUE_HINT_WAIT_KO: &str = "응답이 끝나면 보낼 수 있습니다.";
+const QUEUE_SEND_TOOLTIP_KO: &str = "대기열에 추가";
+
+fn should_queue_send_during_active_turn(chat: &Chat, session_status: &str) -> bool {
+    matches!(chat, Chat::Existing(_)) && can_interrupt_session(session_status)
+}
+
+fn resolve_queue_blocked_reason(
+    archived: bool,
+    archive_notice: &'static str,
+    draft_scope_locked: bool,
+    connected: bool,
+    controls_ready: bool,
+    new_task_draft: bool,
+    model_available: bool,
+) -> Option<&'static str> {
+    if archived {
+        Some(archive_notice)
+    } else if draft_scope_locked {
+        Some(QUEUE_READ_ONLY_REASON_KO)
+    } else if !connected {
+        Some(QUEUE_OFFLINE_REASON_KO)
+    } else if !controls_ready && !new_task_draft {
+        Some(QUEUE_LOADING_REASON_KO)
+    } else if !model_available {
+        Some(crate::model_picker::RESELECT_MODEL_KO)
+    } else {
+        None
+    }
+}
+
+fn is_composer_send_enabled(
+    lookup: bool,
+    can_send: bool,
+    has_draft: bool,
+    turn_active: bool,
+    running: bool,
+    sending: bool,
+) -> bool {
+    lookup || (can_send && has_draft && !sending && (!turn_active || running))
+}
+
+fn composer_turn_hint(
+    has_draft: bool,
+    turn_active: bool,
+    lookup: bool,
+    running: bool,
+    sending: bool,
+    can_send: bool,
+    blocked_reason: Option<&str>,
+) -> Option<&str> {
+    if !has_draft || !turn_active || lookup {
+        None
+    } else if running && !sending {
+        if can_send {
+            Some(QUEUE_HINT_READY_KO)
+        } else {
+            blocked_reason
+        }
+    } else if sending {
+        Some(QUEUE_HINT_SENDING_KO)
+    } else {
+        Some(QUEUE_HINT_WAIT_KO)
+    }
+}
+
+fn restore_failed_queued_draft(
+    draft_scope_locked: bool,
+    composer: &mut ComposerBuffer,
+    pending_attachments: &mut Vec<ComposerAttachment>,
+    text: &str,
+    files: &[ComposerAttachment],
+) -> bool {
+    if draft_scope_locked
+        || composer.is_composing()
+        || !composer.text().is_empty()
+        || !pending_attachments.is_empty()
+    {
+        return false;
+    }
+    crate::project_home_starters::set_composer_text_cursor_end(composer, text);
+    *pending_attachments = files.to_vec();
+    true
 }
 
 fn is_composer_turn_stoppable(controls_ready: bool, session_status: &str, sending: bool) -> bool {
@@ -15234,6 +15421,197 @@ mod tests {
         assert!(!should_render_thread_composer_stop(false, true, "", true));
         assert!(!should_render_thread_composer_stop(true, true, "", false));
         assert!(!should_render_thread_composer_stop(false, false, "", false));
+    }
+
+    #[test]
+    fn running_turn_allows_queuing_existing_chat_without_blocking_active_state() {
+        let existing = Chat::Existing(Arc::from("sess-1"));
+        let new_chat = Chat::New(1);
+
+        for status in ["active", "working", "running", "busy", "starting", "queued"] {
+            assert!(should_queue_send_during_active_turn(&existing, status));
+            assert!(!should_queue_send_during_active_turn(&new_chat, status));
+        }
+        for status in ["idle", "waiting", "completed", "failed", "archived"] {
+            assert!(!should_queue_send_during_active_turn(&existing, status));
+        }
+
+        assert!(is_composer_send_enabled(
+            false, true, true, true, true, false
+        ));
+        assert!(!is_composer_send_enabled(
+            false, true, true, true, true, true
+        ));
+        assert!(!is_composer_send_enabled(
+            false, true, true, true, false, false
+        ));
+        assert!(!is_composer_send_enabled(
+            false, false, true, true, true, false
+        ));
+        assert!(!is_composer_send_enabled(
+            false, true, false, true, true, false
+        ));
+        assert!(is_composer_send_enabled(
+            true, false, false, true, true, true
+        ));
+        assert!(is_composer_send_enabled(
+            false, true, true, false, false, false
+        ));
+
+        assert_eq!(
+            composer_turn_hint(true, true, false, true, false, true, None),
+            Some(QUEUE_HINT_READY_KO)
+        );
+        assert_eq!(
+            composer_turn_hint(
+                true,
+                true,
+                false,
+                true,
+                false,
+                false,
+                Some(QUEUE_OFFLINE_REASON_KO)
+            ),
+            Some(QUEUE_OFFLINE_REASON_KO)
+        );
+        assert_eq!(
+            composer_turn_hint(true, true, false, true, true, true, None),
+            Some(QUEUE_HINT_SENDING_KO)
+        );
+        assert_eq!(
+            composer_turn_hint(true, true, false, false, false, true, None),
+            Some(QUEUE_HINT_WAIT_KO)
+        );
+        assert_eq!(
+            composer_turn_hint(false, true, false, true, false, true, None),
+            None
+        );
+        assert_eq!(
+            composer_turn_hint(true, true, true, true, false, true, None),
+            None
+        );
+    }
+
+    #[test]
+    fn running_turn_queue_refuses_offline_archived_and_read_only_with_clear_reason() {
+        let archive_notice = "보관한 대화라 읽기만 할 수 있어요. 이어서 쓰려면 보관을 해제하세요.";
+        assert_eq!(
+            resolve_queue_blocked_reason(true, archive_notice, false, true, false, false, true),
+            Some(archive_notice)
+        );
+        assert_eq!(
+            resolve_queue_blocked_reason(false, archive_notice, true, false, true, false, true),
+            Some(QUEUE_READ_ONLY_REASON_KO)
+        );
+        assert_eq!(
+            resolve_queue_blocked_reason(false, archive_notice, false, false, true, false, true),
+            Some(QUEUE_OFFLINE_REASON_KO)
+        );
+        assert_eq!(
+            resolve_queue_blocked_reason(false, archive_notice, false, true, false, false, true),
+            Some(QUEUE_LOADING_REASON_KO)
+        );
+        assert_eq!(
+            resolve_queue_blocked_reason(false, archive_notice, false, true, true, false, false),
+            Some(crate::model_picker::RESELECT_MODEL_KO)
+        );
+        assert_eq!(
+            resolve_queue_blocked_reason(false, archive_notice, false, true, true, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn queued_outbox_blocks_duplicate_inflight_submit_and_restores_draft_on_failure() {
+        let mut outbox = SendOutbox::default();
+        outbox.generation = 1;
+        outbox.active = Some(Origin {
+            server: Arc::from("local"),
+            chat: Chat::Existing(Arc::from("sess-1")),
+        });
+        let file = draft_file("followup.txt");
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "후속 메시지");
+        let mut files = vec![file.clone()];
+
+        let first = outbox
+            .capture_composer_with_model(
+                &mut composer,
+                &mut files,
+                StartSessionRequest::default,
+                None,
+            )
+            .expect("first queued send");
+        assert!(composer.text().is_empty());
+        assert!(files.is_empty());
+        assert!(outbox.sending());
+
+        composer.replace_text_in_range(None, "중복 클릭");
+        assert!(
+            outbox
+                .capture_composer_with_model(
+                    &mut composer,
+                    &mut files,
+                    StartSessionRequest::default,
+                    None,
+                )
+                .is_none()
+        );
+        assert_eq!(composer.text(), "중복 클릭");
+
+        outbox.finish(first.id, Some(SendFailure::Rejected("server_busy".into())));
+        assert!(!outbox.sending());
+        assert!(!restore_failed_queued_draft(
+            false,
+            &mut composer,
+            &mut files,
+            first.content.text.as_ref(),
+            &first.content.files,
+        ));
+        assert_eq!(composer.text(), "중복 클릭");
+
+        composer.clear();
+        assert!(!restore_failed_queued_draft(
+            true,
+            &mut composer,
+            &mut files,
+            first.content.text.as_ref(),
+            &first.content.files,
+        ));
+        assert!(composer.text().is_empty());
+        assert!(files.is_empty());
+
+        composer.replace_and_mark_text_in_range(None, "ㅈ", None);
+        assert!(!restore_failed_queued_draft(
+            false,
+            &mut composer,
+            &mut files,
+            first.content.text.as_ref(),
+            &first.content.files,
+        ));
+        composer.clear();
+
+        assert!(restore_failed_queued_draft(
+            false,
+            &mut composer,
+            &mut files,
+            first.content.text.as_ref(),
+            &first.content.files,
+        ));
+        assert_eq!(composer.text(), "후속 메시지");
+        assert_eq!(files, vec![file]);
+
+        let retried = outbox
+            .capture_composer_with_model(
+                &mut composer,
+                &mut files,
+                StartSessionRequest::default,
+                None,
+            )
+            .expect("retry after failure");
+        assert_eq!(retried.content.text.as_ref(), "후속 메시지");
+        outbox.finish(retried.id, None);
+        assert!(!outbox.sending());
     }
 
     #[test]

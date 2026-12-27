@@ -908,6 +908,180 @@ fn verify_connection_release(
     });
 }
 
+fn verify_thread_running_turn_queue(
+    server_tag: Arc<str>,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    use crate::thread_pane::chat_send::{SendFailure, SendIntent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    let sent: Arc<Mutex<Vec<Arc<SendIntent>>>> = Arc::new(Mutex::new(Vec::new()));
+    let interrupts = Arc::new(AtomicUsize::new(0));
+    let sent_cb = Arc::clone(&sent);
+    let interrupts_cb = Arc::clone(&interrupts);
+    let pane = cx.new(|cx| {
+        let mut pane = ThreadPane::new(
+            cx,
+            Arc::new(move |intent| sent_cb.lock().expect("sent").push(intent)),
+            Arc::new(move || {
+                interrupts_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+            Arc::new(|| {}),
+        );
+        pane.begin_session_load("sess-queue");
+        pane.displayed_session_id = Some("sess-queue".to_string());
+        pane.session_status = "running".to_string();
+        pane.set_send_connection(1, server_tag);
+        pane.set_model_picker_state(
+            crate::thread_pane::PickerScope::Session("sess-queue".to_string()),
+            Some(sample_picker_providers()),
+            None,
+            false,
+            cx,
+        );
+        pane.apply_turn_progress(
+            "sess-queue",
+            "turn-active-1",
+            "파일 읽는 중…".to_string(),
+            Some("tool".to_string()),
+            false,
+            cx,
+        );
+        pane
+    });
+
+    pane.update(cx, |pane, cx| {
+        let before_card = pane.build_working_card_data(Instant::now());
+        if before_card.as_ref().and_then(|c| c.phase_label.as_deref()) != Some("파일 읽는 중…")
+        {
+            failures.push("running_queue: missing initial active turn phase".to_string());
+        }
+
+        pane.composer.replace_text_in_range(None, "첫 대기 메시지");
+        pane.trigger_send(cx);
+        let first_id = {
+            let guard = sent.lock().expect("sent");
+            if guard.len() != 1 {
+                failures.push(format!(
+                    "running_queue: expected 1 queued send, got {}",
+                    guard.len()
+                ));
+                return;
+            }
+            guard[0].id
+        };
+        if !pane.sending() || !pane.composer.text().is_empty() {
+            failures.push("running_queue: first queued send did not enter outbox".to_string());
+        }
+        if interrupts.load(Ordering::Relaxed) != 0 {
+            failures.push("running_queue: queuing interrupted active turn".to_string());
+        }
+        let during_card = pane.build_working_card_data(Instant::now());
+        if during_card.as_ref().and_then(|c| c.phase_label.as_deref()) != Some("파일 읽는 중…")
+        {
+            failures.push("running_queue: queuing reset active turn progress".to_string());
+        }
+
+        pane.composer.replace_text_in_range(None, "중복 전송");
+        pane.trigger_send(cx);
+        if sent.lock().expect("sent").len() != 1 {
+            failures.push("running_queue: duplicate in-flight submit was not blocked".to_string());
+        }
+        if pane.composer.text() != "중복 전송" {
+            failures.push("running_queue: blocked duplicate submit altered draft".to_string());
+        }
+
+        pane.composer.clear();
+        pane.finish_send(
+            first_id,
+            Err(SendFailure::Rejected("대기열 추가 실패".to_string())),
+            cx,
+        );
+        if pane.sending() {
+            failures.push("running_queue: sending stayed true after failure".to_string());
+        }
+        if pane.error_message.as_deref() != Some("대기열 추가 실패") {
+            failures.push(format!(
+                "running_queue: unexpected error_message={:?}",
+                pane.error_message
+            ));
+        }
+        if pane.composer.text() != "첫 대기 메시지" {
+            failures.push(format!(
+                "running_queue: failed send did not restore draft: {:?}",
+                pane.composer.text()
+            ));
+        }
+        let after_fail_card = pane.build_working_card_data(Instant::now());
+        if after_fail_card
+            .as_ref()
+            .and_then(|c| c.phase_label.as_deref())
+            != Some("파일 읽는 중…")
+        {
+            failures.push("running_queue: failed send reset active turn progress".to_string());
+        }
+
+        pane.trigger_send(cx);
+        let second_id = {
+            let guard = sent.lock().expect("sent");
+            if guard.len() != 2 {
+                failures.push(format!(
+                    "running_queue: expected 2 sends after retry, got {}",
+                    guard.len()
+                ));
+                return;
+            }
+            guard[1].id
+        };
+        pane.finish_send(second_id, Ok(()), cx);
+        if pane.sending() || pane.error_message.is_some() {
+            failures.push("running_queue: retry success left stale send error".to_string());
+        }
+        let after_ok_card = pane.build_working_card_data(Instant::now());
+        if after_ok_card
+            .as_ref()
+            .and_then(|c| c.phase_label.as_deref())
+            != Some("파일 읽는 중…")
+        {
+            failures.push("running_queue: retry success reset active turn progress".to_string());
+        }
+
+        pane.composer.replace_text_in_range(None, "읽기 전용 초안");
+        pane.draft_scope_locked = true;
+        pane.trigger_send(cx);
+        if pane.composer.text() != "읽기 전용 초안" || pane.error_message.is_none() {
+            failures
+                .push("running_queue: read-only did not preserve draft with reason".to_string());
+        }
+        pane.draft_scope_locked = false;
+
+        pane.error_message = None;
+        pane.composer.clear();
+        pane.composer.replace_text_in_range(None, "보관 초안");
+        pane.session_archived = true;
+        pane.trigger_send(cx);
+        if pane.composer.text() != "보관 초안" || pane.error_message.is_none() {
+            failures.push("running_queue: archived did not preserve draft with reason".to_string());
+        }
+        pane.session_archived = false;
+
+        pane.error_message = None;
+        pane.composer.clear();
+        pane.composer.replace_text_in_range(None, "오프라인 초안");
+        pane.suspend_send();
+        pane.displayed_session_id = Some("sess-queue".to_string());
+        pane.trigger_send(cx);
+        if pane.composer.text() != "오프라인 초안" || pane.error_message.is_none() {
+            failures.push("running_queue: offline did not preserve draft with reason".to_string());
+        }
+        if sent.lock().expect("sent").len() != 2 || interrupts.load(Ordering::Relaxed) != 0 {
+            failures.push("running_queue: guarded sends emitted side effects".to_string());
+        }
+    });
+}
+
 fn verify_thread_draft_helpers(
     pane: &Entity<ThreadPane>,
     cx: &mut App,
@@ -2108,7 +2282,8 @@ pub fn run() {
         });
 
         let project_name = fixture.snapshot.projects.first().map(|p| p.name.clone());
-        let server_tag = Arc::from(fixture.base_url.as_str());
+        let server_tag: Arc<str> = Arc::from(fixture.base_url.as_str());
+        let server_tag_for_queue = Arc::clone(&server_tag);
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -2238,6 +2413,7 @@ pub fn run() {
 
             verify_connection_release(&bots_pane, &bot_id, cx, &mut failures);
             verify_thread_draft_helpers(&thread_pane, cx, &mut failures);
+            verify_thread_running_turn_queue(server_tag_for_queue, cx, &mut failures);
 
             let _ = root_handle.update(cx, |root, _, cx| {
                 root.active = ActivePane::Thread(thread_pane.clone());
