@@ -1866,9 +1866,6 @@ impl PendingUploads {
                 let raw_fd = openat(held_fd, file_name, file_flags, Mode::from_raw_mode(0o600))
                     .map_err(std::io::Error::from)?;
                 let mut file = fs::File::from(raw_fd);
-                let file_index = self.published;
-                self.published += 1;
-                self.published_identities.push(None);
                 let meta = file.metadata()?;
                 if !meta.file_type().is_file() {
                     return Err(std::io::Error::new(
@@ -1877,7 +1874,8 @@ impl PendingUploads {
                     ));
                 }
                 let id = file_dev_ino(&meta);
-                self.published_identities[file_index] = Some(id);
+                self.published += 1;
+                self.published_identities.push(Some(id));
                 let st = statat(held_fd, file_name, AtFlags::SYMLINK_NOFOLLOW)
                     .map_err(std::io::Error::from)?;
                 if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
@@ -2000,6 +1998,9 @@ fn remove_published_file_at_fd(
 ) {
     use rustix::fs::{AtFlags, FileType, statat, unlinkat};
 
+    let Some(expected) = expected_identity else {
+        return;
+    };
     let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
         return;
     };
@@ -2012,9 +2013,7 @@ fn remove_published_file_at_fd(
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return;
     }
-    if let Some(expected) = expected_identity
-        && stat_dev_ino(&st) != expected
-    {
+    if stat_dev_ino(&st) != expected {
         return;
     }
     let _ = unlinkat(dir_fd, file_name, AtFlags::empty());
@@ -3524,6 +3523,56 @@ mod tests {
             fs::remove_dir_all(&swap_root).unwrap();
             fs::remove_dir_all(&outside).unwrap();
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_refuses_to_unlink_on_missing_or_mismatched_identity() {
+        let root = std::env::temp_dir().join(format!("af-chat-rollback-id-{}", new_uuid()));
+        fs::create_dir(&root).unwrap();
+        let body = json!({
+            "attachments": [{
+                "name": "rollback.txt",
+                "mimeType": "text/plain",
+                "dataBase64": "YWJjZGVmZ2g="
+            }]
+        });
+
+        let (_, mut pending_missing) = stage_session_uploads(&root, "s-missing", &body).unwrap();
+        pending_missing.publish().unwrap();
+        assert_eq!(pending_missing.published_identities.len(), 1);
+        assert!(pending_missing.published_identities[0].is_some());
+        let missing_path = pending_missing.files()[0].path.clone();
+        pending_missing.published_identities[0] = None;
+        drop(pending_missing);
+        assert_eq!(fs::read(&missing_path).unwrap(), b"abcdefgh");
+
+        let (_, mut pending_mismatch) = stage_session_uploads(&root, "s-mismatch", &body).unwrap();
+        pending_mismatch.publish().unwrap();
+        let mismatch_path = pending_mismatch.files()[0].path.clone();
+        let (dev, ino) = pending_mismatch.published_identities[0].expect("recorded identity");
+        pending_mismatch.published_identities[0] = Some((dev, ino.wrapping_add(1)));
+        drop(pending_mismatch);
+        assert_eq!(fs::read(&mismatch_path).unwrap(), b"abcdefgh");
+
+        let (_, mut pending_direct) = stage_session_uploads(&root, "s-direct", &body).unwrap();
+        pending_direct.publish().unwrap();
+        let direct_path = pending_direct.files()[0].path.clone();
+        let direct_id = pending_direct.published_identities[0].expect("recorded identity");
+        let dir_fd = pending_direct.published_dir_fd.as_ref().expect("dir fd");
+        remove_published_file_at_fd(dir_fd, &direct_path, None);
+        assert_eq!(fs::read(&direct_path).unwrap(), b"abcdefgh");
+        remove_published_file_at_fd(
+            dir_fd,
+            &direct_path,
+            Some((direct_id.0, direct_id.1.wrapping_add(1))),
+        );
+        assert_eq!(fs::read(&direct_path).unwrap(), b"abcdefgh");
+        remove_published_file_at_fd(dir_fd, &direct_path, Some(direct_id));
+        assert!(!direct_path.exists());
+        drop(pending_direct);
+
         fs::remove_dir_all(&root).unwrap();
     }
 
