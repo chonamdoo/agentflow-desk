@@ -1933,6 +1933,14 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_human_checks_enabled(&self, enabled: bool) {
+        self.state
+            .batch3_state
+            .human_checks_enabled
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_utility_model_outcome(
         &self,
         outcome: Option<Result<String, &'static str>>,
@@ -4845,6 +4853,17 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
                 crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
             },
         )
+        .with_human_checks_state(
+            if state
+                .batch3_state
+                .human_checks_enabled
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                crate::capability::State::Available
+            } else {
+                crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            },
+        )
         .with_direct_api(state.direct_api.probe_snapshot(
             state.db.as_deref(),
             state.data_dir.as_deref(),
@@ -5018,6 +5037,7 @@ async fn dispatch_in_request_scope(
                 row.capability,
                 capability::Capability::PersonalDeviceQuery
                     | capability::Capability::SessionsCompletionChecks
+                    | capability::Capability::SessionsHumanChecks
             )
         }) {
             crate::routes_batch3::connectors_runtime::with_no_store(resp)

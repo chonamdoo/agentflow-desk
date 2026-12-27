@@ -2195,7 +2195,7 @@ fn stage_chat_attachments(
     Ok((sanitized_body, pending))
 }
 
-fn relative_attachment_path(data_dir: &Path, path: &Path) -> Option<String> {
+pub fn relative_attachment_path(data_dir: &Path, path: &Path) -> Option<String> {
     let canon_data_dir = fs::canonicalize(data_dir).ok();
     let rel = path.strip_prefix(data_dir).ok().or_else(|| {
         canon_data_dir
@@ -2247,8 +2247,34 @@ pub fn load_room_turn_attachments(
         .collect()
 }
 
-fn sha256_hex_file(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+pub fn sha256_hex_file(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_SINGLE_ATTACHMENT_BYTES as u64
+    {
+        return None;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.file_type().is_file() || opened_meta.len() > MAX_SINGLE_ATTACHMENT_BYTES as u64
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SINGLE_ATTACHMENT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_SINGLE_ATTACHMENT_BYTES {
+        return None;
+    }
     let digest = Sha256::digest(&bytes);
     let mut out = String::with_capacity(64);
     for byte in digest {
@@ -2289,7 +2315,7 @@ pub fn register_saved_attachments_as_artifacts_on_db(
     }
 }
 
-fn resolve_contained_attachment_file(data_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+pub fn resolve_contained_attachment_file(data_dir: &Path, candidate: &Path) -> Option<PathBuf> {
     let canon_data = fs::canonicalize(data_dir).ok()?;
     let attachments_root = canon_data.join("chat-attachments");
     let meta = fs::symlink_metadata(candidate).ok()?;

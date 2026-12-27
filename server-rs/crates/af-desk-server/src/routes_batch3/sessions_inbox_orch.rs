@@ -529,7 +529,7 @@ impl From<DbError> for SessionTurnDispatchError {
     }
 }
 
-fn session_turn_error_response(
+pub(crate) fn session_turn_error_response(
     ctx: &Batch3Context<'_>,
     err: SessionTurnDispatchError,
     b1: &crate::batch1_context::Batch1Context<'_>,
@@ -596,7 +596,7 @@ pub(crate) fn session_violates_agy_read_only(
     )
 }
 
-async fn dispatch_session_turn_action(
+pub(crate) async fn dispatch_session_turn_action(
     ctx: &Batch3Context<'_>,
     recall_scope: crate::approved_recall::RecallProjectScope,
     sid: String,
@@ -4304,6 +4304,15 @@ pub async fn handle(
                 .filter(|rest| rest.is_empty() || rest.starts_with('/'))
             {
                 return super::work_tasks::handle_work_tasks(method, &sid, rest, ctx).await;
+            }
+            if let Some(rest) = action
+                .strip_prefix("human-checks")
+                .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            {
+                return crate::human_checks::routes::handle_human_checks_route(
+                    method, &sid, rest, ctx,
+                )
+                .await;
             }
             if (action == "archive" || action == "unarchive") && *method == Method::POST {
                 let archive = action == "archive";

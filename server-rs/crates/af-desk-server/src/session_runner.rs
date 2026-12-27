@@ -9852,6 +9852,12 @@ pub fn spawn_session_turn_with_provenance(
             initial_quote_block.as_deref(),
             turn_material.as_ref(),
         );
+        let mut human_check_turn =
+            crate::human_checks_ask::AskTurn::begin(&db, &realtime, &session.id, &turn_id).await;
+        if human_check_turn.is_some() {
+            effective_prompt =
+                crate::human_checks_ask::append_format_instructions(&effective_prompt);
+        }
 
         let runtime_account_env = AccountRuntimeEnv {
             env: account_env,
@@ -10674,6 +10680,12 @@ pub fn spawn_session_turn_with_provenance(
                                 quote_block.as_deref(),
                                 turn_material.as_ref(),
                             );
+                            if human_check_turn.is_some() {
+                                effective_prompt =
+                                    crate::human_checks_ask::append_format_instructions(
+                                        &effective_prompt,
+                                    );
+                            }
                             true
                         }
                         Err(err) => {
@@ -10841,6 +10853,12 @@ pub fn spawn_session_turn_with_provenance(
                                 quote_block.as_deref(),
                                 turn_material.as_ref(),
                             );
+                            if human_check_turn.is_some() {
+                                effective_prompt =
+                                    crate::human_checks_ask::append_format_instructions(
+                                        &effective_prompt,
+                                    );
+                            }
                         }
                         Err(err) => {
                             maybe_outcome = Some(Err(CliTurnError::new(err.code, err.message)));
@@ -11037,6 +11055,7 @@ pub fn spawn_session_turn_with_provenance(
         let mut limit_usage_persisted = false;
         if let Err(ref first_err) = outcome
             && first_err.code == "usage_limit_reached"
+            && human_check_turn.is_none()
         {
             let first_fallback = first_err
                 .usage
@@ -11468,6 +11487,8 @@ pub fn spawn_session_turn_with_provenance(
                             af_desk_db::write_sessions::CompactFocusDelivery::NotDelivered,
                             af_desk_db::write_sessions::CompactFocusDelivery::Delivered,
                         );
+                        let human_check_reply =
+                            human_check_turn.as_ref().map(|_| final_text.clone());
                         let (committed, identity_matches) = complete_turn_and_notify(
                             &db,
                             &realtime,
@@ -11524,6 +11545,11 @@ pub fn spawn_session_turn_with_provenance(
                                 },
                             )
                             .await;
+                            if let (Some(ask_turn), Some(reply)) =
+                                (human_check_turn.take(), human_check_reply.as_deref())
+                            {
+                                ask_turn.complete(reply).await;
+                            }
                             let d_args = (
                                 session.id.clone(),
                                 provider.id().to_string(),
