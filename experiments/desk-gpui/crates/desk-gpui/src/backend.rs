@@ -108,6 +108,16 @@ pub enum AddProjectSource {
     LocalFolder(String),
     GitClone(String),
     CleanupV1AndAdd(String),
+    EmptyProject {
+        name: String,
+        parent_dir: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedProjectOutcome {
+    pub id: Option<String>,
+    pub created_path: Option<String>,
 }
 
 /// Combined network access, Tailscale, and VPN probe status loaded for mobile pairing UI.
@@ -557,7 +567,11 @@ pub enum BackendMsg {
     },
     OpenAddProjectModal,
     CloseAddProjectModal,
-    AddProjectResult(Result<Option<String>, Box<ProjectAddFailure>>),
+    AddProjectResult {
+        request_id: u64,
+        connection_gen: u64,
+        result: Result<AddedProjectOutcome, Box<ProjectAddFailure>>,
+    },
     DiscardProjectDraft(String),
     RequestArchiveSession {
         project_id: String,
@@ -2206,8 +2220,71 @@ pub struct BackendController {
     active_bot_model_patches: Arc<Mutex<HashMap<String, usize>>>,
     last_bot_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
     last_bot_model_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
+    in_flight_script_approvals: Arc<Mutex<HashSet<(u64, String)>>>,
+    read_only_script_conn_gen: Arc<Mutex<Option<u64>>>,
     computer_stream_slot: Arc<Mutex<Option<ComputerStream>>>,
     room_outbox_dir: OnceLock<std::path::PathBuf>,
+}
+
+struct ScriptApprovalInFlightGuard {
+    set: Arc<Mutex<HashSet<(u64, String)>>>,
+    key: (u64, String),
+}
+
+impl ScriptApprovalInFlightGuard {
+    fn acquire(set: &Arc<Mutex<HashSet<(u64, String)>>>, key: (u64, String)) -> Option<Self> {
+        let mut guard = set.lock().ok()?;
+        if !guard.insert(key.clone()) {
+            return None;
+        }
+        Some(Self {
+            set: Arc::clone(set),
+            key,
+        })
+    }
+}
+
+impl Drop for ScriptApprovalInFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+fn is_skill_script_read_only_error(err: &DeskError) -> bool {
+    if err.is_read_only_device() {
+        return true;
+    }
+    let DeskError::HttpStatus {
+        status: 403,
+        message,
+    } = err
+    else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(message).is_ok_and(|body| {
+        body["error"]["code"] == "forbidden"
+            && body["error"]["message"] == "Read-only mobile session cannot decide approvals"
+    })
+}
+
+fn format_skill_script_error_ko(err: &DeskError) -> String {
+    if is_skill_script_read_only_error(err) {
+        return crate::bots_pane::READ_ONLY_SEND_NOTICE.to_string();
+    }
+    if matches!(err, DeskError::Transport(_)) {
+        return BOT_SEND_OFFLINE_KO.to_string();
+    }
+    match err.api_error_code().as_deref() {
+        Some("approval_already_consumed" | "approval_already_consumed_or_mismatched") => {
+            "다른 기기에서 먼저 처리했거나 스킬 상태가 바뀌었어요.".to_string()
+        }
+        Some("approval_not_pending") => "이미 처리된 승인 요청이에요.".to_string(),
+        Some("approval_expired") => "승인 요청 시간이 지났어요. 다시 실행해 주세요.".to_string(),
+        Some("project_forbidden") => "이 프로젝트의 봇에는 권한이 없어요.".to_string(),
+        _ => err.to_string(),
+    }
 }
 
 fn increment_bot_patch_counter(map: &Arc<Mutex<HashMap<String, usize>>>, bot_id: &str) {
@@ -2484,6 +2561,8 @@ impl BackendController {
             active_bot_model_patches,
             last_bot_patch_completed_at,
             last_bot_model_patch_completed_at,
+            in_flight_script_approvals: Arc::new(Mutex::new(HashSet::new())),
+            read_only_script_conn_gen: Arc::new(Mutex::new(None)),
             computer_stream_slot,
             room_outbox_dir: OnceLock::new(),
         }
@@ -3860,21 +3939,39 @@ impl BackendController {
         });
     }
 
-    pub fn add_project(&self, source: AddProjectSource) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self
-                .ui_tx
-                .try_send(BackendMsg::AddProjectResult(Err(Box::new(
-                    ProjectAddFailure::plain("Nara 서버에 연결되지 않았습니다."),
-                ))));
-            return;
+    pub fn add_project(&self, source: AddProjectSource, request_id: u64) -> u64 {
+        let Some((client, connection_gen)) = self.tagged_client() else {
+            let connection_gen = self.connection_generation();
+            let _ = self.ui_tx.try_send(BackendMsg::AddProjectResult {
+                request_id,
+                connection_gen,
+                result: Err(Box::new(ProjectAddFailure::plain(
+                    "Nara 서버에 연결되지 않았습니다.",
+                ))),
+            });
+            return connection_gen;
         };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
+        let rt_gen = self.realtime_gen.clone();
         self.runtime.spawn(async move {
-            let result = execute_add_project(&client, &rt_slot, &tx, source).await;
-            let _ = tx.send(BackendMsg::AddProjectResult(result)).await;
+            let result = execute_add_project(
+                &client,
+                &rt_slot,
+                &tx,
+                Some((rt_gen.as_ref(), connection_gen)),
+                source,
+            )
+            .await;
+            let _ = tx
+                .send(BackendMsg::AddProjectResult {
+                    request_id,
+                    connection_gen,
+                    result,
+                })
+                .await;
         });
+        connection_gen
     }
 
     pub fn ensure_orchestrator(&self) {
@@ -8451,11 +8548,39 @@ impl BackendController {
             )));
             return;
         };
+        let is_skill_script = card.is_skill_script();
+        let conn_gen = tx.connection();
+        if is_skill_script
+            && self
+                .read_only_script_conn_gen
+                .lock()
+                .ok()
+                .is_some_and(|slot| *slot == Some(conn_gen))
+        {
+            let _ = tx.try_send(BackendMsg::BotSendReadOnly);
+            let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
+                crate::bots_pane::READ_ONLY_SEND_NOTICE.to_string(),
+            )));
+            return;
+        }
+        let script_in_flight_guard = if is_skill_script {
+            match ScriptApprovalInFlightGuard::acquire(
+                &self.in_flight_script_approvals,
+                (conn_gen, card.approval_id.clone()),
+            ) {
+                Some(guard) => Some(guard),
+                None => return,
+            }
+        } else {
+            None
+        };
+        let read_only_slot = Arc::clone(&self.read_only_script_conn_gen);
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         let rt_slot = self.realtime_slot.clone();
         let conv = self.active_bot_conversation(&card.bot_id);
         self.runtime.spawn(async move {
+            let _script_guard = script_in_flight_guard;
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let is_needs_you = card.source == "needs_you_run"
                 || card.approval_id.starts_with("needs_you:")
@@ -8524,7 +8649,7 @@ impl BackendController {
                         Err(err) => Err(err.to_string()),
                     }
                 } else {
-                    client
+                    match client
                         .execute_bot_approval(
                             &card.bot_id,
                             &card.approval_id,
@@ -8532,11 +8657,28 @@ impl BackendController {
                             Some(card.policy_epoch),
                         )
                         .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
+                    {
+                        Ok(_) => Ok(()),
+                        Err(err) if is_skill_script => {
+                            if is_skill_script_read_only_error(&err) {
+                                let locked = tx
+                                    .run_if_current(|| {
+                                        if let Ok(mut slot) = read_only_slot.lock() {
+                                            *slot = Some(conn_gen);
+                                        }
+                                    })
+                                    .is_some();
+                                if locked {
+                                    let _ = tx.send(BackendMsg::BotSendReadOnly).await;
+                                }
+                            }
+                            Err(format_skill_script_error_ko(&err))
+                        }
+                        Err(err) => Err(err.to_string()),
+                    }
                 }
             } else {
-                match client
+                let deny_res = match client
                     .decide_bot_approval(
                         &card.approval_id,
                         &card.payload_sha256,
@@ -8547,17 +8689,39 @@ impl BackendController {
                     .await
                 {
                     Ok(_) => Ok(()),
-                    Err(err) if err.to_string().contains("is already approved") => client
-                        .deny_bot_approval(
-                            (!card.bot_id.trim().is_empty()).then_some(card.bot_id.as_str()),
-                            &card.approval_id,
-                            Some(&card.payload_sha256),
-                            Some(card.policy_epoch),
-                            Some("rejected_from_gpui"),
-                        )
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string()),
+                    Err(err)
+                        if !is_skill_script && err.to_string().contains("is already approved") =>
+                    {
+                        client
+                            .deny_bot_approval(
+                                (!card.bot_id.trim().is_empty()).then_some(card.bot_id.as_str()),
+                                &card.approval_id,
+                                Some(&card.payload_sha256),
+                                Some(card.policy_epoch),
+                                Some("rejected_from_gpui"),
+                            )
+                            .await
+                            .map(|_| ())
+                    }
+                    Err(err) => Err(err),
+                };
+                match deny_res {
+                    Ok(()) => Ok(()),
+                    Err(err) if is_skill_script => {
+                        if is_skill_script_read_only_error(&err) {
+                            let locked = tx
+                                .run_if_current(|| {
+                                    if let Ok(mut slot) = read_only_slot.lock() {
+                                        *slot = Some(conn_gen);
+                                    }
+                                })
+                                .is_some();
+                            if locked {
+                                let _ = tx.send(BackendMsg::BotSendReadOnly).await;
+                            }
+                        }
+                        Err(format_skill_script_error_ko(&err))
+                    }
                     Err(err) => Err(err.to_string()),
                 }
             };
@@ -12350,9 +12514,29 @@ async fn execute_add_project(
     client: &DeskClient,
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
+    scope: Option<(&AtomicU64, u64)>,
     source: AddProjectSource,
-) -> Result<Option<String>, Box<ProjectAddFailure>> {
+) -> Result<AddedProjectOutcome, Box<ProjectAddFailure>> {
     let path = match source {
+        AddProjectSource::EmptyProject { name, parent_dir } => {
+            match client
+                .create_empty_project(&name, parent_dir.as_deref())
+                .await
+            {
+                Ok(project_ref) => {
+                    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, scope, false).await;
+                    return Ok(AddedProjectOutcome {
+                        id: project_ref.as_ref().map(|p| p.id.clone()),
+                        created_path: project_ref.map(|p| p.path).filter(|p| !p.trim().is_empty()),
+                    });
+                }
+                Err(err) => {
+                    return Err(
+                        resolve_empty_project_failure(client, rt_slot, tx, scope, err).await,
+                    );
+                }
+            }
+        }
         AddProjectSource::LocalFolder(path) => path,
         AddProjectSource::GitClone(url) => client
             .clone_project(&url)
@@ -12364,8 +12548,78 @@ async fn execute_add_project(
         }
     };
     let project_id = client.add_project_by_path_detailed(&path).await?;
-    refresh_snapshot_and_emit(client, rt_slot, tx).await;
-    Ok(project_id)
+    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, scope, false).await;
+    Ok(AddedProjectOutcome {
+        id: project_id,
+        created_path: None,
+    })
+}
+
+fn extract_error_message(raw_detail: Option<&str>) -> Option<String> {
+    let raw = raw_detail?;
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    val.get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn find_existing_empty_project<'a>(
+    projects: &'a [desk_protocol::Project],
+    raw_detail: Option<&str>,
+) -> Option<&'a desk_protocol::Project> {
+    let message = extract_error_message(raw_detail)?;
+    let hint = message
+        .split_once(": ")
+        .map(|(_, path)| path.trim().trim_end_matches('/'))
+        .filter(|path| !path.is_empty() && path.starts_with('/'))?;
+    projects
+        .iter()
+        .find(|project| project.archived_at.is_none() && project.path.trim_end_matches('/') == hint)
+}
+
+async fn resolve_empty_project_failure(
+    client: &DeskClient,
+    rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+    scope: Option<(&AtomicU64, u64)>,
+    mut err: Box<ProjectAddFailure>,
+) -> Box<ProjectAddFailure> {
+    if err.api_error_code().as_deref() != Some("project_folder_exists") {
+        return err;
+    }
+    let server_message = extract_error_message(err.raw_detail.as_deref());
+    let Some(projects) = fetch_and_emit_snapshot(client, rt_slot, tx, scope, true).await else {
+        let guidance =
+            "다른 이름을 쓰거나, 연결이 돌아오면 이미 만들어졌는지 프로젝트 목록을 확인해 주세요.";
+        err.guidance_ko = Some(match server_message {
+            Some(msg) => format!("{msg}\n{guidance}"),
+            None => guidance.to_string(),
+        });
+        return err;
+    };
+    if let Some(found) = find_existing_empty_project(&projects, err.raw_detail.as_deref()) {
+        err.summary_ko = "이 이름의 프로젝트가 이미 목록에 있어요.".to_string();
+        let guidance = format!(
+            "{} ({}) — 취소로 닫고 목록에서 열거나, 다른 이름으로 만들어 주세요.",
+            found.name, found.path
+        );
+        err.guidance_ko = Some(match server_message {
+            Some(msg) => format!("{msg}\n{guidance}"),
+            None => guidance,
+        });
+    } else {
+        err.summary_ko = "같은 이름의 폴더가 이미 있어요.".to_string();
+        let guidance =
+            "다른 이름을 써 주세요. 이 이름의 폴더는 있지만 프로젝트 목록에는 아직 없어요.";
+        err.guidance_ko = Some(match server_message {
+            Some(msg) => format!("{msg}\n{guidance}"),
+            None => guidance.to_string(),
+        });
+    }
+    err
 }
 
 static PENDING_MODEL_POLL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -12403,7 +12657,7 @@ async fn refresh_snapshot_and_emit(
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
 ) {
-    refresh_connection_snapshot(client, rt_slot, tx, None).await;
+    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, None, false).await;
 }
 
 async fn refresh_resolved_inbox_and_emit(
@@ -12431,6 +12685,16 @@ async fn refresh_connection_snapshot(
     tx: &async_channel::Sender<BackendMsg>,
     scope: Option<(&AtomicU64, u64)>,
 ) {
+    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, scope, false).await;
+}
+
+async fn fetch_and_emit_snapshot(
+    client: &DeskClient,
+    rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+    scope: Option<(&AtomicU64, u64)>,
+    capture_projects: bool,
+) -> Option<Vec<desk_protocol::Project>> {
     let fetch_epoch = {
         let guard = rt_slot.lock().expect("realtime slot");
         guard
@@ -12438,13 +12702,12 @@ async fn refresh_connection_snapshot(
             .filter(|handle| handle.same_connection(client.gate()))
             .map(RealtimeHandle::begin_snapshot_fetch)
     };
-    let Ok(snap) = client.get_snapshot().await else {
-        return;
-    };
+    let snap = client.get_snapshot().await.ok()?;
+    let captured_projects = capture_projects.then(|| snap.projects.clone());
     let next_state = {
         let guard = rt_slot.lock().expect("realtime slot");
         if scope.is_some_and(|(current, expected)| current.load(Ordering::Acquire) != expected) {
-            return;
+            return None;
         }
         if let Some(handle) = guard.as_ref() {
             if handle.same_connection(client.gate()) {
@@ -12453,7 +12716,7 @@ async fn refresh_connection_snapshot(
                     None => handle.replace_snapshot(snap),
                 }
             } else {
-                return;
+                return None;
             }
         } else {
             let inbox = snap.inbox.clone();
@@ -12474,6 +12737,7 @@ async fn refresh_connection_snapshot(
         None => BackendMsg::StateUpdated(state),
     };
     let _ = tx.send(message).await;
+    captured_projects
 }
 
 /// Maps a synchronous `RealtimeNotice` into its corresponding `BackendMsg` for live GPUI dispatch.
@@ -16633,17 +16897,20 @@ Idle: 2
             DeskClient::new(DeskConfig::new(format!("http://{addr}"), "test-token").unwrap())
                 .unwrap();
         let rt_slot = Arc::new(Mutex::new(None));
+        let rt_gen = AtomicU64::new(7);
         let (tx, rx) = async_channel::unbounded();
 
-        let project_id = execute_add_project(
+        let outcome = execute_add_project(
             &client,
             &rt_slot,
             &tx,
+            Some((&rt_gen, 7)),
             AddProjectSource::LocalFolder("/tmp/new-repo".to_string()),
         )
         .await
         .expect("add_project should succeed");
-        assert_eq!(project_id.as_deref(), Some("proj-new"));
+        assert_eq!(outcome.id.as_deref(), Some("proj-new"));
+        assert_eq!(outcome.created_path, None);
 
         let recorded = server.await.unwrap();
         assert_eq!(
@@ -16656,7 +16923,7 @@ Idle: 2
         assert!(recorded.iter().all(|req| !req.contains("/pm/ensure")));
 
         match rx.try_recv().unwrap() {
-            BackendMsg::StateUpdated(state) => {
+            BackendMsg::ConnectionSnapshotUpdated(7, state) => {
                 let snap = state.snapshot.expect("snapshot emitted");
                 assert_eq!(snap.projects.len(), 1);
                 assert!(snap.sessions.is_empty());
@@ -16666,6 +16933,276 @@ Idle: 2
                 std::mem::discriminant(&other)
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn execute_add_empty_project_recovers_on_project_folder_exists() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let conflict = serde_json::json!({
+                "error": {
+                    "code": "project_folder_exists",
+                    "message": "같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: /Users/dev/AgentFlow/우리 동네 지도"
+                }
+            })
+            .to_string();
+            let snapshot_with_match = serde_json::json!({
+                "seq": 2,
+                "serverVersion": "0.7.7",
+                "generatedAt": "2026-11-29T00:00:00Z",
+                "settings": {},
+                "projects": [{
+                    "id": "proj-map",
+                    "name": "우리 동네 지도",
+                    "path": "/Users/dev/AgentFlow/우리 동네 지도",
+                    "createdAt": "2026-11-29T00:00:00Z"
+                }],
+                "sessions": [],
+                "inbox": [],
+                "automations": [],
+                "scheduled": [],
+                "runner": { "state": "connected", "providers": [] },
+                "runners": []
+            })
+            .to_string();
+            let snapshot_without_match = serde_json::json!({
+                "seq": 3,
+                "serverVersion": "0.7.7",
+                "generatedAt": "2026-11-29T00:00:00Z",
+                "settings": {},
+                "projects": [],
+                "sessions": [],
+                "inbox": [],
+                "automations": [],
+                "scheduled": [],
+                "runner": { "state": "connected", "providers": [] },
+                "runners": []
+            })
+            .to_string();
+            for (head, status_line, body) in [
+                (
+                    "POST /api/projects/empty HTTP/1.1",
+                    "409 Conflict",
+                    conflict.clone(),
+                ),
+                ("GET /api/snapshot HTTP/1.1", "200 OK", snapshot_with_match),
+                (
+                    "POST /api/projects/empty HTTP/1.1",
+                    "409 Conflict",
+                    conflict,
+                ),
+                (
+                    "GET /api/snapshot HTTP/1.1",
+                    "200 OK",
+                    snapshot_without_match,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or_default().to_string();
+                assert_eq!(first_line, head);
+                let http_resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "test-token").unwrap())
+                .unwrap();
+        let rt_slot = Arc::new(Mutex::new(None));
+        let rt_gen = AtomicU64::new(7);
+        let (tx, rx) = async_channel::unbounded();
+
+        let existing = execute_add_project(
+            &client,
+            &rt_slot,
+            &tx,
+            Some((&rt_gen, 7)),
+            AddProjectSource::EmptyProject {
+                name: "우리 동네 지도".to_string(),
+                parent_dir: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            existing.summary_ko,
+            "이 이름의 프로젝트가 이미 목록에 있어요."
+        );
+        assert!(
+            existing
+                .guidance_ko
+                .as_deref()
+                .is_some_and(|g| g.contains("같은 이름의 폴더가 이미 있어요.")
+                    && g.contains("/Users/dev/AgentFlow/우리 동네 지도"))
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BackendMsg::ConnectionSnapshotUpdated(7, _)
+        ));
+
+        let unregistered = execute_add_project(
+            &client,
+            &rt_slot,
+            &tx,
+            Some((&rt_gen, 7)),
+            AddProjectSource::EmptyProject {
+                name: "우리 동네 지도".to_string(),
+                parent_dir: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unregistered.summary_ko, "같은 이름의 폴더가 이미 있어요.");
+        assert!(
+            unregistered
+                .guidance_ko
+                .as_deref()
+                .is_some_and(|g| g.contains("같은 이름의 폴더가 이미 있어요.")
+                    && g.contains("목록에는 아직 없어요"))
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BackendMsg::ConnectionSnapshotUpdated(7, _)
+        ));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_and_emit_snapshot_drops_stale_scope_when_realtime_slot_empty() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let body = serde_json::json!({
+                "seq": 9,
+                "serverVersion": "0.7.7",
+                "generatedAt": "2026-11-29T00:00:00Z",
+                "settings": {},
+                "projects": [{
+                    "id": "proj-stale",
+                    "name": "이전 연결",
+                    "path": "/Users/dev/AgentFlow/이전 연결",
+                    "createdAt": "2026-11-29T00:00:00Z"
+                }],
+                "sessions": [],
+                "inbox": [],
+                "automations": [],
+                "scheduled": [],
+                "runner": { "state": "connected", "providers": [] },
+                "runners": []
+            })
+            .to_string();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await.unwrap();
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "test-token").unwrap())
+                .unwrap();
+        let rt_slot = Arc::new(Mutex::new(None));
+        let rt_gen = AtomicU64::new(2);
+        let (tx, rx) = async_channel::unbounded();
+
+        let dropped =
+            fetch_and_emit_snapshot(&client, &rt_slot, &tx, Some((&rt_gen, 1)), true).await;
+        assert!(dropped.is_none());
+        assert!(rx.try_recv().is_err());
+
+        let kept = fetch_and_emit_snapshot(&client, &rt_slot, &tx, Some((&rt_gen, 2)), true)
+            .await
+            .expect("matching generation returns projects");
+        assert_eq!(kept.len(), 1);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BackendMsg::ConnectionSnapshotUpdated(2, _)
+        ));
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn find_existing_empty_project_requires_exact_hint_and_excludes_archived() {
+        let make_project =
+            |id: &str, path: &str, archived_at: Option<&str>| desk_protocol::Project {
+                id: id.to_string(),
+                name: "지도".to_string(),
+                slug: String::new(),
+                path: path.to_string(),
+                is_git_repo: true,
+                default_branch: None,
+                default_provider: None,
+                default_model: None,
+                default_effort: None,
+                default_accounts: Default::default(),
+                autonomy: None,
+                autonomy_mode: String::new(),
+                factory_limits: None,
+                pinned: false,
+                sort_order: 0,
+                kind: String::new(),
+                github: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+                archived_at: archived_at.map(str::to_string),
+                kill_switch: false,
+            };
+        let hint_raw = serde_json::json!({
+            "error": {
+                "code": "project_folder_exists",
+                "message": "같은 이름의 폴더가 이미 있어요: /Users/dev/AgentFlow/지도"
+            }
+        })
+        .to_string();
+
+        let other_suffix = vec![make_project("p-other", "/other/root/AgentFlow/지도", None)];
+        assert!(find_existing_empty_project(&other_suffix, Some(&hint_raw)).is_none());
+        assert!(find_existing_empty_project(&other_suffix, None).is_none());
+
+        let archived_exact = vec![make_project(
+            "p-arch",
+            "/Users/dev/AgentFlow/지도",
+            Some("2026-12-01T00:00:00Z"),
+        )];
+        assert!(find_existing_empty_project(&archived_exact, Some(&hint_raw)).is_none());
+        assert!(find_existing_empty_project(&archived_exact, None).is_none());
+
+        let mixed = vec![
+            make_project(
+                "p-arch",
+                "/Users/dev/AgentFlow/지도",
+                Some("2026-12-01T00:00:00Z"),
+            ),
+            make_project("p-live", "/Users/dev/AgentFlow/지도", None),
+        ];
+        assert_eq!(
+            find_existing_empty_project(&mixed, Some(&hint_raw)).map(|p| p.id.as_str()),
+            Some("p-live")
+        );
+        assert!(find_existing_empty_project(&mixed, None).is_none());
     }
 
     #[tokio::test]
@@ -19083,6 +19620,331 @@ Idle: 2
         assert!(recorded.iter().any(|(req, body)| {
             req.starts_with("POST /api/bots/tickets/dispatch ") && body.contains("오후 2시")
         }));
+    }
+
+    #[test]
+    fn skill_script_approval_sends_once_and_zero_when_read_only_for_unseen_provider() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_log = Arc::clone(&requests);
+        let payload_sha = "c".repeat(64);
+        let tree_sha = "a".repeat(64);
+        let file_sha = "b".repeat(64);
+
+        let base_url = runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let req_log = Arc::clone(&req_log);
+                    tokio::spawn(async move {
+                        let mut raw_bytes = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end = None;
+                        let mut content_length = 0usize;
+                        loop {
+                            let Ok(n) = stream.read(&mut chunk).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            raw_bytes.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) =
+                                    raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&raw_bytes[..end]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_length = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end
+                                && raw_bytes.len() >= end + content_length
+                            {
+                                break;
+                            }
+                        }
+                        let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
+                        let first_line = raw.lines().next().unwrap_or("").to_string();
+                        let body = header_end
+                            .map(|end| {
+                                let slice_end = (end + content_length).min(raw_bytes.len());
+                                String::from_utf8_lossy(&raw_bytes[end..slice_end]).into_owned()
+                            })
+                            .unwrap_or_default();
+                        req_log
+                            .lock()
+                            .expect("log")
+                            .push((first_line.clone(), body.clone()));
+                        let (status, payload): (&str, &str) = if first_line.starts_with(
+                            "POST /api/bots/bot-unseen/approvals/apr-script-1/execute ",
+                        ) {
+                            (
+                                "200 OK",
+                                r#"{"ok":true,"approvalId":"apr-script-1","status":"approved"}"#,
+                            )
+                        } else if first_line.starts_with("POST /api/bots/tickets/issue ") {
+                            ("200 OK", r#"{"ticket":{"ticketId":"tk-script-deny"}}"#)
+                        } else if first_line.starts_with("POST /api/bots/tickets/dispatch ") {
+                            ("200 OK", r#"{"ok":true,"status":"denied"}"#)
+                        } else if first_line
+                            .starts_with("POST /api/bots/bot-unseen/approvals/apr-owner-only/execute ")
+                        {
+                            (
+                                "403 Forbidden",
+                                r#"{"error":{"code":"forbidden","message":"Local owner only."}}"#,
+                            )
+                        } else if first_line
+                            .starts_with("POST /api/bots/bot-unseen/approvals/apr-ro-1/execute ")
+                        {
+                            (
+                                "403 Forbidden",
+                                r#"{"error":{"code":"forbidden","message":"Read-only mobile session cannot decide approvals"}}"#,
+                            )
+                        } else if first_line.starts_with("GET /api/bots/approvals") {
+                            ("200 OK", r#"{"approvals":[],"cards":[]}"#)
+                        } else if first_line.starts_with("GET /api/bots/bot-unseen ") {
+                            (
+                                "200 OK",
+                                r#"{"bot":{"botId":"bot-unseen","slug":"unseen","displayName":"Unseen Bot"}}"#,
+                            )
+                        } else if first_line.starts_with("GET /api/snapshot ") {
+                            (
+                                "200 OK",
+                                r#"{"seq":1,"serverVersion":"1","generatedAt":"2026-12-25T00:00:00Z","settings":{},"projects":[],"sessions":[],"inbox":[],"runner":{"state":"connected"}}"#,
+                            )
+                        } else {
+                            ("200 OK", r#"{"ok":true}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            format!("http://127.0.0.1:{}", addr.port())
+        });
+
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), tx);
+        let client = DeskClient::new(DeskConfig::new(&base_url, "test-token").unwrap()).unwrap();
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+
+        let make_card = |id: &str| -> BotApprovalCard {
+            serde_json::from_value(serde_json::json!({
+                "cardId": format!("apr:{id}"),
+                "approvalId": id,
+                "kind": "approval",
+                "botId": "bot-unseen",
+                "botName": "Unseen Provider Bot",
+                "runId": "run-1",
+                "actionId": "skill_script:sk-script",
+                "actionClass": "write_scoped",
+                "descriptor": {
+                    "tool": "skill_script",
+                    "actionClass": "write_scoped",
+                    "target": "Script Skill"
+                },
+                "payloadSha256": payload_sha,
+                "policyEpoch": 2,
+                "expiresAt": "2026-12-25T08:00:00.000Z",
+                "source": "bot_approval",
+                "skillScript": {
+                    "skillId": "sk-script",
+                    "skillName": "Script Skill",
+                    "treeSha256": tree_sha,
+                    "files": [
+                        { "relPath": "scripts/run.sh", "sha256": file_sha, "bytes": 7 }
+                    ],
+                    "keptUntil": "content_or_policy_change"
+                }
+            }))
+            .expect("script approval card")
+        };
+
+        let approve_card = make_card("apr-script-1");
+        backend.decide_bot_approval_card(approve_card.clone(), true);
+        backend.decide_bot_approval_card(approve_card, true);
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                    && let Some(BackendMsg::BotsActionResult(res)) =
+                        msg.for_connection(backend.connection_generation())
+                {
+                    res.expect("approve succeeds");
+                    return;
+                }
+            }
+            panic!("missing approve result");
+        });
+
+        let deny_card = make_card("apr-script-deny");
+        backend.decide_bot_approval_card(deny_card.clone(), false);
+        backend.decide_bot_approval_card(deny_card, false);
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                    && let Some(BackendMsg::BotsActionResult(res)) =
+                        msg.for_connection(backend.connection_generation())
+                {
+                    res.expect("deny succeeds");
+                    return;
+                }
+            }
+            panic!("missing deny result");
+        });
+
+        let owner_only_card = make_card("apr-owner-only");
+        backend.decide_bot_approval_card(owner_only_card, true);
+        let (mut saw_owner_readonly, mut saw_owner_err) = (false, false);
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline && !saw_owner_err {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    match msg.for_connection(backend.connection_generation()) {
+                        Some(BackendMsg::BotSendReadOnly) => saw_owner_readonly = true,
+                        Some(BackendMsg::BotsActionResult(Err(_))) => saw_owner_err = true,
+                        _ => {}
+                    }
+                }
+            }
+        });
+        assert!(!saw_owner_readonly);
+        assert!(saw_owner_err);
+
+        let ro_card = make_card("apr-ro-1");
+        backend.decide_bot_approval_card(ro_card, true);
+        let (mut saw_readonly, mut saw_err) = (false, false);
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline && !(saw_readonly && saw_err) {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    match msg.for_connection(backend.connection_generation()) {
+                        Some(BackendMsg::BotSendReadOnly) => saw_readonly = true,
+                        Some(BackendMsg::BotsActionResult(Err(_))) => saw_err = true,
+                        _ => {}
+                    }
+                }
+            }
+        });
+        assert!(saw_readonly);
+        assert!(saw_err);
+
+        let before_locked = requests.lock().expect("recorded").len();
+        let locked_card = make_card("apr-ro-2");
+        backend.decide_bot_approval_card(locked_card.clone(), true);
+        backend.decide_bot_approval_card(locked_card, false);
+        let mut locked_errs = 0usize;
+        let mut locked_ro = 0usize;
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline && (locked_errs < 2 || locked_ro < 2) {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    match msg.for_connection(backend.connection_generation()) {
+                        Some(BackendMsg::BotSendReadOnly) => locked_ro += 1,
+                        Some(BackendMsg::BotsActionResult(Err(_))) => locked_errs += 1,
+                        _ => {}
+                    }
+                }
+            }
+        });
+        assert_eq!(locked_ro, 2);
+        assert_eq!(locked_errs, 2);
+
+        let recorded = requests.lock().expect("recorded").clone();
+        assert_eq!(recorded.len(), before_locked);
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|(req, _)| {
+                    req.starts_with("POST /api/bots/bot-unseen/approvals/apr-script-1/execute ")
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|(req, _)| req.starts_with("POST /api/bots/tickets/issue "))
+                .count(),
+            1
+        );
+        assert_eq!(
+            recorded
+                .iter()
+                .filter(|(req, _)| req.starts_with("POST /api/bots/tickets/dispatch "))
+                .count(),
+            1
+        );
+        assert!(
+            recorded
+                .iter()
+                .all(|(req, _)| !req.contains("/skills/activate"))
+        );
+
+        let err_with_code = |code: &str| DeskError::HttpStatus {
+            status: 409,
+            message: serde_json::json!({ "error": { "code": code, "message": code } }).to_string(),
+        };
+        assert_eq!(
+            format_skill_script_error_ko(&err_with_code("approval_not_pending")),
+            "이미 처리된 승인 요청이에요."
+        );
+        assert_eq!(
+            format_skill_script_error_ko(&err_with_code("approval_expired")),
+            "승인 요청 시간이 지났어요. 다시 실행해 주세요."
+        );
+    }
+
+    #[test]
+    fn stale_skill_script_read_only_error_does_not_lock_new_connection() {
+        let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let (tx, _rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), tx);
+        let (_, old_tx) = backend.scoped_client();
+        let old_gen = old_tx.connection();
+        let new_gen = backend.realtime_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let locked = old_tx
+            .run_if_current(|| {
+                if let Ok(mut slot) = backend.read_only_script_conn_gen.lock() {
+                    *slot = Some(old_gen);
+                }
+            })
+            .is_some();
+        assert!(!locked);
+        assert_ne!(
+            *backend.read_only_script_conn_gen.lock().expect("ro slot"),
+            Some(old_gen)
+        );
+        assert_ne!(
+            *backend.read_only_script_conn_gen.lock().expect("ro slot"),
+            Some(new_gen)
+        );
     }
 
     #[test]

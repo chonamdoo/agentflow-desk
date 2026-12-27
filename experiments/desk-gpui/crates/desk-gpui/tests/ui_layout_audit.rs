@@ -1102,7 +1102,7 @@ fn audit_other_modals(
     });
 
     let add_proj = cx.new(|cx| {
-        let mut m = AddProjectModal::new(cx, Arc::new(|_| {}), Arc::new(|| {}));
+        let mut m = AddProjectModal::new(cx, Arc::new(|_, _| 0), Arc::new(|| {}));
         m.theme_mode = theme_mode;
         m
     });

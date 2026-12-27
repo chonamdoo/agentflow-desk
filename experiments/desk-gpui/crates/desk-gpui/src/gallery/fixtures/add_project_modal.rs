@@ -81,7 +81,7 @@ fn long_url(fx: &mut FixtureCx) -> GalleryView {
 fn modal_view(fx: &mut FixtureCx, configure: fn(&mut AddProjectModal)) -> GalleryView {
     let theme = fx.theme;
     let modal = fx.app.new(|cx| {
-        let mut modal = AddProjectModal::new(cx, Arc::new(|_| {}), Arc::new(|| {}));
+        let mut modal = AddProjectModal::new(cx, Arc::new(|_, _| 0), Arc::new(|| {}));
         modal.theme_mode = theme;
         configure(&mut modal);
         modal
