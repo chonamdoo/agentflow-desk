@@ -49,6 +49,7 @@ fn test_config_with_attach(data_dir: &Path, lock_dir: &Path, attach_port: Option
         version: "0.7.15-pr8q-e2e".to_string(),
         host_mode: HostMode::Normal,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: "inst-pr8q-e2e".to_string(),
         legacy_upstream: None,
         shadow_log: None,

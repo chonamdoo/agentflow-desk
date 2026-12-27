@@ -1223,7 +1223,7 @@ PR의 병합 관측은 60초 polling이다(ETag). 2차 rate limit 응답은 거�
 | G6 자기 신고가 판정에 들어간다(`test_results` 제목, `reproduced: boolean`) | `checks.ts:264-280`; `pipeline.ts:73-220`(#152. RESEARCH는 줄을 다시 확인하지 않았다) | Factory를 꺼서 경로 자체가 없다. af는 에이전트가 쓴 것을 판정 입력으로 쓰지 않는다 | M0 |
 | G7 설치 토큰·프로바이더 홈을 같은 OS 사용자의 에이전트가 읽을 수 있다 | #152 댓글 1 §1.5(2) | 잔여 위험으로 적는다. `supervised`에서는 승인 창이 뜬다(`docs/security.md:178`). 근본 해결은 러너 격리(M7)다 | 잔여 → M7 |
 | G8 런처 자체 업데이트가 upstream 빌드를 받는다 | `apps/cli`(#152 댓글 1 §1.1) | 끈다 | M0 |
-| G9 원격 접속 | `apps/server/src/network/*` | **부분 개정(#135):** `127.0.0.1`에만 바인딩 유지. `remoteAccess`(LAN 비밀번호 방식)는 끈다(T9). 헤드리스 호스트에서는 tailnet 안의 SSH 포워드(`ssh-attach`)와 Tailscale Serve(`tailscale-remote`)를 켠다(진입별 접근표는 `CONTRACTS.md` §7.6) | M0 → #135 |
+| G9 원격 접속 | `apps/server/src/network/*` | **부분 개정(#135):** `127.0.0.1`에만 바인딩 유지. `remoteAccess`(LAN 비밀번호 방식)는 끈다(T9). 헤드리스 호스트(`--headless-host`)에서는 `--host-mode-file` 부팅 가드를 유지한 채 tailnet 안의 SSH 포워드(`ssh-attach`)와 Tailscale Serve(`tailscale-remote`)를 켠다. `--enable-ssh-attach`는 기본 꺼짐이며 비헤드리스 `normal` 호스트에서도 같은 `127.0.0.1` 바인딩과 G9 차단 목록 아래 `ssh-attach`를 단독 활성화한다(진입별 접근표는 `CONTRACTS.md` §7.6) | M0 → #135 |
 
 - **실행 범위(cgroup)는 격리가 아니다.** 프로세스의 수명을 다루는 장치다. 범위 안의 워커도 호스트의 파일을 읽을 수 있다. 격리는 아래의 길로 따로 푼다.
 - "작업 에이전트 격리"의 세 길(RESEARCH §5 설계 입력) 중 지금 고르는 것은 **Codex 프로바이더 우선**이다. 러너를 VM에 넣는 길은 4b와 같은 문제(컨테이너 안 프로바이더 로그인)를 만나고, `af-sandbox`로 러너의 자식을 감싸는 길은 새 Landlock 프로필과 "Claude Code가 그 안에서 도는가"의 확인이 필요하다 [추정]. 둘 다 M7에서 하나만 골라 확인한다.

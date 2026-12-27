@@ -334,6 +334,7 @@ impl Ls2ServerFixture {
             instance_id: format!("inst-ls2-{}", Uuid::new_v4()),
             attach_port: Some(0),
             headless_host: true,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };

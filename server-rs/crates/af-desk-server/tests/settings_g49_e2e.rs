@@ -74,6 +74,7 @@ fn test_config(data_dir: PathBuf, lock_dir: PathBuf) -> Config {
         allowed_origins: Vec::new(),
         instance_id: "inst-g49-test".to_string(),
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     }

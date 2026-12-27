@@ -97,6 +97,7 @@ fn test_config(label: &str, port: u16, lock_dir: PathBuf, data_dir: PathBuf) -> 
         host_mode: HostMode::Normal,
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: format!("inst-2616-{label}"),
         legacy_upstream: None,
         shadow_log: None,
@@ -1992,8 +1993,8 @@ async fn project_scoped_mobile_ws_drops_foreign_events_and_frames_across_aliases
             "{name} missing alpha inbox frame: {live}"
         );
         assert!(
-            live.contains("FREE_DB_INBOX"),
-            "{name} missing projectless inbox item: {live}"
+            !live.contains("FREE_DB_INBOX"),
+            "{name} leaked projectless inbox item: {live}"
         );
         assert!(
             !live.contains("qa-ev-bravo-secret"),
@@ -5589,7 +5590,37 @@ async fn scoped_phone_events_and_runs_follow_every_named_owner() {
             json!({"connectorId": "connector-shared", "kind": "telegram"}),
             true,
         ),
-        ("inbox.updated", None, json!({"id": "inbox-free"}), true),
+        ("inbox.updated", None, json!({"id": "inbox-free"}), false),
+        (
+            "inbox.updated",
+            None,
+            json!({"item": {"projectId": "proj-alpha", "sessionId": bravo}}),
+            false,
+        ),
+        (
+            "inbox.updated",
+            Some(bravo),
+            json!({"projectId": "pub-alpha"}),
+            false,
+        ),
+        (
+            "inbox.updated",
+            Some(alpha),
+            json!({"item": {"projectId": "proj-alpha", "sessionId": bravo}}),
+            false,
+        ),
+        (
+            "inbox.updated",
+            Some(bravo),
+            json!({"item": {"projectId": "proj-alpha", "sessionId": alpha}}),
+            false,
+        ),
+        (
+            "inbox.updated",
+            Some(alpha),
+            json!({"sessionId": bravo}),
+            false,
+        ),
         (
             "session.updated",
             Some(free),
@@ -6142,9 +6173,6 @@ async fn scoped_phone_uses_projectless_resources_and_loses_only_their_foreign_it
         ("/api/sessions".to_string(), free.as_str()),
         (format!("/api/sessions/{free}"), free.as_str()),
         ("/api/snapshot".to_string(), free.as_str()),
-        ("/api/snapshot".to_string(), "\"inbox-free\""),
-        ("/api/inbox".to_string(), "\"inbox-free\""),
-        ("/api/inbox/inbox-free".to_string(), "\"inbox-free\""),
     ];
     let read_tokens: Vec<&str> = restricted_phones()
         .into_iter()
@@ -6174,6 +6202,7 @@ async fn scoped_phone_uses_projectless_resources_and_loses_only_their_foreign_it
                     "/api/inbox/inbox-loose-bravosecret",
                     "/api/inbox/missing-2616",
                 ),
+                ("/api/inbox/inbox-free", "/api/inbox/missing-2616"),
             ] {
                 let (status, _, raw) = fx.get(token, hidden).await;
                 let (missing_status, _, missing_raw) = fx.get(token, missing).await;
@@ -6184,9 +6213,18 @@ async fn scoped_phone_uses_projectless_resources_and_loses_only_their_foreign_it
                     token_problems.push(format!("{token} {hidden}: {status} {raw:.300}"));
                 }
             }
+            let (_, snap_raw_val, snap_raw) = fx.get(token, "/api/snapshot").await;
+            let (_, inbox_val, inbox_raw) = fx.get(token, "/api/inbox").await;
+            if snap_raw.contains("\"inbox-free\"") == restricted
+                || inbox_raw.contains("\"inbox-free\"") == restricted
+            {
+                token_problems.push(format!(
+                    "{token} inbox-free visibility mismatch: {snap_raw_val} {inbox_val}"
+                ));
+            }
             let (_, counts, raw) = fx.get(token, "/api/inbox/counts").await;
             let (_, activity, _) = fx.get(token, "/api/activity").await;
-            let expected = if restricted { 2 } else { 4 };
+            let expected = if restricted { 1 } else { 4 };
             if counts["open"] != expected || activity["inbox"] != expected {
                 token_problems.push(format!("{token} inbox counts: {raw} {activity}"));
             }
@@ -6830,7 +6868,27 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
         async move { send_json(port, token, "POST", &path, Some(&body)).await }
     };
     let foreign = "inbox-bravosecret";
-    let foreign_before = (inbox_row(&db, foreign), inbox_events(&db, foreign));
+    let empty_project = "inbox-empty";
+    let null_alpha_session = "inbox-null-alpha-sess";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, project_id, created_at, updated_at) \
+             VALUES (?1, 'info', 'open', 'normal', 'needs_you', 'empty', '', ?2, ?2)",
+            [empty_project, SEED_NOW],
+        )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, project_id, session_id, created_at, updated_at) \
+             VALUES (?1, 'info', 'open', 'normal', 'needs_you', 'null-alpha', NULL, ?2, ?3, ?3)",
+            [null_alpha_session, fx.alpha_session.as_str(), SEED_NOW],
+        )?;
+        Ok(())
+    })
+    .expect("seed projectless inbox rows");
+    let hidden_ids = [foreign, "inbox-free", empty_project, null_alpha_session];
+    let hidden_before: Vec<_> = hidden_ids
+        .iter()
+        .map(|id| (id, inbox_row(&db, id), inbox_events(&db, id)))
+        .collect();
     let mut problems = Vec::new();
     for (token, scope, projects) in restricted_phones() {
         if scope == "mobile:readonly" {
@@ -6847,43 +6905,60 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
             assert_eq!(inbox_row(&db, "inbox-alpha"), before);
             continue;
         }
-        for (action, body) in [
-            ("resolve", json!({})),
-            ("resolve", json!({"status": "dismissed", "note": "x"})),
-            ("retry", json!({})),
-        ] {
-            let context = format!("{projects:?} {action} {body}");
-            let (status, _, raw) = post(
-                token,
-                format!("/api/inbox/{foreign}/{action}"),
-                body.clone(),
-            )
-            .await;
-            let (missing_status, missing, missing_raw) = post(
-                token,
-                format!("/api/inbox/missing-2616/{action}"),
-                body.clone(),
-            )
-            .await;
+        for hidden in hidden_ids {
+            let (status, _, raw) = fx.get(token, &format!("/api/inbox/{hidden}")).await;
+            let (missing_status, missing, missing_raw) =
+                fx.get(token, "/api/inbox/missing-2616").await;
             assert_eq!(
                 missing_status,
                 StatusCode::NOT_FOUND,
-                "{context}: {missing_raw}"
+                "{projects:?} GET {hidden}: {missing_raw}"
             );
             assert_eq!(
                 missing["error"]["code"], "inbox_item_not_found",
-                "{context}"
+                "{projects:?} GET {hidden}: {missing_raw}"
             );
             if status != missing_status
-                || raw.replace(foreign, "") != missing_raw.replace("missing-2616", "")
+                || raw.replace(hidden, "") != missing_raw.replace("missing-2616", "")
             {
                 problems.push(format!(
-                    "{context}: {status} {raw} != {missing_status} {missing_raw}"
+                    "{projects:?} GET {hidden}: {status} {raw} != {missing_status} {missing_raw}"
                 ));
+            }
+            for (action, body) in [
+                ("resolve", json!({})),
+                ("resolve", json!({"status": "dismissed", "note": "x"})),
+                ("retry", json!({})),
+            ] {
+                let context = format!("{projects:?} {hidden} {action} {body}");
+                let (status, _, raw) =
+                    post(token, format!("/api/inbox/{hidden}/{action}"), body.clone()).await;
+                let (missing_status, missing, missing_raw) = post(
+                    token,
+                    format!("/api/inbox/missing-2616/{action}"),
+                    body.clone(),
+                )
+                .await;
+                assert_eq!(
+                    missing_status,
+                    StatusCode::NOT_FOUND,
+                    "{context}: {missing_raw}"
+                );
+                assert_eq!(
+                    missing["error"]["code"], "inbox_item_not_found",
+                    "{context}"
+                );
+                if status != missing_status
+                    || raw.replace(hidden, "") != missing_raw.replace("missing-2616", "")
+                {
+                    problems.push(format!(
+                        "{context}: {status} {raw} != {missing_status} {missing_raw}"
+                    ));
+                }
             }
         }
         let mut invalid = Vec::new();
-        for id in [foreign, "missing-2616", "inbox-alpha"] {
+        for id in [foreign, "inbox-free", "missing-2616", "inbox-alpha"] {
             let (status, _, raw) = post(
                 token,
                 format!("/api/inbox/{id}/resolve"),
@@ -6899,22 +6974,32 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
         );
         for (action, target) in [("dismiss", "dismissed"), ("restore", "open")] {
             let path = format!("/api/inbox/{action}");
-            for body in [json!({"id": foreign}), json!({"ids": [foreign]})] {
-                let (status, _, raw) = post(token, path.clone(), body.clone()).await;
-                let (missing_status, _, missing_raw) =
-                    post(token, path.clone(), json!({"ids": ["missing-2616"]})).await;
-                assert_eq!(missing_status, StatusCode::OK, "{missing_raw}");
-                if (status, &raw) != (missing_status, &missing_raw) {
-                    problems.push(format!(
-                        "{projects:?} {action} {body}: {raw} != {missing_raw}"
-                    ));
+            for hidden in hidden_ids {
+                for body in [json!({"id": hidden}), json!({"ids": [hidden]})] {
+                    let (status, _, raw) = post(token, path.clone(), body.clone()).await;
+                    let (missing_status, _, missing_raw) =
+                        post(token, path.clone(), json!({"ids": ["missing-2616"]})).await;
+                    assert_eq!(missing_status, StatusCode::OK, "{missing_raw}");
+                    if (status, &raw) != (missing_status, &missing_raw) {
+                        problems.push(format!(
+                            "{projects:?} {action} {body}: {raw} != {missing_raw}"
+                        ));
+                    }
                 }
             }
             let seen = inbox_events(&db, "inbox-alpha");
-            let mixed = json!({"id": "inbox-alpha", "ids": [foreign, "missing-2616"]});
+            let mixed = json!({
+                "id": "inbox-alpha",
+                "ids": [foreign, "inbox-free", empty_project, null_alpha_session, "missing-2616"]
+            });
             let (status, reply, raw) = post(token, path.clone(), mixed).await;
             assert_eq!(status, StatusCode::OK, "{projects:?} {action}: {raw}");
-            if reply["updated"] != 1 || raw.contains("bravosecret") {
+            if reply["updated"] != 1
+                || raw.contains("bravosecret")
+                || raw.contains("inbox-free")
+                || raw.contains(empty_project)
+                || raw.contains(null_alpha_session)
+            {
                 problems.push(format!("{projects:?} mixed {action}: {raw}"));
             }
             assert_eq!(inbox_row(&db, "inbox-alpha")["status"], target, "{action}");
@@ -6937,25 +7022,6 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
         assert_eq!(status, StatusCode::OK, "{projects:?}: {raw}");
         assert_eq!(item["status"], "open", "{raw}");
         assert_eq!(inbox_row(&db, "inbox-alpha")["attempts"], attempts + 1);
-
-        let (status, _, raw) = fx.get(token, "/api/inbox/inbox-free").await;
-        assert_eq!(status, StatusCode::OK, "{projects:?}: {raw}");
-        let (status, reply, raw) = post(
-            token,
-            "/api/inbox/dismiss".to_string(),
-            json!({"ids": ["inbox-free"]}),
-        )
-        .await;
-        assert_eq!(
-            (status, &reply["updated"]),
-            (StatusCode::OK, &json!(1)),
-            "{raw}"
-        );
-        for action in ["resolve", "retry"] {
-            let (status, _, raw) =
-                post(token, format!("/api/inbox/inbox-free/{action}"), json!({})).await;
-            assert_eq!(status, StatusCode::OK, "{projects:?} {action}: {raw}");
-        }
 
         for action in ["resolve", "retry"] {
             let mut replies = Vec::new();
@@ -6987,43 +7053,47 @@ async fn scoped_phone_inbox_writes_treat_foreign_items_as_missing() {
             );
         }
     }
-    if (inbox_row(&db, foreign), inbox_events(&db, foreign)) != foreign_before {
+    let hidden_after: Vec<_> = hidden_ids
+        .iter()
+        .map(|id| (id, inbox_row(&db, id), inbox_events(&db, id)))
+        .collect();
+    if hidden_after != hidden_before {
         problems.push(format!(
-            "a restricted phone changed {foreign}: {} with {} events",
-            inbox_row(&db, foreign),
-            inbox_events(&db, foreign)
+            "a restricted phone changed hidden inbox rows: {hidden_after:?} != {hidden_before:?}"
         ));
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 
     for token in [UNRESTRICTED_PHONE, TEST_TOKEN] {
-        for (path, body, status_after) in [
-            (
-                "/api/inbox/dismiss".to_string(),
-                json!({"ids": [foreign]}),
-                "dismissed",
-            ),
-            (
-                "/api/inbox/restore".to_string(),
-                json!({"ids": [foreign]}),
-                "open",
-            ),
-            (
-                format!("/api/inbox/{foreign}/resolve"),
-                json!({}),
-                "resolved",
-            ),
-            (format!("/api/inbox/{foreign}/retry"), json!({}), "open"),
-        ] {
-            let seen = inbox_events(&db, foreign);
-            let (status, _, raw) = post(token, path.clone(), body).await;
-            assert_eq!(status, StatusCode::OK, "{token} {path}: {raw}");
-            assert_eq!(
-                inbox_row(&db, foreign)["status"],
-                status_after,
-                "{token} {path}"
-            );
-            assert!(inbox_events(&db, foreign) > seen, "{token} {path}");
+        let (miss_status, miss_body, miss_raw) = fx.get(token, "/api/inbox/missing-2616").await;
+        assert_eq!(miss_status, StatusCode::NOT_FOUND, "{token}: {miss_raw}");
+        assert_eq!(
+            miss_body["error"]["code"], "inbox_not_found",
+            "{token}: {miss_raw}"
+        );
+        for id in [foreign, "inbox-free", empty_project, null_alpha_session] {
+            let (status, _, raw) = fx.get(token, &format!("/api/inbox/{id}")).await;
+            assert_eq!(status, StatusCode::OK, "{token} GET {id}: {raw}");
+            for (path, body, status_after) in [
+                (
+                    "/api/inbox/dismiss".to_string(),
+                    json!({"ids": [id]}),
+                    "dismissed",
+                ),
+                (
+                    "/api/inbox/restore".to_string(),
+                    json!({"ids": [id]}),
+                    "open",
+                ),
+                (format!("/api/inbox/{id}/resolve"), json!({}), "resolved"),
+                (format!("/api/inbox/{id}/retry"), json!({}), "open"),
+            ] {
+                let seen = inbox_events(&db, id);
+                let (status, _, raw) = post(token, path.clone(), body).await;
+                assert_eq!(status, StatusCode::OK, "{token} {path}: {raw}");
+                assert_eq!(inbox_row(&db, id)["status"], status_after, "{token} {path}");
+                assert!(inbox_events(&db, id) > seen, "{token} {path}");
+            }
         }
     }
     fx.stop().await;
@@ -10211,4 +10281,457 @@ async fn approved_realtime_events_respect_owner_and_project_ws_boundaries() {
         );
     }
     fx.stop().await;
+}
+
+async fn cd_g6_send_method_with_bearer(
+    port: u16,
+    method: &str,
+    path_and_query: &str,
+    bearer: Option<&str>,
+) -> (StatusCode, Vec<(String, String)>, Vec<u8>) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path_and_query)
+        .header("host", format!("127.0.0.1:{port}"));
+    if let Some(token) = bearer {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let req = builder
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .expect("build req");
+    let resp = sender.send_request(req).await.expect("send req");
+    let status = resp.status();
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes()
+        .to_vec();
+    (status, headers, body)
+}
+
+async fn cd_g6_send_get_with_etag(
+    port: u16,
+    path_and_query: &str,
+    bearer: &str,
+    if_none_match: &str,
+) -> StatusCode {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(path_and_query)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("if-none-match", if_none_match)
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .expect("build req");
+    sender.send_request(req).await.expect("send req").status()
+}
+
+struct CdG6ChildProcessGuard(tokio::process::Child);
+
+impl Drop for CdG6ChildProcessGuard {
+    fn drop(&mut self) {
+        let _ = self.0.start_kill();
+    }
+}
+
+#[tokio::test]
+async fn cd_g6_turn_timing_and_readonly_harness_diagnostics_enforce_scope_and_kill_switch() {
+    use af_desk_server::routes_batch2::{
+        PairExchangeInput, QaNodeGrantScope, SCOPE_MOBILE_READONLY, SCOPE_MOBILE_STANDARD,
+        SCOPE_QA_NODE,
+    };
+
+    let root = temp_dir("cd-g6");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let proj_dir = root.join("proj");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj");
+
+    let cfg = test_config("cd-g6", 0, lock_dir, data_dir.clone());
+    let server = af_desk_server::server::spawn_server_with_isolated_discovery(
+        cfg,
+        root.join("home"),
+        root.join("bin"),
+        true,
+    )
+    .await
+    .expect("spawn test server");
+    let port = server.port();
+    let state = server.state();
+    let db = state.db.as_ref().expect("db handle");
+    let proj_str = proj_dir.display().to_string();
+    let queued_at = "2026-12-27T00:00:00Z";
+    let exec_started_at = "2026-12-27T00:55:00Z";
+    let exec_started_ms = chrono::DateTime::parse_from_rfc3339(exec_started_at)
+        .expect("parse exec started")
+        .timestamp_millis();
+    let provider_id = af_desk_server::providers::SupportedProvider::ALL[0].id();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+             VALUES ('p1', 'local', 'Demo', 'demo', ?1, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+            [&proj_str],
+        )?;
+        conn.execute(
+            "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+             VALUES ('s1', 'p1', 'agent', '{\"kind\":\"human\"}', 'TimingCheck', 'wk1', '{\"kind\":\"repo\"}', ?2, 'assisted', 'running', ?1, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+            af_desk_db::rusqlite::params![&proj_str, provider_id],
+        )?;
+        conn.execute(
+            "INSERT INTO threads (session_id, id, created_at) VALUES ('s1', 'th1', '2026-12-27T00:00:00Z')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES ('s1', 'tu1', 'th1', 'running', ?1)",
+            [queued_at],
+        )?;
+        conn.execute(
+            "INSERT INTO events (session_id, type, payload, ts) VALUES ('s1', 'agent.turn.started', ?1, ?2)",
+            [
+                serde_json::json!({
+                    "type": "turn.started",
+                    "sessionId": "s1",
+                    "threadId": "th1",
+                    "turnId": "tu1",
+                    "turn": { "id": "tu1", "startedAt": exec_started_at }
+                })
+                .to_string(),
+                exec_started_at.to_string(),
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed active turn");
+
+    let counts_before: (i64, i64, i64) = db
+        .with_conn(|conn| {
+            Ok((
+                conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?,
+            ))
+        })
+        .expect("counts before");
+
+    let (st_unauth, _, _) =
+        cd_g6_send_method_with_bearer(port, "GET", "/api/diagnostics/harness", None).await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let host_authority = format!("127.0.0.1:{port}");
+    for scope in [SCOPE_MOBILE_READONLY, SCOPE_MOBILE_STANDARD, SCOPE_QA_NODE] {
+        let qa_grant = if scope == SCOPE_QA_NODE {
+            QaNodeGrantScope {
+                node_id: Some("qa-node-1".to_string()),
+                ..QaNodeGrantScope::default()
+            }
+        } else {
+            QaNodeGrantScope::default()
+        };
+        let code = state.batch2_state.issue_pair_code_with_qa_grant(
+            host_authority.clone(),
+            "env-test".to_string(),
+            scope.to_string(),
+            qa_grant,
+        );
+        let exchanged = state
+            .batch2_state
+            .exchange_pair_code(PairExchangeInput {
+                code: code.code,
+                device_name: "Device".to_string(),
+                platform: Some("ios".to_string()),
+                requested_scope: Some(scope.to_string()),
+                env: Some("env-test".to_string()),
+                host: Some(host_authority.clone()),
+                biometric_public_key: None,
+                node_id: (scope == SCOPE_QA_NODE).then(|| "qa-node-1".to_string()),
+                requested_project_ids: None,
+                requested_platforms: None,
+            })
+            .expect("exchange pair code");
+        for method in ["GET", "HEAD"] {
+            let (st_denied, _, body_denied) = cd_g6_send_method_with_bearer(
+                port,
+                method,
+                "/api/diagnostics/harness",
+                Some(&exchanged.session_token),
+            )
+            .await;
+            assert_eq!(
+                st_denied,
+                StatusCode::FORBIDDEN,
+                "method={method} scope={scope} body={}",
+                String::from_utf8_lossy(&body_denied)
+            );
+        }
+    }
+
+    let (st_head, head_headers, head_body) =
+        cd_g6_send_method_with_bearer(port, "HEAD", "/api/diagnostics/harness", Some(TEST_TOKEN))
+            .await;
+    assert_eq!(st_head, StatusCode::OK);
+    assert!(head_body.is_empty());
+    assert!(
+        head_headers
+            .iter()
+            .any(|(k, v)| k == "cache-control" && v.contains("no-store"))
+    );
+
+    let (st_diag, diag_headers, diag_body) =
+        cd_g6_send_method_with_bearer(port, "GET", "/api/diagnostics/harness", Some(TEST_TOKEN))
+            .await;
+    assert_eq!(
+        st_diag,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&diag_body)
+    );
+    assert!(
+        diag_headers
+            .iter()
+            .any(|(k, v)| k == "cache-control" && v.contains("no-store"))
+    );
+    let diag_text = String::from_utf8_lossy(&diag_body);
+    assert!(!diag_text.contains(TEST_TOKEN));
+    assert!(!diag_text.contains(&data_dir.display().to_string()));
+    let diag: Value = serde_json::from_slice(&diag_body).expect("diag json");
+    assert_eq!(diag["schema"], "afdesk.harness-diagnostics.v1");
+    assert_eq!(diag["readOnly"], true);
+    assert_eq!(diag["isRunDoneTruth"], false);
+    assert_eq!(diag["classBDisabled"], false);
+    assert_eq!(
+        diag["storage"]["diskLowThresholdBytes"],
+        2 * 1024 * 1024 * 1024_u64
+    );
+    assert_eq!(diag["turnBudget"]["turnTimingEnabled"], true);
+    assert_eq!(diag["turnBudget"]["activeTurnCount"], 1);
+    assert_eq!(diag["turnBudget"]["activeTurns"][0]["turnId"], "tu1");
+    assert_eq!(
+        diag["turnBudget"]["activeTurns"][0]["timing"]["startedAtMs"],
+        exec_started_ms
+    );
+    assert_eq!(
+        diag["turnBudget"]["activeTurns"][0]["timing"]["startedAtSource"],
+        "agent.turn.started"
+    );
+    assert_eq!(
+        diag["turnBudget"]["activeTurns"][0]["timing"]["isRunDoneTruth"],
+        false
+    );
+    let expected_providers: Vec<&str> = af_desk_server::providers::SupportedProvider::ALL
+        .into_iter()
+        .map(|p| p.descriptor().id)
+        .collect();
+    let actual_providers: Vec<&str> = diag["providers"]
+        .as_array()
+        .expect("providers array")
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    assert_eq!(actual_providers, expected_providers);
+
+    let (st_det, det_headers, det_body) =
+        cd_g6_send_method_with_bearer(port, "GET", "/api/sessions/s1", Some(TEST_TOKEN)).await;
+    assert_eq!(st_det, StatusCode::OK);
+    let etag = det_headers
+        .iter()
+        .find(|(k, _)| k == "etag")
+        .map(|(_, v)| v.clone())
+        .expect("session detail must preserve ETag");
+    assert_eq!(
+        cd_g6_send_get_with_etag(port, "/api/sessions/s1", TEST_TOKEN, &etag).await,
+        StatusCode::NOT_MODIFIED
+    );
+    let detail_payload: Value = serde_json::from_slice(&det_body).expect("detail payload");
+    let detail_timing = &detail_payload["turnTiming"];
+    assert_eq!(detail_timing["turnId"], "tu1");
+    assert_eq!(detail_timing["startedAtMs"], exec_started_ms);
+    assert_eq!(detail_timing["startedAtSource"], "agent.turn.started");
+    assert_eq!(detail_timing["isRunDoneTruth"], false);
+    assert!(detail_timing["budgetMs"].as_u64().unwrap_or(0) > 0);
+    assert!(detail_timing["inactivityBudgetMs"].as_u64().unwrap_or(0) > 0);
+    assert!(detail_timing.get("elapsedMs").is_none());
+    assert!(detail_timing.get("remainingMs").is_none());
+    assert!(detail_timing.get("nearingBudget").is_none());
+
+    let (st_snap, _, snap_body) =
+        cd_g6_send_method_with_bearer(port, "GET", "/api/sessions/s1/snapshot", Some(TEST_TOKEN))
+            .await;
+    assert_eq!(st_snap, StatusCode::OK);
+    let snap_payload: Value = serde_json::from_slice(&snap_body).expect("snap payload");
+    let snap_timing = &snap_payload["turnTiming"];
+    assert_eq!(snap_timing["turnId"], "tu1");
+    assert_eq!(snap_timing["startedAtMs"], exec_started_ms);
+    assert!(snap_timing.get("elapsedMs").is_none());
+    assert!(snap_timing.get("remainingMs").is_none());
+    assert!(snap_timing.get("nearingBudget").is_none());
+
+    let counts_after: (i64, i64, i64) = db
+        .with_conn(|conn| {
+            Ok((
+                conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM turns", [], |r| r.get(0))?,
+                conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?,
+            ))
+        })
+        .expect("counts after");
+    assert_eq!(counts_before, counts_after);
+
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cd_g6_class_b_off_subprocess_omits_turn_timing_and_reports_disabled() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let root = temp_dir("cd-g6-off");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = root.join("home");
+    let proj_dir = root.join("proj");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj");
+    let token_path = root.join("token.txt");
+    fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
+
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    cmd.env("HOME", &home_dir)
+        .env("AFDESK_B_OFF", "1")
+        .env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .env_remove("AF_BIN")
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().expect("token path"),
+            "--lock-home",
+            lock_dir.to_str().expect("lock path"),
+            "--data-dir",
+            data_dir.to_str().expect("data path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut guard = CdG6ChildProcessGuard(cmd.spawn().expect("spawn server"));
+    let stdout = guard.0.stdout.take().expect("stdout");
+    let mut line = String::new();
+    let read_res = tokio::time::timeout(
+        Duration::from_secs(10),
+        BufReader::new(stdout).read_line(&mut line),
+    )
+    .await
+    .expect("ready line timeout")
+    .expect("read ready");
+    assert!(read_res > 0, "af-desk-server exited before ready line");
+    let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+    let port = ready["port"].as_u64().expect("port") as u16;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+            drop(stream);
+            if cd_g6_send_method_with_bearer(port, "GET", "/api/health", None)
+                .await
+                .0
+                == StatusCode::OK
+            {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "server unhealthy");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let db_path = data_dir.join("agentflow.db");
+    let conn = af_desk_db::rusqlite::Connection::open(&db_path).expect("open db");
+    let proj_str = proj_dir.display().to_string();
+    let started_at = chrono::Utc::now().to_rfc3339();
+    let provider_id = af_desk_server::providers::SupportedProvider::ALL[0].id();
+    conn.execute(
+        "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+         VALUES ('p1', 'local', 'Demo', 'demo', ?1, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+        [&proj_str],
+    )
+    .expect("seed project");
+    conn.execute(
+        "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+         VALUES ('s1', 'p1', 'agent', '{\"kind\":\"human\"}', 'OffCheck', 'wk1', '{\"kind\":\"repo\"}', ?2, 'assisted', 'running', ?1, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+        af_desk_db::rusqlite::params![&proj_str, provider_id],
+    )
+    .expect("seed session");
+    conn.execute(
+        "INSERT INTO threads (session_id, id, created_at) VALUES ('s1', 'th1', '2026-12-27T00:00:00Z')",
+        [],
+    )
+    .expect("seed thread");
+    conn.execute(
+        "INSERT INTO turns (session_id, id, thread_id, status, started_at) VALUES ('s1', 'tu1', 'th1', 'running', ?1)",
+        [&started_at],
+    )
+    .expect("seed turn");
+    drop(conn);
+
+    let (st_diag, _, body_diag) =
+        cd_g6_send_method_with_bearer(port, "GET", "/api/diagnostics/harness", Some(TEST_TOKEN))
+            .await;
+    assert_eq!(st_diag, StatusCode::OK);
+    let diag: Value = serde_json::from_slice(&body_diag).expect("diag json");
+    assert_eq!(diag["classBDisabled"], true);
+    assert_eq!(diag["turnBudget"]["turnTimingEnabled"], false);
+    assert_eq!(diag["turnBudget"]["activeTurnCount"], 0);
+    assert_eq!(diag["turnBudget"]["activeTurns"], serde_json::json!([]));
+
+    for session_route in ["/api/sessions/s1", "/api/sessions/s1/snapshot"] {
+        let (st, _, body) =
+            cd_g6_send_method_with_bearer(port, "GET", session_route, Some(TEST_TOKEN)).await;
+        assert_eq!(st, StatusCode::OK, "{session_route}");
+        let payload: Value = serde_json::from_slice(&body).expect("session json");
+        assert!(payload.get("turnTiming").is_none(), "{session_route}");
+    }
+
+    let _ = guard.0.kill().await;
+    let _ = guard.0.wait().await;
+    let _ = fs::remove_dir_all(&root);
 }

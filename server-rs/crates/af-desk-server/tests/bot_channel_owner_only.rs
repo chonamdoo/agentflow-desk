@@ -101,6 +101,7 @@ async fn bot_channel_binding_enforces_owner_only_for_subscription_bots_and_defau
         instance_id: "inst-p5".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -617,6 +618,7 @@ async fn bot_channel_binding_rejects_open_chat_for_direct_api_bot_over_http() {
         instance_id: "inst-p5-direct".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -740,6 +742,7 @@ async fn binding_a_missing_connector_or_bot_is_refused_with_a_reason_and_saves_n
         instance_id: "inst-p5-missing".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -865,6 +868,7 @@ async fn owner_only_rejections_leave_bindings_untouched_over_http() {
         instance_id: "inst-p5-atomic".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -1132,6 +1136,7 @@ async fn corrupt_subagent_and_legacy_bot_pref_report_bot_id_and_status_over_http
         instance_id: "inst-p5-corrupt-diag".to_string(),
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };

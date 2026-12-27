@@ -1401,6 +1401,16 @@ pub async fn try_handle_batch3_with_headers(
     if let Some(resp) = skill_script_approvals::refuse_out_of_scope(method, trimmed, ctx).await {
         return Some(resp);
     }
+    if (trimmed == "/bots/knowledge-folders" || trimmed.starts_with("/bots/knowledge-folders/"))
+        && let Some(resp) = crate::bot_knowledge_folder::handle_registry_route(
+            method,
+            trimmed.strip_prefix("/bots").unwrap_or(trimmed),
+            ctx,
+        )
+        .await
+    {
+        return Some(resp);
+    }
     if let Some(resp) = bot_approvals::try_handle(method, trimmed, ctx).await {
         return Some(resp);
     }

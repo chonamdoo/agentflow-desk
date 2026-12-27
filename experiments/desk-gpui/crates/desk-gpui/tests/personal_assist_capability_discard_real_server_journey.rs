@@ -220,6 +220,7 @@ fn available_reply_style_caps() -> Capabilities {
     let mut caps = Capabilities {
         schema: CAPABILITIES_SCHEMA,
         items: Default::default(),
+        ..Default::default()
     };
     caps.items.insert(
         CapabilityId::PersonalAssistReplyStyle.id().to_string(),

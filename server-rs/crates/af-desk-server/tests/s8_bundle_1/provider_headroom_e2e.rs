@@ -80,6 +80,7 @@ fn test_config(root: &TempRoot) -> Config {
         allowed_origins: Vec::new(),
         instance_id: "inst-headroom-test".to_string(),
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     }

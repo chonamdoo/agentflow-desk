@@ -123,6 +123,7 @@ fn all_available_capabilities() -> Capabilities {
             .iter()
             .map(|id| (id.id().to_string(), CapabilityState::Available))
             .collect(),
+        ..Default::default()
     }
 }
 

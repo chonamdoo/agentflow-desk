@@ -1214,6 +1214,7 @@ mod tests {
         Capabilities {
             schema: CAPABILITIES_SCHEMA,
             items,
+            ..Default::default()
         }
     }
 

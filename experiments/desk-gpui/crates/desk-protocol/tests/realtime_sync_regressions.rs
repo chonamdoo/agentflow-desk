@@ -552,6 +552,7 @@ async fn replace_snapshot_for_epoch_updates_capabilities_below_last_seq_and_bloc
                 reason: CapabilityUnavailableReason::Disabled,
             },
         )]),
+        ..Default::default()
     };
     let available_caps = Capabilities {
         schema: CAPABILITIES_SCHEMA,
@@ -559,6 +560,7 @@ async fn replace_snapshot_for_epoch_updates_capabilities_below_last_seq_and_bloc
             CapabilityId::PersonalAssistReplyStyle.id().to_string(),
             CapabilityState::Available,
         )]),
+        ..Default::default()
     };
 
     let mut initial = sample_snapshot(10, "gpt-5.0-old", false);

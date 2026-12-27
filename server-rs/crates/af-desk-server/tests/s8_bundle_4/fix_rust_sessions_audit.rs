@@ -225,6 +225,7 @@ async fn spawn_test_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningSer
             instance_id: "audit-test".to_string(),
             attach_port: None,
             headless_host: true,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         },

@@ -88,6 +88,7 @@ pub(super) fn all_available_caps() -> Capabilities {
             .iter()
             .map(|id| (id.id().to_string(), CapabilityState::Available))
             .collect(),
+        ..Default::default()
     }
 }
 

@@ -44,6 +44,7 @@ fn test_config(root: &Path, token: &str) -> Config {
         version: "0.2.0-test".to_string(),
         instance_id: "vision-occ-inst".to_string(),
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
         attach_port: None,

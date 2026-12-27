@@ -1319,7 +1319,7 @@ pub const AUTOMATION_RUN_PROJECTS_SQL: &str = "\
     ) owner WHERE TRIM(owner.id) != ''";
 
 pub use af_desk_db_core::{
-    BUDGET_ALERT_SQL, allowed_projects_param, bot_in_allowed_projects, in_allowed_projects,
+    allowed_projects_param, bot_in_allowed_projects, in_allowed_projects,
     inbox_in_allowed_projects, listed_in_param, row_or_session_in_allowed_projects,
     row_or_session_project, session_in_allowed_projects,
 };

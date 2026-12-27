@@ -66,6 +66,7 @@ impl ProviderPolicyFx {
             instance_id: "n02-contract-replay".into(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };

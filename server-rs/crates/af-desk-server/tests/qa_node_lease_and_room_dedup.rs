@@ -115,6 +115,7 @@ async fn spawn_test_server(
         host_mode: HostMode::Normal,
         attach_port: None,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: "inst-qa-core".to_string(),
         legacy_upstream: None,
         shadow_log: None,

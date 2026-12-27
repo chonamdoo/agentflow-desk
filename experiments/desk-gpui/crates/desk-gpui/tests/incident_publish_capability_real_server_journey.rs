@@ -425,6 +425,7 @@ async fn verify_connection_reset_and_server_switch(
             CapabilityId::AfIncidentPublish.id().to_string(),
             CapabilityState::Available,
         )]),
+        ..Default::default()
     };
 
     pane.update(cx, |p, _, cx| {

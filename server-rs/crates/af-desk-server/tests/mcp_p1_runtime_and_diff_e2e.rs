@@ -73,6 +73,7 @@ impl TestServer {
             host_mode: HostMode::Normal,
             attach_port: None,
             headless_host: true,
+            enable_ssh_attach: false,
             instance_id: format!("inst-mcp-p1-{label}"),
             legacy_upstream: None,
             shadow_log: None,
@@ -1161,7 +1162,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'{{"error":"unauthorized"}}')
             return
         method = req.get("method")
-        if method == "initialize":
+        if method == "notifications/initialized":
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif method == "initialize":
             body = json.dumps({{
                 "jsonrpc": "2.0",
                 "id": req.get("id", 1),
@@ -1341,18 +1346,28 @@ srv.serve_forever()
         serde_json::from_str(&fs::read_to_string(&history_path).expect("read history"))
             .expect("parse history");
     let arr = recorded.as_array().expect("history array");
-    assert_eq!(arr.len(), 2, "expected initialize + tools/list: {recorded}");
+    assert_eq!(
+        arr.len(),
+        3,
+        "expected initialize + notifications/initialized + tools/list: {recorded}"
+    );
     assert_eq!(arr[0]["method"], "initialize");
     assert_eq!(
         arr[0]["authorization"],
         "Bearer synthetic-https-token-987654"
     );
-    assert_eq!(arr[1]["method"], "tools/list");
+    assert_eq!(arr[1]["method"], "notifications/initialized");
     assert_eq!(
         arr[1]["authorization"],
         "Bearer synthetic-https-token-987654"
     );
     assert_eq!(arr[1]["sessionId"], "tls-sess-100");
+    assert_eq!(arr[2]["method"], "tools/list");
+    assert_eq!(
+        arr[2]["authorization"],
+        "Bearer synthetic-https-token-987654"
+    );
+    assert_eq!(arr[2]["sessionId"], "tls-sess-100");
 
     let (ssrf_st, ssrf_body) = send_req(
         Method::POST,

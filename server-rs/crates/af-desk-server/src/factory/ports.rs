@@ -6,7 +6,7 @@ use std::pin::Pin;
 
 use af_factory_core::{
     AbortCause, BoardRunObs, CiSnapshot, InboxKind, InboxPriority, IssueRef, LocalDay, PrRef,
-    RunDesired, Timestamp, WaitingKind, WorkflowRun,
+    ReviseFeedback, RunDesired, Timestamp, WaitingKind, WorkflowRun,
 };
 #[cfg(test)]
 use af_factory_core::{BoardRunCheck, PrObs};
@@ -511,6 +511,8 @@ pub struct StartRequest {
     pub composition: Option<String>,
     #[serde(default)]
     pub protected_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revise_feedback: Option<ReviseFeedback>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

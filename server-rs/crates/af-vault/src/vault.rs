@@ -127,6 +127,24 @@ pub struct SecretVault {
     state: Mutex<VaultState>,
 }
 
+pub enum CompareReplaceOutcome {
+    UpdatedPersisted(SecretUndo),
+    UpdatedMemory(SecretUndo),
+    UpdatedMemoryFallback(SecretUndo),
+    ConflictOrMissing,
+}
+
+impl std::fmt::Debug for CompareReplaceOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UpdatedPersisted(_) => f.write_str("UpdatedPersisted([REDACTED])"),
+            Self::UpdatedMemory(_) => f.write_str("UpdatedMemory([REDACTED])"),
+            Self::UpdatedMemoryFallback(_) => f.write_str("UpdatedMemoryFallback([REDACTED])"),
+            Self::ConflictOrMissing => f.write_str("ConflictOrMissing"),
+        }
+    }
+}
+
 impl SecretVault {
     /// Creates a production vault backed by OS protected storage and optional `AFDESK_VAULT_KEY`.
     pub fn new_production(data_dir: Option<PathBuf>) -> Self {
@@ -446,6 +464,54 @@ impl SecretVault {
             .memory
             .insert(key.to_string(), Zeroizing::new(trimmed.to_string()));
         Ok(record_undo(&mut guard, key, previous_memory, previous_disk))
+    }
+
+    pub fn compare_and_replace_with_memory_fallback(
+        &self,
+        key: &str,
+        expected: &str,
+        value: &str,
+    ) -> Result<CompareReplaceOutcome, VaultError> {
+        if !is_valid_secret_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(VaultError::EmptySecretValue);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.memory.get(key).map(|v| v.as_str()) != Some(expected) {
+            return Ok(CompareReplaceOutcome::ConflictOrMissing);
+        }
+        let next_value = Zeroizing::new(trimmed.to_string());
+        let previous_memory = guard.memory.get(key).cloned();
+        let previous_disk = guard.persisted.get(key).cloned();
+        if guard.persisted.contains_key(key) {
+            let persisted_result = (|| -> Result<(), VaultError> {
+                let path = self.vault_path.as_ref().ok_or_else(|| {
+                    VaultError::ProtectedStorageUnavailable("Missing directory".into())
+                })?;
+                let master_key = match self.current_file_key(&mut guard)? {
+                    Some((master_key, _)) => master_key,
+                    None => self.resolver.load_existing()?.0,
+                };
+                let mut next = guard.persisted.clone();
+                next.insert(key.to_string(), next_value.clone());
+                write_encrypted_map(path, &master_key, &next)?;
+                guard.persisted = next;
+                Ok(())
+            })();
+            guard.memory.insert(key.to_string(), next_value);
+            let undo = record_undo(&mut guard, key, previous_memory, previous_disk);
+            return if persisted_result.is_ok() {
+                Ok(CompareReplaceOutcome::UpdatedPersisted(undo))
+            } else {
+                Ok(CompareReplaceOutcome::UpdatedMemoryFallback(undo))
+            };
+        }
+        guard.memory.insert(key.to_string(), next_value);
+        let undo = record_undo(&mut guard, key, previous_memory, previous_disk);
+        Ok(CompareReplaceOutcome::UpdatedMemory(undo))
     }
 
     pub fn forget_persisted(&self, key: &str) -> Result<Option<ForgottenSecret>, VaultError> {

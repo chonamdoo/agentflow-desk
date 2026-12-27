@@ -68,6 +68,7 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
         instance_id: format!("inst-proj-{}", uuid::Uuid::new_v4()),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     }

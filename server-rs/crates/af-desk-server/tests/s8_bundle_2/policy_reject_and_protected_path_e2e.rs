@@ -43,6 +43,7 @@ fn test_config_with_mode(data_dir: &Path, lock_dir: &Path, host_mode: HostMode) 
         version: "0.7.14-p7p8-e2e".to_string(),
         host_mode,
         headless_host: true,
+        enable_ssh_attach: false,
         instance_id: "inst-p7p8-e2e".to_string(),
         legacy_upstream: None,
         shadow_log: None,

@@ -76,6 +76,7 @@ fn make_config(
         version: "0.9.1-cd4".to_string(),
         host_mode,
         headless_host,
+        enable_ssh_attach: false,
         instance_id: instance_id.to_string(),
         legacy_upstream: None,
         shadow_log: None,
@@ -378,6 +379,115 @@ async fn attach_port_resolution_and_headless_gating() {
     .expect("spawn quarantine");
     assert_eq!(quarantine.ssh_attach_port(), None);
     quarantine.shutdown().await;
+
+    let mut non_headless_attach_cfg = make_config(
+        &root.join("d4"),
+        &root.join("l4"),
+        false,
+        HostMode::Normal,
+        "inst-non-headless-attach",
+        Some(0),
+        None,
+    );
+    non_headless_attach_cfg.enable_ssh_attach = true;
+    let non_headless_attach = spawn_server(non_headless_attach_cfg, None)
+        .await
+        .expect("spawn non-headless with enable_ssh_attach");
+    let attach_port = non_headless_attach
+        .ssh_attach_port()
+        .expect("ssh_attach_port active for non-headless enable_ssh_attach");
+    let attach_host = format!("127.0.0.1:{attach_port}");
+    let attach_origin = format!("http://127.0.0.1:{attach_port}");
+    let (_, _, _, cookie_pair) =
+        issue_and_exchange_attach(&non_headless_attach, &attach_host, &attach_origin).await;
+    for denied in ["/mcp", "/runner", "/api/secrets"] {
+        let resp = send_req(
+            attach_port,
+            "GET",
+            denied,
+            &[
+                ("host", &attach_host),
+                ("origin", &attach_origin),
+                ("cookie", &cookie_pair),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(
+            resp.status,
+            StatusCode::NOT_FOUND,
+            "expected 404 for {denied}"
+        );
+    }
+    let issue_on_attach = send_req(
+        attach_port,
+        "POST",
+        "/api/auth/device/issue",
+        &[
+            ("host", &attach_host),
+            ("origin", &attach_origin),
+            ("cookie", &cookie_pair),
+        ],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(issue_on_attach.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        issue_on_attach.json["error"]["code"],
+        "local_ingress_required"
+    );
+    let token_on_attach = send_req(
+        attach_port,
+        "GET",
+        "/api/snapshot",
+        &[
+            ("host", &attach_host),
+            ("origin", &attach_origin),
+            ("authorization", &local_auth),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(token_on_attach.status, StatusCode::UNAUTHORIZED);
+    let wrong_origin_resp = send_req(
+        attach_port,
+        "GET",
+        "/api/snapshot",
+        &[
+            ("host", &attach_host),
+            ("origin", "http://127.0.0.1:1"),
+            ("cookie", &cookie_pair),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(wrong_origin_resp.status, StatusCode::FORBIDDEN);
+    let caps_on_attach = send_req(
+        attach_port,
+        "GET",
+        "/api/snapshot",
+        &[
+            ("host", &attach_host),
+            ("origin", &attach_origin),
+            ("cookie", &cookie_pair),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(caps_on_attach.status, StatusCode::OK);
+    assert_eq!(
+        caps_on_attach.json["capabilities"]["sshAttachEnabled"],
+        true
+    );
+    assert_eq!(
+        caps_on_attach.json["capabilities"]["os"],
+        std::env::consts::OS
+    );
+    assert_eq!(
+        caps_on_attach.json["capabilities"]["arch"],
+        std::env::consts::ARCH
+    );
+    non_headless_attach.shutdown().await;
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -6118,6 +6118,7 @@ mod tests {
                 CapabilityId::AfStageModels.id().to_string(),
                 desk_protocol::CapabilityState::Available,
             )]),
+            ..Default::default()
         }));
 
         state.select_default_provider(Some("claude"));
@@ -6777,6 +6778,7 @@ routes:
                     },
                 ),
             ]),
+            ..Default::default()
         };
         state.set_capabilities(Some(disabled_caps));
         state.select_default_effort(Some("max".into()));
@@ -6800,6 +6802,7 @@ routes:
                     CapabilityState::Available,
                 ),
             ]),
+            ..Default::default()
         };
         state.set_capabilities(Some(enabled_caps));
         assert!(state.stage_models_available());
@@ -6901,6 +6904,7 @@ routes:
                     },
                 ),
             ]),
+            ..Default::default()
         };
         state.set_capabilities(Some(stage_on_effort_off));
 
@@ -7028,6 +7032,7 @@ routes:
                 CapabilityId::AfEffortMax.id().to_string(),
                 CapabilityState::Available,
             )]),
+            ..Default::default()
         };
         state.set_capabilities(Some(enabled_caps));
         state.reset_for_project(1, "p1".into(), "Demo".into());
@@ -7055,6 +7060,7 @@ routes:
                     reason: CapabilityUnavailableReason::Disabled,
                 },
             )]),
+            ..Default::default()
         };
         state.set_capabilities(Some(disabled_caps));
         state.reset_for_project(2, "p1".into(), "Demo".into());

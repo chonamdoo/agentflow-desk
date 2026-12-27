@@ -64,6 +64,7 @@ impl Harness {
             instance_id: "starter-issues-inst".to_string(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
@@ -653,6 +654,10 @@ async fn starter_issues_e2e_minimal_response_filtering_ranking_and_zero_side_eff
         last_request_id: None,
         protected_touched: false,
         retry_count: 0,
+        fix_attempts: 0,
+        revise_feedback: None,
+        previous_prs: Vec::new(),
+        previous_runs: Vec::new(),
         provider: None,
         spec_approval: Some(SpecApprovalRecord {
             state: SpecApprovalState::Approved,

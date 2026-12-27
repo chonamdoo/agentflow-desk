@@ -1020,6 +1020,7 @@ fn audit_other_modals(
                     )
                 })
                 .collect(),
+            ..Default::default()
         }));
         m.layout_probe = Some(Arc::clone(&af_wf_probe));
         m.review_approvals_probe = Some(Arc::clone(&af_wf_review_probe));
@@ -1047,6 +1048,7 @@ fn audit_other_modals(
                     )
                 })
                 .collect(),
+            ..Default::default()
         }));
         m.state.trigger_choice = WorkflowTriggerChoice::Schedule;
         m.state.steps = vec![
@@ -1706,6 +1708,7 @@ fn audit_provider_registry_variants(
                         )
                     })
                     .collect(),
+                ..Default::default()
             }));
             m.layout_probe = Some(Arc::clone(&af_wf_probe));
             m.state.set_registry(registry.clone());

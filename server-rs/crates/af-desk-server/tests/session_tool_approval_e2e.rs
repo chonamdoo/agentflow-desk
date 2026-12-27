@@ -340,6 +340,7 @@ impl ApprovalFixture {
                 version: "0.7.10-g1-test".to_string(),
                 host_mode: HostMode::Normal,
                 headless_host: true,
+                enable_ssh_attach: false,
                 instance_id: format!("inst-g1-{label}"),
                 legacy_upstream: None,
                 shadow_log: None,

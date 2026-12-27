@@ -63,6 +63,7 @@ impl Harness {
             instance_id: format!("w7a-{label}"),
             attach_port: None,
             headless_host: true,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };

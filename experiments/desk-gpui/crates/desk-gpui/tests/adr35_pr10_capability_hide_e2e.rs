@@ -229,6 +229,7 @@ fn real_server_snapshot_reports_adr35_section5_capability_states() {
             .chain([handoff_id])
             .map(|id| (id.id().to_string(), CapabilityState::Available))
             .collect::<BTreeMap<_, _>>(),
+        ..Default::default()
     };
     for id in gpui_hidden_ids.into_iter().chain([handoff_id]) {
         assert!(

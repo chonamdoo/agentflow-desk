@@ -44,9 +44,19 @@ where
         .into_iter()
         .map(|(k, v)| (k, serde_json::from_value(v).unwrap_or(fallback)))
         .collect();
+    let os = obj
+        .remove("os")
+        .and_then(|v| v.as_str().map(str::to_string));
+    let arch = obj
+        .remove("arch")
+        .and_then(|v| v.as_str().map(str::to_string));
+    let ssh_attach_enabled = obj.remove("sshAttachEnabled").and_then(|v| v.as_bool());
     Ok(Some(Capabilities {
         schema: CAPABILITIES_SCHEMA,
         items,
+        os,
+        arch,
+        ssh_attach_enabled,
     }))
 }
 
@@ -1728,6 +1738,7 @@ mod tests {
                     reason: CapabilityUnavailableReason::Disabled,
                 },
             )]),
+            ..Default::default()
         };
         assert!(!is_capability_available(
             Some(&disabled),
@@ -1744,6 +1755,7 @@ mod tests {
                 CapabilityId::AfStageModels.id().to_string(),
                 CapabilityState::Available,
             )]),
+            ..Default::default()
         };
         assert!(!is_capability_available(
             Some(&wrong_schema),
@@ -1756,11 +1768,36 @@ mod tests {
                 CapabilityId::AfStageModels.id().to_string(),
                 CapabilityState::Available,
             )]),
+            ..Default::default()
         };
         assert!(is_capability_available(
             Some(&enabled),
             CapabilityId::AfStageModels
         ));
+        let parsed: Option<Capabilities> = deserialize_snapshot_capabilities(serde_json::json!({
+            "schema": CAPABILITIES_SCHEMA,
+            "items": {
+                "host.managed_coding_worker": { "state": "unavailable", "reason": "unsupported_platform" }
+            },
+            "os": "macos",
+            "arch": "aarch64",
+            "sshAttachEnabled": true
+        }))
+        .expect("deserialize snapshot capabilities");
+        let parsed = parsed.expect("some capabilities");
+        assert_eq!(parsed.os.as_deref(), Some("macos"));
+        assert_eq!(parsed.arch.as_deref(), Some("aarch64"));
+        assert_eq!(parsed.ssh_attach_enabled, Some(true));
+        let parsed_minimal: Option<Capabilities> =
+            deserialize_snapshot_capabilities(serde_json::json!({
+                "schema": CAPABILITIES_SCHEMA,
+                "items": {}
+            }))
+            .expect("deserialize minimal capabilities");
+        let parsed_minimal = parsed_minimal.expect("some minimal capabilities");
+        assert_eq!(parsed_minimal.os, None);
+        assert_eq!(parsed_minimal.arch, None);
+        assert_eq!(parsed_minimal.ssh_attach_enabled, None);
     }
 
     #[test]

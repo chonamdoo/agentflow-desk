@@ -175,6 +175,7 @@ public final class CodeReviewSettingsViewModel {
         } catch {
             guard seq == contextSeq else { return }
             isLoadingContext = false
+            if error is CancellationError || Task.isCancelled { return }
             loadError = UserFacingCopy.errorMessageKo(error)
             if status != nil {
                 policyError = ReviewPolicyLogic.formatError(error)
@@ -229,6 +230,7 @@ public final class CodeReviewSettingsViewModel {
         } catch {
             guard selectedProjectId == projectId, seq == statusSeq else { return }
             isLoadingStatus = false
+            if error is CancellationError || Task.isCancelled { return }
             if status == nil {
                 loadError = UserFacingCopy.errorMessageKo(error)
             } else {

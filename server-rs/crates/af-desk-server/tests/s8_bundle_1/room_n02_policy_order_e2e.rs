@@ -67,6 +67,7 @@ impl RoomN02Fx {
             instance_id: "room-n02-order".into(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };

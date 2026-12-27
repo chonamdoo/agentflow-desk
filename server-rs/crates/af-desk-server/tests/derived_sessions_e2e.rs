@@ -67,6 +67,7 @@ impl DerivedHarness {
             instance_id: "derived-e2e".to_string(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
@@ -234,6 +235,7 @@ printf '{{"type":"result","result":"%s","session_id":"claude-s-1","usage":{{"inp
             instance_id: "derived-e2e-restart".to_string(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };

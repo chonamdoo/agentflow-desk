@@ -22,6 +22,7 @@ pub use af_desk_routes::boot_hold;
 pub use af_desk_routes::bot_account_gate;
 pub use af_desk_routes::bot_answer;
 pub use af_desk_routes::bot_chat_runner;
+pub use af_desk_routes::bot_knowledge_folder;
 pub use af_desk_routes::bot_write_scope;
 pub use af_desk_routes::budget_alerts;
 pub use af_desk_routes::budget_store;
@@ -148,6 +149,7 @@ pub use af_desk_routes::session_todos;
 pub use af_desk_routes::timezone;
 pub use af_desk_routes::tool_approvals;
 pub use af_desk_routes::triangulation;
+pub mod turn_budget_diagnostics;
 #[cfg(any(test, feature = "test-support"))]
 pub use af_desk_routes::turn_files;
 pub use af_desk_routes::utility_model;
@@ -156,6 +158,7 @@ pub use af_desk_routes::wake_coalesce;
 pub use af_desk_routes::work_items;
 pub use af_desk_routes::workflow_runtime;
 pub use af_desk_routes::workspace_isolation;
+pub use af_desk_routes::worktree_conflict;
 pub use af_desk_routes::worktree_identity;
 #[cfg(test)]
 mod tests;

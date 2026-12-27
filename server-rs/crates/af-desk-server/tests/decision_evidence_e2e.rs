@@ -90,6 +90,7 @@ async fn s26_s27_s28_room_commit_and_genui_post_evidence_normalization_e2e() {
         instance_id: "dc1-e2e".to_string(),
         attach_port: None,
         headless_host: false,
+        enable_ssh_attach: false,
         host_mode: HostMode::Normal,
         resume_cmd: None,
     };
@@ -633,6 +634,7 @@ mod c18_grounding_and_replay {
             instance_id: "c18-e2e".to_string(),
             attach_port: None,
             headless_host: false,
+            enable_ssh_attach: false,
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };

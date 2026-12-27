@@ -8812,6 +8812,7 @@ mod tests {
         let caps_with = |schema: u32, state: CapabilityState| Capabilities {
             schema,
             items: BTreeMap::from([(CapabilityId::AfIncidentPublish.id().to_string(), state)]),
+            ..Default::default()
         };
         let store_with = |publish_supported: bool| IncidentsStoreResponse {
             publish_supported,
@@ -8827,6 +8828,7 @@ mod tests {
         let missing = Capabilities {
             schema: CAPABILITIES_SCHEMA,
             items: BTreeMap::new(),
+            ..Default::default()
         };
         let unknown_schema = caps_with(CAPABILITIES_SCHEMA + 1, CapabilityState::Available);
         let supported_store = store_with(true);
@@ -8898,6 +8900,7 @@ mod tests {
                 CapabilityId::AfIncidentPublish.id().to_string(),
                 CapabilityState::Available,
             )]),
+            ..Default::default()
         };
         let mut store = Some(IncidentsStoreResponse {
             publish_supported: true,

@@ -1074,7 +1074,7 @@ pub fn classify_cli_turn_error(
     )
 }
 
-pub(crate) fn inactivity_timeout_duration() -> Duration {
+pub fn inactivity_timeout_duration() -> Duration {
     let secs = std::env::var("AFDESK_INACTIVITY_TIMEOUT_SECS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())

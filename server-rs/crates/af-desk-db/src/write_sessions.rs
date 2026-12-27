@@ -2143,6 +2143,36 @@ fn extract_message_attachments(body: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+pub const RESERVED_PR_FEEDBACK_FIX_PREFIX: &str = "pr-feedback-fix:";
+
+pub fn is_reserved_client_message_id(raw: &str) -> bool {
+    raw.trim()
+        .to_ascii_lowercase()
+        .starts_with(RESERVED_PR_FEEDBACK_FIX_PREFIX)
+}
+
+pub fn reject_reserved_client_message_id(body: &Value) -> Result<(), DbError> {
+    for raw in [
+        body.get("clientMessageId"),
+        body.get("client_message_id"),
+        body.get("input").and_then(|v| v.get("clientMessageId")),
+        body.get("input").and_then(|v| v.get("client_message_id")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Value::String(s) = raw
+            && is_reserved_client_message_id(s)
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_client_message_id",
+                message: "clientMessageId uses a reserved server prefix".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn extract_client_message_id(body: &Value) -> Result<Option<String>, DbError> {
     let Some(raw) = body
         .get("clientMessageId")
@@ -6456,6 +6486,7 @@ impl DeskDb {
         publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
     ) -> Result<(QueuedMessageRecord, Vec<QueuedMessageRecord>), DbError> {
         let sid = session_id.to_string();
+        reject_reserved_client_message_id(input)?;
         let client_message_id = extract_client_message_id(input)?;
         let input_json = serde_json::to_string(input)?;
         let sender_owned = sender.map(ToString::to_string);
@@ -6555,6 +6586,7 @@ impl DeskDb {
         is_owner: bool,
         publish: Option<&mut dyn FnMut() -> std::io::Result<()>>,
     ) -> Result<Vec<QueuedMessageRecord>, DbError> {
+        reject_reserved_client_message_id(input)?;
         let _ = extract_client_message_id(input)?;
         let sid = session_id.to_string();
         let mid = message_id.to_string();
