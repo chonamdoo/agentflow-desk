@@ -682,4 +682,53 @@ async fn real_server_create_options_hosts_and_lsp_status_round_trip() {
     assert!(re_enabled);
     assert_eq!(re_status.language, "rust");
     assert!(re_status.display_name().contains("rust-analyzer"));
+
+    let preview = client
+        .preview_lsp_install(&desk_protocol::lsp::InstallPreviewInput {
+            language: "rust".to_owned(),
+            version: "2026-03-01".to_owned(),
+            source: desk_protocol::lsp::InstallSourceSpec {
+                official_provider: "rust-lang/rust-analyzer".to_owned(),
+                https_url: "https://github.com/rust-lang/rust-analyzer/releases/download/2026-03-01/rust-analyzer".to_owned(),
+                sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+                size_bytes: 40,
+            },
+        })
+        .await
+        .expect("preview lsp install");
+    let (_, with_pending) = client
+        .lsp_status_for_root(&repo_str, "src/lib.rs")
+        .await
+        .expect("lsp status with pending proposal");
+    assert_eq!(
+        with_pending
+            .pending_proposal
+            .as_ref()
+            .map(|p| p.proposal.approval_id.as_str()),
+        Some(preview.proposal.approval_id.as_str())
+    );
+    assert_eq!(
+        with_pending
+            .pending_proposal
+            .as_ref()
+            .map(|p| p.proposal_card.surface_id.as_str()),
+        Some(preview.proposal_card.surface_id.as_str())
+    );
+    let cancelled = client
+        .perform_lsp_install_action(&desk_protocol::lsp::InstallActionRequest {
+            action: desk_protocol::lsp::LSP_ACTION_CANCEL.to_owned(),
+            surface_id: preview.proposal_card.surface_id.clone(),
+            approval_id: Some(preview.proposal.approval_id.clone()),
+            intent_hash: None,
+            language: Some("rust".to_owned()),
+            origin: None,
+        })
+        .await
+        .expect("cancel lsp install");
+    assert_eq!(cancelled.cancelled, Some(true));
+    let (_, after_cancel) = client
+        .lsp_status_for_root(&repo_str, "src/lib.rs")
+        .await
+        .expect("lsp status after cancel");
+    assert!(after_cancel.pending_proposal.is_none());
 }

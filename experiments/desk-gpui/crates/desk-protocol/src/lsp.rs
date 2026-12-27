@@ -658,10 +658,24 @@ mod tests {
         assert!(matches!(err, DeskError::InvalidConfig(_)));
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let stall_server = std::thread::spawn(move || {
-            if let Ok((_stream, _)) = listener.accept() {
-                std::thread::sleep(Duration::from_millis(250));
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match listener.accept() {
+                    Ok((_stream, _)) => {
+                        std::thread::sleep(Duration::from_millis(250));
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
             }
         });
         let stall_client = DeskClient::new(

@@ -286,8 +286,11 @@ fn is_dead_proposal_error(error: &DeskError) -> bool {
                 | "install_binding_mismatch"
                 | "lsp_approval_binding_mismatch"
                 | "download_failed"
+                | "download_transport_unavailable"
                 | "network_download_not_configured"
                 | "manual_install_required"
+                | "install_cancelled"
+                | "install_artifact_missing"
         )
     )
 }
@@ -321,6 +324,15 @@ fn install_failure_message(error: &DeskError) -> &'static str {
             }
             "download_failed" => {
                 return "도구를 내려받지 못했습니다. 네트워크 상태를 확인하고 다시 시도하세요.";
+            }
+            "download_transport_unavailable" => {
+                return "다운로드 연결을 사용할 수 없습니다. 네트워크나 설정을 확인한 뒤 다시 시도하세요.";
+            }
+            "install_cancelled" => {
+                return "설치를 취소했습니다. 설치 없이 편집을 계속할 수 있습니다.";
+            }
+            "install_artifact_missing" => {
+                return "내려받은 설치 파일을 찾지 못했습니다. 다시 확인해 주세요.";
             }
             "network_download_not_configured" => {
                 return "직접 내려받기가 설정되어 있지 않습니다. 안내된 명령으로 직접 설치하세요.";
@@ -838,8 +850,9 @@ impl Analysis {
                     status,
                 })) => {
                     let active_install = self.install_approval.as_ref().is_some_and(|s| {
-                        s.phase == InstallApprovalPhase::Loading
-                            || s.status.install_state == InstallState::Installing
+                        (s.phase == InstallApprovalPhase::Loading
+                            || s.status.install_state == InstallState::Installing)
+                            && s.in_flight_action.is_some()
                     });
                     if active_install {
                         self.outcome = Some(Err(AnalysisFailure::Text(message)));
@@ -930,6 +943,18 @@ fn unverified(error: DeskError) -> &'static str {
         } => failure(error),
         _ => UNVERIFIABLE,
     }
+}
+
+fn is_install_notice_headline(message: &str) -> bool {
+    matches!(
+        message,
+        NO_SERVER
+            | "설치 승인을 기다리고 있습니다. 편집을 계속할 수 있습니다."
+            | "언어 서버를 설치하고 있습니다. 잠시 후 다시 시도하세요."
+            | "설치를 취소했습니다. 설치 없이 편집을 계속할 수 있습니다."
+            | "언어 서버를 실행할 수 없습니다. 설치 상태를 확인하세요."
+            | "설치에 실패했습니다. 설치 없이 편집을 계속할 수 있습니다."
+    )
 }
 
 fn unavailable_message(status: &ServerStatus) -> &'static str {
@@ -2178,7 +2203,7 @@ impl DiffPane {
                     matches!(
                         s.phase,
                         InstallApprovalPhase::Denied | InstallApprovalPhase::Error
-                    )
+                    ) && is_install_notice_headline(message)
                 });
                 if !hide_stale_headline {
                     panel = panel.child(*message);
@@ -3372,6 +3397,21 @@ mod tests {
                 true,
             ),
             (
+                "download_transport_unavailable",
+                "다운로드 연결을 사용할 수 없습니다. 네트워크나 설정을 확인한 뒤 다시 시도하세요.",
+                true,
+            ),
+            (
+                "install_cancelled",
+                "설치를 취소했습니다. 설치 없이 편집을 계속할 수 있습니다.",
+                true,
+            ),
+            (
+                "install_artifact_missing",
+                "내려받은 설치 파일을 찾지 못했습니다. 다시 확인해 주세요.",
+                true,
+            ),
+            (
                 "network_download_not_configured",
                 "직접 내려받기가 설정되어 있지 않습니다. 안내된 명령으로 직접 설치하세요.",
                 true,
@@ -3451,6 +3491,45 @@ mod tests {
 
         let _ = tx.send(());
         rt.block_on(task).unwrap();
+
+        let mut stale_installing = Analysis::default();
+        let orphan = InstallApprovalState::new(
+            "/project".to_owned(),
+            "a.rs".to_owned(),
+            sample_server_status("rust", "installing", "direct"),
+        );
+        stale_installing.install_approval = Some(orphan);
+        let serial2 = stale_installing.begin();
+        let mut recovered = sample_server_status("rust", "not_installed", "direct");
+        recovered.last_install_error = Some("failed".to_owned());
+        stale_installing.complete(
+            serial2,
+            &sent,
+            Some(&sent),
+            Some(Err(AnalysisFailure::Unavailable {
+                message: NO_SERVER,
+                root: "/project".to_owned(),
+                path: "a.rs".to_owned(),
+                status: Box::new(recovered),
+            })),
+        );
+        assert_eq!(
+            stale_installing
+                .install_approval
+                .as_ref()
+                .map(|s| s.status.install_state),
+            Some(InstallState::NotInstalled)
+        );
+        assert!(is_install_notice_headline(NO_SERVER));
+        assert!(is_install_notice_headline(
+            "설치 승인을 기다리고 있습니다. 편집을 계속할 수 있습니다."
+        ));
+        assert!(!is_install_notice_headline(CHANGED));
+        assert!(!is_install_notice_headline(LINE_BREAK));
+        assert!(!is_install_notice_headline(UNVERIFIABLE));
+        assert!(!is_install_notice_headline(
+            "이 기기에서는 코드를 분석할 권한이 없습니다."
+        ));
     }
 
     #[test]
