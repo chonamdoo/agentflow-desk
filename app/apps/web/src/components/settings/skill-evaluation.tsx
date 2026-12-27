@@ -28,7 +28,6 @@ import { useSnapshot } from "@/lib/queries";
 import { SettingRow, SettingsSection } from "./settings-ui";
 import { EvaluationPlan } from "./skill-evaluation-plan";
 
-const services = { claude: "Claude", codex: "Codex", agy: "Antigravity" } as const;
 const events = {
   onModel: "새 모델",
   onCli: "CLI 업데이트",
@@ -61,9 +60,27 @@ const cliDecisions = {
 type Run = SkillEvaluationState["history"][number];
 type ResultItem = Run["results"][number];
 type ResultMetrics = ResultItem["before"];
-type Service = keyof typeof services;
 type ActiveProject = Pick<Project, "id" | "name">;
+type ProviderLabelMap = Readonly<Record<string, string>>;
 const http = createFetcher(serverOrigin);
+
+function buildProviderLabels(
+  descriptors: ReadonlyArray<{ id: string; displayName?: string }>,
+  runnerProviders: ReadonlyArray<{ id: string; displayName: string }>,
+): ProviderLabelMap {
+  const labels: Record<string, string> = {};
+  for (const provider of runnerProviders) {
+    if (provider.displayName) labels[provider.id] = provider.displayName;
+  }
+  for (const provider of descriptors) {
+    if (provider.displayName) labels[provider.id] = provider.displayName;
+  }
+  return labels;
+}
+
+function labelForProvider(labels: ProviderLabelMap, id: string): string {
+  return Object.hasOwn(labels, id) ? (labels[id] ?? id) : id;
+}
 
 function errorText(error: unknown) {
   if (error instanceof ApiRequestError) {
@@ -141,7 +158,7 @@ function formatTaskList(tasks: ReadonlyArray<"simple" | "complex">) {
   return tasks.map((task) => (task === "simple" ? "단순 과제" : "복합 과제")).join(", ");
 }
 
-function Results({ run }: { run: Run }) {
+function Results({ run, providerLabels }: { run: Run; providerLabels: ProviderLabelMap }) {
   const unmeasured = run.results.filter((result) => result.decision === "unmeasured");
   const fold = unmeasured.length > 3;
   const visible = fold
@@ -165,7 +182,7 @@ function Results({ run }: { run: Run }) {
             >
               <div className="flex flex-wrap justify-between gap-[var(--s1u)]">
                 <strong>
-                  {services[provider]} {model}
+                  {labelForProvider(providerLabels, provider)} {model}
                   {isCli && " · CLI 기본 vs 경량"}
                 </strong>
                 <span>{isCli ? cliDecisions[decision] : decisions[decision]}</span>
@@ -242,7 +259,7 @@ function Results({ run }: { run: Run }) {
               key={JSON.stringify([axis ?? "skill", provider, model])}
               className="[overflow-wrap:anywhere]"
             >
-              {services[provider]} {model}
+              {labelForProvider(providerLabels, provider)} {model}
               {axis === "cli" && " · CLI 기본 vs 경량"}
             </p>
           ))}
@@ -255,11 +272,13 @@ function Results({ run }: { run: Run }) {
 function Approval({
   project,
   config,
+  providerLabels,
   approve,
   disabled,
 }: {
   project: ActiveProject;
   config: SkillEvaluationConfig;
+  providerLabels: ProviderLabelMap;
   approve: () => void;
   disabled: boolean;
 }) {
@@ -274,7 +293,8 @@ function Approval({
         <AlertDialogHeader>
           <AlertDialogTitle>실측 계획을 승인할까요?</AlertDialogTitle>
           <AlertDialogDescription className="[overflow-wrap:anywhere]">
-            {project.name}에서 {config.providers.map((id) => services[id]).join(", ")} 구독을
+            {project.name}에서{" "}
+            {config.providers.map((id) => labelForProvider(providerLabels, id)).join(", ")} 구독을
             사용합니다. 단순·복합 과제를 각각 스킬 적용 전후로 한 번씩 실행해 서비스당 4회, 총 최대{" "}
             {config.providers.length * 4}회입니다. 승인하면 계획만 발급됩니다. 실제 실행은 격리된
             환경에서 직접 시작해야 합니다.
@@ -294,11 +314,13 @@ function Approval({
 function CliProfileApproval({
   project,
   config,
+  providerLabels,
   approve,
   disabled,
 }: {
   project: ActiveProject;
   config: SkillEvaluationConfig;
+  providerLabels: ProviderLabelMap;
   approve: () => void;
   disabled: boolean;
 }) {
@@ -313,7 +335,8 @@ function CliProfileApproval({
         <AlertDialogHeader>
           <AlertDialogTitle>CLI 기본 vs 경량 비교 계획을 승인할까요?</AlertDialogTitle>
           <AlertDialogDescription className="[overflow-wrap:anywhere]">
-            {project.name}에서 {config.providers.map((id) => services[id]).join(", ")} 구독을
+            {project.name}에서{" "}
+            {config.providers.map((id) => labelForProvider(providerLabels, id)).join(", ")} 구독을
             사용합니다. 단순·복합 과제를 각각 네이티브 기본(pre)과 경량 모드(post)로 한 번씩 실행해
             서비스당 4회, 총 최대 {config.providers.length * 4}회입니다. 양쪽 모두 내장 QA와 필수
             검사를 유지하는 환경별 수동 비교이며 QA를 제거하는 실험이 아닙니다. 승인 자체로 구독을
@@ -336,16 +359,24 @@ function CliProfileApproval({
 function EvaluationForm({
   project,
   state,
+  providerLabels,
+  registeredProviderIds,
   submit,
   busy,
 }: {
   project: ActiveProject;
   state: SkillEvaluationState;
+  providerLabels: ProviderLabelMap;
+  registeredProviderIds: readonly string[];
   submit: (request: SkillEvaluationRequest) => void;
   busy: boolean;
 }) {
   const { config, revision, history, plan } = state;
   const [draft, setDraft] = useState(config);
+  const selectableProviders = useMemo(
+    () => Array.from(new Set([...registeredProviderIds, ...config.providers, ...draft.providers])),
+    [registeredProviderIds, config.providers, draft.providers],
+  );
   const enabled = draft.enabled;
   const dirty = useMemo(() => JSON.stringify(draft) !== JSON.stringify(config), [draft, config]);
   const locked = busy || dirty || !config.enabled;
@@ -383,7 +414,7 @@ function EvaluationForm({
         <>
           <SettingRow label="서비스" stacked>
             <div className="flex flex-wrap gap-[var(--s2u)]">
-              {(Object.keys(services) as Service[]).map((id) => {
+              {selectableProviders.map((id) => {
                 const selected = draft.providers.includes(id);
                 return (
                   <FilterChip
@@ -400,7 +431,7 @@ function EvaluationForm({
                   >
                     <span className="flex items-center gap-[var(--s1u)]">
                       <ProviderMark provider={id} />
-                      {services[id]}
+                      {labelForProvider(providerLabels, id)}
                     </span>
                   </FilterChip>
                 );
@@ -494,7 +525,7 @@ function EvaluationForm({
             가져온 결과는 참고용입니다. 스킬, CLI 모드, 권한, 필수 검사를 자동으로 바꾸지 않습니다.
           </p>
           {history[0] ? (
-            <Results run={history[0]} />
+            <Results run={history[0]} providerLabels={providerLabels} />
           ) : (
             <p className="ink3">미측정 · 비교할 기록이 없습니다.</p>
           )}
@@ -502,7 +533,7 @@ function EvaluationForm({
             <details>
               <summary className="cursor-pointer">이전 평가 {history.length - 1}건</summary>
               {history.slice(1).map((run) => (
-                <Results key={run.at} run={run} />
+                <Results key={run.at} run={run} providerLabels={providerLabels} />
               ))}
             </details>
           )}
@@ -520,12 +551,14 @@ function EvaluationForm({
               <Approval
                 project={project}
                 config={config}
+                providerLabels={providerLabels}
                 disabled={locked || atLimit || !!readyPlan}
                 approve={() => submit({ revision, action: "approve" })}
               />
               <CliProfileApproval
                 project={project}
                 config={config}
+                providerLabels={providerLabels}
                 disabled={locked || atLimit || !!readyPlan}
                 approve={() => submit({ revision, action: "approveprofile" })}
               />
@@ -544,7 +577,15 @@ function EvaluationForm({
   );
 }
 
-function ProjectEvaluation({ project }: { project: ActiveProject }) {
+function ProjectEvaluation({
+  project,
+  providerLabels,
+  registeredProviderIds,
+}: {
+  project: ActiveProject;
+  providerLabels: ProviderLabelMap;
+  registeredProviderIds: readonly string[];
+}) {
   const path = `/projects/${encodeURIComponent(project.id)}/skill-evaluation`;
   const queryKey = ["skill-evaluation", project.id];
   const client = useQueryClient();
@@ -585,6 +626,8 @@ function ProjectEvaluation({ project }: { project: ActiveProject }) {
         key={formKey}
         project={project}
         state={state}
+        providerLabels={providerLabels}
+        registeredProviderIds={registeredProviderIds}
         submit={write.mutate}
         busy={write.isPending}
       />
@@ -597,9 +640,24 @@ function ProjectEvaluation({ project }: { project: ActiveProject }) {
   );
 }
 
+const EMPTY_PROJECTS: Project[] = [];
+const EMPTY_DESCRIPTORS: ReadonlyArray<{ id: string; displayName?: string }> = [];
+const EMPTY_RUNNER_PROVIDERS: ReadonlyArray<{ id: string; displayName: string }> = [];
+
 export function SkillEvaluationSettings() {
   const { data } = useSnapshot();
-  const projects = data?.projects.filter((project) => !project.archivedAt) ?? [];
+  const projects = (data?.projects ?? EMPTY_PROJECTS).filter((project) => !project.archivedAt);
+  const descriptors = data?.providers ?? EMPTY_DESCRIPTORS;
+  const runnerProviders = data?.runner.providers ?? EMPTY_RUNNER_PROVIDERS;
+  const providerLabels = useMemo(
+    () => buildProviderLabels(descriptors, runnerProviders),
+    [descriptors, runnerProviders],
+  );
+  const registeredProviderIds = useMemo(
+    () =>
+      descriptors.length > 0 ? descriptors.map((p) => p.id) : runnerProviders.map((p) => p.id),
+    [descriptors, runnerProviders],
+  );
   const [selected, setSelected] = useState("");
   const project = projects.find((p) => p.id === selected) ?? projects[0];
   return (
@@ -624,7 +682,12 @@ export function SkillEvaluationSettings() {
               ))}
             </select>
           </SettingRow>
-          <ProjectEvaluation key={project.id} project={project} />
+          <ProjectEvaluation
+            key={project.id}
+            project={project}
+            providerLabels={providerLabels}
+            registeredProviderIds={registeredProviderIds}
+          />
         </>
       ) : (
         <p className="p-[var(--s4u)] t-2xs">

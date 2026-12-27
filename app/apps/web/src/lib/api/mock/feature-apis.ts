@@ -109,9 +109,6 @@ function mockAgentConfig(world: MockWorld): AgentConfigApi {
     diff: (req) => delay(naiveDiff(req.path, content(req), req.content), 100),
     listMcp: () => delay({ servers }),
     upsertMcp: (req) => {
-      if (req.provider !== "claude" && req.provider !== "codex") {
-        throw new Error(`Nara does not edit ${req.provider} MCP servers`);
-      }
       const { spec, ...t } = req;
       servers = servers.filter(
         (s) => !(s.provider === t.provider && s.scope === t.scope && s.name === t.name),
@@ -142,7 +139,6 @@ function mockAgentConfig(world: MockWorld): AgentConfigApi {
       // A command or URL containing "fail" shows the failed result.
       const target = spec?.type === "stdio" ? spec.command : (spec?.url ?? "");
       if (!spec || target.includes("fail")) {
-        const codexStdio = req.provider === "codex" && spec?.type === "stdio";
         return delay(
           {
             ok: false as const,
@@ -150,18 +146,7 @@ function mockAgentConfig(world: MockWorld): AgentConfigApi {
             stage: "connect" as const,
             error: "MCP error -32000: Connection closed. The server stopped before it answered",
             timedOut: false,
-            stderrTail: codexStdio
-              ? "Error: GITHUB_TOKEN is not set"
-              : "npm error 404 Not Found - GET https://registry.npmjs.org/@acme%2fmcp",
-            ...(codexStdio
-              ? {
-                  note:
-                    "Codex starts a stdio server with only a few variables from your environment " +
-                    "(PATH, HOME or USERPROFILE, the temp folder and the like), the names listed " +
-                    "in its env_vars and its env table. If the server needs another variable, " +
-                    "such as a token, add its name to the server's env_vars in ~/.codex/config.toml.",
-                }
-              : {}),
+            stderrTail: "npm error 404 Not Found - GET https://registry.npmjs.org/@acme%2fmcp",
           },
           900,
         );
@@ -190,16 +175,18 @@ function mockAgentConfig(world: MockWorld): AgentConfigApi {
     syncCli: () => delay({ ok: true, outcomes: [] }, 80),
     loaded: async (sessionId) => {
       const files = configFiles.filter((f) => f.exists);
-      // The storefront project's hooks; the disabled ones (on the shelf) don't run.
       const hooks = await hooksApi.listHooks("p-storefront");
+      const sessionProvider = world.session(sessionId)?.provider ?? "claude";
       return delay({
         sessionId,
-        provider: "claude",
+        provider: sessionProvider,
         cwd: "C:\\Users\\you\\.codeden\\wt\\storefront\\fix-checkout-flake",
         memory: files.filter((f) => f.kind === "memory" || f.kind === "rule"),
         skills: skills().filter((s) => s.file.exists),
         subagents: files.filter((f) => f.kind === "subagent"),
-        mcpServers: servers.filter((s) => s.provider !== "codex"),
+        mcpServers: servers.filter(
+          (s) => s.provider === sessionProvider || s.file === "(built in)",
+        ),
         hooks: {
           sources: hooks.sources,
           hooks: hooks.hooks.filter((h) => h.enabled),

@@ -1,11 +1,13 @@
 import { type AgentConfigFile, agentConfigFeatures } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { useClient } from "@/lib/api";
+import { useOptionalSnapshotData } from "@/lib/queries";
 import { fileKey, type RowAddon } from "./config-files-view";
 import { skillStateLabel, skillStateTitle } from "./skill-state";
 
 export function useSkillSwitches(projectId: string | null) {
   const client = useClient();
+  const providers = useOptionalSnapshotData((s) => s.providers, undefined) ?? [];
   const queryKey = ["agent-config-skills", projectId];
   const list = useQuery({ queryKey, queryFn: () => client.agentConfig.listSkills(projectId) });
 
@@ -13,7 +15,14 @@ export function useSkillSwitches(projectId: string | null) {
 
   const addon = (f: AgentConfigFile): RowAddon | undefined => {
     const skill = byFile.get(fileKey(f));
-    if (!skill || !agentConfigFeatures[skill.provider]?.skillSwitches) return undefined;
+    if (!skill) return undefined;
+    const descriptor = providers.find((p) => p.id === skill.provider);
+    const descriptorFlag = descriptor?.capabilities?.skillSwitches;
+    const supported =
+      typeof descriptorFlag === "boolean"
+        ? descriptorFlag
+        : agentConfigFeatures[skill.provider]?.skillSwitches;
+    if (!supported) return undefined;
     const label = skillStateLabel(skill);
     const title = skillStateTitle(skill);
     return {

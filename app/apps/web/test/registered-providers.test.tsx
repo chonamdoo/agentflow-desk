@@ -1,18 +1,29 @@
-import type { McpCatalogEntry, SetupStatus, SnapshotProviderDescriptor } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import type {
+  AgentConfigFile,
+  AgentSkill,
+  McpCatalogEntry,
+  SetupStatus,
+  SnapshotProviderDescriptor,
+} from "@codeden/contracts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, renderHook, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HooksList } from "@/components/agents/hooks-list";
 import { McpServerDialog } from "@/components/agents/mcp-server-dialog";
 import { McpServers } from "@/components/agents/mcp-servers";
 import { NewConfigFileDialog } from "@/components/agents/new-config-file-dialog";
+import { useSkillSwitches } from "@/components/agents/skill-switches";
 import { bindingHarnessChoices } from "@/components/bots/bot-binding-harness";
 import { ConnectorCatalog } from "@/components/channels/connector-catalog";
 import { McpInstallDrawer } from "@/components/mcp-marketplace/McpInstallDrawer";
+import { ProviderAccountsSettings } from "@/components/settings/provider-accounts";
 import { SetupChecklist } from "@/components/setup/checklist";
+import { ClientProvider } from "@/lib/api";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { useProviderChoices } from "@/lib/provider-choices";
-import { setupKey } from "@/lib/queries";
+import { setupKey, snapshotKey } from "@/lib/queries";
 import { parseSetupStatus } from "@/lib/setup-compat";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -536,5 +547,101 @@ describe("screens follow the server's provider list", () => {
     const claude = await screen.findByTestId("mcp-provider-toggle-claude");
     expect(claude.textContent).toBe("Claude");
     expect(claude.textContent).not.toContain("Claude Code");
+  });
+
+  it("populates AddAccountDialog from snapshot.providers when runner.providers is empty", async () => {
+    const base = await registryClient();
+    const snapshot = await base.getSnapshot();
+    const createSpy = vi.fn(base.providerAccounts.create);
+    const client = {
+      ...base,
+      getSnapshot: async () => ({
+        ...snapshot,
+        runner: { ...snapshot.runner, providers: [] },
+        providers: [
+          { id: "kimi", displayName: "Kimi CLI", capabilities: { officialLogin: false } },
+          { id: "custom-cli", displayName: "Custom CLI", capabilities: { officialLogin: false } },
+        ],
+      }),
+      providerAccounts: {
+        ...base.providerAccounts,
+        list: async () => ({ accounts: [], hostKind: "local_mac" as const, isBOff: false }),
+        create: createSpy,
+      },
+    };
+    renderWithClient(<ProviderAccountsSettings />, client, { withRouter: true });
+    fireEvent.click(await screen.findByTestId("add-provider-account-btn"));
+    const select = (await screen.findByLabelText("서비스")) as HTMLSelectElement;
+    expect(select.value).toBe("kimi");
+    expect([...select.options].map((opt) => opt.value)).toEqual(["kimi", "custom-cli"]);
+    fireEvent.change(select, { target: { value: "custom-cli" } });
+    fireEvent.change(screen.getByLabelText("인증 방식"), { target: { value: "api_key" } });
+    fireEvent.change(screen.getByLabelText("API 키"), { target: { value: "secret-key" } });
+    fireEvent.click(screen.getByRole("button", { name: "추가" }));
+    await waitFor(() =>
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ providerKind: "custom-cli", authMode: "api_key" }),
+      ),
+    );
+  });
+
+  it("reads skillSwitches capability from server descriptors for unseen providers", async () => {
+    const makeFile = (provider: string, name: string): AgentConfigFile => ({
+      root: "home",
+      provider,
+      kind: "skill",
+      scope: "user",
+      name,
+      path: `.${provider}/skills/${name}/SKILL.md`,
+      absolutePath: `/home/user/.${provider}/skills/${name}/SKILL.md`,
+      exists: true,
+      sizeBytes: 10,
+      modifiedAt: null,
+    });
+    const skills: AgentSkill[] = [
+      {
+        provider: "kimi",
+        scope: "user",
+        name: "kimi-skill",
+        file: makeFile("kimi", "kimi-skill"),
+        enabled: false,
+        setIn: "/home/user/.kimi/config.toml",
+      },
+      {
+        provider: "custom-cli",
+        scope: "user",
+        name: "custom-skill",
+        file: makeFile("custom-cli", "custom-skill"),
+        enabled: false,
+        setIn: "/home/user/.custom-cli/config.toml",
+      },
+    ];
+    const base = createMockClient();
+    const client = {
+      ...base,
+      agentConfig: {
+        ...base.agentConfig,
+        listSkills: vi.fn(async () => ({ skills })),
+      },
+    };
+    const descriptors: SnapshotProviderDescriptor[] = [
+      { id: "kimi", displayName: "Kimi CLI", capabilities: { skillSwitches: true } },
+      { id: "custom-cli", displayName: "Custom CLI", capabilities: { skillSwitches: false } },
+    ];
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(snapshotKey, { providers: descriptors });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>{children}</ClientProvider>
+      </QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => useSkillSwitches(null), { wrapper });
+    await waitFor(() => expect(result.current.isPending).toBe(false));
+
+    const [firstSkill, secondSkill] = skills;
+    if (!firstSkill || !secondSkill) throw new Error("expected two skills");
+    expect(result.current.addon(firstSkill.file)?.muted).toBe(true);
+    expect(result.current.addon(secondSkill.file)).toBeUndefined();
   });
 });

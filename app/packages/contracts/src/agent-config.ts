@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { Id, Timestamp } from "./common";
+import { Id, ProviderId, Timestamp } from "./common";
 
 /**
  * Agent configuration screens (§12.4): each provider's own memory files, skills, subagents,
@@ -8,7 +8,7 @@ import { Id, Timestamp } from "./common";
  * `/api/agent-config`.
  */
 
-export const AgentConfigProvider = z.enum(["claude", "codex", "agy"]);
+export const AgentConfigProvider = ProviderId;
 export type AgentConfigProvider = z.infer<typeof AgentConfigProvider>;
 
 export const AgentConfigFileProvider = z.string().min(1);
@@ -40,7 +40,9 @@ export const agentConfigFeatures: Readonly<Partial<Record<string, AgentConfigFea
 
 /** The providers that have a given agent-config feature. */
 export const providersWith = (feature: keyof AgentConfigFeatures): AgentConfigProvider[] =>
-  AgentConfigProvider.options.filter((p) => agentConfigFeatures[p]?.[feature]);
+  Object.entries(agentConfigFeatures)
+    .filter(([, features]) => features?.[feature] === true)
+    .map(([provider]) => provider);
 
 /**
  * - `memory`: CLAUDE.md / CLAUDE.local.md / AGENTS.md files.

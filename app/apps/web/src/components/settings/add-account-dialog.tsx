@@ -26,17 +26,6 @@ import {
 import { useI18n } from "@/lib/i18n";
 import { formatProviderAccountMutationError } from "./provider-accounts";
 
-const FALLBACK_PROVIDER_OPTIONS: Array<{ readonly value: ProviderKind; readonly label: string }> = [
-  { value: "codex", label: "Codex" },
-  { value: "claude", label: "Claude" },
-  { value: "agy", label: "Antigravity" },
-  { value: "opencode", label: "OpenCode" },
-  { value: "gemini", label: "Gemini CLI" },
-  { value: "ollama", label: "Ollama (로컬)" },
-  { value: "lmstudio", label: "LM Studio (로컬)" },
-  { value: "openai_compat", label: "OpenAI 호환 엔드포인트" },
-];
-
 export function AddAccountDialog({
   open,
   onOpenChange,
@@ -58,7 +47,16 @@ export function AddAccountDialog({
 }) {
   const client = useClient();
   const { t } = useI18n();
-  const [providerKind, setProviderKind] = useState<ProviderKind>(initialProvider ?? "codex");
+  const providerOptions: Array<{ readonly value: ProviderKind; readonly label: string }> =
+    providers && providers.length > 0
+      ? providers.map((p) => ({ value: p.id, label: p.displayName }))
+      : [];
+  const [pickedProvider, setPickedProvider] = useState<ProviderKind | null>(null);
+  const validPickedProvider =
+    pickedProvider !== null && providerOptions.some((opt) => opt.value === pickedProvider)
+      ? pickedProvider
+      : null;
+  const providerKind = validPickedProvider ?? initialProvider ?? providerOptions[0]?.value ?? "";
   const [aliasInput, setAliasInput] = useState("");
   const [aliasError, setAliasError] = useState<string | null>(null);
   const [chosenAuthMode, setChosenAuthMode] = useState<AccountAuthMode | null>(null);
@@ -70,6 +68,19 @@ export function AddAccountDialog({
   const [apiKey, setApiKey] = useState("");
   const [endpointUrl, setEndpointUrl] = useState("");
   const [busy, setBusy] = useState(false);
+
+  const resetFormState = () => {
+    setPickedProvider(null);
+    setChosenAuthMode(null);
+    setAliasError(null);
+  };
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      resetFormState();
+    }
+    onOpenChange(nextOpen);
+  };
 
   const effectiveProvider = initialProvider ?? providerKind;
   const normalizedProvider = normalizeAccountFailoverProvider(effectiveProvider);
@@ -90,13 +101,10 @@ export function AddAccountDialog({
   const isLocalHttp = effectiveProvider === "ollama" || effectiveProvider === "lmstudio";
   const needsEndpoint = isLocalHttp || effectiveProvider === "openai_compat";
   const defaultPlaceholder = `계정 ${sameProviderAccounts.length + 1}`;
-  const providerOptions: Array<{ readonly value: ProviderKind; readonly label: string }> =
-    providers && providers.length > 0
-      ? providers.map((p) => ({ value: p.id, label: p.displayName }))
-      : FALLBACK_PROVIDER_OPTIONS;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!effectiveProvider) return;
     const validation = validateAccountAlias(aliasInput, null, sameProviderAccounts);
     if (!validation.ok) {
       setAliasError(validation.message);
@@ -129,7 +137,7 @@ export function AddAccountDialog({
       setApiKey("");
       setAliasInput("");
       setEndpointUrl("");
-      setAliasError(null);
+      resetFormState();
       onCreated(created);
       onOpenChange(false);
       toast.success(
@@ -145,7 +153,7 @@ export function AddAccountDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-md" data-testid="add-account-dialog">
         <DialogHeader>
           <DialogTitle>계정 추가</DialogTitle>
@@ -163,9 +171,10 @@ export function AddAccountDialog({
               <select
                 aria-label="서비스"
                 value={providerKind}
+                disabled={providerOptions.length === 0}
                 onChange={(e) => {
                   const next = e.target.value as ProviderKind;
-                  setProviderKind(next);
+                  setPickedProvider(next);
                   setAliasError(null);
                   if (next === "ollama" || next === "lmstudio") {
                     setChosenAuthMode("local_none");
@@ -175,7 +184,7 @@ export function AddAccountDialog({
                     setChosenAuthMode(null);
                   }
                 }}
-                className="h-9 w-full rounded-md border border-border bg-background px-[var(--s2_5u)] text-sm text-foreground"
+                className="h-9 w-full rounded-md border border-border bg-background px-[var(--s2_5u)] text-sm text-foreground disabled:opacity-60"
               >
                 {providerOptions.map((opt) => (
                   <option key={opt.value} value={opt.value}>
@@ -183,6 +192,15 @@ export function AddAccountDialog({
                   </option>
                 ))}
               </select>
+              {providerOptions.length === 0 && (
+                <span
+                  role="status"
+                  data-testid="add-account-providers-empty"
+                  className="block text-xs text-muted-foreground"
+                >
+                  등록된 서비스 목록을 불러오는 중이거나 선택할 수 있는 서비스가 없습니다.
+                </span>
+              )}
             </label>
           )}
           <label htmlFor="add-account-label" className="block space-y-[var(--s1u)] text-xs">
@@ -266,13 +284,15 @@ export function AddAccountDialog({
             </label>
           )}
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
               취소
             </Button>
             <Button
               type="submit"
               disabled={
-                busy || (authMode === "subscription_cli" && !isLocalHttp && !multiProfileSupported)
+                busy ||
+                !effectiveProvider ||
+                (authMode === "subscription_cli" && !isLocalHttp && !multiProfileSupported)
               }
             >
               {busy ? "추가 중…" : "추가"}

@@ -968,7 +968,7 @@ export const FsListResponse = z.object({
 export type FsListResponse = z.infer<typeof FsListResponse>;
 
 /** Roots the config-file API may touch (§12.4): a project checkout or a provider's home. */
-export const FileRoot = z.enum(["project", "claude", "codex"]);
+export const FileRoot = z.union([z.literal("project"), ProviderId]);
 export type FileRoot = z.infer<typeof FileRoot>;
 
 /** `GET /api/files` query. `path` is relative to the root. */

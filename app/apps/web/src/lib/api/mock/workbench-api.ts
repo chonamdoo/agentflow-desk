@@ -96,7 +96,7 @@ type WorkbenchApi = Pick<
 
 /** Setup, workbench and agent-configuration parts of the mock client. */
 export function workbenchApi(world: MockWorld): WorkbenchApi {
-  let codexFixed = false;
+  const fixedTools = new Set<string>();
   const providerBindings = new Map<string, ProviderBinding>([
     [
       "default-claude",
@@ -142,12 +142,12 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
 
   const setupStatus = (): SetupStatus => {
     const checks = setupChecks.map((check) =>
-      check.id === "codex" && codexFixed
+      fixedTools.has(check.id)
         ? {
             ...check,
             state: "ok" as const,
             loggedIn: true,
-            message: "v0.58.0 · signed in with ChatGPT",
+            message: check.version ? `v${check.version} · signed in` : "Signed in",
             fix: null,
           }
         : check,
@@ -259,17 +259,17 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
     network: mockNetworkApi(),
     auth: mockAuthApi(),
     loginCommand: (tool) => {
-      if (tool === "codex") codexFixed = true;
+      const fromSetup = setupChecks.find((c) => c.id === tool)?.fix?.command;
       const commands: Readonly<Record<string, string>> = {
         claude: "claude auth login",
-        codex: "codex login",
         agy: "agy acp --login",
         opencode: "opencode auth login",
         cursor: "agent login",
         gh: "gh auth login",
       };
-      const command = commands[tool];
+      const command = fromSetup ?? commands[tool];
       if (!command) return Promise.reject(new Error("Unknown tool"));
+      fixedTools.add(tool);
       const [bin = tool, ...args] = command.split(" ");
       return delay({ tool, command: bin, args });
     },

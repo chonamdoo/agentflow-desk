@@ -251,79 +251,79 @@ export function httpDiagnosticsApi(
   };
 }
 
-export function mockDiagnosticsApi(): DiagnosticsApi {
+export function mockDiagnosticsApi(getProviderIds?: () => readonly string[]): DiagnosticsApi {
   return {
     async getActiveEnvSummary(query = {}) {
-      const provider = query.provider?.trim() || "agy";
+      const provider = query.provider?.trim() || "default";
+      const matched = Boolean(query.accountId?.trim());
       return {
         provider,
-        accountMatched: provider === "agy",
-        isolatedHomeConfigured: provider === "agy",
-        environmentEntryCount: provider === "agy" ? 2 : 0,
+        accountMatched: matched,
+        isolatedHomeConfigured: false,
+        environmentEntryCount: 0,
         legacyFallbackUsed: false,
       };
     },
     async getProviderContracts() {
+      const ids = [...(getProviderIds?.() ?? [])];
       return {
-        contracts: [
-          {
-            id: "claude",
-            aliases: ["claude-code"],
-            class: "official_cli",
-            enabled: true,
-            disabled: false,
-            invariantsValid: true,
-            chatTurnAllowed: true,
-            supportsChatTurns: true,
-            readOnlySupported: true,
-            auth: {
-              allowsCliLogin: true,
-              allowsApiKey: true,
-              allowsUnauthenticatedLocal: false,
-              allowsCredentialForwarding: false,
-              requiresTlsForRemoteCredentials: true,
-              forbidsTcpOnlyProbe: true,
-            },
-            modelEffort: {
-              supportsReasoningEffort: true,
-              forbidsImplicitSubstitution: true,
-            },
-            context: {
-              supportsCompactionReporting: true,
-              supportsResponseStylePresets: true,
-              unknownUsageDistinctFromZero: true,
-            },
-            events: {
-              supportsTurnStream: true,
-              forbidsCompletionSpoofing: true,
-            },
-            checklist: {
-              liveTodoStream: true,
-              checklistIsCompletionTruth: false,
-            },
-            delegation: {
-              afCodingDelegation: true,
-              liveSubagentStream: true,
-              parentOwnershipEnforced: true,
-              childCannotEscalateParent: true,
-            },
-            cancelRecovery: {
-              supportsTurnCancel: true,
-              supportsIsolatedResume: true,
-              disabledProviderForbidsResume: true,
-            },
-            usage: {
-              unknownDistinctFromZero: true,
-              deduplicatesReplayedEvents: true,
-            },
-            skillDelivery: {
-              transport: "host",
-              hostBodyAndEventVerified: true,
-              supported: true,
-            },
+        contracts: ids.map((id) => ({
+          id,
+          aliases: [],
+          class: "official_cli" as const,
+          enabled: true,
+          disabled: false,
+          invariantsValid: true,
+          chatTurnAllowed: true,
+          supportsChatTurns: true,
+          readOnlySupported: true,
+          auth: {
+            allowsCliLogin: true,
+            allowsApiKey: true,
+            allowsUnauthenticatedLocal: false,
+            allowsCredentialForwarding: false,
+            requiresTlsForRemoteCredentials: true,
+            forbidsTcpOnlyProbe: true,
           },
-        ],
-        knownProviderIds: ["claude", "codex", "agy"],
+          modelEffort: {
+            supportsReasoningEffort: true,
+            forbidsImplicitSubstitution: true,
+          },
+          context: {
+            supportsCompactionReporting: true,
+            supportsResponseStylePresets: true,
+            unknownUsageDistinctFromZero: true,
+          },
+          events: {
+            supportsTurnStream: true,
+            forbidsCompletionSpoofing: true,
+          },
+          checklist: {
+            liveTodoStream: true,
+            checklistIsCompletionTruth: false,
+          },
+          delegation: {
+            afCodingDelegation: true,
+            liveSubagentStream: true,
+            parentOwnershipEnforced: true,
+            childCannotEscalateParent: true,
+          },
+          cancelRecovery: {
+            supportsTurnCancel: true,
+            supportsIsolatedResume: true,
+            disabledProviderForbidsResume: true,
+          },
+          usage: {
+            unknownDistinctFromZero: true,
+            deduplicatesReplayedEvents: true,
+          },
+          skillDelivery: {
+            transport: "host" as const,
+            hostBodyAndEventVerified: true,
+            supported: true,
+          },
+        })),
+        knownProviderIds: ids,
         defaultSkillTransport: "host",
       };
     },

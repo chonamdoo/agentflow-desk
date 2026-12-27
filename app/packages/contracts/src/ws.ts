@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { Capabilities } from "./capabilities";
-import { ErrorInfo, Id, Timestamp } from "./common";
+import { ErrorInfo, Id, ProviderId, Timestamp } from "./common";
 import { Automation } from "./entities/automation";
 import { InboxItem } from "./entities/inbox";
 import { Project } from "./entities/project";
@@ -167,7 +167,7 @@ export type AfCapacity = z.infer<typeof AfCapacitySchema>;
 
 export const AfPresetSummarySchema = z.object({
   name: z.string(),
-  provider: z.enum(["claude", "codex"]),
+  provider: ProviderId,
   model: z.string().optional(),
   effort: z.string().optional(),
   autonomy: z.string().optional(),
@@ -283,6 +283,7 @@ export const SnapshotProviderCapabilities = z.looseObject({
   af_coding_delegation: z.boolean().optional(),
   readOnly: z.boolean().optional(),
   mcpSse: z.boolean().optional(),
+  skillSwitches: z.boolean().optional(),
 });
 export type SnapshotProviderCapabilities = z.infer<typeof SnapshotProviderCapabilities>;
 
@@ -345,7 +346,7 @@ export const Snapshot = z.object({
   capabilities: Capabilities.optional().catch(undefined),
   executionMatrix: z
     .record(
-      z.enum(["claude", "codex", "agy"]),
+      ProviderId,
       z.record(
         z.enum(["session", "bot", "room", "automation", "workflow", "swarm"]),
         ExecutionDecision,

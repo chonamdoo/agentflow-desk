@@ -111,9 +111,16 @@ function uploadJson(input: unknown) {
   });
 }
 
+const DESCRIPTORS = [
+  { id: "claude", displayName: "Claude" },
+  { id: "codex", displayName: "Codex" },
+  { id: "agy", displayName: "Antigravity" },
+];
+
 async function setup(
   state: SkillEvaluationState,
   respond?: (input: SkillEvaluationRequest) => SkillEvaluationState,
+  descriptors: Array<{ id: string; displayName?: string }> = DESCRIPTORS,
 ) {
   const client = createMockClient();
   const snapshot = await client.getSnapshot();
@@ -123,7 +130,7 @@ async function setup(
     name: id,
     archivedAt: null,
   }));
-  client.getSnapshot = vi.fn().mockResolvedValue({ ...snapshot, projects });
+  client.getSnapshot = vi.fn().mockResolvedValue({ ...snapshot, projects, providers: descriptors });
   const requests: SkillEvaluationRequest[] = [];
   vi.stubGlobal(
     "fetch",
@@ -417,4 +424,44 @@ it("enforces exact additive JSON contracts for CLI profile plans, rows and summa
     ],
   };
   expect(SkillEvaluationState.safeParse(badSummary).success).toBe(false);
+});
+
+it("renders unseen fourth providers from snapshot descriptors and falls back to id", async () => {
+  const state: SkillEvaluationState = {
+    ...live,
+    config: { ...live.config, providers: ["kimi", "custom-cli"] },
+    history: [
+      {
+        at: "2026-12-28T00:00:00Z",
+        reason: "records",
+        results: [
+          {
+            provider: "kimi",
+            model: "kimi-k2",
+            decision: "keep",
+            reducedTasks: [],
+            pairs: 0,
+            rounds: 0,
+            before: null,
+            after: null,
+          },
+          {
+            provider: "custom-cli",
+            model: "local-1",
+            decision: "unmeasured",
+            reducedTasks: [],
+            pairs: 0,
+            rounds: 0,
+            before: null,
+            after: null,
+          },
+        ],
+      },
+    ],
+  };
+  await setup(state, undefined, [...DESCRIPTORS, { id: "kimi", displayName: "Kimi CLI" }]);
+  expect(screen.getByRole("button", { name: "Kimi CLI" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "custom-cli" })).toBeTruthy();
+  expect(screen.getByText(/Kimi CLI kimi-k2/)).toBeTruthy();
+  expect(screen.getByText(/custom-cli local-1/)).toBeTruthy();
 });
