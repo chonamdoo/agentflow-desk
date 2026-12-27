@@ -8,6 +8,8 @@ import {
   withoutPersonalReplyStyleCapability,
 } from "./personal-assist-authority";
 
+import { coalesceSnapshotRequest } from "./snapshot-coalesce";
+
 export const snapshotKey = ["snapshot"] as const;
 
 const wsInboxSeqByClient = new WeakMap<QueryClient, number>();
@@ -140,7 +142,7 @@ export function snapshotQueryOptions(client: CodeDenClient, queryClient: QueryCl
       signal?.throwIfAborted();
       const read = snapshotReadGuard(queryClient);
       const authorityEpoch = getPersonalAssistAuthorityState().epoch;
-      const snap = await client.getSnapshot();
+      const snap = await coalesceSnapshotRequest(client, () => client.getSnapshot());
       const guarded = isPersonalAssistEpochCurrent(authorityEpoch)
         ? snap
         : withoutPersonalReplyStyleCapability(snap);

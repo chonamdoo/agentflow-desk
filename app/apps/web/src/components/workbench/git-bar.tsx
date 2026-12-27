@@ -12,7 +12,10 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { useClient } from "@/lib/api";
+import { isActive } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { useLivePollInterval } from "@/lib/live-poll";
+import { useSession } from "@/lib/queries";
 import { isNotGitRepo } from "@/lib/session-workspace";
 import { useLayoutStore } from "@/stores/layout";
 import { useAskForPullRequest, usePullRequestOffer } from "./open-pr";
@@ -25,11 +28,14 @@ import { PrRequestedButton, PushToastPrAction } from "./open-pr-controls";
  */
 export function useGitStatus(sessionId: string) {
   const client = useClient();
+  const session = useSession(sessionId);
+  const pollMs = useLivePollInterval(15_000, Boolean(session && isActive(session.status)));
   return useQuery({
     queryKey: ["git-status", sessionId],
     queryFn: () => client.gitStatus(sessionId),
     retry: false,
-    refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : 15_000),
+    refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : pollMs),
+    refetchIntervalInBackground: false,
   });
 }
 

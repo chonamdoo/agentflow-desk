@@ -27,7 +27,9 @@ import { useClient } from "@/lib/api";
 import type { FileNode } from "@/lib/api/types";
 import { isExecutableFile } from "@/lib/executable-file";
 import { buildFileTree } from "@/lib/file-tree";
+import { isActive } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { useLivePollInterval } from "@/lib/live-poll";
 import { snapshotKey, useProject, useProjectArchived, useSession } from "@/lib/queries";
 import { isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
@@ -359,12 +361,14 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     queryKey: ["files", sessionId],
     queryFn: () => client.listFiles(sessionId),
   });
+  const gitPollMs = useLivePollInterval(15_000, Boolean(session && isActive(session.status)));
   const git = useQuery({
     queryKey: ["git-status", sessionId],
     queryFn: () => client.gitStatus(sessionId),
     staleTime: 10_000,
     retry: false,
-    refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : 15_000),
+    refetchInterval: (query) => (isNotGitRepo(query.state.error) ? false : gitPollMs),
+    refetchIntervalInBackground: false,
   });
 
   const prevSessionRef = useRef(sessionId);

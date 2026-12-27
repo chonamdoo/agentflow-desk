@@ -3,6 +3,8 @@ import { useQuery } from "@tanstack/react-query";
 import { IssueBadge, PrBadge } from "@/components/common/bits";
 import { ChecksBadge } from "@/components/github/github-bits";
 import { useClient } from "@/lib/api";
+import { isActive } from "@/lib/format";
+import { useLivePollInterval } from "@/lib/live-poll";
 import { useProject } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { useWindowWidth } from "@/lib/viewport";
@@ -29,11 +31,16 @@ export function SessionGithubBadges({
     project?.kind === "github" &&
     session.role === "agent" &&
     windowWidth >= THREAD_HEADER_44REM_AT_16PX_REM;
+  const pollMs = useLivePollInterval(
+    30_000,
+    session.archivedAt === null && isActive(session.status),
+  );
   const { data } = useQuery({
     queryKey: ["github", "session", session.id],
     queryFn: () => client.github.session(session.id),
     enabled,
-    refetchInterval: session.archivedAt === null ? 30_000 : false,
+    refetchInterval: session.archivedAt === null ? pollMs : false,
+    refetchIntervalInBackground: false,
   });
   const issue = data?.issue ?? session.issue;
   const pr = data?.pr ?? null;

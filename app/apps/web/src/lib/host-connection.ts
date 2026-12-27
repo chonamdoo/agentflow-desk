@@ -104,33 +104,37 @@ export function startHostHeartbeat(
 
   let socketState: "connecting" | "open" | "closed" | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let delay = intervalMs;
-  const nextDelay = () =>
-    socketState === "open" &&
-    typeof document !== "undefined" &&
-    document.hidden &&
-    !useConnectionStore.getState().disconnected
-      ? hiddenIntervalMs
-      : intervalMs;
+  let hiddenAt: number | null = typeof document !== "undefined" && document.hidden ? now() : null;
+  const shouldPause = () => {
+    const conn = useConnectionStore.getState();
+    return socketState === "open" && !conn.disconnected && conn.missedHeartbeats === 0;
+  };
   const schedule = () => {
     clearTimeout(timer);
-    if (stopped) return;
-    delay = nextDelay();
+    timer = undefined;
+    if (stopped || shouldPause()) return;
     timer = setTimeout(() => {
       void tick();
       schedule();
-    }, delay);
+    }, intervalMs);
   };
   const reschedule = () => {
-    if (nextDelay() !== delay) schedule();
+    if (stopped) return;
+    if (shouldPause()) {
+      clearTimeout(timer);
+      timer = undefined;
+      return;
+    }
+    if (timer === undefined) {
+      schedule();
+    }
   };
-  schedule();
 
   const offSocket = client.onConnectionChange((state) => {
     const prevSocketState = socketState;
     socketState = state;
     if (!stopped) {
-      if (prevSocketState === "open" && state === "closed") {
+      if (prevSocketState === "open" && state !== "open") {
         void tick();
       } else if (state === "open" && useConnectionStore.getState().disconnected) {
         void tick();
@@ -138,11 +142,28 @@ export function startHostHeartbeat(
       reschedule();
     }
   });
+  reschedule();
+
+  const offConnection = useConnectionStore.subscribe((next, prev) => {
+    if (
+      !stopped &&
+      (next.disconnected !== prev.disconnected || next.missedHeartbeats !== prev.missedHeartbeats)
+    ) {
+      reschedule();
+    }
+  });
 
   const onVisibility = () => {
     if (stopped) return;
-    const relaxed = delay !== intervalMs;
-    if (!document.hidden && (relaxed || useConnectionStore.getState().disconnected)) {
+    if (document.hidden) {
+      hiddenAt = now();
+      reschedule();
+      return;
+    }
+    const hiddenFor = hiddenAt === null ? 0 : now() - hiddenAt;
+    hiddenAt = null;
+    const conn = useConnectionStore.getState();
+    if (conn.disconnected || socketState !== "open" || hiddenFor >= hiddenIntervalMs) {
       void tick();
       schedule();
     } else {
@@ -165,7 +186,9 @@ export function startHostHeartbeat(
   return () => {
     stopped = true;
     clearTimeout(timer);
+    timer = undefined;
     offSocket();
+    offConnection();
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", onVisibility);
     }

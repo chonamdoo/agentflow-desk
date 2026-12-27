@@ -7,6 +7,8 @@ import {
   createClientMessageId,
   shouldPreserveClientMessageIdOnError,
 } from "@/lib/client-message-id";
+import { isActive } from "@/lib/format";
+import { useLivePollInterval } from "@/lib/live-poll";
 import {
   canAskForPullRequest,
   latestUserMessage,
@@ -34,11 +36,16 @@ export function usePullRequestOffer(sessionId: string): PullRequestOffer {
   const client = useClient();
   const session = useSession(sessionId);
   const project = useProject(session?.projectId);
+  const pollMs = useLivePollInterval(
+    30_000,
+    Boolean(session && session.archivedAt === null && isActive(session.status)),
+  );
   const { data } = useQuery({
     queryKey: ["github", "session", sessionId],
     queryFn: () => client.github.session(sessionId),
     enabled: project?.kind === "github" && session?.role === "agent",
-    refetchInterval: 30_000,
+    refetchInterval: session?.archivedAt === null ? pollMs : false,
+    refetchIntervalInBackground: false,
   });
   const pr: GitHubPrRef | null = data?.pr
     ? { number: data.pr.number, url: data.pr.url, state: data.pr.state, title: data.pr.title }

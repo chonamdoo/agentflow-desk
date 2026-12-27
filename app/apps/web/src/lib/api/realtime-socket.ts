@@ -5,6 +5,21 @@ import { ApiRequestError, normalizeConnectionId } from "./http";
 export type ConnectionState = "connecting" | "open" | "closed";
 
 const WS_CLOSE_SESSION_REVOKED = 4001;
+const RECONNECT_BASE_DELAY_MS = 500;
+const RECONNECT_MAX_DELAY_MS = 10_000;
+const HIDDEN_RECONNECT_MIN_DELAY_MS = 15_000;
+const HIDDEN_RECONNECT_MAX_DELAY_MS = 60_000;
+const RECONNECT_JITTER_RATIO = 0.2;
+
+function isDocumentHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
+function applyJitter(delayMs: number, random: () => number): number {
+  const sample = Math.min(1, Math.max(0, random()));
+  const factor = 1 + (sample * 2 - 1) * RECONNECT_JITTER_RATIO;
+  return Math.max(1, Math.round(delayMs * factor));
+}
 
 function normalizeServerMessage(raw: unknown): unknown {
   if (typeof raw !== "object" || raw === null) return raw;
@@ -32,6 +47,7 @@ export interface RealtimeSocketOptions {
   readonly checkRevoked?: () => Promise<boolean>;
   readonly resolveUrl?: (signal: AbortSignal) => Promise<string>;
   readonly createSocket?: (url: string) => WebSocket;
+  readonly random?: () => number;
 }
 
 interface Subscription {
@@ -45,9 +61,11 @@ export class RealtimeSocket {
   private readonly stateListeners = new Set<(s: ConnectionState) => void>();
   private state: ConnectionState = "closed";
   private connectionId: string | null = null;
-  private delay = 500;
+  private delay = RECONNECT_BASE_DELAY_MS;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private timerForHidden = false;
   private onlineCleanup: (() => void) | undefined;
+  private visibilityCleanup: (() => void) | undefined;
   private checkingRevoked = false;
   private connectGen = 0;
   private resolveAbort: AbortController | undefined;
@@ -60,7 +78,7 @@ export class RealtimeSocket {
   subscribe(fromSeq: number, listener: (msg: UiServerMessage) => void): () => void {
     const sub: Subscription = { seq: fromSeq, listener };
     this.subscription = sub;
-    this.ensureOnlineListener();
+    this.ensureListeners();
     this.ensureOpen();
     this.sendSubscribe();
     return () => {
@@ -130,8 +148,7 @@ export class RealtimeSocket {
             return;
           }
           void this.stopIfRevoked();
-          this.timer = setTimeout(() => this.connect(), this.delay);
-          this.delay = Math.min(this.delay * 2, 10_000);
+          this.scheduleReconnect();
         });
       return;
     }
@@ -148,7 +165,7 @@ export class RealtimeSocket {
     ws.onopen = () => {
       if (this.ws !== ws || gen !== this.connectGen) return;
       opened = true;
-      this.delay = 500;
+      this.delay = RECONNECT_BASE_DELAY_MS;
       this.sendSubscribe();
     };
     ws.onmessage = (event) => {
@@ -166,8 +183,7 @@ export class RealtimeSocket {
       }
       if (!this.subscription) return;
       if (!opened) void this.stopIfRevoked();
-      this.timer = setTimeout(() => this.connect(), this.delay);
-      this.delay = Math.min(this.delay * 2, 10_000);
+      this.scheduleReconnect();
     };
   }
 
@@ -234,25 +250,60 @@ export class RealtimeSocket {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
 
-  private ensureOnlineListener(): void {
-    if (this.onlineCleanup || typeof window === "undefined") return;
-    const onOnline = () => {
-      if (!this.subscription || this.ws || this.resolveAbort || !this.timer) return;
-      clearTimeout(this.timer);
-      this.timer = undefined;
-      this.delay = 500;
-      this.connect();
-    };
-    window.addEventListener("online", onOnline);
-    this.onlineCleanup = () => {
-      window.removeEventListener("online", onOnline);
-      this.onlineCleanup = undefined;
-    };
+  private scheduleReconnect(): void {
+    const hidden = isDocumentHidden();
+    const base = hidden
+      ? Math.min(Math.max(this.delay, HIDDEN_RECONNECT_MIN_DELAY_MS), HIDDEN_RECONNECT_MAX_DELAY_MS)
+      : Math.min(this.delay, RECONNECT_MAX_DELAY_MS);
+    const delayMs = applyJitter(base, this.options.random ?? Math.random);
+    this.timerForHidden = hidden;
+    this.timer = setTimeout(() => this.connect(), delayMs);
+    const nextCap = hidden ? HIDDEN_RECONNECT_MAX_DELAY_MS : RECONNECT_MAX_DELAY_MS;
+    const nextBase = hidden ? Math.max(this.delay, HIDDEN_RECONNECT_MIN_DELAY_MS) : this.delay;
+    this.delay = Math.min(nextBase * 2, nextCap);
+  }
+
+  private reconnectNow(): void {
+    if (!this.subscription || this.ws || this.resolveAbort || !this.timer) return;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.timerForHidden = false;
+    this.delay = RECONNECT_BASE_DELAY_MS;
+    this.connect();
+  }
+
+  private ensureListeners(): void {
+    if (!this.onlineCleanup && typeof window !== "undefined") {
+      const onOnline = () => this.reconnectNow();
+      window.addEventListener("online", onOnline);
+      this.onlineCleanup = () => {
+        window.removeEventListener("online", onOnline);
+        this.onlineCleanup = undefined;
+      };
+    }
+    if (!this.visibilityCleanup && typeof document !== "undefined") {
+      const onVisibility = () => {
+        if (!this.subscription || this.ws || this.resolveAbort || !this.timer) return;
+        if (!isDocumentHidden()) {
+          this.reconnectNow();
+        } else if (!this.timerForHidden) {
+          clearTimeout(this.timer);
+          this.timer = undefined;
+          this.scheduleReconnect();
+        }
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+      this.visibilityCleanup = () => {
+        document.removeEventListener("visibilitychange", onVisibility);
+        this.visibilityCleanup = undefined;
+      };
+    }
   }
 
   private closeIfIdle(): void {
     if (this.subscription) return;
     this.onlineCleanup?.();
+    this.visibilityCleanup?.();
     this.disconnect();
   }
 

@@ -73,6 +73,7 @@ import {
   reloadSecretRequests,
   resetLockedSecretRequests,
 } from "./secret-requests";
+import { clearSnapshotCoalesce, coalesceSnapshotRequest } from "./snapshot-coalesce";
 import {
   advanceSnapshotEpoch,
   applyLiveInbox,
@@ -422,8 +423,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (stopped || restartInProgress) return;
     const authEpoch = getComposerDraftAuthEpoch();
     const read = snapshotReadGuard(queryClient);
-    void client
-      .getSnapshot()
+    void coalesceSnapshotRequest(client, () => client.getSnapshot())
       .then((snap) => {
         if (
           stopped ||
@@ -754,6 +754,14 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       ) {
         void queryClient.invalidateQueries({ queryKey: usageKeys.session(env.payload.session.id) });
       }
+      if (
+        (env.type === "session.updated" || env.type === "session.archived") &&
+        prevSession &&
+        isActive(prevSession.status) &&
+        !isActive(env.payload.session.status)
+      ) {
+        void queryClient.invalidateQueries({ queryKey: ["git-status", env.payload.session.id] });
+      }
       if (env.type === "session.deleted") {
         useTranscriptsStore.getState().removeSession(env.payload.sessionId);
         forgetSecretRequests(queryClient, env.payload.sessionId);
@@ -774,7 +782,6 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       invalidateFactory(queryClient, env);
       if (env.type === "settings.updated") {
         void rereadAccountFailover(queryClient);
-        void queryClient.invalidateQueries({ queryKey: snapshotKey });
         void queryClient.invalidateQueries({ queryKey: ["settings", "feature-status"] });
         void queryClient.invalidateQueries({ queryKey: ["lsp-status"] });
         rereadFromStart(mobileAccessKey);
@@ -829,7 +836,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     const requestedGeneration = generation;
     const read = snapshotReadGuard(queryClient);
     const authorityEpoch = getPersonalAssistAuthorityState().epoch;
-    const snap = await client.getSnapshot();
+    const snap = await coalesceSnapshotRequest(client, () => client.getSnapshot());
     if (stopped || requestedGeneration !== generation || restartInProgress) {
       return { snap, stale: false };
     }
@@ -861,7 +868,8 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     const read = snapshotReadGuard(queryClient);
     const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
     try {
-      const snap = await client.getSnapshot();
+      clearSnapshotCoalesce(client);
+      const snap = await coalesceSnapshotRequest(client, () => client.getSnapshot());
       if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized")
         return;
       const guardedSnap = isPersonalAssistEpochCurrent(refetchEpoch)
@@ -924,6 +932,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     }
     if (stopped) return;
     const requestedGeneration = generation;
+    clearSnapshotCoalesce(client);
     const request = load();
     inFlight = request;
     void request
