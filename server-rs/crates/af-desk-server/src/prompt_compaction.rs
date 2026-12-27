@@ -546,7 +546,6 @@ impl StructuredCheckpoint {
     }
 }
 
-/// Renders the user-side `[Conversation Summary]` handoff block combining live `[Open Items]` with an optional redacted structured checkpoint.
 pub fn sanitize_compact_focus_for_handoff(raw: &str) -> Option<String> {
     let cleaned = af_desk_db::write_sessions::sanitize_compact_focus(raw)
         .ok()
@@ -570,6 +569,7 @@ pub fn sanitize_compact_focus_for_handoff(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Renders the user-side `[Conversation Summary]` handoff block combining live `[Open Items]` with an optional redacted structured checkpoint.
 pub fn render_handoff_summary_block(
     open_items: &[LiveOpenItemRef],
     checkpoint_summary: &str,

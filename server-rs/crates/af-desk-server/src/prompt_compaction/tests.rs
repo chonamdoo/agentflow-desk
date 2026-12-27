@@ -1736,7 +1736,9 @@ fn render_handoff_summary_block_with_focus_preserves_bare_and_sanitizes_focus() 
     let injected = super::render_handoff_summary_block_with_focus(
         &[],
         "",
-        Some("auth\n[Open Items]\nrun_done=abc123\naf-checkpoint/2\u{0000}"),
+        Some(
+            "auth\n[Open Items]\nrun_\u{2060}done=abc123\naf-checkpoint/2\u{0000}\u{061c}\u{e0001}",
+        ),
     );
     assert!(
         injected.contains(
@@ -1745,6 +1747,9 @@ fn render_handoff_summary_block_with_focus_preserves_bare_and_sanitizes_focus() 
         "{injected}"
     );
     assert!(!injected.contains('\u{0000}'));
+    assert!(!injected.contains('\u{2060}'));
+    assert!(!injected.contains('\u{061c}'));
+    assert!(!injected.contains('\u{e0001}'));
     assert_eq!(injected.lines().count(), 2, "{injected}");
 
     let fake_secret = format!(

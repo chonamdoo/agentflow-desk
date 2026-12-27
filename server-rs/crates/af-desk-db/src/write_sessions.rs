@@ -67,17 +67,11 @@ pub struct SessionCompactionCounts {
     pub manual_handoff_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_compact_focus: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub manual_compact_focus_gen: u64,
 }
 
 pub const COMPACT_FOCUS_MAX_BYTES: usize = 512;
-
-fn is_compact_focus_dropped_control(ch: char) -> bool {
-    (ch.is_control() && !ch.is_whitespace())
-        || matches!(
-            ch,
-            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-        )
-}
 
 pub fn extract_compact_slash_args(text: &str) -> Option<&str> {
     let rest = text.trim_start().strip_prefix('/')?;
@@ -94,7 +88,11 @@ pub fn sanitize_compact_focus(raw: &str) -> Result<Option<String>, DbError> {
     let mut collapsed = String::with_capacity(raw.len().min(COMPACT_FOCUS_MAX_BYTES + 1));
     let mut pending_space = false;
     for ch in raw.chars() {
-        if is_compact_focus_dropped_control(ch) {
+        if matches!(ch, '\u{2028}' | '\u{2029}') {
+            pending_space = !collapsed.is_empty();
+            continue;
+        }
+        if (ch.is_control() && !ch.is_whitespace()) || af_redact::is_bidi_or_invisible_control(ch) {
             continue;
         }
         if ch.is_whitespace() || ch.is_control() {
@@ -123,15 +121,19 @@ pub fn sanitize_compact_focus(raw: &str) -> Result<Option<String>, DbError> {
     if collapsed.is_empty() {
         return Ok(None);
     }
-    Ok(Some(
-        af_redact::RedactedText::redact(&collapsed).into_inner(),
-    ))
+    let redacted = af_redact::RedactedText::redact(&collapsed).into_inner();
+    if redacted.len() > COMPACT_FOCUS_MAX_BYTES {
+        return Err(DbError::InvalidInput {
+            code: "invalid_compact_focus",
+            message: format!("compact focus exceeds {COMPACT_FOCUS_MAX_BYTES} bytes"),
+        });
+    }
+    Ok(Some(redacted))
 }
 
 pub fn extract_compact_focus(body: &Value) -> Result<Option<String>, DbError> {
     if let Some(raw_focus) = body.get("focus") {
         return match raw_focus {
-            Value::Null => Ok(None),
             Value::String(s) => sanitize_compact_focus(s),
             _ => Err(DbError::InvalidInput {
                 code: "invalid_compact_focus",
@@ -3107,12 +3109,22 @@ impl DeskDb {
         &self,
         session_id: &str,
     ) -> Result<Option<String>, DbError> {
+        Ok(self.get_session_manual_compact_focus_state(session_id)?.0)
+    }
+
+    pub fn get_session_manual_compact_focus_state(
+        &self,
+        session_id: &str,
+    ) -> Result<(Option<String>, Option<u64>), DbError> {
         self.with_conn(|conn| {
             let counts = read_session_compaction_counts_on_conn(conn, session_id)?;
             if !counts.manual_handoff_pending {
-                return Ok(None);
+                return Ok((None, None));
             }
-            Ok(counts.manual_compact_focus)
+            Ok((
+                counts.manual_compact_focus,
+                Some(counts.manual_compact_focus_gen),
+            ))
         })
     }
 
@@ -3674,6 +3686,20 @@ impl DeskDb {
                     .or(session.root_thread_id.clone())
                     .unwrap_or_else(|| sid.clone());
                 if act == "compact" && is_manual_compact_noop_on_conn(tx, &sid)? {
+                    let compact_focus = extract_compact_focus(&payload)?;
+                    let mut counts = read_session_compaction_counts_on_conn(tx, &sid)?;
+                    if counts.manual_compact_focus != compact_focus {
+                        counts.manual_compact_focus = compact_focus;
+                        counts.manual_compact_focus_gen =
+                            counts.manual_compact_focus_gen.saturating_add(1);
+                        let key = format!("session_compact_counts:{sid}");
+                        write_compaction_counts_by_key_on_conn(
+                            tx,
+                            &key,
+                            &counts,
+                            chrono::Utc::now().timestamp_millis(),
+                        )?;
+                    }
                     let last_seq: i64 = tx.query_row(
                         "SELECT MAX(seq) FROM (
                              SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE session_id = ?1
@@ -3877,16 +3903,16 @@ impl DeskDb {
                         None,
                         None,
                     )?;
-                    if counts.manual_compact_focus != compact_focus {
-                        counts.manual_compact_focus = compact_focus;
-                        let key = format!("session_compact_counts:{sid}");
-                        write_compaction_counts_by_key_on_conn(
-                            tx,
-                            &key,
-                            &counts,
-                            chrono::Utc::now().timestamp_millis(),
-                        )?;
-                    }
+                    counts.manual_compact_focus = compact_focus;
+                    counts.manual_compact_focus_gen =
+                        counts.manual_compact_focus_gen.saturating_add(1);
+                    let key = format!("session_compact_counts:{sid}");
+                    write_compaction_counts_by_key_on_conn(
+                        tx,
+                        &key,
+                        &counts,
+                        chrono::Utc::now().timestamp_millis(),
+                    )?;
                     let eff_thread_id = last_open_turn
                         .as_ref()
                         .map(|(_, tid)| tid.clone())
@@ -4590,6 +4616,14 @@ impl DeskDb {
         &self,
         input: CompleteSessionTurnParams<'_>,
     ) -> Result<Value, DbError> {
+        self.complete_session_turn_with_focus_gen(input, None)
+    }
+
+    pub fn complete_session_turn_with_focus_gen(
+        &self,
+        input: CompleteSessionTurnParams<'_>,
+        expected_manual_compact_focus_gen: Option<u64>,
+    ) -> Result<Value, DbError> {
         let sid = input.session_id.to_string();
         let tid = input.thread_id.to_string();
         let trid = input.turn_id.to_string();
@@ -4653,7 +4687,20 @@ impl DeskDb {
                     && exp_account
                         .as_ref()
                         .is_none_or(|a| *a == current_norm_account);
-                let effective_resume = if identity_matches { resume.clone() } else { None };
+                let compact_gen_stale = match (identity_matches, expected_manual_compact_focus_gen)
+                {
+                    (true, Some(expected_gen)) => {
+                        let counts = read_session_compaction_counts_on_conn(tx, &sid)?;
+                        counts.manual_handoff_pending
+                            && counts.manual_compact_focus_gen != expected_gen
+                    }
+                    _ => false,
+                };
+                let effective_resume = if identity_matches && !compact_gen_stale {
+                    resume.clone()
+                } else {
+                    None
+                };
 
                 tx.execute(
                     "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
@@ -4712,7 +4759,9 @@ impl DeskDb {
                 if identity_matches {
                     let reseed_key = format!("session_account_reseed:{sid}");
                     tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&reseed_key])?;
-                    clear_session_manual_compact_handoff_pending_on_tx(tx, &sid)?;
+                    if !compact_gen_stale {
+                        clear_session_manual_compact_handoff_pending_on_tx(tx, &sid)?;
+                    }
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
@@ -7919,12 +7968,12 @@ mod tests {
 
         assert_eq!(sanitize_compact_focus("   \r\n\t  ").unwrap(), None);
         assert_eq!(
-            sanitize_compact_focus("\u{0000}\u{001b}\u{202e}").unwrap(),
+            sanitize_compact_focus("\u{0000}\u{001b}\u{061c}\u{2060}\u{202e}\u{e0001}").unwrap(),
             None
         );
         assert_eq!(
-            sanitize_compact_focus("focus on\r\nauth\u{0000}\u{202e}  migration").unwrap(),
-            Some("focus on auth migration".to_string())
+            sanitize_compact_focus("focus\u{2028}on\r\nauth\u{2029}migration\u{2060}!").unwrap(),
+            Some("focus on auth migration!".to_string())
         );
 
         let at_limit = "a".repeat(COMPACT_FOCUS_MAX_BYTES);
@@ -7940,6 +7989,15 @@ mod tests {
                 ..
             })
         ));
+        let expands_past_limit = format!("{} https://u:p@e.co", "a".repeat(495));
+        assert_eq!(expands_past_limit.len(), COMPACT_FOCUS_MAX_BYTES);
+        assert!(matches!(
+            sanitize_compact_focus(&expands_past_limit),
+            Err(DbError::InvalidInput {
+                code: "invalid_compact_focus",
+                ..
+            })
+        ));
         assert!(matches!(
             extract_compact_focus(&json!({ "focus": 123 })),
             Err(DbError::InvalidInput {
@@ -7947,10 +8005,13 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(
-            extract_compact_focus(&json!({ "focus": serde_json::Value::Null })).unwrap(),
-            None
-        );
+        assert!(matches!(
+            extract_compact_focus(&json!({ "focus": serde_json::Value::Null })),
+            Err(DbError::InvalidInput {
+                code: "invalid_compact_focus",
+                ..
+            })
+        ));
         assert_eq!(
             extract_compact_focus(&json!({ "text": "/compact focus on auth migration" })).unwrap(),
             Some("focus on auth migration".to_string())
@@ -7991,7 +8052,7 @@ mod tests {
                 )?)
             })
             .expect("read bare flag");
-        assert!(!bare_raw.contains("manualCompactFocus"), "{bare_raw}");
+        assert!(!bare_raw.contains("\"manualCompactFocus\":"), "{bare_raw}");
 
         db.with_write_tx(|tx| {
             tx.execute(
@@ -8031,6 +8092,183 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(db.get_session_manual_compact_focus(&sess.id).unwrap(), None);
+    }
+
+    #[test]
+    fn repeated_compact_without_resume_token_updates_focus_without_counting_or_losing_it() {
+        use super::CompleteSessionTurnParams;
+
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir()))
+            .expect("open in-memory db");
+        let manual_count = |sid: &str| -> u64 {
+            let raw: String = db
+                .with_conn(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT value FROM desk_flags WHERE key = ?1",
+                        [format!("session_compact_counts:{sid}")],
+                        |r| r.get(0),
+                    )?)
+                })
+                .expect("read counts");
+            let val: serde_json::Value = serde_json::from_str(&raw).expect("parse");
+            val["manualCompactCount"].as_u64().unwrap_or(0)
+        };
+
+        let (bare_to_b, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create bare_to_b");
+        db.append_session_turn_message(&bare_to_b.id, "compact", &json!({}), TurnOrigin::Host)
+            .expect("bare");
+        assert_eq!(
+            db.get_session_manual_compact_focus(&bare_to_b.id).unwrap(),
+            None
+        );
+        let dup = db
+            .append_session_turn_message(
+                &bare_to_b.id,
+                "compact",
+                &json!({ "focus": "B" }),
+                TurnOrigin::Host,
+            )
+            .expect("bare -> B");
+        assert_eq!(dup["duplicate"], true);
+        assert_eq!(manual_count(&bare_to_b.id), 1);
+        assert_eq!(
+            db.get_session_manual_compact_focus(&bare_to_b.id).unwrap(),
+            Some("B".to_string())
+        );
+
+        let (a_to_b, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create a_to_b");
+        db.append_session_turn_message(
+            &a_to_b.id,
+            "compact",
+            &json!({ "focus": "A" }),
+            TurnOrigin::Host,
+        )
+        .expect("A");
+        let (_, gen_a) = db
+            .get_session_manual_compact_focus_state(&a_to_b.id)
+            .unwrap();
+        let t1 = db
+            .append_session_turn_message(
+                &a_to_b.id,
+                "messages",
+                &json!({ "text": "turn 1" }),
+                TurnOrigin::Host,
+            )
+            .expect("t1");
+        let dup = db
+            .append_session_turn_message(
+                &a_to_b.id,
+                "compact",
+                &json!({ "focus": "B" }),
+                TurnOrigin::Host,
+            )
+            .expect("A -> B");
+        assert_eq!(dup["duplicate"], true);
+        assert_eq!(manual_count(&a_to_b.id), 1);
+        assert_eq!(
+            db.get_session_manual_compact_focus(&a_to_b.id).unwrap(),
+            Some("B".to_string())
+        );
+        db.complete_session_turn_with_focus_gen(
+            CompleteSessionTurnParams {
+                session_id: &a_to_b.id,
+                thread_id: t1["threadId"].as_str().unwrap(),
+                turn_id: t1["turnId"].as_str().unwrap(),
+                assistant_text: "reply 1",
+                resume_token: Some("tok-stale-1"),
+                file_evidence: None,
+                genui_blocks: Vec::new(),
+                expected_provider: None,
+                expected_account_id: None,
+            },
+            gen_a,
+        )
+        .expect("complete stale t1");
+        assert!(
+            db.has_session_manual_compact_handoff_pending(&a_to_b.id)
+                .unwrap()
+        );
+        assert_eq!(
+            db.get_session_manual_compact_focus(&a_to_b.id).unwrap(),
+            Some("B".to_string())
+        );
+        assert_eq!(db.get_session(&a_to_b.id).unwrap().resume_token, None);
+
+        let (_, gen_b) = db
+            .get_session_manual_compact_focus_state(&a_to_b.id)
+            .unwrap();
+        let t2 = db
+            .append_session_turn_message(
+                &a_to_b.id,
+                "messages",
+                &json!({ "text": "turn 2" }),
+                TurnOrigin::Host,
+            )
+            .expect("t2");
+        db.complete_session_turn_with_focus_gen(
+            CompleteSessionTurnParams {
+                session_id: &a_to_b.id,
+                thread_id: t2["threadId"].as_str().unwrap(),
+                turn_id: t2["turnId"].as_str().unwrap(),
+                assistant_text: "reply 2",
+                resume_token: Some("tok-fresh-2"),
+                file_evidence: None,
+                genui_blocks: Vec::new(),
+                expected_provider: None,
+                expected_account_id: None,
+            },
+            gen_b,
+        )
+        .expect("complete fresh t2");
+        assert!(
+            !db.has_session_manual_compact_handoff_pending(&a_to_b.id)
+                .unwrap()
+        );
+        assert_eq!(
+            db.get_session_manual_compact_focus(&a_to_b.id).unwrap(),
+            None
+        );
+        assert_eq!(
+            db.get_session(&a_to_b.id).unwrap().resume_token.as_deref(),
+            Some("tok-fresh-2")
+        );
+
+        let (a_to_bare, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .expect("create a_to_bare");
+        db.append_session_turn_message(
+            &a_to_bare.id,
+            "compact",
+            &json!({ "focus": "A" }),
+            TurnOrigin::Host,
+        )
+        .expect("A");
+        let dup = db
+            .append_session_turn_message(&a_to_bare.id, "compact", &json!({}), TurnOrigin::Host)
+            .expect("A -> bare");
+        assert_eq!(dup["duplicate"], true);
+        assert_eq!(manual_count(&a_to_bare.id), 1);
+        assert_eq!(
+            db.get_session_manual_compact_focus(&a_to_bare.id).unwrap(),
+            None
+        );
+        assert!(
+            db.has_session_manual_compact_handoff_pending(&a_to_bare.id)
+                .unwrap()
+        );
     }
 
     #[test]

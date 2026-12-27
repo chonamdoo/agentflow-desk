@@ -5155,6 +5155,7 @@ async fn resolve_session_resume_decision(
     .await
 }
 
+#[cfg(test)]
 async fn resolve_handoff_context_for_session(
     db: &Arc<DeskDb>,
     state: &Arc<SessionRuntimeState>,
@@ -5163,13 +5164,33 @@ async fn resolve_handoff_context_for_session(
     turn_id: &str,
     structured_reseed: bool,
 ) -> Result<(Option<String>, i64), DbError> {
+    let (ctx, floor, _) = resolve_handoff_context_for_session_with_gen(
+        db,
+        state,
+        data_dir,
+        session,
+        turn_id,
+        structured_reseed,
+    )
+    .await?;
+    Ok((ctx, floor))
+}
+
+async fn resolve_handoff_context_for_session_with_gen(
+    db: &Arc<DeskDb>,
+    state: &Arc<SessionRuntimeState>,
+    data_dir: &Path,
+    session: &SessionRecord,
+    turn_id: &str,
+    structured_reseed: bool,
+) -> Result<(Option<String>, i64, Option<u64>), DbError> {
     let Ok(official) = SupportedProvider::from_id(&session.provider) else {
-        return Ok((None, 0));
+        return Ok((None, 0, None));
     };
     if session.resume_token.is_some() && !official.descriptor().instructions.handoff_on_resume {
-        return Ok((None, 0));
+        return Ok((None, 0, None));
     }
-    let (context, floor) = load_session_handoff_context_with_floor_and_runtime(
+    let (context, floor, focus_gen) = load_session_handoff_context_with_floor_and_runtime(
         db,
         Some((state, data_dir)),
         &session.id,
@@ -5194,9 +5215,9 @@ async fn resolve_handoff_context_for_session(
             (Some(parent), None) => Some(parent),
             (None, child) => child,
         };
-        return Ok((combined, floor));
+        return Ok((combined, floor, focus_gen));
     }
-    Ok((context, floor))
+    Ok((context, floor, focus_gen))
 }
 
 async fn load_side_chat_parent_handoff_context(
@@ -5245,7 +5266,7 @@ async fn load_session_handoff_context(
     structured_reseed: bool,
     include_attachment_paths: bool,
 ) -> Result<Option<String>, DbError> {
-    let (context, _) = load_session_handoff_context_with_floor_and_runtime(
+    let (context, _, _) = load_session_handoff_context_with_floor_and_runtime(
         db,
         None,
         session_id,
@@ -5264,43 +5285,45 @@ async fn load_session_handoff_context_with_floor_and_runtime(
     turn_id: &str,
     structured_reseed: bool,
     include_attachment_paths: bool,
-) -> Result<(Option<String>, i64), DbError> {
+) -> Result<(Option<String>, i64, Option<u64>), DbError> {
     let session_id_owned = session_id.to_string();
     let exclude_turn_id = turn_id.to_string();
-    let (reseed_parts, plain_context, covered_floor, manual_compact_focus) = run_db(db, move |d| {
-        let turns: Vec<_> = d
-            .list_turns(&session_id_owned)?
-            .into_iter()
-            .map(|turn| json!({ "id": turn.id, "status": turn.status, "error": turn.error }))
-            .collect();
-        let all_items: Vec<_> = d
+    let (reseed_parts, plain_context, covered_floor, manual_compact_focus, focus_gen) =
+        run_db(db, move |d| {
+            let turns: Vec<_> = d
+                .list_turns(&session_id_owned)?
+                .into_iter()
+                .map(|turn| json!({ "id": turn.id, "status": turn.status, "error": turn.error }))
+                .collect();
+            let all_items: Vec<_> = d
             .list_items(&session_id_owned)?
             .into_iter()
             .map(|record| {
                 json!({"turnId": record.turn_id, "position": record.position, "item": record.item})
             })
             .collect();
-        let covered_floor = prior_covered_max_position(&all_items, &turns, &exclude_turn_id);
-        if structured_reseed {
-            let compact_focus = d.get_session_manual_compact_focus(&session_id_owned)?;
-            let parts = build_structured_reseed_parts(
-                &all_items,
-                &turns,
-                &exclude_turn_id,
-                &session_id_owned,
-            );
-            Ok((parts, None, covered_floor, compact_focus))
-        } else {
-            let context = build_conversation_handoff_context_with_paths(
-                &all_items,
-                &turns,
-                &exclude_turn_id,
-                include_attachment_paths,
-            );
-            Ok((None, context, covered_floor, None))
-        }
-    })
-    .await?;
+            let covered_floor = prior_covered_max_position(&all_items, &turns, &exclude_turn_id);
+            if structured_reseed {
+                let (compact_focus, focus_gen) =
+                    d.get_session_manual_compact_focus_state(&session_id_owned)?;
+                let parts = build_structured_reseed_parts(
+                    &all_items,
+                    &turns,
+                    &exclude_turn_id,
+                    &session_id_owned,
+                );
+                Ok((parts, None, covered_floor, compact_focus, focus_gen))
+            } else {
+                let context = build_conversation_handoff_context_with_paths(
+                    &all_items,
+                    &turns,
+                    &exclude_turn_id,
+                    include_attachment_paths,
+                );
+                Ok((None, context, covered_floor, None, None))
+            }
+        })
+        .await?;
     let sanitized_focus = manual_compact_focus
         .as_deref()
         .and_then(crate::prompt_compaction::sanitize_compact_focus_for_handoff);
@@ -5313,9 +5336,10 @@ async fn load_session_handoff_context_with_floor_and_runtime(
                     Some(focus),
                 )),
                 covered_floor,
+                focus_gen,
             ));
         }
-        return Ok((plain_context, covered_floor));
+        return Ok((plain_context, covered_floor, focus_gen));
     };
     let summary_block = if parts.rendered_summary.trim().is_empty() && sanitized_focus.is_none() {
         None
@@ -5358,7 +5382,7 @@ async fn load_session_handoff_context_with_floor_and_runtime(
         (Some(summary), None) => Some(summary),
         (None, recent) => recent,
     };
-    Ok((context, covered_floor))
+    Ok((context, covered_floor, focus_gen))
 }
 
 async fn load_resumed_session_unseen_activity(
@@ -6054,6 +6078,27 @@ async fn complete_turn_and_notify(
     file_evidence: Option<Value>,
     genui: crate::session_genui::SessionGenuiBlocks,
 ) -> (bool, bool) {
+    complete_turn_and_notify_with_focus_gen(
+        db,
+        realtime,
+        turn,
+        text,
+        (resume_token, None),
+        file_evidence,
+        genui,
+    )
+    .await
+}
+
+async fn complete_turn_and_notify_with_focus_gen(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    turn: &SessionTurn<'_>,
+    text: String,
+    (resume_token, expected_manual_compact_focus_gen): (Option<String>, Option<u64>),
+    file_evidence: Option<Value>,
+    genui: crate::session_genui::SessionGenuiBlocks,
+) -> (bool, bool) {
     let metrics_enabled = crate::decision_metrics::is_enabled();
     let cards = if metrics_enabled {
         crate::decision_metrics::session_card_metrics(&genui)
@@ -6067,17 +6112,20 @@ async fn complete_turn_and_notify(
     let expected_provider = turn.session.provider.clone();
     let expected_account_id = turn.session.account_id.clone();
     let val = match run_db(db, move |d| {
-        d.complete_session_turn_with_params(af_desk_db::write_sessions::CompleteSessionTurnParams {
-            session_id: &sid,
-            thread_id: &tid,
-            turn_id: &trid,
-            assistant_text: &text,
-            resume_token: resume_token.as_deref(),
-            file_evidence,
-            genui_blocks,
-            expected_provider: Some(expected_provider.as_str()),
-            expected_account_id: Some(expected_account_id.as_deref()),
-        })
+        d.complete_session_turn_with_focus_gen(
+            af_desk_db::write_sessions::CompleteSessionTurnParams {
+                session_id: &sid,
+                thread_id: &tid,
+                turn_id: &trid,
+                assistant_text: &text,
+                resume_token: resume_token.as_deref(),
+                file_evidence,
+                genui_blocks,
+                expected_provider: Some(expected_provider.as_str()),
+                expected_account_id: Some(expected_account_id.as_deref()),
+            },
+            expected_manual_compact_focus_gen,
+        )
     })
     .await
     {
@@ -9600,8 +9648,8 @@ pub fn spawn_session_turn_with_provenance(
             &prepared_turn.effective_prompt,
             work_items_block.as_deref(),
         );
-        let (mut handoff_context, handoff_floor_position) =
-            match resolve_handoff_context_for_session(
+        let (mut handoff_context, handoff_floor_position, mut observed_compact_focus_gen) =
+            match resolve_handoff_context_for_session_with_gen(
                 &db,
                 &state,
                 &data_dir,
@@ -10443,17 +10491,19 @@ pub fn spawn_session_turn_with_provenance(
                         }
                     };
                 if reseed_quote_ready {
-                    let (reseed_handoff, reseed_floor) = resolve_handoff_context_for_session(
-                        &db,
-                        &state,
-                        &data_dir,
-                        &reseed_session,
-                        &turn_id,
-                        true,
-                    )
-                    .await
-                    .unwrap_or((None, 0));
+                    let (reseed_handoff, reseed_floor, reseed_focus_gen) =
+                        resolve_handoff_context_for_session_with_gen(
+                            &db,
+                            &state,
+                            &data_dir,
+                            &reseed_session,
+                            &turn_id,
+                            true,
+                        )
+                        .await
+                        .unwrap_or((None, 0, None));
                     handoff_context = reseed_handoff;
+                    observed_compact_focus_gen = reseed_focus_gen;
                     anchor_seen_turn_ids = vec![turn_id.clone()];
                     anchor_floor_position = reseed_floor;
                     spawn_session_turn_shadow(SessionTurnShadowArgs {
@@ -11219,16 +11269,17 @@ pub fn spawn_session_turn_with_provenance(
                         .await;
                     } else {
                         let reply_preview: String = final_text.chars().take(512).collect();
-                        let (committed, identity_matches) = complete_turn_and_notify(
-                            &db,
-                            &realtime,
-                            &turn,
-                            final_text,
-                            persisted_resume_token,
-                            files,
-                            final_genui_blocks,
-                        )
-                        .await;
+                        let (committed, identity_matches) =
+                            complete_turn_and_notify_with_focus_gen(
+                                &db,
+                                &realtime,
+                                &turn,
+                                final_text,
+                                (persisted_resume_token, observed_compact_focus_gen),
+                                files,
+                                final_genui_blocks,
+                            )
+                            .await;
                         if committed && identity_matches {
                             let utility_settings = read_settings_json(&data_dir);
                             crate::utility_model::spawn_post_turn_utility_jobs(

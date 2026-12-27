@@ -7473,6 +7473,32 @@ mod tests {
                 .expect("pending")
         );
 
+        let null_focus_body = serde_json::to_vec(&json!({ "focus": Value::Null })).expect("null");
+        let null_resp = super::handle(
+            &Method::POST,
+            &format!("/sessions/{}/compact", run_sess.id),
+            &make_ctx!(&null_focus_body),
+        )
+        .await
+        .expect("null focus compact route");
+        assert_eq!(null_resp.status(), StatusCode::BAD_REQUEST);
+        let null_bytes = null_resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let null_json: Value = serde_json::from_slice(&null_bytes).expect("json");
+        assert_eq!(null_json["error"]["code"], "invalid_compact_focus");
+        assert!(matches!(
+            cancel_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(
+            !db.has_session_manual_compact_handoff_pending(&run_sess.id)
+                .expect("pending after null")
+        );
+
         let (arch_sess, _) = db
             .create_session(
                 &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
