@@ -8,6 +8,8 @@ pub(crate) mod login_again;
 pub(crate) mod moved_chat;
 #[path = "send_recovery.rs"]
 mod send_recovery;
+#[path = "session_tool_approvals.rs"]
+pub mod session_tool_approvals;
 #[path = "slash_commands.rs"]
 pub mod slash_commands;
 #[path = "turn_diff.rs"]
@@ -31,8 +33,9 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, FollowupSuggestion, GenUiField,
-    GenUiKind, McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection,
-    SessionContextUsageSummary, SessionFollowups, SessionTranscriptExport, SessionWorkItem,
+    GenUiKind, McpPreviewServer, QueuedMessageRecord, ResumableSessionEntry,
+    SendMessageModelSelection, SessionContextUsageSummary, SessionFollowups,
+    SessionToolApprovalRecord, SessionTranscriptExport, SessionWorkItem,
     SessionWorkItemHistoryEntry, SlashCommand, StartSessionRequest, SubagentControlCoordinator,
     SubagentParentProjection, SubagentStopContext, SubagentStopDenial, UpdateSessionRequest,
     is_fence_close, is_target_fence_info, parse_fence_open,
@@ -45,6 +48,10 @@ use gpui::{
     MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle, ScrollWheelEvent, SharedString,
     Styled, StyledText, TextAlign, TextRun, UTF16Selection, Window, WrappedLine, actions, anchored,
     deferred, div, list, prelude::*, px, rgb, rgba, size,
+};
+use session_tool_approvals::{
+    ToolApprovalCard, ToolApprovalFailure, ToolApprovalGate, ToolApprovalLoad, ToolApprovals,
+    is_tool_approval_item,
 };
 
 use crate::composer::{
@@ -2047,6 +2054,10 @@ pub type SideChatHandler = Arc<
         + Sync,
 >;
 
+pub type ToolApprovalDecideHandler = Arc<dyn Fn(SessionToolApprovalRecord, bool) + Send + Sync>;
+pub type QueueMessageHandler = Arc<dyn Fn(String, String) + Send + Sync>;
+pub type QueueEditHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
+
 /// Callback invoked when the user triggers `/compact` from the thread composer.
 pub type CompactSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -2462,6 +2473,8 @@ pub struct ThreadPane {
     pub session_status: String,
     pub session_archived: bool,
     pub(crate) own_archive: bool,
+    pub(crate) af_bound_session: Option<String>,
+    inbox_notice: Option<&'static str>,
     pub(crate) archive_project_id: Option<String>,
     pub items: Vec<ThreadItemView>,
     pub selected_item_id: Option<String>,
@@ -2477,6 +2490,15 @@ pub struct ThreadPane {
     pub error_message: Option<String>,
     pub pending_approvals: Vec<InboxItemView>,
     pub folded_approvals: Vec<FoldedApprovalRecord>,
+    tool_approvals: ToolApprovals,
+    on_decide_tool_approval: Option<ToolApprovalDecideHandler>,
+    pub queued_messages: Vec<QueuedMessageRecord>,
+    pub busy_queue_message_id: Option<String>,
+    pub queue_editing_message_id: Option<String>,
+    queue_saved_composer_text: Option<String>,
+    on_queue_send_now: Option<QueueMessageHandler>,
+    on_queue_edit: Option<QueueEditHandler>,
+    on_queue_delete: Option<QueueMessageHandler>,
     cursor_blink: CursorBlink,
     list_state: ListState,
     pub(crate) approvals_scroll_handle: ScrollHandle,
@@ -2698,6 +2720,8 @@ impl ThreadPane {
             session_status: "idle".to_string(),
             session_archived: false,
             own_archive: false,
+            af_bound_session: None,
+            inbox_notice: None,
             archive_project_id: None,
             items: Vec::new(),
             selected_item_id: None,
@@ -2713,6 +2737,15 @@ impl ThreadPane {
             error_message: None,
             pending_approvals: Vec::new(),
             folded_approvals: Vec::new(),
+            tool_approvals: ToolApprovals::default(),
+            on_decide_tool_approval: None,
+            queued_messages: Vec::new(),
+            busy_queue_message_id: None,
+            queue_editing_message_id: None,
+            queue_saved_composer_text: None,
+            on_queue_send_now: None,
+            on_queue_edit: None,
+            on_queue_delete: None,
             cursor_blink: CursorBlink::default(),
             list_state: ListState::new(0, ListAlignment::Bottom, px(dim::legacy::D400)),
             approvals_scroll_handle: ScrollHandle::new(),
@@ -4650,6 +4683,228 @@ impl ThreadPane {
         self.on_decide_approval = Some(handler);
     }
 
+    pub fn set_on_decide_tool_approval(&mut self, handler: ToolApprovalDecideHandler) {
+        self.on_decide_tool_approval = Some(handler);
+    }
+
+    pub fn set_shared_tool_approval_deciding(&mut self, shared: Arc<Mutex<HashSet<String>>>) {
+        self.tool_approvals.set_shared_deciding(shared);
+    }
+
+    pub fn set_on_queue_handlers(
+        &mut self,
+        on_send_now: QueueMessageHandler,
+        on_edit: QueueEditHandler,
+        on_delete: QueueMessageHandler,
+    ) {
+        self.on_queue_send_now = Some(on_send_now);
+        self.on_queue_edit = Some(on_edit);
+        self.on_queue_delete = Some(on_delete);
+    }
+
+    pub fn sync_tool_approvals(
+        &mut self,
+        session_id: Option<&str>,
+        generation: u64,
+        gate: ToolApprovalGate,
+        cx: &mut Context<Self>,
+    ) -> Option<ToolApprovalLoad> {
+        let before = self.approval_cards();
+        let before_notice = self.tool_approvals.load_notice();
+        let load = self.tool_approvals.sync(session_id, generation, gate);
+        if self.approval_cards() != before || self.tool_approvals.load_notice() != before_notice {
+            cx.notify();
+        }
+        load
+    }
+
+    pub fn reload_tool_approvals(&mut self, session_id: &str) -> Option<ToolApprovalLoad> {
+        self.tool_approvals.reload_for(session_id)
+    }
+
+    pub fn retry_tool_approvals(&mut self) -> Option<ToolApprovalLoad> {
+        self.tool_approvals.retry_failed_load()
+    }
+
+    pub fn tool_approvals_loaded(
+        &mut self,
+        load: &ToolApprovalLoad,
+        result: Result<Vec<SessionToolApprovalRecord>, ToolApprovalFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        let folded = self.tool_approvals.loaded(load, result);
+        for record in folded {
+            self.upsert_folded_approval(record);
+        }
+        cx.notify();
+    }
+
+    pub fn tool_approval_decided(
+        &mut self,
+        approval: &SessionToolApprovalRecord,
+        result: Result<SessionToolApprovalRecord, ToolApprovalFailure>,
+        cx: &mut Context<Self>,
+    ) -> Option<ToolApprovalLoad> {
+        let (folded, load) = self.tool_approvals.decided(approval, result);
+        if let Some(record) = folded {
+            self.upsert_folded_approval(record);
+        }
+        cx.notify();
+        load
+    }
+
+    pub fn set_inbox_notice(&mut self, notice: Option<&'static str>, cx: &mut Context<Self>) {
+        if self.inbox_notice != notice {
+            self.inbox_notice = notice;
+            cx.notify();
+        }
+    }
+
+    pub fn clear_tool_approvals_and_queue_on_disconnect(&mut self) {
+        self.tool_approvals.clear_for_disconnect();
+        self.inbox_notice = None;
+        self.cancel_queue_edit();
+        self.clear_queue_state();
+    }
+
+    pub fn approval_cards(&self) -> Vec<ToolApprovalCard> {
+        let mut cards: Vec<ToolApprovalCard> = self
+            .pending_approvals
+            .iter()
+            .map(|item| ToolApprovalCard::from_inbox(item.clone(), self.inbox_notice))
+            .collect();
+        cards.extend(self.tool_approvals.cards());
+        cards
+    }
+
+    pub fn has_tool_approval_surface(&self) -> bool {
+        !self.folded_approvals.is_empty()
+            || !self.pending_approvals.is_empty()
+            || self.tool_approvals.shows(self.session_id.as_deref())
+    }
+
+    fn answer_approval_card(
+        &mut self,
+        card: &ToolApprovalCard,
+        approve: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if is_tool_approval_item(&card.item.id) {
+            if let Some(record) = self.tool_approvals.begin(&card.item.id, approve) {
+                if let Some(cb) = self.on_decide_tool_approval.clone() {
+                    cb(record, approve);
+                }
+                cx.notify();
+            }
+            return;
+        }
+        let allowed = if approve {
+            card.can_approve
+        } else {
+            card.can_reject
+        };
+        if !allowed {
+            return;
+        }
+        self.record_inline_approval_decision(&card.item, approve);
+        if let Some(cb) = &self.on_decide_approval {
+            cb(card.item.clone(), approve);
+        }
+        cx.notify();
+    }
+
+    pub fn apply_queue_loaded(&mut self, sid: &str, msgs: Vec<QueuedMessageRecord>) {
+        if self.session_id.as_deref() != Some(sid) {
+            return;
+        }
+        let cancel_edit =
+            should_cancel_queue_edit_after_load(self.queue_editing_message_id.as_deref(), &msgs);
+        self.queued_messages = msgs;
+        if cancel_edit {
+            self.cancel_queue_edit();
+        }
+    }
+
+    pub fn apply_queue_action_result(
+        &mut self,
+        sid: &str,
+        message_id: &str,
+        result: Result<Vec<QueuedMessageRecord>, String>,
+    ) {
+        if self.session_id.as_deref() != Some(sid) {
+            return;
+        }
+        if self.busy_queue_message_id.as_deref() == Some(message_id) {
+            self.busy_queue_message_id = None;
+        }
+        match result {
+            Ok(msgs) => {
+                let cancel_edit = should_cancel_queue_edit_after_action(
+                    self.queue_editing_message_id.as_deref(),
+                    message_id,
+                    &msgs,
+                );
+                self.queued_messages = msgs;
+                if cancel_edit {
+                    self.cancel_queue_edit();
+                }
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+            }
+        }
+    }
+
+    pub fn begin_queue_edit(&mut self, msg: &QueuedMessageRecord) {
+        if self.queue_editing_message_id.is_none() {
+            self.queue_saved_composer_text = Some(self.composer.text().to_string());
+        }
+        self.queue_editing_message_id = Some(msg.id.clone());
+        self.composer.clear();
+        self.composer.replace_text_in_range(None, msg.text());
+        self.composer_scroll_y = px(0.0);
+        self.error_message = None;
+    }
+
+    pub fn cancel_queue_edit(&mut self) {
+        restore_queue_edit_draft(
+            &mut self.queue_editing_message_id,
+            &mut self.queue_saved_composer_text,
+            &mut self.composer,
+        );
+        self.composer_scroll_y = px(0.0);
+    }
+
+    pub fn clear_queue_state(&mut self) {
+        self.queued_messages.clear();
+        self.busy_queue_message_id = None;
+        self.queue_editing_message_id = None;
+        self.queue_saved_composer_text = None;
+    }
+
+    pub fn submit_queue_edit(&mut self, cx: &mut Context<Self>) {
+        let (Some(sid), Some(mid), Some(cb)) = (
+            self.session_id.clone(),
+            self.queue_editing_message_id.clone(),
+            self.on_queue_edit.clone(),
+        ) else {
+            return;
+        };
+        if self.busy_queue_message_id.is_some() {
+            return;
+        }
+        let next_text = self.composer.text().trim().to_string();
+        if next_text.is_empty() {
+            self.error_message = Some("수정할 내용을 입력해 주세요.".to_string());
+            cx.notify();
+            return;
+        }
+        self.busy_queue_message_id = Some(mid.clone());
+        self.error_message = None;
+        cb(sid, mid, next_text);
+        cx.notify();
+    }
+
     pub fn set_start_options(&mut self, capture: impl Fn() -> StartSessionRequest + 'static) {
         self.capture_start = Box::new(capture);
     }
@@ -5634,6 +5889,7 @@ impl ThreadPane {
 
     pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
         self.composer_drag.end_drag();
+        self.cancel_queue_edit();
         let chat = self.outbox.fresh_chat();
         self.select_chat(chat);
         self.draft_project = (self.capture_start)().project_id;
@@ -5659,6 +5915,8 @@ impl ThreadPane {
         self.work_items.clear();
         self.work_items_session_id = None;
         self.reset_work_items_session_ui_state();
+        self.af_bound_session = None;
+        self.clear_queue_state();
         if let Ok(mut cache) = self.streaming_md_cache.lock() {
             cache.clear();
         }
@@ -6143,6 +6401,7 @@ impl ThreadPane {
         self.new_task_project_name = None;
         let changed = self.session_id.as_deref() != Some(sid);
         if changed {
+            self.cancel_queue_edit();
             self.select_chat(Chat::Existing(Arc::from(sid)));
         }
         self.session_id = Some(sid.to_string());
@@ -6158,6 +6417,8 @@ impl ThreadPane {
             self.item_thread_ids.clear();
             self.pending_approvals.clear();
             self.folded_approvals.clear();
+            self.af_bound_session = None;
+            self.clear_queue_state();
             self.expanded_file_records.clear();
             self.collapsed_inline_reports.clear();
             self.work_items.clear();
@@ -6919,6 +7180,10 @@ impl ThreadPane {
         }
         self.close_composer_tools();
         if self.draft_scope_locked || self.send_held_by_modal || self.is_session_archived() {
+            return;
+        }
+        if self.queue_editing_message_id.is_some() {
+            self.submit_queue_edit(cx);
             return;
         }
         if let Some(parsed) = parse_side_chat_draft(self.composer.text()) {
@@ -9604,7 +9869,7 @@ impl Render for ThreadPane {
         } else {
             let pane_entity = cx.entity().clone();
             let (top, bottom) =
-                if self.visible_subagents().is_some() && !self.pending_approvals.is_empty() {
+                if self.visible_subagents().is_some() && self.has_tool_approval_surface() {
                     (space::S1U, space::S1U)
                 } else {
                     (space::S4U, spacing::CHAT_TAIL_BREATHING_PX)
@@ -10509,7 +10774,12 @@ impl Render for ThreadPane {
                     )
             });
 
-        if !self.folded_approvals.is_empty() || !self.pending_approvals.is_empty() {
+        let approval_cards = self.approval_cards();
+        let tool_load_notice = self.tool_approvals.load_notice();
+        if !self.folded_approvals.is_empty()
+            || !approval_cards.is_empty()
+            || tool_load_notice.is_some()
+        {
             let mut approvals_col = div()
                 .w_full()
                 .flex_shrink_0()
@@ -10520,14 +10790,32 @@ impl Render for ThreadPane {
                 approvals_col =
                     approvals_col.child(render_folded_approval_row(ix, record, palette));
             }
-            if !self.pending_approvals.is_empty() {
-                let (approve_bg, approve_fg) = primary_action_style(palette, true);
+            if let Some(notice) = tool_load_notice {
+                approvals_col = approvals_col.child(
+                    div()
+                        .w_full()
+                        .px(px(space::S3U))
+                        .py(px(space::S2U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .child(notice),
+                );
+            }
+            if !approval_cards.is_empty() {
                 let (reject_fg, reject_bg, reject_border) = danger_pill_colors(palette);
-                let pending_total = self.pending_approvals.len();
+                let pending_total = approval_cards.len();
                 let mut pending_col = div().w_full().flex().flex_col().gap(px(space::S2U));
-                for (ix, item) in self.pending_approvals.iter().enumerate() {
-                    let approve_item = item.clone();
-                    let reject_item = item.clone();
+                for (ix, card_state) in approval_cards.into_iter().enumerate() {
+                    let item = card_state.item.clone();
+                    let approve_card = card_state.clone();
+                    let reject_card = card_state.clone();
+                    let can_approve = card_state.can_approve;
+                    let can_reject = card_state.can_reject;
+                    let (approve_bg, approve_fg) = primary_action_style(palette, can_approve);
                     let mut ask_body = div()
                         .w_full()
                         .min_w(px(crate::theme::nara_layout::ZERO_PX))
@@ -10538,6 +10826,16 @@ impl Render for ThreadPane {
                             palette,
                             explain_inbox_approval_reason_ko(&item.kind, &item.title, &item.body),
                         ));
+                    if let Some(notice) = card_state.notice {
+                        ask_body = ask_body.child(
+                            div()
+                                .w_full()
+                                .min_w(px(crate::theme::nara_layout::ZERO_PX))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.needs))
+                                .child(notice),
+                        );
+                    }
                     if !item.body.trim().is_empty() {
                         ask_body = ask_body.child(
                             div()
@@ -10564,8 +10862,15 @@ impl Render for ThreadPane {
                                 .px(px(space::S3_5U))
                                 .rounded(px(radius::MD))
                                 .bg(reject_bg)
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .active(|s| s.shadow(palette.lift_1()))
+                                .when(can_reject, |s| {
+                                    s.hover(|h| h.shadow(palette.lift_2()))
+                                        .active(|a| a.shadow(palette.lift_1()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.answer_approval_card(&reject_card, false, cx);
+                                        }))
+                                })
+                                .when(!can_reject, |s| s.opacity(crate::theme::opacity::DISABLED))
                                 .border_1()
                                 .border_color(reject_border)
                                 .flex()
@@ -10575,14 +10880,6 @@ impl Render for ThreadPane {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(reject_fg)
                                 .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.record_inline_approval_decision(&reject_item, false);
-                                    if let Some(cb) = &this.on_decide_approval {
-                                        cb(reject_item.clone(), false);
-                                    }
-                                    cx.notify();
-                                }))
                                 .child("거절"),
                         )
                         .child(
@@ -10593,8 +10890,15 @@ impl Render for ThreadPane {
                                 .px(px(space::S3_5U))
                                 .rounded(px(radius::MD))
                                 .bg(approve_bg)
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .active(|s| s.shadow(palette.lift_1()))
+                                .when(can_approve, |s| {
+                                    s.hover(|h| h.shadow(palette.lift_2()))
+                                        .active(|a| a.shadow(palette.lift_1()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.answer_approval_card(&approve_card, true, cx);
+                                        }))
+                                })
+                                .when(!can_approve, |s| s.opacity(crate::theme::opacity::DISABLED))
                                 .shadow(palette.lift_1())
                                 .flex()
                                 .items_center()
@@ -10603,14 +10907,6 @@ impl Render for ThreadPane {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(approve_fg)
                                 .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.record_inline_approval_decision(&approve_item, true);
-                                    if let Some(cb) = &this.on_decide_approval {
-                                        cb(approve_item.clone(), true);
-                                    }
-                                    cx.notify();
-                                }))
                                 .child("승인"),
                         );
                     let card = crate::ui_components::nara::nara_ask(
@@ -10621,7 +10917,11 @@ impl Render for ThreadPane {
                                 .then(|| format!("{}/{pending_total}", ix + 1)),
                             primary_label: String::new(),
                             secondary_label: String::new(),
-                            state: crate::ui_components::nara::PartState::Waiting,
+                            state: if can_approve || can_reject {
+                                crate::ui_components::nara::PartState::Waiting
+                            } else {
+                                crate::ui_components::nara::PartState::Offline
+                            },
                             summary_when_done: None,
                             body_slot: Some(ask_body.into_any_element()),
                             actions_slot: Some(ask_actions.into_any_element()),
@@ -10650,6 +10950,231 @@ impl Render for ThreadPane {
                     .pt(px(space::S2U))
                     .bg(rgb(palette.bg))
                     .child(centered_reading_row(approvals_col)),
+            );
+        }
+
+        if !self.queued_messages.is_empty() || self.queue_editing_message_id.is_some() {
+            let q_busy = self.busy_queue_message_id.is_some();
+            let mut tray = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .p(px(space::S3U))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.s1))
+                .border_1()
+                .border_color(rgba(palette.line));
+            tray = tray.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg2))
+                            .child(format!("대기 중인 메시지 {}건", self.queued_messages.len())),
+                    ),
+            );
+            if self.queue_editing_message_id.is_some() {
+                tray = tray.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.needs))
+                                .child("입력창에서 대기 메시지를 수정 중이에요."),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1_5U))
+                                .child(
+                                    div()
+                                        .id("thread-queue-edit-cancel")
+                                        .px(px(space::S2U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg2))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_queue_edit();
+                                            cx.notify();
+                                        }))
+                                        .child("취소"),
+                                )
+                                .child(
+                                    div()
+                                        .id("thread-queue-edit-save")
+                                        .px(px(space::S2U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.action_bg))
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.action_fg))
+                                        .when(!q_busy, |d| {
+                                            d.cursor_pointer().on_click(cx.listener(
+                                                |this, _, _, cx| {
+                                                    this.submit_queue_edit(cx);
+                                                },
+                                            ))
+                                        })
+                                        .when(q_busy, |d| {
+                                            d.opacity(crate::theme::opacity::DISABLED)
+                                        })
+                                        .child("수정 저장"),
+                                ),
+                        ),
+                );
+            }
+            for (ix, qm) in self.queued_messages.iter().enumerate() {
+                let qm_edit = qm.clone();
+                let mid_send = qm.id.clone();
+                let mid_del = qm.id.clone();
+                let editable = qm.is_editable();
+                let display_text = qm.text().to_string();
+                tray = tray.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .px(px(space::S2U))
+                        .py(px(space::S1U))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .child(display_text),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S1U))
+                                .flex_shrink_0()
+                                .when(editable, |d| {
+                                    d.child(
+                                        div()
+                                            .id(("thread-queue-edit", ix))
+                                            .px(px(space::S2U))
+                                            .py(px(space::S0_5U))
+                                            .rounded(px(radius::SM))
+                                            .bg(rgb(palette.s3))
+                                            .text_size(px(type_scale::XS2))
+                                            .text_color(rgb(palette.fg2))
+                                            .when(!q_busy, |b| {
+                                                b.cursor_pointer().on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        this.begin_queue_edit(&qm_edit);
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                            })
+                                            .when(q_busy, |b| {
+                                                b.opacity(crate::theme::opacity::DISABLED)
+                                            })
+                                            .child("수정"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(("thread-queue-send-now", ix))
+                                        .px(px(space::S2U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s3))
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg))
+                                        .when(!q_busy, |b| {
+                                            b.cursor_pointer().on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    if this.busy_queue_message_id.is_some() {
+                                                        return;
+                                                    }
+                                                    if let (Some(sid), Some(cb)) = (
+                                                        this.session_id.clone(),
+                                                        this.on_queue_send_now.clone(),
+                                                    ) {
+                                                        this.busy_queue_message_id =
+                                                            Some(mid_send.clone());
+                                                        this.error_message = None;
+                                                        cb(sid, mid_send.clone());
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                        })
+                                        .when(q_busy, |b| {
+                                            b.opacity(crate::theme::opacity::DISABLED)
+                                        })
+                                        .child("지금 보내기"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("thread-queue-delete", ix))
+                                        .px(px(space::S2U))
+                                        .py(px(space::S0_5U))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s3))
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.failed))
+                                        .when(!q_busy, |b| {
+                                            b.cursor_pointer().on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    if this.busy_queue_message_id.is_some() {
+                                                        return;
+                                                    }
+                                                    if let (Some(sid), Some(cb)) = (
+                                                        this.session_id.clone(),
+                                                        this.on_queue_delete.clone(),
+                                                    ) {
+                                                        this.busy_queue_message_id =
+                                                            Some(mid_del.clone());
+                                                        this.error_message = None;
+                                                        cb(sid, mid_del.clone());
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                        })
+                                        .when(q_busy, |b| {
+                                            b.opacity(crate::theme::opacity::DISABLED)
+                                        })
+                                        .child("삭제"),
+                                ),
+                        ),
+                );
+            }
+            root = root.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .pt(px(space::S2U))
+                    .bg(rgb(palette.bg))
+                    .child(centered_reading_row(tray)),
             );
         }
 
@@ -18324,5 +18849,116 @@ mod tests {
             None,
             None,
         ));
+    }
+
+    #[test]
+    fn queue_edit_action_on_other_message_preserves_active_edit() {
+        let msg_a = QueuedMessageRecord {
+            id: "q-a".to_string(),
+            session_id: "s-1".to_string(),
+            input: serde_json::json!({ "text": "메시지 A" }),
+            sender: None,
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            editable: Some(true),
+        };
+        assert!(!should_cancel_queue_edit_after_action(
+            Some("q-a"),
+            "q-b",
+            std::slice::from_ref(&msg_a),
+        ));
+        assert!(should_cancel_queue_edit_after_action(
+            Some("q-a"),
+            "q-a",
+            std::slice::from_ref(&msg_a),
+        ));
+        assert!(should_cancel_queue_edit_after_action(
+            Some("q-a"),
+            "q-b",
+            &[],
+        ));
+        assert!(!should_cancel_queue_edit_after_load(
+            Some("q-a"),
+            std::slice::from_ref(&msg_a),
+        ));
+        assert!(should_cancel_queue_edit_after_load(Some("q-a"), &[]));
+    }
+
+    #[test]
+    fn queue_edit_cancel_restores_original_composer_draft() {
+        let mut editing_id = Some("q-a".to_string());
+        let mut saved = Some("원래 초안".to_string());
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "수정 중인 대기 메시지");
+        restore_queue_edit_draft(&mut editing_id, &mut saved, &mut composer);
+        assert!(editing_id.is_none());
+        assert!(saved.is_none());
+        assert_eq!(composer.text(), "원래 초안");
+    }
+
+    #[test]
+    fn queue_action_success_advances_seq_and_drops_stale_load() {
+        let mut seq = 5u64;
+        let in_flight_load = seq;
+        assert!(should_apply_queue_load(
+            seq,
+            in_flight_load,
+            Some("s-1"),
+            "s-1"
+        ));
+        advance_queue_load_seq_on_action(&mut seq, false);
+        assert_eq!(seq, 5);
+        advance_queue_load_seq_on_action(&mut seq, true);
+        assert_eq!(seq, 6);
+        assert!(!should_apply_queue_load(
+            seq,
+            in_flight_load,
+            Some("s-1"),
+            "s-1"
+        ));
+        assert!(should_apply_queue_load(seq, seq, Some("s-1"), "s-1"));
+        assert!(!should_apply_queue_load(seq, seq, Some("s-2"), "s-1"));
+    }
+}
+
+pub(crate) fn should_apply_queue_load(
+    current_seq: u64,
+    request_seq: u64,
+    active_session_id: Option<&str>,
+    target_session_id: &str,
+) -> bool {
+    request_seq == current_seq && active_session_id == Some(target_session_id)
+}
+
+pub(crate) fn advance_queue_load_seq_on_action(current_seq: &mut u64, succeeded: bool) {
+    if succeeded {
+        *current_seq = current_seq.wrapping_add(1);
+    }
+}
+
+fn should_cancel_queue_edit_after_load(
+    editing_id: Option<&str>,
+    next_messages: &[QueuedMessageRecord],
+) -> bool {
+    editing_id.is_some_and(|edit_id| !next_messages.iter().any(|m| m.id == edit_id))
+}
+
+fn should_cancel_queue_edit_after_action(
+    editing_id: Option<&str>,
+    action_message_id: &str,
+    next_messages: &[QueuedMessageRecord],
+) -> bool {
+    editing_id == Some(action_message_id)
+        || should_cancel_queue_edit_after_load(editing_id, next_messages)
+}
+
+fn restore_queue_edit_draft(
+    editing_id: &mut Option<String>,
+    saved_text: &mut Option<String>,
+    composer: &mut ComposerBuffer,
+) {
+    *editing_id = None;
+    if let Some(saved) = saved_text.take() {
+        composer.clear();
+        composer.replace_text_in_range(None, &saved);
     }
 }

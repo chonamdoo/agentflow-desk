@@ -56,6 +56,7 @@ pub mod setup_view;
 pub mod studios_think_pane;
 pub mod task_pane;
 pub mod theme;
+pub mod thread_approvals;
 pub mod thread_composer;
 pub mod thread_working_card;
 pub mod turn_diff;

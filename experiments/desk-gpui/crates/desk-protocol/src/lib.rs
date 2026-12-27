@@ -17,6 +17,7 @@ pub mod approval_outcomes;
 pub mod auth;
 pub mod automations;
 pub mod bindings;
+pub mod bot_approval_states;
 pub mod bot_guard;
 pub mod bot_pages;
 pub mod bot_subagent_edit;
@@ -67,6 +68,7 @@ pub mod setup;
 pub mod starter_issues;
 pub mod state;
 pub mod subagents;
+pub mod tool_approvals;
 pub mod tool_search;
 pub mod transcript;
 pub mod transcript_repair;
@@ -301,7 +303,7 @@ pub use ops_studios::{
     IncidentRecordEntry, IncidentsStoreResponse, MergeGithubPrResponse, ProjectAutomationSettings,
     ProjectVisionResponse, ProjectVisionSave, RunAutomationOutcome, ScorecardParticipantRow,
     SkippedAutomation, StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord,
-    StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest,
+    StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest, parse_vision_conflict,
 };
 pub use orchestration::{
     ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestBody,
@@ -432,18 +434,24 @@ pub use subagents::{
     SubagentReturnBreadcrumb, SubagentStopContext, SubagentStopDenial, SubagentStopPlan,
     clamp_child_autonomy,
 };
+pub use tool_approvals::{
+    SessionToolApprovalRecord, ToolApprovalDecisionRequest, ToolApprovalDecisionResponse,
+    ToolApprovalRiskLevel, ToolApprovalStatus, ToolApprovalsListResponse,
+};
 pub use tool_search::{
     MODEL_TOOL_LIMIT, ToolLimitCheck, ToolSearchEntry, ToolSearchIndex, ToolSearchMatch,
     ToolSearchOutput, check_model_tool_limit, check_tool_limit_with,
 };
 pub use transcript::{
-    AssistantMessageFields, ErrorItemFields, FollowupSuggestion, Item, ItemRecord, ItemStatus,
-    MAX_FOLLOWUP_SUGGESTIONS, NoticeItemFields, ReasoningItemFields, SendMessageResponse,
-    SendMessageStatus, SessionFollowups, SessionSnapshot, SessionWorkItem,
-    SessionWorkItemDoneReport, SessionWorkItemHistoryEntry, SessionWorkItemHistoryResponse,
-    SessionWorkItemsResponse, SubagentItemFields, SubagentStats, TextItemFields, Thread,
-    ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn, TurnStatus,
-    UserMessageFields, UserQuestionItemFields, WhenBusy, latest_followups_from_snapshot,
+    AssistantMessageFields, DeleteQueuedMessageResponse, EditQueuedMessageResponse,
+    ErrorItemFields, FollowupSuggestion, Item, ItemRecord, ItemStatus, MAX_FOLLOWUP_SUGGESTIONS,
+    NoticeItemFields, QueuedMessageRecord, QueuedMessagesResponse, ReasoningItemFields,
+    SendMessageResponse, SendMessageStatus, SendNowQueuedMessageResponse, SessionFollowups,
+    SessionSnapshot, SessionWorkItem, SessionWorkItemDoneReport, SessionWorkItemHistoryEntry,
+    SessionWorkItemHistoryResponse, SessionWorkItemsResponse, SubagentItemFields, SubagentStats,
+    TextItemFields, Thread, ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn,
+    TurnStatus, UserMessageFields, UserQuestionItemFields, WhenBusy,
+    latest_followups_from_snapshot,
 };
 pub use transcript_repair::{
     INTERRUPTED_TOOL_CALL_MESSAGE, TranscriptBlock, TranscriptMessage, TranscriptRole,

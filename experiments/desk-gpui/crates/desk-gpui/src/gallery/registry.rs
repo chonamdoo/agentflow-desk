@@ -68,6 +68,12 @@ screens! {
         frame: Center,
         required: [Typical, Busy],
     },
+    ThreadApprovals => {
+        key: "thread.approvals",
+        entries: fixtures::thread_approvals::ENTRIES,
+        frame: Center,
+        required: [Typical, Blocked],
+    },
     ProjectHeader => {
         key: "project.header",
         entries: fixtures::project_header::ENTRIES,
@@ -657,7 +663,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
 });
 
 navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {
-    Chat => [ThreadComposer, ThreadWorkingCard],
+    Chat => [ThreadComposer, ThreadWorkingCard, ThreadApprovals],
     TasksPr => [],
     Qa => [QaPane, QaBrowserPanel],
 });

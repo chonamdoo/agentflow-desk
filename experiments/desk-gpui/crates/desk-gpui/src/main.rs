@@ -252,6 +252,7 @@ use crate::theme::{
     badge_for_session_status, border, danger_pill_colors, motion, primary_action_style, radius,
     space, status_badge, status_pill, target_switcher, transparent, type_scale,
 };
+use crate::thread_pane::session_tool_approvals::{ToolApprovalGate, ToolApprovalLoad};
 use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadCutSelection,
     ThreadFindInChat, ThreadPane, ThreadSelectAll, can_interrupt_session,
@@ -2625,6 +2626,9 @@ pub struct DeskApp {
     status_bar_last_today_usage_fetch: Option<Instant>,
     hydration: SecondaryHydrationTracker,
     failover_toast: Option<FailoverToastState>,
+    pending_tool_approvals_seq: u64,
+    queue_load_seq: u64,
+    shared_in_flight_tool_approvals: Arc<Mutex<HashSet<String>>>,
     resumable_sessions: Vec<ResumableSessionEntry>,
     project_delete_blocker: Option<ProjectDeleteBlockerBannerState>,
     pending_bot_focus: bool,
@@ -3775,6 +3779,10 @@ impl DeskApp {
         let backend_for_subagent_stop = backend.clone();
         let dictation_owner = cx.weak_entity();
         let bot_dictation_owner = dictation_owner.clone();
+        let shared_in_flight_tool_approvals: Arc<Mutex<HashSet<String>>> =
+            Arc::new(Mutex::new(HashSet::new()));
+        let thread_in_flight_tool_approvals = shared_in_flight_tool_approvals.clone();
+        let inbox_in_flight_tool_approvals = shared_in_flight_tool_approvals.clone();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -3986,6 +3994,10 @@ impl DeskApp {
                 }),
                 Arc::new(|_| {}),
             );
+            let backend_for_tool_decide = backend_for_side_chat.clone();
+            let backend_for_queue_send_now = backend_for_side_chat.clone();
+            let backend_for_queue_edit = backend_for_side_chat.clone();
+            let backend_for_queue_delete = backend_for_side_chat.clone();
             pane.set_on_side_chat(Arc::new(
                 move |sid, question, attachments, existing_child_id| {
                     backend_for_side_chat.start_side_chat(
@@ -3996,6 +4008,21 @@ impl DeskApp {
                     );
                 },
             ));
+            pane.set_shared_tool_approval_deciding(thread_in_flight_tool_approvals);
+            pane.set_on_decide_tool_approval(Arc::new(move |approval, approve| {
+                backend_for_tool_decide.decide_session_tool_approval(approval, approve);
+            }));
+            pane.set_on_queue_handlers(
+                Arc::new(move |sid, mid| {
+                    backend_for_queue_send_now.send_now_session_queue_message(sid, mid);
+                }),
+                Arc::new(move |sid, mid, text| {
+                    backend_for_queue_edit.edit_session_queue_message(sid, mid, text);
+                }),
+                Arc::new(move |sid, mid| {
+                    backend_for_queue_delete.delete_session_queue_message(sid, mid);
+                }),
+            );
             let backend_for_compaction_policy = backend_for_compact.clone();
             let compaction_policy_connection = model_connection.clone();
             pane.set_on_compact_session(Arc::new(move |sid| {
@@ -4276,7 +4303,20 @@ impl DeskApp {
             }))
             .with_attach_retry_handler(Arc::new(move |item_id, target| {
                 backend_for_attach_retry.retry_af_attach(item_id, target);
-            }));
+            }))
+            .with_recheck_handler({
+                let inbox_recheck_tx = backend.ui_tx.clone();
+                Arc::new(move || {
+                    let _ = inbox_recheck_tx.try_send(BackendMsg::RecheckInbox);
+                })
+            })
+            .with_shared_tool_approval_in_flight(inbox_in_flight_tool_approvals)
+            .with_tool_approval_decide_handler({
+                let backend_for_inbox_tool = backend.clone();
+                Arc::new(move |approval, approve| {
+                    backend_for_inbox_tool.decide_session_tool_approval(approval, approve);
+                })
+            });
             pane.set_on_verify_sent(Some(Arc::new(move |sid| {
                 let _ = inbox_verify_tx.try_send(BackendMsg::SelectSession(sid));
             })));
@@ -5720,6 +5760,9 @@ impl DeskApp {
             status_bar_last_today_usage_fetch: None,
             hydration: SecondaryHydrationTracker::default(),
             failover_toast: None,
+            pending_tool_approvals_seq: 0,
+            queue_load_seq: 0,
+            shared_in_flight_tool_approvals,
             resumable_sessions: Vec::new(),
             project_delete_blocker: None,
             pending_bot_focus: false,
@@ -5982,6 +6025,8 @@ impl DeskApp {
             while let Ok(msg) = ui_rx.recv().await {
                 let updated = this.update(cx, |app, cx| {
                     app.handle_backend_msg(msg, &session_slot, cx);
+                    app.sync_inbox_connection(cx);
+                    app.sync_tool_approvals(cx);
                     app.settle_thread_draft_owner(None, cx);
                     app.sync_pre_send_readiness_slot(cx);
                     app.sync_bot_computer_stream(cx);
@@ -7042,7 +7087,7 @@ impl DeskApp {
             return false;
         }
         let pane = self.thread_pane.read(cx);
-        if pane.session_archived {
+        if pane.session_archived || !self.inbox_pane.read(cx).connection.is_live() {
             return false;
         }
         let expected_session_id = pane.session_id.as_deref().or(Some(active_sid));
@@ -7114,13 +7159,18 @@ impl DeskApp {
         if active_questions.is_empty() && notice.is_none() {
             return None;
         }
+        let notice = if active_questions.is_empty() {
+            notice
+        } else {
+            self.inbox_pane.read(cx).connection.notice()
+        };
         let (expected_session_id, gate_blocked) = {
             let pane = self.thread_pane.read(cx);
             (
                 pane.session_id
                     .clone()
                     .or_else(|| self.active_session_id.clone()),
-                pane.session_archived,
+                pane.session_archived || !self.inbox_pane.read(cx).connection.is_live(),
             )
         };
         let targets = SharedQuestionRespondTargets {
@@ -7151,9 +7201,7 @@ impl DeskApp {
             .flex()
             .flex_col()
             .gap(px(space::S2U));
-        if let Some(notice) = notice
-            && active_questions.is_empty()
-        {
+        if let Some(notice) = notice {
             inner = inner.child(
                 div()
                     .id("session-question-status-thread")
@@ -7169,8 +7217,10 @@ impl DeskApp {
                     .child(notice.to_string()),
             );
         }
+        let notice_height_px = notice.map_or(0.0, |_| type_scale::legacy::LH_20 + 3.0 * space::S2U);
         let body_max_height_px =
-            thread_question_body_max_height_px(viewport_height, active_questions.len());
+            thread_question_body_max_height_px(viewport_height, active_questions.len())
+                - notice_height_px / active_questions.len().max(1) as f32;
         for meta in active_questions {
             let transcript_item = self
                 .thread_transcript_user_questions
@@ -7239,6 +7289,7 @@ impl DeskApp {
                 cx.notify();
             }
         });
+        self.sync_tool_approvals(cx);
         let mut app_changed = self.set_thread_pending_questions(matching_questions);
         if self.thread_question_notice_session_id.as_deref() != self.active_session_id.as_deref() {
             self.thread_question_notice_session_id = None;
@@ -7248,6 +7299,102 @@ impl DeskApp {
         if app_changed {
             cx.notify();
         }
+    }
+
+    fn reload_pending_tool_approvals(&mut self) {
+        self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
+        let req = self.pending_tool_approvals_seq;
+        self.backend.load_pending_tool_approvals(req);
+    }
+
+    fn reload_session_queue(&mut self, sid: String) {
+        self.queue_load_seq = self.queue_load_seq.wrapping_add(1);
+        let req = self.queue_load_seq;
+        self.backend.load_session_queue(sid, req);
+    }
+
+    fn sync_tool_approvals(&mut self, cx: &mut Context<Self>) {
+        let generation = self.backend.connection_generation();
+        let session_id = self.active_session_id.clone();
+        let archived = self.thread_pane.read(cx).session_archived;
+        let af_bound = session_id.as_deref().is_some_and(|sid| {
+            self.thread_pane.read(cx).af_bound_session.as_deref() == Some(sid)
+                || sid.starts_with("af:")
+        });
+        let gate = ToolApprovalGate {
+            connected: self.surface_state.connection.connected,
+            signed_out: self.backend.is_session_revoked(),
+            archived,
+            af_bound,
+            read_only: self.bots_pane.read(cx).read_only_send_reason().is_some(),
+            full_stop: self.bots_estop,
+            host_hold: self.surface_state.host_mode.mode != HostMode::Normal,
+        };
+        let load = self.thread_pane.update(cx, |pane, cx| {
+            pane.sync_tool_approvals(session_id.as_deref(), generation, gate, cx)
+        });
+        self.load_tool_approvals(load);
+    }
+
+    fn load_tool_approvals(&self, load: Option<ToolApprovalLoad>) {
+        if let Some(load) = load {
+            self.backend.load_session_tool_approvals(load);
+        }
+    }
+
+    fn recheck_inbox_again(&mut self, cx: &mut Context<Self>) {
+        let round = self.inbox_pane.update(cx, |pane, cx| {
+            let round = pane.recheck_again();
+            if round.is_some() {
+                cx.notify();
+            }
+            round
+        });
+        if let Some(round) = round {
+            self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
+            let tool_request = self.pending_tool_approvals_seq;
+            self.backend.recheck_inbox(round, tool_request);
+        }
+    }
+
+    fn sync_inbox_connection(&mut self, cx: &mut Context<Self>) {
+        let connected = self.surface_state.connection.connected;
+        let generation = self.backend.connection_generation();
+        let server = connected.then(|| self.backend.inbox_server()).flatten();
+        let (round, notice) = self.inbox_pane.update(cx, |pane, cx| {
+            let before = pane.connection.notice();
+            pane.connection.see_server(server);
+            let round = pane.sync_connection(connected, generation);
+            let notice = pane.connection.notice();
+            if before != notice {
+                cx.notify();
+            }
+            (round, notice)
+        });
+        self.thread_pane
+            .update(cx, |pane, cx| pane.set_inbox_notice(notice, cx));
+        if let Some(round) = round {
+            self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
+            let tool_request = self.pending_tool_approvals_seq;
+            self.backend.recheck_inbox(round, tool_request);
+        }
+    }
+
+    fn clear_approvals_and_queue_on_disconnect(&mut self, cx: &mut Context<Self>) {
+        self.pending_tool_approvals_seq = self.pending_tool_approvals_seq.wrapping_add(1);
+        self.queue_load_seq = self.queue_load_seq.wrapping_add(1);
+        if let Ok(mut ids) = self.shared_in_flight_tool_approvals.lock() {
+            ids.clear();
+        }
+        self.inbox_pane.update(cx, |pane, cx| {
+            pane.clear_tool_approvals_on_disconnect();
+            cx.notify();
+        });
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.clear_tool_approvals_and_queue_on_disconnect();
+            cx.notify();
+        });
+        self.recalculate_confirm_counts(cx);
     }
 
     fn clear_active_session_surfaces(
@@ -8523,6 +8670,8 @@ impl DeskApp {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
         }
         self.backend.request_thread(sid.to_string(), t_gen);
+        self.reload_session_queue(sid.to_string());
+        self.sync_tool_approvals(cx);
         let pid = resolve_thread_new_task_project_id(
             Some(sid),
             &self.sessions_meta,
@@ -8655,9 +8804,14 @@ impl DeskApp {
     }
 
     fn recalculate_confirm_counts(&mut self, cx: &mut Context<Self>) {
-        let (actionable_count, open_items) = self.inbox_pane.read_with(cx, |pane, _| {
-            (pane.actionable_count(), pane.open_items.clone())
-        });
+        let (actionable_count, open_items, tool_approvals) =
+            self.inbox_pane.read_with(cx, |pane, _| {
+                (
+                    pane.actionable_count(),
+                    pane.open_items.clone(),
+                    pane.tool_approvals.clone(),
+                )
+            });
         for project in &mut self.projects {
             let pid = project.id.as_str();
             let task_sessions: HashSet<&str> = project
@@ -8665,7 +8819,7 @@ impl DeskApp {
                 .iter()
                 .filter_map(|t| t.session_id.as_deref())
                 .collect();
-            project.pending_confirm_count = open_items
+            let inbox_count = open_items
                 .iter()
                 .filter(|item| {
                     item.is_actionable()
@@ -8676,6 +8830,14 @@ impl DeskApp {
                                 .is_some_and(|sid| task_sessions.contains(sid)))
                 })
                 .count();
+            let tool_count = tool_approvals
+                .iter()
+                .filter(|approval| {
+                    approval.project_id.as_deref() == Some(pid)
+                        || task_sessions.contains(approval.session_id.as_str())
+                })
+                .count();
+            project.pending_confirm_count = inbox_count + tool_count;
         }
         self.bench
             .lock()
@@ -9685,6 +9847,13 @@ impl DeskApp {
                 self.refresh_health_studio_if_open(cx);
                 self.backend.refresh_settings_document();
                 self.backend.refresh_resolved_inbox();
+                self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reload_pending_tool_approvals();
+                if let Some(sid) = self.active_session_id.clone() {
+                    self.reload_session_queue(sid);
+                }
+                self.sync_inbox_connection(cx);
+                self.sync_tool_approvals(cx);
                 if let Some((pid, project_gen, epoch)) =
                     self.swarm_batches_state.begin_refresh_active()
                 {
@@ -9705,6 +9874,7 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.clear_dictation(cx);
                 });
+                self.clear_approvals_and_queue_on_disconnect(cx);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -9735,6 +9905,7 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.clear_dictation(cx);
                 });
+                self.clear_approvals_and_queue_on_disconnect(cx);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -9779,6 +9950,7 @@ impl DeskApp {
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.clear_dictation(cx);
                 });
+                self.clear_approvals_and_queue_on_disconnect(cx);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
                 self.factory_incidents_pane
@@ -9804,6 +9976,11 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::HeartbeatAck => {
+                let load = self
+                    .thread_pane
+                    .update(cx, |pane, _| pane.retry_tool_approvals());
+                self.load_tool_approvals(load);
+                self.recheck_inbox_again(cx);
                 let was_disconnected = !self.surface_state.connection.connected;
                 if was_disconnected {
                     self.host_came_back();
@@ -9811,6 +9988,10 @@ impl DeskApp {
                     self.sync_factory_stop(cx);
                     self.factory_stop
                         .update(cx, |control, cx| control.refresh(cx));
+                    self.reload_pending_tool_approvals();
+                    if let Some(sid) = self.active_session_id.clone() {
+                        self.reload_session_queue(sid);
+                    }
                     self.settings_pane
                         .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                     self.backend.refresh_snapshot();
@@ -9947,6 +10128,7 @@ impl DeskApp {
                         });
                         self.add_project_modal
                             .update(cx, |m, cx| m.invalidate_in_flight(cx));
+                        self.clear_approvals_and_queue_on_disconnect(cx);
                         self.thread_pane
                             .update(cx, |pane, cx| pane.clear_login_again_opening(cx));
                     }
@@ -10237,6 +10419,14 @@ impl DeskApp {
                 self.factory_stop
                     .update(cx, |control, cx| control.refresh(cx));
                 self.backend.refresh_resolved_inbox();
+                self.reload_pending_tool_approvals();
+                if let Some(sid) = self.active_session_id.clone() {
+                    let load = self
+                        .thread_pane
+                        .update(cx, |pane, _| pane.reload_tool_approvals(&sid));
+                    self.load_tool_approvals(load);
+                    self.reload_session_queue(sid);
+                }
                 self.bots_pane
                     .update(cx, |pane, cx| pane.reload_open_page(cx));
                 self.settings_pane
@@ -11540,6 +11730,13 @@ impl DeskApp {
                 self.sync_inbox_sent_items(cx);
                 self.backend.refresh_settings_document();
                 self.backend.refresh_resolved_inbox();
+                self.clear_approvals_and_queue_on_disconnect(cx);
+                self.reload_pending_tool_approvals();
+                if let Some(sid) = self.active_session_id.clone() {
+                    self.reload_session_queue(sid);
+                }
+                self.sync_inbox_connection(cx);
+                self.sync_tool_approvals(cx);
                 self.mobile_pairing_view.update(cx, |view, cx| {
                     view.on_connection_generation_changed(cx);
                 });
@@ -11668,6 +11865,156 @@ impl DeskApp {
                 });
                 self.recalculate_confirm_counts(cx);
                 cx.notify();
+            }
+            BackendMsg::RecheckInbox => {
+                if self.surface_state.connection.connected {
+                    self.recheck_inbox_again(cx);
+                } else {
+                    self.server_error = None;
+                    self.handle_backend_msg(BackendMsg::RetryRemoteAttach, session_slot, cx);
+                }
+            }
+            BackendMsg::InboxRechecked {
+                round,
+                tool_request,
+                result,
+            } => {
+                let server = self.backend.inbox_server();
+                let apply_tools = tool_request == self.pending_tool_approvals_seq;
+                let changed = self.inbox_pane.update(cx, |pane, cx| {
+                    cx.notify();
+                    pane.connection.see_server(server);
+                    pane.finish_recheck(round, result, apply_tools)
+                });
+                if changed {
+                    self.recalculate_confirm_counts(cx);
+                    cx.notify();
+                }
+            }
+            BackendMsg::ToolApprovalsLoaded { load, result } => {
+                self.thread_pane
+                    .update(cx, |pane, cx| pane.tool_approvals_loaded(&load, result, cx));
+            }
+            BackendMsg::AllToolApprovalsLoaded { request, result } => {
+                const TOOL_APPROVAL_LOAD_ERROR: &str =
+                    "승인 요청을 불러오지 못했어요. 잠시 뒤 다시 확인해요.";
+                if request == self.pending_tool_approvals_seq {
+                    match result {
+                        Ok(items) => {
+                            self.inbox_pane.update(cx, |pane, cx| {
+                                pane.connection.mark_tools_loaded();
+                                pane.set_tool_approvals(items);
+                                if pane.error_message.as_deref() == Some(TOOL_APPROVAL_LOAD_ERROR) {
+                                    pane.error_message = None;
+                                }
+                                cx.notify();
+                            });
+                            self.recalculate_confirm_counts(cx);
+                            cx.notify();
+                        }
+                        Err(
+                            crate::thread_pane::session_tool_approvals::ToolApprovalFailure::Unsupported,
+                        ) => {
+                            self.inbox_pane.update(cx, |pane, cx| {
+                                pane.connection.mark_tools_loaded();
+                                pane.set_tool_approvals(Vec::new());
+                                if pane.error_message.as_deref() == Some(TOOL_APPROVAL_LOAD_ERROR) {
+                                    pane.error_message = None;
+                                }
+                                cx.notify();
+                            });
+                            self.recalculate_confirm_counts(cx);
+                            cx.notify();
+                        }
+                        Err(_) => {
+                            self.inbox_pane.update(cx, |pane, cx| {
+                                pane.error_message = Some(TOOL_APPROVAL_LOAD_ERROR.to_string());
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+            }
+            BackendMsg::ToolApprovalDecided { approval, result } => {
+                let err_notice = result.as_ref().err().map(|_| {
+                    "답을 저장하지 못했어요. 상태를 확인한 뒤 다시 눌러 주세요.".to_string()
+                });
+                if let Ok(mut ids) = self.shared_in_flight_tool_approvals.lock() {
+                    ids.remove(&approval.approval_id);
+                }
+                let load = self.thread_pane.update(cx, |pane, cx| {
+                    pane.tool_approval_decided(&approval, result, cx)
+                });
+                let next_load = load.or_else(|| {
+                    if self.active_session_id.as_deref() == Some(approval.session_id.as_str()) {
+                        self.thread_pane.update(cx, |pane, _| {
+                            pane.reload_tool_approvals(&approval.session_id)
+                        })
+                    } else {
+                        None
+                    }
+                });
+                self.load_tool_approvals(next_load);
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.finish_tool_approval(&approval.approval_id);
+                    if let Some(err) = err_notice {
+                        pane.error_message = Some(err);
+                    }
+                    cx.notify();
+                });
+                self.reload_pending_tool_approvals();
+            }
+            BackendMsg::SessionToolApprovalChanged { session_id } => {
+                self.reload_pending_tool_approvals();
+                let load = self
+                    .thread_pane
+                    .update(cx, |pane, _| pane.reload_tool_approvals(&session_id));
+                self.load_tool_approvals(load);
+            }
+            BackendMsg::SessionQueueLoaded {
+                request,
+                session_id,
+                result,
+            } => {
+                if crate::thread_pane::should_apply_queue_load(
+                    self.queue_load_seq,
+                    request,
+                    self.active_session_id.as_deref(),
+                    &session_id,
+                ) {
+                    self.thread_pane.update(cx, |pane, cx| {
+                        match result {
+                            Ok(msgs) => pane.apply_queue_loaded(&session_id, msgs),
+                            Err(err) => pane.error_message = Some(err),
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+            BackendMsg::SessionQueueActionResult {
+                session_id,
+                message_id,
+                result,
+            } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    crate::thread_pane::advance_queue_load_seq_on_action(
+                        &mut self.queue_load_seq,
+                        result.is_ok(),
+                    );
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.apply_queue_action_result(&session_id, &message_id, result);
+                        cx.notify();
+                    });
+                }
+            }
+            BackendMsg::SessionQueueChanged { session_id, reason } => {
+                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    self.reload_session_queue(session_id.clone());
+                    if reason.is_some() {
+                        let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                        self.backend.request_thread(session_id, t_gen);
+                    }
+                }
             }
             BackendMsg::OpenWebUi(path_suffix) => {
                 self.open_web_ui(path_suffix.as_deref(), cx);
@@ -11814,6 +12161,8 @@ impl DeskApp {
                                 pane.session_status = payload.status;
                                 pane.session_archived = effective_archived;
                                 pane.own_archive = payload.archived;
+                                pane.af_bound_session =
+                                    payload.af_bound.then(|| session_id.clone());
                                 if !effective_archived {
                                     pane.archive_project_id = None;
                                 }
@@ -12043,6 +12392,11 @@ impl DeskApp {
                     self.active_session_usage_sync.clear();
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     self.backend.request_thread(sid.to_string(), t_gen);
+                    self.reload_session_queue(sid.to_string());
+                    let load = self
+                        .thread_pane
+                        .update(cx, |pane, _| pane.reload_tool_approvals(sid));
+                    self.load_tool_approvals(load);
                 }
             }
             BackendMsg::OptimisticRemoveInboxItem(item_id) => {
@@ -17685,6 +18039,7 @@ impl DeskApp {
         self.sync_new_session_modal_runtime(cx);
 
         self.projects = project_overviews;
+        self.recalculate_confirm_counts(cx);
         cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
         let valid_session_ids: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
         self.status_bar_session_usage_cache

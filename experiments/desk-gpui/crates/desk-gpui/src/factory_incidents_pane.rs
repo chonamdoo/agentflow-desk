@@ -17,7 +17,7 @@ use desk_protocol::{
     Capabilities, CapabilityId, DeskClient, FactoryAdmitRequest, FactoryAutonomyMode,
     FactoryItemRecord, FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState,
     FactoryScorecard, FactoryWorkerStatus, IncidentRecordEntry, IncidentsStoreResponse,
-    ProjectVisionResponse, ProjectVisionSave, is_capability_available,
+    ProjectVisionResponse, ProjectVisionSave, is_capability_available, parse_vision_conflict,
 };
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -578,6 +578,7 @@ fn classify_409_conflict_code(code: &str) -> (FactoryErrorKind, FactoryConflictK
         "factory_revision_required"
         | "factory_revision_conflict"
         | "factory_item_rev_mismatch"
+        | "vision_conflict"
         | "conflict"
         | "revision_conflict" => (
             FactoryErrorKind::General,
@@ -1424,6 +1425,45 @@ fn should_reload_after_stale_vision_save(
     active_project_id == Some(saved_project_id)
 }
 
+const VISION_CONFLICT_PREVIEW_CHARS: usize = 600;
+
+fn format_vision_conflict_preview(latest: &ProjectVisionResponse) -> String {
+    let text = latest.vision_text();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return "(비어 있음)".to_string();
+    }
+    let total = trimmed.chars().count();
+    if total <= VISION_CONFLICT_PREVIEW_CHARS {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed
+        .chars()
+        .take(VISION_CONFLICT_PREVIEW_CHARS)
+        .collect();
+    format!("{head}\n… 외 {}자", total - VISION_CONFLICT_PREVIEW_CHARS)
+}
+
+fn record_vision_conflict(
+    conflict: &mut Option<ProjectVisionResponse>,
+    latest: ProjectVisionResponse,
+) {
+    *conflict = Some(latest);
+}
+
+fn resolve_vision_conflict_state(
+    conflict: &mut Option<ProjectVisionResponse>,
+    vision_rev: &mut Option<String>,
+    vision_raw: &mut String,
+    replace_editor: bool,
+) -> Option<String> {
+    let latest = conflict.take()?;
+    let text = latest.vision_text();
+    *vision_rev = latest.rev;
+    *vision_raw = text.clone();
+    Some(if replace_editor { text } else { String::new() })
+}
+
 pub(crate) fn reconcile_vision_save_success(
     current_generation: u64,
     submitted_generation: u64,
@@ -1810,6 +1850,8 @@ pub struct FactoryIncidentsPane {
     scorecard: Option<FactoryScorecard>,
     vision_raw: String,
     vision_read: Option<ProjectVisionResponse>,
+    vision_rev: Option<String>,
+    vision_conflict_latest: Option<ProjectVisionResponse>,
     incidents_store: Option<IncidentsStoreResponse>,
     selected_incident_id: Option<String>,
     selected_draft_detail: Option<Value>,
@@ -1909,6 +1951,8 @@ impl FactoryIncidentsPane {
             scorecard: None,
             vision_raw: String::new(),
             vision_read: None,
+            vision_rev: None,
+            vision_conflict_latest: None,
             incidents_store: None,
             selected_incident_id: None,
             selected_draft_detail: None,
@@ -2107,6 +2151,8 @@ impl FactoryIncidentsPane {
     fn clear_project_state(&mut self) {
         self.vision_raw.clear();
         self.vision_read = None;
+        self.vision_rev = None;
+        self.vision_conflict_latest = None;
         self.vision_editor.clear();
         self.vision_saving = false;
         self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
@@ -2831,25 +2877,30 @@ impl FactoryIncidentsPane {
                                 let text = ProjectVisionResponse::vision_text(&vision);
                                 let vision_saving = pane.is_active_project_vision_saving();
                                 let is_composing = pane.vision_editor.is_composing();
-                                if should_apply_vision_response(VisionReloadCheck {
-                                    preserve_vision,
-                                    started_while_vision_saving,
-                                    vision_saving,
-                                    is_composing,
-                                    captured_save_gen: vision_save_gen,
-                                    current_save_gen: pane.vision_save_generation,
-                                    shown: pane.vision_editor.text(),
-                                    saved: &pane.vision_raw,
-                                    incoming: &text,
-                                }) {
+                                if pane.vision_conflict_latest.is_none()
+                                    && should_apply_vision_response(VisionReloadCheck {
+                                        preserve_vision,
+                                        started_while_vision_saving,
+                                        vision_saving,
+                                        is_composing,
+                                        captured_save_gen: vision_save_gen,
+                                        current_save_gen: pane.vision_save_generation,
+                                        shown: pane.vision_editor.text(),
+                                        saved: &pane.vision_raw,
+                                        incoming: &text,
+                                    })
+                                {
                                     pane.show_vision(&text);
+                                    pane.vision_rev = vision.rev.clone();
                                     pane.vision_read = Some(vision);
-                                } else if !started_while_vision_saving
+                                } else if pane.vision_conflict_latest.is_none()
+                                    && !started_while_vision_saving
                                     && !vision_saving
                                     && !is_composing
                                     && vision_save_gen == pane.vision_save_generation
                                     && text == pane.vision_raw
                                 {
+                                    pane.vision_rev = vision.rev.clone();
                                     pane.vision_read = Some(vision);
                                 }
                             }
@@ -3511,12 +3562,14 @@ impl FactoryIncidentsPane {
     }
 
     pub(crate) fn save_vision(&mut self, cx: &mut Context<Self>) {
-        if !can_start_vision_save(
-            self.loading,
-            self.busy,
-            self.is_active_project_vision_saving(),
-            self.vision_editor.is_composing(),
-        ) {
+        if self.vision_conflict_latest.is_some()
+            || !can_start_vision_save(
+                self.loading,
+                self.busy,
+                self.is_active_project_vision_saving(),
+                self.vision_editor.is_composing(),
+            )
+        {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -3552,8 +3605,7 @@ impl FactoryIncidentsPane {
         self.runtime.spawn(async move {
             let res = client
                 .save_project_vision(&pid, &req_text, read.as_ref())
-                .await
-                .map_err(|e| e.to_string());
+                .await;
             let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
@@ -3578,6 +3630,7 @@ impl FactoryIncidentsPane {
                     match res {
                         Ok(ProjectVisionSave::NotSaved(latest)) => {
                             pane.vision_raw = latest.vision_text();
+                            pane.vision_rev = latest.rev.clone();
                             pane.vision_read = Some(latest);
                             pane.record_error(
                                 if was_read {
@@ -3589,6 +3642,8 @@ impl FactoryIncidentsPane {
                             );
                         }
                         Ok(ProjectVisionSave::Saved(saved)) => {
+                            pane.vision_rev = saved.rev.clone();
+                            pane.vision_conflict_latest = None;
                             pane.vision_read = Some(saved);
                             let current_text = pane.vision_text().to_string();
                             if let Some(msg) = reconcile_vision_save_success(
@@ -3608,7 +3663,22 @@ impl FactoryIncidentsPane {
                         }
                         Err(err) => {
                             if pane.active_project_id.as_deref() == Some(submitted_pid.as_str()) {
-                                pane.record_error(&err, cx);
+                                if let Some(latest) = parse_vision_conflict(&err) {
+                                    record_vision_conflict(
+                                        &mut pane.vision_conflict_latest,
+                                        latest,
+                                    );
+                                    pane.record_error(
+                                        "다른 곳에서 비전 문서가 먼저 바뀌었어요. 작성 중인 초안은 유지했습니다. 충돌 해소 방법을 골라 주세요.",
+                                        cx,
+                                    );
+                                } else {
+                                    let message = err.refusal_message().unwrap_or_else(|| {
+                                        "비전 문서를 저장하지 못했어요. 잠시 뒤 다시 시도해 주세요."
+                                            .to_string()
+                                    });
+                                    pane.record_error(&message, cx);
+                                }
                             }
                             pane.vision_save_generation =
                                 pane.vision_save_generation.wrapping_add(1);
@@ -5536,6 +5606,42 @@ impl FactoryIncidentsPane {
         col
     }
 
+    fn resolve_vision_conflict_keep_draft(&mut self, cx: &mut Context<Self>) {
+        let resolved_latest = self.vision_conflict_latest.clone();
+        if resolve_vision_conflict_state(
+            &mut self.vision_conflict_latest,
+            &mut self.vision_rev,
+            &mut self.vision_raw,
+            false,
+        )
+        .is_some()
+        {
+            self.vision_read = resolved_latest;
+            self.error_message = None;
+            self.status_message = Some(
+                "내 초안으로 덮어쓰기 기준을 맞췄어요. 다시 '비전 저장'을 누르면 원격 내용을 덮어씁니다."
+                    .to_string(),
+            );
+            cx.notify();
+        }
+    }
+
+    fn resolve_vision_conflict_use_latest(&mut self, cx: &mut Context<Self>) {
+        let resolved_latest = self.vision_conflict_latest.clone();
+        if let Some(latest_text) = resolve_vision_conflict_state(
+            &mut self.vision_conflict_latest,
+            &mut self.vision_rev,
+            &mut self.vision_raw,
+            true,
+        ) {
+            self.vision_read = resolved_latest;
+            self.vision_editor.reset(&latest_text);
+            self.error_message = None;
+            self.status_message = Some("최신 비전 문서로 교체했습니다.".to_string());
+            cx.notify();
+        }
+    }
+
     pub(crate) fn render_vision_tab(
         &self,
         window: &mut Window,
@@ -5545,12 +5651,14 @@ impl FactoryIncidentsPane {
         let vision_text = self.vision_text();
         let summary = analyze_vision_markdown(vision_text);
         let project_vision_saving = self.is_active_project_vision_saving();
-        let can_save = can_start_vision_save(
-            self.loading,
-            self.busy,
-            project_vision_saving,
-            self.vision_editor.is_composing(),
-        );
+        let has_conflict = self.vision_conflict_latest.is_some();
+        let can_save = !has_conflict
+            && can_start_vision_save(
+                self.loading,
+                self.busy,
+                project_vision_saving,
+                self.vision_editor.is_composing(),
+            );
         let (cta_bg, cta_fg) = primary_action_style(palette, can_save);
         let checklist_grid = self.render_vision_checklist(palette);
 
@@ -5658,6 +5766,80 @@ impl FactoryIncidentsPane {
                             ),
                     )
                     .child(checklist_grid)
+                    .when_some(self.vision_conflict_latest.as_ref(), |d, latest| {
+                        let preview = format_vision_conflict_preview(latest);
+                        let rev_suffix = latest
+                            .rev
+                            .as_deref()
+                            .map(|rev| format!(" (rev {rev})"))
+                            .unwrap_or_default();
+                        d.child(
+                            div()
+                                .w_full()
+                                .p(px(space::S3U))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.s2))
+                                .border_1()
+                                .border_color(rgb(palette.needs))
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::S2U))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg))
+                                        .child(format!(
+                                            "다른 곳에서 비전 문서가 먼저 수정되었어요{rev_suffix}. 아래 원격 최신 내용을 확인한 뒤 처리 방법을 골라 주세요."
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .p(px(space::S2U))
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s1))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(palette.fg2))
+                                        .child(preview),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(space::S2U))
+                                        .child(
+                                            render_secondary_button(
+                                                "fi-vision-conflict-keep-draft",
+                                                "내 초안으로 덮어쓰기",
+                                                palette,
+                                            )
+                                            .px(px(space::legacy::PX11))
+                                            .py(px(space::S1_5U))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.fg))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.resolve_vision_conflict_keep_draft(cx);
+                                            })),
+                                        )
+                                        .child(
+                                            render_secondary_button(
+                                                "fi-vision-conflict-use-latest",
+                                                "최신 내용으로 교체",
+                                                palette,
+                                            )
+                                            .px(px(space::legacy::PX11))
+                                            .py(px(space::S1_5U))
+                                            .text_color(rgb(palette.fg2))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.resolve_vision_conflict_use_latest(cx);
+                                            })),
+                                        ),
+                                ),
+                        )
+                    })
                     .when(!summary.protected_globs.is_empty(), |d| {
                         d.child(
                             div()
@@ -7781,6 +7963,55 @@ mod tests {
             super::is_project_vision_save_in_flight(false, Some("proj-a"), &in_flight),
             false
         ));
+    }
+
+    #[test]
+    fn vision_conflict_keeps_rev_until_user_resolves_keep_or_replace() {
+        let mut conflict = None;
+        let mut rev = Some("rev-1".to_string());
+        let mut raw = "초기 문서".to_string();
+        let latest = super::ProjectVisionResponse {
+            project_id: "proj-a".to_string(),
+            vision: serde_json::Value::String("원격 최신 문서".to_string()),
+            exists: Some(true),
+            rev: Some("rev-2".to_string()),
+            ..Default::default()
+        };
+
+        super::record_vision_conflict(&mut conflict, latest.clone());
+        assert!(conflict.is_some());
+        assert_eq!(rev.as_deref(), Some("rev-1"));
+        assert_eq!(raw, "초기 문서");
+        assert_eq!(
+            super::format_vision_conflict_preview(&latest),
+            "원격 최신 문서"
+        );
+        let empty = super::ProjectVisionResponse {
+            vision: serde_json::Value::String("   ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(super::format_vision_conflict_preview(&empty), "(비어 있음)");
+        let long = super::ProjectVisionResponse {
+            vision: serde_json::Value::String(
+                "가".repeat(super::VISION_CONFLICT_PREVIEW_CHARS + 20),
+            ),
+            ..Default::default()
+        };
+        assert!(super::format_vision_conflict_preview(&long).contains("… 외 20자"));
+
+        let keep_draft =
+            super::resolve_vision_conflict_state(&mut conflict, &mut rev, &mut raw, false);
+        assert_eq!(keep_draft.as_deref(), Some(""));
+        assert!(conflict.is_none());
+        assert_eq!(rev.as_deref(), Some("rev-2"));
+        assert_eq!(raw, "원격 최신 문서");
+
+        super::record_vision_conflict(&mut conflict, latest);
+        let replace = super::resolve_vision_conflict_state(&mut conflict, &mut rev, &mut raw, true);
+        assert_eq!(replace.as_deref(), Some("원격 최신 문서"));
+        assert!(conflict.is_none());
+        assert_eq!(rev.as_deref(), Some("rev-2"));
+        assert_eq!(raw, "원격 최신 문서");
     }
 
     #[test]

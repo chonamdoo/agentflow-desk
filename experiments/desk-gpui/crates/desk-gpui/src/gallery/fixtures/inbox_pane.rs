@@ -8,7 +8,7 @@ use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::ui_components::{stopped_run_cancel_label, stopped_run_notice};
 
-const SOURCES: &[&str] = &["inbox_pane.rs"];
+const SOURCES: &[&str] = &["inbox_pane.rs", "inbox_connection.rs"];
 const LONG_TITLE: &str = "긴승인제목-외부저장소동기화및워크플로우승인요청검토안내-20261208";
 const LONG_BODY: &str = "https://ci.internal.example.com/approvals/20261208/long-approval-diff-summary-and-security-audit-details";
 

@@ -30,7 +30,11 @@ use crate::sessions::{
     ResumableSessionsResponse, ResumeRecoveryResponse, SendMessageModelSelection,
     StartSessionOutcome, StartSessionRequest, UpdateSessionRequest,
 };
-use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
+use crate::transcript::{
+    DeleteQueuedMessageResponse, EditQueuedMessageResponse, QueuedMessageRecord,
+    QueuedMessagesResponse, SendMessageResponse, SendNowQueuedMessageResponse, SessionSnapshot,
+    WhenBusy,
+};
 use crate::types::{
     ArchivedSession, DiffResult, DiffScope, HealthResponse, HostResumeResponse, HostStatusResponse,
     Session, SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse,
@@ -1235,6 +1239,71 @@ impl DeskClient {
         self.post_url_json(url, &body).await
     }
 
+    pub async fn list_session_queue(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<QueuedMessageRecord>, DeskError> {
+        let url = self.session_url(session_id, "queue")?;
+        let res: QueuedMessagesResponse = self.get_url_json(url).await?;
+        Ok(res.messages)
+    }
+
+    pub async fn edit_session_queue_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<Vec<QueuedMessageRecord>, DeskError> {
+        let mid = validate_safe_path_segment(message_id, "message_id")?;
+        let mut url = self.session_url(session_id, "queue")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("invalid base URL".into()))?
+            .push(mid);
+        let response = self
+            .authorized_request(Method::PATCH, url)?
+            .json(&serde_json::json!({ "text": text }))
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let res: EditQueuedMessageResponse =
+            self.clear_ws_connection_id_on_auth_loss(decode_json_response(response).await, false)?;
+        Ok(res.messages)
+    }
+
+    pub async fn delete_session_queue_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Vec<QueuedMessageRecord>, DeskError> {
+        let mid = validate_safe_path_segment(message_id, "message_id")?;
+        let mut url = self.session_url(session_id, "queue")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("invalid base URL".into()))?
+            .push(mid);
+        let response = self
+            .authorized_request(Method::DELETE, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let res: DeleteQueuedMessageResponse =
+            self.clear_ws_connection_id_on_auth_loss(decode_json_response(response).await, false)?;
+        Ok(res.messages)
+    }
+
+    pub async fn send_now_session_queue_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<SendNowQueuedMessageResponse, DeskError> {
+        let mid = validate_safe_path_segment(message_id, "message_id")?;
+        let mut url = self.session_url(session_id, "queue")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("invalid base URL".into()))?
+            .push(mid)
+            .push("send-now");
+        self.post_url_json(url, &serde_json::json!({})).await
+    }
+
     pub async fn stop_subagent(&self, plan: &crate::SubagentStopPlan) -> Result<(), DeskError> {
         let session = validate_safe_path_segment(&plan.session_id, "session")?;
         if session == "."
@@ -1876,7 +1945,7 @@ impl DeskClient {
         self.get_url_json(url).await
     }
 
-    fn session_url(&self, session_id: &str, suffix: &str) -> Result<Url, DeskError> {
+    pub(crate) fn session_url(&self, session_id: &str, suffix: &str) -> Result<Url, DeskError> {
         if session_id.trim().is_empty() {
             return Err(DeskError::InvalidConfig(
                 "session_id must not be empty".to_string(),

@@ -6,7 +6,7 @@ use gpui::{
 
 use crate::bots_pane::{
     BotsComposerPaste, BotsCopySelection, BotsCutSelection, BotsPane, BotsSelectAll,
-    build_update_room_members_request,
+    build_update_room_members_request_with_context,
 };
 use crate::features::qa::browser_field::BrowserField;
 use crate::theme::{ThemeMode, ThemePalette, space, type_scale};
@@ -24,6 +24,8 @@ pub(crate) struct RoomNameEdit {
     field: Entity<BrowserField>,
     opened_name: String,
     opened_members: Vec<String>,
+    opened_coordinator_id: Option<String>,
+    opened_turn_seq: i64,
 }
 
 impl RoomNameEdit {
@@ -38,6 +40,8 @@ impl RoomNameEdit {
             field,
             opened_name: room.name.clone(),
             opened_members: room.member_bot_ids(),
+            opened_coordinator_id: room.coordinator_bot_id.clone(),
+            opened_turn_seq: room.turn_seq,
         }
     }
 
@@ -49,9 +53,29 @@ impl RoomNameEdit {
         self.field.read(cx).is_focused(window)
     }
 
+    pub(crate) fn refresh_turn_seq_if_members_unchanged(&mut self, room: &RoomSummary) {
+        refresh_opened_turn_seq_if_unchanged(
+            &self.opened_members,
+            self.opened_coordinator_id.as_deref(),
+            &mut self.opened_turn_seq,
+            room,
+        );
+    }
+
+    pub(crate) fn sync_base_after_conflict(&mut self, room: &RoomSummary) {
+        self.opened_turn_seq = room.turn_seq;
+        self.opened_members = room.member_bot_ids();
+        self.opened_coordinator_id = room.coordinator_bot_id.clone();
+    }
+
     pub(crate) fn edit(&self, members: &[String], cx: &Context<BotsPane>) -> RoomEdit {
         room_edit(
-            (&self.opened_name, &self.opened_members),
+            (
+                &self.opened_name,
+                &self.opened_members,
+                self.opened_coordinator_id.as_deref(),
+                self.opened_turn_seq,
+            ),
             self.field.read(cx).text(),
             members,
         )
@@ -100,15 +124,36 @@ fn shortcut(
     });
 }
 
-fn room_edit(opened: (&str, &[String]), typed_name: &str, members: &[String]) -> RoomEdit {
-    let (opened_name, opened_members) = opened;
+fn refresh_opened_turn_seq_if_unchanged(
+    opened_members: &[String],
+    opened_coordinator_id: Option<&str>,
+    opened_turn_seq: &mut i64,
+    room: &RoomSummary,
+) {
+    if room.member_bot_ids() == opened_members
+        && room.coordinator_bot_id.as_deref() == opened_coordinator_id
+    {
+        *opened_turn_seq = room.turn_seq;
+    }
+}
+
+fn room_edit(
+    opened: (&str, &[String], Option<&str>, i64),
+    typed_name: &str,
+    members: &[String],
+) -> RoomEdit {
+    let (opened_name, opened_members, opened_coordinator_id, opened_turn_seq) = opened;
     let name = typed_name.trim();
     if name.is_empty() {
         return RoomEdit::NameMissing;
     }
     let mut request = if members == opened_members {
         UpdateRoomRequest::default()
-    } else if let Some(request) = build_update_room_members_request(members) {
+    } else if let Some(request) = build_update_room_members_request_with_context(
+        members,
+        opened_coordinator_id,
+        opened_turn_seq,
+    ) {
         request
     } else {
         return RoomEdit::NoMembers;
@@ -123,45 +168,101 @@ fn room_edit(opened: (&str, &[String]), typed_name: &str, members: &[String]) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{RoomEdit, room_edit};
+    use super::{RoomEdit, refresh_opened_turn_seq_if_unchanged, room_edit};
+    use desk_protocol::{RoomMemberRef, RoomSummary};
 
     fn list(ids: &[&str]) -> Vec<String> {
         ids.iter().map(ToString::to_string).collect()
+    }
+
+    fn summary(members: &[&str], coordinator: Option<&str>, turn_seq: i64) -> RoomSummary {
+        RoomSummary {
+            room_id: "r-1".to_string(),
+            name: "배포 팀".to_string(),
+            mode: "pipeline".to_string(),
+            state: "IDLE".to_string(),
+            coordinator_bot_id: coordinator.map(ToString::to_string),
+            turn_seq,
+            members: members
+                .iter()
+                .map(|id| RoomMemberRef::Id((*id).to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn turn_seq_refreshes_when_members_and_coordinator_match() {
+        let opened_members = list(&["a", "b"]);
+        let mut opened_turn_seq = 7;
+        refresh_opened_turn_seq_if_unchanged(
+            &opened_members,
+            Some("a"),
+            &mut opened_turn_seq,
+            &summary(&["a", "b"], Some("a"), 9),
+        );
+        assert_eq!(opened_turn_seq, 9);
+
+        refresh_opened_turn_seq_if_unchanged(
+            &opened_members,
+            Some("a"),
+            &mut opened_turn_seq,
+            &summary(&["b", "a"], Some("a"), 11),
+        );
+        assert_eq!(opened_turn_seq, 9);
+
+        refresh_opened_turn_seq_if_unchanged(
+            &opened_members,
+            Some("a"),
+            &mut opened_turn_seq,
+            &summary(&["a", "b"], Some("b"), 12),
+        );
+        assert_eq!(opened_turn_seq, 9);
     }
 
     #[test]
     fn only_what_changed_is_sent() {
         let opened = list(&["a", "b"]);
         let sent = |name: &str, members: &[&str]| match room_edit(
-            ("배포 팀", &opened),
+            ("배포 팀", &opened, Some("a"), 7),
             name,
             &list(members),
         ) {
-            RoomEdit::Send(req) => Some((req.name, req.member_bot_ids, req.coordinator_bot_id)),
+            RoomEdit::Send(req) => Some((
+                req.name,
+                req.member_bot_ids,
+                req.coordinator_bot_id,
+                req.turn_seq,
+            )),
             _ => None,
         };
         assert_eq!(
             sent("  출시 팀 ", &["a", "b"]),
-            Some((Some("출시 팀".to_string()), None, None))
+            Some((Some("출시 팀".to_string()), None, None, None))
         );
         assert_eq!(
             sent("배포 팀", &["b", "a"]),
-            Some((None, Some(list(&["b", "a"])), None))
+            Some((None, Some(list(&["b", "a"])), None, Some(7)))
         );
         assert_eq!(
             sent("출시 팀", &["b"]),
-            Some((Some("출시 팀".to_string()), Some(list(&["b"])), None))
+            Some((
+                Some("출시 팀".to_string()),
+                Some(list(&["b"])),
+                Some("b".to_string()),
+                Some(7)
+            ))
         );
         assert!(matches!(
-            room_edit(("배포 팀", &opened), "배포 팀 ", &opened),
+            room_edit(("배포 팀", &opened, Some("a"), 7), "배포 팀 ", &opened),
             RoomEdit::Unchanged
         ));
         assert!(matches!(
-            room_edit(("배포 팀", &opened), "  ", &list(&["b"])),
+            room_edit(("배포 팀", &opened, Some("a"), 7), "  ", &list(&["b"])),
             RoomEdit::NameMissing
         ));
         assert!(matches!(
-            room_edit(("배포 팀", &opened), "배포 팀", &[]),
+            room_edit(("배포 팀", &opened, Some("a"), 7), "배포 팀", &[]),
             RoomEdit::NoMembers
         ));
     }
