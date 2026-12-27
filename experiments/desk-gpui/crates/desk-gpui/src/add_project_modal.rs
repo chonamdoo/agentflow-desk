@@ -149,29 +149,134 @@ pub struct AddProjectModalState {
     pub creating_empty: bool,
     pub cleaning_v1: bool,
     pub picking_folder: bool,
+    pub request_seq: u64,
+    pub in_flight_request_id: Option<u64>,
+    pub in_flight_connection_gen: Option<u64>,
+    pub in_flight_field: Option<AddProjectField>,
     pub error: Option<ProjectAddFailure>,
+    pub error_field: Option<AddProjectField>,
     pub show_raw_details: bool,
     pub prefill_summary: Option<String>,
     pub prefill_starter_prompt: Option<String>,
 }
 
 impl AddProjectModalState {
+    pub fn tab_field(&self) -> AddProjectField {
+        match self.source_tab {
+            AddProjectTab::LocalFolder => AddProjectField::LocalPath,
+            AddProjectTab::GitClone => AddProjectField::GitUrl,
+        }
+    }
+
     pub fn clear_error(&mut self) {
         self.error = None;
+        self.error_field = None;
         self.show_raw_details = false;
         self.cleaning_v1 = false;
     }
 
     pub fn set_error(&mut self, error: Option<ProjectAddFailure>) {
+        let field = error.as_ref().map(|_| self.active_field);
+        self.set_error_for_field(error, field);
+    }
+
+    pub fn set_error_for_field(
+        &mut self,
+        error: Option<ProjectAddFailure>,
+        field: Option<AddProjectField>,
+    ) {
+        self.in_flight_request_id = None;
+        self.in_flight_connection_gen = None;
+        self.in_flight_field = None;
         self.submitting = false;
         self.creating_empty = false;
         self.cleaning_v1 = false;
         self.show_raw_details = false;
+        self.error_field = if error.is_some() { field } else { None };
         self.error = error;
     }
 
-    pub fn set_validation_error(&mut self, message: String) {
-        self.set_error(Some(ProjectAddFailure::plain(message)));
+    pub fn set_validation_error_for_field(&mut self, message: String, field: AddProjectField) {
+        self.active_field = field;
+        self.set_error_for_field(Some(ProjectAddFailure::plain(message)), Some(field));
+    }
+
+    pub fn begin_request(
+        &mut self,
+        field: AddProjectField,
+        creating_empty: bool,
+        cleaning_v1: bool,
+    ) -> u64 {
+        self.request_seq = self.request_seq.wrapping_add(1);
+        let id = self.request_seq;
+        self.active_field = field;
+        match field {
+            AddProjectField::EmptyName => {}
+            AddProjectField::LocalPath => self.source_tab = AddProjectTab::LocalFolder,
+            AddProjectField::GitUrl => self.source_tab = AddProjectTab::GitClone,
+        }
+        self.clear_error();
+        self.submitting = true;
+        self.creating_empty = creating_empty;
+        self.cleaning_v1 = cleaning_v1;
+        self.in_flight_request_id = Some(id);
+        self.in_flight_connection_gen = None;
+        self.in_flight_field = Some(field);
+        id
+    }
+
+    pub fn bind_request_connection(&mut self, request_id: u64, connection_gen: u64) {
+        if self.in_flight_request_id == Some(request_id) {
+            self.in_flight_connection_gen = Some(connection_gen);
+        }
+    }
+
+    pub fn invalidate_in_flight(&mut self) {
+        self.request_seq = self.request_seq.wrapping_add(1);
+        self.in_flight_request_id = None;
+        self.in_flight_connection_gen = None;
+        self.in_flight_field = None;
+        self.submitting = false;
+        self.creating_empty = false;
+        self.cleaning_v1 = false;
+    }
+
+    pub fn matches_in_flight(&self, request_id: u64, connection_gen: u64) -> bool {
+        self.in_flight_request_id == Some(request_id)
+            && self.in_flight_connection_gen == Some(connection_gen)
+    }
+
+    pub fn accept_result_ok(&mut self, request_id: u64, connection_gen: u64) -> bool {
+        if !self.matches_in_flight(request_id, connection_gen) {
+            return false;
+        }
+        self.in_flight_request_id = None;
+        self.in_flight_connection_gen = None;
+        self.in_flight_field = None;
+        self.submitting = false;
+        self.creating_empty = false;
+        self.cleaning_v1 = false;
+        true
+    }
+
+    pub fn accept_result_err(
+        &mut self,
+        request_id: u64,
+        connection_gen: u64,
+        err: ProjectAddFailure,
+    ) -> bool {
+        if !self.matches_in_flight(request_id, connection_gen) {
+            return false;
+        }
+        let target_field = self.in_flight_field.unwrap_or(self.active_field);
+        self.active_field = target_field;
+        match target_field {
+            AddProjectField::EmptyName => {}
+            AddProjectField::LocalPath => self.source_tab = AddProjectTab::LocalFolder,
+            AddProjectField::GitUrl => self.source_tab = AddProjectTab::GitClone,
+        }
+        self.set_error_for_field(Some(err), Some(target_field));
+        true
     }
 
     pub fn toggle_raw_details(&mut self) {
@@ -203,7 +308,7 @@ impl AddProjectModalState {
     }
 
     pub fn focus_empty_name(&mut self) {
-        if self.active_field == AddProjectField::EmptyName {
+        if self.submitting || self.active_field == AddProjectField::EmptyName {
             return;
         }
         self.active_composer_mut().unmark_text();
@@ -212,6 +317,9 @@ impl AddProjectModalState {
     }
 
     pub fn switch_tab(&mut self, tab: AddProjectTab) {
+        if self.submitting {
+            return;
+        }
         let target_field = match tab {
             AddProjectTab::LocalFolder => AddProjectField::LocalPath,
             AddProjectTab::GitClone => AddProjectField::GitUrl,
@@ -226,6 +334,9 @@ impl AddProjectModalState {
     }
 
     pub fn set_local_folder_path(&mut self, path: &str) {
+        if self.submitting {
+            return;
+        }
         self.source_tab = AddProjectTab::LocalFolder;
         self.active_field = AddProjectField::LocalPath;
         self.path_composer.clear();
@@ -294,16 +405,15 @@ impl AddProjectModalState {
     }
 
     pub fn reset(&mut self) {
+        self.invalidate_in_flight();
         self.source_tab = AddProjectTab::LocalFolder;
         self.empty_name_composer.clear();
         self.path_composer.clear();
         self.url_composer.clear();
         self.active_field = AddProjectField::LocalPath;
-        self.submitting = false;
-        self.creating_empty = false;
-        self.cleaning_v1 = false;
         self.picking_folder = false;
         self.error = None;
+        self.error_field = None;
         self.show_raw_details = false;
         self.prefill_summary = None;
         self.prefill_starter_prompt = None;
@@ -319,7 +429,7 @@ impl AddProjectModalState {
     }
 }
 
-pub type SubmitProjectHandler = Arc<dyn Fn(AddProjectSource) + Send + Sync>;
+pub type SubmitProjectHandler = Arc<dyn Fn(AddProjectSource, u64) -> u64 + Send + Sync>;
 pub type CloseAddProjectHandler = Arc<dyn Fn() + Send + Sync>;
 
 pub struct AddProjectModal {
@@ -382,15 +492,38 @@ impl AddProjectModal {
         cx.notify();
     }
 
-    pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
-        self.state.submitting = busy;
-        if busy {
-            self.state.clear_error();
-        } else {
-            self.state.creating_empty = false;
-            self.state.cleaning_v1 = false;
-        }
+    pub fn invalidate_in_flight(&mut self, cx: &mut Context<Self>) {
+        self.state.invalidate_in_flight();
         cx.notify();
+    }
+
+    pub fn accept_result_ok(
+        &mut self,
+        request_id: u64,
+        connection_gen: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let accepted = self.state.accept_result_ok(request_id, connection_gen);
+        if accepted {
+            cx.notify();
+        }
+        accepted
+    }
+
+    pub fn accept_result_err(
+        &mut self,
+        request_id: u64,
+        connection_gen: u64,
+        error: ProjectAddFailure,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let accepted = self
+            .state
+            .accept_result_err(request_id, connection_gen, error);
+        if accepted {
+            cx.notify();
+        }
+        accepted
     }
 
     pub fn set_error(&mut self, error: Option<Box<ProjectAddFailure>>, cx: &mut Context<Self>) {
@@ -399,6 +532,9 @@ impl AddProjectModal {
     }
 
     fn focus_empty_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.submitting {
+            return;
+        }
         self.state.focus_empty_name();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
@@ -406,6 +542,9 @@ impl AddProjectModal {
     }
 
     fn switch_tab(&mut self, tab: AddProjectTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.submitting {
+            return;
+        }
         self.state.switch_tab(tab);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
@@ -451,14 +590,17 @@ impl AddProjectModal {
         self.state.active_field = AddProjectField::EmptyName;
         match self.state.build_empty_source() {
             Ok(source) => {
-                self.state.clear_error();
-                self.state.submitting = true;
-                self.state.creating_empty = true;
-                (self.on_submit)(source);
+                let request_id = self
+                    .state
+                    .begin_request(AddProjectField::EmptyName, true, false);
+                let connection_gen = (self.on_submit)(source, request_id);
+                self.state
+                    .bind_request_connection(request_id, connection_gen);
                 cx.notify();
             }
             Err(err) => {
-                self.state.set_validation_error(err);
+                self.state
+                    .set_validation_error_for_field(err, AddProjectField::EmptyName);
                 cx.notify();
             }
         }
@@ -468,15 +610,19 @@ impl AddProjectModal {
         if self.state.submitting {
             return;
         }
+        let target_field = self.state.tab_field();
+        self.state.active_composer_mut().unmark_text();
+        self.state.active_field = target_field;
         match self.state.build_source() {
             Ok(source) => {
-                self.state.submitting = true;
-                self.state.clear_error();
-                (self.on_submit)(source);
+                let request_id = self.state.begin_request(target_field, false, false);
+                let connection_gen = (self.on_submit)(source, request_id);
+                self.state
+                    .bind_request_connection(request_id, connection_gen);
                 cx.notify();
             }
             Err(err) => {
-                self.state.set_validation_error(err);
+                self.state.set_validation_error_for_field(err, target_field);
                 cx.notify();
             }
         }
@@ -489,10 +635,12 @@ impl AddProjectModal {
         let Some(source) = self.state.build_v1_cleanup_source() else {
             return;
         };
-        self.state.submitting = true;
-        self.state.cleaning_v1 = true;
-        self.state.show_raw_details = false;
-        (self.on_submit)(source);
+        let request_id = self
+            .state
+            .begin_request(AddProjectField::LocalPath, false, true);
+        let connection_gen = (self.on_submit)(source, request_id);
+        self.state
+            .bind_request_connection(request_id, connection_gen);
         cx.notify();
     }
 
@@ -501,16 +649,21 @@ impl AddProjectModal {
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
             return;
         }
-        match ks.key.as_str() {
-            "escape" => {
-                if self.state.active_composer().is_composing() {
-                    return;
-                }
-                self.state.active_composer_mut().unmark_text();
-                (self.on_close)();
-                cx.stop_propagation();
-                cx.notify();
+        if ks.key.as_str() == "escape" {
+            if self.state.active_composer().is_composing() {
+                return;
             }
+            self.state.active_composer_mut().unmark_text();
+            (self.on_close)();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.state.submitting {
+            cx.stop_propagation();
+            return;
+        }
+        match ks.key.as_str() {
             "tab" => {
                 if self.state.active_composer().is_composing() {
                     return;
@@ -599,6 +752,9 @@ impl AddProjectModal {
     }
 
     fn on_paste(&mut self, _: &AddProjectPaste, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.submitting {
+            return;
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let single = text.replace(['\r', '\n'], "");
             self.state
@@ -669,6 +825,9 @@ impl EntityInputHandler for AddProjectModal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.submitting {
+            return;
+        }
         self.state
             .active_composer_mut()
             .replace_text_in_range(range_utf16, text);
@@ -685,6 +844,9 @@ impl EntityInputHandler for AddProjectModal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.submitting {
+            return;
+        }
         self.state
             .active_composer_mut()
             .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
@@ -1163,32 +1325,36 @@ impl Render for AddProjectModal {
 
             if show_raw_details && let Some(raw) = &err.raw_detail {
                 err_box = err_box.child(
-                    div()
-                        .id("add-project-raw-details")
-                        .block()
-                        .w_full()
-                        .flex_shrink_0()
-                        .min_h_0()
-                        .max_h(px(dim::legacy::D120))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.error_scroll)
-                        .p(px(space::S2U))
-                        .pb(px(space::S4U))
-                        .rounded(px(radius::legacy::R6))
-                        .bg(rgb(palette.sunk))
-                        .border_1()
-                        .border_color(rgba(palette.line))
-                        .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg3))
-                        .child(raw.clone()),
+                    div().w_full().flex().flex_shrink_0().child(
+                        div()
+                            .id("add-project-raw-details")
+                            .block()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .max_h(px(dim::legacy::D120))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.error_scroll)
+                            .p(px(space::S2U))
+                            .pb(px(space::S4U))
+                            .rounded(px(radius::legacy::R6))
+                            .bg(rgb(palette.sunk))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(raw.clone()),
+                    ),
                 );
             }
 
             err_box
         });
 
-        let (empty_error_box, lower_error_box) = if empty_active {
+        let error_is_empty =
+            self.state.error_field.unwrap_or(self.state.active_field) == AddProjectField::EmptyName;
+        let (empty_error_box, lower_error_box) = if error_is_empty {
             (error_box, None)
         } else {
             (None, error_box)
@@ -1303,9 +1469,11 @@ impl Render for AddProjectModal {
                             active_tab == AddProjectTab::LocalFolder,
                             palette,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_tab(AddProjectTab::LocalFolder, window, cx);
-                        })),
+                        .when(!submitting, |d| {
+                            d.on_click(cx.listener(|this, _, window, cx| {
+                                this.switch_tab(AddProjectTab::LocalFolder, window, cx);
+                            }))
+                        }),
                     )
                     .child(
                         render_source_card(
@@ -1316,9 +1484,11 @@ impl Render for AddProjectModal {
                             active_tab == AddProjectTab::GitClone,
                             palette,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.switch_tab(AddProjectTab::GitClone, window, cx);
-                        })),
+                        .when(!submitting, |d| {
+                            d.on_click(cx.listener(|this, _, window, cx| {
+                                this.switch_tab(AddProjectTab::GitClone, window, cx);
+                            }))
+                        }),
                     ),
             );
 
@@ -1654,7 +1824,7 @@ mod tests {
             AddProjectSource::GitClone("https://github.com/agentflow/desk".to_string())
         );
 
-        state.set_validation_error("clone failed".to_string());
+        state.set_validation_error_for_field("clone failed".to_string(), AddProjectField::GitUrl);
         state.submitting = true;
         state.reset();
         assert_eq!(state.source_tab, AddProjectTab::LocalFolder);
@@ -1817,5 +1987,46 @@ mod tests {
         assert_eq!(state.empty_name_composer.text(), "");
         assert_eq!(state.active_field, AddProjectField::LocalPath);
         assert!(state.error.is_none());
+        assert!(state.error_field.is_none());
+    }
+
+    #[test]
+    fn request_seq_and_connection_gen_ignore_stale_results_and_pin_error_field() {
+        let mut state = AddProjectModalState::default();
+        let req1 = state.begin_request(AddProjectField::EmptyName, true, false);
+        state.bind_request_connection(req1, 1);
+        state.switch_tab(AddProjectTab::GitClone);
+        assert_eq!(state.active_field, AddProjectField::EmptyName);
+
+        assert!(!state.accept_result_err(req1, 2, ProjectAddFailure::plain("wrong conn")));
+        assert!(state.submitting);
+        assert!(state.creating_empty);
+
+        state.invalidate_in_flight();
+        assert!(!state.submitting);
+        assert!(!state.creating_empty);
+        assert!(!state.accept_result_ok(req1, 1));
+        assert!(!state.accept_result_err(req1, 1, ProjectAddFailure::plain("stale error")));
+        assert!(state.error.is_none());
+
+        let req2 = state.begin_request(AddProjectField::LocalPath, false, false);
+        assert_ne!(req2, req1);
+        state.bind_request_connection(req2, 2);
+        assert!(!state.accept_result_ok(req1, 1));
+        assert!(!state.accept_result_err(req1, 1, ProjectAddFailure::plain("stale error")));
+        assert!(state.submitting);
+
+        state.active_field = AddProjectField::EmptyName;
+        assert!(state.accept_result_err(req2, 2, ProjectAddFailure::plain("local add failed")));
+        assert!(!state.submitting);
+        assert_eq!(state.active_field, AddProjectField::LocalPath);
+        assert_eq!(state.error_field, Some(AddProjectField::LocalPath));
+
+        let seq_before_reset = state.request_seq;
+        state.reset();
+        assert_ne!(state.request_seq, seq_before_reset);
+        assert_eq!(state.in_flight_request_id, None);
+        assert_eq!(state.in_flight_connection_gen, None);
+        assert_eq!(state.error_field, None);
     }
 }

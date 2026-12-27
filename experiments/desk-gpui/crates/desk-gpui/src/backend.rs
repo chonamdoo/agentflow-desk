@@ -567,7 +567,11 @@ pub enum BackendMsg {
     },
     OpenAddProjectModal,
     CloseAddProjectModal,
-    AddProjectResult(Result<AddedProjectOutcome, Box<ProjectAddFailure>>),
+    AddProjectResult {
+        request_id: u64,
+        connection_gen: u64,
+        result: Result<AddedProjectOutcome, Box<ProjectAddFailure>>,
+    },
     DiscardProjectDraft(String),
     RequestArchiveSession {
         project_id: String,
@@ -3862,21 +3866,31 @@ impl BackendController {
         });
     }
 
-    pub fn add_project(&self, source: AddProjectSource) {
+    pub fn add_project(&self, source: AddProjectSource, request_id: u64) -> u64 {
+        let connection_gen = self.connection_generation();
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self
-                .ui_tx
-                .try_send(BackendMsg::AddProjectResult(Err(Box::new(
-                    ProjectAddFailure::plain("Nara 서버에 연결되지 않았습니다."),
-                ))));
-            return;
+            let _ = self.ui_tx.try_send(BackendMsg::AddProjectResult {
+                request_id,
+                connection_gen,
+                result: Err(Box::new(ProjectAddFailure::plain(
+                    "Nara 서버에 연결되지 않았습니다.",
+                ))),
+            });
+            return connection_gen;
         };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
             let result = execute_add_project(&client, &rt_slot, &tx, source).await;
-            let _ = tx.send(BackendMsg::AddProjectResult(result)).await;
+            let _ = tx
+                .send(BackendMsg::AddProjectResult {
+                    request_id,
+                    connection_gen,
+                    result,
+                })
+                .await;
         });
+        connection_gen
     }
 
     pub fn ensure_orchestrator(&self) {
@@ -12408,11 +12422,10 @@ fn find_existing_empty_project<'a>(
         .and_then(|m| m.split_once(": "))
         .map(|(_, path)| path.trim().trim_end_matches('/'))
         .filter(|path| !path.is_empty() && path.starts_with('/'))
-        && let Some(found) = projects
-            .iter()
-            .find(|project| project.path.trim_end_matches('/') == hint)
     {
-        return Some(found);
+        return projects.iter().find(|project| {
+            project.archived_at.is_none() && project.path.trim_end_matches('/') == hint
+        });
     }
     let clean_name = name.trim();
     if let Some(parent) = parent_dir
@@ -12425,14 +12438,11 @@ fn find_existing_empty_project<'a>(
         } else {
             format!("{parent}/{clean_name}")
         };
-        return projects
-            .iter()
-            .find(|project| project.path.trim_end_matches('/') == expected);
+        return projects.iter().find(|project| {
+            project.archived_at.is_none() && project.path.trim_end_matches('/') == expected
+        });
     }
-    let suffix = format!("/AgentFlow/{clean_name}");
-    projects
-        .iter()
-        .find(|project| project.path.trim_end_matches('/').ends_with(&suffix))
+    None
 }
 
 async fn resolve_empty_project_failure(
@@ -12446,27 +12456,36 @@ async fn resolve_empty_project_failure(
     if err.api_error_code().as_deref() != Some("project_folder_exists") {
         return err;
     }
-    let Some(snap) = fetch_and_emit_snapshot(client, rt_slot, tx, None).await else {
-        err.guidance_ko = Some(
-            "다른 이름을 쓰거나, 연결이 돌아오면 이미 만들어졌는지 프로젝트 목록을 확인해 주세요."
-                .to_string(),
-        );
+    let server_message = extract_error_message(err.raw_detail.as_deref());
+    let Some(projects) = fetch_and_emit_snapshot(client, rt_slot, tx, None, true).await else {
+        let guidance =
+            "다른 이름을 쓰거나, 연결이 돌아오면 이미 만들어졌는지 프로젝트 목록을 확인해 주세요.";
+        err.guidance_ko = Some(match server_message {
+            Some(msg) => format!("{msg}\n{guidance}"),
+            None => guidance.to_string(),
+        });
         return err;
     };
     if let Some(found) =
-        find_existing_empty_project(&snap.projects, name, parent_dir, err.raw_detail.as_deref())
+        find_existing_empty_project(&projects, name, parent_dir, err.raw_detail.as_deref())
     {
         err.summary_ko = "이 이름의 프로젝트가 이미 목록에 있어요.".to_string();
-        err.guidance_ko = Some(format!(
+        let guidance = format!(
             "{} ({}) — 취소로 닫고 목록에서 열거나, 다른 이름으로 만들어 주세요.",
             found.name, found.path
-        ));
+        );
+        err.guidance_ko = Some(match server_message {
+            Some(msg) => format!("{msg}\n{guidance}"),
+            None => guidance,
+        });
     } else {
         err.summary_ko = "같은 이름의 폴더가 이미 있어요.".to_string();
-        err.guidance_ko = Some(
-            "다른 이름을 써 주세요. 이 이름의 폴더는 있지만 프로젝트 목록에는 아직 없어요."
-                .to_string(),
-        );
+        let guidance =
+            "다른 이름을 써 주세요. 이 이름의 폴더는 있지만 프로젝트 목록에는 아직 없어요.";
+        err.guidance_ko = Some(match server_message {
+            Some(msg) => format!("{msg}\n{guidance}"),
+            None => guidance.to_string(),
+        });
     }
     err
 }
@@ -12506,7 +12525,7 @@ async fn refresh_snapshot_and_emit(
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
 ) {
-    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, None).await;
+    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, None, false).await;
 }
 
 async fn refresh_resolved_inbox_and_emit(
@@ -12534,7 +12553,7 @@ async fn refresh_connection_snapshot(
     tx: &async_channel::Sender<BackendMsg>,
     scope: Option<(&AtomicU64, u64)>,
 ) {
-    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, scope).await;
+    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, scope, false).await;
 }
 
 async fn fetch_and_emit_snapshot(
@@ -12542,7 +12561,8 @@ async fn fetch_and_emit_snapshot(
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
     scope: Option<(&AtomicU64, u64)>,
-) -> Option<desk_protocol::Snapshot> {
+    capture_projects: bool,
+) -> Option<Vec<desk_protocol::Project>> {
     let fetch_epoch = {
         let guard = rt_slot.lock().expect("realtime slot");
         guard
@@ -12551,7 +12571,7 @@ async fn fetch_and_emit_snapshot(
             .map(RealtimeHandle::begin_snapshot_fetch)
     };
     let snap = client.get_snapshot().await.ok()?;
-    let returned = snap.clone();
+    let captured_projects = capture_projects.then(|| snap.projects.clone());
     let next_state = {
         let guard = rt_slot.lock().expect("realtime slot");
         if scope.is_some_and(|(current, expected)| current.load(Ordering::Acquire) != expected) {
@@ -12585,7 +12605,7 @@ async fn fetch_and_emit_snapshot(
         None => BackendMsg::StateUpdated(state),
     };
     let _ = tx.send(message).await;
-    Some(returned)
+    captured_projects
 }
 
 /// Maps a synchronous `RealtimeNotice` into its corresponding `BackendMsg` for live GPUI dispatch.
@@ -16701,7 +16721,8 @@ Idle: 2
             existing
                 .guidance_ko
                 .as_deref()
-                .is_some_and(|g| g.contains("/Users/dev/AgentFlow/우리 동네 지도"))
+                .is_some_and(|g| g.contains("같은 이름의 폴더가 이미 있어요.")
+                    && g.contains("/Users/dev/AgentFlow/우리 동네 지도"))
         );
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -16724,7 +16745,8 @@ Idle: 2
             unregistered
                 .guidance_ko
                 .as_deref()
-                .is_some_and(|g| g.contains("목록에는 아직 없어요"))
+                .is_some_and(|g| g.contains("같은 이름의 폴더가 이미 있어요.")
+                    && g.contains("목록에는 아직 없어요"))
         );
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -16732,6 +16754,84 @@ Idle: 2
         ));
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn find_existing_empty_project_requires_exact_hint_and_excludes_archived() {
+        let make_project =
+            |id: &str, path: &str, archived_at: Option<&str>| desk_protocol::Project {
+                id: id.to_string(),
+                name: "지도".to_string(),
+                slug: String::new(),
+                path: path.to_string(),
+                is_git_repo: true,
+                default_branch: None,
+                default_provider: None,
+                default_model: None,
+                default_effort: None,
+                default_accounts: Default::default(),
+                autonomy: None,
+                autonomy_mode: String::new(),
+                factory_limits: None,
+                pinned: false,
+                sort_order: 0,
+                kind: String::new(),
+                github: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+                archived_at: archived_at.map(str::to_string),
+                kill_switch: false,
+            };
+        let hint_raw = serde_json::json!({
+            "error": {
+                "code": "project_folder_exists",
+                "message": "같은 이름의 폴더가 이미 있어요: /Users/dev/AgentFlow/지도"
+            }
+        })
+        .to_string();
+
+        let other_suffix = vec![make_project("p-other", "/other/root/AgentFlow/지도", None)];
+        assert!(
+            find_existing_empty_project(&other_suffix, "지도", None, Some(&hint_raw)).is_none()
+        );
+        assert!(find_existing_empty_project(&other_suffix, "지도", None, None).is_none());
+
+        let archived_exact = vec![make_project(
+            "p-arch",
+            "/Users/dev/AgentFlow/지도",
+            Some("2026-12-01T00:00:00Z"),
+        )];
+        assert!(
+            find_existing_empty_project(&archived_exact, "지도", None, Some(&hint_raw)).is_none()
+        );
+        assert!(
+            find_existing_empty_project(
+                &archived_exact,
+                "지도",
+                Some("/Users/dev/AgentFlow"),
+                None,
+            )
+            .is_none()
+        );
+
+        let mixed = vec![
+            make_project(
+                "p-arch",
+                "/Users/dev/AgentFlow/지도",
+                Some("2026-12-01T00:00:00Z"),
+            ),
+            make_project("p-live", "/Users/dev/AgentFlow/지도", None),
+        ];
+        assert_eq!(
+            find_existing_empty_project(&mixed, "지도", None, Some(&hint_raw))
+                .map(|p| p.id.as_str()),
+            Some("p-live")
+        );
+        assert_eq!(
+            find_existing_empty_project(&mixed, "지도", Some("/Users/dev/AgentFlow"), None)
+                .map(|p| p.id.as_str()),
+            Some("p-live")
+        );
     }
 
     #[tokio::test]

@@ -447,9 +447,27 @@ fn parse_project_add_http_error(
             retry_path,
         }),
         "forbidden" => Some(ProjectAddFailure {
-            summary_ko: "이 권한으로는 빈 프로젝트를 만들 수 없어요.".to_string(),
+            summary_ko: "이 권한으로는 프로젝트를 추가하거나 만들 수 없어요.".to_string(),
             guidance_ko: server_message
                 .or_else(|| Some("권한이 있는 계정이나 기기에서 다시 시도해 주세요.".to_string())),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "invalid_request" => Some(ProjectAddFailure {
+            summary_ko: "프로젝트 요청 형식을 확인해 주세요.".to_string(),
+            guidance_ko: server_message.or_else(|| {
+                Some("입력한 이름이나 경로를 확인한 뒤 다시 시도해 주세요.".to_string())
+            }),
+            raw_detail,
+            v1_registration: None,
+            retry_path,
+        }),
+        "internal" => Some(ProjectAddFailure {
+            summary_ko: "서버에서 프로젝트 요청을 처리하지 못했어요.".to_string(),
+            guidance_ko: server_message.or_else(|| {
+                Some("잠시 뒤 다시 시도하거나 아래 문제 해결 정보를 확인해 주세요.".to_string())
+            }),
             raw_detail,
             v1_registration: None,
             retry_path,
@@ -3109,6 +3127,11 @@ mod tests {
                 "이 컴퓨터에 Git이 없어 빈 프로젝트를 만들 수 없어요.",
             ),
             (
+                502,
+                "git_init_failed",
+                "Git으로 새 프로젝트를 준비하지 못했어요.",
+            ),
+            (
                 403,
                 "project_add_restricted",
                 "이 기기에서는 새 프로젝트를 추가할 수 없어요.",
@@ -3116,7 +3139,17 @@ mod tests {
             (
                 403,
                 "forbidden",
-                "이 권한으로는 빈 프로젝트를 만들 수 없어요.",
+                "이 권한으로는 프로젝트를 추가하거나 만들 수 없어요.",
+            ),
+            (
+                400,
+                "invalid_request",
+                "프로젝트 요청 형식을 확인해 주세요.",
+            ),
+            (
+                500,
+                "internal",
+                "서버에서 프로젝트 요청을 처리하지 못했어요.",
             ),
             (
                 500,
