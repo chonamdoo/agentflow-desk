@@ -111,11 +111,13 @@ use crate::thread_pane::{
 };
 use crate::ui_components::{
     BotCallDisplayKind, BotCallToggleHandler, BotChatToolEventPayload, BotExecutionMode,
-    BotMentionCandidate, MentionSegment, UserMessageBubbleStyle, apply_at_mention,
-    explain_bot_approval_reason_ko, extract_at_mention_query, filter_mention_candidates,
-    format_bot_model_badge, format_provider_display_name, parse_bot_call_events,
-    parse_mention_segments, render_approval_reason_callout, render_bot_call_row,
-    render_bot_mention_popup, render_bot_model_badge, render_mcp_preview_tray,
+    BotMentionCandidate, MentionSegment, SKILL_SCRIPT_APPROVAL_TITLE_KO,
+    SKILL_SCRIPT_APPROVE_LABEL_KO, SKILL_SCRIPT_DENY_LABEL_KO, SKILL_SCRIPT_READONLY_NOTICE_KO,
+    UserMessageBubbleStyle, apply_at_mention, explain_bot_approval_reason_ko,
+    extract_at_mention_query, filter_mention_candidates, format_bot_model_badge,
+    format_provider_display_name, parse_bot_call_events, parse_mention_segments,
+    render_approval_reason_callout, render_bot_call_row, render_bot_mention_popup,
+    render_bot_model_badge, render_mcp_preview_tray, render_skill_script_files_panel,
     render_user_message_bubble, render_user_message_with_mentions, render_wrap_chip_row,
     truncate_utf8_chars,
 };
@@ -2089,6 +2091,9 @@ fn filter_inline_confirm_cards(
 }
 
 pub fn format_bot_approval_prompt(card: &BotApprovalCard, runs: &[BotRunItemView]) -> String {
+    if card.is_skill_script() {
+        return SKILL_SCRIPT_APPROVAL_TITLE_KO.to_string();
+    }
     let matching_run = runs.iter().find(|run| run.run_id == card.run_id);
     let raw_detail = matching_run
         .and_then(|run| run.summary.as_deref())
@@ -6747,6 +6752,25 @@ impl BotsPane {
             paging.loading_older = false;
         }
         cx.notify();
+    }
+
+    pub(crate) fn reset_approvals_and_errors_for_connection(&mut self, cx: &mut Context<Self>) {
+        Self::clear_approvals_and_errors_fields(
+            &mut self.approval_cards_by_bot,
+            &mut self.dismissed_confirm_card_ids,
+            &mut self.error_message,
+        );
+        cx.notify();
+    }
+
+    fn clear_approvals_and_errors_fields(
+        approval_cards_by_bot: &mut HashMap<String, Vec<BotApprovalCard>>,
+        dismissed_confirm_card_ids: &mut Vec<String>,
+        error_message: &mut Option<String>,
+    ) {
+        approval_cards_by_bot.clear();
+        dismissed_confirm_card_ids.clear();
+        *error_message = None;
     }
 
     #[cfg(feature = "test-support")]
@@ -12167,6 +12191,170 @@ impl BotsPane {
             let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked);
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
             let question = format_bot_approval_prompt(card, runs);
+            if card.is_skill_script() {
+                let pane_approve = pane_entity.clone();
+                let pane_deny = pane_entity.clone();
+                let mut script_card = amber_rimmed_card(palette)
+                    .id(("bots-inline-confirm", ix))
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(px(space::S4U))
+                    .pt(px(space::S3_5U))
+                    .pb(px(space::S4U))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S3U))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_start()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::legacy::T13))
+                                    .text_color(rgb(palette.needs))
+                                    .flex_shrink_0()
+                                    .child("◉"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(dim::legacy::D120))
+                                    .text_size(px(type_scale::UI))
+                                    .line_height(px(type_scale::legacy::LH_19))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(SelectableText::new(
+                                        make_block_id(ix, 4, 0),
+                                        StyledText::new(question),
+                                        self.text_selection.clone(),
+                                        self.focus_handle.clone(),
+                                        palette.mode,
+                                    )),
+                            ),
+                    )
+                    .children(render_skill_script_files_panel(card, palette))
+                    .child(render_approval_reason_callout(
+                        palette,
+                        explain_bot_approval_reason_ko(card),
+                    ));
+                if self.read_only_send {
+                    script_card = script_card.child(
+                        div()
+                            .text_size(px(type_scale::XS2))
+                            .text_color(rgb(palette.fg3))
+                            .child(SKILL_SCRIPT_READONLY_NOTICE_KO),
+                    );
+                } else {
+                    script_card = script_card.child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(space::S2U))
+                            .child(
+                                div()
+                                    .id(("bots-inline-confirm-approve", ix))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                    .flex_shrink_0()
+                                    .px(px(space::S3U))
+                                    .rounded(px(radius::MD))
+                                    .bg(action_bg)
+                                    .when(!gate_blocked, |s| {
+                                        s.hover(|h| h.shadow(palette.lift_2()))
+                                            .active(|a| a.shadow(palette.lift_1()))
+                                            .cursor_pointer()
+                                    })
+                                    .when(gate_blocked, |s| {
+                                        s.opacity(opacity::MUTED).cursor_default()
+                                    })
+                                    .shadow(palette.lift_1())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(type_scale::legacy::T12))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(action_fg)
+                                    .whitespace_nowrap()
+                                    .on_click(move |_, _, cx| {
+                                        let card_to_send = approve_card.clone();
+                                        let should_send = pane_approve.update(cx, |this, cx| {
+                                            if this.estop_active
+                                                || this.host_mode != HostMode::Normal
+                                                || this.busy
+                                                || this.read_only_send
+                                            {
+                                                return false;
+                                            }
+                                            this.busy = true;
+                                            this.error_message = None;
+                                            cx.notify();
+                                            true
+                                        });
+                                        if should_send {
+                                            on_decide_approve(card_to_send, true);
+                                        }
+                                    })
+                                    .child(if self.busy {
+                                        "처리 중…"
+                                    } else {
+                                        SKILL_SCRIPT_APPROVE_LABEL_KO
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(("bots-inline-confirm-deny", ix))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
+                                    .flex_shrink_0()
+                                    .px(px(space::S3U))
+                                    .rounded(px(radius::MD))
+                                    .bg(danger_bg)
+                                    .when(!gate_blocked, |s| {
+                                        s.hover(|h| h.shadow(palette.lift_2())).cursor_pointer()
+                                    })
+                                    .when(gate_blocked, |s| {
+                                        s.opacity(opacity::MUTED).cursor_default()
+                                    })
+                                    .border_1()
+                                    .border_color(danger_border)
+                                    .shadow(palette.lift_1())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(type_scale::legacy::T12))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(danger_fg)
+                                    .whitespace_nowrap()
+                                    .on_click(move |_, _, cx| {
+                                        let card_to_send = deny_card.clone();
+                                        let should_send = pane_deny.update(cx, |this, cx| {
+                                            if this.estop_active
+                                                || this.host_mode != HostMode::Normal
+                                                || this.busy
+                                                || this.read_only_send
+                                            {
+                                                return false;
+                                            }
+                                            this.busy = true;
+                                            this.error_message = None;
+                                            cx.notify();
+                                            true
+                                        });
+                                        if should_send {
+                                            on_decide_deny(card_to_send, false);
+                                        }
+                                    })
+                                    .child(SKILL_SCRIPT_DENY_LABEL_KO),
+                            ),
+                    );
+                }
+                col = col.child(script_card);
+                continue;
+            }
             col = col.child(
                 amber_rimmed_card(palette)
                     .id(("bots-inline-confirm", ix))
@@ -27809,5 +27997,24 @@ mod bot_tone_picker_tests {
             None
         ));
         assert!(!crate::ime::should_guard_ime_key(false, "tab", None));
+    }
+
+    #[test]
+    fn connection_reset_clears_bot_approvals_dismissed_ids_and_error() {
+        let mut cards: HashMap<String, Vec<BotApprovalCard>> = HashMap::from([(
+            "bot-1".to_string(),
+            vec![BotApprovalCard {
+                card_id: "apr:1".to_string(),
+                approval_id: "1".to_string(),
+                bot_id: "bot-1".to_string(),
+                ..Default::default()
+            }],
+        )]);
+        let mut dismissed = vec!["apr:1".to_string()];
+        let mut err = Some("old error".to_string());
+        BotsPane::clear_approvals_and_errors_fields(&mut cards, &mut dismissed, &mut err);
+        assert!(cards.is_empty());
+        assert!(dismissed.is_empty());
+        assert!(err.is_none());
     }
 }

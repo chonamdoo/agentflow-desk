@@ -1853,3 +1853,96 @@ async fn held_message_checks_status_before_resuming_without_reposting_content() 
         Some(json!({"clientMessageId":"client","roomSendScope":"scope","resumeToken":"once"}))
     );
 }
+
+#[tokio::test]
+async fn skill_script_approval_list_shape_decodes_for_unseen_provider() {
+    let state = Arc::new(Mutex::new(MockBotsServerState::default()));
+    let base_url = spawn_mock_bots_server(state.clone()).await;
+    let client = DeskClient::new(DeskConfig::new(base_url, TEST_TOKEN).unwrap()).unwrap();
+    let tree_sha = "a".repeat(64);
+    let file_sha = "b".repeat(64);
+    let payload_sha = "c".repeat(64);
+
+    state.lock().await.force_status = Some((
+        200,
+        json!({
+            "cards": [
+                {
+                    "cardId": "apr:apr-script-1",
+                    "approvalId": "apr-script-1",
+                    "kind": "approval",
+                    "botId": "bot-unseen",
+                    "botName": "Unseen Provider Bot",
+                    "runId": "run-1",
+                    "actionId": "skill_script:sk-script",
+                    "actionClass": "write_scoped",
+                    "descriptor": {
+                        "tool": "skill_script",
+                        "actionClass": "write_scoped",
+                        "target": "Script Skill"
+                    },
+                    "reversible": false,
+                    "tainted": true,
+                    "payloadSha256": payload_sha,
+                    "policyEpoch": 2,
+                    "status": "pending",
+                    "createdAt": 1735000000000_i64,
+                    "expiresAt": "2026-12-25T08:00:00.000Z",
+                    "actions": [
+                        { "id": "approve", "action": "approve", "label": "Approve", "variant": "primary" },
+                        { "id": "deny", "action": "deny", "label": "Deny", "variant": "danger" }
+                    ],
+                    "source": "bot_approval",
+                    "isAfItem": false,
+                    "questionOptions": [],
+                    "skillScript": {
+                        "skillId": "sk-script",
+                        "skillName": "Script Skill",
+                        "treeSha256": tree_sha,
+                        "files": [
+                            { "relPath": "scripts/run.sh", "sha256": file_sha, "bytes": 7 }
+                        ],
+                        "keptUntil": "content_or_policy_change"
+                    }
+                },
+                {
+                    "cardId": "apr:apr-plain-1",
+                    "approvalId": "apr-plain-1",
+                    "kind": "approval",
+                    "botId": "bot-unseen",
+                    "botName": "Unseen Provider Bot",
+                    "runId": "run-2",
+                    "actionId": "mail.send",
+                    "actionClass": "send",
+                    "descriptor": {
+                        "tool": "mail.send",
+                        "actionClass": "send",
+                        "target": "team@example.com"
+                    },
+                    "payloadSha256": payload_sha,
+                    "policyEpoch": 2,
+                    "expiresAt": "2026-12-25T08:00:00.000Z",
+                    "source": "bot_approval"
+                }
+            ],
+            "approvals": []
+        }),
+    ));
+    let cards = client.list_bot_approvals().await.expect("list approvals");
+    assert_eq!(cards.len(), 2);
+    assert!(cards[0].is_skill_script());
+    assert_eq!(cards[0].bot_id, "bot-unseen");
+    assert_eq!(cards[0].card_id, "apr:apr-script-1");
+    assert_eq!(cards[0].action_id, "skill_script:sk-script");
+    let script = cards[0].skill_script.as_ref().expect("skillScript");
+    assert_eq!(script.skill_id, "sk-script");
+    assert_eq!(script.skill_name, "Script Skill");
+    assert_eq!(script.tree_sha256, tree_sha);
+    assert_eq!(script.kept_until, "content_or_policy_change");
+    assert_eq!(script.files.len(), 1);
+    assert_eq!(script.files[0].rel_path, "scripts/run.sh");
+    assert_eq!(script.files[0].sha256, file_sha);
+    assert_eq!(script.files[0].bytes, 7);
+    assert!(!cards[1].is_skill_script());
+    assert!(cards[1].skill_script.is_none());
+}
