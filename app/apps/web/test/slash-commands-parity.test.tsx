@@ -10,6 +10,7 @@ import {
   within,
 } from "@testing-library/react";
 import type { ReactNode } from "react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer, SessionComposer } from "@/components/composer/composer";
 import {
@@ -31,6 +32,7 @@ import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { snapshotKey } from "@/lib/queries";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
@@ -99,7 +101,55 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  useConnectionStore.setState({ viewOnly: false, hostMode: "normal" });
 });
+
+async function renderCompactComposer({
+  sessionId,
+  sessionProvider = "codex",
+  compact = true,
+  onSendSuccess,
+  onMessageSent,
+}: {
+  sessionId: string;
+  sessionProvider?: string;
+  compact?: boolean;
+  onSendSuccess?: (projectId: string | null) => void;
+  onMessageSent?: () => void;
+}) {
+  const compactSession = vi.fn<CodeDenClient["compactSession"]>(async () => ({
+    status: "idle" as const,
+  }));
+  const client: CodeDenClient = { ...createMockClient(), compactSession };
+  const view = renderWithClient(
+    <SessionComposer
+      session={makeSession(sessionId, sessionProvider)}
+      running={false}
+      onSendSuccess={onSendSuccess}
+      onMessageSent={onMessageSent}
+    />,
+    client,
+    { withRouter: true },
+  );
+  const descriptor = makeProvider(
+    normalizeSlashCommandProvider(sessionProvider) ?? sessionProvider,
+    [],
+    compact,
+  );
+  act(() => {
+    view.queryClient.setQueryData(snapshotKey, {
+      runner: { providers: [descriptor] },
+      projects: [TEST_PROJECT],
+      settings: { voice: { dictation: { engine: "browser", language: null } } },
+    });
+  });
+  const box = (await screen.findByRole("combobox", { name: "Message" })) as HTMLTextAreaElement;
+  const submit = (text: string) => {
+    fireEvent.change(box, { target: { value: text, selectionStart: text.length } });
+    fireEvent.keyDown(box, { key: "Enter" });
+  };
+  return { compactSession, submit, box };
+}
 
 describe("slash command validation parity (slash_skill.rs)", () => {
   it("blocks all 7 reserved command heads, empty segments, illegal chars, and oversized segments", () => {
@@ -180,6 +230,42 @@ describe("slash command validation parity (slash_skill.rs)", () => {
     ]);
     expect(rankCommands(entries, "ops:").map((e) => e.name)).toEqual(["ops:project-check"]);
     expect(rankCommands(entries, "")).toHaveLength(entries.length);
+  });
+});
+
+describe("slash command menu filtering", () => {
+  it("hides reserved command heads, keeps host commands, and inserts skills with a lowercase prefix", async () => {
+    const listProjectSlashCommands = vi.fn<CodeDenClient["listProjectSlashCommands"]>(async () => [
+      { name: "COMPACT:foo", description: "Reserved", kind: "command" as const },
+      { name: "restore:x", description: "Reserved", kind: "command" as const },
+      { name: "side-chat:foo", description: "Reserved", kind: "command" as const },
+      { name: "dry-run", description: "Reserved", kind: "command" as const },
+      { name: "compact", description: "Host command", kind: "command" as const },
+      { name: "SKILL:Lint", description: "Prefixed skill", kind: "skill" as const },
+    ]);
+    const client: CodeDenClient = { ...createMockClient(), listProjectSlashCommands };
+    renderWithClient(
+      <Composer
+        draftKey="reserved-test"
+        source={{ kind: "project", projectId: "proj-1", provider: "codex" }}
+        placeholder="Message"
+        options={null}
+        sending={false}
+        onSend={vi.fn()}
+      />,
+      client,
+    );
+    const box = screen.getByRole("combobox", { name: "Message" }) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "/", selectionStart: 1, selectionEnd: 1 } });
+    const list = await screen.findByRole("listbox");
+    await within(list).findByRole("option", { name: "/compact, command" });
+    expect(
+      within(list)
+        .getAllByRole("option")
+        .map((el) => el.getAttribute("aria-label")),
+    ).toEqual(["/compact, command", "/skill:Lint, skill"]);
+    fireEvent.mouseDown(within(list).getByRole("option", { name: "/skill:Lint, skill" }));
+    expect(box.value).toBe("/skill:Lint ");
   });
 });
 
@@ -478,5 +564,65 @@ describe("/compact <focus> parsing and SessionComposer forwarding", () => {
     fireEvent.keyDown(errBox, { key: "Enter" });
     expect(compactSession).not.toHaveBeenCalled();
     expect(getDraft(useComposerStore.getState(), "s-err").text).toBe(hugeFocus);
+  });
+
+  it("does not report a compaction as a delivered message", async () => {
+    const onSendSuccess = vi.fn();
+    const onMessageSent = vi.fn();
+    const { submit } = await renderCompactComposer({
+      sessionId: "s-pm-material",
+      onSendSuccess,
+      onMessageSent,
+    });
+    submit("/compact keep the decisions");
+    await waitFor(() => expect(onMessageSent).toHaveBeenCalledTimes(1));
+    expect(onSendSuccess).not.toHaveBeenCalled();
+  });
+
+  it("looks up compaction support by the canonical id of an aliased session provider", async () => {
+    for (const alias of ["claude-code", "antigravity"]) {
+      const { submit, compactSession, box } = await renderCompactComposer({
+        sessionId: `s-alias-${alias}`,
+        sessionProvider: alias,
+        compact: false,
+      });
+      submit("/compact");
+      expect(compactSession).not.toHaveBeenCalled();
+      expect(box.value).toBe("/compact");
+      cleanup();
+    }
+  });
+
+  it("keeps the draft and sends nothing on a view-only connection", async () => {
+    const error = vi.spyOn(toast, "error");
+    const { submit, compactSession, box } = await renderCompactComposer({
+      sessionId: "s-view-only",
+    });
+    act(() => useConnectionStore.setState({ viewOnly: true }));
+    submit("/compact keep tests");
+    expect(error).toHaveBeenCalledWith("This connection is view only, so this action is disabled.");
+    expect(compactSession).not.toHaveBeenCalled();
+    expect(box.value).toBe("/compact keep tests");
+  });
+
+  it("keeps the draft and sends nothing while the host is locked", async () => {
+    const { submit, compactSession, box } = await renderCompactComposer({
+      sessionId: "s-locked",
+    });
+    act(() => useConnectionStore.setState({ hostMode: "quarantine" }));
+    submit("/compact keep tests");
+    expect(compactSession).not.toHaveBeenCalled();
+    expect(box.value).toBe("/compact keep tests");
+  });
+
+  it("allows a focus of exactly 512 UTF-8 bytes and blocks 513", async () => {
+    const { submit, compactSession, box } = await renderCompactComposer({ sessionId: "s-bytes" });
+    const exact = `${"가".repeat(170)}ab`;
+    expect(measureCompactFocusBytes(exact)).toBe(512);
+    submit(`/compact ${exact}c`);
+    expect(compactSession).not.toHaveBeenCalled();
+    expect(box.value).toBe(`/compact ${exact}c`);
+    submit(`/compact ${exact}`);
+    await waitFor(() => expect(compactSession).toHaveBeenCalledWith("s-bytes", { focus: exact }));
   });
 });

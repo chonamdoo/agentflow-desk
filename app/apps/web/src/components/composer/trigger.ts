@@ -26,7 +26,6 @@ export function detectTrigger(text: string, caret: number): Trigger | null {
   return null;
 }
 
-/** Commands whose name contains `query`, those starting with it first, otherwise in order. */
 export function rankCommands<T extends { name: string; kind?: string }>(
   commands: readonly T[],
   query: string,

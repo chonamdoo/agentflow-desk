@@ -247,7 +247,9 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     const toSuggestion = (c: SideChatSlashCommand): Suggestion => {
       const isSkill = c.kind === "skill";
       const hasSkillPrefix = c.name.toLowerCase().startsWith("skill:");
-      const label = hasSkillPrefix ? `/${c.name}` : isSkill ? `/skill:${c.name}` : `/${c.name}`;
+      const label = isSkill
+        ? `/skill:${hasSkillPrefix ? c.name.slice("skill:".length) : c.name}`
+        : `/${c.name}`;
       return {
         id: c.name,
         label,
@@ -255,7 +257,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
         argumentHint: c.argumentHint ?? (isSkill ? "arguments" : undefined),
         group: isSkill ? "skill" : "command",
         icon: isSkill ? ("skill" as const) : ("command" as const),
-        insert: isSkill ? label : `/${c.name}`,
+        insert: label,
         ...(c.disabledReason ? { disabledReason: c.disabledReason } : {}),
       };
     };

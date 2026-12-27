@@ -82,6 +82,7 @@ import { SideChatMenuItem } from "./side-chat-item";
 import {
   COMPACT_FOCUS_MAX_BYTES,
   measureCompactFocusBytes,
+  normalizeSlashCommandProvider,
   parseCompactSlashDraft,
 } from "./slash-command-compat";
 import { clearSubmittedDraft } from "./submitted-draft";
@@ -507,6 +508,7 @@ export function SessionComposer({
   const queryClient = useQueryClient();
   const { lang, t } = useI18n();
   const providers = useSnapshotData((s) => s.runner.providers, []);
+  const descriptors = useSnapshotData((s) => s.providers, undefined);
   const projects = useSnapshotData((s) => s.projects, []);
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const sideChatAvailable = isCapabilityAvailable(capabilities, "sessions.side_chat");
@@ -554,7 +556,8 @@ export function SessionComposer({
   onSendErrorRef.current = onSendError;
   const inFlightSendSessionsRef = useRef<Set<string>>(new Set());
   const inFlightStopSessionsRef = useRef<Set<string>>(new Set());
-  const provider = providers.find((p) => p.id === session.provider);
+  const providerId = normalizeSlashCommandProvider(session.provider, descriptors);
+  const provider = providers.find((p) => p.id === providerId);
   const sideChatDisabledReason =
     allowSideChat === false || isSideChatSession(session)
       ? t("composer.sideChatNested")
@@ -791,6 +794,10 @@ export function SessionComposer({
     }
     const compactDraft = parseCompactSlashDraft(input.text);
     if (compactDraft) {
+      if (useConnectionStore.getState().viewOnly) {
+        toast.error(t("connection.viewOnlyReadonly"));
+        return;
+      }
       if (submittedDraft.pmIssue || submittedDraft.recipient) {
         toast.error(
           lang === "ko"
@@ -844,7 +851,6 @@ export function SessionComposer({
           void queryClient.invalidateQueries({ queryKey: usageKeys.session(targetSessionId) });
           toast(lang === "ko" ? "문맥 압축을 요청했습니다" : "Compaction requested");
           onMessageSent?.();
-          onSendSuccess?.(targetProjectId);
         })
         .catch((e: unknown) => {
           if (epoch !== getComposerDraftAuthEpoch()) return;

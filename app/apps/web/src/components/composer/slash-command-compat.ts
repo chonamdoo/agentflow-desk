@@ -11,6 +11,8 @@ export const RESERVED_SLASH_COMMANDS = [
   "dry-run",
 ] as const;
 
+const HOST_HANDLED_SLASH_COMMANDS: ReadonlySet<string> = new Set(["compact", "btw", "side"]);
+
 const MAX_SKILL_SLUG_LENGTH = 64;
 const MAX_SLASH_COMMAND_NAME_LENGTH = 128;
 export const COMPACT_FOCUS_MAX_BYTES = 512;
@@ -49,11 +51,7 @@ export function isValidSlashCommandEntryShape(entry: Pick<SlashCommand, "name" |
     const slug = name.toLowerCase().startsWith("skill:") ? name.slice("skill:".length) : name;
     return isSafeSkillSlug(slug);
   }
-  const head = (name.split(":", 1)[0] ?? name).toLowerCase();
-  if (head === "skill") {
-    return false;
-  }
-  return name.split(":").every(isSafeSkillSlug);
+  return HOST_HANDLED_SLASH_COMMANDS.has(name) || isSafeSlashCommandName(name);
 }
 
 export function normalizeSlashCommandProvider(

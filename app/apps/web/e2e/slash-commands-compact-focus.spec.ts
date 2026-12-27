@@ -215,6 +215,25 @@ test("S-01 & C3 real server: provider-scoped /commands, prefix filtering, /compa
     const compactRes = await compactResPromise;
     expect(compactRes.status()).toBe(200);
     await expect(box).toHaveValue("");
+
+    const sessionCommandsUrl = `${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/commands`;
+    const overrideRes = await page.request.get(`${sessionCommandsUrl}?provider=codex`, {
+      headers,
+    });
+    expect(overrideRes.status()).toBe(200);
+    const overrideNames = ((await overrideRes.json()) as Array<{ name: string }>).map(
+      (c) => c.name,
+    );
+    expect(overrideNames).toContain("lint-shared");
+    expect(overrideNames).not.toContain("lint-check");
+    expect(overrideNames).not.toContain("alpha-only");
+    expect(overrideNames).not.toContain("ops:project-check");
+
+    const badOverrideRes = await page.request.get(
+      `${sessionCommandsUrl}?provider=not-a-real-provider`,
+      { headers },
+    );
+    expect(badOverrideRes.status()).toBe(400);
   } finally {
     if (sessionId) {
       await page.request
