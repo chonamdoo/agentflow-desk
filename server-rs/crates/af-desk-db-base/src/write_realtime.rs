@@ -499,11 +499,7 @@ impl BaseDb<'_> {
                     message: "SQLite liveness query returned unexpected value".to_string(),
                 });
             }
-            let (event_head_seq, event_min_seq): (i64, Option<i64>) = conn.query_row(
-                "SELECT COALESCE(MAX(seq), 0), MIN(seq) FROM events",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
+            let (event_head_seq, event_min_seq) = read_event_seq_bounds_on_conn(conn)?;
             let _: i64 = conn.query_row("SELECT COUNT(*) FROM runner_state", [], |r| r.get(0))?;
             let _: i64 = conn.query_row("SELECT COUNT(*) FROM bots", [], |r| r.get(0))?;
             let estop = read_estop_flag_on_conn(conn)?;
@@ -645,6 +641,13 @@ impl BaseDb<'_> {
     }
 }
 
+const EVENT_SEQ_BOUNDS_SQL: &str =
+    "SELECT COALESCE((SELECT MAX(seq) FROM events), 0), (SELECT MIN(seq) FROM events)";
+
+fn read_event_seq_bounds_on_conn(conn: &Connection) -> Result<(i64, Option<i64>), DbError> {
+    Ok(conn.query_row(EVENT_SEQ_BOUNDS_SQL, [], |r| Ok((r.get(0)?, r.get(1)?)))?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,5 +688,83 @@ mod tests {
             events[0].payload["project"]["factoryLimits"],
             json!({ "dailyBudgetUsd": 25.0 })
         );
+    }
+
+    #[test]
+    fn event_seq_bounds_matches_combined_aggregate_and_uses_index_seeks() {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        conn.execute_batch(
+            "CREATE TABLE events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT,
+                type TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                ts TEXT NOT NULL
+            );",
+        )
+        .expect("create events table");
+
+        let legacy_sql = "SELECT COALESCE(MAX(seq), 0), MIN(seq) FROM events";
+        let read_legacy = || -> (i64, Option<i64>) {
+            conn.query_row(legacy_sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .expect("legacy bounds query")
+        };
+
+        assert_eq!(
+            read_event_seq_bounds_on_conn(&conn).expect("empty bounds"),
+            (0, None)
+        );
+        assert_eq!(read_legacy(), (0, None));
+
+        conn.execute(
+            "INSERT INTO events (seq, session_id, type, payload, ts) VALUES (7, NULL, 'evt', '{}', '2026-12-27T00:00:00Z')",
+            [],
+        )
+        .expect("insert first event");
+        assert_eq!(
+            read_event_seq_bounds_on_conn(&conn).expect("single-row bounds"),
+            (7, Some(7))
+        );
+        assert_eq!(read_legacy(), (7, Some(7)));
+
+        conn.execute(
+            "INSERT INTO events (seq, session_id, type, payload, ts) VALUES (100, NULL, 'evt', '{}', '2026-12-27T00:00:01Z')",
+            [],
+        )
+        .expect("insert second event");
+        conn.execute(
+            "INSERT INTO events (seq, session_id, type, payload, ts) VALUES (42, NULL, 'evt', '{}', '2026-12-27T00:00:02Z')",
+            [],
+        )
+        .expect("insert middle event");
+        assert_eq!(
+            read_event_seq_bounds_on_conn(&conn).expect("multi-row bounds"),
+            (100, Some(7))
+        );
+        assert_eq!(read_legacy(), (100, Some(7)));
+
+        let explain = |sql: &str| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare explain");
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .expect("run explain")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect explain rows")
+        };
+        let legacy_plan = explain(legacy_sql);
+        let split_plan = explain(EVENT_SEQ_BOUNDS_SQL);
+        assert!(legacy_plan.iter().any(|d| d.contains("SCAN events")));
+        assert!(!split_plan.iter().any(|d| d.contains("SCAN events")));
+        assert_eq!(
+            split_plan
+                .iter()
+                .filter(|d| d.contains("SEARCH events"))
+                .count(),
+            2
+        );
+        println!("SQLITE_VERSION={}", rusqlite::version());
+        println!("EQP_BEFORE={legacy_plan:?}");
+        println!("EQP_AFTER={split_plan:?}");
     }
 }
