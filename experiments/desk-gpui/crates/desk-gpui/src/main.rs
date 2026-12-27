@@ -5701,20 +5701,22 @@ impl DeskApp {
                     on_request_preview: Arc::new(move |req| {
                         mcp_preview_backend.preview_mcp_marketplace(req);
                     }),
-                    on_test_preview: Arc::new(move |req| {
-                        mcp_preview_test_backend.preview_test_mcp_marketplace(req);
+                    on_test_preview: Arc::new(move |form_rev, req| {
+                        mcp_preview_test_backend.preview_test_mcp_marketplace(Some(form_rev), req);
                     }),
-                    on_confirm_install: Arc::new(move |req| {
-                        mcp_confirm_backend.install_mcp_marketplace(req);
+                    on_confirm_install: Arc::new(move |request_id, req| {
+                        mcp_confirm_backend.install_mcp_marketplace(request_id, req);
                     }),
-                    on_test_custom: Arc::new(move |req| {
-                        mcp_custom_test_backend.preview_test_custom_mcp_marketplace(req);
+                    on_test_custom: Arc::new(move |form_rev, req| {
+                        mcp_custom_test_backend
+                            .preview_test_custom_mcp_marketplace(form_rev, req);
                     }),
-                    on_confirm_custom_install: Arc::new(move |req| {
-                        mcp_custom_confirm_backend.install_custom_mcp_marketplace(req);
+                    on_confirm_custom_install: Arc::new(move |request_id, req| {
+                        mcp_custom_confirm_backend
+                            .install_custom_mcp_marketplace(request_id, req);
                     }),
-                    on_save_oauth_token: Arc::new(move |install_id, req| {
-                        mcp_oauth_save_backend.save_mcp_oauth_token(install_id, req);
+                    on_save_oauth_token: Arc::new(move |request_id, install_id, req| {
+                        mcp_oauth_save_backend.save_mcp_oauth_token(request_id, install_id, req);
                     }),
                     on_close: Arc::new(move || {
                         let _ = mcp_close_tx.try_send(BackendMsg::CloseMcpMarketplaceInstall);
@@ -9222,6 +9224,15 @@ impl DeskApp {
         }
     }
 
+    fn close_mcp_install_modal_and_clear_secrets(&mut self, cx: &mut Context<Self>) {
+        self.show_mcp_install_modal = false;
+        self.pending_mcp_install_focus = false;
+        self.mcp_install_modal.update(cx, |modal, cx| {
+            modal.state.reset();
+            cx.notify();
+        });
+    }
+
     fn ensure_mcp_marketplace_hydrated(&mut self, force: bool) {
         if force || !self.hydration.mcp_marketplace_hydrated {
             self.hydration.mcp_marketplace_hydrated = true;
@@ -10423,15 +10434,11 @@ impl DeskApp {
             self.add_account_modal
                 .update(cx, |m, _| m.state.set_registry(Default::default()));
             self.mcp_marketplace_pane.update(cx, |p, cx| {
-                p.connected = true;
-                p.read_only_connection = false;
-                p.busy_install_id = None;
+                p.reset_for_connection(self.connection_mode.is_remote());
                 cx.notify();
             });
-            self.show_mcp_install_modal = false;
-            self.pending_mcp_install_focus = false;
+            self.close_mcp_install_modal_and_clear_secrets(cx);
             self.mcp_install_modal.update(cx, |m, cx| {
-                m.state.reset();
                 m.state.set_registry(Default::default());
                 cx.notify();
             });
@@ -10502,6 +10509,10 @@ impl DeskApp {
                 );
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
+                self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                    pane.is_remote_connection = is_remote;
+                    cx.notify();
+                });
                 self.sync_first_run_af_notice();
                 let device_id = self.host_alert_device_id();
                 self.surface_state.set_host_resources(
@@ -10833,6 +10844,7 @@ impl DeskApp {
                     });
                     self.automations_pane
                         .update(cx, |pane, cx| pane.set_context(None, None, None, cx));
+                    self.close_mcp_install_modal_and_clear_secrets(cx);
                 }
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = is_connected;
@@ -10923,6 +10935,7 @@ impl DeskApp {
                             pane.busy_install_id = None;
                             cx.notify();
                         });
+                        self.close_mcp_install_modal_and_clear_secrets(cx);
                         self.reset_live_surface_for_transition(None, cx);
                         self.ensured_orchestrator = false;
                         self.active_session_usage_sync.clear();
@@ -16528,6 +16541,7 @@ impl DeskApp {
                     pane.read_only_connection = true;
                     cx.notify();
                 });
+                self.close_mcp_install_modal_and_clear_secrets(cx);
             }
             BackendMsg::BotPromptResult(result) => {
                 self.apply_bots_action_result(result, true, cx);
@@ -16545,6 +16559,10 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenCustomMcpInstall => {
+                let locked = self.mcp_marketplace_pane.read(cx).custom_add_locked();
+                if locked || self.mcp_install_modal.read(cx).state.is_busy() {
+                    return;
+                }
                 let bot_opts = self.bot_options.clone();
                 let mcp_registry = self.provider_registry.clone();
                 let existing_ids: Vec<String> = self
@@ -16564,6 +16582,10 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenMcpOAuthModal(install) => {
+                let locked = self.mcp_marketplace_pane.read(cx).local_owner_locked();
+                if locked || self.mcp_install_modal.read(cx).state.is_busy() {
+                    return;
+                }
                 self.show_mcp_install_modal = true;
                 self.pending_mcp_install_focus = true;
                 self.mcp_install_modal.update(cx, |modal, cx| {
@@ -16573,11 +16595,10 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::CloseMcpMarketplaceInstall => {
-                self.show_mcp_install_modal = false;
-                self.mcp_install_modal.update(cx, |modal, cx| {
-                    modal.state.reset();
-                    cx.notify();
-                });
+                if self.mcp_install_modal.read(cx).state.is_busy() {
+                    return;
+                }
+                self.close_mcp_install_modal_and_clear_secrets(cx);
                 self.schedule_workspace_focus();
                 cx.notify();
             }
@@ -16585,6 +16606,7 @@ impl DeskApp {
                 Ok((catalog, installs)) => {
                     self.mcp_marketplace_pane.update(cx, |pane, cx| {
                         pane.loading = false;
+                        pane.installs_loaded = true;
                         pane.catalog = Some(catalog);
                         pane.installs = installs;
                         pane.error_message = None;
@@ -16618,81 +16640,94 @@ impl DeskApp {
                     });
                 }
             },
-            BackendMsg::McpMarketplacePreviewTestLoaded(result) => match result {
-                Ok(res) => {
-                    self.mcp_install_modal.update(cx, |modal, cx| {
-                        modal.state.testing_connection = false;
-                        modal.state.preview_test_result = Some(*res);
+            BackendMsg::McpMarketplacePreviewTestLoaded { form_rev, result } => {
+                self.mcp_install_modal.update(cx, |modal, cx| {
+                    let rev = form_rev.unwrap_or(modal.state.form_rev);
+                    let mapped = result.map(|b| *b);
+                    if modal.state.apply_test_result(rev, mapped) {
                         cx.notify();
-                    });
+                    }
+                });
+            }
+            BackendMsg::McpMarketplaceInstalled { request_id, result } => {
+                let is_current = match request_id {
+                    Some(id) => self.mcp_install_modal.read(cx).state.is_submit_current(id),
+                    None => true,
+                };
+                if !is_current {
+                    return;
                 }
-                Err(err) => {
-                    self.mcp_install_modal.update(cx, |modal, cx| {
-                        modal.state.testing_connection = false;
-                        modal.state.error_message = Some(err);
+                match result {
+                    Ok((installed, warnings)) => {
+                        let warn_banner = backend::format_vault_warnings(&warnings);
+                        self.close_mcp_install_modal_and_clear_secrets(cx);
+                        self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                            pane.status_message =
+                                Some(format!("{} 설치가 완료되었습니다.", installed.title_ko));
+                            pane.warning_message = warn_banner;
+                            pane.error_message = None;
+                            pane.loading = true;
+                            cx.notify();
+                        });
+                        self.backend.refresh_mcp_marketplace();
+                        self.backend.refresh_mcp_preview(
+                            self.active_project_id.clone(),
+                            self.active_bot_id.clone(),
+                        );
+                        if self.center_mode == CenterMode::AgentConfig {
+                            self.agent_config_pane.update(cx, |pane, cx| {
+                                pane.reload_all(cx);
+                            });
+                        }
                         cx.notify();
-                    });
-                }
-            },
-            BackendMsg::McpMarketplaceInstalled(result) => match result {
-                Ok(installed) => {
-                    self.show_mcp_install_modal = false;
-                    self.mcp_install_modal.update(cx, |modal, cx| {
-                        modal.state.reset();
-                        cx.notify();
-                    });
-                    self.mcp_marketplace_pane.update(cx, |pane, cx| {
-                        pane.status_message =
-                            Some(format!("{} 설치가 완료되었습니다.", installed.title_ko));
-                        pane.error_message = None;
-                        cx.notify();
-                    });
-                    self.backend.refresh_mcp_marketplace();
-                    self.backend.refresh_mcp_preview(
-                        self.active_project_id.clone(),
-                        self.active_bot_id.clone(),
-                    );
-                    if self.center_mode == CenterMode::AgentConfig {
-                        self.agent_config_pane.update(cx, |pane, cx| {
-                            pane.reload_all(cx);
+                    }
+                    Err(err) => {
+                        self.mcp_install_modal.update(cx, |modal, cx| {
+                            let id = request_id
+                                .or(modal.state.in_flight_submit_id)
+                                .unwrap_or(0);
+                            if modal.state.on_submit_error(id, err) {
+                                cx.notify();
+                            }
                         });
                     }
-                    cx.notify();
                 }
-                Err(err) => {
-                    self.mcp_install_modal.update(cx, |modal, cx| {
-                        modal.state.installing = false;
-                        modal.state.error_message = Some(err);
-                        cx.notify();
-                    });
+            }
+            BackendMsg::McpOAuthTokenSaved { request_id, result } => {
+                if !self
+                    .mcp_install_modal
+                    .read(cx)
+                    .state
+                    .is_submit_current(request_id)
+                {
+                    return;
                 }
-            },
-            BackendMsg::McpOAuthTokenSaved(result) => match result {
-                Ok(installed) => {
-                    self.show_mcp_install_modal = false;
-                    self.mcp_install_modal.update(cx, |modal, cx| {
-                        modal.state.reset();
+                match result {
+                    Ok((installed, warnings)) => {
+                        let warn_banner = backend::format_vault_warnings(&warnings);
+                        self.close_mcp_install_modal_and_clear_secrets(cx);
+                        self.mcp_marketplace_pane.update(cx, |pane, cx| {
+                            pane.status_message = Some(format!(
+                                "{} OAuth 토큰을 저장했습니다.",
+                                installed.title_ko
+                            ));
+                            pane.warning_message = warn_banner;
+                            pane.error_message = None;
+                            pane.loading = true;
+                            cx.notify();
+                        });
+                        self.backend.refresh_mcp_marketplace();
                         cx.notify();
-                    });
-                    self.mcp_marketplace_pane.update(cx, |pane, cx| {
-                        pane.status_message = Some(format!(
-                            "{} OAuth 토큰을 저장했습니다.",
-                            installed.title_ko
-                        ));
-                        pane.error_message = None;
-                        cx.notify();
-                    });
-                    self.backend.refresh_mcp_marketplace();
-                    cx.notify();
+                    }
+                    Err(err) => {
+                        self.mcp_install_modal.update(cx, |modal, cx| {
+                            if modal.state.on_submit_error(request_id, err) {
+                                cx.notify();
+                            }
+                        });
+                    }
                 }
-                Err(err) => {
-                    self.mcp_install_modal.update(cx, |modal, cx| {
-                        modal.state.installing = false;
-                        modal.state.error_message = Some(err);
-                        cx.notify();
-                    });
-                }
-            },
+            }
             BackendMsg::McpMarketplaceActionResult { message, installs } => {
                 let succeeded = installs.is_ok();
                 self.mcp_marketplace_pane.update(cx, |pane, cx| {

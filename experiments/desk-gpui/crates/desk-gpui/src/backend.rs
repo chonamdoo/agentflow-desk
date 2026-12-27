@@ -1101,9 +1101,18 @@ pub enum BackendMsg {
         >,
     ),
     McpMarketplacePreviewLoaded(Result<Box<McpMarketplacePreviewResponse>, String>),
-    McpMarketplacePreviewTestLoaded(Result<Box<McpServerTestResult>, String>),
-    McpMarketplaceInstalled(Result<Box<McpMarketplaceInstallView>, String>),
-    McpOAuthTokenSaved(Result<Box<McpMarketplaceInstallView>, String>),
+    McpMarketplacePreviewTestLoaded {
+        form_rev: Option<u64>,
+        result: Result<Box<McpServerTestResult>, String>,
+    },
+    McpMarketplaceInstalled {
+        request_id: Option<u64>,
+        result: Result<(Box<McpMarketplaceInstallView>, Vec<desk_protocol::McpVaultWarning>), String>,
+    },
+    McpOAuthTokenSaved {
+        request_id: u64,
+        result: Result<(Box<McpMarketplaceInstallView>, Vec<desk_protocol::McpVaultWarning>), String>,
+    },
     McpMarketplaceActionResult {
         message: Option<String>,
         installs: Result<Vec<McpMarketplaceInstallView>, String>,
@@ -1560,9 +1569,9 @@ impl BackendMsg {
                 | Self::ConnectorOAuthStarted { .. }
                 | Self::ConnectorActionDone(_)
                 | Self::McpPreviewLoaded { .. }
-                | Self::McpMarketplaceInstalled(_)
-                | Self::McpMarketplacePreviewTestLoaded(_)
-                | Self::McpOAuthTokenSaved(_)
+                | Self::McpMarketplaceInstalled { .. }
+                | Self::McpMarketplacePreviewTestLoaded { .. }
+                | Self::McpOAuthTokenSaved { .. }
                 | Self::McpMarketplaceActionResult { .. }
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::InboxRechecked { .. }
@@ -11675,99 +11684,130 @@ impl BackendController {
         });
     }
 
-    pub fn preview_test_mcp_marketplace(&self, req: McpMarketplacePreviewTestRequest) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            let _ = self
-                .ui_tx
-                .try_send(BackendMsg::McpMarketplacePreviewTestLoaded(Err(
-                    "Nara 서버에 연결되지 않았습니다.".to_string(),
-                )));
+    pub fn preview_test_mcp_marketplace(
+        &self,
+        form_rev: Option<u64>,
+        req: McpMarketplacePreviewTestRequest,
+    ) {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
+            let _ = tx.try_send(BackendMsg::McpMarketplacePreviewTestLoaded {
+                form_rev,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            let res = client
+            let result = client
                 .preview_test_mcp_marketplace(&req)
                 .await
                 .map(Box::new)
                 .map_err(|e| e.to_string());
             let _ = tx
-                .send(BackendMsg::McpMarketplacePreviewTestLoaded(res))
+                .send(BackendMsg::McpMarketplacePreviewTestLoaded { form_rev, result })
                 .await;
         });
     }
 
-    pub fn install_mcp_marketplace(&self, req: McpMarketplaceInstallRequest) {
+    pub fn install_mcp_marketplace(&self, request_id: u64, req: McpMarketplaceInstallRequest) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
-            let _ = tx.try_send(BackendMsg::McpMarketplaceInstalled(Err(
-                "Nara 서버에 연결되지 않았습니다.".to_string(),
-            )));
+            let _ = tx.try_send(BackendMsg::McpMarketplaceInstalled {
+                request_id: Some(request_id),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         self.runtime.spawn(async move {
-            let res = client
+            let result = client
                 .install_mcp_marketplace(&req)
                 .await
-                .map(|env| Box::new(env.install))
+                .map(|env| (Box::new(env.install), env.vault_warnings))
                 .map_err(|e| format_refusal_or_fallback(&e, "MCP 도구를 설치하지 못했습니다"));
-            let _ = tx.send(BackendMsg::McpMarketplaceInstalled(res)).await;
+            let _ = tx
+                .send(BackendMsg::McpMarketplaceInstalled {
+                    request_id: Some(request_id),
+                    result,
+                })
+                .await;
         });
     }
 
-    pub fn preview_test_custom_mcp_marketplace(&self, req: McpCustomPreviewTestRequest) {
+    pub fn preview_test_custom_mcp_marketplace(
+        &self,
+        form_rev: u64,
+        req: McpCustomPreviewTestRequest,
+    ) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
-            let _ = tx.try_send(BackendMsg::McpMarketplacePreviewTestLoaded(Err(
-                "Nara 서버에 연결되지 않았습니다.".to_string(),
-            )));
+            let _ = tx.try_send(BackendMsg::McpMarketplacePreviewTestLoaded {
+                form_rev: Some(form_rev),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         self.runtime.spawn(async move {
-            let res = client
+            let result = client
                 .preview_test_custom_mcp_marketplace(&req)
                 .await
                 .map(Box::new)
                 .map_err(|e| format_refusal_or_fallback(&e, "직접 추가 MCP 연결 테스트 실패"));
             let _ = tx
-                .send(BackendMsg::McpMarketplacePreviewTestLoaded(res))
+                .send(BackendMsg::McpMarketplacePreviewTestLoaded {
+                    form_rev: Some(form_rev),
+                    result,
+                })
                 .await;
         });
     }
 
-    pub fn install_custom_mcp_marketplace(&self, req: McpCustomInstallRequest) {
+    pub fn install_custom_mcp_marketplace(&self, request_id: u64, req: McpCustomInstallRequest) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
-            let _ = tx.try_send(BackendMsg::McpMarketplaceInstalled(Err(
-                "Nara 서버에 연결되지 않았습니다.".to_string(),
-            )));
+            let _ = tx.try_send(BackendMsg::McpMarketplaceInstalled {
+                request_id: Some(request_id),
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         self.runtime.spawn(async move {
-            let res = client
+            let result = client
                 .install_custom_mcp_marketplace(&req)
                 .await
-                .map(|env| Box::new(env.install))
+                .map(|env| (Box::new(env.install), env.vault_warnings))
                 .map_err(|e| format_refusal_or_fallback(&e, "직접 추가 MCP를 등록하지 못했습니다"));
-            let _ = tx.send(BackendMsg::McpMarketplaceInstalled(res)).await;
+            let _ = tx
+                .send(BackendMsg::McpMarketplaceInstalled {
+                    request_id: Some(request_id),
+                    result,
+                })
+                .await;
         });
     }
 
-    pub fn save_mcp_oauth_token(&self, install_id: String, req: McpOAuthSaveTokenRequest) {
+    pub fn save_mcp_oauth_token(
+        &self,
+        request_id: u64,
+        install_id: String,
+        req: McpOAuthSaveTokenRequest,
+    ) {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
-            let _ = tx.try_send(BackendMsg::McpOAuthTokenSaved(Err(
-                "Nara 서버에 연결되지 않았습니다.".to_string(),
-            )));
+            let _ = tx.try_send(BackendMsg::McpOAuthTokenSaved {
+                request_id,
+                result: Err("Nara 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         self.runtime.spawn(async move {
-            let res = client
+            let result = client
                 .save_mcp_oauth_token(&install_id, &req)
                 .await
-                .map(|env| Box::new(env.install))
+                .map(|env| (Box::new(env.install), env.vault_warnings))
                 .map_err(|e| format_refusal_or_fallback(&e, "OAuth 토큰을 저장하지 못했습니다"));
-            let _ = tx.send(BackendMsg::McpOAuthTokenSaved(res)).await;
+            let _ = tx
+                .send(BackendMsg::McpOAuthTokenSaved { request_id, result })
+                .await;
         });
     }
 
@@ -13738,6 +13778,20 @@ pub fn format_automation_api_error_ko(err: &DeskError) -> String {
         DeskError::InvalidConfig(_) => "입력한 예약 설정 값을 확인해 주세요.".to_string(),
         _ => "예약 설정 요청을 처리하지 못했습니다.".to_string(),
     }
+}
+
+pub(crate) fn format_vault_warnings(warnings: &[desk_protocol::McpVaultWarning]) -> Option<String> {
+    if warnings.is_empty() {
+        return None;
+    }
+    let joined = warnings
+        .iter()
+        .map(|w| w.message.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    Some(format!(
+        "비밀 값이 메모리 전용으로 저장되었습니다 (재시작 시 재입력 필요): {joined}"
+    ))
 }
 
 pub(crate) fn format_refusal_or_fallback(err: &DeskError, fallback: &str) -> String {
@@ -21679,7 +21733,10 @@ Idle: 2
                     result: Err("old".to_string()),
                 },
                 BackendMsg::ConnectorActionDone(Err("old".to_string())),
-                BackendMsg::McpMarketplaceInstalled(Err("old".to_string())),
+                BackendMsg::McpMarketplaceInstalled {
+                    request_id: Some(1),
+                    result: Err("old".to_string()),
+                },
             ]
         };
         for msg in samples() {
@@ -21719,16 +21776,19 @@ Idle: 2
                 account_label: None,
             },
         );
-        backend.install_mcp_marketplace(McpMarketplaceInstallRequest {
-            intent_id: "old-intent".to_string(),
-            expected_intent_hash: "old-hash".to_string(),
-            confirmed_by_owner: true,
-            secrets: std::collections::BTreeMap::new(),
-            sync_native_files: false,
-            target_providers: None,
-            target_bot_ids: None,
-            config_values: None,
-        });
+        backend.install_mcp_marketplace(
+            1,
+            McpMarketplaceInstallRequest {
+                intent_id: "old-intent".to_string(),
+                expected_intent_hash: "old-hash".to_string(),
+                confirmed_by_owner: true,
+                secrets: std::collections::BTreeMap::new(),
+                sync_native_files: false,
+                target_providers: None,
+                target_bot_ids: None,
+                config_values: None,
+            },
+        );
 
         let client =
             DeskClient::new(DeskConfig::new("http://127.0.0.1:9", "test-token").unwrap()).unwrap();

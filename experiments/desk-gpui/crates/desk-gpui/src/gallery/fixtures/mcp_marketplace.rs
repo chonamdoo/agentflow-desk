@@ -6,7 +6,7 @@ use desk_protocol::{
     McpCatalogEntry, McpMarketplaceCatalogResponse, McpMarketplaceCategory,
     McpMarketplaceHostCompat, McpMarketplaceHostKind, McpMarketplaceInstallView,
     McpMarketplaceProviderTarget, McpMarketplaceRiskTier, McpMarketplaceTransport,
-    McpMarketplaceTrustTier, McpServerSpec,
+    McpMarketplaceTrustTier, McpOAuthAuthStatus, McpOAuthMetadata, McpServerSpec,
 };
 use gpui::{AppContext, ParentElement, ScrollHandle, Styled, div, px};
 
@@ -20,6 +20,7 @@ const SOURCES: &[&str] = &["mcp_marketplace_pane.rs"];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(McpMarketplace, SOURCES;
     "typical", Typical, typical, || sv(&["커넥터 · 마켓플레이스", "설치된 MCP 서버 (1)", "GitHub", "정상 · 4도구"]), None;
+    "custom-oauth", Typical, custom_oauth, || sv(&["커넥터 · 마켓플레이스", "원격 검색", "직접 추가", "OAuth 연결됨", "OAuth 갱신"]), None;
     "empty", Empty, empty, || sv(&["커넥터 · 마켓플레이스", "검색 조건에 맞는 항목이 없습니다."]), None;
     "dense", Dense, dense, || sv(&["커넥터 · 마켓플레이스", "설치된 MCP 서버 (2)", "GitHub", "Notion"]), None;
     "error", Blocked, error, || sv(&["커넥터 · 마켓플레이스", "카탈로그를 불러오지 못했습니다."]), None;
@@ -48,6 +49,40 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         "team@agentflow.dev",
     )];
     pane_view(fx, Some(entries), installs, connectors, None, "", None)
+}
+
+fn custom_oauth(fx: &mut FixtureCx) -> GalleryView {
+    let entries = vec![catalog(
+        "github",
+        "GitHub",
+        "저장소·PR·이슈 연동",
+        McpMarketplaceCategory::DevCode,
+    )];
+    let mut remote = install(
+        "remote-search",
+        "원격 검색",
+        McpMarketplaceCategory::DevCode,
+    );
+    remote.catalog_id = "custom".into();
+    remote.transport = McpMarketplaceTransport::StreamableHttp;
+    remote.pinned_version = "custom".into();
+    remote.spec_without_secrets = McpServerSpec::Http {
+        url: "https://mcp.example.com/mcp".into(),
+        headers: None,
+        enabled: None,
+    };
+    remote.oauth = Some(McpOAuthMetadata {
+        auth_status: McpOAuthAuthStatus::Connected,
+        has_refresh_token: true,
+        expires_at: Some(1_800_000_000_000),
+        token_type: Some("Bearer".into()),
+        scope: Some("read".into()),
+        client_id: Some("client-demo".into()),
+        token_endpoint: Some("https://auth.example.com/oauth/token".into()),
+        last_refreshed_at: None,
+        last_refresh_error_code: None,
+    });
+    pane_view(fx, Some(entries), vec![remote], Vec::new(), None, "", None)
 }
 
 fn empty(fx: &mut FixtureCx) -> GalleryView {
@@ -145,6 +180,7 @@ fn pane_view(
             },
         );
         pane.theme_mode = theme;
+        pane.installs_loaded = entries.is_some();
         pane.catalog = entries.map(|entries| McpMarketplaceCatalogResponse {
             entries,
             source: "bundled".into(),

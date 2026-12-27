@@ -163,22 +163,32 @@ pub fn host_incompat_warning(preview: &McpMarketplacePreviewResponse) -> Option<
 #[derive(Clone)]
 pub struct McpInstallCallbacks {
     pub on_request_preview: Arc<dyn Fn(McpMarketplacePreviewRequest) + Send + Sync>,
-    pub on_test_preview: Arc<dyn Fn(McpMarketplacePreviewTestRequest) + Send + Sync>,
-    pub on_confirm_install: Arc<dyn Fn(McpMarketplaceInstallRequest) + Send + Sync>,
-    pub on_test_custom: Arc<dyn Fn(McpCustomPreviewTestRequest) + Send + Sync>,
-    pub on_confirm_custom_install: Arc<dyn Fn(McpCustomInstallRequest) + Send + Sync>,
-    pub on_save_oauth_token: Arc<dyn Fn(String, McpOAuthSaveTokenRequest) + Send + Sync>,
+    pub on_test_preview: Arc<dyn Fn(u64, McpMarketplacePreviewTestRequest) + Send + Sync>,
+    pub on_confirm_install: Arc<dyn Fn(u64, McpMarketplaceInstallRequest) + Send + Sync>,
+    pub on_test_custom: Arc<dyn Fn(u64, McpCustomPreviewTestRequest) + Send + Sync>,
+    pub on_confirm_custom_install: Arc<dyn Fn(u64, McpCustomInstallRequest) + Send + Sync>,
+    pub on_save_oauth_token: Arc<dyn Fn(u64, String, McpOAuthSaveTokenRequest) + Send + Sync>,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CustomSecretRow {
     pub id: u64,
     pub key: ComposerBuffer,
     pub value: ComposerBuffer,
 }
 
-#[derive(Debug, Clone, Default)]
+impl std::fmt::Debug for CustomSecretRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomSecretRow")
+            .field("id", &self.id)
+            .field("key", &self.key.text())
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct McpInstallModalState {
     pub mode: McpInstallModalMode,
     pub registry: ProviderRegistry,
@@ -211,10 +221,50 @@ pub struct McpInstallModalState {
     pub preview_test_result: Option<McpServerTestResult>,
     pub step: McpInstallStep,
     pub active_field: Option<ModalInputKey>,
+    pub form_rev: u64,
+    pub in_flight_test_rev: Option<u64>,
+    pub in_flight_submit_id: Option<u64>,
+    next_request_id: u64,
     pub submitting_preview: bool,
     pub testing_connection: bool,
     pub installing: bool,
     pub error_message: Option<String>,
+}
+
+impl std::fmt::Debug for McpInstallModalState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpInstallModalState")
+            .field("mode", &self.mode)
+            .field("entry_id", &self.entry.as_ref().map(|e| e.id.as_str()))
+            .field(
+                "secret_keys",
+                &self.secret_composers.keys().collect::<Vec<_>>(),
+            )
+            .field("custom_name", &self.custom_name.text())
+            .field("custom_install_id", &self.custom_install_id.text())
+            .field("custom_transport", &self.custom_transport)
+            .field("custom_secrets", &self.custom_secrets)
+            .field("remember_secrets", &self.remember_secrets)
+            .field(
+                "oauth_access_token_len",
+                &self.oauth_access_token.text().len(),
+            )
+            .field("oauth_access_token", &"[REDACTED]")
+            .field("oauth_refresh_token", &"[REDACTED]")
+            .field("oauth_client_secret", &"[REDACTED]")
+            .field("oauth_client_id", &self.oauth_client_id.text())
+            .field("target_providers", &self.target_providers)
+            .field("target_bot_ids", &self.target_bot_ids)
+            .field("confirmed_by_owner", &self.confirmed_by_owner)
+            .field("step", &self.step)
+            .field("form_rev", &self.form_rev)
+            .field("in_flight_test_rev", &self.in_flight_test_rev)
+            .field("in_flight_submit_id", &self.in_flight_submit_id)
+            .field("submitting_preview", &self.submitting_preview)
+            .field("testing_connection", &self.testing_connection)
+            .field("installing", &self.installing)
+            .finish()
+    }
 }
 
 impl McpInstallModalState {
@@ -281,6 +331,83 @@ impl McpInstallModalState {
         self.active_field = Some(ModalInputKey::CustomName);
     }
 
+    pub fn is_busy(&self) -> bool {
+        self.submitting_preview || self.testing_connection || self.installing
+    }
+
+    pub fn mark_form_edited(&mut self) {
+        self.form_rev = self.form_rev.wrapping_add(1);
+        self.confirmed_by_owner = false;
+        self.preview_test_result = None;
+        self.in_flight_test_rev = None;
+        self.error_message = None;
+    }
+
+    pub fn begin_submit(&mut self) -> u64 {
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        let id = self.next_request_id;
+        self.in_flight_submit_id = Some(id);
+        self.installing = true;
+        self.error_message = None;
+        id
+    }
+
+    pub fn begin_test(&mut self) -> u64 {
+        let rev = self.form_rev;
+        self.in_flight_test_rev = Some(rev);
+        self.testing_connection = true;
+        self.error_message = None;
+        rev
+    }
+
+    pub fn apply_test_result(
+        &mut self,
+        form_rev: u64,
+        result: Result<McpServerTestResult, String>,
+    ) -> bool {
+        if self.in_flight_test_rev != Some(form_rev) || self.form_rev != form_rev {
+            return false;
+        }
+        self.in_flight_test_rev = None;
+        self.testing_connection = false;
+        match result {
+            Ok(res) => {
+                self.preview_test_result = Some(res);
+                self.error_message = None;
+            }
+            Err(err) => {
+                self.error_message = Some(err);
+            }
+        }
+        true
+    }
+
+    pub fn is_submit_current(&self, request_id: u64) -> bool {
+        self.in_flight_submit_id == Some(request_id)
+    }
+
+    pub fn on_submit_error(&mut self, request_id: u64, err: String) -> bool {
+        if !self.is_submit_current(request_id) {
+            return false;
+        }
+        self.in_flight_submit_id = None;
+        self.installing = false;
+        self.confirmed_by_owner = false;
+        self.error_message = Some(err);
+        true
+    }
+
+    pub fn edit_active_input(&mut self, op: impl FnOnce(&mut ComposerBuffer) -> bool) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        let changed = self.active_composer_mut().map(op).unwrap_or(false);
+        if changed {
+            self.mark_form_edited();
+        }
+        changed
+    }
+
     pub fn open_oauth(&mut self, install: &McpMarketplaceInstallView) {
         self.reset();
         self.mode = McpInstallModalMode::OAuth {
@@ -288,13 +415,10 @@ impl McpInstallModalState {
             name: install.title_ko.clone(),
             has_existing: install.oauth.is_some(),
         };
-        if let Some(meta) = &install.oauth {
-            if let Some(ep) = &meta.token_endpoint {
-                self.oauth_token_endpoint.replace_text_in_range(None, ep);
-            }
-            if let Some(cid) = &meta.client_id {
-                self.oauth_client_id.replace_text_in_range(None, cid);
-            }
+        if let Some(meta) = &install.oauth
+            && let Some(cid) = &meta.client_id
+        {
+            self.oauth_client_id.replace_text_in_range(None, cid);
         }
         self.active_field = Some(ModalInputKey::OAuthAccessToken);
     }
@@ -319,9 +443,7 @@ impl McpInstallModalState {
             key: ComposerBuffer::new(),
             value: ComposerBuffer::new(),
         });
-        self.confirmed_by_owner = false;
-        self.preview_test_result = None;
-        self.error_message = None;
+        self.mark_form_edited();
         id
     }
 
@@ -337,9 +459,7 @@ impl McpInstallModalState {
         ) {
             self.active_field = Some(ModalInputKey::CustomName);
         }
-        self.confirmed_by_owner = false;
-        self.preview_test_result = None;
-        self.error_message = None;
+        self.mark_form_edited();
     }
 
     pub fn set_custom_transport(&mut self, transport: McpMarketplaceTransport) {
@@ -352,9 +472,7 @@ impl McpInstallModalState {
         self.custom_secrets.clear();
         self.remember_secrets = false;
         self.custom_transport = Some(transport);
-        self.confirmed_by_owner = false;
-        self.preview_test_result = None;
-        self.error_message = None;
+        self.mark_form_edited();
         self.active_field = Some(match transport {
             McpMarketplaceTransport::Stdio => ModalInputKey::CustomCommand,
             McpMarketplaceTransport::StreamableHttp | McpMarketplaceTransport::Sse => {
@@ -390,6 +508,9 @@ impl McpInstallModalState {
         self.preview_test_result = None;
         self.step = McpInstallStep::Configure;
         self.active_field = None;
+        self.form_rev = self.form_rev.wrapping_add(1);
+        self.in_flight_test_rev = None;
+        self.in_flight_submit_id = None;
         self.submitting_preview = false;
         self.testing_connection = false;
         self.installing = false;
@@ -511,9 +632,12 @@ impl McpInstallModalState {
             if !is_valid_mcp_secret_key(key) {
                 return Err(format!("올바르지 않은 변수·헤더 이름입니다: {key}"));
             }
-            if !val.is_empty() {
-                out.insert(key.to_string(), val.to_string());
+            if val.is_empty() {
+                return Err(format!(
+                    "'{key}' 항목의 비밀 값을 다시 입력하거나 행을 삭제해 주세요."
+                ));
             }
+            out.insert(key.to_string(), val.to_string());
         }
         Ok(out)
     }
@@ -886,14 +1010,13 @@ impl McpInstallModal {
     }
 
     fn request_preview_test(&mut self, cx: &mut Context<Self>) {
-        if self.state.testing_connection {
+        if self.state.is_busy() {
             return;
         }
         match self.state.build_preview_test_request() {
             Ok(req) => {
-                self.state.testing_connection = true;
-                self.state.error_message = None;
-                (self.callbacks.on_test_preview)(req);
+                let rev = self.state.begin_test();
+                (self.callbacks.on_test_preview)(rev, req);
                 cx.notify();
             }
             Err(err) => {
@@ -904,15 +1027,14 @@ impl McpInstallModal {
     }
 
     fn submit_install(&mut self, cx: &mut Context<Self>) {
-        if self.state.installing {
+        if self.state.is_busy() {
             return;
         }
         match self.state.build_install_request() {
             Ok(req) => {
                 self.state.clear_secret_inputs();
-                self.state.installing = true;
-                self.state.error_message = None;
-                (self.callbacks.on_confirm_install)(req);
+                let request_id = self.state.begin_submit();
+                (self.callbacks.on_confirm_install)(request_id, req);
                 cx.notify();
             }
             Err(err) => {
@@ -923,14 +1045,13 @@ impl McpInstallModal {
     }
 
     fn request_custom_test(&mut self, cx: &mut Context<Self>) {
-        if self.state.testing_connection || self.state.installing {
+        if self.state.is_busy() {
             return;
         }
         match self.state.build_custom_preview_test_request() {
             Ok(req) => {
-                self.state.testing_connection = true;
-                self.state.error_message = None;
-                (self.callbacks.on_test_custom)(req);
+                let rev = self.state.begin_test();
+                (self.callbacks.on_test_custom)(rev, req);
                 cx.notify();
             }
             Err(err) => {
@@ -941,15 +1062,14 @@ impl McpInstallModal {
     }
 
     fn submit_custom_install(&mut self, cx: &mut Context<Self>) {
-        if self.state.installing || self.state.testing_connection {
+        if self.state.is_busy() {
             return;
         }
         match self.state.build_custom_install_request() {
             Ok(req) => {
                 self.state.clear_secret_inputs();
-                self.state.installing = true;
-                self.state.error_message = None;
-                (self.callbacks.on_confirm_custom_install)(req);
+                let request_id = self.state.begin_submit();
+                (self.callbacks.on_confirm_custom_install)(request_id, req);
                 cx.notify();
             }
             Err(err) => {
@@ -960,15 +1080,14 @@ impl McpInstallModal {
     }
 
     fn submit_oauth_token(&mut self, cx: &mut Context<Self>) {
-        if self.state.installing {
+        if self.state.is_busy() {
             return;
         }
         match self.state.build_oauth_save_request() {
             Ok((install_id, req)) => {
                 self.state.clear_secret_inputs();
-                self.state.installing = true;
-                self.state.error_message = None;
-                (self.callbacks.on_save_oauth_token)(install_id, req);
+                let request_id = self.state.begin_submit();
+                (self.callbacks.on_save_oauth_token)(request_id, install_id, req);
                 cx.notify();
             }
             Err(err) => {
@@ -1124,6 +1243,9 @@ impl McpInstallModal {
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.state.is_busy() {
+                            return;
+                        }
                         this.state.set_custom_transport(t);
                         cx.notify();
                     }))
@@ -1227,6 +1349,9 @@ impl McpInstallModal {
                         .text_color(rgb(palette.fg))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, window, cx| {
+                            if this.state.is_busy() {
+                                return;
+                            }
                             let new_id = this.state.add_custom_secret_row();
                             this.switch_field(ModalInputKey::CustomSecretKey(new_id), window, cx);
                         }))
@@ -1332,6 +1457,9 @@ impl McpInstallModal {
                             .text_color(danger_fg)
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.state.is_busy() {
+                                    return;
+                                }
                                 this.state.remove_custom_secret_row(row_id);
                                 cx.notify();
                             }))
@@ -1349,7 +1477,11 @@ impl McpInstallModal {
                     .gap(px(space::S2U))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        if this.state.is_busy() {
+                            return;
+                        }
                         this.state.remember_secrets = !this.state.remember_secrets;
+                        this.state.mark_form_edited();
                         cx.notify();
                     }))
                     .child(
@@ -1414,6 +1546,9 @@ impl McpInstallModal {
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.state.is_busy() {
+                            return;
+                        }
                         if let Some(pos) = this
                             .state
                             .target_providers
@@ -1424,8 +1559,7 @@ impl McpInstallModal {
                         } else {
                             this.state.target_providers.push(chosen);
                         }
-                        this.state.confirmed_by_owner = false;
-                        this.state.error_message = None;
+                        this.state.mark_form_edited();
                         cx.notify();
                     }))
                     .child(target.label(&self.state.registry)),
@@ -1477,6 +1611,9 @@ impl McpInstallModal {
                 .gap(px(space::S2U))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
+                    if this.state.is_busy() {
+                        return;
+                    }
                     this.state.confirmed_by_owner = !this.state.confirmed_by_owner;
                     this.state.error_message = None;
                     cx.notify();
@@ -1533,9 +1670,16 @@ impl McpInstallModal {
                     .border_1()
                     .border_color(rgba(palette.line))
                     .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg2))
-                    .cursor_pointer()
+                    .text_color(if busy {
+                        rgb(palette.fg4)
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .when(!busy, |d| d.cursor_pointer())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.state.is_busy() {
+                            return;
+                        }
                         this.state.reset();
                         on_close_footer();
                         cx.notify();
@@ -1671,9 +1815,16 @@ impl McpInstallModal {
                             .border_1()
                             .border_color(rgba(palette.line))
                             .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg3))
-                            .cursor_pointer()
+                            .text_color(if busy {
+                                rgb(palette.fg4)
+                            } else {
+                                rgb(palette.fg3)
+                            })
+                            .when(!busy, |d| d.cursor_pointer())
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.state.is_busy() {
+                                    return;
+                                }
                                 this.state.reset();
                                 on_close_header();
                                 cx.notify();
@@ -1840,7 +1991,11 @@ impl McpInstallModal {
                     .gap(px(space::S2U))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        if this.state.is_busy() {
+                            return;
+                        }
                         this.state.remember_secrets = !this.state.remember_secrets;
+                        this.state.mark_form_edited();
                         cx.notify();
                     }))
                     .child(
@@ -1890,6 +2045,9 @@ impl McpInstallModal {
                     .gap(px(space::S2U))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        if this.state.is_busy() {
+                            return;
+                        }
                         this.state.confirmed_by_owner = !this.state.confirmed_by_owner;
                         this.state.error_message = None;
                         cx.notify();
@@ -1946,9 +2104,16 @@ impl McpInstallModal {
                     .border_1()
                     .border_color(rgba(palette.line))
                     .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg2))
-                    .cursor_pointer()
+                    .text_color(if self.state.is_busy() {
+                        rgb(palette.fg4)
+                    } else {
+                        rgb(palette.fg2)
+                    })
+                    .when(!self.state.is_busy(), |d| d.cursor_pointer())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.state.is_busy() {
+                            return;
+                        }
                         this.state.reset();
                         on_close_footer();
                         cx.notify();
@@ -2033,9 +2198,16 @@ impl McpInstallModal {
                             .border_1()
                             .border_color(rgba(palette.line))
                             .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg3))
-                            .cursor_pointer()
+                            .text_color(if self.state.is_busy() {
+                                rgb(palette.fg4)
+                            } else {
+                                rgb(palette.fg3)
+                            })
+                            .when(!self.state.is_busy(), |d| d.cursor_pointer())
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.state.is_busy() {
+                                    return;
+                                }
                                 this.state.reset();
                                 on_close_header();
                                 cx.notify();
@@ -2091,7 +2263,7 @@ impl McpInstallModal {
             .unwrap_or(false);
         match ks.key.as_str() {
             "escape" => {
-                if is_composing {
+                if is_composing || self.state.is_busy() {
                     return;
                 }
                 if let Some(c) = self.state.active_composer_mut() {
@@ -2128,12 +2300,7 @@ impl McpInstallModal {
                 if is_composing {
                     return;
                 }
-                if self
-                    .state
-                    .active_composer_mut()
-                    .map(ComposerBuffer::backspace)
-                    .unwrap_or(false)
-                {
+                if self.state.edit_active_input(ComposerBuffer::backspace) {
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -2143,12 +2310,7 @@ impl McpInstallModal {
                 if is_composing {
                     return;
                 }
-                if self
-                    .state
-                    .active_composer_mut()
-                    .map(ComposerBuffer::delete)
-                    .unwrap_or(false)
-                {
+                if self.state.edit_active_input(ComposerBuffer::delete) {
                     CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -2205,9 +2367,11 @@ impl McpInstallModal {
     fn on_paste(&mut self, _: &McpInstallPaste, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let single_line = text.replace(['\r', '\n'], "");
-            if let Some(c) = self.state.active_composer_mut() {
+            if self.state.edit_active_input(|c| {
+                let before = c.text().to_string();
                 c.replace_text_in_range(None, &single_line);
-                self.state.error_message = None;
+                c.text() != before
+            }) {
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.notify();
             }
@@ -2275,9 +2439,11 @@ impl EntityInputHandler for McpInstallModal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(c) = self.state.active_composer_mut() {
+        if self.state.edit_active_input(|c| {
+            let before = c.text().to_string();
             c.replace_text_in_range(range_utf16, text);
-            self.state.error_message = None;
+            c.text() != before
+        }) {
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
@@ -2291,9 +2457,12 @@ impl EntityInputHandler for McpInstallModal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(c) = self.state.active_composer_mut() {
+        if self.state.edit_active_input(|c| {
+            let before = c.text().to_string();
+            let before_mark = c.marked_range();
             c.replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
-            self.state.error_message = None;
+            c.text() != before || c.marked_range() != before_mark
+        }) {
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
@@ -3202,8 +3371,11 @@ impl Render for McpInstallModal {
                         .border_color(rgba(palette.line))
                         .text_size(px(type_scale::legacy::T12))
                         .text_color(rgb(palette.fg2))
-                        .cursor_pointer()
+                        .when(!busy, |d| d.cursor_pointer())
                         .on_click(cx.listener(|this, _, _, cx| {
+                            if this.state.is_busy() {
+                                return;
+                            }
                             this.state.step = McpInstallStep::Configure;
                             this.state.confirmed_by_owner = false;
                             cx.notify();
@@ -3301,8 +3473,11 @@ impl Render for McpInstallModal {
                             .border_color(rgba(palette.line))
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
-                            .cursor_pointer()
+                            .when(!busy, |d| d.cursor_pointer())
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.state.is_busy() {
+                                    return;
+                                }
                                 this.state.reset();
                                 on_close_header();
                                 cx.notify();
@@ -3670,5 +3845,123 @@ mod tests {
         assert!(state.oauth_access_token.text().is_empty());
         assert!(state.oauth_refresh_token.text().is_empty());
         assert!(state.oauth_client_secret.text().is_empty());
+    }
+
+    #[test]
+    fn r2_edit_invalidation_revision_guard_empty_secret_and_masked_debug() {
+        let mut state = McpInstallModalState::default();
+        state.open_custom(Vec::new(), Vec::new());
+        state.custom_name.replace_text_in_range(None, "테스트");
+        state
+            .custom_install_id
+            .replace_text_in_range(None, "test-mcp");
+        state.custom_command.replace_text_in_range(None, "npx");
+        state.add_custom_secret_row();
+        state.custom_secrets[0]
+            .key
+            .replace_text_in_range(None, "API_KEY");
+        assert!(
+            state
+                .collect_custom_secrets()
+                .expect_err("empty secret value with key must error")
+                .contains("API_KEY")
+        );
+        state.custom_secrets[0]
+            .value
+            .replace_text_in_range(None, "super-secret-plain-999");
+        let dbg = format!("{state:?}");
+        assert!(!dbg.contains("super-secret-plain-999"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        state.confirmed_by_owner = true;
+        let stale_rev = state.begin_test();
+        state.active_field = Some(ModalInputKey::CustomName);
+        assert!(!state.edit_active_input(|c| {
+            c.replace_text_in_range(None, "!");
+            true
+        }));
+        assert!(state.is_busy());
+        assert!(state.apply_test_result(
+            stale_rev,
+            Ok(McpServerTestResult::Err {
+                ok: false,
+                duration_ms: 1,
+                stage: "probe".to_string(),
+                error: "err".to_string(),
+                timed_out: false,
+                stderr_tail: None,
+                note: None,
+            }),
+        ));
+        assert!(state.edit_active_input(|c| {
+            c.replace_text_in_range(None, "!");
+            true
+        }));
+        assert!(!state.confirmed_by_owner);
+        assert!(state.preview_test_result.is_none());
+        assert!(!state.apply_test_result(
+            stale_rev,
+            Ok(McpServerTestResult::Err {
+                ok: false,
+                duration_ms: 1,
+                stage: "late".to_string(),
+                error: "stale".to_string(),
+                timed_out: false,
+                stderr_tail: None,
+                note: None,
+            }),
+        ));
+
+        let submit_id = state.begin_submit();
+        assert!(!state.on_submit_error(submit_id + 1, "stale".to_string()));
+        assert!(state.installing);
+        assert!(state.on_submit_error(submit_id, "server 403".to_string()));
+        assert!(!state.installing);
+        assert!(!state.confirmed_by_owner);
+        assert_eq!(state.error_message.as_deref(), Some("server 403"));
+
+        let install = McpMarketplaceInstallView {
+            install_id: "remote-mcp".to_string(),
+            catalog_id: "custom".to_string(),
+            name: "Remote".to_string(),
+            title_ko: "원격 MCP".to_string(),
+            publisher: "custom".to_string(),
+            trust_tier: McpMarketplaceTrustTier::CommunityPinned,
+            category: McpMarketplaceCategory::DevCode,
+            transport: McpMarketplaceTransport::StreamableHttp,
+            risk_tier: McpMarketplaceRiskTier::MutatingRequiresApproval,
+            pinned_version: "custom".to_string(),
+            enabled: true,
+            spec_without_secrets: McpServerSpec::Http {
+                url: "https://mcp.example.com/mcp".to_string(),
+                headers: None,
+                enabled: None,
+            },
+            vault_refs: BTreeMap::new(),
+            target_providers: vec![McpMarketplaceProviderTarget::Claude],
+            target_bot_ids: Vec::new(),
+            tool_manifest_sha256: None,
+            last_test_ok: None,
+            last_test_error: None,
+            last_tool_count: None,
+            discovered_tools: Vec::new(),
+            installed_at: 1,
+            updated_at: 2,
+            owner_confirmed: true,
+            oauth: Some(desk_protocol::McpOAuthMetadata {
+                auth_status: desk_protocol::McpOAuthAuthStatus::Connected,
+                has_refresh_token: true,
+                expires_at: None,
+                token_type: Some("Bearer".to_string()),
+                scope: None,
+                client_id: Some("cid-prefill".to_string()),
+                token_endpoint: Some("https://auth.example.com/oauth/token".to_string()),
+                last_refreshed_at: None,
+                last_refresh_error_code: None,
+            }),
+        };
+        state.open_oauth(&install);
+        assert!(state.oauth_token_endpoint.text().is_empty());
+        assert_eq!(state.oauth_client_id.text(), "cid-prefill");
     }
 }

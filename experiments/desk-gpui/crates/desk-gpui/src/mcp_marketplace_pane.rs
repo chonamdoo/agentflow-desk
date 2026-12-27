@@ -257,10 +257,13 @@ pub struct McpMarketplacePane {
     pub installs: Vec<McpMarketplaceInstallView>,
     pub connectors: Vec<ExternalConnectorStatus>,
     pub loading: bool,
+    pub installs_loaded: bool,
     pub connected: bool,
     pub read_only_connection: bool,
+    pub is_remote_connection: bool,
     pub busy_install_id: Option<String>,
     pub error_message: Option<String>,
+    pub warning_message: Option<String>,
     pub status_message: Option<String>,
     pub selected_category: Option<MarketplaceFilterCategory>,
     pub search_composer: ComposerBuffer,
@@ -282,10 +285,13 @@ impl McpMarketplacePane {
             installs: Vec::new(),
             connectors: Vec::new(),
             loading: false,
+            installs_loaded: false,
             connected: true,
             read_only_connection: false,
+            is_remote_connection: false,
             busy_install_id: None,
             error_message: None,
+            warning_message: None,
             status_message: None,
             selected_category: None,
             search_composer: ComposerBuffer::new(),
@@ -301,6 +307,28 @@ impl McpMarketplacePane {
 
     pub fn actions_locked(&self) -> bool {
         !self.connected || self.read_only_connection
+    }
+
+    pub fn local_owner_locked(&self) -> bool {
+        self.actions_locked() || self.is_remote_connection
+    }
+
+    pub fn custom_add_locked(&self) -> bool {
+        self.local_owner_locked() || self.loading || !self.installs_loaded
+    }
+
+    pub fn reset_for_connection(&mut self, is_remote: bool) {
+        self.connected = true;
+        self.read_only_connection = false;
+        self.is_remote_connection = is_remote;
+        self.loading = false;
+        self.installs_loaded = false;
+        self.busy_install_id = None;
+        self.catalog = None;
+        self.installs.clear();
+        self.error_message = None;
+        self.warning_message = None;
+        self.status_message = None;
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -411,6 +439,7 @@ impl McpMarketplacePane {
         install: &McpMarketplaceInstallView,
         catalog_entry: Option<&McpCatalogEntry>,
         palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
     ) -> gpui::Div {
         let install_id = install.install_id.clone();
         let test_id = install.install_id.clone();
@@ -418,8 +447,10 @@ impl McpMarketplacePane {
         let remove_id = install.install_id.clone();
         let next_enabled = !install.enabled;
         let locked = self.actions_locked();
+        let oauth_register_locked = self.local_owner_locked();
         let busy = self.busy_install_id.as_deref() == Some(install.install_id.as_str());
         let row_disabled = busy || locked;
+        let oauth_register_disabled = busy || oauth_register_locked;
         let on_test = self.callbacks.on_test_install.clone();
         let on_toggle = self.callbacks.on_toggle_install.clone();
         let on_uninstall = self.callbacks.on_uninstall.clone();
@@ -557,11 +588,13 @@ impl McpMarketplacePane {
                                         rgb(palette.fg2)
                                     })
                                     .when(!row_disabled, |d| d.cursor_pointer())
-                                    .on_click(move |_, _, _| {
-                                        if !row_disabled {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !row_disabled && this.busy_install_id.is_none() {
+                                            this.busy_install_id = Some(test_id.clone());
+                                            cx.notify();
                                             on_test(test_id.clone());
                                         }
-                                    })
+                                    }))
                                     .child("연결 테스트"),
                             )
                             .when(supports_oauth && has_refresh_token, |d| {
@@ -591,11 +624,13 @@ impl McpMarketplacePane {
                                             rgb(palette.fg2)
                                         })
                                         .when(!row_disabled, |el| el.cursor_pointer())
-                                        .on_click(move |_, _, _| {
-                                            if !row_disabled {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !row_disabled && this.busy_install_id.is_none() {
+                                                this.busy_install_id = Some(refresh_id.clone());
+                                                cx.notify();
                                                 on_refresh(refresh_id.clone());
                                             }
-                                        })
+                                        }))
                                         .child("OAuth 갱신"),
                                 )
                             })
@@ -613,21 +648,21 @@ impl McpMarketplacePane {
                                         .py(px(space::S1U))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s3))
-                                        .when(!row_disabled, |el| {
+                                        .when(!oauth_register_disabled, |el| {
                                             el.hover(|s| s.bg(rgb(palette.s1)))
                                         })
                                         .border_1()
                                         .border_color(rgba(palette.line2))
                                         .text_size(px(type_scale::XS2))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if row_disabled {
+                                        .text_color(if oauth_register_disabled {
                                             rgb(palette.fg4)
                                         } else {
                                             rgb(palette.fg2)
                                         })
-                                        .when(!row_disabled, |el| el.cursor_pointer())
+                                        .when(!oauth_register_disabled, |el| el.cursor_pointer())
                                         .on_click(move |_, _, _| {
-                                            if !row_disabled {
+                                            if !oauth_register_disabled {
                                                 on_oauth(inst.clone());
                                             }
                                         })
@@ -654,11 +689,13 @@ impl McpMarketplacePane {
                                         rgb(palette.fg2)
                                     })
                                     .when(!row_disabled, |d| d.cursor_pointer())
-                                    .on_click(move |_, _, _| {
-                                        if !row_disabled {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !row_disabled && this.busy_install_id.is_none() {
+                                            this.busy_install_id = Some(toggle_id.clone());
+                                            cx.notify();
                                             on_toggle(toggle_id.clone(), next_enabled);
                                         }
-                                    })
+                                    }))
                                     .child(if install.enabled { "끄기" } else { "켜기" }),
                             )
                             .when_some(entry_for_reconfigure, |d, entry| {
@@ -714,11 +751,13 @@ impl McpMarketplacePane {
                                         danger_fg
                                     })
                                     .when(!row_disabled, |d| d.cursor_pointer())
-                                    .on_click(move |_, _, _| {
-                                        if !row_disabled {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !row_disabled && this.busy_install_id.is_none() {
+                                            this.busy_install_id = Some(remove_id.clone());
+                                            cx.notify();
                                             on_uninstall(remove_id.clone());
                                         }
-                                    })
+                                    }))
                                     .child("제거"),
                             ),
                     ),
@@ -757,7 +796,8 @@ impl McpMarketplacePane {
         on_click: impl Fn() + 'static,
     ) -> gpui::Div {
         let risk_tone = risk_tier_tone(card.risk_tier);
-        let (cta_bg, cta_fg) = primary_action_style(palette, true);
+        let locked = self.actions_locked();
+        let (cta_bg, cta_fg) = primary_action_style(palette, !locked);
 
         div()
             .relative()
@@ -913,14 +953,18 @@ impl McpMarketplacePane {
                             })
                             .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if card.cta_secondary {
+                            .text_color(if locked {
+                                rgb(palette.fg4)
+                            } else if card.cta_secondary {
                                 rgb(palette.fg)
                             } else {
                                 cta_fg
                             })
-                            .cursor_pointer()
+                            .when(!locked, |d| d.cursor_pointer())
                             .on_click(move |_, _, _| {
-                                on_click();
+                                if !locked {
+                                    on_click();
+                                }
                             })
                             .child(card.cta_label),
                     ),
@@ -1375,8 +1419,8 @@ impl Render for McpMarketplacePane {
         );
         let on_refresh = self.callbacks.on_refresh.clone();
         let on_open_custom = self.callbacks.on_open_custom_install.clone();
-        let actions_locked = self.actions_locked();
-        let (custom_bg, custom_fg) = primary_action_style(palette, !actions_locked);
+        let custom_locked = self.custom_add_locked();
+        let (custom_bg, custom_fg) = primary_action_style(palette, !custom_locked);
         let cols = layout_columns_for_width(self.container_width_px);
 
         let all_entries: &[McpCatalogEntry] = self
@@ -1540,9 +1584,9 @@ impl Render for McpMarketplacePane {
                                     .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(custom_fg)
-                                    .when(!actions_locked, |d| d.cursor_pointer())
+                                    .when(!custom_locked, |d| d.cursor_pointer())
                                     .on_click(move |_, _, _| {
-                                        if !actions_locked {
+                                        if !custom_locked {
                                             on_open_custom();
                                         }
                                     })
@@ -1564,9 +1608,11 @@ impl Render for McpMarketplacePane {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
-                                    .on_click(move |_, _, _| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.loading = true;
+                                        cx.notify();
                                         on_refresh();
-                                    })
+                                    }))
                                     .child(if self.loading {
                                         "불러오는 중…"
                                     } else {
@@ -1575,6 +1621,38 @@ impl Render for McpMarketplacePane {
                             ),
                     ),
             );
+
+        if self.is_remote_connection {
+            card = card.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(px(space::S2_5U))
+                    .rounded(px(radius::MD))
+                    .bg(palette.tint_bg(palette.needs))
+                    .border_1()
+                    .border_color(palette.needs_rim_border())
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg))
+                    .child("원격(SSH) 연결에서는 직접 추가와 OAuth 등록을 사용할 수 없습니다. 로컬 데스크톱에서 실행해 주세요."),
+            );
+        }
+
+        if let Some(warn) = &self.warning_message {
+            card = card.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(px(space::S2_5U))
+                    .rounded(px(radius::MD))
+                    .bg(palette.tint_bg(palette.needs))
+                    .border_1()
+                    .border_color(palette.needs_rim_border())
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg))
+                    .child(warn.clone()),
+            );
+        }
 
         if let Some(err) = &self.error_message {
             card = card.child(
@@ -1625,7 +1703,7 @@ impl Render for McpMarketplacePane {
             for install in &self.installs {
                 let cat_entry = all_entries.iter().find(|e| e.id == install.catalog_id);
                 installed_col =
-                    installed_col.child(self.render_installed_row(install, cat_entry, palette));
+                    installed_col.child(self.render_installed_row(install, cat_entry, palette, cx));
             }
             card = card.child(installed_col);
         }
@@ -1884,6 +1962,53 @@ mod tests {
         assert_eq!(
             oauth_status_tone(McpOAuthAuthStatus::Unknown),
             StatusTone::Idle
+        );
+    }
+
+    #[test]
+    fn remote_and_loading_guards_lock_only_local_owner_and_custom_add() {
+        let mut connected = true;
+        let mut read_only = false;
+        let mut remote = false;
+        let mut loading = false;
+        let mut installs_loaded = false;
+        let eval = |c: bool, r: bool, rm: bool, l: bool, il: bool| {
+            let actions_locked = !c || r;
+            let local_owner_locked = actions_locked || rm;
+            let custom_add_locked = local_owner_locked || l || !il;
+            (actions_locked, local_owner_locked, custom_add_locked)
+        };
+        assert_eq!(
+            eval(connected, read_only, remote, loading, installs_loaded),
+            (false, false, true)
+        );
+        installs_loaded = true;
+        assert_eq!(
+            eval(connected, read_only, remote, loading, installs_loaded),
+            (false, false, false)
+        );
+        loading = true;
+        assert_eq!(
+            eval(connected, read_only, remote, loading, installs_loaded),
+            (false, false, true)
+        );
+        loading = false;
+        remote = true;
+        assert_eq!(
+            eval(connected, read_only, remote, loading, installs_loaded),
+            (false, true, true)
+        );
+        read_only = true;
+        assert_eq!(
+            eval(connected, read_only, remote, loading, installs_loaded),
+            (true, true, true)
+        );
+        connected = false;
+        read_only = false;
+        remote = false;
+        assert_eq!(
+            eval(connected, read_only, remote, loading, installs_loaded),
+            (true, true, true)
         );
     }
 }

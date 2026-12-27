@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use desk_protocol::{
     McpCatalogEntry, McpMarketplaceCategory, McpMarketplaceConfigField, McpMarketplaceHostCompat,
-    McpMarketplaceHostKind, McpMarketplacePreviewResponse, McpMarketplaceProviderTarget,
-    McpMarketplaceRequiredSecret, McpMarketplaceRiskTier, McpMarketplaceTransport,
-    McpMarketplaceTrustTier, McpServerSpec, ProviderDescriptorDto, ProviderRegistry,
+    McpMarketplaceHostKind, McpMarketplaceInstallView, McpMarketplacePreviewResponse,
+    McpMarketplaceProviderTarget, McpMarketplaceRequiredSecret, McpMarketplaceRiskTier,
+    McpMarketplaceTransport, McpMarketplaceTrustTier, McpOAuthAuthStatus, McpOAuthMetadata,
+    McpServerSpec, ProviderDescriptorDto, ProviderRegistry,
 };
 use gpui::{AppContext, IntoElement};
 
@@ -19,6 +20,8 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(McpInstallModal, SOURCES;
     "confirm", Dense, confirm, || sv(&["GitHub 설치", "실행 내용 및 권한 확인", "외부 서버가 보고한 도구 목록"]), None;
     "incompat-error", Blocked, incompat_error, || sv(&["GitHub 설치", "실행 내용 및 권한 확인", "권한 검증 오류가 발생했습니다."]), None;
     "long-text", LongText, long_text, || sv(&["매우긴사내MCP서버제목-보안게이트웨이연동-01 설치", "사내 워크스페이스 엔드포인트 URL (필수)"]), None;
+    "custom", Typical, custom_modal, || sv(&["직접 추가 (Custom MCP)", "전송 방식", "직접 등록"]), None;
+    "oauth", Typical, oauth_modal, || sv(&["원격 검색 · OAuth 재등록", "액세스 토큰 (필수)", "OAuth 토큰 저장"]), None;
 );
 
 fn configure(fx: &mut FixtureCx) -> GalleryView {
@@ -89,6 +92,73 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
     })
 }
 
+fn custom_modal(fx: &mut FixtureCx) -> GalleryView {
+    modal_view(fx, |m| {
+        m.state.open_custom(
+            vec!["github".into()],
+            vec![("bot-pm".into(), "PM 봇".into())],
+        );
+        m.state.custom_name.replace_text_in_range(None, "사내 검색");
+        m.state
+            .custom_install_id
+            .replace_text_in_range(None, "internal-search");
+        m.state.custom_command.replace_text_in_range(None, "npx");
+        m.state.add_custom_secret_row();
+        m.state.custom_secrets[0]
+            .key
+            .replace_text_in_range(None, "API_KEY");
+        m.state.custom_secrets[0]
+            .value
+            .replace_text_in_range(None, "demo-secret");
+    })
+}
+
+fn oauth_modal(fx: &mut FixtureCx) -> GalleryView {
+    modal_view(fx, |m| {
+        let install = McpMarketplaceInstallView {
+            install_id: "remote-search".into(),
+            catalog_id: "custom".into(),
+            name: "remote-search".into(),
+            title_ko: "원격 검색".into(),
+            publisher: "custom".into(),
+            trust_tier: McpMarketplaceTrustTier::CommunityPinned,
+            category: McpMarketplaceCategory::DevCode,
+            transport: McpMarketplaceTransport::StreamableHttp,
+            risk_tier: McpMarketplaceRiskTier::MutatingRequiresApproval,
+            pinned_version: "custom".into(),
+            enabled: true,
+            spec_without_secrets: McpServerSpec::Http {
+                url: "https://mcp.example.com/mcp".into(),
+                headers: None,
+                enabled: None,
+            },
+            vault_refs: Default::default(),
+            target_providers: vec![McpMarketplaceProviderTarget::Claude],
+            target_bot_ids: Vec::new(),
+            tool_manifest_sha256: None,
+            last_test_ok: None,
+            last_test_error: None,
+            last_tool_count: None,
+            discovered_tools: Vec::new(),
+            installed_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            owner_confirmed: true,
+            oauth: Some(McpOAuthMetadata {
+                auth_status: McpOAuthAuthStatus::Expiring,
+                has_refresh_token: true,
+                expires_at: Some(1_800_000_000_000),
+                token_type: Some("Bearer".into()),
+                scope: Some("read".into()),
+                client_id: Some("client-demo".into()),
+                token_endpoint: Some("https://auth.example.com/oauth/token".into()),
+                last_refreshed_at: None,
+                last_refresh_error_code: None,
+            }),
+        };
+        m.state.open_oauth(&install);
+    })
+}
+
 fn modal_view(fx: &mut FixtureCx, configure_fn: fn(&mut McpInstallModal)) -> GalleryView {
     let theme = fx.theme;
     let modal = fx.app.new(|cx| {
@@ -96,11 +166,11 @@ fn modal_view(fx: &mut FixtureCx, configure_fn: fn(&mut McpInstallModal)) -> Gal
             cx,
             McpInstallCallbacks {
                 on_request_preview: Arc::new(|_| {}),
-                on_test_preview: Arc::new(|_| {}),
-                on_confirm_install: Arc::new(|_| {}),
-                on_test_custom: Arc::new(|_| {}),
-                on_confirm_custom_install: Arc::new(|_| {}),
-                on_save_oauth_token: Arc::new(|_, _| {}),
+                on_test_preview: Arc::new(|_, _| {}),
+                on_confirm_install: Arc::new(|_, _| {}),
+                on_test_custom: Arc::new(|_, _| {}),
+                on_confirm_custom_install: Arc::new(|_, _| {}),
+                on_save_oauth_token: Arc::new(|_, _, _| {}),
                 on_close: Arc::new(|| {}),
             },
         );

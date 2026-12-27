@@ -9,9 +9,9 @@ use desk_protocol::{
     ChannelAllowlistRule, ConfirmChannelPairingBody, ConnectorTransportMode,
     CreateChannelTicketRequest, DeskClient, DeskConfig, DeskError, ExternalConnectorKind,
     InboundEmailPreviewRequest, InboundTestRequest, McpCustomInstallRequest,
-    McpMarketplaceProviderTarget, McpMarketplaceTransport, McpOAuthAuthStatus,
-    McpOAuthSaveTokenRequest, McpOAuthTokenPayload, McpServerSpec, OAuthCompleteRequest,
-    OAuthStartRequest, RequestChannelPairingBody, UpsertConnectorRequest,
+    McpCustomPreviewTestRequest, McpMarketplaceProviderTarget, McpMarketplaceTransport,
+    McpOAuthAuthStatus, McpOAuthSaveTokenRequest, McpOAuthTokenPayload, McpServerSpec,
+    OAuthCompleteRequest, OAuthStartRequest, RequestChannelPairingBody, UpsertConnectorRequest,
 };
 use serde_json::{Value, json};
 
@@ -452,6 +452,48 @@ async fn real_server_custom_mcp_install_oauth_and_cleanup() {
     match rejected {
         DeskError::HttpStatus { status, .. } => assert_eq!(status, 403),
         other => panic!("expected HTTP 403, got {other:?}"),
+    }
+
+    let preview_unconfirmed = McpCustomPreviewTestRequest {
+        catalog_id: "custom".to_string(),
+        transport: McpMarketplaceTransport::Stdio,
+        spec: McpServerSpec::Stdio {
+            command: "npx".to_string(),
+            args: vec!["-y".to_string(), "@example/mcp@1.0.0".to_string()],
+            env: None,
+            cwd: None,
+            enabled: None,
+        },
+        secrets: secrets.clone(),
+        confirmed_by_owner: false,
+    };
+    let preview_rejected = client
+        .preview_test_custom_mcp_marketplace(&preview_unconfirmed)
+        .await
+        .expect_err("unconfirmed custom preview-test must be rejected");
+    match preview_rejected {
+        DeskError::HttpStatus { status, .. } => assert_eq!(status, 403),
+        other => panic!("expected HTTP 403, got {other:?}"),
+    }
+
+    let preview_invalid_cmd = McpCustomPreviewTestRequest {
+        spec: McpServerSpec::Stdio {
+            command: "bad;cmd".to_string(),
+            args: Vec::new(),
+            env: None,
+            cwd: None,
+            enabled: None,
+        },
+        confirmed_by_owner: true,
+        ..preview_unconfirmed
+    };
+    let preview_bad = client
+        .preview_test_custom_mcp_marketplace(&preview_invalid_cmd)
+        .await
+        .expect_err("unsafe command preview-test must be rejected");
+    match preview_bad {
+        DeskError::HttpStatus { status, .. } => assert_eq!(status, 400),
+        other => panic!("expected HTTP 400, got {other:?}"),
     }
 
     let stdio_req = McpCustomInstallRequest {
