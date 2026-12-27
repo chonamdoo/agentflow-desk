@@ -7505,17 +7505,15 @@ async fn run_gated_session_turn_attempt(
                     .await
                     .ok()
                     .flatten()
-                    .map(
-                        |(subject, organization, source)| crate::agy_account::AgyAccountIdentity {
-                            subject,
-                            organization,
-                            source: match source.as_str() {
-                                "cli_status" => crate::agy_account::AgyIdentitySource::CliStatus,
-                                "none" => crate::agy_account::AgyIdentitySource::None,
-                                _ => crate::agy_account::AgyIdentitySource::AcpSession,
+                    .and_then(|(subject, organization, source)| {
+                        crate::agy_account::AgyIdentitySource::parse_verified(&source).map(
+                            |parsed_source| crate::agy_account::AgyAccountIdentity {
+                                subject,
+                                organization,
+                                source: parsed_source,
                             },
-                        },
-                    )
+                        )
+                    })
             } else {
                 None
             }
@@ -11461,22 +11459,16 @@ pub fn spawn_session_turn_with_provenance(
                                     &tok_owned,
                                     resolved_acct.as_deref(),
                                 )?;
-                                if let Some(ref identity) = observed_agy_id {
-                                    let source = match identity.source {
-                                        crate::agy_account::AgyIdentitySource::None => "none",
-                                        crate::agy_account::AgyIdentitySource::AcpSession => {
-                                            "acp_session"
-                                        }
-                                        crate::agy_account::AgyIdentitySource::CliStatus => {
-                                            "cli_status"
-                                        }
-                                    };
+                                if let Some(ref identity) = observed_agy_id
+                                    && identity.source
+                                        != crate::agy_account::AgyIdentitySource::None
+                                {
                                     d.set_agy_session_identity(
                                         &sid_tok,
                                         &tok_owned,
                                         &identity.subject,
                                         identity.organization.as_deref(),
-                                        source,
+                                        identity.source.as_str(),
                                     )?;
                                 }
                             }
@@ -11660,7 +11652,6 @@ pub fn spawn_session_turn_with_provenance(
                                 let (sid, prov, acct, exec_m, obs_m, att_m, proj, req_m) = d_args;
                                 if clear_stale_resume {
                                     let _ = d.clear_session_resume_token(&sid)?;
-                                    d.clear_agy_session_identity(&sid)?;
                                 }
                                 if !downgraded {
                                     clear_account_rate_limit(
@@ -11746,24 +11737,16 @@ pub fn spawn_session_turn_with_provenance(
                                             &tok,
                                             resolved_acct.as_deref(),
                                         )?;
-                                        if let Some(ref identity) = observed_agy_id {
-                                            let source = match identity.source {
-                                                crate::agy_account::AgyIdentitySource::None => {
-                                                    "none"
-                                                }
-                                                crate::agy_account::AgyIdentitySource::AcpSession => {
-                                                    "acp_session"
-                                                }
-                                                crate::agy_account::AgyIdentitySource::CliStatus => {
-                                                    "cli_status"
-                                                }
-                                            };
+                                        if let Some(ref identity) = observed_agy_id
+                                            && identity.source
+                                                != crate::agy_account::AgyIdentitySource::None
+                                        {
                                             d.set_agy_session_identity(
                                                 &sid_anchor,
                                                 &tok,
                                                 &identity.subject,
                                                 identity.organization.as_deref(),
-                                                source,
+                                                identity.source.as_str(),
                                             )?;
                                         }
                                     }

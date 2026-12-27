@@ -3273,10 +3273,11 @@ impl DeskDb {
                 if clear_resume {
                     let anchor_key = format!("session_resume_anchor:{sid}");
                     let account_key = format!("session_resume_account:{sid}");
+                    let agy_identity_key = format!("agy_session_identity:{sid}");
                     let reseed_key = format!("session_account_reseed:{sid}");
                     tx.execute(
-                        "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
-                        params![anchor_key, account_key],
+                        "DELETE FROM desk_flags WHERE key IN (?1, ?2, ?3)",
+                        params![anchor_key, account_key, agy_identity_key],
                     )?;
                     if !provider_changed {
                         forget_session_login_on_conn(tx, &sid, &provider)?;
@@ -4288,9 +4289,10 @@ impl DeskDb {
                     )?;
                     let anchor_key = format!("session_resume_anchor:{sid}");
                     let account_key = format!("session_resume_account:{sid}");
+                    let agy_identity_key = format!("agy_session_identity:{sid}");
                     tx.execute(
-                        "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
-                        params![anchor_key, account_key],
+                        "DELETE FROM desk_flags WHERE key IN (?1, ?2, ?3)",
+                        params![anchor_key, account_key, agy_identity_key],
                     )?;
                     let mut counts = record_session_compaction_event_on_tx(
                         tx,
@@ -5543,9 +5545,10 @@ impl DeskDb {
                 if clear_resume != 0 {
                     let anchor_key = format!("session_resume_anchor:{sid}");
                     let account_key = format!("session_resume_account:{sid}");
+                    let agy_identity_key = format!("agy_session_identity:{sid}");
                     tx.execute(
-                        "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
-                        params![anchor_key, account_key],
+                        "DELETE FROM desk_flags WHERE key IN (?1, ?2, ?3)",
+                        params![anchor_key, account_key, agy_identity_key],
                     )?;
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
@@ -5611,9 +5614,10 @@ impl DeskDb {
                 )?;
                 let anchor_key = format!("session_resume_anchor:{sid}");
                 let account_key = format!("session_resume_account:{sid}");
+                let agy_identity_key = format!("agy_session_identity:{sid}");
                 tx.execute(
-                    "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
-                    params![anchor_key, account_key],
+                    "DELETE FROM desk_flags WHERE key IN (?1, ?2, ?3)",
+                    params![anchor_key, account_key, agy_identity_key],
                 )?;
                 if changed > 0 {
                     let updated = get_session_on_conn(tx, &sid)?;
@@ -5818,7 +5822,8 @@ impl DeskDb {
         let token = resume_token.trim();
         let subject = subject.trim();
         let source = source.trim();
-        if token.is_empty() || subject.is_empty() || source.is_empty() {
+        if token.is_empty() || subject.is_empty() || !matches!(source, "acp_session" | "cli_status")
+        {
             return Ok(());
         }
         let key = format!("agy_session_identity:{session_id}");
@@ -5841,16 +5846,6 @@ impl DeskDb {
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                     params![key, payload, now],
                 )?;
-                Ok(())
-            })
-        })
-    }
-
-    pub fn clear_agy_session_identity(&self, session_id: &str) -> Result<(), DbError> {
-        let key = format!("agy_session_identity:{session_id}");
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                tx.execute("DELETE FROM desk_flags WHERE key = ?1", [key])?;
                 Ok(())
             })
         })
@@ -5896,13 +5891,15 @@ impl DeskDb {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let source = val
+            let Some(source) = val
                 .get("source")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("acp_session")
-                .to_string();
+                .filter(|s| matches!(*s, "acp_session" | "cli_status"))
+                .map(ToString::to_string)
+            else {
+                return Ok(None);
+            };
             Ok(Some((subject, organization, source)))
         })
     }

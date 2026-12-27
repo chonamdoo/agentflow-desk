@@ -1496,10 +1496,12 @@ async fn real_server_login_failure_never_resumes_a_chat_without_a_confirmed_iden
 
         for (chat, turns, fresh) in [(&failing, 3, "conv-4"), (&waiting, 2, "conv-5")] {
             send_chat(port, chat, "after login", turns).await;
-            assert_eq!(
-                fixture.take_session_calls(),
-                [format!("new {fresh}"), "handoff".to_string()]
-            );
+            let expected_calls = if before.is_some() {
+                vec![format!("new {fresh}")]
+            } else {
+                vec![format!("new {fresh}"), "handoff".to_string()]
+            };
+            assert_eq!(fixture.take_session_calls(), expected_calls);
             send_chat(port, chat, "next question", turns + 1).await;
             assert_eq!(fixture.take_session_calls(), [format!("resume {fresh}")]);
         }
@@ -1872,10 +1874,10 @@ async fn real_server_same_identity_relogin_resumes_unvisited_sessions() {
     fixture.take_session_calls();
     let wrong_failing = send_chat(port, &failing, "wrong account retry", 3).await;
     assert_eq!(wrong_failing["turns"][2]["status"], "completed");
-    assert_eq!(fixture.take_session_calls(), ["new conv-5", "handoff"]);
+    assert_eq!(fixture.take_session_calls(), ["new conv-5"]);
     let wrong_unvisited = send_chat(port, &unvisited_a, "wrong account unvisited", 3).await;
     assert_eq!(wrong_unvisited["turns"][2]["status"], "completed");
-    assert_eq!(fixture.take_session_calls(), ["new conv-6", "handoff"]);
+    assert_eq!(fixture.take_session_calls(), ["new conv-6"]);
 
     fixture.set_identity(Some("acct-alpha"));
     fixture.take_session_calls();
@@ -1971,10 +1973,6 @@ async fn real_server_cross_account_unvisited_session_never_resumes_under_other_i
     let visited_b = send_chat(port, &chat_b, "unvisited beta under alpha", 2).await;
     assert_eq!(visited_b["turns"][1]["status"], "completed", "{visited_b}");
     let calls_b = fixture.take_session_calls();
-    assert!(
-        !calls_b.iter().any(|call| call == "resume conv-2"),
-        "beta session must never resume under alpha: {calls_b:?}"
-    );
-    assert_eq!(calls_b.first().map(String::as_str), Some("new conv-4"));
+    assert_eq!(calls_b, ["new conv-4"]);
     server.shutdown();
 }

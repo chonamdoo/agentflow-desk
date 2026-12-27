@@ -448,3 +448,115 @@ fn purging_session_deletes_owned_item_tool_output_blobs_and_preserves_shared_or_
     assert!(db.get_tool_output_blob(&shared_blob_id).is_ok());
     assert!(db.get_tool_output_blob(&keep_blob_id).is_ok());
 }
+
+#[test]
+fn agy_session_identity_rejects_missing_or_unknown_source_and_clears_with_resume_token() {
+    let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open desk db");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO sessions
+                 (id, project_id, role, started_by, purpose, work_key, scope, provider,
+                  autonomy, status, cwd, resume_token, created_at, updated_at)
+             VALUES ('s-agy-id', 'p-1', 'agent', 'user', 'purpose', 'key', 'write',
+                     'agy', 'standard', 'idle', '/tmp/p-agy-id', 'conv-1',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )?;
+        Ok(())
+    })
+    .expect("seed session");
+
+    db.set_agy_session_identity("s-agy-id", "conv-1", "acct-alpha", Some("org-one"), "none")
+        .expect("none source ignored");
+    assert_eq!(
+        db.get_agy_session_identity("s-agy-id", "conv-1")
+            .expect("read none"),
+        None
+    );
+
+    db.set_agy_session_identity(
+        "s-agy-id",
+        "conv-1",
+        "acct-alpha",
+        Some("org-one"),
+        "unknown",
+    )
+    .expect("unknown source ignored");
+    assert_eq!(
+        db.get_agy_session_identity("s-agy-id", "conv-1")
+            .expect("read unknown"),
+        None
+    );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
+            [
+                "agy_session_identity:s-agy-id",
+                r#"{"resumeToken":"conv-1","subject":"acct-alpha","organization":"org-one"}"#,
+                "2026-01-01T00:00:00Z",
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed missing source");
+    assert_eq!(
+        db.get_agy_session_identity("s-agy-id", "conv-1")
+            .expect("read missing source"),
+        None
+    );
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
+            [
+                "agy_session_identity:s-agy-id",
+                r#"{"resumeToken":"conv-1","subject":"acct-alpha","source":"forged"}"#,
+                "2026-01-01T00:00:00Z",
+            ],
+        )?;
+        Ok(())
+    })
+    .expect("seed invalid source");
+    assert_eq!(
+        db.get_agy_session_identity("s-agy-id", "conv-1")
+            .expect("read invalid source"),
+        None
+    );
+
+    db.set_agy_session_identity(
+        "s-agy-id",
+        "conv-1",
+        "acct-alpha",
+        Some("org-one"),
+        "acp_session",
+    )
+    .expect("store valid identity");
+    assert_eq!(
+        db.get_agy_session_identity("s-agy-id", "conv-1")
+            .expect("read valid identity"),
+        Some((
+            "acct-alpha".to_string(),
+            Some("org-one".to_string()),
+            "acp_session".to_string(),
+        ))
+    );
+
+    db.clear_session_resume_token("s-agy-id")
+        .expect("clear resume token");
+    assert_eq!(
+        db.get_agy_session_identity("s-agy-id", "conv-1")
+            .expect("read cleared identity"),
+        None
+    );
+    let remaining: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM desk_flags WHERE key = 'agy_session_identity:s-agy-id'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("count flag");
+    assert_eq!(remaining, 0);
+}

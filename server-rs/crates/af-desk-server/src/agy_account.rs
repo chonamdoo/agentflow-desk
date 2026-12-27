@@ -82,6 +82,32 @@ pub enum AgyIdentitySource {
     CliStatus,
 }
 
+impl AgyIdentitySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::AcpSession => "acp_session",
+            Self::CliStatus => "cli_status",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "none" => Some(Self::None),
+            "acp_session" => Some(Self::AcpSession),
+            "cli_status" => Some(Self::CliStatus),
+            _ => None,
+        }
+    }
+
+    pub fn parse_verified(raw: &str) -> Option<Self> {
+        match Self::parse(raw) {
+            Some(source @ (Self::AcpSession | Self::CliStatus)) => Some(source),
+            Some(Self::None) | None => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgyUsageProvenance {
@@ -1174,5 +1200,28 @@ mod tests {
         assert!(!tracker.is_history_blocked("cwd:conv-untracked"));
         tracker.reject_identity("cwd:conv-untracked");
         assert!(tracker.is_history_blocked("cwd:conv-untracked"));
+    }
+
+    #[test]
+    fn agy_identity_source_round_trips_and_rejects_unknown_or_none_as_verified() {
+        for source in [
+            AgyIdentitySource::None,
+            AgyIdentitySource::AcpSession,
+            AgyIdentitySource::CliStatus,
+        ] {
+            assert_eq!(AgyIdentitySource::parse(source.as_str()), Some(source));
+        }
+        assert_eq!(
+            AgyIdentitySource::parse_verified("acp_session"),
+            Some(AgyIdentitySource::AcpSession)
+        );
+        assert_eq!(
+            AgyIdentitySource::parse_verified("cli_status"),
+            Some(AgyIdentitySource::CliStatus)
+        );
+        assert_eq!(AgyIdentitySource::parse_verified("none"), None);
+        assert_eq!(AgyIdentitySource::parse_verified(""), None);
+        assert_eq!(AgyIdentitySource::parse_verified("unknown"), None);
+        assert_eq!(AgyIdentitySource::parse("unknown"), None);
     }
 }

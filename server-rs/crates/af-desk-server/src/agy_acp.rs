@@ -2030,6 +2030,7 @@ struct TurnState<F> {
     external_mcp: Option<ExternalMcpAttachment>,
     session_id: Option<String>,
     observed_identity: Option<AgyAccountIdentity>,
+    pending_identity_rejected: bool,
     resumed_session: bool,
     active_mode: Option<String>,
     active_model: Option<String>,
@@ -2093,6 +2094,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             external_mcp: None,
             session_id: None,
             observed_identity: None,
+            pending_identity_rejected: false,
             resumed_session: false,
             active_mode: None,
             active_model: None,
@@ -4288,12 +4290,11 @@ where
                     identity_guard.or(pending_guard.as_ref()),
                 )
             } else {
+                state.pending_identity_rejected = true;
                 resolved_plan = plan.clone();
                 resolved_plan.resume_session_id = None;
-                if let Some(fallback) = resolved_plan.fallback_prompt.take() {
-                    resolved_plan.prompt = fallback;
-                }
-                (&resolved_plan, true, identity_guard)
+                resolved_plan.fallback_prompt = None;
+                (&resolved_plan, false, identity_guard)
             }
         } else {
             (plan, history_needed, identity_guard)
@@ -5008,12 +5009,16 @@ where
         if prior_binding.is_none()
             && !pre_history_blocked
             && let Some(expected) = expected_session_identity
-            && tracker.can_verify_pending_resume(
+        {
+            if tracker.can_verify_pending_resume(
                 &connection_binding.account_id,
                 connection_binding.auth_generation,
-            )
-        {
-            pending_resume_identity = Some(expected);
+            ) {
+                pending_resume_identity = Some(expected);
+            } else {
+                tracker.reject_identity(track_key);
+                resume_withheld = true;
+            }
         } else if prior_binding.is_none() && pre_history_blocked {
             resume_withheld = true;
         } else if prior_binding.is_some() || invalidated {
@@ -5336,6 +5341,14 @@ where
             Err(failure) => Err(TurnInterrupt::Failure(failure)),
         },
     };
+    if state.pending_identity_rejected {
+        if let Some(key) = source_key.as_deref() {
+            tracker.reject_identity(key);
+        }
+        if let Some(id) = chat_id.as_deref() {
+            tracker.block_chat_history(id);
+        }
+    }
     if let Some(server) = &routing_server {
         server.close_and_take();
     }
@@ -5366,13 +5379,14 @@ where
                 .as_mut()
                 .and_then(|routing| routing.decision.take());
             let observed_identity = state.observed_identity.clone();
+            let pending_identity_rejected = state.pending_identity_rejected;
             let mut output = state.finish(&stop_reason)?;
             output.observed_account_identity = observed_identity.clone();
             if let Some(sid) = output.parsed.resume_token.as_deref() {
                 connection_binding.identity = observed_identity;
                 let track_key = format!("{cwd}:{sid}");
                 tracker.record_connected(&track_key, connection_binding, Some(sid.to_string()));
-                if history_blocked {
+                if history_blocked || pending_identity_rejected {
                     tracker.block_history(&track_key);
                 }
             }
@@ -9469,6 +9483,119 @@ done
             .collect();
         assert_eq!(retry_calls, ["new"]);
         std::fs::remove_dir_all(dir).expect("cleanup temp dir");
+    }
+
+    #[tokio::test]
+    async fn pending_resume_init_mismatch_or_missing_discards_handoff_and_blocks_chat_history() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (label, init_meta) in [
+            (
+                "mismatch",
+                r#"{"antigravity":{"account":{"subject":"acct-beta","organization":"org-one"}}}"#,
+            ),
+            ("missing", "{}"),
+        ] {
+            let dir =
+                std::env::temp_dir().join(format!("af-acp-init-{label}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let calls = dir.join("calls");
+            let script = dir.join("agy");
+            std::fs::write(
+                &script,
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"_meta":__META__,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"resume":{},"close":{}}}}}\n' "$id" ;;
+    *'"method":"session/resume"'*)
+      sid="conv-1"
+      printf 'resume\n' >> '__CALLS__'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"conv-1"}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      sid="fresh-1"
+      printf 'new\n' >> '__CALLS__'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fresh-1"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      case "$line" in
+        *'[Previous Conversation Handoff]'*) printf 'handoff\n' >> '__CALLS__' ;;
+      esac
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+    *'"method":"session/close"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      exit 0 ;;
+  esac
+done
+"#
+                .replace("__META__", init_meta)
+                .replace("__CALLS__", &calls.display().to_string()),
+            )
+            .expect("write mock");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod mock");
+
+            let records = AgyProvenanceUsageCache::default();
+            let expected = AgyAccountIdentity {
+                subject: "acct-alpha".to_string(),
+                organization: Some("org-one".to_string()),
+                source: AgyIdentitySource::AcpSession,
+            };
+            let mut turn_plan = plan(ToolProfile::WriteWorker);
+            turn_plan.permission_policy = TurnPermissionPolicy::WorkspaceAutoEdit;
+            turn_plan.resume_session_id = Some("conv-1".to_string());
+            turn_plan.fallback_prompt = Some("[Previous Conversation Handoff] secret".to_string());
+            let chat_id = format!("chat-init-{label}");
+
+            let mut cmd = Command::new(&script);
+            cmd.args(AGY_ACP_ARGS);
+            let out = run_agy_acp_turn(
+                cmd,
+                AcpTurnRequest {
+                    plan: &turn_plan,
+                    cwd: &dir,
+                    heartbeat_interval: Duration::from_secs(5),
+                    usage_sink: None,
+                    file_sink: None,
+                    evidence_sink: None,
+                    launch_gate: None,
+                    cancel_rx: None,
+                    tool_approval: None,
+                    live_progress: None,
+                    sandbox_host: None,
+                    clear_inherited_env: false,
+                    auth_records: &records,
+                    chat_id: Some(chat_id.clone()),
+                    cli_process_tracker: None,
+                    expected_session_identity: Some(expected),
+                },
+                |_| {},
+            )
+            .await
+            .expect("fresh session without handoff succeeds");
+            assert_eq!(out.parsed.text, "ok");
+
+            let recorded_calls: Vec<String> = std::fs::read_to_string(&calls)
+                .expect("read calls")
+                .lines()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(recorded_calls, ["new"], "{label}");
+            let abs_dir = absolute_cwd(&dir);
+            assert!(
+                records
+                    .acp_sessions()
+                    .is_history_blocked(&format!("{}:conv-1", abs_dir.display()))
+            );
+            assert!(
+                records
+                    .acp_sessions()
+                    .is_history_blocked(&format!("{}:fresh-1", abs_dir.display()))
+            );
+            assert!(records.acp_sessions().is_chat_history_blocked(&chat_id));
+            std::fs::remove_dir_all(dir).expect("cleanup temp dir");
+        }
     }
 
     #[tokio::test]
