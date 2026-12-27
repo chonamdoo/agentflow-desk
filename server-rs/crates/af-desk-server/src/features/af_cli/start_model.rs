@@ -14,10 +14,7 @@ pub(crate) struct StartModelArgs {
     pub(crate) worker_model: String,
 }
 
-pub(crate) fn is_valid_managed_worker_model_name(
-    provider: SupportedProvider,
-    name: &str,
-) -> bool {
+pub(crate) fn is_valid_managed_worker_model_name(provider: SupportedProvider, name: &str) -> bool {
     let bytes = name.as_bytes();
     let is_alias = CORE_FAMILY_ALIASES
         .iter()
