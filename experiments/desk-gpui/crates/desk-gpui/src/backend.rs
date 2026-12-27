@@ -4822,7 +4822,7 @@ impl BackendController {
                     };
                     let feedback = if approve { None } else { Some("수정 요청") };
                     match client
-                        .decide_factory_item_spec(&pid, &fi_id, decision, feedback)
+                        .decide_factory_item_spec(&pid, &fi_id, decision, feedback, None)
                         .await
                     {
                         Ok(_) => {

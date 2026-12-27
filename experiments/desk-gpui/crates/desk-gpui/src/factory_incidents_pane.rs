@@ -319,7 +319,12 @@ pub fn build_autonomy_payload_with_budget(
     current_limits: Option<&Value>,
     daily_budget_usd: Option<f64>,
 ) -> Option<Value> {
-    let limits = build_daily_budget_limits(current_limits, daily_budget_usd)?;
+    let mut limits = build_daily_budget_limits(current_limits, daily_budget_usd)?;
+    if mode == FactoryAutonomyMode::DarkFactory
+        && let Some(map) = limits.as_object_mut()
+    {
+        map.insert("specApproval".to_string(), Value::Bool(false));
+    }
     Some(json!({
         "mode": mode.as_str(),
         "limits": limits,
@@ -330,7 +335,16 @@ pub fn build_autonomy_mode_payload(
     mode: FactoryAutonomyMode,
     current_limits: Option<&Value>,
 ) -> Value {
-    let map = outgoing_limits_map(current_limits);
+    let mut map = outgoing_limits_map(current_limits);
+    match mode {
+        FactoryAutonomyMode::DarkFactory => {
+            map.insert("specApproval".to_string(), Value::Bool(false));
+        }
+        FactoryAutonomyMode::SoftwareFactory => {
+            map.insert("specApproval".to_string(), Value::Bool(true));
+        }
+        FactoryAutonomyMode::Manual | FactoryAutonomyMode::Assisted => {}
+    }
     if map.is_empty() {
         json!({
             "mode": mode.as_str(),
@@ -599,6 +613,7 @@ pub enum FactoryConflictKind {
     TerminalItem,
     ResumeRequired,
     InvalidTransition,
+    SpecChanged,
     SpecNotPending,
     Other,
 }
@@ -621,6 +636,7 @@ impl FactoryConflictKind {
             Self::UnconfirmedBuildRun => "실행 상태 확인 중",
             Self::TerminalItem => "종료된 항목",
             Self::ResumeRequired => "재개 확인 필요",
+            Self::SpecChanged => "계획 버전 변경",
             Self::InvalidTransition | Self::SpecNotPending | Self::Other => "요청 상태 충돌",
         }
     }
@@ -631,6 +647,7 @@ impl FactoryConflictKind {
             Self::RevisionConflict
                 | Self::UnconfirmedBuildRun
                 | Self::InvalidTransition
+                | Self::SpecChanged
                 | Self::SpecNotPending
                 | Self::LiveRunActive
                 | Self::Other
@@ -751,6 +768,12 @@ fn classify_409_conflict_code(code: &str) -> (FactoryErrorKind, FactoryConflictK
             FactoryErrorKind::General,
             FactoryConflictKind::InvalidTransition,
             "현재 항목 상태에서는 요청한 작업을 실행할 수 없어요. 목록을 새로고침한 뒤 상태를 확인해 주세요."
+                .to_string(),
+        ),
+        "spec_changed" => (
+            FactoryErrorKind::General,
+            FactoryConflictKind::SpecChanged,
+            "보고 있던 사이에 작업 계획이 바뀌어 요청을 처리하지 못했어요. 최신 계획을 불러온 뒤 다시 확인해 주세요."
                 .to_string(),
         ),
         "spec_not_pending" => (
@@ -3174,6 +3197,9 @@ impl FactoryIncidentsPane {
         };
         let mode_wire = mode.as_str();
         let payload = build_autonomy_mode_payload(mode, self.effective_factory_limits());
+        let next_limits = payload.get("limits").cloned().map(|next| {
+            merge_preserved_local_post_merge_watch(self.effective_factory_limits(), next)
+        });
         self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
         let mutation_gen = self.autonomy_mutation_generation;
         self.busy = true;
@@ -3203,6 +3229,10 @@ impl FactoryIncidentsPane {
                         Ok(_) => {
                             pane.error_message = None;
                             pane.autonomy_mode = Some(mode_wire.to_owned());
+                            if let Some(limits) = next_limits {
+                                pane.factory_limits = Some(limits);
+                                pane.has_snapshot_limits = true;
+                            }
                             pane.status_message = Some(format!(
                                 "실행 방식을 '{}' 모드로 바꿨습니다.",
                                 autonomy_mode_label_ko(mode)
@@ -3566,7 +3596,13 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
-    fn item_spec(&mut self, item_id: String, decision: &'static str, cx: &mut Context<Self>) {
+    fn item_spec(
+        &mut self,
+        item_id: String,
+        decision: &'static str,
+        version: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -3578,13 +3614,13 @@ impl FactoryIncidentsPane {
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
-                .decide_factory_item_spec(&pid, &item_id, decision, None)
+                .decide_factory_item_spec(&pid, &item_id, decision, None, version.as_deref())
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(res).await;
+            let _ = tx.send((pid, res)).await;
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.recv().await {
+            if let Ok((pid, res)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
                     pane.busy = false;
                     match res {
@@ -3600,7 +3636,20 @@ impl FactoryIncidentsPane {
                             );
                             pane.reload(cx);
                         }
-                        Err(err) => pane.record_error(&err, cx),
+                        Err(err) => {
+                            let parsed = format_factory_error(&err);
+                            let should_refresh = matches!(
+                                parsed.conflict,
+                                Some(
+                                    FactoryConflictKind::SpecChanged
+                                        | FactoryConflictKind::SpecNotPending
+                                )
+                            );
+                            pane.record_error(&err, cx);
+                            if should_refresh {
+                                pane.reload_for_change(&pid, cx);
+                            }
+                        }
                     }
                     cx.notify();
                 });
@@ -5675,6 +5724,9 @@ impl FactoryIncidentsPane {
                 let id_dismiss = item.id.clone();
                 let id_spec_ok = item.id.clone();
                 let id_spec_req = item.id.clone();
+                let ver_spec = item.spec_decision_version();
+                let ver_spec_ok = ver_spec.clone();
+                let ver_spec_req = ver_spec;
                 let is_sample = item.item.get("spotCheck").is_some_and(Value::is_object);
                 let post_merge = post_merge_available.then(|| item.post_merge()).flatten();
                 let sample = item.pending_spot_check_at();
@@ -5826,6 +5878,7 @@ impl FactoryIncidentsPane {
                                                     this.item_spec(
                                                         id_spec_ok.clone(),
                                                         "approve",
+                                                        ver_spec_ok.clone(),
                                                         cx,
                                                     );
                                                 }))
@@ -5845,6 +5898,7 @@ impl FactoryIncidentsPane {
                                                     this.item_spec(
                                                         id_spec_req.clone(),
                                                         "changes_requested",
+                                                        ver_spec_req.clone(),
                                                         cx,
                                                     );
                                                 }),
@@ -8949,6 +9003,12 @@ mod tests {
                 true,
             ),
             (
+                "spec_changed",
+                super::FactoryErrorKind::General,
+                super::FactoryConflictKind::SpecChanged,
+                true,
+            ),
+            (
                 "spec_not_pending",
                 super::FactoryErrorKind::General,
                 super::FactoryConflictKind::SpecNotPending,
@@ -8988,9 +9048,16 @@ mod tests {
         let terminal = super::format_factory_error(
             r#"http error 409: {"error":{"code":"terminal_factory_item","message":"terminal"}}"#,
         );
+        let spec_changed = super::format_factory_error(
+            r#"http error 409: {"error":{"code":"spec_changed","message":"stale version"}}"#,
+        );
+        let spec_not_pending = super::format_factory_error(
+            r#"http error 409: {"error":{"code":"spec_not_pending","message":"not pending"}}"#,
+        );
         assert_ne!(no_open_pr.message, live_run.message);
         assert_ne!(no_open_pr.message, terminal.message);
         assert_ne!(live_run.message, terminal.message);
+        assert_ne!(spec_changed.message, spec_not_pending.message);
     }
 
     #[test]
@@ -9383,5 +9450,57 @@ mod tests {
             super::merge_preserved_local_post_merge_watch(Some(&initial), updated_budget);
         assert_eq!(merged_local["postMergeWatch"], initial["postMergeWatch"]);
         assert_eq!(merged_local["dailyBudgetUsd"], 40.0);
+
+        let with_spec_on = serde_json::json!({
+            "dailyBudgetUsd": 25.0,
+            "specApproval": true,
+            "postMergeWatch": { "enabled": true }
+        });
+        let dark_payload = super::build_autonomy_mode_payload(
+            super::FactoryAutonomyMode::DarkFactory,
+            Some(&with_spec_on),
+        );
+        assert_eq!(dark_payload["mode"], "dark_factory");
+        assert_eq!(dark_payload["limits"]["specApproval"], false);
+        assert_eq!(dark_payload["limits"]["dailyBudgetUsd"], 25.0);
+        assert!(dark_payload["limits"].get("postMergeWatch").is_none());
+
+        let dark_from_empty =
+            super::build_autonomy_mode_payload(super::FactoryAutonomyMode::DarkFactory, None);
+        assert_eq!(dark_from_empty["limits"]["specApproval"], false);
+        assert!(dark_from_empty["limits"].get("postMergeWatch").is_none());
+
+        let dark_from_watch_only = super::build_autonomy_mode_payload(
+            super::FactoryAutonomyMode::DarkFactory,
+            Some(&watch_only),
+        );
+        assert_eq!(dark_from_watch_only["limits"]["specApproval"], false);
+        assert!(
+            dark_from_watch_only["limits"]
+                .get("postMergeWatch")
+                .is_none()
+        );
+
+        let dark_budget = super::build_autonomy_payload_with_budget(
+            super::FactoryAutonomyMode::DarkFactory,
+            Some(&with_spec_on),
+            Some(50.0),
+        )
+        .expect("dark budget payload");
+        assert_eq!(dark_budget["limits"]["specApproval"], false);
+        assert_eq!(dark_budget["limits"]["dailyBudgetUsd"], 50.0);
+        assert!(dark_budget["limits"].get("postMergeWatch").is_none());
+
+        let supervised_from_dark = super::build_autonomy_mode_payload(
+            super::FactoryAutonomyMode::SoftwareFactory,
+            Some(&dark_payload["limits"]),
+        );
+        assert_eq!(supervised_from_dark["mode"], "software_factory");
+        assert_eq!(supervised_from_dark["limits"]["specApproval"], true);
+        assert!(
+            supervised_from_dark["limits"]
+                .get("postMergeWatch")
+                .is_none()
+        );
     }
 }

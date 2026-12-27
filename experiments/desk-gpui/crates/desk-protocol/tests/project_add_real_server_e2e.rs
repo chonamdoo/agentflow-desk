@@ -580,3 +580,186 @@ async fn real_server_reports_regression_watch_gate_factory_state_and_resume() {
     assert_eq!(resumed.state, "idle");
     assert_eq!(resumed.paused_reason(), None);
 }
+
+#[tokio::test]
+async fn real_server_enforces_spec_version_conflict_and_persists_dark_factory_spec_approval_off() {
+    let root_guard = temp_dir("spec-version-2727");
+    let root = &root_guard.0;
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let home_dir = root.join("user-home");
+    let repo_dir = root.join("sample-repo");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir .git");
+    fs::write(
+        repo_dir.join("VISION.md"),
+        "# Vision\nShip reliable code.\n",
+    )
+    .expect("write vision");
+
+    let srv = spawn_isolated_server(root, &data_dir, &lock_dir, &home_dir, None).await;
+    let client = DeskClient::new(DeskConfig::new(&srv.base_url, TEST_TOKEN).unwrap()).unwrap();
+    let http = reqwest::Client::new();
+
+    let enable_resp = http
+        .patch(format!("{}/api/settings", srv.base_url))
+        .bearer_auth(TEST_TOKEN)
+        .json(&json!({ "factory": { "enabled": true } }))
+        .send()
+        .await
+        .expect("enable factory settings");
+    assert!(enable_resp.status().is_success());
+
+    let project_id = "spec-2727-proj".to_string();
+    let create_resp = http
+        .post(format!("{}/api/projects", srv.base_url))
+        .bearer_auth(TEST_TOKEN)
+        .json(&json!({
+            "id": project_id,
+            "name": "spec-2727-test",
+            "path": repo_dir.display().to_string(),
+        }))
+        .send()
+        .await
+        .expect("create project");
+    assert!(create_resp.status().is_success());
+
+    client
+        .set_project_autonomy(
+            &project_id,
+            &json!({
+                "mode": "dark_factory",
+                "limits": {
+                    "dailyBudgetUsd": 25.0,
+                    "specApproval": false
+                }
+            }),
+        )
+        .await
+        .expect("enable dark_factory with specApproval false");
+
+    let proj_resp = http
+        .get(format!("{}/api/projects/{project_id}", srv.base_url))
+        .bearer_auth(TEST_TOKEN)
+        .send()
+        .await
+        .expect("get project");
+    assert!(proj_resp.status().is_success());
+    let proj_json: Value = proj_resp.json().await.expect("project json");
+    let proj_obj = proj_json.get("project").unwrap_or(&proj_json);
+    assert_eq!(proj_obj["autonomyMode"], "dark_factory");
+    assert_eq!(proj_obj["factoryLimits"]["specApproval"], false);
+
+    let item_json = json!({
+        "id": "item-2727",
+        "issue": {
+            "repo": "acme/demo",
+            "number": 2727,
+            "title": "Spec version check",
+            "author": "owner",
+            "labels": [],
+            "created_at": 1_764_892_800
+        },
+        "work_type": "feature",
+        "trust": "trusted",
+        "last_request_id": "req-2727",
+        "data": { "stage": "building", "run": null },
+        "specApproval": {
+            "state": "pending",
+            "requestedAt": "2026-12-27T10:00:00Z",
+            "sentAt": "2026-12-27T10:00:05Z",
+            "rounds": 0
+        }
+    });
+    let sql = format!(
+        "INSERT INTO factory_items (id, project_id, stage, work_key, item, created_at, updated_at) \
+         VALUES ('item-2727', '{project_id}', 'building', 'issue:acme/demo#2727', '{}', \
+         '2026-12-27T09:50:00Z', '2026-12-27T09:55:00Z');",
+        item_json.to_string().replace('\'', "''"),
+    );
+    let sqlite_status = Command::new("sqlite3")
+        .arg("-cmd")
+        .arg(".timeout 5000")
+        .arg(data_dir.join("agentflow.db"))
+        .arg(&sql)
+        .status()
+        .expect("seed sqlite");
+    assert!(sqlite_status.success());
+
+    let state = client
+        .get_factory_state(&project_id)
+        .await
+        .expect("get factory state");
+    let seeded = state
+        .items
+        .iter()
+        .find(|item| item.id == "item-2727")
+        .expect("seeded item");
+    assert_eq!(
+        seeded.spec_approval().and_then(|s| s.sent_at).as_deref(),
+        Some("2026-12-27T10:00:05Z")
+    );
+    assert_eq!(
+        seeded.spec_decision_version().as_deref(),
+        Some("2026-12-27T10:00:00Z")
+    );
+
+    let stale_err = client
+        .decide_factory_item_spec(
+            &project_id,
+            "item-2727",
+            "approve",
+            None,
+            Some("2026-12-27T09:00:00Z"),
+        )
+        .await
+        .expect_err("stale version must fail with 409 spec_changed");
+    match stale_err {
+        DeskError::HttpStatus { status, message } => {
+            assert_eq!(status, 409, "unexpected status {status}: {message}");
+            assert!(
+                message.contains("spec_changed"),
+                "expected spec_changed in {message}"
+            );
+        }
+        other => panic!("expected HttpStatus 409, got {other:?}"),
+    }
+
+    let approved = client
+        .decide_factory_item_spec(
+            &project_id,
+            "item-2727",
+            "approve",
+            None,
+            seeded.spec_decision_version().as_deref(),
+        )
+        .await
+        .expect("matching version must approve");
+    assert_eq!(
+        approved.spec_approval().map(|s| s.state).as_deref(),
+        Some("approved")
+    );
+
+    let repeat_err = client
+        .decide_factory_item_spec(
+            &project_id,
+            "item-2727",
+            "approve",
+            None,
+            Some("2026-12-27T10:00:00Z"),
+        )
+        .await
+        .expect_err("non-pending spec must fail with 409 spec_not_pending");
+    match repeat_err {
+        DeskError::HttpStatus { status, message } => {
+            assert_eq!(status, 409, "unexpected status {status}: {message}");
+            assert!(
+                message.contains("spec_not_pending"),
+                "expected spec_not_pending in {message}"
+            );
+        }
+        other => panic!("expected HttpStatus 409, got {other:?}"),
+    }
+}
