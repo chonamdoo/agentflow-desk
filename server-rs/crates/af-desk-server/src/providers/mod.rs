@@ -2379,6 +2379,17 @@ impl ResolvedPermission {
         }
     }
 
+    pub const fn allows_secret_request_mcp(self, isolation: IsolationScope) -> bool {
+        match isolation {
+            IsolationScope::AfWorker | IsolationScope::Bot => false,
+            IsolationScope::Session => {
+                !matches!(self.profile, ToolProfile::NoTools)
+                    && !matches!(self.policy, TurnPermissionPolicy::UnattendedReject)
+                    && !self.unattended_non_full
+            }
+        }
+    }
+
     /// Returns `true` when this permission and isolation scope allow attaching read-only `af skill mcp`.
     pub const fn allows_skill_mcp(self, isolation: IsolationScope) -> bool {
         match isolation {
@@ -3055,6 +3066,7 @@ pub struct TurnRequest<'a> {
     pub lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
     pub inline_report_mcp: Option<crate::inline_report_mcp::InlineReportMcpAttachment>,
     pub fallback_todo_mcp: Option<FallbackTodoMcpAttachment>,
+    pub secret_request_mcp: Option<SessionWorkItemsMcpAttachment>,
     pub skill_mcp: Option<SkillMcpAttachment>,
     pub external_mcp: Option<ExternalMcpAttachment>,
     pub attachments: &'a [SavedChatAttachment],

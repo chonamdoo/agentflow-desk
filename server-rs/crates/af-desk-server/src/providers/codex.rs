@@ -1007,6 +1007,21 @@ impl TurnLauncher for CodexAdapter {
                         &fb.allowed_tool_names,
                     );
                 }
+                if request
+                    .permission
+                    .allows_secret_request_mcp(IsolationScope::Session)
+                    && let Some(sr) = &request.secret_request_mcp
+                {
+                    append_codex_mcp_server_args(
+                        &mut args,
+                        &mut env,
+                        &sr.server_name,
+                        &sr.url,
+                        &sr.token_env_var,
+                        &sr.token,
+                        &sr.allowed_tool_names,
+                    );
+                }
                 if let Some(ro) = &request.readonly_mcp {
                     append_codex_mcp_server_args(
                         &mut args,
@@ -2372,6 +2387,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2406,6 +2422,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2511,6 +2528,7 @@ mod tests {
                     lsp_bridge_mcp: None,
                     inline_report_mcp: None,
                     fallback_todo_mcp: None,
+                    secret_request_mcp: None,
                     skill_mcp: None,
                     external_mcp: None,
                     attachments: &[],
@@ -2661,6 +2679,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: Some(attachment.clone()),
             attachments: &[],
@@ -2704,6 +2723,7 @@ mod tests {
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: Some(attachment.clone()),
                 attachments: &[],
@@ -2737,6 +2757,7 @@ mod tests {
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],

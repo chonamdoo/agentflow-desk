@@ -55,5 +55,7 @@ pub mod policy_stop_enforce_e2e;
 pub mod project_materials_e2e;
 #[path = "s8_bundle_3/qa_lease_evidence_session_approver_e2e.rs"]
 pub mod qa_lease_evidence_session_approver_e2e;
+#[path = "s8_bundle_3/secret_requests_e2e.rs"]
+pub mod secret_requests_e2e;
 #[path = "s8_bundle_3/work_board_snapshot_e2e.rs"]
 pub mod work_board_snapshot_e2e;

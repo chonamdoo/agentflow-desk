@@ -2614,6 +2614,7 @@ pub fn try_build_bot_pass_invocation(
             lsp_bridge_mcp: None,
             inline_report_mcp: None,
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -3474,6 +3475,7 @@ impl BotCliTurn {
                         lsp_bridge_mcp: None,
                         inline_report_mcp: None,
                         fallback_todo_mcp: None,
+                        secret_request_mcp: None,
                         skill_mcp: skill_context.attachment(),
                         external_mcp: external_mcp_session
                             .as_ref()
@@ -9236,6 +9238,7 @@ mod tests {
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -10443,6 +10446,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],

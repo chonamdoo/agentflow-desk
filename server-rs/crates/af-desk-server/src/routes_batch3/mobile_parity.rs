@@ -1168,6 +1168,8 @@ async fn handle_get_mobile_devices(ctx: &Batch3Context<'_>) -> Response<Full<Byt
         af_desk_db::read_mobile_allow_account_management_from_dir(ctx.data_dir);
     let allow_conv_switch =
         af_desk_db::read_mobile_allow_conversation_account_switch_from_dir(ctx.data_dir);
+    let allow_secret_requests =
+        af_desk_db::read_mobile_allow_secret_requests_from_dir(ctx.data_dir);
     json_response_opts(
         StatusCode::OK,
         &json!({
@@ -1179,6 +1181,7 @@ async fn handle_get_mobile_devices(ctx: &Batch3Context<'_>) -> Response<Full<Byt
             "mobile": {
                 "allowAccountManagement": allow_account_mgmt,
                 "allowConversationAccountSwitch": allow_conv_switch,
+                "allowSecretRequests": allow_secret_requests,
             }
         }),
         ctx.csp_host,

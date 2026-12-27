@@ -11,6 +11,7 @@ use crate::keystore::{
     EnvLookup, KeySource, KeystoreProbeStatus, MasterKeyResolver, MasterKeyStore, ProcessEnvLookup,
 };
 use crate::os_keystore::OsKeyringMasterKeyStore;
+use crate::secret_requests::{SecretRequestSecret, SecretRequestStore};
 use crate::storage::{read_file_no_symlink, refuse_symlink, write_file_atomic_0600};
 use crate::{VAULT_FILE_NAME, VaultError, VaultMasterKey, is_valid_secret_key};
 
@@ -125,6 +126,7 @@ pub struct SecretVault {
     vault_path: Option<PathBuf>,
     resolver: MasterKeyResolver,
     state: Mutex<VaultState>,
+    secret_requests: SecretRequestStore,
 }
 
 pub enum CompareReplaceOutcome {
@@ -161,12 +163,59 @@ impl SecretVault {
         keystore: Arc<dyn MasterKeyStore>,
         env: Arc<dyn EnvLookup>,
     ) -> Self {
+        let secret_requests = SecretRequestStore::new(data_dir.as_deref());
         let vault_path = data_dir.map(|dir| dir.join(VAULT_FILE_NAME));
         Self {
             vault_path,
             resolver: MasterKeyResolver::new(keystore, env),
             state: Mutex::new(VaultState::default()),
+            secret_requests,
         }
+    }
+
+    pub fn secret_requests_vault_path(&self) -> Option<&Path> {
+        self.secret_requests.path()
+    }
+
+    pub fn load_secret_requests(&self, now_ms: u64) -> Result<usize, VaultError> {
+        self.secret_requests.load_persisted(&self.resolver, now_ms)
+    }
+
+    pub fn put_secret_request(
+        &self,
+        key: &str,
+        entry: SecretRequestSecret,
+        mode: PersistenceMode,
+        now_ms: u64,
+    ) -> Result<SecretWriteOutcome, VaultError> {
+        self.secret_requests
+            .put(&self.resolver, key, entry, mode, now_ms)
+    }
+
+    pub fn consume_secret_request(
+        &self,
+        key: &str,
+        session_id: &str,
+        project_id: Option<&str>,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<Zeroizing<String>>, VaultError> {
+        self.secret_requests.consume(
+            &self.resolver,
+            key,
+            session_id,
+            project_id,
+            request_id,
+            now_ms,
+        )
+    }
+
+    pub fn delete_secret_request(&self, key: &str, now_ms: u64) -> Result<bool, VaultError> {
+        self.secret_requests.delete(&self.resolver, key, now_ms)
+    }
+
+    pub fn sweep_expired_secret_requests(&self, now_ms: u64) -> Result<usize, VaultError> {
+        self.secret_requests.sweep_expired(&self.resolver, now_ms)
     }
 
     /// Returns the encrypted vault file path if a data directory was configured.

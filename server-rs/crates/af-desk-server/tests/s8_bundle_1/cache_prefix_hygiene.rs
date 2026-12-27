@@ -56,6 +56,7 @@ fn claude_launch_args(
         lsp_bridge_mcp: None,
         inline_report_mcp: None,
         fallback_todo_mcp: None,
+        secret_request_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],

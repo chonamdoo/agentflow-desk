@@ -982,3 +982,141 @@ fn compare_and_replace_is_atomic_and_falls_back_to_memory_on_disk_error() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn secret_request_vault_encrypts_at_rest_enforces_aad_and_consumes_once() {
+    use af_vault::secret_requests::{SECRET_REQUESTS_VAULT_FILE_NAME, SecretRequestSecret};
+
+    let dir = temp_dir("sr-aead");
+    let vault = SecretVault::new_with_backends(
+        Some(dir.clone()),
+        Arc::new(InMemoryKeyStore::new()),
+        Arc::new(MapEnvLookup::empty()),
+    );
+    let key = "sr.0123456789abcdef01234567";
+    let secret = "sk-test-secret-value-for-vault-aead";
+    let outcome = vault
+        .put_secret_request(
+            key,
+            SecretRequestSecret {
+                value: af_vault::Zeroizing::new(secret.to_string()),
+                session_id: "sess-1".to_string(),
+                project_id: Some("proj-1".to_string()),
+                request_id: "req-1".to_string(),
+                field_name: "secret".to_string(),
+                expires_at_ms: 2_000,
+            },
+            PersistenceMode::Remember,
+            1_000,
+        )
+        .expect("put");
+    assert!(matches!(
+        outcome.storage,
+        SecretStorageState::EncryptedOnDisk { .. }
+    ));
+    let path = dir.join(SECRET_REQUESTS_VAULT_FILE_NAME);
+    let raw = fs::read_to_string(&path).expect("read encrypted file");
+    assert!(!raw.contains(secret));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let wrong_proj = vault
+        .consume_secret_request(key, "sess-1", Some("proj-2"), "req-1", 1_500)
+        .expect("wrong proj");
+    assert!(wrong_proj.is_none());
+
+    let got = vault
+        .consume_secret_request(key, "sess-1", Some("proj-1"), "req-1", 1_500)
+        .expect("consume")
+        .expect("present");
+    assert_eq!(got.as_str(), secret);
+    assert!(!path.exists());
+
+    let again = vault
+        .consume_secret_request(key, "sess-1", Some("proj-1"), "req-1", 1_500)
+        .expect("replay");
+    assert!(again.is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secret_request_vault_falls_back_to_memory_when_keystore_unavailable() {
+    use af_vault::secret_requests::{SECRET_REQUESTS_VAULT_FILE_NAME, SecretRequestSecret};
+
+    let dir = temp_dir("sr-fallback");
+    let vault = SecretVault::new_with_backends(
+        Some(dir.clone()),
+        Arc::new(UnavailableKeyStore),
+        Arc::new(MapEnvLookup::empty()),
+    );
+    let key = "sr.abcdef0123456789abcdef01";
+    let outcome = vault
+        .put_secret_request(
+            key,
+            SecretRequestSecret {
+                value: af_vault::Zeroizing::new("mem-only-secret".to_string()),
+                session_id: "sess-m".to_string(),
+                project_id: None,
+                request_id: "req-m".to_string(),
+                field_name: "secret".to_string(),
+                expires_at_ms: 5_000,
+            },
+            PersistenceMode::Remember,
+            1_000,
+        )
+        .expect("put fallback");
+    assert!(matches!(
+        outcome.storage,
+        SecretStorageState::MemoryOnlyFallback { .. }
+    ));
+    assert!(!dir.join(SECRET_REQUESTS_VAULT_FILE_NAME).exists());
+    let got = vault
+        .consume_secret_request(key, "sess-m", None, "req-m", 2_000)
+        .expect("consume")
+        .expect("present");
+    assert_eq!(got.as_str(), "mem-only-secret");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secret_request_vault_redacts_debug_and_does_not_keep_value_on_disk_write_failure() {
+    use af_vault::secret_requests::{SECRET_REQUESTS_VAULT_FILE_NAME, SecretRequestSecret};
+
+    let dir = temp_dir("sr-write-fail");
+    let secret = "sk-never-show-in-debug-or-memory-987654";
+    let entry = SecretRequestSecret {
+        value: af_vault::Zeroizing::new(secret.to_string()),
+        session_id: "sess-f".to_string(),
+        project_id: None,
+        request_id: "req-f".to_string(),
+        field_name: "secret".to_string(),
+        expires_at_ms: 5_000,
+    };
+    let dbg = format!("{entry:?}");
+    assert!(!dbg.contains(secret), "{dbg}");
+    assert!(dbg.contains("[REDACTED]"), "{dbg}");
+
+    fs::create_dir_all(dir.join(SECRET_REQUESTS_VAULT_FILE_NAME)).expect("block file with dir");
+    let vault = SecretVault::new_with_backends(
+        Some(dir.clone()),
+        Arc::new(InMemoryKeyStore::new()),
+        Arc::new(MapEnvLookup::empty()),
+    );
+    let key = "sr.11223344556677889900aabb";
+    assert!(
+        vault
+            .put_secret_request(key, entry, PersistenceMode::Remember, 1_000)
+            .is_err()
+    );
+    assert_eq!(
+        vault
+            .consume_secret_request(key, "sess-f", None, "req-f", 2_000)
+            .expect("consume"),
+        None
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

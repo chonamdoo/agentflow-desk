@@ -45,6 +45,7 @@ pub mod memory_restore_review;
 pub mod memory_scope;
 pub mod migrate;
 pub mod mobile_push;
+pub mod secret_requests;
 pub use af_desk_db_core::models;
 pub mod multi_account;
 pub mod outbound_send_outcomes;
@@ -310,7 +311,8 @@ pub use settings::{
     read_desktop_keep_awake, read_disabled_providers, read_global_auto_compact_threshold_percent,
     read_http_endpoint_hosts, read_mcp_remote_registry_hosts, read_mobile_allow_account_management,
     read_mobile_allow_account_management_from_dir, read_mobile_allow_conversation_account_switch,
-    read_mobile_allow_conversation_account_switch_from_dir, read_owner_autonomy_cap,
+    read_mobile_allow_conversation_account_switch_from_dir, read_mobile_allow_secret_requests,
+    read_mobile_allow_secret_requests_from_dir, read_owner_autonomy_cap,
     read_project_settings_entry, read_provider_allowlist, read_provider_cli_auto_update_enabled,
     read_provider_cli_auto_update_map, read_provider_default_model, read_provider_default_models,
     read_self_improvement_settings, read_sessions_settings, read_settings_json,

@@ -459,6 +459,19 @@ pub fn read_mobile_allow_account_management_from_dir(data_dir: &Path) -> bool {
     read_mobile_allow_account_management(&read_settings_json(data_dir))
 }
 
+pub fn read_mobile_allow_secret_requests(settings: &Value) -> bool {
+    settings
+        .get("mobile")
+        .and_then(Value::as_object)
+        .and_then(|mobile| mobile.get("allowSecretRequests"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+pub fn read_mobile_allow_secret_requests_from_dir(data_dir: &Path) -> bool {
+    read_mobile_allow_secret_requests(&read_settings_json(data_dir))
+}
+
 pub(crate) fn validate_mobile_settings_patch(patch: &Value) -> Result<(), DbError> {
     let Some(mobile) = patch.get("mobile") else {
         return Ok(());
@@ -469,7 +482,7 @@ pub(crate) fn validate_mobile_settings_patch(patch: &Value) -> Result<(), DbErro
     if let Some(k) = obj.keys().find(|k| {
         !matches!(
             k.as_str(),
-            "allowConversationAccountSwitch" | "allowAccountManagement"
+            "allowConversationAccountSwitch" | "allowAccountManagement" | "allowSecretRequests"
         )
     }) {
         return Err(invalid_settings_patch(format!(
@@ -490,6 +503,14 @@ pub(crate) fn validate_mobile_settings_patch(patch: &Value) -> Result<(), DbErro
     {
         return Err(invalid_settings_patch(
             "mobile.allowAccountManagement must be a boolean",
+        ));
+    }
+    if obj
+        .get("allowSecretRequests")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(invalid_settings_patch(
+            "mobile.allowSecretRequests must be a boolean",
         ));
     }
     Ok(())
@@ -3132,7 +3153,8 @@ pub fn default_settings_json() -> Value {
         },
         "mobile": {
             "allowConversationAccountSwitch": false,
-            "allowAccountManagement": false
+            "allowAccountManagement": false,
+            "allowSecretRequests": false
         },
         "compaction": {
             "idleCompactEnabled": false,

@@ -12,7 +12,7 @@ use af_desk_db_core::DbError;
 use af_desk_db_core::models::SessionRecord;
 use af_desk_db_core::{MAINTENANCE_BATCH_ROWS, append_event_on_conn, now_millis, with_write_tx};
 
-const SESSION_OWNED_TABLES: [&str; 19] = [
+const SESSION_OWNED_TABLES: [&str; 21] = [
     "session_limit_resumes",
     "session_cli_processes",
     "events",
@@ -32,6 +32,8 @@ const SESSION_OWNED_TABLES: [&str; 19] = [
     "session_human_check_results",
     "session_human_checks",
     "session_human_check_requests",
+    "session_secret_refs",
+    "session_secret_requests",
 ];
 
 const SESSION_BACKGROUND_TABLES: [&str; 5] = [
@@ -85,6 +87,8 @@ pub struct DeletedSession {
     pub project_path: Option<String>,
     pub checkpoint_refs: Vec<String>,
     pub has_shared_ref_component: bool,
+    pub secret_request_file_paths: Vec<String>,
+    pub secret_request_vault_keys: Vec<String>,
 }
 
 pub fn legacy_ref_component(session_id: &str) -> String {
@@ -191,6 +195,22 @@ impl SessionsDb<'_> {
                      ON CONFLICT(kind, owner_id) DO NOTHING",
                     params![session_id, now],
                 )?;
+                let secret_request_file_paths = {
+                    let mut sr_file_stmt = tx.prepare(
+                        "SELECT file_path FROM session_secret_refs
+                         WHERE session_id = ?1 AND file_path IS NOT NULL AND TRIM(file_path) <> ''",
+                    )?;
+                    let rows = sr_file_stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                let secret_request_vault_keys = {
+                    let mut sr_key_stmt = tx.prepare(
+                        "SELECT vault_key FROM session_secret_refs
+                         WHERE session_id = ?1 AND consumed_at IS NULL AND TRIM(vault_key) <> ''",
+                    )?;
+                    let rows = sr_key_stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
                 hide_deleted_session_on_conn(tx, session_id, now)?;
                 append_event_on_conn(
                     tx,
@@ -206,6 +226,8 @@ impl SessionsDb<'_> {
                     project_path,
                     checkpoint_refs,
                     has_shared_ref_component,
+                    secret_request_file_paths,
+                    secret_request_vault_keys,
                 })
             })
         })

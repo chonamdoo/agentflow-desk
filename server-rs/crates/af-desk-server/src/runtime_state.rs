@@ -54,6 +54,7 @@ pub struct ExecEnvState {
     pub sandbox_host: Mutex<crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
     pub host_mode: Mutex<Option<crate::routes_wave0::HostModeHandle>>,
     pub vault: Mutex<Option<Arc<crate::vault::ServerVault>>>,
+    pub runtime_secrets: Arc<Mutex<Vec<af_vault::Zeroizing<String>>>>,
     pub estop_sweep: EstopSweepSignal,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
     pub lsp_manager: Mutex<Option<Arc<crate::lsp_manager::LspManager>>>,
@@ -140,6 +141,27 @@ impl ExecEnvState {
 
     pub fn vault(&self) -> Option<Arc<crate::vault::ServerVault>> {
         self.vault.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    pub fn register_runtime_secret(&self, value: &str) {
+        let trimmed = value.trim();
+        if trimmed.len() < 8 {
+            return;
+        }
+        let mut guard = self
+            .runtime_secrets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() >= 1024 {
+            guard.remove(0);
+        }
+        if !guard.iter().any(|existing| existing.as_str() == trimmed) {
+            guard.push(af_vault::Zeroizing::new(trimmed.to_string()));
+        }
+    }
+
+    pub fn runtime_secrets_handle(&self) -> Arc<Mutex<Vec<af_vault::Zeroizing<String>>>> {
+        Arc::clone(&self.runtime_secrets)
     }
 
     pub fn set_lsp_manager(&self, manager: Option<Arc<crate::lsp_manager::LspManager>>) {

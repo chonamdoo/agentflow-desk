@@ -57,6 +57,22 @@ where
         let (started, non_held_by_session) = started;
         for session_id in &started.2 {
             cancel_active_turn(&state.session, session_id);
+            let _ = state
+                .session
+                .secret_requests
+                .cancel_pending_for_session(&db, &realtime, session_id, "session_archived")
+                .await;
+            let vault_sr = state.vault();
+            let sid_sr = session_id.clone();
+            let _ = run_db(&db, move |d| {
+                let _ = crate::secret_requests::cleanup_session_secret_requests(
+                    d,
+                    vault_sr.as_deref(),
+                    &sid_sr,
+                );
+                Ok(())
+            })
+            .await;
             crate::routes_batch3::live_surface::cleanup_session_detached(
                 &state,
                 session_id,

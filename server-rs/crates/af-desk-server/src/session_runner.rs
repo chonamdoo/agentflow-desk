@@ -1888,6 +1888,7 @@ pub fn try_build_cli_turn_invocation(
         lsp_bridge_mcp: None,
         inline_report_mcp: None,
         fallback_todo_mcp: None,
+        secret_request_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -11505,6 +11506,23 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
+        let session_secret_request_mcp = if permission
+            .allows_secret_request_mcp(IsolationScope::Session)
+            && session_autonomy_input.attended
+        {
+            crate::work_items::maybe_prepare_session_work_items_mcp(
+                &db,
+                &data_dir,
+                &state,
+                &session.id,
+                session.project_id.as_deref(),
+                provider,
+                crate::work_items::SessionMcpScope::SecretRequest,
+            )
+            .await
+        } else {
+            None
+        };
         let fallback_todo_attempt_id = format!("att-{}", uuid::Uuid::new_v4().simple());
         let session_fallback_todo_mcp = if !crate::session_todos_fallback::is_class_b_off()
             && permission.allows_fallback_todo_mcp(IsolationScope::Session)
@@ -11722,6 +11740,19 @@ pub fn spawn_session_turn_with_provenance(
                     if let Some(active_fb) = session_fallback_todo_mcp {
                         active_fb.close().await;
                     }
+                    if let Some(active_sr) = session_secret_request_mcp {
+                        active_sr.close().await;
+                    }
+                    let _ = state
+                        .secret_requests
+                        .cancel_pending_for_turn(
+                            &db,
+                            &realtime,
+                            &session.id,
+                            &turn_id,
+                            "agent_stopped",
+                        )
+                        .await;
                     return;
                 }
                 crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
@@ -11731,6 +11762,19 @@ pub fn spawn_session_turn_with_provenance(
                     if let Some(active_fb) = session_fallback_todo_mcp {
                         active_fb.close().await;
                     }
+                    if let Some(active_sr) = session_secret_request_mcp {
+                        active_sr.close().await;
+                    }
+                    let _ = state
+                        .secret_requests
+                        .cancel_pending_for_turn(
+                            &db,
+                            &realtime,
+                            &session.id,
+                            &turn_id,
+                            "agent_stopped",
+                        )
+                        .await;
                     let session_lock = state.session_lock(&session.id);
                     let _session_guard = session_lock.lock().await;
                     if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
@@ -11807,6 +11851,9 @@ pub fn spawn_session_turn_with_provenance(
                     fallback_todo_mcp: session_fallback_todo_mcp
                         .as_ref()
                         .map(|active| active.attachment.clone()),
+                    secret_request_mcp: session_secret_request_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
                     skill_mcp: session_skill_mcp
                         .as_ref()
                         .map(|active| active.attachment.clone()),
@@ -11870,6 +11917,13 @@ pub fn spawn_session_turn_with_provenance(
                 if let Some(active_fb) = session_fallback_todo_mcp {
                     active_fb.close().await;
                 }
+                if let Some(active_sr) = session_secret_request_mcp {
+                    active_sr.close().await;
+                }
+                let _ = state
+                    .secret_requests
+                    .cancel_pending_for_turn(&db, &realtime, &session.id, &turn_id, "agent_stopped")
+                    .await;
                 let should_drain = {
                     let session_lock = state.session_lock(&session.id);
                     let _session_guard = session_lock.lock().await;
@@ -11915,6 +11969,13 @@ pub fn spawn_session_turn_with_provenance(
             if let Some(active_fb) = session_fallback_todo_mcp {
                 active_fb.close().await;
             }
+            if let Some(active_sr) = session_secret_request_mcp {
+                active_sr.close().await;
+            }
+            let _ = state
+                .secret_requests
+                .cancel_pending_for_turn(&db, &realtime, &session.id, &turn_id, "agent_stopped")
+                .await;
             turn_results.finish().await;
             drop(_write_lease);
             return;
@@ -12076,6 +12137,9 @@ pub fn spawn_session_turn_with_provenance(
                                         .map(|active| active.attachment.clone()),
                                     inline_report_mcp,
                                     fallback_todo_mcp: session_fallback_todo_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
+                                    secret_request_mcp: session_secret_request_mcp
                                         .as_ref()
                                         .map(|active| active.attachment.clone()),
                                     skill_mcp: session_skill_mcp
@@ -12370,6 +12434,9 @@ pub fn spawn_session_turn_with_provenance(
                             fallback_todo_mcp: session_fallback_todo_mcp
                                 .as_ref()
                                 .map(|active| active.attachment.clone()),
+                            secret_request_mcp: session_secret_request_mcp
+                                .as_ref()
+                                .map(|active| active.attachment.clone()),
                             skill_mcp: session_skill_mcp
                                 .as_ref()
                                 .map(|active| active.attachment.clone()),
@@ -12532,6 +12599,9 @@ pub fn spawn_session_turn_with_provenance(
                         fallback_todo_mcp: session_fallback_todo_mcp
                             .as_ref()
                             .map(|active| active.attachment.clone()),
+                        secret_request_mcp: session_secret_request_mcp
+                            .as_ref()
+                            .map(|active| active.attachment.clone()),
                         skill_mcp: session_skill_mcp
                             .as_ref()
                             .map(|active| active.attachment.clone()),
@@ -12578,6 +12648,13 @@ pub fn spawn_session_turn_with_provenance(
             }
         };
         let Some(mut outcome) = maybe_outcome else {
+            if let Some(active_sr) = session_secret_request_mcp {
+                active_sr.close().await;
+            }
+            let _ = state
+                .secret_requests
+                .cancel_pending_for_turn(&db, &realtime, &session.id, &turn_id, "agent_stopped")
+                .await;
             let files = std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()))
                 .finish(false);
             drop(slot_guard);
@@ -13132,6 +13209,9 @@ pub fn spawn_session_turn_with_provenance(
                                     fallback_todo_mcp: session_fallback_todo_mcp
                                         .as_ref()
                                         .map(|active| active.attachment.clone()),
+                                    secret_request_mcp: session_secret_request_mcp
+                                        .as_ref()
+                                        .map(|active| active.attachment.clone()),
                                     skill_mcp: session_skill_mcp
                                         .as_ref()
                                         .map(|active| active.attachment.clone()),
@@ -13537,6 +13617,13 @@ pub fn spawn_session_turn_with_provenance(
         if let Some(active_fb) = session_fallback_todo_mcp {
             active_fb.close().await;
         }
+        if let Some(active_sr) = session_secret_request_mcp {
+            active_sr.close().await;
+        }
+        let _ = state
+            .secret_requests
+            .cancel_pending_for_turn(&db, &realtime, &session.id, &turn_id, "agent_stopped")
+            .await;
         drop(session_external_mcp);
         drop(session_lsp_bridge_mcp);
         let files =
@@ -16010,6 +16097,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -16106,6 +16194,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -16253,6 +16342,7 @@ done
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -16396,6 +16486,7 @@ done
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -16465,6 +16556,7 @@ done
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -17820,6 +17912,7 @@ exit 0\n",
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -18967,6 +19060,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -19000,6 +19094,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -21499,6 +21594,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 lsp_bridge_mcp: None,
                 inline_report_mcp: None,
                 fallback_todo_mcp: None,
+                secret_request_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -26288,6 +26384,7 @@ sys.stdout.flush()
             lsp_bridge_mcp: None,
             inline_report_mcp: Some(active.attachment.clone()),
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -26321,6 +26418,7 @@ sys.stdout.flush()
             lsp_bridge_mcp: None,
             inline_report_mcp: Some(active.attachment.clone()),
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -26363,6 +26461,7 @@ sys.stdout.flush()
             lsp_bridge_mcp: None,
             inline_report_mcp: Some(active.attachment.clone()),
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -26541,6 +26640,7 @@ sys.stdout.flush()
             lsp_bridge_mcp: None,
             inline_report_mcp: Some(old_active.attachment.clone()),
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -26563,6 +26663,7 @@ sys.stdout.flush()
             lsp_bridge_mcp: None,
             inline_report_mcp: Some(old_active.attachment.clone()),
             fallback_todo_mcp: None,
+            secret_request_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -26630,6 +26731,7 @@ sys.stdout.flush()
                         lsp_bridge_mcp: None,
                         inline_report_mcp,
                         fallback_todo_mcp: None,
+                        secret_request_mcp: None,
                         skill_mcp: None,
                         external_mcp: None,
                         attachments: &[],

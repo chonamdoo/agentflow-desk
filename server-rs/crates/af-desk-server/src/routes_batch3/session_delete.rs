@@ -92,6 +92,12 @@ pub(super) async fn handle_delete_session(
         )
         .await;
         remove_deleted_session_files(&data_dir_task, &sid_task);
+        let vault_for_del = state_task.vault();
+        crate::secret_requests::cleanup_collected_secret_request_artifacts(
+            vault_for_del.as_deref(),
+            &deleted.secret_request_file_paths,
+            &deleted.secret_request_vault_keys,
+        );
         let mut repo_candidates = Vec::new();
         if let Some(ref wt) = deleted.worktree_path {
             repo_candidates.push(PathBuf::from(wt));

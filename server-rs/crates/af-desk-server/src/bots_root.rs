@@ -113,6 +113,7 @@ pub use af_desk_factory::routes_wave0;
 pub use af_desk_factory::runtime_state;
 pub mod schedule;
 mod schedule_text;
+pub use af_desk_factory::secret_requests;
 pub use af_desk_factory::self_improvement_learnings;
 pub use af_desk_factory::server_deployment;
 pub use af_desk_factory::session_cli_process;
