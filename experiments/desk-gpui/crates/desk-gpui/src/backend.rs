@@ -108,6 +108,16 @@ pub enum AddProjectSource {
     LocalFolder(String),
     GitClone(String),
     CleanupV1AndAdd(String),
+    EmptyProject {
+        name: String,
+        parent_dir: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedProjectOutcome {
+    pub id: Option<String>,
+    pub created_path: Option<String>,
 }
 
 /// Combined network access, Tailscale, and VPN probe status loaded for mobile pairing UI.
@@ -557,7 +567,7 @@ pub enum BackendMsg {
     },
     OpenAddProjectModal,
     CloseAddProjectModal,
-    AddProjectResult(Result<Option<String>, Box<ProjectAddFailure>>),
+    AddProjectResult(Result<AddedProjectOutcome, Box<ProjectAddFailure>>),
     DiscardProjectDraft(String),
     RequestArchiveSession {
         project_id: String,
@@ -12330,8 +12340,33 @@ async fn execute_add_project(
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
     source: AddProjectSource,
-) -> Result<Option<String>, Box<ProjectAddFailure>> {
+) -> Result<AddedProjectOutcome, Box<ProjectAddFailure>> {
     let path = match source {
+        AddProjectSource::EmptyProject { name, parent_dir } => {
+            match client
+                .create_empty_project(&name, parent_dir.as_deref())
+                .await
+            {
+                Ok(project_ref) => {
+                    refresh_snapshot_and_emit(client, rt_slot, tx).await;
+                    return Ok(AddedProjectOutcome {
+                        id: project_ref.as_ref().map(|p| p.id.clone()),
+                        created_path: project_ref.map(|p| p.path).filter(|p| !p.trim().is_empty()),
+                    });
+                }
+                Err(err) => {
+                    return Err(resolve_empty_project_failure(
+                        client,
+                        rt_slot,
+                        tx,
+                        &name,
+                        parent_dir.as_deref(),
+                        err,
+                    )
+                    .await);
+                }
+            }
+        }
         AddProjectSource::LocalFolder(path) => path,
         AddProjectSource::GitClone(url) => client
             .clone_project(&url)
@@ -12344,7 +12379,96 @@ async fn execute_add_project(
     };
     let project_id = client.add_project_by_path_detailed(&path).await?;
     refresh_snapshot_and_emit(client, rt_slot, tx).await;
-    Ok(project_id)
+    Ok(AddedProjectOutcome {
+        id: project_id,
+        created_path: None,
+    })
+}
+
+fn extract_error_message(raw_detail: Option<&str>) -> Option<String> {
+    let raw = raw_detail?;
+    let val: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    val.get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn find_existing_empty_project<'a>(
+    projects: &'a [desk_protocol::Project],
+    name: &str,
+    parent_dir: Option<&str>,
+    raw_detail: Option<&str>,
+) -> Option<&'a desk_protocol::Project> {
+    let message = extract_error_message(raw_detail);
+    if let Some(hint) = message
+        .as_deref()
+        .and_then(|m| m.split_once(": "))
+        .map(|(_, path)| path.trim().trim_end_matches('/'))
+        .filter(|path| !path.is_empty() && path.starts_with('/'))
+        && let Some(found) = projects
+            .iter()
+            .find(|project| project.path.trim_end_matches('/') == hint)
+    {
+        return Some(found);
+    }
+    let clean_name = name.trim();
+    if let Some(parent) = parent_dir
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| dir.trim_end_matches('/'))
+    {
+        let expected = if parent.is_empty() {
+            format!("/{clean_name}")
+        } else {
+            format!("{parent}/{clean_name}")
+        };
+        return projects
+            .iter()
+            .find(|project| project.path.trim_end_matches('/') == expected);
+    }
+    let suffix = format!("/AgentFlow/{clean_name}");
+    projects
+        .iter()
+        .find(|project| project.path.trim_end_matches('/').ends_with(&suffix))
+}
+
+async fn resolve_empty_project_failure(
+    client: &DeskClient,
+    rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+    name: &str,
+    parent_dir: Option<&str>,
+    mut err: Box<ProjectAddFailure>,
+) -> Box<ProjectAddFailure> {
+    if err.api_error_code().as_deref() != Some("project_folder_exists") {
+        return err;
+    }
+    let Some(snap) = fetch_and_emit_snapshot(client, rt_slot, tx, None).await else {
+        err.guidance_ko = Some(
+            "다른 이름을 쓰거나, 연결이 돌아오면 이미 만들어졌는지 프로젝트 목록을 확인해 주세요."
+                .to_string(),
+        );
+        return err;
+    };
+    if let Some(found) =
+        find_existing_empty_project(&snap.projects, name, parent_dir, err.raw_detail.as_deref())
+    {
+        err.summary_ko = "이 이름의 프로젝트가 이미 목록에 있어요.".to_string();
+        err.guidance_ko = Some(format!(
+            "{} ({}) — 취소로 닫고 목록에서 열거나, 다른 이름으로 만들어 주세요.",
+            found.name, found.path
+        ));
+    } else {
+        err.summary_ko = "같은 이름의 폴더가 이미 있어요.".to_string();
+        err.guidance_ko = Some(
+            "다른 이름을 써 주세요. 이 이름의 폴더는 있지만 프로젝트 목록에는 아직 없어요."
+                .to_string(),
+        );
+    }
+    err
 }
 
 static PENDING_MODEL_POLL_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -12382,7 +12506,7 @@ async fn refresh_snapshot_and_emit(
     rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
     tx: &async_channel::Sender<BackendMsg>,
 ) {
-    refresh_connection_snapshot(client, rt_slot, tx, None).await;
+    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, None).await;
 }
 
 async fn refresh_resolved_inbox_and_emit(
@@ -12410,6 +12534,15 @@ async fn refresh_connection_snapshot(
     tx: &async_channel::Sender<BackendMsg>,
     scope: Option<(&AtomicU64, u64)>,
 ) {
+    let _ = fetch_and_emit_snapshot(client, rt_slot, tx, scope).await;
+}
+
+async fn fetch_and_emit_snapshot(
+    client: &DeskClient,
+    rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    tx: &async_channel::Sender<BackendMsg>,
+    scope: Option<(&AtomicU64, u64)>,
+) -> Option<desk_protocol::Snapshot> {
     let fetch_epoch = {
         let guard = rt_slot.lock().expect("realtime slot");
         guard
@@ -12417,13 +12550,12 @@ async fn refresh_connection_snapshot(
             .filter(|handle| handle.same_connection(client.gate()))
             .map(RealtimeHandle::begin_snapshot_fetch)
     };
-    let Ok(snap) = client.get_snapshot().await else {
-        return;
-    };
+    let snap = client.get_snapshot().await.ok()?;
+    let returned = snap.clone();
     let next_state = {
         let guard = rt_slot.lock().expect("realtime slot");
         if scope.is_some_and(|(current, expected)| current.load(Ordering::Acquire) != expected) {
-            return;
+            return None;
         }
         if let Some(handle) = guard.as_ref() {
             if handle.same_connection(client.gate()) {
@@ -12432,7 +12564,7 @@ async fn refresh_connection_snapshot(
                     None => handle.replace_snapshot(snap),
                 }
             } else {
-                return;
+                return None;
             }
         } else {
             let inbox = snap.inbox.clone();
@@ -12453,6 +12585,7 @@ async fn refresh_connection_snapshot(
         None => BackendMsg::StateUpdated(state),
     };
     let _ = tx.send(message).await;
+    Some(returned)
 }
 
 /// Maps a synchronous `RealtimeNotice` into its corresponding `BackendMsg` for live GPUI dispatch.
@@ -16427,7 +16560,7 @@ Idle: 2
         let rt_slot = Arc::new(Mutex::new(None));
         let (tx, rx) = async_channel::unbounded();
 
-        let project_id = execute_add_project(
+        let outcome = execute_add_project(
             &client,
             &rt_slot,
             &tx,
@@ -16435,7 +16568,8 @@ Idle: 2
         )
         .await
         .expect("add_project should succeed");
-        assert_eq!(project_id.as_deref(), Some("proj-new"));
+        assert_eq!(outcome.id.as_deref(), Some("proj-new"));
+        assert_eq!(outcome.created_path, None);
 
         let recorded = server.await.unwrap();
         assert_eq!(
@@ -16458,6 +16592,146 @@ Idle: 2
                 std::mem::discriminant(&other)
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn execute_add_empty_project_recovers_on_project_folder_exists() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let conflict = serde_json::json!({
+                "error": {
+                    "code": "project_folder_exists",
+                    "message": "같은 이름의 폴더가 이미 있어요. 다른 이름을 써 주세요: /Users/dev/AgentFlow/우리 동네 지도"
+                }
+            })
+            .to_string();
+            let snapshot_with_match = serde_json::json!({
+                "seq": 2,
+                "serverVersion": "0.7.7",
+                "generatedAt": "2026-11-29T00:00:00Z",
+                "settings": {},
+                "projects": [{
+                    "id": "proj-map",
+                    "name": "우리 동네 지도",
+                    "path": "/Users/dev/AgentFlow/우리 동네 지도",
+                    "createdAt": "2026-11-29T00:00:00Z"
+                }],
+                "sessions": [],
+                "inbox": [],
+                "automations": [],
+                "scheduled": [],
+                "runner": { "state": "connected", "providers": [] },
+                "runners": []
+            })
+            .to_string();
+            let snapshot_without_match = serde_json::json!({
+                "seq": 3,
+                "serverVersion": "0.7.7",
+                "generatedAt": "2026-11-29T00:00:00Z",
+                "settings": {},
+                "projects": [],
+                "sessions": [],
+                "inbox": [],
+                "automations": [],
+                "scheduled": [],
+                "runner": { "state": "connected", "providers": [] },
+                "runners": []
+            })
+            .to_string();
+            for (head, status_line, body) in [
+                (
+                    "POST /api/projects/empty HTTP/1.1",
+                    "409 Conflict",
+                    conflict.clone(),
+                ),
+                ("GET /api/snapshot HTTP/1.1", "200 OK", snapshot_with_match),
+                (
+                    "POST /api/projects/empty HTTP/1.1",
+                    "409 Conflict",
+                    conflict,
+                ),
+                (
+                    "GET /api/snapshot HTTP/1.1",
+                    "200 OK",
+                    snapshot_without_match,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or_default().to_string();
+                assert_eq!(first_line, head);
+                let http_resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(http_resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "test-token").unwrap())
+                .unwrap();
+        let rt_slot = Arc::new(Mutex::new(None));
+        let (tx, rx) = async_channel::unbounded();
+
+        let existing = execute_add_project(
+            &client,
+            &rt_slot,
+            &tx,
+            AddProjectSource::EmptyProject {
+                name: "우리 동네 지도".to_string(),
+                parent_dir: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            existing.summary_ko,
+            "이 이름의 프로젝트가 이미 목록에 있어요."
+        );
+        assert!(
+            existing
+                .guidance_ko
+                .as_deref()
+                .is_some_and(|g| g.contains("/Users/dev/AgentFlow/우리 동네 지도"))
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BackendMsg::StateUpdated(_)
+        ));
+
+        let unregistered = execute_add_project(
+            &client,
+            &rt_slot,
+            &tx,
+            AddProjectSource::EmptyProject {
+                name: "우리 동네 지도".to_string(),
+                parent_dir: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unregistered.summary_ko, "같은 이름의 폴더가 이미 있어요.");
+        assert!(
+            unregistered
+                .guidance_ko
+                .as_deref()
+                .is_some_and(|g| g.contains("목록에는 아직 없어요"))
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            BackendMsg::StateUpdated(_)
+        ));
+
+        server.await.unwrap();
     }
 
     #[tokio::test]

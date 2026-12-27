@@ -15328,6 +15328,7 @@ impl DeskApp {
                 self.add_project_modal.update(cx, |m, cx| {
                     m.theme_mode = mode;
                     m.reset(cx);
+                    m.state.focus_empty_name();
                 });
                 cx.notify();
             }
@@ -15342,7 +15343,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::AddProjectResult(res) => match res {
-                Ok(maybe_pid) => {
+                Ok(added) => {
                     let starter_prefill = self.pending_new_project_starter.take().and_then(|s| {
                         format_create_new_project_starter_prefill(
                             s.summary.as_deref(),
@@ -15354,7 +15355,15 @@ impl DeskApp {
                         m.set_busy(false, cx);
                         m.reset(cx);
                     });
-                    if let Some(pid) = maybe_pid {
+                    if let Some(created_path) = added
+                        .created_path
+                        .as_deref()
+                        .filter(|p| !p.trim().is_empty())
+                    {
+                        self.action_notice =
+                            Some((format!("빈 프로젝트를 만들었어요 · {created_path}"), false));
+                    }
+                    if let Some(pid) = added.id {
                         if let Some(prefill_text) = starter_prefill {
                             self.pending_project_draft_prefill = Some((pid.clone(), prefill_text));
                         }
